@@ -69,14 +69,15 @@ enum AmbientSpeakerCleanup {
 
     /// `guesses`: speaker id → current `?` suggestion. `confirmedHolders`: speaker id → confirmed
     /// name. Merges when cosine `>= 0.52` with overlap `< 50 %`, or overlap `< 25 %` when the guess
-    /// itself is at least 72 %.
+    /// itself is at least 72 %. Into you (`selfIds`), two voices that can be compared must agree.
     static func guessedDuplicateMerges(
         guesses: [String: SpeakerMatchSuggestion],
         confirmedHolders: [String: String],
         embeddings: [String: [Float]],
         segments: [MeetingSegment],
         speakingSeconds: [String: Double],
-        excluding: Set<String> = []
+        excluding: Set<String> = [],
+        selfIds: Set<String> = []
     ) -> [Merge] {
         var out: [Merge] = []
         var dropped = excluding
@@ -94,6 +95,7 @@ enum AmbientSpeakerCleanup {
             let sameVoice = (cos ?? -1) >= mergeCosine && ratio < maxOverlapRatioWithVoice
             let confidentLowOverlap = guess.confidencePercent >= guessLowOverlapMinPercent
                 && ratio < maxOverlapRatioWithoutVoice
+                && (cos == nil || !selfIds.contains(keep))
             guard sameVoice || confidentLowOverlap else { continue }
             out.append((dupId, keep))
             dropped.insert(dupId)
@@ -205,23 +207,32 @@ enum AmbientSpeakerCleanup {
         let protected = Set(doc.speakers.filter(\.isYou).map(\.id))
             .union(renames.keys.filter { suggestions[$0] == nil })
             .union(unknown)
+        // A fragment heard while nobody was at the Mac has no voice to show it is you.
+        let evidence = AmbientSelfEvidence.bySpeaker(in: doc.segments, log: doc.ambientPresence)
+        let named = Set(doc.speakers.filter(\.isYou).map(\.id)).union(suggestions.keys)
         let folds = orphanFolds(
             speakerIds: doc.speakers.map(\.id), hasEmbedding: Set(embs.keys),
-            protectedIds: protected, segments: doc.segments)
+            protectedIds: protected, segments: doc.segments
+        ).filter { !named.contains($0.keep) || (evidence[$0.drop]?.unattendedSeconds ?? 0) == 0 }
         apply(folds, to: &doc)
         applied += folds
 
         let seconds = speakingSeconds(doc.segments)
         let selfMerges = duplicateSelfMerges(
             selfIds: Set(doc.speakers.filter(\.isYou).map(\.id)), embeddings: embeddings(),
-            segments: doc.segments, speakingSeconds: seconds)
+            segments: doc.segments, speakingSeconds: seconds
+        ).filter { merge in
+            guard let a = renames[merge.drop], let b = renames[merge.keep] else { return true }
+            return a.caseInsensitiveCompare(b) == .orderedSame
+        }
         apply(selfMerges, to: &doc)
         applied += selfMerges
 
         let guessMerges = guessedDuplicateMerges(
             guesses: doc.speakerSuggestions ?? [:], confirmedHolders: confirmedHolders(),
             embeddings: embeddings(), segments: doc.segments,
-            speakingSeconds: speakingSeconds(doc.segments))
+            speakingSeconds: speakingSeconds(doc.segments),
+            selfIds: Set(doc.speakers.filter(\.isYou).map(\.id)))
         apply(guessMerges, to: &doc)
         applied += guessMerges
         return applied
@@ -230,9 +241,11 @@ enum AmbientSpeakerCleanup {
 
 extension CrossSliceSpeakerStitcher {
     /// Episode close: folds `< 4 s` embedding-less orphan clusters into their unambiguous
-    /// neighbor within `5 s`. Returns the number of folds applied.
+    /// neighbor within `5 s`, when `canFold` agrees. Returns the number of folds applied.
     @discardableResult
-    func foldShortEmbeddinglessOrphans(protectedIds: Set<String> = []) -> Int {
+    func foldShortEmbeddinglessOrphans(
+        protectedIds: Set<String> = [], canFold: ((_ drop: String, _ keep: String) -> Bool)? = nil
+    ) -> Int {
         let ids = canonical.keys.sorted()
         let withVoice = Set(canonical.filter { $0.value.centroid != nil || $0.value.auxCentroid != nil }.keys)
         let you = Set(canonical.filter { $0.value.isYou }.keys)
@@ -240,7 +253,7 @@ extension CrossSliceSpeakerStitcher {
             speakerIds: ids, hasEmbedding: withVoice, protectedIds: protectedIds.union(you),
             segments: committedSegments)
         var applied = 0
-        for (drop, keep) in folds where mergeSpeaker(drop: drop, into: keep) {
+        for (drop, keep) in folds where canFold?(drop, keep) != false && mergeSpeaker(drop: drop, into: keep) {
             applied += 1
         }
         return applied

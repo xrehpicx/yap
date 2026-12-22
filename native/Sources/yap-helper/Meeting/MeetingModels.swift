@@ -562,6 +562,9 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     /// Prevents sessions with deleted audio or low-confidence/unclassifiable turns from staying
     /// stuck forever in Vibes' "N meetings haven't been read yet — Scan now" banner.
     var moodScanVersion: Int?
+    /// When nobody was at the Mac, and which turns were far away (`AmbientSelfPolicy`). nil on
+    /// meetings and on Ambient episodes recorded before it was kept.
+    var ambientPresence: AmbientPresenceLog?
     /// Moments when Yap moved to a better microphone on its own. nil when it never did.
     var micSwitches: [MicSwitchMark]?
 
@@ -608,7 +611,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
-        case speakerSuggestions, speakerMatchDecisions, moodScanVersion, micSwitches
+        case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence, micSwitches
     }
 
     init(from decoder: Decoder) throws {
@@ -639,6 +642,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         let decisions = (try? c.decodeIfPresent([String: SpeakerMatchDecision].self, forKey: .speakerMatchDecisions)) ?? nil
         speakerMatchDecisions = decisions?.isEmpty == false ? decisions : nil
         moodScanVersion = try? c.decodeIfPresent(Int.self, forKey: .moodScanVersion)
+        ambientPresence = (try? c.decodeIfPresent(AmbientPresenceLog.self, forKey: .ambientPresence)) ?? nil
         micSwitches = (try? c.decodeIfPresent([MicSwitchMark].self, forKey: .micSwitches)) ?? nil
     }
 
@@ -1962,6 +1966,7 @@ enum MeetingStore {
         guard !clean.isEmpty else { return loadTranscript(in: dir) }
         try appendManifestEvent(.speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
         guard var doc = loadTranscript(in: dir) else { return nil }
+        let mine = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root))
 
         // Capture embedding BEFORE any speaker merge removes `speakerId` from `doc.speakers`.
         let emb =
@@ -1979,11 +1984,18 @@ enum MeetingStore {
             doc.speakers[targetIdx].totalSpeakingSeconds += source.totalSpeakingSeconds
             doc.speakers[targetIdx].turnCount += source.turnCount
             doc.speakers[targetIdx].wordCount += source.wordCount
-            doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || source.isYou || markAsSelf
+            // "Me" corrected to Visitor means that voice was never you: the mark only comes along
+            // under your own name. A call's microphone channel is you under any name.
+            let callMic = !doc.isAmbient && (speakerId == "YOU" || targetId == "YOU")
+            let staysYou = source.isYou
+                && (callMic || !SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine))
+            doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || markAsSelf || staysYou
             doc.speakers.remove(at: sourceIdx)
             doc.speakerRenames[targetId] = clean
             doc.speakerRenames.removeValue(forKey: speakerId)
             doc.clearMatchState(for: targetId)
+            // The surviving speaker carries the user's decision.
+            try appendManifestEvent(.speakerRenamed(speakerId: targetId, displayName: clean), in: dir)
 
             for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
                 doc.segments[i].speakerId = targetId
@@ -2002,7 +2014,14 @@ enum MeetingStore {
             doc.speakerRenames[speakerId] = clean
             for i in doc.speakers.indices where doc.speakers[i].id == speakerId {
                 doc.speakers[i].displayName = clean
-                if markAsSelf { doc.speakers[i].isYou = true }
+                if markAsSelf {
+                    doc.speakers[i].isYou = true
+                } else if doc.isAmbient || (mine != nil && speakerId != "YOU"),
+                          SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine) {
+                    // Somebody else was taken for you. (A call's microphone channel stays you:
+                    // naming it is how you name yourself there.)
+                    doc.speakers[i].isYou = false
+                }
             }
             for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
                 doc.segments[i].speakerLabel = clean
@@ -2167,6 +2186,23 @@ enum MeetingStore {
         return repaired
     }
 
+    /// The names the user gave, by speaker. Each speaker's own latest decision counts: a rename
+    /// sets the name, "unknown" (or a placeholder) takes it away.
+    static func manualSpeakerNames(in dir: URL) -> [String: String] {
+        var names: [String: String] = [:]
+        for event in readManifest(in: dir) {
+            switch event {
+            case .speakerRenamed(let id, let name):
+                names[id] = MeetingSpeaker.isUnnamedLabel(name) ? nil : name
+            case .speakerMarkedUnknown(let id):
+                names[id] = nil
+            default:
+                break
+            }
+        }
+        return names
+    }
+
     /// Backfills `voiceprints.json` from speakers already manually labeled in saved meetings
     /// (recovering samples previously skipped due to the 512-d bug).
     @discardableResult
@@ -2182,9 +2218,13 @@ enum MeetingStore {
             else { continue }
             let savedEmbs = loadSpeakerEmbeddings(in: dir)
             let mixed = doc.mixedVoiceIDs
+            // Ambient names speakers by itself, and a wrong match must not become a Voice ID
+            // sample: only what the user said about this very speaker counts.
+            let manual = doc.isAmbient ? manualSpeakerNames(in: dir) : [:]
             for spk in doc.speakers where !mixed.contains(spk.id) {
                 if doc.activeSuggestion(for: spk.id) != nil { continue }
                 let label = doc.resolvedLabel(for: spk.id).trimmingCharacters(in: .whitespacesAndNewlines)
+                if doc.isAmbient, manual[spk.id]?.caseInsensitiveCompare(label) != .orderedSame { continue }
                 guard !label.isEmpty, label.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(label) else { continue }
                 guard let raw = spk.embedding ?? savedEmbs[spk.id], !raw.isEmpty else { continue }
                 let unit = SpeakerVoiceprintStore.normalize(raw)
@@ -2273,14 +2313,17 @@ enum MeetingStore {
                 embeddings: guessable,
                 against: enrolled,
                 sensitivity: sensitivity,
-                allowDuplicateUnsureSuggestions: isAmbientLike
+                allowDuplicateUnsureSuggestions: isAmbientLike,
+                ambientSelfEvidence: doc.isAmbient
+                    ? AmbientSelfEvidence.bySpeaker(in: doc.segments, log: doc.ambientPresence) : nil
             )
 
             let beforeRenames = doc.speakerRenames
             let beforeSuggestions = doc.speakerSuggestions ?? [:]
             var renames = doc.speakerRenames
             var suggestions = beforeSuggestions
-            let originals = Dictionary(doc.speakers.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
+            var before = doc
+            let originals = Dictionary(uniqueKeysWithValues: guessable.keys.map { ($0, doc.placeholderLabel(for: $0)) })
 
             let confidentIds = MeetingTranscriptDocument.applyMatches(
                 matches,
@@ -2294,6 +2337,16 @@ enum MeetingStore {
 
             doc.speakerRenames = renames
             doc.speakerSuggestions = suggestions.isEmpty ? nil : suggestions
+            // A guess that was taken back leaves no trace of the name: `Speaker N` returns.
+            var placeholders: [String: String] = [:]
+            for sid in guessable.keys.sorted() where beforeRenames[sid] != nil && renames[sid] == nil {
+                let placeholder = before.placeholderLabel(for: sid)
+                placeholders[sid] = placeholder
+                before.speakerRenames[sid] = nil
+                for i in before.speakers.indices where before.speakers[i].id == sid {
+                    before.speakers[i].displayName = placeholder
+                }
+            }
             for i in doc.speakers.indices {
                 let sid = doc.speakers[i].id
                 if let newName = renames[sid] {
@@ -2301,16 +2354,16 @@ enum MeetingStore {
                     if confidentIds.contains(sid), selfNames.contains(newName.lowercased()) {
                         doc.speakers[i].isYou = true
                     }
-                } else if beforeRenames[sid] != nil {
-                    doc.speakers[i].displayName = doc.resolvedLabel(for: sid)
+                } else if let placeholder = placeholders[sid] {
+                    doc.speakers[i].displayName = placeholder
                 }
             }
             for i in doc.segments.indices {
                 let sid = doc.segments[i].speakerId
                 if let newName = renames[sid] {
                     doc.segments[i].speakerLabel = newName
-                } else if beforeRenames[sid] != nil {
-                    doc.segments[i].speakerLabel = doc.resolvedLabel(for: sid)
+                } else if let placeholder = placeholders[sid], !doc.segments[i].isPeerMuted {
+                    doc.segments[i].speakerLabel = placeholder
                 }
             }
 
@@ -2400,7 +2453,9 @@ enum MeetingStore {
                 }
             }
             if changed {
-                for spkId in matchedSpeakerIds {
+                // Renaming a profile doesn't confirm the speakers Ambient matched to it.
+                let manual = doc.isAmbient ? manualSpeakerNames(in: dir) : nil
+                for spkId in matchedSpeakerIds where manual == nil || manual?[spkId] != nil {
                     try? appendManifestEvent(.speakerRenamed(speakerId: spkId, displayName: newClean), in: dir)
                 }
                 try? saveTranscript(doc, in: dir)
@@ -2986,6 +3041,7 @@ extension MeetingTranscriptDocument {
         speakerMatchDecisions = decisions
         for i in speakers.indices where speakers[i].id == speakerId {
             speakers[i].displayName = placeholder
+            speakers[i].isYou = false
         }
         for i in segments.indices where segments[i].speakerId == speakerId {
             segments[i].speakerLabel = placeholder
@@ -3209,7 +3265,7 @@ enum SpeakerVoiceprintStore {
         guard let dim = samples.first?.embedding.count, dim > 0 else { return [] }
         var sum = [Float](repeating: 0, count: dim)
         var count = 0
-        for s in samples where s.embedding.count == dim {
+        for s in samples where s.embedding.count == dim && s.embedding.allSatisfy(\.isFinite) {
             for i in 0..<dim { sum[i] += s.embedding[i] }
             count += 1
         }
@@ -3280,21 +3336,30 @@ enum SpeakerVoiceprintStore {
         raw.count == weSpeakerDimension * 2 ? Array(raw.prefix(weSpeakerDimension)) : raw
     }
 
+    /// Empty when there is no usable direction. One NaN or infinite value spoils the whole vector:
+    /// dropping it would turn `[1, NaN]` into a perfect match for `[1, 0]`.
     static func normalize(_ v: [Float]) -> [Float] {
         let clean = sanitizeWeSpeaker(v)
-        guard !clean.isEmpty else { return [] }
+        guard !clean.isEmpty, clean.allSatisfy(\.isFinite) else { return [] }
         var sumSq: Float = 0
-        for x in clean where x.isFinite { sumSq += x * x }
+        for x in clean { sumSq += x * x }
         let norm = sqrt(sumSq)
-        guard norm > 1e-6 else { return [] }
-        return clean.map { $0.isFinite ? $0 / norm : 0 }
+        guard norm > 1e-6, norm.isFinite else { return [] }
+        return clean.map { $0 / norm }
+    }
+
+    /// `normalize`, or nil when there is no usable voice.
+    static func unit(_ v: [Float]?) -> [Float]? {
+        guard let v else { return nil }
+        let unit = normalize(v)
+        return unit.isEmpty ? nil : unit
     }
 
     static func cosine(_ a: [Float], _ b: [Float]) -> Float {
         guard a.count == b.count, !a.isEmpty else { return -1 }
         var dot: Float = 0
         for i in 0..<a.count { dot += a[i] * b[i] }
-        return dot
+        return dot.isFinite ? dot : -1
     }
 
     // MARK: Sample hygiene
@@ -3307,7 +3372,8 @@ enum SpeakerVoiceprintStore {
     static let outlierPruneCosine: Float = 0.45
 
     /// Why `unit` should not join `profile`, or nil when it is fine. Only profiles that already
-    /// have `>= 2` samples are guarded (a 1-sample centroid is too thin to judge against).
+    /// have `>= 2` samples are guarded (a 1-sample centroid is too thin to judge against). The
+    /// reason is logged, so it names nobody.
     static func outlierRejectionReason(_ unit: [Float], profile: Entry, among entries: [Entry]) -> String? {
         guard profile.samples.count >= 2, profile.centroid.count == unit.count else { return nil }
         let own = cosine(unit, profile.centroid)
@@ -3320,7 +3386,7 @@ enum SpeakerVoiceprintStore {
         {
             let s = cosine(unit, other.centroid)
             if s > own {
-                return String(format: "closer to %@ (%.2f > %.2f)", other.name, s, own)
+                return String(format: "closer to another profile (%.2f > %.2f)", s, own)
             }
         }
         return nil
@@ -3475,7 +3541,7 @@ enum SpeakerVoiceprintStore {
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
             guard acceptsEmbedding(unit, into: entries[idx]) else {
-                Log.info("voiceprints: skipped a \(unit.count)-d sample for \(clean) (profile uses \(embeddingDimension(of: entries[idx]) ?? 0)-d)")
+                Log.info("voiceprints: skipped a \(unit.count)-d sample (profile uses \(embeddingDimension(of: entries[idx]) ?? 0)-d)")
                 return entries
             }
             var samples = entries[idx].samples
@@ -3488,7 +3554,7 @@ enum SpeakerVoiceprintStore {
                 reference.centroid = recomputeCentroid(from: reference.samples)
             }
             if let reason = outlierRejectionReason(unit, profile: reference, among: entries) {
-                Log.info("voiceprints: rejected an outlier sample for \(clean) (\(reason))")
+                Log.info("voiceprints: rejected an outlier sample (\(reason))")
                 return entries
             }
             if let dupIdx {
@@ -3560,7 +3626,7 @@ enum SpeakerVoiceprintStore {
             reference.samples = samples
             reference.centroid = recomputeCentroid(from: samples)
             if let reason = outlierRejectionReason(unit, profile: reference, among: entries) {
-                Log.info("voiceprints: rejected an outlier turn sample for \(clean) (\(reason))")
+                Log.info("voiceprints: rejected an outlier turn sample (\(reason))")
                 continue
             }
             var sample = VoiceSample(
@@ -3698,6 +3764,13 @@ enum SpeakerVoiceprintStore {
     /// This Mac's own user, if they enrolled a Voice ID.
     static func selfEntry(in entries: [Entry]) -> Entry? {
         entries.first { $0.isSelfProfile }
+    }
+
+    /// Whether a name typed without "That's me" is another person's: anything but your own
+    /// Voice ID's name, or "You".
+    static func isSomebodyElse(_ name: String, than mine: Entry?) -> Bool {
+        if ["you", "me"].contains(name.lowercased()) { return false }
+        return mine?.name.caseInsensitiveCompare(name) != .orderedSame
     }
 
     /// Marks an existing profile (creating it if needed) as this Mac's own user ("Your Voice ID").
@@ -3904,10 +3977,14 @@ enum SpeakerVoiceprintStore {
     }
 
     /// Every enrolled profile scored against one unit-length embedding (`profileScore`), best first.
-    static func rankedScores(for unit: [Float], against entries: [Entry]) -> [(name: String, score: Float)] {
+    /// `anchorSelf` scores this Mac's own user by `AmbientSelfPolicy.anchoredScore` instead.
+    static func rankedScores(
+        for unit: [Float], against entries: [Entry], anchorSelf: Bool = false
+    ) -> [(name: String, score: Float)] {
         var scored: [(name: String, score: Float)] = []
         for entry in entries where entry.hasVoiceprint {
-            let best = profileScore(unit, entry)
+            let best = anchorSelf && entry.isSelfProfile
+                ? AmbientSelfPolicy.anchoredScore(unit, entry) : profileScore(unit, entry)
             if best > -1 { scored.append((entry.name, best)) }
         }
         return scored.sorted {
@@ -3929,6 +4006,13 @@ enum SpeakerVoiceprintStore {
         var claimedDuplicates: [String: String] = [:]
 
         var isEmpty: Bool { confident.isEmpty && unsure.isEmpty }
+
+        /// What a log line may say about these matches: how many, never who.
+        var logSummary: String? {
+            guard !isEmpty else { return nil }
+            let likely = unsure.values.filter { $0.confidencePercent >= 72 }.count
+            return "confirmed=\(confident.count) likely=\(likely) possible=\(unsure.count - likely)"
+        }
     }
 
     /// Lead over the runner-up a match needs before it counts as confident.
@@ -3942,32 +4026,65 @@ enum SpeakerVoiceprintStore {
     /// - Below the band: no entry (the speaker stays `Speaker N`).
     /// A name goes to one speaker only: confident matches claim names first, then unsure ones by
     /// score; an unsure speaker whose best name is taken falls back to a plausible runner-up.
+    /// - `ambientSelfEvidence` (Ambient only): what is known of each speaker's audio. This Mac's
+    ///   own user is then matched by `AmbientSelfPolicy`; everybody else by the rules above.
     static func matchDetailed(
         embeddings: [String: [Float]],
         against entries: [Entry],
         sensitivity: SpeakerMatchSensitivity = .balanced,
         minMargin: Float = confidentMargin,
         allowDuplicateUnsureSuggestions: Bool = false,
-        claimedNames: Set<String> = []
+        claimedNames: Set<String> = [],
+        ambientSelfEvidence: [String: AmbientSelfEvidence]? = nil
     ) -> DetailedMatch {
         let claimed = Set(claimedNames.map { $0.lowercased() })
         guard !embeddings.isEmpty, !entries.isEmpty else { return DetailedMatch() }
         let confidentCosine = sensitivity.confidentCosine
         let floor = sensitivity.unsureFloorCosine
+        let selfName = ambientSelfEvidence == nil ? nil : selfEntry(in: entries)?.name
 
         struct Candidate {
             let speakerId: String
             let best: (name: String, score: Float)
             let second: (name: String, score: Float)?
         }
+        /// A `?` on your own name is only for speech heard while somebody was at the Mac.
+        func mayGuessSelf(_ id: String) -> Bool { ambientSelfEvidence?[id]?.presence == .attended }
+        func mayGuess(_ c: Candidate) -> Bool { c.best.name != selfName || mayGuessSelf(c.speakerId) }
         var confident: [Candidate] = []
         var unsure: [Candidate] = []
         for spkId in embeddings.keys.sorted() {
             let unit = normalize(embeddings[spkId] ?? [])
             guard !unit.isEmpty else { continue }
-            let scored = rankedScores(for: unit, against: entries)
+            let scored = rankedScores(for: unit, against: entries, anchorSelf: selfName != nil)
             guard let best = scored.first, best.score >= floor else { continue }
             let second = scored.count > 1 ? scored[1] : nil
+            if let selfName {
+                func selfTier(_ score: Float) -> AmbientSelfPolicy.Tier {
+                    guard let evidence = ambientSelfEvidence?[spkId] else { return .none }
+                    return AmbientSelfPolicy.tier(
+                        score: score, hasRival: second != nil, sensitivity: sensitivity, evidence: evidence)
+                }
+                if best.name == selfName {
+                    let clear = best.score - (second?.score ?? -1) >= minMargin
+                    switch selfTier(best.score) {
+                    case .confident where clear:
+                        confident.append(Candidate(speakerId: spkId, best: best, second: second))
+                    case .confident where mayGuessSelf(spkId), .unsure:
+                        unsure.append(Candidate(speakerId: spkId, best: best, second: second))
+                    default:
+                        break
+                    }
+                    continue
+                }
+                if let rival = second, rival.name == selfName, selfTier(rival.score) == .none || !mayGuessSelf(spkId) {
+                    // Too weak to name you, even as the runner-up, but still a rival to the best match.
+                    let clear = best.score >= confidentCosine && best.score - rival.score >= minMargin
+                    let candidate = Candidate(speakerId: spkId, best: best, second: nil)
+                    if clear { confident.append(candidate) } else { unsure.append(candidate) }
+                    continue
+                }
+            }
             let candidate = Candidate(speakerId: spkId, best: best, second: second)
             if best.score >= confidentCosine, best.score - (second?.score ?? -1) >= minMargin {
                 confident.append(candidate)
@@ -3985,14 +4102,14 @@ enum SpeakerVoiceprintStore {
             if claimed.contains(c.best.name.lowercased()) {
                 // Already confirmed on another speaker: never mint a second independent copy.
                 result.claimedDuplicates[c.speakerId] = c.best.name
-                if allowDuplicateUnsureSuggestions {
+                if allowDuplicateUnsureSuggestions, mayGuess(c) {
                     result.unsure[c.speakerId] = SpeakerMatchSuggestion(
                         assumedName: c.best.name,
                         confidencePercent: SpeakerMatchSuggestion.percent(forCosine: c.best.score))
                 }
             } else if usedNames.insert(c.best.name.lowercased()).inserted {
                 result.confident[c.speakerId] = c.best.name
-            } else if allowDuplicateUnsureSuggestions {
+            } else if allowDuplicateUnsureSuggestions, mayGuess(c) {
                 result.unsure[c.speakerId] = SpeakerMatchSuggestion(
                     assumedName: c.best.name,
                     confidencePercent: SpeakerMatchSuggestion.percent(forCosine: c.best.score))

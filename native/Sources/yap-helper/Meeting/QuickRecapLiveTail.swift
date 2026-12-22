@@ -58,7 +58,7 @@ enum QuickRecapLiveTail {
     static let minimumPieceSeconds: Double = 2
     static let silenceRMS: Float = 0.003
     static let liveLabel = "Live"
-    static let youLabel = "You"
+    static let roomLabel = "Room"
     static let otherLabel = "Other"
 
     /// How far back to ask Ambient for audio: the window plus two pieces. The piece cut short
@@ -390,10 +390,11 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
                 turns.append(contentsOf: other)
                 continue
             }
-            // With far-end speech on the system channel, the microphone is the listener.
+            // The microphone hears whoever is in the room. Nothing has compared voices yet, so
+            // nobody is called you, even while the far end is talking.
             let mine = QuickRecapLiveTail.turns(
                 from: result, piece: piece,
-                speakerLabel: other.isEmpty ? QuickRecapLiveTail.liveLabel : QuickRecapLiveTail.youLabel)
+                speakerLabel: other.isEmpty ? QuickRecapLiveTail.liveLabel : QuickRecapLiveTail.roomLabel)
             // Speakers bleeding into the microphone would repeat the far end word for word.
             turns.append(contentsOf: QuickRecapCollector.deduplicateAmbient(mine, against: other))
             turns.append(contentsOf: other)

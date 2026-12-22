@@ -519,7 +519,7 @@ final class CollabChannelRoomLink: CollabRoomLink, @unchecked Sendable {
             queuedBytes = queue.reduce(0) { $0 + $1.1.count }
             if queuedBytes + payload.count > Self.maxQueuedBytes {
                 lock.unlock()
-                Log.info("collab room: link to \(remote.displayName) congested; closing for backfill")
+                Log.info("collab room: a link is congested; closing for backfill")
                 close()
                 return
             }

@@ -5871,7 +5871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if added > 0 {
                 let secondPass = MeetingStore.retroactivelyMatchSavedSessions(
                     sensitivity: sensitivity, excludingSessionId: sessionId)
-                Log.info("voiceprints: harvested \(added) turn clip(s) for \(speakerName); retroactively updated \(secondPass.updatedSessions) session(s)")
+                Log.info("voiceprints: harvested \(added) turn clip(s); retroactively updated \(secondPass.updatedSessions) session(s)")
                 await MainActor.run { [weak self] in
                     self?.store?.meetingsRevision &+= 1
                     self?.store?.reloadMeetings()

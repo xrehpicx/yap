@@ -2796,6 +2796,9 @@ enum MeetingFinalizer {
         var enableBoundedSlicing: Bool = true
         /// Run LocalVQE over the audio before diarization and ASR (only when the model is on disk).
         var denoiseBeforeTranscribe: Bool = false
+        /// Ambient: the microphone of a two-channel recording hears whoever is in the room, so its
+        /// voices are told apart like any other instead of all being "You".
+        var micIsRoom: Bool = false
         /// Silence stretches where only music or singing is playing before diarization and ASR.
         var suppressMusic: Bool = false
         /// Turn down key clicks nobody is talking near before diarization and ASR.
@@ -3297,7 +3300,9 @@ enum MeetingFinalizer {
                     // M2: Stream completed local turns into the finalizing view immediately.
                     if !emittedBatchWords.isEmpty {
                         let segs = MeetingFinalizeProgressProtocol.makePartialSegments(
-                            from: emittedBatchWords, speakerId: "YOU", speakerLabel: "You", channel: .mic)
+                            from: emittedBatchWords,
+                            speakerId: options.micIsRoom ? AmbientSelfPolicy.localMicSpeakerId : "YOU",
+                            speakerLabel: options.micIsRoom ? "Speaker" : "You", channel: .mic)
                         if let line = MeetingFinalizeProgressProtocol.encodePartialSegments(segs) {
                             progress?(line)
                         }
@@ -3307,6 +3312,17 @@ enum MeetingFinalizer {
             }
         }
 
+        var speakerEmbeddings = diarization.speakerEmbeddings
+        var diarizationSec = diarization.processingSeconds
+        if options.micIsRoom, !micWords.isEmpty {
+            let room = await identifyRoomVoices(
+                words: micWords, mic: micSamples, regions: gate.localSpeechRegions,
+                micMapper: micMapper, options: options)
+            micWords = room.words
+            speakerEmbeddings.merge(room.embeddings) { _, new in new }
+            diarizationSec += room.seconds
+        }
+
         let attrStart = Date()
         let fusedWords = MeetingSpeakerAttribution.fuseDualChannel(
             micWords: micWords,
@@ -3314,8 +3330,8 @@ enum MeetingFinalizer {
                 remoteAttributed, matrix: diarization.matrix, audio: sysSamples, config: options.attributionConfig))
         let (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
             from: fusedWords,
-            speakerEmbeddings: diarization.speakerEmbeddings,
-            youSpeakerId: "YOU",
+            speakerEmbeddings: speakerEmbeddings,
+            youSpeakerId: options.micIsRoom ? nil : "YOU",
             config: options.attributionConfig)
         let attrSec = Date().timeIntervalSince(attrStart)
 
@@ -3324,7 +3340,7 @@ enum MeetingFinalizer {
         metrics.durationSeconds = duration
         metrics.processingSeconds = totalSec
         metrics.asrSeconds = remoteASRSec + micASRSec
-        metrics.diarizationSeconds = diarization.processingSeconds
+        metrics.diarizationSeconds = diarizationSec
         metrics.attributionSeconds = attrSec
         metrics.rtfx = totalSec > 0 ? duration / totalSec : 0
         metrics.peakMemoryMB = ProcessMemory.peakPhysicalFootprintMB()
@@ -3352,6 +3368,69 @@ enum MeetingFinalizer {
             segments: segments,
             metrics: metrics
         )
+    }
+
+    /// Tells apart the voices on the microphone channel. Only the regions the bleed gate kept are
+    /// heard, so the Mac's own playback never becomes a person in the room. `seconds` is how long
+    /// the extra diarization took, whether or not it worked.
+    static func identifyRoomVoices(
+        words: [MeetingWord], mic: [Float], regions: [MeetingBleedGate.Region],
+        micMapper: MeetingTimelineMapper, options: Options,
+        diarize: ([Float], Options) async throws -> MeetingDiarizationOutput = { audio, options in
+            try await MeetingDiarizerRunner.run(
+                engine: options.diarizerEngine, audio: audio, computeUnits: options.computeUnits)
+        }
+    ) async -> (words: [MeetingWord], embeddings: [String: [Float]], seconds: Double) {
+        var room = [Float](repeating: 0, count: mic.count)
+        for region in regions {
+            let lo = max(0, Int(region.startSeconds * 16_000.0))
+            let hi = min(mic.count, Int(region.endSeconds * 16_000.0))
+            if hi > lo { room.replaceSubrange(lo..<hi, with: mic[lo..<hi]) }
+        }
+        var output: MeetingDiarizationOutput?
+        let start = Date()
+        do {
+            output = try await diarize(room, options)
+        } catch {
+            Log.info("ambient: could not tell the room's voices apart: \(error.localizedDescription)")
+        }
+        let seconds = output?.processingSeconds ?? Date().timeIntervalSince(start)
+        let told = attributeRoomVoices(
+            words: words, matrix: output?.matrix, embeddings: output?.speakerEmbeddings ?? [:],
+            micMapper: micMapper, config: options.attributionConfig)
+        return (told.words, told.embeddings, seconds)
+    }
+
+    /// Puts each microphone word on a diarized voice under a `MIC_NN` id, apart from the
+    /// `SPEAKER_NN` ids of the system channel. Without a usable diarization they are one voice.
+    static func attributeRoomVoices(
+        words: [MeetingWord], matrix: SpeakerProbabilityMatrix?, embeddings: [String: [Float]],
+        micMapper: MeetingTimelineMapper = MeetingTimelineMapper(anchors: []),
+        config: MeetingSpeakerAttribution.Config = .default
+    ) -> (words: [MeetingWord], embeddings: [String: [Float]]) {
+        var out = words
+        guard let matrix, matrix.numSpeakers > 0, matrix.numFrames > 0 else {
+            for i in out.indices { out[i].speakerId = AmbientSelfPolicy.localMicSpeakerId }
+            return (out, [:])
+        }
+        // Words are on the session clock, the diarization on the microphone's own.
+        let onMicClock = words.map { word -> MeetingWord in
+            var copy = word
+            copy.start = Double(micMapper.sampleIndex(forSessionSeconds: word.start)) / 16_000.0
+            copy.end = Double(micMapper.sampleIndex(forSessionSeconds: word.end)) / 16_000.0
+            return copy
+        }
+        let attributed = MeetingSpeakerAttribution.attribute(words: onMicClock, matrix: matrix, config: config)
+        let ids = Dictionary(uniqueKeysWithValues: matrix.speakerIDs.enumerated().map {
+            ($0.element, String(format: "MIC_%02d", $0.offset))
+        })
+        for i in out.indices {
+            out[i].speakerId = ids[attributed[i].speakerId] ?? AmbientSelfPolicy.localMicSpeakerId
+            out[i].isOverlap = attributed[i].isOverlap
+        }
+        var voices: [String: [Float]] = [:]
+        for (id, embedding) in embeddings { if let mic = ids[id] { voices[mic] = embedding } }
+        return (out, voices)
     }
 
     static func finalizeSession(
@@ -3471,6 +3550,7 @@ enum MeetingFinalizer {
 
         var resolvedOpts = options
         resolvedOpts.languageMode = languageMode
+        if priorDoc?.isAmbient == true { resolvedOpts.micIsRoom = true }
 
         // Collaborative multi-Mac rooms with readable raw WAV audio on disk take the multi-mic
         // fusion path; solo, plain dual-channel, and already-archived collab sessions (compacted
@@ -3544,6 +3624,8 @@ enum MeetingFinalizer {
                 status: .completed, captureMode: captureMode, languageMode: languageMode)
         }
 
+        if priorDoc?.isAmbient == true { AmbientSelfPolicy.resolveMicChannel(in: &doc) }
+
         doc.createdAt = createdAt
         if let endedAt { doc.endedAt = endedAt }
         doc.languageMode = languageMode
@@ -3553,6 +3635,7 @@ enum MeetingFinalizer {
         if let prior = priorDoc {
             doc.isPinned = prior.isPinned
             doc.isAmbient = prior.isAmbient
+            doc.ambientPresence = prior.ambientPresence
             doc.ambientClockVersion = prior.ambientClockVersion
             doc.audioStartOffsetSeconds = prior.audioStartOffsetSeconds
             if doc.collab == nil { doc.collab = prior.collab }
@@ -3564,7 +3647,22 @@ enum MeetingFinalizer {
             MeetingVocabularyCorrector.apply(to: &doc, context: vocabCtx)
         }
 
-        if isRediarization, let prior = priorDoc {
+        // Names the user gave in Ambient, under the new speaker ids they carried over to.
+        var carriedManualNames: [String: String] = [:]
+        if isRediarization, var prior = priorDoc {
+            let manual = speakerRenames
+            if prior.isAmbient {
+                // Names the user gave carry over. Ambient's own "you" is judged again.
+                let present = Set(prior.speakers.map(\.id))
+                for spk in prior.speakers where spk.isYou && manual[spk.id] == nil {
+                    // A speaker the user named may since have been folded into this one.
+                    let inherited = manual.contains { id, name in
+                        !present.contains(id)
+                            && prior.speakerRenames[spk.id]?.caseInsensitiveCompare(name) == .orderedSame
+                    }
+                    if !inherited { prior.speakerRenames[spk.id] = nil }
+                }
+            }
             // The prior transcript already carries every manifest rename / unknown decision (and
             // later edits), all keyed by the OLD speaker IDs: carry them over only where the new
             // speaker is provably the same person.
@@ -3582,6 +3680,13 @@ enum MeetingFinalizer {
                 newSpeakers: doc.speakers, newSegments: doc.segments, newEmbeddings: newEmbeddings,
                 idMap: idMap)
             unknownSpeakerIds = Set(priorUnknown.compactMap { idMap[$0] }).subtracting(speakerRenames.keys)
+            if prior.isAmbient {
+                for old in manual.keys {
+                    guard let new = idMap[old], let name = speakerRenames[new], name == prior.speakerRenames[old],
+                          manual[new] != name else { continue }
+                    carriedManualNames[new] = name
+                }
+            }
             Log.info("meeting re-diarization: carried \(speakerRenames.count)/\(prior.speakerRenames.count) speaker name(s) onto new speakers")
         }
 
@@ -3602,19 +3707,16 @@ enum MeetingFinalizer {
             let guessable = embBySpeaker.filter { speakerRenames[$0.key] == nil && !unknownSpeakerIds.contains($0.key) }
             let matches = SpeakerVoiceprintStore.matchDetailed(
                 embeddings: guessable, against: enrolled, sensitivity: resolvedOpts.speakerMatchSensitivity,
-                claimedNames: Set(speakerRenames.filter { presentIdsForMatch.contains($0.key) }.values))
+                claimedNames: Set(speakerRenames.filter { presentIdsForMatch.contains($0.key) }.values),
+                ambientSelfEvidence: doc.isAmbient
+                    ? AmbientSelfEvidence.bySpeaker(in: doc.segments, log: doc.ambientPresence) : nil)
             MeetingTranscriptDocument.applyMatches(
                 matches,
                 guessed: Set(guessable.keys),
                 originalLabels: Dictionary(doc.speakers.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a }),
                 renames: &speakerRenames,
                 suggestions: &suggestions)
-            for (spkId, name) in matches.confident {
-                Log.info("meeting voiceprint matched \(spkId) -> \(name)")
-            }
-            for (spkId, guess) in matches.unsure {
-                Log.info("meeting voiceprint assumed \(spkId) -> \(guess.assumedName)? (\(guess.confidencePercent)%)")
-            }
+            if let summary = matches.logSummary { Log.info("meeting voiceprints: \(summary)") }
         }
 
         let presentSpeakerIds = Set(doc.speakers.map(\.id))
@@ -3643,6 +3745,9 @@ enum MeetingFinalizer {
         // (CED-Tiny sound tagging, SenseVoice emotion tagging, and compact AAC archival) so the UI
         // renders the complete transcript with minimal TTFT.
         try MeetingStore.saveTranscript(doc, in: sessionDir)
+        for (id, name) in carriedManualNames.sorted(by: { $0.key < $1.key }) {
+            try? MeetingStore.appendManifestEvent(.speakerRenamed(speakerId: id, displayName: name), in: sessionDir)
+        }
         progress?(MeetingFinalizeProgressProtocol.transcriptReadyMarker)
 
         var enriched = false
@@ -3933,7 +4038,9 @@ extension MeetingFinalizer {
         let oldIds = Set(priorDoc.speakers.map(\.id)).union(priorDoc.segments.map(\.speakerId))
         if oldIds.contains("YOU") && newIds.contains("YOU") { map["YOU"] = "YOU" }
 
-        let olds = oldIds.subtracting(["YOU"]).sorted()
+        // Ambient no longer has a "YOU" channel: an old one the user named is matched like any voice.
+        let channelIds: Set<String> = priorDoc.isAmbient && !newIds.contains("YOU") ? [] : ["YOU"]
+        let olds = oldIds.subtracting(channelIds).sorted()
         let news = newIds.subtracting(["YOU"]).sorted()
         guard !olds.isEmpty, !news.isEmpty else { return map }
 

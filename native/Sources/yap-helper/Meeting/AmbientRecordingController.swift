@@ -288,6 +288,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var slice: SealedAudioSlice
         // A deferred job can outlive a session-scoped mute.
         var mutedWhenSealed = false
+        /// Nobody was at the Mac for at least part of this slice.
+        var unattended = false
         let isEpisodeStart: Bool
         /// Set by "Pin last 2m": the committed session is protected from LRU audio eviction.
         var pinOnCommit: Bool = false
@@ -324,6 +326,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         var holdsPreVaultTranscript = false
         /// The first slice's photos from a paired iPhone have been given this episode's session.
         var mediaBackfilled = false
+        let autoSelf = AmbientAutoSelfLedger()
     }
 
     /// One ambient episode (a conversation bounded by >= 4 min quiet, Mute, Sleep, or a meeting).
@@ -352,6 +355,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         /// Speakers the user marked as unknown while the episode is open: no name, never re-guessed.
         var unknownSpeakerIds: Set<String> = []
         var selfSpeakerIds: Set<String> = []
+        var presence = AmbientPresenceLog()
         /// Explicit Save / Unsave from the UI; nil = keep what's on disk.
         var pinnedOverride: Bool?
         var pinOnCommit = false
@@ -390,6 +394,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         let merges: [(drop: String, keep: String)]
         let sensitivity: SpeakerMatchSensitivity
         let encryptWithVault: Bool
+        let autoSelf: AmbientAutoSelfLedger
     }
 
     private struct PersistResult {
@@ -488,6 +493,10 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Test seam: replaces only the worker's transcription; the real stitch / commit / audio
     /// spool path still runs. Return nil to simulate a worker failure.
     var sliceTranscriberOverride: ((AmbientFinalizeWorker.Request, SealedAudioSlice) -> MeetingTranscriptDocument?)?
+    /// Test seam: whether somebody is at the Mac (defaults to the live system state).
+    var userPresenceProvider: (() -> AmbientUserPresence)?
+    /// workQueue: the last time the Mac was seen with nobody at it.
+    private var lastUnattendedAt: Date?
     /// Test seam: supplies the CAM++ `auxEmbeddings` handed to the stitcher for a slice.
     var auxEmbeddingsOverride: ((SealedAudioSlice, MeetingTranscriptDocument) -> [String: [Float]])?
     /// Test seam: observes worker terminations with a reason (`drained`, `quit`, `forget`, …).
@@ -910,8 +919,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         workQueue.async { [self] in
             let root = storage.meetingsRoot
             // Typed "hitesh" resolves to the enrolled "Hitesh" (one person, one casing).
+            let enrolled = SpeakerVoiceprintStore.load(root: root)
             let clean = typed.isEmpty ? typed : SpeakerVoiceprintStore.canonicalName(
-                for: typed, enrolled: SpeakerVoiceprintStore.load(root: root).map(\.name))
+                for: typed, enrolled: enrolled.map(\.name))
             guard !clean.isEmpty else {
                 DispatchQueue.main.async { completion?(nil) }
                 return
@@ -941,18 +951,25 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
             let embedding = ep.stitcher.canonical[speakerId]?.centroid
                 ?? MeetingStore.loadSpeakerEmbeddings(in: dir)[speakerId]
+            let mine = SpeakerVoiceprintStore.selfEntry(in: enrolled)
+            let somebodyElse = SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine)
             var target = speakerId
             if let other = ep.stitcher.canonical.keys.sorted().first(where: {
                 $0 != speakerId && resolved($0).caseInsensitiveCompare(clean) == .orderedSame
             }), ep.stitcher.mergeSpeaker(drop: speakerId, into: other) {
                 target = other
                 ep.speakerRenames.removeValue(forKey: speakerId)
-                if ep.selfSpeakerIds.remove(speakerId) != nil { ep.selfSpeakerIds.insert(other) }
+                // "Me" corrected to somebody else doesn't make that person you.
+                if ep.selfSpeakerIds.remove(speakerId) != nil, !somebodyElse { ep.selfSpeakerIds.insert(other) }
             }
             ep.speakerRenames[target] = clean
             ep.unknownSpeakerIds.remove(speakerId)
             ep.unknownSpeakerIds.remove(target)
-            if markAsSelf { ep.selfSpeakerIds.insert(target) }
+            if markAsSelf {
+                ep.selfSpeakerIds.insert(target)
+            } else if somebodyElse, mine != nil || target == speakerId {
+                ep.selfSpeakerIds.remove(target) // Corrected to somebody else.
+            }
 
             guard let plan = persistPlanLocked(ep) else {
                 DispatchQueue.main.async { completion?(nil) }
@@ -963,9 +980,12 @@ final class AmbientRecordingController: @unchecked Sendable {
             ioQueue.async { [self] in
                 var doc: MeetingTranscriptDocument? = nil
                 if io.materialized, FileManager.default.fileExists(atPath: dir.path) {
+                    // With the vault on, names go only into the sealed transcript.
                     if !plan.encryptWithVault {
-                        try? MeetingStore.appendManifestEvent(
-                            .speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
+                        for id in Set([speakerId, target]).sorted() {
+                            try? MeetingStore.appendManifestEvent(
+                                .speakerRenamed(speakerId: id, displayName: clean), in: dir)
+                        }
                     }
                     doc = persistMergedIO(plan, io: io).doc
                 }
@@ -1015,7 +1035,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         workQueue.async { [self] in
             let root = storage.meetingsRoot
             let cb = onEpisodeUpdated
-            guard let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
+            // Split-off turns live in the saved document, outside the live stitcher.
+            guard !speakerId.hasPrefix("UNKNOWN-"),
+                  let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
                 ioQueue.async {
                     let doc = MeetingStore.markSpeakerUnknown(
                         speakerId: speakerId, in: MeetingStore.sessionDirectory(id: sessionId, root: root))
@@ -2012,6 +2034,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard isEnabled, !privacyMuted, !pausedForManualMeeting, !isSleeping else { return }
         updateDemandGatedSystemTapLocked()
         evaluateResourceTierLocked()
+        notePresenceLocked()
         roomAwareness.unloadModelIfIdle()
 
         if stateMachine.state == .idle, activeEpisode != nil,
@@ -2468,6 +2491,19 @@ final class AmbientRecordingController: @unchecked Sendable {
         return false
     }
 
+    /// workQueue: samples whether somebody is at the Mac (housekeeping, and as each slice seals).
+    private func notePresenceLocked() {
+        let presence = userPresenceProvider?() ?? (hardwareEnabled ? AmbientUserPresence.current() : .active)
+        if presence.isUnattended { lastUnattendedAt = Date() }
+    }
+
+    /// workQueue: false when the Mac was seen unattended at any point in the last `seconds`.
+    private func wasAttendedLocked(lastSeconds seconds: Double) -> Bool {
+        notePresenceLocked()
+        guard let lastUnattendedAt else { return true }
+        return Date().timeIntervalSince(lastUnattendedAt) > max(0, seconds)
+    }
+
     private func handleSealedSliceLocked(_ slice: SealedAudioSlice, pinOnCommit: Bool = false) {
         if let idx = activeEpisodeIndex, idx != slice.episodeIndex {
             closeActiveEpisodeLocked()
@@ -2483,6 +2519,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             let hi = min(relEnd - relStart, span.end - relStart)
             return hi > lo ? [lo, hi] : nil
         }
+        let attended = wasAttendedLocked(lastSeconds: relEnd - relStart)
+        if !attended { ep.presence.unattended.append([relStart, relEnd]) }
         let sliceWallStart = slice.wallClockStart
             ?? (ep.createdAt.timeIntervalSince1970 + relStart)
         let job = PendingSliceJob(
@@ -2490,6 +2528,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             captureMode: tapCaptureStorage != nil ? .dualChannel : .singleMic,
             slice: slice,
             mutedWhenSealed: !mutedPeerRegistry.activeMutedPeers().isEmpty,
+            unattended: !attended,
             isEpisodeStart: ep.queuedEndSeconds == 0,
             pinOnCommit: pinOnCommit,
             excludedSpans: localSpans,
@@ -2706,6 +2745,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         case .failure(let reason):
             return preserveFailedSlice(job, reason: reason.message)
         }
+        AmbientSelfPolicy.resolveMicChannel(in: &sliceDoc)
 
         // Fast (~0.1–1 ms) deterministic spelling cleanup using user vocabulary, replacements,
         // learned edits, enrolled speaker names, and ephemeral in-RAM AX screen terms.
@@ -2840,6 +2880,70 @@ final class AmbientRecordingController: @unchecked Sendable {
         return ioQueue.sync { performCommitIO(plan, job: safeJob, transcriptionError: reason) }
     }
 
+    /// workQueue: the user gave these two speakers different names, so nothing may fold them together.
+    private func namedApart(_ a: String, _ b: String, in ep: EpisodeState) -> Bool {
+        guard let ra = ep.speakerRenames[a], let rb = ep.speakerRenames[b] else { return false }
+        return ra.caseInsensitiveCompare(rb) != .orderedSame
+    }
+
+    /// workQueue: moves what the user said about a speaker onto the one it was folded into. Runs
+    /// between merges too: the next merge has to see the name the last one brought along.
+    private func carryMergesLocked(_ ep: EpisodeState, from next: inout Int) {
+        while next < ep.stitcher.mergeLog.count {
+            let (drop, keep) = ep.stitcher.mergeLog[next]
+            next += 1
+            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
+                ep.speakerRenames[keep] = r
+            }
+            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+            // An "unknown" speaker folded into another one follows it unless that one is named.
+            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
+                ep.unknownSpeakerIds.insert(keep)
+            }
+        }
+    }
+
+    /// workQueue: `ids` as the last save knew them, followed through any merges since.
+    private func currentIds(_ ids: Set<String>, in ep: EpisodeState) -> Set<String> {
+        ep.stitcher.mergeLog.reduce(into: ids) { out, merge in
+            if out.remove(merge.drop) != nil { out.insert(merge.keep) }
+        }
+    }
+
+    /// workQueue: which speakers are you right now, whoever said so.
+    private func selfSpeakersLocked(_ ep: EpisodeState, profile: SpeakerVoiceprintStore.Entry?) -> Set<String> {
+        var ids = currentIds(ep.io.autoSelf.ids, in: ep).union(ep.selfSpeakerIds)
+        for (id, name) in ep.speakerRenames where !ep.selfSpeakerIds.contains(id) {
+            if let profile, profile.name.caseInsensitiveCompare(name) == .orderedSame {
+                ids.insert(id)
+            } else {
+                ids.remove(id)
+            }
+        }
+        return ids
+    }
+
+    /// workQueue: whether consolidation (after a slice, or as the episode closes) may fold two
+    /// speakers together. Names the user gave keep them apart, and nothing slips into you that
+    /// `AmbientSelfPolicy` would not have called you.
+    private func mayConsolidateLocked(
+        _ a: String, _ b: String, in ep: EpisodeState, profile: SpeakerVoiceprintStore.Entry?
+    ) -> Bool {
+        if namedApart(a, b, in: ep) { return false }
+        let mine = selfSpeakersLocked(ep, profile: profile)
+        let guesses = currentIds(ep.io.autoSelf.guesses, in: ep)
+        if mine.contains(a), mine.contains(b) { return true }
+        guard let me = [a, b].first(where: mine.contains) ?? [a, b].first(where: guesses.contains) else { return true }
+        let other = me == a ? b : a
+        if mine.contains(me), ep.unknownSpeakerIds.contains(other) || ep.speakerRenames[other] != nil {
+            return false // The user said who that is, and it isn't you.
+        }
+        return AmbientSelfPolicy.mayJoinYou(
+            voice: ep.stitcher.canonical[other]?.centroid, yours: ep.stitcher.canonical[me]?.centroid,
+            profile: profile,
+            evidence: AmbientSelfEvidence.bySpeaker(in: ep.stitcher.committedSegments, log: ep.presence)[other])
+    }
+
     /// workQueue: folds Voice ID duplicates into the speaker that already holds the name.
     private func applyVoiceIdMergesLocked(_ token: UUID, merges: [(drop: String, keep: String)]) -> PersistPlan? {
         guard !isForgotten(token), let ep = episodes[token] else { return nil }
@@ -2850,7 +2954,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func applyVoiceIdMergesLocked(to ep: EpisodeState, merges: [(drop: String, keep: String)]) -> PersistPlan? {
         guard !isForgotten(ep.token) else { return nil }
         var applied: [(drop: String, keep: String)] = []
-        for (drop, keep) in merges where ep.stitcher.mergeSpeaker(drop: drop, into: keep) {
+        for (drop, keep) in merges where !namedApart(drop, keep, in: ep) && ep.stitcher.mergeSpeaker(drop: drop, into: keep) {
             Log.info("ambient: Voice ID merged \(drop) into \(keep) (same enrolled voice)")
             applied.append((drop, keep))
             if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
@@ -2990,31 +3094,40 @@ final class AmbientRecordingController: @unchecked Sendable {
 
         // Zero-anchored episode clock: the stitcher, transcript and audio spool all agree.
         let mergesBefore = ep.stitcher.mergeLog.count
+        let sliceStart = job.slice.episodeRelativeStartSeconds
+        let farField = AmbientSelfPolicy.farFieldSpans(in: sliceDoc.segments, samples: job.slice.primarySamples)
+        ep.presence.farField += farField.map { [sliceStart + $0[0], sliceStart + $0[1]] }
+        let profile = SpeakerVoiceprintStore.selfEntry(in: resolveEnrolledVoiceprints())
+        // Nobody was at the Mac: each voice has to be you by itself before it joins you.
+        let sliceEvidence = !job.unattended ? [:] : AmbientSelfEvidence.bySpeaker(
+            in: sliceDoc.segments,
+            log: AmbientPresenceLog(
+                unattended: [[0, job.slice.episodeRelativeEndSeconds - sliceStart]], farField: farField))
         ep.stitcher.ingestSlice(
             sliceIndex: job.slice.index,
             sliceStartSeconds: job.slice.episodeRelativeStartSeconds,
             sliceEndSeconds: job.slice.episodeRelativeEndSeconds,
             overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
             doc: sliceDoc,
-            auxEmbeddings: auxEmbeddings
+            auxEmbeddings: auxEmbeddings,
+            guardedIds: job.unattended
+                ? selfSpeakersLocked(ep, profile: profile).union(currentIds(ep.io.autoSelf.guesses, in: ep)) : [],
+            mayJoinGuarded: { local, global in
+                AmbientSelfPolicy.mayJoinYou(
+                    voice: sliceDoc.speakers.first { $0.id == local }?.embedding,
+                    yours: ep.stitcher.canonical[global]?.centroid,
+                    profile: profile, evidence: sliceEvidence[local])
+            }
         )
         // Light post-commit consolidation heals early over-splits while the episode is open;
         // two speakers the user named differently are never folded together.
-        ep.stitcher.lightConsolidate { a, b in
-            guard let ra = ep.speakerRenames[a], let rb = ep.speakerRenames[b] else { return true }
-            return ra.caseInsensitiveCompare(rb) == .orderedSame
+        var carried = mergesBefore
+        ep.stitcher.lightConsolidate { [self] a, b in
+            carryMergesLocked(ep, from: &carried)
+            return mayConsolidateLocked(a, b, in: ep, profile: profile)
         }
+        carryMergesLocked(ep, from: &carried)
         let merges = Array(ep.stitcher.mergeLog[mergesBefore...])
-        for (drop, keep) in merges {
-            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
-                ep.speakerRenames[keep] = r
-            }
-            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
-            // An "unknown" speaker folded into another one follows it unless that one is named.
-            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
-                ep.unknownSpeakerIds.insert(keep)
-            }
-        }
         ep.durationSeconds = max(ep.durationSeconds, job.slice.episodeRelativeEndSeconds)
         if !(job.slice.secondaryMicSamples ?? []).isEmpty { ep.captureMode = .dualChannel }
         if !sliceDoc.metrics.asrEngine.isEmpty { ep.asrEngine = sliceDoc.metrics.asrEngine }
@@ -3224,6 +3337,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         doc.endedAt = iso.string(from: ep.createdAt.addingTimeInterval(doc.metrics.durationSeconds))
         doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
         doc.moodScanVersion = ep.moodScanVersion
+        doc.ambientPresence = ep.presence
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = ep.speakerRenames.filter { present.contains($0.key) }
         doc.speakerMatchDecisions = Dictionary(
@@ -3240,7 +3354,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         return PersistPlan(
             snapshot: snapshot, dir: dir, pinnedOverride: ep.pinnedOverride,
             pinOnCommit: ep.pinOnCommit, merges: merges, sensitivity: config.speakerMatchSensitivity,
-            encryptWithVault: encrypt)
+            encryptWithVault: encrypt, autoSelf: ep.io.autoSelf)
     }
 
     /// ioQueue: writes the snapshot while preserving what the user (or another writer) put on
@@ -3248,7 +3362,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Voiceprint matching only ever touches speakers the user has not named, confirmed or marked
     /// unknown: a clear match is labeled outright (a match to your own `isSelf` Voice ID marks
     /// the speaker as You), an unsure one shows the assumed name plus a `?` suggestion, and a
-    /// speaker still on a guess is re-scored on every commit as their voiceprint fills in.
+    /// speaker still on a guess is re-scored on every commit as their voiceprint fills in. You are
+    /// matched by `AmbientSelfPolicy`, and a voice Ambient itself called you is checked again on
+    /// every commit.
     ///
     /// With the vault on (or an episode it has already sealed) the transcript is sealed or it is
     /// not written: `sealFailure` then says why, and nothing readable of it is on disk.
@@ -3275,7 +3391,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         var renames = prior?.speakerRenames ?? [:]
         var suggestions = prior?.speakerSuggestions ?? [:]
         var unknown = Set((prior?.speakerMatchDecisions ?? [:]).filter { $0.value == .unknown }.keys)
+        var selfIds = Set(prior?.speakers.filter(\.isYou).map(\.id) ?? [])
         for (drop, keep) in plan.merges {
+            // You follow the name: onto the surviving speaker unless it has another one.
+            let wasSelf = selfIds.remove(drop) != nil
+            let wasAutoSelf = plan.autoSelf.remove(drop)
+            if wasSelf, renames[keep] == nil, renames[drop] != nil, suggestions[drop] == nil {
+                selfIds.insert(keep)
+                if wasAutoSelf { plan.autoSelf.insert(keep) }
+            }
             let droppedGuess = suggestions.removeValue(forKey: drop)
             if let r = renames.removeValue(forKey: drop), renames[keep] == nil {
                 renames[keep] = r
@@ -3294,7 +3418,6 @@ final class AmbientRecordingController: @unchecked Sendable {
             suggestions[k] = nil
             unknown.insert(k)
         }
-        var selfIds = Set(prior?.speakers.filter(\.isYou).map(\.id) ?? [])
         selfIds.formUnion(plan.snapshot.speakers.filter(\.isYou).map(\.id))
         selfIds.subtract(unknown)
 
@@ -3311,6 +3434,23 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         let speakingSeconds = Dictionary(
             doc.speakers.map { ($0.id, $0.totalSpeakingSeconds) }, uniquingKeysWith: { a, _ in a })
+        let evidence = AmbientSelfEvidence.bySpeaker(in: doc.segments, log: doc.ambientPresence)
+        let selfProfile = SpeakerVoiceprintStore.selfEntry(in: enrolled)
+        let markedSelf = Set(plan.snapshot.speakers.filter(\.isYou).map(\.id))
+        for (id, name) in plan.snapshot.speakerRenames
+        where !markedSelf.contains(id) && SpeakerVoiceprintStore.isSomebodyElse(name, than: selfProfile) {
+            selfIds.remove(id) // Corrected to somebody else.
+        }
+        for id in plan.autoSelf.ids {
+            if plan.snapshot.speakerRenames[id] != nil || markedSelf.contains(id) || unknown.contains(id) {
+                plan.autoSelf.remove(id) // The user decided.
+            } else if !AmbientSelfPolicy.retains(embs[id], profile: selfProfile, evidence: evidence[id]) {
+                Log.info("ambient: \(id) no longer sounds like your Voice ID")
+                plan.autoSelf.remove(id)
+                selfIds.remove(id)
+                renames[id] = nil
+            }
+        }
         // Guessable: no name yet, or a name that is itself still a guess.
         let guessable = embs.filter { id, _ in
             !unknown.contains(id) && (renames[id] == nil || suggestions[id] != nil)
@@ -3326,13 +3466,15 @@ final class AmbientRecordingController: @unchecked Sendable {
             let matches = SpeakerVoiceprintStore.matchDetailed(
                 embeddings: guessable, against: enrolled, sensitivity: plan.sensitivity,
                 allowDuplicateUnsureSuggestions: true,
-                claimedNames: Set(confirmedHolders.values))
+                claimedNames: Set(confirmedHolders.values),
+                ambientSelfEvidence: evidence)
             voiceIdMerges = Self.duplicateVoiceIdMerges(
                 claimedDuplicates: matches.claimedDuplicates,
                 confirmedHolders: confirmedHolders,
                 embeddings: allEmbs,
                 segments: doc.segments,
-                speakingSeconds: speakingSeconds)
+                speakingSeconds: speakingSeconds,
+                selfIds: selfIds)
             // A repeated `?` guess naming someone already confirmed here (`Raj ?` at 75–83 % while
             // `Raj` is confirmed) is that same person split in two.
             var holders = confirmedHolders
@@ -3348,7 +3490,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 embeddings: allEmbs,
                 segments: doc.segments,
                 speakingSeconds: speakingSeconds,
-                excluding: Set(voiceIdMerges.map(\.drop)))
+                excluding: Set(voiceIdMerges.map(\.drop)),
+                selfIds: selfIds)
             let confident = MeetingTranscriptDocument.applyMatches(
                 matches,
                 guessed: Set(guessable.keys),
@@ -3359,9 +3502,13 @@ final class AmbientRecordingController: @unchecked Sendable {
                 guard let name = renames[spkId] else { continue }
                 if enrolled.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.isSelf == true }) {
                     selfIds.insert(spkId)
+                    plan.autoSelf.insert(spkId)
                 }
             }
         }
+        plan.autoSelf.guesses = Set(suggestions.filter { _, guess in
+            selfProfile.map { guess.assumedName.caseInsensitiveCompare($0.name) == .orderedSame } ?? false
+        }.keys)
         // Two clusters both confirmed as You are one person (e.g. `SPEAKER_00` + `SPEAKER_32`).
         let alreadyDropped = Set(voiceIdMerges.map(\.drop))
         voiceIdMerges += AmbientSpeakerCleanup.duplicateSelfMerges(
@@ -3377,7 +3524,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             uniqueKeysWithValues: unknown.filter(present.contains).map { ($0, SpeakerMatchDecision.unknown) })
         for i in doc.speakers.indices {
             if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
-            if selfIds.contains(doc.speakers[i].id) { doc.speakers[i].isYou = true }
+            doc.speakers[i].isYou = selfIds.contains(doc.speakers[i].id)
         }
         for i in doc.segments.indices where !doc.segments[i].isPeerMuted {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
@@ -3390,6 +3537,11 @@ final class AmbientRecordingController: @unchecked Sendable {
                 return PersistResult(doc: doc, enrolled: enrolled, voiceIdMerges: [], sealFailure: failure)
             }
         } else {
+            // A name the user gave follows its speaker through a merge, and so does the record of it.
+            for keep in Set(plan.merges.map(\.keep)).sorted() {
+                guard let name = plan.snapshot.speakerRenames[keep] else { continue }
+                try? MeetingStore.appendManifestEvent(.speakerRenamed(speakerId: keep, displayName: name), in: dir)
+            }
             if (try? MeetingStore.saveTranscript(doc, in: dir)) != nil {
                 io.holdsPreVaultTranscript = true
                 io.lastEncryptedDoc = nil
@@ -3549,7 +3701,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         confirmedHolders: [String: String],
         embeddings: [String: [Float]],
         segments: [MeetingSegment],
-        speakingSeconds: [String: Double]
+        speakingSeconds: [String: Double],
+        selfIds: Set<String> = []
     ) -> [(drop: String, keep: String)] {
         var out: [(drop: String, keep: String)] = []
         var dropped: Set<String> = []
@@ -3565,7 +3718,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             if let a = embeddings[dupId], let b = embeddings[keep], a.count == b.count {
                 cos = SpeakerVoiceprintStore.cosine(SpeakerVoiceprintStore.normalize(a), SpeakerVoiceprintStore.normalize(b))
             }
-            let lowOverlap = ratio < voiceIdMergeMaxOverlapRatio
+            // Into you, two voices that can be compared must agree.
+            let lowOverlap = ratio < voiceIdMergeMaxOverlapRatio && (cos == nil || !selfIds.contains(keep))
             let sameVoice = (cos ?? -1) >= voiceIdMergeCosine && ratio < voiceIdMergeCosineMaxOverlapRatio
             guard lowOverlap || sameVoice else { continue }
             out.append((dupId, keep))
@@ -3883,21 +4037,20 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// carrying renames / You / unknown decisions onto the surviving speaker. Returns the merges.
     private func consolidateForCloseLocked(_ ep: EpisodeState) -> [(drop: String, keep: String)] {
         let before = ep.stitcher.mergeLog.count
-        ep.stitcher.retroactiveConsolidate()
+        let profile = SpeakerVoiceprintStore.selfEntry(in: resolveEnrolledVoiceprints())
+        var carried = before
+        func mayFold(_ a: String, _ b: String) -> Bool {
+            carryMergesLocked(ep, from: &carried)
+            return mayConsolidateLocked(a, b, in: ep, profile: profile)
+        }
+        ep.stitcher.retroactiveConsolidate(canMerge: mayFold)
+        carryMergesLocked(ep, from: &carried)
         // `< 4 s` embedding-less orphans fold into their unambiguous neighbor within 5 s.
         ep.stitcher.foldShortEmbeddinglessOrphans(
-            protectedIds: Set(ep.speakerRenames.keys).union(ep.unknownSpeakerIds).union(ep.selfSpeakerIds))
+            protectedIds: Set(ep.speakerRenames.keys).union(ep.unknownSpeakerIds).union(ep.selfSpeakerIds),
+            canFold: mayFold)
+        carryMergesLocked(ep, from: &carried)
         let merges = Array(ep.stitcher.mergeLog[before...])
-        for (drop, keep) in merges {
-            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
-                ep.speakerRenames[keep] = r
-            }
-            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
-            // An "unknown" speaker folded into another one follows it unless that one is named.
-            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
-                ep.unknownSpeakerIds.insert(keep)
-            }
-        }
         return merges
     }
 

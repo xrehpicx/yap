@@ -600,7 +600,8 @@ struct AmbientSpeakerRenamePopover: View {
                     ForEach(suggestions) { entry in
                         SuggestionRow(entry: entry) {
                             name = entry.name
-                            if entry.isSelfProfile { isMe = true }
+                            // Picking somebody else for a "Me" also unticks "That's me".
+                            if entry.isSelfProfile { isMe = true } else if selfProfile != nil { isMe = false }
                             commit()
                         }
                         .disabled(noneKept)

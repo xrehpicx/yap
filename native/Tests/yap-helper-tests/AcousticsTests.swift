@@ -1108,13 +1108,20 @@ final class OverlapAttributionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         for isTalkedOver in [true, false] {
             let loops = root.appendingPathComponent("loops-\(isTalkedOver).json")
+            // Only a Voice ID makes a voice in the room "you", so there is one, and enough speech to match it.
+            let meetings = root.appendingPathComponent("m-\(isTalkedOver)")
+            try FileManager.default.createDirectory(at: meetings, withIntermediateDirectories: true)
+            SpeakerVoiceprintStore.save(
+                [.init(name: "Raj", samples: [.init(label: "a", embedding: [1, 0])], isSelf: true)], root: meetings)
             let controller = AmbientRecordingController(
                 hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
                 storage: .init(
-                    meetingsRoot: root.appendingPathComponent("m-\(isTalkedOver)"),
+                    meetingsRoot: meetings,
                     cuesURL: root.appendingPathComponent("cues.json"), loopsURL: loops))
-            let said = words("I'll send the invoice to Priya.", from: 0.5, "YOU", overlapped: isTalkedOver ? [1, 2] : [])
-            let slice = you(doc([said]))
+            let said = words("I'll send the invoice to Priya.", from: 0.5, "A", overlapped: isTalkedOver ? [1, 2] : [])
+            let chat = words(Array(repeating: "and the weather was lovely", count: 7).joined(separator: " "), from: 4, "A")
+            var slice = doc([said, chat])
+            slice.speakers[0].embedding = [1, 0]
             controller.sliceTranscriberOverride = { _, _ in slice }
             var config = Config()
             config.ambientEnabled = true
@@ -1126,13 +1133,16 @@ final class OverlapAttributionTests: XCTestCase {
             config.meetingEmotionHeatmap = false
             config.meetingAudioRetentionDays = 0
             controller.applyConfig(config)
-            let samples = Synth.speech(seconds: 4, db: -26)
+            let samples = Synth.speech(seconds: 16, db: -26)
             controller.ingestSealedSliceForTesting(SealedAudioSlice(
-                index: 0, episodeIndex: 0, startSeconds: 100, endSeconds: 104, overlapPrefixSeconds: 0,
-                trigger: .silence, confirmedSpeechSeconds: 4, primarySamples: samples, secondaryMicSamples: nil,
+                index: 0, episodeIndex: 0, startSeconds: 100, endSeconds: 116, overlapPrefixSeconds: 0,
+                trigger: .silence, confirmedSpeechSeconds: 16, primarySamples: samples, secondaryMicSamples: nil,
                 episodeStartSeconds: 100, startSample: 0, endSample: Int64(samples.count), overlapPrefixSamples: 0))
             XCTAssertTrue(controller.waitUntilQuiescentForTesting(timeout: 60))
             XCTAssertEqual(AmbientOpenLoopStore.load(from: loops).count, isTalkedOver ? 0 : 1)
+            let saved = try FileManager.default.contentsOfDirectory(at: meetings, includingPropertiesForKeys: nil)
+                .compactMap { MeetingStore.loadTranscript(in: $0) }
+            XCTAssertEqual(saved.first?.speakers.map(\.isYou), [true], "it was you both times")
             controller.stop()
         }
     }

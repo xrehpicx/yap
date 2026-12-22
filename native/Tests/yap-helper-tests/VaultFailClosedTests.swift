@@ -210,6 +210,44 @@ final class VaultFailClosedTests: XCTestCase {
         assertNothingReadable()
     }
 
+    /// Giving two speakers one name merges them. The record of that names somebody, so it is sealed.
+    func testMergingNamedSpeakersWritesNoNameInTheOpen() throws {
+        let controller = makeController(FlakyBackend(fails: false))
+        controller.sliceTranscriberOverride = { _, slice in
+            MeetingTranscriptDocument(
+                id: "slice", title: "Slice", createdAt: "", captureMode: .singleMic,
+                speakers: [
+                    MeetingSpeaker(id: "A", displayName: "Speaker 1", embedding: [1, 0, 0]),
+                    MeetingSpeaker(id: "B", displayName: "Speaker 2", embedding: [0, 1, 0]),
+                ],
+                segments: [
+                    MeetingSegment(speakerId: "A", speakerLabel: "Speaker 1", start: 0.2, end: 1.4,
+                                   text: "\(Self.secret) part\(slice.index)", channel: .mic),
+                    MeetingSegment(speakerId: "B", speakerLabel: "Speaker 2", start: 1.6, end: 2.8,
+                                   text: "another answer about it", channel: .mic),
+                ])
+        }
+        speak(0, to: controller)
+        let id = try onlySession().lastPathComponent
+        for (speaker, left) in [("SPEAKER_00", 2), ("SPEAKER_01", 1)] {
+            let done = expectation(description: speaker)
+            controller.applySpeakerEdit(
+                sessionId: id, speakerId: speaker, name: "Asha xylophone", enrollVoiceprint: false
+            ) { doc in
+                XCTAssertEqual(doc?.speakers.count, left)
+                XCTAssertEqual(doc?.speakerRenames.values.sorted(), ["Asha xylophone"])
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 10)
+            XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+            assertNothingReadable()
+        }
+        speak(1, to: controller)
+        assertNothingReadable()
+        close(controller)
+        assertNothingReadable()
+    }
+
     func testAMomentSavedBeforeTheVaultWasOnSurvivesAFailedSeal() throws {
         let controller = makeController(FlakyBackend(fails: true), vault: false)
         speak(0, to: controller)

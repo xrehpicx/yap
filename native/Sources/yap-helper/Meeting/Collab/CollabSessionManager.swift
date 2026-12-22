@@ -1590,7 +1590,7 @@ final class CollabSessionManager: @unchecked Sendable {
             if let dir = session?.directory {
                 appendEvent(.pauseEvent(ev), dir: dir)
             }
-            Log.info("collab room: paused for everyone by \(actorName) at \(MeetingFormatting.clock(sec))")
+            Log.info("collab room: paused for everyone at \(MeetingFormatting.clock(sec))")
             if broadcast {
                 let msg = CollabRoomPauseState(
                     roomId: roster.roomId, isPaused: true, eventId: ev.id,
@@ -1618,7 +1618,7 @@ final class CollabSessionManager: @unchecked Sendable {
             if let dir = session?.directory {
                 appendEvent(.pauseEvent(ev), dir: dir)
             }
-            Log.info("collab room: resumed for everyone by \(actorName) at \(MeetingFormatting.clock(sec))")
+            Log.info("collab room: resumed for everyone at \(MeetingFormatting.clock(sec))")
             if broadcast {
                 let msg = CollabRoomPauseState(
                     roomId: roster.roomId, isPaused: false, eventId: ev.id,

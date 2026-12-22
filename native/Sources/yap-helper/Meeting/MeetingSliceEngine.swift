@@ -823,7 +823,7 @@ final class CrossSliceSpeakerStitcher {
             gid = String(format: "SPEAKER_%02d", nextSpeakerIndex)
             nextSpeakerIndex += 1
         }
-        let unit = embedding.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
+        let unit = SpeakerVoiceprintStore.unit(embedding)
         canonical[gid] = CanonicalSpeaker(
             globalId: gid,
             centroid: unit,
@@ -831,8 +831,8 @@ final class CrossSliceSpeakerStitcher {
             seenSlices: [sliceIndex],
             isYou: isYou
         )
-        if let aux, !aux.isEmpty {
-            canonical[gid]?.auxCentroid = SpeakerVoiceprintStore.normalize(aux)
+        if let aux = SpeakerVoiceprintStore.unit(aux) {
+            canonical[gid]?.auxCentroid = aux
             canonical[gid]?.auxSeconds = max(0.5, seconds)
         }
         return gid
@@ -865,8 +865,7 @@ final class CrossSliceSpeakerStitcher {
     private func updateCentroid(globalId: String, embedding: [Float]?, seconds: Double, sliceIndex: Int) {
         guard var cs = canonical[globalId] else { return }
         cs.seenSlices.insert(sliceIndex)
-        if let embedding, !embedding.isEmpty {
-            let u = SpeakerVoiceprintStore.normalize(embedding)
+        if let u = SpeakerVoiceprintStore.unit(embedding) {
             let w = max(0.5, seconds)
             if let existing = cs.centroid, existing.count == u.count {
                 var merged = [Float](repeating: 0, count: u.count)
@@ -887,6 +886,9 @@ final class CrossSliceSpeakerStitcher {
 
     /// Ingests one finalized slice `doc` starting at `sliceStartSeconds` on the master episode clock.
     /// Returns the `localSpeakerId -> globalSpeakerId` mapping applied to this slice.
+    /// `guardedIds` (you, in a slice heard while nobody was at the Mac) take in a voice, on any
+    /// tier, only at `AmbientSelfPolicy.unattendedStitchCosine` and when `mayJoinGuarded` agrees.
+    /// A voice that can't be compared never joins them.
     @discardableResult
     func ingestSlice(
         sliceIndex: Int,
@@ -894,11 +896,13 @@ final class CrossSliceSpeakerStitcher {
         sliceEndSeconds: Double,
         overlapPrefixSeconds: Double,
         doc: MeetingTranscriptDocument,
-        auxEmbeddings: [String: [Float]] = [:]
+        auxEmbeddings: [String: [Float]] = [:],
+        guardedIds: Set<String> = [],
+        mayJoinGuarded: ((_ localId: String, _ globalId: String) -> Bool)? = nil
     ) -> [String: String] {
         var localSpks: [String: (emb: [Float]?, sec: Double, isYou: Bool)] = [:]
         for spk in doc.speakers where !spk.id.hasPrefix(AmbientSliceScrubber.mutedSpeakerIdPrefix) {
-            let emb = spk.embedding.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
+            let emb = SpeakerVoiceprintStore.unit(spk.embedding)
             let isYou = spk.isYou || spk.id == "YOU"
             localSpks[spk.id] = (emb, max(0.5, spk.totalSpeakingSeconds), isYou)
         }
@@ -908,6 +912,14 @@ final class CrossSliceSpeakerStitcher {
 
         var localToGlobal: [String: String] = [:]
         var usedGlobals: Set<String> = []
+
+        func mayJoin(_ sid: String, _ gid: String) -> Bool {
+            guard guardedIds.contains(gid) else { return true }
+            guard let voice = localSpks[sid]?.emb, let theirs = canonical[gid]?.centroid,
+                  SpeakerVoiceprintStore.cosine(voice, theirs) >= AmbientSelfPolicy.unattendedStitchCosine
+            else { return false }
+            return mayJoinGuarded?(sid, gid) ?? true
+        }
 
         // 0. Dedicated dual-channel "YOU" lock.
         for (sid, info) in localSpks where info.isYou {
@@ -981,7 +993,7 @@ final class CrossSliceSpeakerStitcher {
                         guard coSec >= 1.5 else { continue }
                         let csid = currSids[r]
                         let pgid = prevGids[c]
-                        guard !usedGlobals.contains(pgid) else { continue }
+                        guard !usedGlobals.contains(pgid), mayJoin(csid, pgid) else { continue }
                         let cEmb = localSpks[csid]?.emb
                         let pEmb = canonical[pgid]?.centroid
                         let ws: Float? = (cEmb != nil && pEmb != nil) ? SpeakerVoiceprintStore.cosine(cEmb!, pEmb!) : nil
@@ -1050,8 +1062,8 @@ final class CrossSliceSpeakerStitcher {
                     localSeconds: localSpks[sid]?.sec ?? 0,
                     margin: runnerUp.map { score - $0 },
                     embedMergeThreshold: embedMergeThreshold)
-                guard score >= required else { continue }
                 let gid = availGlobal[c]
+                guard score >= required, mayJoin(sid, gid) else { continue }
                 localToGlobal[sid] = gid
                 usedGlobals.insert(gid)
                 updateCentroid(
@@ -1093,7 +1105,9 @@ final class CrossSliceSpeakerStitcher {
             }
             if let gid = Self.nearestFragmentNeighbor(
                 fragment: fragSegs.map { ($0.start, $0.end) },
-                neighbors: neighbors.filter { $0.gid != "YOU" && canonical[$0.gid]?.isYou != true })
+                neighbors: neighbors.filter {
+                    $0.gid != "YOU" && canonical[$0.gid]?.isYou != true && !guardedIds.contains($0.gid)
+                })
             {
                 localToGlobal[sid] = gid
                 updateCentroid(globalId: gid, embedding: nil, seconds: localSpks[sid]?.sec ?? 0.5, sliceIndex: sliceIndex)
@@ -2057,6 +2071,7 @@ enum AmbientFinalizeWorker {
         options.computeUnits = .cpuAndGPU
         options.archiveToCompactTier = false
         options.enableBoundedSlicing = false
+        options.micIsRoom = true
         // Keep Nemotron 3 / WeSpeaker / Parakeet loaded between slices (freed when we exit).
         MeetingWarmModelCache.shared.isEnabled = true
 
