@@ -227,6 +227,83 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         return player
     }
 
+    /// The audio queue, with the app's own claims, and what became of the session on it.
+    private final class AudioQueue: @unchecked Sendable {
+        let lane = YapEngineLane(label: "yap-meeting-audio-tests.lane")
+        // Only touched on the lane.
+        private var switchedOff = 0
+
+        func release(_ claim: YapAudioSessionClaims.Claim, _ work: @escaping () -> Void = {}) {
+            YapAudioSessionClaims.shared.release(claim, on: lane, isEngineRunning: { false }) {
+                work()
+                self.switchedOff += 1
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+
+        func timesSwitchedOff() async -> Int {
+            await lane.value { self.switchedOff }
+        }
+    }
+
+    func testPauseLeavesTheSessionToAClipThatHasClaimedItSince() async throws {
+        let queue = AudioQueue()
+        let player = try playing()
+        player.deactivateAudioSession = { queue.release($0) }
+        player.pause()
+        var count = await queue.timesSwitchedOff()
+        XCTAssertEqual(count, 1, "nobody else has it")
+
+        player.play()
+        XCTAssertTrue(player.isPlaying)
+        let clip = YapAudioSessionClaims.shared.claim()
+        player.pause()
+        count = await queue.timesSwitchedOff()
+        XCTAssertEqual(count, 1, "it is the clip's")
+        queue.release(clip)
+        count = await queue.timesSwitchedOff()
+        XCTAssertEqual(count, 2)
+    }
+
+    /// The camera's release is being carried out as Play is pressed. The main thread is not held
+    /// up, and the sound begins once it is over.
+    func testPlayDuringASwitchingOffBeginsOnceThatIsOver() async throws {
+        let kept = try keepAudio(seconds: 6)
+        let queue = AudioQueue()
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: try makeStore())
+        player.deactivateAudioSession = { queue.release($0) }
+        player.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 6)
+
+        for isPausedMeanwhile in [false, true] {
+            let isSwitchingOff = expectation(description: "past the check")
+            let goOn = DispatchSemaphore(value: 0)
+            queue.release(YapAudioSessionClaims.shared.claim()) {
+                isSwitchingOff.fulfill()
+                goOn.wait()
+            }
+            await fulfillment(of: [isSwitchingOff], timeout: 10)
+
+            player.seek(to: 1)
+            player.play()
+            XCTAssertTrue(player.isPlaying)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertTrue(player.isPlaying, "it waits")
+            XCTAssertEqual(player.position, 1, accuracy: 0.01)
+            if isPausedMeanwhile { player.pause() }
+            goOn.signal()
+            try await Task.sleep(for: .milliseconds(1_500))
+            XCTAssertEqual(player.isPlaying, !isPausedMeanwhile)
+            if isPausedMeanwhile {
+                XCTAssertEqual(player.position, 1, accuracy: 0.01)
+            } else {
+                XCTAssertGreaterThan(player.position, 1.2, "the audio is really being played")
+            }
+            player.stop()
+            _ = await queue.timesSwitchedOff()
+        }
+        XCTAssertFalse(YapMeetingPlayback.isUsingAudioSession)
+    }
+
     func testTheSensorIsOffInTheBackgroundAndOnAgainAfterwards() throws {
         let player = try playing()
         XCTAssertTrue(sensor.isEnabled)

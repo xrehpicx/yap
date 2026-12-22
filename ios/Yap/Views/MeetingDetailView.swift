@@ -266,6 +266,7 @@ struct MeetingDetailView: View {
             hasAudio = entry.session.map { YapMeetingAudioRecorder.stored(for: $0.id) != nil } ?? false
             // It plays through whatever audio session is there while Yap is listening.
             playback.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
+            playback.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
             offerHandoff(handoffID(entry))
         }
         .onChange(of: handoffID(entry)) { _, id in

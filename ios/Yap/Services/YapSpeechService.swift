@@ -792,6 +792,24 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         }
     }
 
+    /// The camera wants the audio session for a clip's sound. Switched on in turn with the
+    /// engine's own starts and stops and with `releaseSession`, and refused when the engine
+    /// is running by then. Waited for: called on the camera's queue.
+    func activateClipSession(_ claim: YapAudioSessionClaims.Claim, switchOn: () throws -> Void) throws {
+        try YapAudioSessionClaims.shared.activate(
+            claim, on: lane, isEngineRunning: { self.engine.isRunning }, switchOn: switchOn
+        )
+    }
+
+    /// The camera, or a meeting played back, is done with the audio session. Switched off in
+    /// turn with the engine's own starts, and left alone when one of them, or a later claim,
+    /// has it by then. Not waited for.
+    func releaseSession(_ claim: YapAudioSessionClaims.Claim) {
+        YapAudioSessionClaims.shared.release(claim, on: lane, isEngineRunning: { self.engine.isRunning }) {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
     /// iOS took the microphone: takes down whatever is there of the engine, and whatever
     /// a start that is under way or waiting on the queue brings up. Not waited for.
     func takeDownAfterLoss() {
@@ -1461,6 +1479,22 @@ final class YapSpeechService: NSObject, ObservableObject {
         engineStarts.engineStopped()
         isEngineHot = false
         engineHost.stop()
+    }
+
+    /// The camera's audio session for a clip's sound, switched on by `switchOn` on the audio
+    /// queue. Waits for its turn there, so it is called on the camera's queue and never on the
+    /// main thread.
+    nonisolated func activateClipAudioSession(
+        _ claim: YapAudioSessionClaims.Claim, switchOn: () throws -> Void
+    ) throws {
+        try engineHost.activateClipSession(claim, switchOn: switchOn)
+    }
+
+    /// The camera, or a meeting played back, is done with the audio session it had as `claim`,
+    /// or failed to switch on. It is switched off on the audio queue, unless the engine or a
+    /// later claim has it by the time its turn comes.
+    nonisolated func releaseAudioSession(_ claim: YapAudioSessionClaims.Claim) {
+        engineHost.releaseSession(claim)
     }
 
     private func releaseEngineIfIdle() {

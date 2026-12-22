@@ -203,6 +203,13 @@ public final class YapEngineLane: @unchecked Sendable {
         }
     }
 
+    /// Does `work` on the queue, behind everything that is on it by then, and waits for it.
+    /// That can take seconds: never called on the main thread, nor on the queue itself.
+    public func wait<Value>(_ work: () throws -> Value) rethrows -> Value {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        return try queue.sync(execute: work)
+    }
+
     /// Asks the queue something, behind everything that is on it by then.
     public func value<Value>(_ work: @escaping () -> Value) async -> Value {
         await withCheckedContinuation { continuation in
