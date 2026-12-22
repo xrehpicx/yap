@@ -122,10 +122,11 @@ final class AmbientIntelligenceTests: XCTestCase {
         ] {
             XCTAssertNil(AmbientOpenLoopStore.extractCommitmentClause(utterance), utterance)
         }
-        let clauses = AmbientOpenLoopStore.candidateClauses(from:
+        // "I'll order lunch" is small talk: no person, no date, nothing to deliver.
+        let promises = YapPromiseFilter.promises(in:
             "I should order coffee? I'll order lunch. I'll pay 12.50 tomorrow. I'll share the release link so we can review it.")
-        XCTAssertEqual(clauses.compactMap(AmbientOpenLoopStore.extractCommitmentClause),
-                       ["Order lunch", "Pay 12.50 tomorrow", "Share the release link"])
+        XCTAssertEqual(promises.map(\.text).compactMap(AmbientOpenLoopStore.extractCommitmentClause),
+                       ["Pay 12.50 tomorrow", "Share the release link"])
     }
 
     func testRoomMicrophoneDoesNotImplyOwnerAndNoArbitraryCounterparty() {
@@ -133,10 +134,10 @@ final class AmbientIntelligenceTests: XCTestCase {
         doc.captureMode = .singleMic
         doc.speakers.append(MeetingSpeaker(id: "S2", displayName: "Dana"))
         doc.segments = [MeetingSegment(id: "other", speakerId: "S2", speakerLabel: "Dana",
-            start: 5, end: 9, text: "I'll check the printer.", channel: .mic)]
+            start: 5, end: 9, text: "I'll check the printer this afternoon.", channel: .mic)]
         XCTAssertTrue(AmbientOpenLoopStore.extract(from: doc).isEmpty)
         let loops = AmbientOpenLoopStore.extract(from: doc, youAliases: ["Dana"])
-        XCTAssertEqual(loops.map(\.text), ["Check the printer"])
+        XCTAssertEqual(loops.map(\.text), ["Check the printer this afternoon"])
         doc.speakerMatchDecisions = ["S2": .unknown]
         XCTAssertTrue(AmbientOpenLoopStore.extract(from: doc, youAliases: ["Dana"]).isEmpty)
     }
@@ -169,7 +170,7 @@ final class AmbientIntelligenceTests: XCTestCase {
                 seg("t0", "S1", 100, "Morning. Did you see the weather?"),
                 seg("t1", "S1", 110, "The decoder run finished, the long clips are twelve percent faster."),
                 seg("t2", "S1", 118, "I put the numbers in a one-page summary."),
-                seg("t3", "YOU", 124, "Nice. I have to send this to my manager before Thursday."),
+                seg("t3", "YOU", 124, "Nice. I'll send this to my manager before Thursday."),
                 seg("t4", "S1", 130, "I'll export it as a PDF."),
                 seg("t5", "YOU", 136, "Perfect."),
             ])
@@ -189,7 +190,7 @@ final class AmbientIntelligenceTests: XCTestCase {
         XCTAssertEqual(lines.map(\.isMatch), [false, false, true, false])
         XCTAssertEqual(lines[0].text, "The decoder run finished, the long clips are twelve percent faster.")
         XCTAssertEqual(lines[1].text, "I put the numbers in a one-page summary.")
-        XCTAssertEqual(lines[2].text, "Nice. I have to send this to my manager before Thursday.")
+        XCTAssertEqual(lines[2].text, "Nice. I'll send this to my manager before Thursday.")
         XCTAssertEqual(lines[3].text, "I'll export it as a PDF.")
 
         // "this" dangles: with an auto title, the hint is the gist of the turn right before.
@@ -264,7 +265,7 @@ final class AmbientIntelligenceTests: XCTestCase {
         // The popover's lazy path: context from the transcript around the loop's timestamp.
         let lazy = AmbientOpenLoopStore.contextLines(for: loaded[0], in: conversation())
         XCTAssertEqual(lazy.map(\.isMatch), [false, false, true, false])
-        XCTAssertEqual(lazy[2].text, "Nice. I have to send this to my manager before Thursday.")
+        XCTAssertEqual(lazy[2].text, "Nice. I'll send this to my manager before Thursday.")
 
         // Re-ingesting the session does not duplicate the legacy loop: it fills in its context
         // and picks up the session's new title.

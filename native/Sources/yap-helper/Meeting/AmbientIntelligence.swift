@@ -633,10 +633,11 @@ enum AmbientOpenLoopStore {
             .appendingPathComponent("open-loops.json")
     }
 
-    /// High-precision local commitment extractor: pulls concrete promises ("I'll send the DMG…",
-    /// "Let me check the logs…", "Remind me to call…") spoken by the user, phrased as crisp
-    /// imperatives, each with the turns around it for context. Vague fragments with nothing to
-    /// act on ("I will add it", "I'll check") are left out.
+    /// High-precision local commitment extractor: pulls the user's own promises ("I'll send the
+    /// DMG to Mayank…", "Let me check the logs after lunch…"), phrased as crisp imperatives,
+    /// each with the turns around it for context. `YapPromiseFilter` decides what is a promise:
+    /// one without a person, a date or a concrete deliverable is left out, and so is one said
+    /// while somebody else was talking. Loops that are already saved are not judged again.
     static func extract(
         from doc: MeetingTranscriptDocument,
         youAliases: Set<String> = [],
@@ -672,11 +673,12 @@ enum AmbientOpenLoopStore {
                 || normalizedAliases.contains(rawName.lowercased())
             guard isYou else { continue }
 
-            for clause in candidateClauses(from: seg.text) {
-                guard let cleaned = extractCommitmentClause(clause) else { continue }
+            for promise in YapPromiseFilter.promises(in: seg.text, knownNames: namedOthers) {
+                guard let cleaned = extractCommitmentClause(promise.text),
+                      !isCrossTalk(promise, in: seg, of: doc) else { continue }
                 let key = dedupeKey(sessionId: doc.id, text: cleaned)
                 guard seenKeys.insert(key).inserted else { continue }
-                let lines = contextLines(aroundTurnWithId: seg.id, focus: clause, in: turns)
+                let lines = contextLines(aroundTurnWithId: seg.id, focus: promise.text, in: turns)
                 let nearby = others.intersection(lines.filter { !$0.isMatch }.map(\.speaker))
                 let primaryOther = others.count == 1 ? others.first : (nearby.count == 1 ? nearby.first : nil)
                 out.append(AmbientOpenLoop(
@@ -695,6 +697,25 @@ enum AmbientOpenLoopStore {
         return out
     }
 
+    /// True when somebody else was talking over the promise itself, so whose words these are is
+    /// a guess. A turn that only overlaps elsewhere (an "mhm", a quick reply) still counts.
+    static func isCrossTalk(
+        _ promise: YapPromiseFilter.Match, in seg: MeetingSegment, of doc: MeetingTranscriptDocument
+    ) -> Bool {
+        let before = (seg.text as NSString).substring(to: promise.utf16Offset).split(whereSeparator: \.isWhitespace).count
+        let count = promise.text.split(whereSeparator: \.isWhitespace).count
+        // Without a time for every word there is only the flag on the whole turn.
+        guard count > 0, seg.words.count == seg.text.split(whereSeparator: \.isWhitespace).count,
+              before + count <= seg.words.count else { return seg.isOverlap }
+        let words = seg.words[before..<(before + count)]
+        if Double(words.filter(\.isOverlap).count) >= Double(count) * 0.25 { return true }
+        let start = words.map(\.start).min() ?? seg.start, end = words.map(\.end).max() ?? seg.end
+        let limit = min(0.5, (end - start) * 0.25)
+        return doc.segments.contains {
+            $0.speakerId != seg.speakerId && !$0.isProvisional && min($0.end, end) - max($0.start, start) > limit
+        }
+    }
+
     /// A hash that is the same in every launch (`String.hashValue` is not).
     static func stableHash(_ text: String) -> Int {
         var hash: UInt64 = 5381
@@ -702,21 +723,11 @@ enum AmbientOpenLoopStore {
         return Int(hash % UInt64(Int32.max))
     }
 
-    static func candidateClauses(from text: String) -> [String] {
-        // Keep the question mark until the decision. Periods inside URLs and
-        // decimals are part of the object, not clause boundaries.
-        text.replacingOccurrences(of: #"([.!?])(?=\s|$)"#, with: "$1\n", options: .regularExpression)
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 10 && !$0.hasSuffix("?") }
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".!")) }
-    }
-
     // MARK: Commitment phrasing
 
     private static let leadPattern =
-        #"(?:i['’]ll|i\s+will|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)"#
-    private static let softenerPattern = #"(?:(?:just|quickly|also|probably|definitely|actually|really|maybe)\s+)*"#
+        #"(?:i['’]ll|i\s+will|i['’]m\s+(?:going\s+to|gonna)|i\s+am\s+(?:going\s+to|gonna)|i\s+can(?=\s+(?:send|share|email)\b)|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)"#
+    private static let softenerPattern = #"(?:(?:just|quickly|also|probably|definitely|actually|really|maybe|then|personally|go\s+ahead\s+and|make\s+sure\s+to)\s+)*"#
     private static let verbPattern =
         #"(?:send|share|check|email|message|ping|text|review|update|fix|ship|schedule|book|call|follow\s+up|look\s+into|add|push|deploy|create|prepare|write|reply|confirm|order|pay|buy|pick\s+up|drop\s+off|finish|merge|test|set\s+up|clean\s+up|reach\s+out|get\s+back)"#
 
