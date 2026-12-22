@@ -23,6 +23,8 @@ struct YapCompoundFile: Sendable {
     enum Contents {
         case missing
         case unreadable
+        /// Larger than this app ever writes it, so not something it wrote. Not loaded.
+        case oversized
         case data(Data)
     }
 
@@ -32,14 +34,20 @@ struct YapCompoundFile: Sendable {
     static let lockTimeout: TimeInterval = 0.5
 
     let url: URL
+    /// No more than this is ever written, or read into memory.
+    let maxBytes: Int
 
-    init(directory: URL, name: String) {
+    init(directory: URL, name: String, maxBytes: Int) {
         url = directory.appendingPathComponent(name, isDirectory: false)
+        self.maxBytes = maxBytes
     }
 
     func read() -> Contents {
         do {
-            return .data(try Data(contentsOf: url))
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            return data.count > maxBytes ? .oversized : .data(data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return .missing
         } catch {
@@ -49,6 +57,7 @@ struct YapCompoundFile: Sendable {
 
     @discardableResult
     func write(_ data: Data) -> Bool {
+        guard data.count <= maxBytes else { return false }
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true

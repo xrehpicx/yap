@@ -190,22 +190,28 @@ public enum YapInYourOwnHandFormatter {
     // MARK: - Writing
 
     private static func relaxingSentenceStarts(_ text: String, properNames: Set<String>) -> String {
-        var output = text
-        for start in sentenceStarts(in: text).reversed() {
+        // Each step here goes over the text once, however many sentences it has.
+        let starts = sentenceStarts(in: text)
+        let midSentence = wordsCapitalizedMidSentence(in: text, starts: Set(starts))
+        var output = ""
+        var copied = text.startIndex
+        for start in starts {
             let word = word(at: start, in: text)
-            guard shouldRelax(word, at: start, in: text, properNames: properNames) else { continue }
-            let offset = text.utf16.distance(from: text.startIndex, to: start)
-            // Only plain ASCII words get here, so the length does not change.
-            let target = output.utf16.index(output.startIndex, offsetBy: offset)
-            output.replaceSubrange(target...target, with: output[target].lowercased())
+            guard shouldRelax(
+                word, at: start, in: text, properNames: properNames, capitalizedMidSentence: midSentence
+            ) else { continue }
+            output += text[copied..<start]
+            output += text[start].lowercased()
+            copied = text.index(after: start)
         }
-        return output
+        return output + text[copied...]
     }
 
     /// Only a word known to be an everyday one loses its capital. Anything else could be a
     /// name, and a name in lowercase is a mistake where a stray capital is not.
     private static func shouldRelax(
-        _ word: String, at start: String.Index, in text: String, properNames: Set<String>
+        _ word: String, at start: String.Index, in text: String, properNames: Set<String>,
+        capitalizedMidSentence: Set<String>
     ) -> Bool {
         guard let first = word.first, first.isUppercase, first.isASCII,
               !isInitialism(word), !word.dropFirst().contains(where: \.isUppercase),
@@ -227,7 +233,7 @@ public enum YapInYourOwnHandFormatter {
         if wordsThatOpenNames.contains(plain), next.first?.isUppercase == true,
            nextPlain != "i", !nextPlain.hasPrefix("i'") { return false }
         // A name somewhere else in the same dictation: "Bill is due. I asked Bill."
-        return !namesThatAreWords.contains(stem) || !appearsCapitalizedMidSentence(word, in: text)
+        return !namesThatAreWords.contains(stem) || !capitalizedMidSentence.contains(word)
     }
 
     /// One closing period goes. An ellipsis stays, and so does the period of "p.m." or "etc.".
@@ -249,24 +255,26 @@ public enum YapInYourOwnHandFormatter {
     private static func sentenceStarts(in text: String) -> [String.Index] {
         var starts: [String.Index] = []
         var isWaiting = true
-        var hasEnded = false
+        /// The last ".", "!", "?" or "…", while nothing after it carries the sentence on.
+        var end: String.Index?
         for index in text.indices {
             let character = text[index]
             if character.isNewline {
                 isWaiting = true
-                hasEnded = false
+                end = nil
             } else if character.isWhitespace {
-                if hasEnded { isWaiting = true }
-                hasEnded = false
+                // Looked at here and not at every stop, so "a.b.c.d" is read back only once.
+                if let stop = end, !isAbbreviation(endingAt: stop, in: text) { isWaiting = true }
+                end = nil
             } else if character.isLetter || character.isNumber {
                 if isWaiting { starts.append(index) }
                 isWaiting = false
-                hasEnded = false
+                end = nil
             } else if ".!?…".contains(character) {
-                hasEnded = !isAbbreviation(endingAt: index, in: text)
+                end = index
             } else if !"\"'”’)]".contains(character) {
                 // A closing quote or bracket keeps a sentence ended; a comma does not.
-                hasEnded = false
+                end = nil
             }
         }
         return starts
@@ -280,7 +288,7 @@ public enum YapInYourOwnHandFormatter {
     }
 
     private static func word(at start: String.Index, in text: String) -> String {
-        let word = text[start...].prefix { $0.isLetter || $0.isNumber || $0 == "'" || $0 == "’" }
+        let word = text[start...].prefix(while: isWordCharacter)
         return word.trimmingCharacters(in: CharacterSet(charactersIn: "'’"))
     }
 
@@ -300,18 +308,24 @@ public enum YapInYourOwnHandFormatter {
         word.split(separator: ".").contains { $0.count > 1 } || word.contains(where: \.isNumber)
     }
 
-    private static func appearsCapitalizedMidSentence(_ word: String, in text: String) -> Bool {
-        let starts = Set(sentenceStarts(in: text))
-        var from = text.startIndex
-        while let range = text.range(of: word, range: from..<text.endIndex) {
-            let startsWord = range.lowerBound == text.startIndex
-                || !text[text.index(before: range.lowerBound)].isLetter
-            if startsWord, !starts.contains(range.lowerBound), Self.word(at: range.lowerBound, in: text) == word {
-                return true
+    /// Every word with a capital that does not begin a sentence.
+    private static func wordsCapitalizedMidSentence(in text: String, starts: Set<String.Index>) -> Set<String> {
+        var words: Set<String> = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            guard text[index].isLetter || text[index].isNumber else {
+                index = text.index(after: index)
+                continue
             }
-            from = range.upperBound
+            let end = text[index...].firstIndex { !isWordCharacter($0) } ?? text.endIndex
+            if text[index].isUppercase, !starts.contains(index) { words.insert(word(at: index, in: text)) }
+            index = end
         }
-        return false
+        return words
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || character == "'" || character == "’"
     }
 
     private static func isEveryday(_ word: String) -> Bool {

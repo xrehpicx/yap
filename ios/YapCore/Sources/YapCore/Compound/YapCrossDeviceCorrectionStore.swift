@@ -30,6 +30,8 @@ public struct YapCorrectionPair: Identifiable, Codable, Equatable, Sendable, Yap
     /// Picks before a pair is applied without asking.
     public static let autoApplyHitCount = 2
     static let maxPhraseLength = 64
+    /// As well as the length: one character can be any number of bytes.
+    static let maxPhraseBytes = 512
     static let maxHitCount = 1_000_000
     /// The end of the year 9999.
     static let maxMilliseconds: Int64 = 253_402_300_799_000
@@ -122,6 +124,8 @@ public struct YapCorrectionPair: Identifiable, Codable, Equatable, Sendable, Yap
     }
 
     static func normalized(heard: String, meant: String) -> (heard: String, meant: String)? {
+        // Before any work is done on either.
+        guard heard.utf8.count <= maxPhraseBytes, meant.utf8.count <= maxPhraseBytes else { return nil }
         func clean(_ text: String) -> String {
             text.precomposedStringWithCanonicalMapping
                 .replacingOccurrences(of: "’", with: "'")
@@ -130,13 +134,14 @@ public struct YapCorrectionPair: Identifiable, Codable, Equatable, Sendable, Yap
         let original = clean(heard)
         let meant = clean(meant)
         guard original != meant else { return nil }
-        for side in [original, meant] {
-            guard side.count <= maxPhraseLength, side.contains(where: \.isLetter),
+        let folded = original.lowercased()
+        for side in [folded, meant] {
+            guard side.utf8.count <= maxPhraseBytes, side.count <= maxPhraseLength, side.contains(where: \.isLetter),
                   side.filter(\.isNumber).count < 4,
                   !side.contains("@"), !side.contains("://"),
                   side.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
         }
-        return (original.lowercased(), meant)
+        return (folded, meant)
     }
 
     /// Which of two versions of the same pair stands. The later one; at the same instant a
@@ -163,7 +168,18 @@ public struct YapCorrectionSyncCursor: Codable, Equatable, Sendable {
 }
 
 /// What changed since a peer last heard, tombstones included.
+///
+/// Read one that came over the network with `decoded(from:)`, which looks at its size first.
 public struct YapCorrectionSyncDelta: Codable, Equatable, Sendable, YapRedactedDescription {
+    /// As many as a store holds, so a whole store always fits.
+    public static let maxPairs = 2_000
+    /// Room for `maxPairs` pairs with both words at their limit and every byte escaped.
+    public static let maxEncodedBytes = maxPairs * 2_400 + 1_024
+
+    public struct OversizedError: Error, Equatable, Sendable {
+        public init() {}
+    }
+
     public var pairs: [YapCorrectionPair]
     /// Pass this to the next `makeDelta(since:)` once the peer has merged this one.
     public var cursor: YapCorrectionSyncCursor
@@ -178,10 +194,25 @@ public struct YapCorrectionSyncDelta: Codable, Equatable, Sendable, YapRedactedD
         self.cursor = cursor
     }
 
-    /// One pair that makes no sense is left out; the rest still arrive.
+    /// A peer's delta. Throws `OversizedError` without parsing anything when there is more
+    /// of it than any store sends.
+    public static func decoded(from data: Data) throws -> YapCorrectionSyncDelta {
+        guard data.count <= maxEncodedBytes else { throw OversizedError() }
+        return try JSONDecoder().decode(YapCorrectionSyncDelta.self, from: data)
+    }
+
+    /// One pair that makes no sense is left out; the rest still arrive. With more than
+    /// `maxPairs` of them, none do.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        pairs = try c.decode([YapLossyPair].self, forKey: .pairs).compactMap(\.pair)
+        var list = try c.nestedUnkeyedContainer(forKey: .pairs)
+        pairs = []
+        var read = 0
+        while !list.isAtEnd {
+            guard read < Self.maxPairs, (list.count ?? 0) <= Self.maxPairs else { throw OversizedError() }
+            if let pair = try list.decode(YapLossyPair.self).pair { pairs.append(pair) }
+            read += 1
+        }
         cursor = try c.decode(YapCorrectionSyncCursor.self, forKey: .cursor)
     }
 }
@@ -197,6 +228,9 @@ public enum YapCorrectionMergeResult: Equatable, Sendable {
     /// Nothing was taken: Privacy Lock is on, or the file could not be read or written. The
     /// sender keeps its old cursor and sends the delta again.
     case deferred
+    /// Nothing was taken, and nothing will be: the delta holds more than any store sends.
+    /// Sending it again does not help.
+    case rejected
 }
 
 public final class YapCrossDeviceCorrectionStore: @unchecked Sendable {
@@ -205,7 +239,10 @@ public final class YapCrossDeviceCorrectionStore: @unchecked Sendable {
     static let tombstoneLifetimeMilliseconds: Int64 = 180 * 86_400_000
     /// A stamp further ahead than this is a broken clock, and would win for ever.
     static let maxClockLeadMilliseconds: Int64 = 86_400_000
-    static let maxPairs = 2_000
+    static let maxPairs = YapCorrectionSyncDelta.maxPairs
+    /// A saved revision above this was never counted up to. What is left above it is far more
+    /// than one change can use, so counting on from a saved one cannot overflow.
+    static let maxRevision = Int.max - 1_000_000
 
     private struct Record: Codable {
         var pair: YapCorrectionPair
@@ -229,8 +266,15 @@ public final class YapCrossDeviceCorrectionStore: @unchecked Sendable {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             storeID = try c.decode(UUID.self, forKey: .storeID)
-            revision = max(0, try c.decode(Int.self, forKey: .revision))
-            for case let record? in try c.decode([LossyRecord].self, forKey: .records).map(\.record) {
+            revision = try c.decode(Int.self, forKey: .revision)
+            guard revision >= 0, revision <= YapCrossDeviceCorrectionStore.maxRevision else {
+                throw DecodingError.dataCorruptedError(forKey: .revision, in: c, debugDescription: "Out of range")
+            }
+            let saved = try c.decode([LossyRecord].self, forKey: .records)
+            guard saved.count <= YapCrossDeviceCorrectionStore.maxPairs else {
+                throw DecodingError.dataCorruptedError(forKey: .records, in: c, debugDescription: "Too many")
+            }
+            for case let record? in saved.map(\.record) where record.revision > 0 && record.revision <= revision {
                 records[record.pair.id] = record
             }
         }
@@ -252,7 +296,7 @@ public final class YapCrossDeviceCorrectionStore: @unchecked Sendable {
 
     /// - Parameter directory: the App Group container, `YapSharedStore.containerURL`.
     public init(directory: URL) {
-        file = YapCompoundFile(directory: directory, name: Self.fileName)
+        file = YapCompoundFile(directory: directory, name: Self.fileName, maxBytes: YapCorrectionSyncDelta.maxEncodedBytes)
     }
 
     // MARK: - Learning
@@ -400,6 +444,7 @@ public final class YapCrossDeviceCorrectionStore: @unchecked Sendable {
         _ delta: YapCorrectionSyncDelta, isPrivacyLocked: Bool, now: Date = Date()
     ) -> YapCorrectionMergeResult {
         guard !isPrivacyLocked else { return .deferred }
+        guard delta.pairs.count <= YapCorrectionSyncDelta.maxPairs else { return .rejected }
         let nowStamp = Self.milliseconds(now)
         let changed = change(now: now) { state -> Int in
             var changed = 0
@@ -441,7 +486,7 @@ public final class YapCrossDeviceCorrectionStore: @unchecked Sendable {
                     state = State()
                     isNew = true
                 }
-            case .missing:
+            case .missing, .oversized:
                 state = State()
                 isNew = true
             }

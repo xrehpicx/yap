@@ -266,6 +266,132 @@ final class YapCompoundPowerUpsTests: XCTestCase {
         XCTAssertTrue(isDirectory.boolValue)
     }
 
+    // MARK: Limits
+
+    /// A delta as a peer would send it, written by hand so that it can break the rules.
+    private func rawDelta(_ pairs: [String], revision: Int = 1) -> Data {
+        Data(#"{"c":{"storeID":"\#(UUID().uuidString)","revision":\#(revision)},"p":[\#(pairs.joined(separator: ","))]}"#.utf8)
+    }
+
+    private func tombstones(_ count: Int) -> [YapCorrectionPair] {
+        (0..<count).map {
+            YapCorrectionPair(
+                tombstoneFor: String(format: "%032x", $0), updatedAtMilliseconds: 1_800_000_000_000
+            )
+        }
+    }
+
+    func testADeltaWithTooManyPairsIsRejectedWhole() throws {
+        let limit = YapCorrectionSyncDelta.maxPairs
+        let store = YapCrossDeviceCorrectionStore(directory: directory("phone"))
+        store.recordPick(heard: "broad", meant: "prod", guard: open, now: now)
+        let before = store.pairs(isPrivacyLocked: false)
+        let cursor = YapCorrectionSyncCursor(storeID: UUID(), revision: 1)
+
+        let oversized = YapCorrectionSyncDelta(pairs: tombstones(limit + 1), cursor: cursor)
+        XCTAssertEqual(store.merge(oversized, isPrivacyLocked: false, now: now), .rejected)
+        XCTAssertEqual(store.pairs(isPrivacyLocked: false), before)
+
+        let encoded = try JSONEncoder().encode(oversized)
+        XCTAssertThrowsError(try JSONDecoder().decode(YapCorrectionSyncDelta.self, from: encoded)) {
+            XCTAssertTrue($0 is YapCorrectionSyncDelta.OversizedError)
+        }
+        // Pairs that make no sense count towards the limit too.
+        XCTAssertThrowsError(try YapCorrectionSyncDelta.decoded(
+            from: rawDelta([String](repeating: "{}", count: limit + 1))
+        ))
+        XCTAssertTrue(try YapCorrectionSyncDelta.decoded(from: rawDelta(["{}", "{}"])).isEmpty)
+
+        // Exactly the limit is a whole store, and goes through.
+        let full = try sent(YapCorrectionSyncDelta(pairs: tombstones(limit), cursor: cursor))
+        XCTAssertEqual(full.pairs.count, limit)
+        XCTAssertEqual(
+            YapCrossDeviceCorrectionStore(directory: directory("mac")).merge(full, isPrivacyLocked: false, now: now),
+            .merged(changed: limit)
+        )
+    }
+
+    func testADeltaTooLargeInBytesIsNotParsed() {
+        let data = Data(repeating: UInt8(ascii: " "), count: YapCorrectionSyncDelta.maxEncodedBytes + 1)
+        XCTAssertThrowsError(try YapCorrectionSyncDelta.decoded(from: data)) {
+            XCTAssertTrue($0 is YapCorrectionSyncDelta.OversizedError)
+        }
+    }
+
+    func testAnOverlongWordFromAPeerIsLeftOut() throws {
+        // Both are one word: a long one, and one letter under very many accents.
+        for word in [String(repeating: "a", count: 100_000), "a" + String(repeating: "\u{0301}", count: 100_000)] {
+            let id = YapCorrectionPair.makeID(heard: word, meant: "prod")
+            let good = try pair("broad", "prod")
+            let delta = try YapCorrectionSyncDelta.decoded(from: rawDelta([
+                #"{"i":"\#(id)","h":"\#(word)","m":"prod","n":2,"t":5}"#,
+                #"{"i":"\#(good.id)","h":"broad","m":"prod","n":2,"t":5}"#,
+            ]))
+            XCTAssertEqual(delta.pairs.map(\.id), [good.id])
+            XCTAssertNil(YapCorrectionPair(heard: word, meant: "prod", updatedAtMilliseconds: 1))
+            XCTAssertNil(YapCorrectionPair(heard: "broad", meant: word, updatedAtMilliseconds: 1))
+        }
+    }
+
+    func testAFullStoreOfTheLongestWordsStillFits() throws {
+        // "/" is written as two bytes, and is the most a word can be made of.
+        let slashes = String(repeating: "/", count: YapCorrectionPair.maxPhraseLength - 5)
+        let delta = YapCorrectionSyncDelta(
+            pairs: try (0..<YapCorrectionSyncDelta.maxPairs).map { index in
+                let letters = String(index, radix: 26).map { String(UnicodeScalar(97 + Int(String($0), radix: 26)!)!) }
+                return try pair("h" + letters.joined() + slashes, "m" + slashes, at: 1_800_000_000_000)
+            },
+            cursor: YapCorrectionSyncCursor(storeID: UUID(), revision: 1)
+        )
+        let store = YapCrossDeviceCorrectionStore(directory: directory("phone"))
+        XCTAssertEqual(
+            store.merge(delta, isPrivacyLocked: false, now: now), .merged(changed: YapCorrectionSyncDelta.maxPairs)
+        )
+        let all = try XCTUnwrap(store.makeDelta(since: nil, isPrivacyLocked: false))
+        XCTAssertEqual(all.pairs.count, YapCorrectionSyncDelta.maxPairs)
+        XCTAssertLessThanOrEqual(try JSONEncoder().encode(all).count, YapCorrectionSyncDelta.maxEncodedBytes)
+    }
+
+    func testARevisionOutOfRangeNeverCrashes() throws {
+        let file = directory("phone").appendingPathComponent(YapCrossDeviceCorrectionStore.fileName)
+        let store = YapCrossDeviceCorrectionStore(directory: directory("phone"))
+        let good = try pair("broad", "prod", at: 1_800_000_000_000)
+        let largest = YapCrossDeviceCorrectionStore.maxRevision
+        for revision in ["9223372036854775807", "9223372036854775808", "\(largest + 1)", "-1", "-9223372036854775808"] {
+            try FileManager.default.createDirectory(at: directory("phone"), withIntermediateDirectories: true)
+            let crafted = """
+            {"storeID":"\(UUID().uuidString)","revision":\(revision),"records":[
+            {"pair":{"i":"\(good.id)","h":"broad","m":"prod","n":2,"t":5},"revision":1}]}
+            """
+            let writes: [() -> Bool] = [
+                { store.recordPick(heard: "clawd", meant: "Claude", guard: self.open, now: self.now)?.hitCount == 1 },
+                { store.forgetAll(now: self.now) },
+                { store.makeDelta(since: nil, isPrivacyLocked: false)?.cursor.revision == 0 },
+                {
+                    let cursor = YapCorrectionSyncCursor(storeID: UUID(), revision: .max)
+                    let delta = YapCorrectionSyncDelta(pairs: [good], cursor: cursor)
+                    return store.merge(delta, isPrivacyLocked: false, now: self.now) == .merged(changed: 1)
+                },
+            ]
+            for write in writes {
+                try Data(crafted.utf8).write(to: file)
+                XCTAssertTrue(store.pairs(isPrivacyLocked: false).isEmpty, revision)
+                XCTAssertTrue(write(), revision)
+            }
+            // The store works again, and counts from the start.
+            XCTAssertEqual(store.makeDelta(since: nil, isPrivacyLocked: false)?.cursor.revision, 1, revision)
+        }
+
+        // The largest that is believed has room for more, and a record that claims to be
+        // newer than its own store is left out.
+        try Data("""
+        {"storeID":"\(UUID().uuidString)","revision":\(largest),"records":[
+        {"pair":{"i":"\(good.id)","h":"broad","m":"prod","n":2,"t":5},"revision":9223372036854775807}]}
+        """.utf8).write(to: file)
+        XCTAssertTrue(store.pairs(isPrivacyLocked: false).isEmpty)
+        XCTAssertNotNil(store.recordPick(heard: "clawd", meant: "Claude", guard: open, now: now))
+    }
+
     // MARK: - 2. In Your Own Hand
 
     private let chat = YapOwnHandFieldStyle(register: .chat)
@@ -358,6 +484,43 @@ final class YapCompoundPowerUpsTests: XCTestCase {
         XCTAssertLessThanOrEqual(profile.relaxedStarts, YapChatStyleProfile.cap)
         let json = try XCTUnwrap(String(data: JSONEncoder().encode(profile), encoding: .utf8))
         XCTAssertFalse(json.contains("zebra"))
+    }
+
+    func testANameUsedMidSentenceIsKeptWhereverItIs() {
+        let chat = YapOwnHandFieldStyle(register: .chat, prefersRelaxedCaps: true)
+        func casual(_ text: String) -> String {
+            YapInYourOwnHandFormatter.format(text, contextBefore: nil, style: chat)
+        }
+        XCTAssertEqual(casual("Bill tomorrow. Yeah ask Bill"), "Bill tomorrow. yeah ask Bill")
+        XCTAssertEqual(casual("Yeah ask (Bill). Bill tomorrow"), "yeah ask (Bill). Bill tomorrow")
+        XCTAssertEqual(casual("Bill tomorrow. Bill later"), "bill tomorrow. bill later")
+        XCTAssertEqual(casual("Bill tomorrow. Ask Billy"), "bill tomorrow. ask Billy")
+        XCTAssertEqual(casual("Café… Sounds good! 👋🏽 Sounds good"), "Café… sounds good! 👋🏽 sounds good")
+        XCTAssertEqual(casual("Sounds good at 5 p.m. Tomorrow"), "sounds good at 5 p.m. Tomorrow")
+    }
+
+    /// Eight times the text takes about eight times as long. Were it rescanned for every
+    /// sentence it would take sixty-four times, so the limit leaves room for a busy Mac.
+    func testLongDictationsAreFormattedInLinearTime() {
+        let chat = YapOwnHandFieldStyle(register: .chat, prefersRelaxedCaps: true)
+        for (phrase, relaxed) in [
+            ("Will tomorrow. ", "will tomorrow. "), ("Will tomorrow, é. ", "will tomorrow, é. "), ("a.", "a."),
+        ] {
+            func quickest(_ count: Int) -> TimeInterval {
+                let text = String(repeating: phrase, count: count)
+                return (0..<3).map { _ in
+                    let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                    let output = YapInYourOwnHandFormatter.format(text, contextBefore: nil, style: chat)
+                    let end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                    XCTAssertTrue(output == String(repeating: relaxed, count: count))
+                    return Double(end - start)
+                }.min()!
+            }
+            _ = quickest(10)
+            let short = quickest(500)
+            let long = quickest(4_000)
+            XCTAssertLessThan(long / short, 24, phrase)
+        }
     }
 
     // MARK: - 3. The Phone Is the Mac's Mic
@@ -616,7 +779,188 @@ final class YapCompoundPowerUpsTests: XCTestCase {
         }
     }
 
+    func testAnOversizedQuoteIsCutToItsLimit() throws {
+        let buffer = YapQuoteTheRoomBuffer(directory: directory("group"))
+        for text in [String(repeating: "word ", count: 200_000), String(repeating: "👩‍👩‍👧‍👦", count: 50_000)] {
+            XCTAssertTrue(buffer.mark(text: text, speaker: text, isPrivacyLocked: false, now: now))
+            let size = try XCTUnwrap(
+                FileManager.default.attributesOfItem(atPath: quoteFile().path)[.size] as? Int
+            )
+            XCTAssertLessThanOrEqual(size, YapQuoteTheRoomBuffer.maxFileBytes)
+            let chip = try XCTUnwrap(buffer.consumeChip(now: now, isPrivacyLocked: false))
+            XCTAssertLessThanOrEqual(chip.text.utf8.count, YapQuoteChip.maxTextBytes)
+            XCTAssertGreaterThan(chip.text.utf8.count, YapQuoteChip.maxTextBytes - 40)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(chip.speaker).utf8.count, YapQuoteChip.maxSpeakerBytes)
+            // Only whole characters, and it says that there was more.
+            XCTAssertTrue(chip.text.hasSuffix("…"))
+            XCTAssertTrue(text.hasPrefix(chip.text.dropLast()))
+        }
+
+        let atTheLimit = String(repeating: "a", count: YapQuoteChip.maxTextBytes)
+        XCTAssertTrue(buffer.mark(text: atTheLimit, speaker: nil, isPrivacyLocked: false, now: now))
+        XCTAssertEqual(buffer.consumeChip(now: now, isPrivacyLocked: false)?.text, atTheLimit)
+
+        // Every byte escaped still fits the file.
+        let controls = "a" + String(repeating: "\u{1}", count: YapQuoteChip.maxTextBytes - 2) + "a"
+        XCTAssertTrue(buffer.mark(text: controls, speaker: nil, isPrivacyLocked: false, now: now))
+        XCTAssertEqual(buffer.consumeChip(now: now, isPrivacyLocked: false)?.text, controls)
+
+        // One character that alone is over the limit leaves nothing, not even the last quote.
+        XCTAssertTrue(buffer.mark(text: "We ship Friday.", speaker: nil, isPrivacyLocked: false, now: now))
+        let accents = "a" + String(repeating: "\u{0301}", count: 100_000)
+        XCTAssertFalse(buffer.mark(text: accents, speaker: nil, isPrivacyLocked: false, now: now))
+        XCTAssertNil(buffer.consumeChip(now: now, isPrivacyLocked: false))
+    }
+
+    func testAnOversizedQuoteFileIsDeletedAndNotOffered() throws {
+        let buffer = YapQuoteTheRoomBuffer(directory: directory("group"))
+        try FileManager.default.createDirectory(at: directory("group"), withIntermediateDirectories: true)
+        for count in [YapQuoteChip.maxTextBytes + 1, YapQuoteTheRoomBuffer.maxFileBytes * 4] {
+            let chip = YapQuoteChip(text: String(repeating: "a", count: count), speaker: nil, markedAt: now)
+            for look in [
+                { buffer.hasChip(now: self.now, isPrivacyLocked: false) },
+                { buffer.consumeChip(now: self.now, isPrivacyLocked: false) != nil },
+            ] {
+                try JSONEncoder().encode(chip).write(to: quoteFile())
+                XCTAssertFalse(look())
+                XCTAssertFalse(FileManager.default.fileExists(atPath: quoteFile().path))
+            }
+        }
+    }
+
+    /// Holds the file as another process would, runs `body` on another thread, and lets go
+    /// once `meanwhile` is done.
+    private func whileLocked(
+        _ name: String, in folder: URL, _ body: @escaping () -> Void, meanwhile: () -> Void
+    ) {
+        let done = expectation(description: "body")
+        XCTAssertNotNil(YapCompoundFile(directory: folder, name: name, maxBytes: 1).withLock { () -> Void in
+            DispatchQueue.global(qos: .userInitiated).async {
+                body()
+                done.fulfill()
+            }
+            meanwhile()
+        })
+        wait(for: [done], timeout: 30)
+    }
+
+    func testClearWaitsForTheLock() {
+        let folder = directory("group")
+        let buffer = YapQuoteTheRoomBuffer(directory: folder)
+        XCTAssertTrue(buffer.mark(text: "We ship Friday.", speaker: nil, isPrivacyLocked: false, now: now))
+        whileLocked(YapQuoteTheRoomBuffer.fileName, in: folder, { buffer.clear() }) {
+            usleep(100_000)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: self.quoteFile().path))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: quoteFile().path))
+
+        // It cannot be kept waiting for ever, and the words go even then.
+        XCTAssertTrue(buffer.mark(text: "We ship Friday.", speaker: nil, isPrivacyLocked: false, now: now))
+        _ = YapCompoundFile(directory: folder, name: YapQuoteTheRoomBuffer.fileName, maxBytes: 1).withLock { () -> Void in
+            XCTAssertFalse(buffer.clear())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: self.quoteFile().path))
+        }
+    }
+
+    func testPrivacyLockSwitchedOnWhileACallWaitsStillCounts() {
+        final class Setting: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var isOn: Bool {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let folder = directory("group")
+        let buffer = YapQuoteTheRoomBuffer(directory: folder)
+        let calls: [(Setting) -> Bool] = [
+            { buffer.mark(text: "Another", speaker: nil, isPrivacyLocked: $0.isOn, now: self.now) },
+            { buffer.hasChip(now: self.now, isPrivacyLocked: $0.isOn) },
+            { buffer.consumeChip(now: self.now, isPrivacyLocked: $0.isOn) != nil },
+        ]
+        for call in calls {
+            let privacy = Setting()
+            XCTAssertTrue(buffer.mark(text: "We ship Friday.", speaker: nil, isPrivacyLocked: false, now: now))
+            whileLocked(YapQuoteTheRoomBuffer.fileName, in: folder, { XCTAssertFalse(call(privacy)) }) {
+                usleep(50_000)
+                privacy.isOn = true
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: quoteFile().path))
+        }
+    }
+
     // MARK: - 7. Shared Posture
+
+    func testALatePublishNeverReplacesANewerPosture() {
+        let app = YapSharedPostureStore(directory: directory("group"))
+        let other = YapSharedPostureStore(directory: directory("group"))
+        XCTAssertTrue(app.publish(.walking, now: after(10)))
+        for late in [9.9, 0, -3_600, -864_000] { XCTAssertFalse(other.publish(.flat, now: after(late))) }
+        XCTAssertFalse(other.publish(.walking, now: after(9)))
+        XCTAssertEqual(app.currentPosture(now: after(10)), .walking)
+        XCTAssertEqual(app.currentPosture(now: after(25)), .walking)
+        XCTAssertTrue(other.publish(.flat, now: after(10.1)))
+        XCTAssertEqual(app.currentPosture(now: after(11)), .flat)
+    }
+
+    func testALatePublishDoesNotUndoAClear() {
+        let app = YapSharedPostureStore(directory: directory("group"))
+        let other = YapSharedPostureStore(directory: directory("group"))
+        app.publish(.walking, now: now)
+        XCTAssertTrue(app.clear(now: after(5)))
+        for late in [5, 4.9, 0, -3_600] {
+            XCTAssertFalse(other.publish(.walking, now: after(late)))
+            XCTAssertEqual(app.currentPosture(now: after(5)), .held)
+        }
+        XCTAssertTrue(other.publish(.walking, now: after(5.1)))
+        XCTAssertEqual(app.currentPosture(now: after(6)), .walking)
+
+        // A clear that comes late clears what it finds, and nothing from before that returns.
+        XCTAssertTrue(app.clear(now: after(2)))
+        XCTAssertFalse(other.publish(.walking, now: after(5)))
+        XCTAssertEqual(app.currentPosture(now: after(6)), .held)
+    }
+
+    func testTheNewestPostureStandsHoweverManyPublishAtOnce() {
+        let folder = directory("group")
+        for _ in 0..<5 {
+            DispatchQueue.concurrentPerform(iterations: 16) { index in
+                YapSharedPostureStore(directory: folder)
+                    .publish(index == 15 ? .walking : .flat, now: after(Double(index) / 10))
+            }
+            XCTAssertEqual(YapSharedPostureStore(directory: folder).currentPosture(now: after(2)), .walking)
+            XCTAssertTrue(YapSharedPostureStore(directory: folder).clear(now: after(-1)))
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    func testPublishAndClearWaitForTheLock() {
+        let folder = directory("group")
+        let store = YapSharedPostureStore(directory: folder)
+        whileLocked(YapSharedPostureStore.fileName, in: folder, { store.publish(.walking, now: self.now) }) {
+            usleep(100_000)
+            XCTAssertEqual(store.currentPosture(now: now), .held)
+        }
+        XCTAssertEqual(store.currentPosture(now: now), .walking)
+        whileLocked(YapSharedPostureStore.fileName, in: folder, { store.clear(now: self.now) }) {
+            usleep(100_000)
+            XCTAssertEqual(store.currentPosture(now: now), .walking)
+        }
+        XCTAssertEqual(store.currentPosture(now: now), .held)
+    }
+
+    func testAClockSetBackDoesNotKeepPosturesOutForLong() throws {
+        let store = YapSharedPostureStore(directory: directory("group"))
+        XCTAssertTrue(store.publish(.flat, now: after(3_600)))
+        XCTAssertFalse(store.publish(.walking, now: now))
+        // The same file, saved longer ago than a posture lasts.
+        let url = directory("group").appendingPathComponent(YapSharedPostureStore.fileName)
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        saved["uptime"] = ProcessInfo.processInfo.systemUptime - 16
+        try JSONSerialization.data(withJSONObject: saved).write(to: url)
+        XCTAssertTrue(store.publish(.walking, now: now))
+        XCTAssertEqual(store.currentPosture(now: now), .walking)
+    }
 
     func testWalkingRaisesHapticsAndPatienceUntilItExpires() {
         let app = YapSharedPostureStore(directory: directory("group"))
@@ -650,7 +994,7 @@ final class YapCompoundPowerUpsTests: XCTestCase {
         let store = YapSharedPostureStore(directory: directory("group"))
         store.publish(.walking, now: now)
         let url = directory("group").appendingPathComponent(YapSharedPostureStore.fileName)
-        try Data(#"{"posture":"running","updatedAt":0,"ttlSeconds":15}"#.utf8).write(to: url)
+        try Data(#"{"signal":{"posture":"running","updatedAt":821692800,"ttlSeconds":15},"uptime":0}"#.utf8).write(to: url)
         XCTAssertEqual(store.currentPosture(now: now), .held)
         let greedy = YapSharedPostureSignal(posture: .walking, updatedAt: now, ttlSeconds: 9_999)
         XCTAssertEqual(greedy.hapticBoostMultiplier(at: after(15)), 1.15)
