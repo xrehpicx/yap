@@ -476,8 +476,15 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
                 ("an accent after the slash", URL(fileURLWithPath: folder + "/a/../\u{0301}escape")),
                 ("a coded accent", URL(string: "file://\(folder)/a/../%CC%81escape")),
                 ("coded dots and an accent", URL(string: "file://\(folder)/a/%2E./%CC%81e")),
+                ("an accent before the dots", URL(string: "file://\(folder)/%CC%81../x")),
+                ("one between the dots", URL(string: "file://\(folder)/.%CC%81./x")),
+                ("one after the dots", URL(string: "file://\(folder)/..%CC%81/x")),
+                ("one before the last dots", URL(string: "file://\(folder)/x/%CC%81..")),
+                ("a spacing and an enclosing mark", URL(string: "file://\(folder)/%E0%A4%83..%E2%83%9D/x")),
+                ("one not coded", URL(fileURLWithPath: folder + "/\u{0301}../x")),
             ]
         }
+        XCTAssertNil(YapNoFollowFolder.checkedPath(try XCTUnwrap(URL(string: "file:///private/tmp/%CC%81../x"))))
         for (name, url) in hostile(in: "/tmp") {
             XCTAssertNil(YapNoFollowFolder.checkedPath(try XCTUnwrap(url, name)), name)
         }
@@ -495,7 +502,7 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
     }
 
     func testAnUnusualButHonestPathIsKept() throws {
-        for path in ["/a b/caf\u{E9}/x?#;%41", "/a/..b/c..", "/a/\u{0301}x", "/a%2F..%2Fb"] {
+        for path in ["/a b/caf\u{E9}/x?#;%41", "/a/..b/c..", "/a/\u{0301}x", "/a/\u{0301}...", "/a/\u{0301}.x", "/a%2F..%2Fb"] {
             let checked = YapNoFollowFolder.checkedPath(URL(fileURLWithPath: path, isDirectory: true))
             XCTAssertEqual(checked, path)
         }
@@ -542,6 +549,104 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
         let letGo = try holdLock(root.appendingPathComponent("lock"))
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.2, execute: letGo)
         XCTAssertEqual(try folder.holdingLock("lock", timeout: 30) { 7 }, 7)
+    }
+
+    /// Let go after 350 ms, it is not had by who would wait 200.
+    func testALockThatIsLetGoTooLateIsNotHad() throws {
+        let folder = try YapNoFollowFolder(root, creating: false)
+        let letGo = try holdLock(root.appendingPathComponent("lock"))
+        let released = expectation(description: "released")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+            letGo()
+            released.fulfill()
+        }
+        XCTAssertThrowsError(try folder.holdingLock("lock", timeout: 0.2) { XCTFail("ran too late") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .lockTimeout)
+        }
+        wait(for: [released], timeout: 30)
+    }
+
+    /// A clock that only moves when it is told to, or slept by.
+    private final class TestClock {
+        var now: UInt64 = 1_000_000_000
+        var sleeps: [useconds_t] = []
+        var onSleep: (useconds_t) -> Void = { _ in }
+        var clock: YapNoFollowFolder.Clock {
+            YapNoFollowFolder.Clock(now: { self.now }, sleep: {
+                self.sleeps.append($0)
+                self.now += UInt64($0) * 1000
+                self.onSleep($0)
+            })
+        }
+    }
+
+    /// A busy Mac can wake the one who waits long after it asked to be. By then the lock is free.
+    func testALockThatComesFreeWhileOversleepingIsNotHad() throws {
+        let folder = try YapNoFollowFolder(root, creating: false), time = TestClock()
+        let letGo = try holdLock(root.appendingPathComponent("lock"))
+        time.onSleep = { _ in
+            guard time.sleeps.count == 3 else { return }
+            letGo()
+            time.now += 350_000_000
+        }
+        XCTAssertThrowsError(try folder.holdingLock("lock", timeout: 0.2, clock: time.clock) { XCTFail("ran too late") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .lockTimeout)
+        }
+        XCTAssertEqual(time.sleeps.count, 3)
+        XCTAssertEqual(try folder.holdingLock("lock", timeout: 0) { 7 }, 7, "nothing was left locked")
+    }
+
+    /// The time can also pass between the last look at the clock and having the lock.
+    func testALockThatIsHadAfterTheDeadlineIsLetGo() throws {
+        let folder = try YapNoFollowFolder(root, creating: false)
+        var looks: UInt64 = 0
+        let clock = YapNoFollowFolder.Clock(now: { looks += 1; return looks * 300_000_000 }, sleep: { _ in XCTFail("it was free") })
+        XCTAssertThrowsError(try folder.holdingLock("lock", timeout: 0.2, clock: clock) { XCTFail("ran too late") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .lockTimeout)
+        }
+        XCTAssertEqual(try folder.holdingLock("lock", timeout: 0) { 7 }, 7, "nothing was left locked")
+    }
+
+    func testNoWaitGoesPastTheDeadline() throws {
+        let folder = try YapNoFollowFolder(root, creating: false), time = TestClock()
+        let letGo = try holdLock(root.appendingPathComponent("lock"))
+        defer { letGo() }
+        XCTAssertThrowsError(try folder.holdingLock("lock", timeout: 0.2, clock: time.clock) { XCTFail("ran without the lock") })
+        XCTAssertEqual(time.sleeps, [1000, 2000, 4000, 8000, 16000, 32000, 50000, 50000, 37000])
+    }
+
+    /// Whoever comes later locks the file that is there now, so a lock on the old one is worth nothing.
+    func testALockFileThatWasReplacedIsNotTheLock() throws {
+        let folder = try YapNoFollowFolder(root, creating: false), time = TestClock()
+        let url = root.appendingPathComponent("lock"), letGoOld = try holdLock(url)
+        var letGoNew: (() -> Void)?
+        time.onSleep = { _ in
+            guard letGoNew == nil else { return }
+            unlink(url.path)
+            letGoNew = try? self.holdLock(url)
+            letGoOld()
+        }
+        XCTAssertThrowsError(try folder.holdingLock("lock", timeout: 0.2, clock: time.clock) { XCTFail("ran while the new one was held") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .lockTimeout)
+        }
+        try XCTUnwrap(letGoNew)()
+        XCTAssertEqual(try folder.holdingLock("lock", timeout: 0) { 7 }, 7)
+    }
+
+    func testALockFileThatWasDeletedIsMadeAgain() throws {
+        let folder = try YapNoFollowFolder(root, creating: false), time = TestClock()
+        let url = root.appendingPathComponent("lock"), letGo = try holdLock(url)
+        time.onSleep = { _ in
+            guard time.sleeps.count == 1 else { return }
+            unlink(url.path)
+            letGo()
+        }
+        try folder.holdingLock("lock", timeout: 0.2, clock: time.clock) {
+            let other = Darwin.open(url.path, O_RDWR | O_CLOEXEC)
+            defer { close(other) }
+            XCTAssertGreaterThanOrEqual(other, 0)
+            XCTAssertEqual(flock(other, LOCK_EX | LOCK_NB), -1, "the one that is there now is held")
+        }
     }
 
     func testALedgerThatIsHeldSaysSoAndIsLeftAlone() throws {

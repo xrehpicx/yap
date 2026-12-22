@@ -288,7 +288,7 @@ final class OpenLoopStoreLockTests: XCTestCase {
     /// Another process that takes the store's lock and reads the store. Once told to go on it
     /// writes what it read back, with "Alex" made "Dana", and lets go. It gives up by itself after
     /// 20 seconds, so that a wait without an end fails the test and does not hang it.
-    private func otherProcess() throws -> (process: Process, goOn: () -> Void) {
+    private func otherProcess(at url: URL? = nil) throws -> (process: Process, goOn: () -> Void) {
         let script = """
             use Fcntl ':flock'; $| = 1; $SIG{ALRM} = sub { exit 3 }; alarm 20;
             open(my $lock, '+>>', $ARGV[0]) or exit 1; flock($lock, LOCK_EX) or exit 1;
@@ -297,6 +297,7 @@ final class OpenLoopStoreLockTests: XCTestCase {
             $text =~ s/Alex/Dana/g; open(my $out, '>', "$ARGV[1].new") or exit 1; print $out $text; close $out;
             rename("$ARGV[1].new", $ARGV[1]) or exit 1;
             """
+        let url = url ?? self.url
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
         process.arguments = ["-e", script, AmbientOpenLoopStore.lockURL(for: url).path, url.path]
@@ -345,6 +346,55 @@ final class OpenLoopStoreLockTests: XCTestCase {
         let loops = AmbientOpenLoopStore.load(from: url)
         XCTAssertEqual(loops.map(\.text), ["Send the invoice to Sam", "Send the deck to Dana", "Book the flight"])
         XCTAssertEqual(loops.map(\.completed), [false, false, true])
+    }
+
+    /// The folder is renamed, and another put in its place, while a change waits for the lock. The
+    /// change has the old folder's lock then, so the old folder is all it may read and write.
+    func testAFolderPutInTheOldOnesPlaceIsNotWrittenThroughTheOldLock() throws {
+        let folder = root.appendingPathComponent("ambient"), moved = root.appendingPathComponent("moved")
+        let url = folder.appendingPathComponent("loops.json"), movedURL = moved.appendingPathComponent("loops.json")
+        AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex"), loop("b", "Book the flight")], to: url)
+        AmbientOpenLoopStore.lockTimeout = 15
+        let old = try otherProcess(at: url)
+        defer { old.process.terminate() }
+
+        let done = expectation(description: "changed")
+        var result: [AmbientOpenLoop] = []
+        DispatchQueue.global().async {
+            result = AmbientOpenLoopStore.delete(id: "a", in: url)
+            done.fulfill()
+        }
+        // It waits once it has the lock file open.
+        let limit = Date().addingTimeInterval(10)
+        while !isOpenHere(AmbientOpenLoopStore.lockURL(for: url)), Date() < limit { usleep(1000) }
+        XCTAssertTrue(isOpenHere(AmbientOpenLoopStore.lockURL(for: url)))
+
+        try manager.moveItem(at: folder, to: moved)
+        AmbientOpenLoopStore.lockTimeout = YapNoFollowFolder.lockTimeout
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        let theirs = try JSONEncoder().encode([loop("a", "Call Dana"), loop("c", "Pay the invoice")])
+        try theirs.write(to: url)
+        let new = try otherProcess(at: url)
+        defer { new.process.terminate() }
+        old.process.terminate()
+        wait(for: [done], timeout: 60)
+
+        XCTAssertTrue(new.process.isRunning, "it held the new folder's lock all along")
+        XCTAssertEqual(try Data(contentsOf: url), theirs)
+        XCTAssertEqual(Set(try manager.contentsOfDirectory(atPath: folder.path)), ["loops.json", ".loops.json.lock"])
+        XCTAssertEqual(result.map(\.text), ["Book the flight"])
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: movedURL).map(\.text), ["Book the flight"])
+        XCTAssertEqual(AmbientOpenLoopStore.loadDismissedKeys(for: movedURL), ["s::send the deck to alex"])
+    }
+
+    /// Whether this process, not another, has the file open.
+    private func isOpenHere(_ url: URL) -> Bool {
+        var file = stat()
+        guard lstat(url.path, &file) == 0 else { return false }
+        return (0..<getdtablesize()).contains { descriptor in
+            var info = stat()
+            return fstat(descriptor, &info) == 0 && info.st_dev == file.st_dev && info.st_ino == file.st_ino
+        }
     }
 
     func testALockThatIsALinkStopsTheChange() throws {

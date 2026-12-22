@@ -989,9 +989,7 @@ enum AmbientOpenLoopStore {
     /// Serializes every read-modify-write of `open-loops.json` + its dismissed-keys sidecar
     /// (slice commits on the audio I/O queue race UI completes / dismisses on main). Held no
     /// longer than one wait for the file lock and what is done under it.
-    private static let lock = NSRecursiveLock()
-    /// The store whose file lock is held now. Read and set holding `lock`.
-    private static var lockedURL: URL?
+    private static let lock = NSLock()
     /// How long to wait for another process, such as `yap loops`, to finish its change.
     static var lockTimeout = YapNoFollowFolder.lockTimeout
 
@@ -1003,27 +1001,77 @@ enum AmbientOpenLoopStore {
     private static func lockName(for name: String) -> String { ".\(name).lock" }
 
     /// Runs `body`, everything from reading the store to writing it back, while no other thread
-    /// or process changes it. A change made inside another is part of it. When the lock cannot be
-    /// had `body` does not run, nothing is written, and the result is `fallback`.
+    /// or process changes it. When the lock cannot be had `body` does not run, nothing is
+    /// written, and the result is `fallback`. Not to be used inside another.
     ///
     /// Reading alone takes no lock: each file is replaced whole, so there is always a whole one.
     private static func changing<T>(
-        _ url: URL, creating: Bool = false, otherwise fallback: @autoclosure () -> T, _ body: () -> T
+        _ url: URL, creating: Bool = false, otherwise fallback: @autoclosure () -> T, _ body: (LockedFiles) -> T
     ) -> T {
         lock.lock(); defer { lock.unlock() }
-        guard lockedURL != url else { return body() }
         do {
             let (folder, name) = try YapNoFollowFolder.containing(url, creating: creating)
             return try folder.holdingLock(lockName(for: name), timeout: lockTimeout) {
-                let outer = lockedURL
-                lockedURL = url
-                defer { lockedURL = outer }
-                return body()
+                body(LockedFiles(folder: folder, name: name))
             }
         } catch {
             // Without a folder there are no loops to change.
             if error as? YapNoFollowFolder.Failure != .missing { Log.info("open loops were not changed: \(error)") }
             return fallback()
+        }
+    }
+
+    /// The store while its lock is held, in the very folder the lock is in. A change goes through
+    /// this and never by way of the URL: that can lead to another folder by now, whose lock
+    /// somebody else holds.
+    private struct LockedFiles {
+        let folder: YapNoFollowFolder
+        let name: String
+        private var dismissedName: String { AmbientOpenLoopStore.dismissedName(for: name) }
+
+        func load() -> [AmbientOpenLoop] {
+            AmbientOpenLoopStore.loops(in: try? folder.contents(of: name, maxBytes: maxFileBytes))
+        }
+
+        func save(_ items: [AmbientOpenLoop]) {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? enc.encode(items) else { return }
+            replace(name, with: data)
+        }
+
+        func loadDismissedKeys() -> Set<String> {
+            AmbientOpenLoopStore.keys(in: try? folder.contents(of: dismissedName, maxBytes: maxFileBytes))
+        }
+
+        func saveDismissedKeys(_ keys: Set<String>) {
+            if keys.isEmpty {
+                try? folder.remove(dismissedName)
+                return
+            }
+            // Bounded: keep the newest-sorted 500 keys (dismissals are rare).
+            let bounded = Array(keys.sorted().suffix(500))
+            guard let data = try? JSONEncoder().encode(bounded) else { return }
+            replace(dismissedName, with: data)
+        }
+
+        /// `false` when one of the two files is there, or a link is, and it will not be read.
+        var areMissingOrReadable: Bool {
+            do {
+                for name in [name, dismissedName] { _ = try folder.contents(of: name, maxBytes: maxFileBytes) }
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        /// Whole or not at all. Leaves alone what would not be read.
+        private func replace(_ name: String, with data: Data) {
+            do {
+                try folder.replace(name, with: data, maxBytes: maxFileBytes, temporaryName: ".\(name).\(UUID().uuidString)")
+            } catch {
+                Log.info("open loops were not saved: \(error)")
+            }
         }
     }
 
@@ -1082,75 +1130,42 @@ enum AmbientOpenLoopStore {
         url.deletingPathExtension().appendingPathExtension("dismissed.json")
     }
 
-    static func loadDismissedKeys(for url: URL = defaultURL) -> Set<String> {
-        guard let data = contents(of: dismissedURL(for: url)),
-              let keys = try? JSONDecoder().decode([String].self, from: data)
-        else { return [] }
-        return Set(keys)
+    /// The name `dismissedURL` ends in.
+    private static func dismissedName(for name: String) -> String {
+        (name as NSString).deletingPathExtension + ".dismissed.json"
     }
 
-    private static func saveDismissedKeys(_ keys: Set<String>, for url: URL) {
-        changing(url, creating: true, otherwise: ()) {
-            let target = dismissedURL(for: url)
-            if keys.isEmpty {
-                if let (folder, name) = try? YapNoFollowFolder.containing(target, creating: false) { try? folder.remove(name) }
-                return
-            }
-            // Bounded: keep the newest-sorted 500 keys (dismissals are rare).
-            let bounded = Array(keys.sorted().suffix(500))
-            guard let data = try? JSONEncoder().encode(bounded) else { return }
-            replace(target, with: data)
-        }
+    static func loadDismissedKeys(for url: URL = defaultURL) -> Set<String> {
+        keys(in: contents(of: dismissedURL(for: url)))
     }
 
     static func load(from url: URL = defaultURL) -> [AmbientOpenLoop] {
-        guard let data = contents(of: url),
-              let decoded = try? JSONDecoder().decode([AmbientOpenLoop].self, from: data)
-        else { return [] }
-        return sanitized(decoded)
+        loops(in: contents(of: url))
     }
 
     static func save(_ items: [AmbientOpenLoop], to url: URL = defaultURL) {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? enc.encode(items) else { return }
-        changing(url, creating: true, otherwise: ()) { replace(url, with: data) }
+        changing(url, creating: true, otherwise: ()) { $0.save(items) }
+    }
+
+    private static func keys(in data: Data?) -> Set<String> {
+        guard let data, let keys = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(keys)
+    }
+
+    private static func loops(in data: Data?) -> [AmbientOpenLoop] {
+        guard let data, let decoded = try? JSONDecoder().decode([AmbientOpenLoop].self, from: data) else { return [] }
+        return sanitized(decoded)
     }
 
     /// Far more than 120 loops with their context, or 500 keys, take. A larger file is not one
     /// of ours: it is not read, and not written over.
     static let maxFileBytes = 4 * 1024 * 1024
 
-    /// `nil` when there is no file, and when it is not one to trust: behind a symbolic link
-    /// (its own, or that of any folder above it), not a plain file, or too large.
+    /// For reading alone. `nil` when there is no file, and when it is not one to trust: behind a
+    /// symbolic link (its own, or that of any folder above it), not a plain file, or too large.
     private static func contents(of url: URL) -> Data? {
-        try? read(url)
-    }
-
-    private static func read(_ url: URL) throws -> Data? {
-        let (folder, name) = try YapNoFollowFolder.containing(url, creating: false)
-        return try folder.contents(of: name, maxBytes: maxFileBytes)
-    }
-
-    /// `false` when there is a file, or a link, that `contents(of:)` will not read.
-    private static func isMissingOrReadable(_ url: URL) -> Bool {
-        do {
-            _ = try read(url)
-            return true
-        } catch {
-            return error as? YapNoFollowFolder.Failure == .missing
-        }
-    }
-
-    /// Whole or not at all. Leaves alone what `contents(of:)` would not read. Only for use inside
-    /// `changing`.
-    private static func replace(_ url: URL, with data: Data) {
-        do {
-            let (folder, name) = try YapNoFollowFolder.containing(url, creating: true)
-            try folder.replace(name, with: data, maxBytes: maxFileBytes, temporaryName: ".\(name).\(UUID().uuidString)")
-        } catch {
-            Log.info("open loops were not saved: \(error)")
-        }
+        guard let (folder, name) = try? YapNoFollowFolder.containing(url, creating: false) else { return nil }
+        return try? folder.contents(of: name, maxBytes: maxFileBytes)
     }
 
     /// Adds the commitments found in `document`. A loop already stored keeps its state and
@@ -1164,12 +1179,11 @@ enum AmbientOpenLoopStore {
     ) -> [AmbientOpenLoop] {
         let extracted = extract(from: document, youAliases: youAliases)
         guard !extracted.isEmpty else { return load(from: url) }
-        return changing(url, creating: true, otherwise: load(from: url)) {
+        return changing(url, creating: true, otherwise: load(from: url)) { files in
             // Without knowing what was dismissed, adding a loop could bring one of those back.
-            guard isMissingOrReadable(url), isMissingOrReadable(dismissedURL(for: url))
-            else { return load(from: url) }
-            var existing = load(from: url)
-            let dismissed = Set(loadDismissedKeys(for: url).map(canonicalKey(fromStoredKey:)))
+            guard files.areMissingOrReadable else { return files.load() }
+            var existing = files.load()
+            let dismissed = Set(files.loadDismissedKeys().map(canonicalKey(fromStoredKey:)))
             var seen = Set(existing.map { canonicalKey(sessionId: $0.sessionId, text: $0.text) })
             seen.formUnion(existing.compactMap { loop in
                 loop.originalText.map { canonicalKey(sessionId: loop.sessionId, text: $0) }
@@ -1201,7 +1215,7 @@ enum AmbientOpenLoopStore {
                 existing = Array(existing.prefix(120))
                 changed = true
             }
-            if changed { save(existing, to: url) }
+            if changed { files.save(existing) }
             return existing
         }
     }
@@ -1213,8 +1227,8 @@ enum AmbientOpenLoopStore {
         source: AmbientOpenLoop.CompletionSource = .manual,
         in url: URL = defaultURL
     ) -> [AmbientOpenLoop] {
-        return changing(url, otherwise: load(from: url)) {
-            var existing = load(from: url)
+        return changing(url, otherwise: load(from: url)) { files in
+            var existing = files.load()
             if let idx = existing.firstIndex(where: { $0.id == id }) {
                 if completed {
                     existing[idx].completed = true
@@ -1242,7 +1256,7 @@ enum AmbientOpenLoopStore {
                     existing[idx].suggestedDoneTimestampSeconds = nil
                     existing[idx].suggestedDoneQuote = nil
                 }
-                save(existing, to: url)
+                files.save(existing)
             }
             return existing
         }
@@ -1260,8 +1274,8 @@ enum AmbientOpenLoopStore {
         at date: Date = Date(),
         in url: URL = defaultURL
     ) -> [AmbientOpenLoop]? {
-        return changing(url, otherwise: nil) {
-            var existing = load(from: url)
+        return changing(url, otherwise: nil) { files in
+            var existing = files.load()
             guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
             guard !existing[idx].completed else { return nil }
             if (existing[idx].rejectedDoneSessionIds ?? []).contains(sessionId) { return nil }
@@ -1282,7 +1296,7 @@ enum AmbientOpenLoopStore {
             existing[idx].suggestedDoneSessionId = sessionId
             existing[idx].suggestedDoneTimestampSeconds = max(0, timestampSeconds)
             existing[idx].suggestedDoneQuote = cleanQuote
-            save(existing, to: url)
+            files.save(existing)
             return existing
         }
     }
@@ -1291,20 +1305,20 @@ enum AmbientOpenLoopStore {
     /// `open-loops.dismissed.json` so re-ingesting earlier sessions never resurrects them.
     @discardableResult
     static func dismissAllCompleted(in url: URL = defaultURL) -> [AmbientOpenLoop] {
-        return changing(url, otherwise: load(from: url)) {
-            var existing = load(from: url)
+        return changing(url, otherwise: load(from: url)) { files in
+            var existing = files.load()
             let removed = existing.filter(\.completed)
             guard !removed.isEmpty else { return existing }
             existing.removeAll(where: \.completed)
-            save(existing, to: url)
-            var dismissed = loadDismissedKeys(for: url)
+            files.save(existing)
+            var dismissed = files.loadDismissedKeys()
             for item in removed {
                 dismissed.insert(canonicalKey(sessionId: item.sessionId, text: item.text))
                 if let original = item.originalText {
                     dismissed.insert(canonicalKey(sessionId: item.sessionId, text: original))
                 }
             }
-            saveDismissedKeys(dismissed, for: url)
+            files.saveDismissedKeys(dismissed)
             return existing
         }
     }
@@ -1312,20 +1326,20 @@ enum AmbientOpenLoopStore {
     /// Dismisses an open loop: removed now and remembered so re-extraction never brings it back.
     @discardableResult
     static func delete(id: String, in url: URL = defaultURL) -> [AmbientOpenLoop] {
-        return changing(url, otherwise: load(from: url)) {
-            var existing = load(from: url)
+        return changing(url, otherwise: load(from: url)) { files in
+            var existing = files.load()
             let removed = existing.filter { $0.id == id }
             existing.removeAll { $0.id == id }
-            save(existing, to: url)
+            files.save(existing)
             if !removed.isEmpty {
-                var dismissed = loadDismissedKeys(for: url)
+                var dismissed = files.loadDismissedKeys()
                 for item in removed {
                     dismissed.insert(dedupeKey(sessionId: item.sessionId, text: item.text))
                     if let original = item.originalText {
                         dismissed.insert(dedupeKey(sessionId: item.sessionId, text: original))
                     }
                 }
-                saveDismissedKeys(dismissed, for: url)
+                files.saveDismissedKeys(dismissed)
             }
             return existing
         }
@@ -1337,8 +1351,8 @@ enum AmbientOpenLoopStore {
     static func applyResolvedText(
         id: String, expectedText: String, resolved: String, in url: URL = defaultURL
     ) -> [AmbientOpenLoop]? {
-        return changing(url, otherwise: nil) {
-            var existing = load(from: url)
+        return changing(url, otherwise: nil) { files in
+            var existing = files.load()
             guard let idx = existing.firstIndex(where: { $0.id == id }), existing[idx].text == expectedText else {
                 return nil
             }
@@ -1346,7 +1360,7 @@ enum AmbientOpenLoopStore {
             guard !clean.isEmpty, clean.caseInsensitiveCompare(expectedText) != .orderedSame else { return nil }
             if existing[idx].originalText == nil { existing[idx].originalText = expectedText }
             existing[idx].text = clean
-            save(existing, to: url)
+            files.save(existing)
             return existing
         }
     }
@@ -1354,21 +1368,21 @@ enum AmbientOpenLoopStore {
     /// Sets a loop's `contextSummary` (an approved hook's `annotate` response).
     @discardableResult
     static func setContextSummary(id: String, summary: String, in url: URL = defaultURL) -> [AmbientOpenLoop]? {
-        return changing(url, otherwise: nil) {
-            var existing = load(from: url)
+        return changing(url, otherwise: nil) { files in
+            var existing = files.load()
             guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
             let clean = summary.trimmingCharacters(in: .whitespacesAndNewlines)
             guard existing[idx].contextSummary != clean else { return existing }
             existing[idx].contextSummary = clean.isEmpty ? nil : clean
-            save(existing, to: url)
+            files.save(existing)
             return existing
         }
     }
 
     @discardableResult
     static func prune(sessionIds: Set<String> = [], since cutoff: Date? = nil, in url: URL = defaultURL) -> [AmbientOpenLoop] {
-        return changing(url, otherwise: load(from: url)) {
-            var existing = load(from: url)
+        return changing(url, otherwise: load(from: url)) { files in
+            var existing = files.load()
             let before = existing.count
             existing.removeAll { item in
                 if sessionIds.contains(item.sessionId) { return true }
@@ -1376,15 +1390,15 @@ enum AmbientOpenLoopStore {
                 return false
             }
             if existing.count != before {
-                save(existing, to: url)
+                files.save(existing)
             }
             // Forgotten sessions leave nothing behind, not even their dismissed-keys entries.
             if !sessionIds.isEmpty {
-                let dismissed = loadDismissedKeys(for: url)
+                let dismissed = files.loadDismissedKeys()
                 let kept = dismissed.filter { key in
                     !sessionIds.contains(where: { key.hasPrefix("\($0)::") })
                 }
-                if kept.count != dismissed.count { saveDismissedKeys(kept, for: url) }
+                if kept.count != dismissed.count { files.saveDismissedKeys(kept) }
             }
             return existing
         }

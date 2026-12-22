@@ -107,28 +107,90 @@ final class YapNoFollowFolder {
     }
 
     /// Runs `body` while nobody else, in this process or another, holds the lock file `name`.
-    /// Throws `lockTimeout`, without running it, when the lock is not free within `timeout`
-    /// seconds: whoever holds it may be suspended, and never let go.
-    func holdingLock<T>(_ name: String, timeout: TimeInterval = lockTimeout, _ body: () throws -> T) throws -> T {
-        let lock = try openLock(name)
-        defer { close(lock) }
-        try Self.acquire(lock, within: min(timeout, Self.maxLockTimeout))
-        defer { flock(lock, LOCK_UN) }
+    /// Throws `lockTimeout`, without running it, when the lock is not had within `timeout`
+    /// seconds: whoever holds it may be suspended, and never let go. A lock that comes free
+    /// later than that is not taken. With a `timeout` of 0 it is asked for once.
+    ///
+    /// What `body` reads and writes has to go through this folder. Its path can lead to another
+    /// one by now, and the lock is not that one's.
+    func holdingLock<T>(
+        _ name: String, timeout: TimeInterval = lockTimeout, clock: Clock = Clock(), _ body: () throws -> T
+    ) throws -> T {
+        let lock = try lockedFile(name, by: Deadline(timeout, clock))
+        defer {
+            flock(lock, LOCK_UN)
+            close(lock)
+        }
         return try body()
     }
 
-    /// Asks at least once, then again after 1, 2, 4... and at most 50 ms, until the time is up.
-    private static func acquire(_ lock: Int32, within timeout: TimeInterval) throws {
-        // Not the time of day, which can be set back.
-        let start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
-        var pause: TimeInterval = 0.001
+    /// The time and the waiting, for a test to put its own in their place.
+    struct Clock {
+        /// Nanoseconds. Not the time of day, which can be set back.
+        var now: () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) }
+        var sleep: (useconds_t) -> Void = { usleep($0) }
+    }
+
+    private struct Deadline {
+        let clock: Clock
+        private let start: UInt64
+        private let allowed: UInt64
+
+        init(_ timeout: TimeInterval, _ clock: Clock) {
+            self.clock = clock
+            start = clock.now()
+            allowed = timeout > 0 ? UInt64(min(timeout, maxLockTimeout) * 1_000_000_000) : 0
+        }
+
+        /// There is no time to wait in: what is had at the first try is in time.
+        var isOneTry: Bool { allowed == 0 }
+
+        /// Nanoseconds. 0 once it has passed.
+        var left: UInt64 {
+            let gone = clock.now() - start
+            return gone < allowed ? allowed - gone : 0
+        }
+    }
+
+    /// The open lock file, locked, and still the one in this folder by that name. While this
+    /// waited it can have been deleted or replaced, and then others lock another file.
+    private func lockedFile(_ name: String, by deadline: Deadline) throws -> Int32 {
+        while true {
+            let lock = try openLock(name)
+            // Closing it lets go of it as well.
+            do {
+                try Self.acquire(lock, by: deadline)
+                let isCurrent = try isFile(lock, stillNamed: name)
+                guard deadline.left > 0 || (deadline.isOneTry && isCurrent) else { throw Failure.lockTimeout }
+                if isCurrent { return lock }
+            } catch {
+                close(lock)
+                throw error
+            }
+            close(lock)
+        }
+    }
+
+    /// Asks at least once, then again after 1, 2, 4... and at most 50 ms. Never waits past the
+    /// deadline, and never asks after it.
+    private static func acquire(_ lock: Int32, by deadline: Deadline) throws {
+        var pause: UInt64 = 1_000_000
         while flock(lock, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EINTR else { throw Failure.unavailable }
-            let left = timeout - TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1_000_000_000
-            guard left > 0 else { throw Failure.lockTimeout }
-            usleep(useconds_t(min(pause, left) * 1_000_000))
-            pause = min(pause * 2, 0.05)
+            deadline.clock.sleep(useconds_t(min(pause, deadline.left) / 1000))
+            guard deadline.left > 0 else { throw Failure.lockTimeout }
+            pause = min(pause * 2, 50_000_000)
         }
+    }
+
+    private func isFile(_ file: Int32, stillNamed name: String) throws -> Bool {
+        var held = stat(), named = stat()
+        guard fstat(file, &held) == 0 else { throw Failure.unavailable }
+        guard fstatat(descriptor, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return false }
+            throw Self.failure(errno)
+        }
+        return held.st_dev == named.st_dev && held.st_ino == named.st_ino
     }
 
     /// With `O_CREAT` alone, APFS can say there is no such folder when several create the file
@@ -198,7 +260,17 @@ final class YapNoFollowFolder {
 
     /// Bytes, not characters: an accent after a slash makes the two one character.
     private static func hasParentOrNul<Bytes: Collection>(_ bytes: Bytes) -> Bool where Bytes.Element == UInt8 {
-        bytes.contains(0) || bytes.split(separator: slash).contains { $0.elementsEqual("..".utf8) }
+        bytes.contains(0) || bytes.split(separator: slash).contains { isParent(String(decoding: $0, as: UTF8.self)) }
+    }
+
+    /// `..`, also with accents before, on or after the dots: it reads as `..` and is no name of ours.
+    private static func isParent(_ name: String) -> Bool {
+        name.unicodeScalars.lazy.filter {
+            switch $0.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark: return false
+            default: return true
+            }
+        }.elementsEqual("..".unicodeScalars)
     }
 
     /// `false` for a URL that says, or hides behind `%`, something no path of ours has: `..`, a
@@ -261,7 +333,7 @@ final class YapNoFollowFolder {
     }
 
     private static func isFileName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(UInt8(ascii: "/")) && !name.utf8.contains(0)
+        !name.isEmpty && name != "." && !isParent(name) && !name.utf8.contains(UInt8(ascii: "/")) && !name.utf8.contains(0)
     }
 
     // MARK: Calls
