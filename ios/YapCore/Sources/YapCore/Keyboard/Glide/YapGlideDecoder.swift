@@ -58,6 +58,32 @@ public struct YapGlideKeyboardGeometry: Equatable, Sendable {
     }
 }
 
+/// A word the user has put in place of the one a swipe was read as.
+public struct YapGlideCorrection: Equatable, Sendable {
+    /// What the swipe was read as, lowercased.
+    public var predicted: String
+    /// What the user wanted, lowercased.
+    public var intended: String
+    /// What `intended` gains where a swipe would otherwise be read as `predicted`.
+    public var bonus: Double
+
+    public init(predicted: String, intended: String, bonus: Double) {
+        self.predicted = predicted
+        self.intended = intended
+        self.bonus = bonus
+    }
+}
+
+/// What the decoder may know of the person swiping. `YapPersonalKeyboardModel` is one.
+public protocol YapGlidePersonalizing: Sendable {
+    /// Where this user's thumbs land on each key.
+    var glideThumbDrift: YapThumbDriftProfile { get }
+    /// What each of `words` gains, in the decoder's units: one number for each, in order.
+    func glideBoosts(for words: [String], after previousWord: String?) -> [Double]
+    /// The corrections this user has made to any of `predicted`, which are lowercased.
+    func glideCorrections(forPredicted predicted: Set<String>) -> [YapGlideCorrection]
+}
+
 /// Reads the path of a finger across the letter keys as a word.
 ///
 /// A path is compared with the path each word would make through the middle of its keys.
@@ -116,12 +142,21 @@ public struct YapGlideDecoder: Sendable {
     static let evidenceTravelLimit = 14.0
     /// What a word the previous one usually leads to gains.
     static let followerBonus = 0.55
+    /// The most a word gains for being one this user types. Enough to settle a close call.
+    static let maximumPersonalBoost = 1.0
+    /// The most a word gains for having been put in another's place. A path drawn clearly
+    /// through the other word's keys still reads as that word.
+    public static let maximumCorrectionBonus = 2.4
 
     /// The lexicons to read from: the language's, and the user's own words.
     public var lexicons: [YapGlideLexicon]
+    /// What has been learned from this user's own swipes. Without it every path is read
+    /// the same way for everyone.
+    public var personalization: (any YapGlidePersonalizing)?
 
-    public init(lexicons: [YapGlideLexicon] = [.english]) {
+    public init(lexicons: [YapGlideLexicon] = [.english], personalization: (any YapGlidePersonalizing)? = nil) {
         self.lexicons = lexicons
+        self.personalization = personalization
     }
 
     /// The words `path` could be, likeliest first.
@@ -138,6 +173,7 @@ public struct YapGlideDecoder: Sendable {
         limit: Int = 3
     ) -> [YapGlideCandidate] {
         guard path.count >= 2, limit > 0 else { return [] }
+        let geometry = personalization.map { geometry.adapted(by: $0.glideThumbDrift) } ?? geometry
         let unit = Double(geometry.keyPitch)
 
         // Everything from here on is in key widths.
@@ -338,7 +374,10 @@ public struct YapGlideDecoder: Sendable {
             results.append(YapGlideCandidate(word: text, score: score, distance: distance))
         }
 
-        results.sort { $0.score != $1.score ? $0.score > $1.score : $0.word < $1.word }
+        Self.sort(&results)
+        if let personalization {
+            Self.personalize(&results, with: personalization, previousWord: previousWord)
+        }
         var unique: [YapGlideCandidate] = []
         var seen = Set<String>()
         for candidate in results where seen.insert(candidate.word.lowercased()).inserted {
@@ -346,6 +385,51 @@ public struct YapGlideDecoder: Sendable {
             if unique.count == limit { break }
         }
         return unique
+    }
+
+    // MARK: Personal scoring
+
+    private static func sort(_ results: inout [YapGlideCandidate]) {
+        results.sort { $0.score != $1.score ? $0.score > $1.score : $0.word < $1.word }
+    }
+
+    /// Weighs the words the geometry allowed by what is known of this user. No word is
+    /// added that the path does not fit.
+    ///
+    /// A correction only counts where the swipe would have been read as the word it
+    /// corrects: "pit" put right to "put" says nothing about a swipe that reads as "pout".
+    /// It is followed from the winner on, so a correction of a corrected word holds too.
+    private static func personalize(
+        _ results: inout [YapGlideCandidate],
+        with personalization: any YapGlidePersonalizing,
+        previousWord: String?
+    ) {
+        guard results.count > 1 else { return }
+        let boosts = personalization.glideBoosts(for: results.map(\.word), after: previousWord)
+        for index in results.indices where index < boosts.count && boosts[index].isFinite {
+            results[index].score += min(max(boosts[index], 0), maximumPersonalBoost)
+        }
+        sort(&results)
+
+        let keys = results.map { YapKeyboardEditDistance.normalized($0.word) }
+        let corrections = personalization.glideCorrections(forPredicted: Set(keys))
+        guard !corrections.isEmpty else { return }
+        var winner = 0
+        var visited: Set<String> = [keys[0]]
+        while true {
+            var next: (index: Int, score: Double)?
+            for correction in corrections
+            where correction.predicted == keys[winner] && correction.bonus.isFinite && !visited.contains(correction.intended) {
+                guard let index = keys.firstIndex(of: correction.intended) else { continue }
+                let score = results[index].score + min(max(correction.bonus, 0), maximumCorrectionBonus)
+                if score > results[winner].score, score > next?.score ?? -.infinity { next = (index, score) }
+            }
+            guard let next else { break }
+            results[next.index].score = next.score
+            visited.insert(keys[next.index])
+            winner = next.index
+        }
+        sort(&results)
     }
 
     // MARK: Arithmetic
