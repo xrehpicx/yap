@@ -134,7 +134,20 @@ enum YapOnDeviceText {
 
     // MARK: Yes and no
 
-    /// The part of a sentence that says one thing, and whether it says that it is not so.
+    /// Like `content`, with a verb the same in every form: "sign", "signs" and "signed".
+    static func stems(_ text: String) -> Set<String> {
+        Set(words(text).filter { !stopwords.contains($0) }.map { word in
+            var stem = word
+            if let ending = ["ing", "ed", "es", "s", "e"].first(where: { word.hasSuffix($0) && word.count - $0.count >= 3 }) {
+                stem = String(word.dropLast(ending.count))
+            }
+            // "Shipped" is "ship".
+            if stem.count > 3, let last = stem.last, stem.dropLast().last == last { stem.removeLast() }
+            return String(stem.prefix(5))
+        })
+    }
+
+    /// The part of a sentence with one predicate, and whether it says that it is not so.
     struct Clause: Sendable {
         var words: Set<String>
         var isNegative: Bool
@@ -147,23 +160,100 @@ enum YapOnDeviceText {
         #"\b(?:refus(?:e|es|ed|ing|al)|declin(?:e|es|ed|ing)|block(?:s|ed|er|ers|ing)?|reject(?:s|ed|ing|ion)?|den(?:y|ies|ied)|veto(?:es|ed)?|cancel\w*|call(?:ed|ing)? off|turn(?:ed|ing)? down|fail(?:s|ed)? to)\b"#
     /// "No, …" answers somebody else, "…, didn't we?" asks, and "not only" is a yes.
     private static let particles = #"^\W*no\b\s*[,.!]|\b\w+n't (?:i|we|you|he|she|it|they)\s*(?=\?)|\bnot only\b"#
-    /// Where a no stops counting. "And" only before a new subject: in "we didn't approve the
-    /// budget and the venue" it counts for both.
+    /// Where a no always stops counting.
     private static let clauseBreaks =
-        #"[;:—–]\s+|,?\s+(?:but|however|although|though|whereas|while|because|yet)\s+|,\s+(?=not\b)|,?\s+(?:and|so|then)\s+(?=(?:i|we|you|he|she|it|they|that|there|let's)\b)"#
-    /// The beginnings of the words for something being settled. Turned around, these do harm.
-    private static let outcomes: Set<String> = [
-        "appro", "agree", "accep", "confi", "launc", "relea", "merge", "finis", "compl", "ship", "shipp", "sign", "signe",
-        "hire", "hired", "fund", "funde",
-    ]
+        #"[;:—–]\s+|,?\s+(?:but|however|although|though|whereas|while|because|yet)\s+|,\s+(?=not\b)|,?\s+(?=(?:without|unless|until|before|after|if|when)\b)|,?\s+(?:and|so|then)\s+(?=(?:i|we|you|he|she|it|they|that|there|let's)\b)"#
+    /// The words for something being settled. Turned around, these do harm.
+    private static let outcomes = stems(
+        "approve approval agree accept confirm launch release merge finish complete ship sign hire fund"
+    )
 
+    /// Between things said in a row. Each line after the first starts with its "and", "or" or
+    /// "nor", or with a space for a comma.
+    private static let coordinators = #",?\s+(?:and/)?(and|or|nor)\s+|,\s+"#
+    /// A no that is passed on: "refused to approve the budget or sign the contract".
+    private static let governingRefusals = #"\b(?:refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|fail(?:s|ed)?) to\b"#
+    private static let subject = #"^\W*(?:i|we|you|he|she|it|they|there|let's)\b"#
+    private static let determiners = "the|a|an|our|my|your|their|his|her|its|this|that|these|those|any|some|no|another"
+    /// A verb that stands on its own, so a "not" before the "and" is not about it.
+    private static let finiteVerbs =
+        #"^\W*to\b|\b(?:is|are|was|were|has|have|had|do|does|did|will|would|can|could|should|must|may|might)\b|'(?:ll|ve|re)\b"#
+        + #"|\b(?:sent|went|made|took|got|gave|paid|built|bought|sold|chose|kept|left|met|won|lost|began|said|told|found|held|led|ran|wrote)\b"#
+        + #"|\b(?:wants|needs|says|thinks|goes|works|agrees|approves|signs|plans|takes|makes)\b"#
+        + #"|(?<!\b(?:\#(determiners))\s)\b(?!(?:need|speed|feed|seed|indeed|hundred|embed)\b)\w{2,}ed\b"#
+    private static let plainVerbs =
+        "approve|agree|accept|confirm|launch|release|merge|finish|complete|ship|sign|hire|fund|book|buy|sell|send|start|stop|keep|move|pay"
+        + "|make|take|change|add|open|close|delay|cut|drop|go|get|build|test|run|call|write|review|schedule|order|publish|announce|invite"
+        + "|remove|replace|extend|raise|share|tell|ask|give|use|update|fix|plan|meet|postpone|renew|increase|reduce|let|put|set|choose"
+    /// "Hire a designer", "sign contracts", "quickly do it": a verb that leans on the one before.
+    private static let leaningVerbs =
+        #"^\W*(?:\w+ly\s+)?(?:(?:\#(plainVerbs))\s+\w|(?!(?:\#(determiners)|all|both|half|for|with|of|in|on|at|to|from|by|about|as|than|over|under|into|like|just|only|also|even|maybe|then)\b)\w+\s+(?:\#(determiners)|it|them|him|us|me)\b)"#
+
+    /// The predicates of `text`, each with its own yes or no. In "we did not approve the budget
+    /// or cancel the launch" the "not" is about both, and "cancel" only about the launch.
     static func clauses(_ text: String) -> [Clause] {
         sentences(withoutManners(text)).flatMap { sentence in
             replacing(clauseBreaks, in: replacing(particles, in: sentence), with: "\n").components(separatedBy: "\n")
-        }.compactMap { part in
-            let words = content(replacing(negators, in: part, with: " "))
+        }.flatMap(predicates)
+    }
+
+    /// What comes before the verb.
+    private static let opening =
+        #"^.*?(?=\s(?:is|are|was|were|has|have|had|do|does|did|will|would|can|could|should|must|may|might|not|never|cannot|\w+n't|\w+ed)\b)"#
+
+    private struct Part {
+        var text: String
+        /// Who or what it is about, when only an earlier part says so.
+        var about = ""
+        /// A "not" from an earlier part.
+        var isUnderNo = false
+        var hasNo: Bool { isUnderNo || YapOnDeviceText.contains(YapOnDeviceText.negators, in: text) }
+    }
+
+    private static func predicates(_ clause: String) -> [Clause] {
+        func hasPredicate(_ text: String) -> Bool {
+            [negators, refusals, subject, finiteVerbs, leaningVerbs, #"\b(?:\#(plainVerbs))\b"#].contains { contains($0, in: text) }
+        }
+        var parts: [Part] = []
+        var about = ""
+        for (index, line) in replacing(coordinators, in: clause, with: "\n$1 ").components(separatedBy: "\n").enumerated() {
+            guard index > 0, let last = parts.last else {
+                parts.append(Part(text: line))
+                about = matches(opening, in: line).first ?? ""
+                continue
+            }
+            let words = line.drop { $0 != " " }
+            let text = String(words), joint = line.prefix(line.count - words.count).lowercased()
+            let isFinite = contains(subject, in: text) || contains(finiteVerbs, in: text)
+            // "The budget and the venue" is one thing, before the verb as well as after it.
+            guard hasPredicate(last.text), isFinite || [negators, refusals, leaningVerbs].contains(where: { contains($0, in: text) }) else {
+                parts[parts.count - 1].text += " " + joint + text
+                if parts.count == 1 { about = matches(opening, in: parts[0].text).first ?? "" }
+                continue
+            }
+            let isPassedOn: Bool
+            switch joint {
+            case "nor": isPassedOn = true
+            case "or": isPassedOn = !contains(subject, in: text)
+            default: isPassedOn = !isFinite
+            }
+            // "We did not book or cancel the venue": the venue is what was not booked, too.
+            let hasOwnSubject = contains(subject, in: text) || contains(#"^\W*(?:\#(determiners))\b"#, in: text)
+            if !hasOwnSubject, stems(replacing(negators, in: last.text, with: " ")).subtracting(stems(about)).count == 1 {
+                parts[parts.count - 1].text += " " + replacing(
+                    #"^\W*(?:\w+ly\s+)?[\w']+"#, in: replacing(negators, in: text)
+                )
+            }
+            let passes = last.hasNo != contains(governingRefusals, in: last.text)
+            if hasOwnSubject { about = matches(opening, in: text).first ?? "" }
+            parts.append(Part(text: text, about: hasOwnSubject ? "" : about, isUnderNo: joint == "nor" || (isPassedOn && passes)))
+        }
+        return parts.compactMap { part in
+            let words = stems(replacing(negators, in: part.text + " " + part.about, with: " "))
             guard !words.isEmpty else { return nil }
-            return Clause(words: words, isNegative: contains(negators, in: part) != contains(refusals, in: part))
+            // Two refusals are a yes: "refused to cancel".
+            let isRefused = matches(refusals, in: part.text).count % 2 == 1
+            return Clause(words: words, isNegative: part.hasNo != isRefused)
         }
     }
 
@@ -541,7 +631,7 @@ public enum YapMeetingCardTasks {
         let numbers = YapOnDeviceText.numbers(transcript)
         let links = YapOnDeviceText.links(transcript)
         let said = turns.flatMap { YapOnDeviceText.clauses($0.text) }
-        let names = turns.reduce(into: Set<String>()) { $0.formUnion(YapOnDeviceText.content($1.speaker)) }
+        let names = turns.reduce(into: Set<String>()) { $0.formUnion(YapOnDeviceText.stems($1.speaker)) }
 
         var found: [Section: [String]] = [:]
         var section: Section?

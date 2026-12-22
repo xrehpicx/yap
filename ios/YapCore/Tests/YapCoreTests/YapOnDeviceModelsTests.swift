@@ -459,6 +459,128 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: elsewhere.fileURL), before)
     }
 
+    /// Review 2, finding 1: a Mac's profiles have no version, and take nobody's place.
+    func testMacProfilesMergeWithTheOthersInAnyOrder() throws {
+        let id = UUID().uuidString
+        let later = now.addingTimeInterval(60)
+        let iPhone = try voices(optedIn: true, "iphone")
+        try iPhone.merge(remote: [profile("Maya", axis(0), id: id, samples: 2, version: 3)])
+        try iPhone.merge(remote: [profile("Maya", voice(0.85, 0.2), samples: 4, version: 2)])
+        let versioned = try XCTUnwrap(iPhone.profiles(privacyLockEnabled: false).first)
+        XCTAssertEqual(versioned.sampleCount, 6)
+        let remote = [
+            versioned,
+            try profile("MAYA", voice(0.9, 0.1), id: id, samples: 5, at: later, version: 0),
+            // An older state of the same, and somebody's own Mac.
+            try profile("Maya", voice(0.7, 0.6), id: id, samples: 9, version: 0),
+            try profile("maya", voice(0.8, -0.2), samples: 7, version: 0),
+        ]
+        let base = try profile("maya", axis(0), id: id, samples: 1, at: now.addingTimeInterval(-60), version: 1)
+        var orders: [[Int]] = [[]]
+        for _ in remote { orders = orders.flatMap { order in remote.indices.filter { !order.contains($0) }.map { order + [$0] } } }
+        XCTAssertEqual(orders.count, 24)
+
+        var seen: [YapVoiceprintProfile] = []
+        for (number, order) in orders.enumerated() {
+            let atOnce = try voices(optedIn: true, "once\(number)"), inTurn = try voices(optedIn: true, "turn\(number)")
+            for store in [atOnce, inTurn] { try store.merge(remote: [base]) }
+            try atOnce.merge(remote: order.map { remote[$0] })
+            for index in order { try inTurn.merge(remote: [remote[index]]) }
+            // Grouped another way: the last two meet elsewhere first.
+            let elsewhere = try voices(optedIn: true, "else\(number)"), grouped = try voices(optedIn: true, "group\(number)")
+            for store in [elsewhere, grouped] { try store.merge(remote: [base]) }
+            for index in order.suffix(2) { try elsewhere.merge(remote: [remote[index]]) }
+            for index in order.prefix(2) { try grouped.merge(remote: [remote[index]]) }
+            try grouped.merge(remote: elsewhere.profiles(privacyLockEnabled: false))
+            for store in [atOnce, inTurn, grouped] {
+                seen += store.profiles(privacyLockEnabled: false)
+                XCTAssertEqual(try store.merge(remote: remote).updated, 0)
+                let reread = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+                XCTAssertEqual(reread.profiles(privacyLockEnabled: false), store.profiles(privacyLockEnabled: false))
+            }
+        }
+        XCTAssertEqual(seen.count, orders.count * 3)
+        // Everything about them, not only the voice.
+        for other in seen { XCTAssertEqual(other, seen[0]) }
+        XCTAssertEqual(seen[0].sampleCount, 2 + 4 + 5 + 7)
+        XCTAssertEqual(seen[0].displayName, "MAYA")
+        XCTAssertEqual(seen[0].contributions.count, 4)
+    }
+
+    /// The same without anybody known beforehand, so the Mac's may be the first to come.
+    func testAMacProfileThatComesFirstIsNotReplacedEither() throws {
+        let id = UUID().uuidString
+        let mac = try profile("Maya", voice(0.9), id: id, samples: 5, version: 0)
+        let iPhone = try profile("Maya", axis(0), id: id, samples: 2, version: 3)
+        let one = try voices(optedIn: true, "one"), two = try voices(optedIn: true, "two")
+        for profile in [mac, iPhone] { try one.merge(remote: [profile]) }
+        for profile in [iPhone, mac] { try two.merge(remote: [profile]) }
+        XCTAssertEqual(one.profiles(privacyLockEnabled: false), two.profiles(privacyLockEnabled: false))
+        XCTAssertEqual(one.profiles(privacyLockEnabled: false).first?.sampleCount, 7)
+        // What is learned here is this iPhone's, and the Mac's stays the Mac's.
+        let alone = try voices(optedIn: true, "alone")
+        try alone.merge(remote: [mac])
+        let learned = try alone.confirm(name: "Maya", embedding: axis(0), now: now).profile
+        XCTAssertEqual(learned.sampleCount, 6)
+        XCTAssertEqual(learned.contributions["legacy:\(id)"], mac.contributions["legacy:\(id)"])
+        try alone.delete(id: id)
+        XCTAssertEqual(try alone.merge(remote: [mac]).skippedDeleted, 1)
+    }
+
+    /// Everything in a folder, to show that nothing in it was touched.
+    private func contents(_ directory: URL) throws -> [String: Data] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .reduce(into: [:]) { $0[$1.lastPathComponent] = try Data(contentsOf: $1) }
+    }
+
+    /// Review 2, finding 2.
+    func testVoicesAreNotKeptBehindALinkedFolder() throws {
+        let decoy = try voices(optedIn: true, "decoy")
+        try decoy.confirm(name: "Maya", embedding: axis(0))
+        let target = decoy.fileURL.deletingLastPathComponent()
+        let before = try contents(target)
+        func check(_ store: YapVoiceprintStore, _ line: UInt = #line) throws {
+            XCTAssertEqual(store.storageProblem, .storageCorrupt, line: line)
+            XCTAssertFalse(store.isOptedIn, line: line)
+            XCTAssertTrue(store.profiles(privacyLockEnabled: false).isEmpty, line: line)
+            XCTAssertEqual(store.match(axis(0), privacyLockEnabled: false), .unlabeled(.storageUnavailable), line: line)
+            let changes: [() throws -> Void] = [
+                { try store.optIn() }, { try store.optOut() }, { try store.deleteAll() }, { try store.reset() },
+                { try store.confirm(name: "Alex", embedding: self.axis(1)) }, { try store.merge(remote: []) },
+            ]
+            for change in changes {
+                XCTAssertThrowsError(try change(), line: line) { XCTAssertEqual($0 as? YapVoiceprintError, .storageCorrupt, line: line) }
+            }
+            XCTAssertEqual(try contents(target), before, line: line)
+        }
+        let link = folder.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        try check(YapVoiceprintStore(directory: link))
+        try check(YapVoiceprintStore(directory: URL(fileURLWithPath: link.path + "/", isDirectory: true)))
+
+        // Swapped for a link after it was read.
+        let open = try voices(optedIn: true, "open")
+        try open.confirm(name: "Alex", embedding: axis(1))
+        let place = open.fileURL.deletingLastPathComponent(), aside = folder.appendingPathComponent("aside")
+        try FileManager.default.moveItem(at: place, to: aside)
+        try FileManager.default.createSymbolicLink(at: place, withDestinationURL: target)
+        try check(open)
+        try FileManager.default.removeItem(at: place)
+        try FileManager.default.moveItem(at: aside, to: place)
+        XCTAssertEqual(open.profiles(privacyLockEnabled: false).map(\.displayName), ["Alex"])
+
+        // Only the file.
+        try FileManager.default.removeItem(at: open.fileURL)
+        try FileManager.default.createSymbolicLink(at: open.fileURL, withDestinationURL: decoy.fileURL)
+        XCTAssertThrowsError(try open.confirm(name: "Sam", embedding: axis(2))) { XCTAssertEqual($0 as? YapVoiceprintError, .storageCorrupt) }
+        XCTAssertEqual(try contents(target), before)
+        // To nowhere, and nothing is made there.
+        let nowhere = folder.appendingPathComponent("nowhere"), dangling = folder.appendingPathComponent("dangling")
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: nowhere)
+        XCTAssertThrowsError(try YapVoiceprintStore(directory: dangling).optIn())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
+    }
+
     // MARK: - Sound highlights
 
     private func frame(_ start: TimeInterval, _ probabilities: [String: Float]) -> YapAcousticFrame {
@@ -740,6 +862,53 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertFalse(isKept("We booked the venue", "We approved the budget.", "We did not book the venue."))
     }
 
+    /// Review 2, finding 4: each predicate has its own yes or no.
+    func testANoIsHeldAgainstTheVerbItIsAbout() {
+        func isKept(_ line: String, _ said: String) -> Bool {
+            let turns = [turn(said, speaker: "Maya"), turn("The site copy is in review.", speaker: "Alex")]
+            let answer = "BULLETS:\n- The site copy is in review\nDECISIONS:\n- \(line)"
+            return YapMeetingCardTasks.parse(answer, turns: turns)?.decisions == [line]
+        }
+        let mixed = "We did not approve the budget or cancel the launch"
+        let cases: [(said: String, kept: [String], dropped: [String])] = [
+            (mixed, ["We did not approve the budget", "We did not cancel the launch", mixed],
+             ["We approved the budget", "The budget was approved", "We cancelled the launch", "We approved the budget and cancelled the launch"]),
+            ("We did not cancel the launch or approve the budget.", ["We did not approve the budget"],
+             ["We approved the budget", "We cancelled the launch"]),
+            ("We did not approve the budget, cancel the launch, or hire a designer.", ["We did not hire a designer"],
+             ["We approved the budget", "We cancelled the launch", "We hired a designer"]),
+            ("We neither approved the budget nor cancelled the launch.", ["We did not approve the budget"],
+             ["We approved the budget", "We cancelled the launch"]),
+            ("We refused to approve the budget or cancel the launch.", ["We did not approve the budget"],
+             ["We approved the budget", "We cancelled the launch"]),
+            ("We approved the budget and did not book the venue.", ["We approved the budget", "We did not book the venue"],
+             ["We did not approve the budget", "We booked the venue"]),
+            ("We did not approve the budget and booked the venue.", ["We booked the venue", "We did not approve the budget"],
+             ["We approved the budget", "We did not book the venue"]),
+            ("We did not approve the budget; cancel the launch.", ["We did not approve the budget"], ["We approved the budget"]),
+            ("We did not approve the budget but cancelled the launch.", ["We cancelled the launch"],
+             ["We approved the budget", "We did not cancel the launch"]),
+            ("We did not book or cancel the venue.", [], ["We booked the venue", "We cancelled the venue"]),
+            ("The vendor did not review or sign the contract.", ["The vendor did not sign the contract"], ["The vendor signed the contract"]),
+            ("The budget was not discussed or approved.", ["The budget was not approved"], ["The budget was approved"]),
+            ("We did not approve the budget, and we cancelled the launch.", ["We cancelled the launch"], ["We approved the budget"]),
+            ("We can't approve the budget or, frankly, launch the app.", [], ["We approved the budget", "We launched the app"]),
+            ("The venue was inspected and not booked.", ["The venue was inspected", "The venue was not booked"], ["The venue was booked"]),
+            ("Legal rejected the proposal and finance approved the budget.", ["Finance approved the budget", "Legal rejected the proposal"],
+             ["Legal approved the proposal", "Finance rejected the budget"]),
+            ("We won’t approve the budget or launch.", [], ["We approved the budget", "We launch"]),
+            ("We refused to cancel the launch.", ["We did not cancel the launch"], ["We cancelled the launch"]),
+            ("We launched without approving the budget.", ["We launched"], ["We did not launch", "We approved the budget"]),
+            // A list of things is one predicate, on either side of the verb.
+            ("We did not approve the budget or the venue.", ["We did not approve the venue"], ["We approved the budget", "We approved the venue"]),
+            ("The venue and the hotel were not booked.", ["The venue was not booked"], ["The venue was booked", "The hotel was booked"]),
+        ]
+        for (said, kept, dropped) in cases {
+            for line in kept { XCTAssertTrue(isKept(line, said), "\(line) / \(said)") }
+            for line in dropped { XCTAssertFalse(isKept(line, said), "\(line) / \(said)") }
+        }
+    }
+
     func testACardThatTurnsTheMeetingAroundIsReplacedByItsOwnWords() async {
         let turns = [turn("We did not approve the budget."), turn("The venue is still open.")]
         let card = await YapOnDeviceLLMPlanner(model: StubModel(answer: "BULLETS:\n- We approved the budget"))
@@ -930,6 +1099,45 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(vault.stickers(privacyLockEnabled: false).map(\.caption), ["s4"])
     }
 
+    /// Review 2, finding 3.
+    func testStickersAreNotKeptBehindALinkedFolder() throws {
+        let real = YapStickerCutoutVault(containerURL: folder.appendingPathComponent("real"))
+        let sticker = try real.add(pngData: png(), caption: "Otter", now: now)
+        // Old and without a record: in a folder of the vault's own it would be cleared away.
+        let orphan = real.directory.appendingPathComponent("\(UUID().uuidString).png")
+        try png().write(to: orphan)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-9_000)], ofItemAtPath: orphan.path)
+        let before = try contents(real.directory)
+
+        func check(_ vault: YapStickerCutoutVault, _ line: UInt = #line) throws {
+            XCTAssertTrue(vault.stickers(privacyLockEnabled: false).isEmpty, line: line)
+            XCTAssertNil(vault.pngData(for: sticker.id, privacyLockEnabled: false), line: line)
+            XCTAssertNil(vault.fileURL(filename: sticker.filename), line: line)
+            XCTAssertFalse(vault.delete(sticker.id), line: line)
+            let changes: [() throws -> Void] = [
+                { try vault.add(pngData: self.png(), now: self.now) }, { try vault.markUsed(sticker.id) },
+                { try vault.setCaption("x", tag: nil, for: sticker.id) }, { try vault.deleteAll() },
+            ]
+            for change in changes {
+                XCTAssertThrowsError(try change(), line: line) { XCTAssertEqual($0 as? YapStickerVaultError, .storageUnavailable, line: line) }
+            }
+            XCTAssertEqual(try contents(real.directory), before, line: line)
+        }
+        let linked = YapStickerCutoutVault(containerURL: folder.appendingPathComponent("linked"))
+        try FileManager.default.createDirectory(at: linked.directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linked.directory, withDestinationURL: real.directory)
+        try check(linked)
+
+        // Swapped for a link while in use.
+        let open = YapStickerCutoutVault(containerURL: folder.appendingPathComponent("open"))
+        try open.add(pngData: png(), now: now)
+        try FileManager.default.removeItem(at: open.directory)
+        try FileManager.default.createSymbolicLink(at: open.directory, withDestinationURL: real.directory)
+        try check(open)
+        try FileManager.default.removeItem(at: open.directory)
+        XCTAssertNoThrow(try open.add(pngData: png(), now: now))
+    }
+
     func testSearchCaptionsAndDeleting() throws {
         let vault = YapStickerCutoutVault(containerURL: folder)
         let otter = try vault.add(pngData: png(), caption: "Café otter", tag: "animals")
@@ -1118,7 +1326,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
             .appendingPathComponent("Sources/YapCore/OnDeviceModels", isDirectory: true)
         let files = try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(files.count, 6)
+        XCTAssertEqual(files.count, 7)
         for file in files {
             let text = try String(contentsOf: file, encoding: .utf8)
             let imports = text.components(separatedBy: .newlines).filter { $0.contains("import ") && !$0.hasPrefix("//") && !$0.contains("///") }
