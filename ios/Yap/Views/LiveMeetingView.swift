@@ -86,6 +86,8 @@ struct LiveMeetingView: View {
             flushNotes()
             path = [.meeting(YapMeetingLibrary.localID(meetingID))]
         }
+        // On a stand or on power the page stays readable, and face-down the screen is dark.
+        .yapScreenAwake(.init(isRecording: model.activeMeeting != nil && !model.isMeetingPaused))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live_meeting")
     }

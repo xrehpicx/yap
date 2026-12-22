@@ -29,6 +29,7 @@
 		D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */; };
 		DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */; };
 		DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */; };
+		C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A0A1000000000000000002 /* YapCraftC6Tests.swift */; };
 		DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A100000000000000000B /* YapHardwareDeckTests.swift */; };
 		DC12B2000000000000000001 /* YapAmbientDeckDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */; };
 		BE9691A724AF88D18A2EBC23 /* KeyboardSandboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */; };
@@ -91,6 +92,7 @@
 		DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000008 /* YapDeckMeter.swift */; };
 		DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000009 /* YapMeetingAudio.swift */; };
 		DC12A200000000000000000A /* YapClipRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A100000000000000000A /* YapClipRecorder.swift */; };
+		C6A0A2000000000000000001 /* YapScreenAwakeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A0A1000000000000000001 /* YapScreenAwakeCoordinator.swift */; };
 		50FD0A200000000000000002 /* SoundPackSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50FD0A100000000000000002 /* SoundPackSettingsView.swift */; };
 		50FD0A200000000000000001 /* YapSoundEffects.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50FD0A100000000000000001 /* YapSoundEffects.swift */; };
 		C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */; };
@@ -278,6 +280,7 @@
 		D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9MeetingsAmbientTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9MeetingsAmbientTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild10MeetingTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild10MeetingTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraLensAndSyncTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCameraLensAndSyncTests.swift"; sourceTree = "<group>"; };
+		C6A0A1000000000000000002 /* YapCraftC6Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCraftC6Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapCraftC6Tests.swift"; sourceTree = "<group>"; };
 		DC12A100000000000000000B /* YapHardwareDeckTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapHardwareDeckTests.swift"; path = "YapCore/Tests/YapCoreTests/YapHardwareDeckTests.swift"; sourceTree = "<group>"; };
 		DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapAmbientDeckDeviceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapAmbientDeckDeviceTests.swift"; sourceTree = "<group>"; };
 		15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardSandboxView.swift"; path = "Yap/Views/KeyboardSandboxView.swift"; sourceTree = "<group>"; };
@@ -330,6 +333,7 @@
 		DC12A1000000000000000008 /* YapDeckMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckMeter.swift"; path = "Yap/Services/YapDeckMeter.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000009 /* YapMeetingAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingAudio.swift"; path = "Yap/Services/YapMeetingAudio.swift"; sourceTree = "<group>"; };
 		DC12A100000000000000000A /* YapClipRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapClipRecorder.swift"; path = "Yap/Services/YapClipRecorder.swift"; sourceTree = "<group>"; };
+		C6A0A1000000000000000001 /* YapScreenAwakeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapScreenAwakeCoordinator.swift"; path = "Yap/Services/YapScreenAwakeCoordinator.swift"; sourceTree = "<group>"; };
 		50FD0A100000000000000002 /* SoundPackSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SoundPackSettingsView.swift"; path = "Yap/Views/SoundPackSettingsView.swift"; sourceTree = "<group>"; };
 		50FD0A100000000000000001 /* YapSoundEffects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSoundEffects.swift"; path = "Yap/Services/YapSoundEffects.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureIntent.swift"; path = "Shared/YapCameraCaptureIntent.swift"; sourceTree = "<group>"; };
@@ -561,6 +565,7 @@
 				DC12A1000000000000000008 /* YapDeckMeter.swift */,
 				DC12A1000000000000000009 /* YapMeetingAudio.swift */,
 				DC12A100000000000000000A /* YapClipRecorder.swift */,
+				C6A0A1000000000000000001 /* YapScreenAwakeCoordinator.swift */,
 				50FD0A100000000000000002 /* SoundPackSettingsView.swift */,
 				50FD0A100000000000000001 /* YapSoundEffects.swift */,
 				5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */,
@@ -691,6 +696,7 @@
 				D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */,
 				DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */,
 				DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */,
+				C6A0A1000000000000000002 /* YapCraftC6Tests.swift */,
 				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
 				DC12A100000000000000000B /* YapHardwareDeckTests.swift */,
 				DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */,
@@ -1023,6 +1029,7 @@
 				DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */,
 				DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */,
 				DC12A200000000000000000A /* YapClipRecorder.swift in Sources */,
+				C6A0A2000000000000000001 /* YapScreenAwakeCoordinator.swift in Sources */,
 				50FD0A200000000000000002 /* SoundPackSettingsView.swift in Sources */,
 				50FD0A200000000000000001 /* YapSoundEffects.swift in Sources */,
 				C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */,
@@ -1114,6 +1121,7 @@
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,
 				DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */,
+				C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */,
 				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,
 				DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */,
 				DC12B2000000000000000001 /* YapAmbientDeckDeviceTests.swift in Sources */,

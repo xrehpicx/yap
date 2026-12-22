@@ -93,6 +93,14 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         return addMicrophone(to: session) ? .sound : .pictureOnly(.microphoneDenied)
     }
 
+    /// Sets `session` up for clips once more after iOS had taken the camera away: a call
+    /// leaves the audio session off, and a restart of the media services leaves nothing of
+    /// it. Inside a configuration. Returns what `attach` does.
+    func reattach(to session: AVCaptureSession, track: YapClipAudio.Track) -> YapClipAudio.Track? {
+        removeMicrophone(from: session)
+        return attach(to: session, track: track)
+    }
+
     /// Takes clips out of `session` again: set to Photo. Inside a configuration.
     func detach(from session: AVCaptureSession) {
         removeMicrophone(from: session)
@@ -184,6 +192,9 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         return true
     }
 
+    /// A clip is being written. On the session queue.
+    var isRecording: Bool { output.isRecording }
+
     func stop() {
         guard output.isRecording else { return }
         output.stopRecording()
@@ -204,10 +215,16 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         from connections: [AVCaptureConnection],
         error: Error?
     ) {
-        // A clip that reached its longest, or was cut short by the viewfinder going away,
-        // ends with an error and is whole all the same: the error says so.
-        let isWhole = error == nil
-            || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) == true
+        // A clip that reached its longest, or was cut short by a call, the lock button, the
+        // heat or the viewfinder going away, ends with an error and is whole all the same:
+        // the error says so.
+        let isWhole = YapCameraResiliencePolicy.keepsClip(
+            hasError: error != nil,
+            finishedSuccessfully: (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool
+        )
+        if let error {
+            yapLog(.app, "camera.clip_cut_short", ["code": YapDiagnosticLog.code(for: error), "kept": isWhole])
+        }
         DispatchQueue.main.async {
             let completion = self.completion
             self.completion = nil
