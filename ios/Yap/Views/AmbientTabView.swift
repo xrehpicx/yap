@@ -30,7 +30,8 @@ struct AmbientTabView: View {
     /// Photos taken in Yap. They sit on the rail between the moments.
     @ObservedObject private var visual = YapVisualCaptureService.shared
 
-    /// `yyyy-MM-dd`. `nil` is today, so the tab moves on by itself at midnight.
+    /// `yyyy-MM-dd`. `nil` is today, so the tab moves on by itself at midnight. What was picked
+    /// may have left the timeline since: `dayKey` is the day that is shown.
     @State private var selectedDay: String?
     @State private var filter: YapAmbientFilter = .all
     @State private var expanded: Set<String> = []
@@ -63,13 +64,10 @@ struct AmbientTabView: View {
         YapVibesDates.dayKey(for: Date(), calendar: .current)
     }
 
+    /// The day that was picked while the timeline still has it, and today otherwise. Privacy
+    /// Lock takes away the days that had only gaps, and none of them is shown from then on.
     private var dayKey: String {
-        selectedDay ?? todayKey
-    }
-
-    /// Every day there is something from, or a reason why there is not, and today, oldest first.
-    private var dayKeys: [String] {
-        Array(Set(library.ambientDays.map(\.key)).union(library.ambientGaps.keys).union([todayKey])).sorted()
+        library.ambient.selection(selectedDay) ?? todayKey
     }
 
     var body: some View {
@@ -95,6 +93,11 @@ struct AmbientTabView: View {
                         model.widgetDestination = nil
                         open(photo: id, scroller: scroller)
                     }
+            }
+            // A day that has left the timeline is forgotten, not only hidden: it does not come
+            // back by itself when Privacy Lock is turned off again.
+            .onChange(of: library.ambient.dayKeys) {
+                selectedDay = library.ambient.selection(selectedDay)
             }
             // A link that leads to another tab is not left behind the photo one opened.
             .onChange(of: model.selectedTab) { _, tab in
@@ -157,7 +160,8 @@ struct AmbientTabView: View {
     private static let deckAnchor = "ambient-deck"
 
     private func timelinePage(scroller: ScrollViewProxy) -> some View {
-        let day = library.ambientDay(dayKey) ?? YapAmbientDay(key: dayKey, items: [])
+        let dayKey = self.dayKey
+        let day = library.ambient.day(dayKey)
         let vibesDay = model.vibes.snapshot.days.first { $0.date == dayKey }
         let deck = model.deck
         return GeometryReader { viewport in
@@ -190,8 +194,8 @@ struct AmbientTabView: View {
                     day: day,
                     vibesDay: vibesDay,
                     isPrivacyLocked: isPrivacyLocked,
-                    earlier: dayKeys.last { $0 < dayKey },
-                    later: dayKeys.first { $0 > dayKey },
+                    earlier: library.ambient.day(before: dayKey, today: todayKey),
+                    later: library.ambient.day(after: dayKey, today: todayKey),
                     onSelect: { key in
                         withAnimation(.snappy(duration: 0.22)) {
                             select(day: key)
@@ -251,7 +255,7 @@ struct AmbientTabView: View {
                         .padding(.top, 14)
                     }
 
-                    let rows = YapAmbientTimeline.rows(day.items, gaps: library.ambientGaps[dayKey] ?? [], filter: filter)
+                    let rows = library.ambient.rows(on: dayKey, filter: filter)
                     // A day with nothing but gaps is still an empty one. They say why, under it.
                     if rows.allSatisfy(\.isGap) {
                         emptyState(day)
@@ -462,7 +466,7 @@ struct AmbientTabView: View {
     /// Every day's moments, meetings and photos that have the words searched for.
     @ViewBuilder
     private func searchResults(scroller: ScrollViewProxy) -> some View {
-        let found = library.ambientDays.compactMap { day -> (YapAmbientDay, [YapAmbientTimelineItem])? in
+        let found = library.ambient.days.compactMap { day -> (YapAmbientDay, [YapAmbientTimelineItem])? in
             let items = YapAmbientTimeline.search(day.items.filter { !$0.isQuiet }, for: query)
             return items.isEmpty ? nil : (day, items)
         }
@@ -562,7 +566,7 @@ struct AmbientTabView: View {
                 }
                 .accessibilityIdentifier("meeting_toggle_button")
             }
-            if selectedDay != nil {
+            if dayKey != todayKey {
                 Button {
                     withAnimation(.snappy(duration: 0.22)) { selectedDay = nil }
                 } label: {
@@ -590,7 +594,7 @@ struct AmbientTabView: View {
                 )
             }
             #endif
-            if hasTimeline || !library.ambientGaps.isEmpty {
+            if hasTimeline || library.ambient.hasGaps {
                 Button(role: .destructive) {
                     isConfirmingClear = true
                 } label: {
