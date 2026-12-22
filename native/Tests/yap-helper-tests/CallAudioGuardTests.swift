@@ -1,0 +1,113 @@
+import CoreAudio
+import Foundation
+import XCTest
+@testable import yap_helper
+
+final class CallAudioGuardTests: XCTestCase {
+    private typealias User = CallAudioGuard.MicrophoneUser
+
+    private let yap = User(pid: 100, bundleID: "com.yap-dictate.app")
+    private let zoom = User(pid: 200, bundleID: "us.zoom.xos")
+
+    private func allows(_ output: CallAudioGuard.OutputRoute, _ users: [CallAudioGuard.MicrophoneUser]?) -> Bool {
+        CallAudioGuard.allowsSound(
+            output: output, microphoneUsers: users, ownPID: 100, ownBundleIDs: ["com.yap-dictate.app"])
+    }
+
+    // MARK: The rule
+
+    func testSpeakersDuringACallStaySilent() {
+        XCTAssertFalse(allows(.builtInSpeakers, [zoom]))
+        // Yap has the microphone as well, for the take the click is about.
+        XCTAssertFalse(allows(.builtInSpeakers, [yap, zoom]))
+    }
+
+    func testHeadphonesDuringACallStillClick() {
+        XCTAssertTrue(allows(.wiredHeadphones, [yap, zoom]))
+        XCTAssertTrue(allows(.external, [yap, zoom]))
+    }
+
+    func testSpeakersClickWhenOnlyYapListens() {
+        XCTAssertTrue(allows(.builtInSpeakers, [yap]))
+        XCTAssertTrue(allows(.builtInSpeakers, []))
+        // Known by its process alone, as when it runs outside its app bundle.
+        XCTAssertTrue(allows(.builtInSpeakers, [User(pid: 100, bundleID: "")]))
+        // And by its bundle alone: another process of Yap's.
+        XCTAssertTrue(allows(.builtInSpeakers, [User(pid: 101, bundleID: "com.yap-dictate.app")]))
+    }
+
+    func testSoundsPlayWhenMacOSCannotSay() {
+        XCTAssertTrue(allows(.builtInSpeakers, nil))
+        XCTAssertTrue(allows(.unknown, [zoom]))
+    }
+
+    func testProcessesAreOnlyListedForTheSpeakers() {
+        var asked = 0
+        func users() -> [CallAudioGuard.MicrophoneUser]? {
+            asked += 1
+            return [zoom]
+        }
+        for output in [CallAudioGuard.OutputRoute.wiredHeadphones, .external, .unknown] {
+            XCTAssertTrue(CallAudioGuard.allowsSound(output: output, microphoneUsers: users()))
+        }
+        XCTAssertEqual(asked, 0)
+        XCTAssertFalse(CallAudioGuard.allowsSound(output: .builtInSpeakers, microphoneUsers: users()))
+        XCTAssertEqual(asked, 1)
+    }
+
+    // MARK: Who is on a call
+
+    func testAppsPeopleCallWithCount() {
+        for bundleID in [
+            "us.zoom.xos", "com.microsoft.teams2", "com.tinyspeck.slackmacgap", "com.google.Chrome.helper",
+            "com.apple.FaceTime", "com.apple.avconferenced", "com.apple.WebKit.GPU",
+        ] {
+            XCTAssertFalse(allows(.builtInSpeakers, [User(pid: 300, bundleID: bundleID)]), bundleID)
+        }
+    }
+
+    func testServicesThatAlwaysListenDoNotSilenceYap() {
+        for bundleID in ["com.apple.CoreSpeech", "com.apple.Siri", "com.apple.accessibility.heard", "systemsoundserverd", ""] {
+            XCTAssertTrue(allows(.builtInSpeakers, [User(pid: 300, bundleID: bundleID)]), bundleID)
+        }
+        // One of them listening does not hide a call next to it.
+        XCTAssertFalse(allows(.builtInSpeakers, [User(pid: 300, bundleID: "com.apple.CoreSpeech"), zoom]))
+    }
+
+    // MARK: Where the sound comes out
+
+    func testOutputRoutes() {
+        let builtIn = kAudioDeviceTransportTypeBuiltIn
+        let speakers: UInt32 = 0x6973_706B  // 'ispk'
+        let headphones: UInt32 = 0x6864_706E  // 'hdpn'
+        XCTAssertEqual(CallAudioGuard.route(transport: builtIn, dataSource: speakers, name: "MacBook Pro Speakers"), .builtInSpeakers)
+        XCTAssertEqual(CallAudioGuard.route(transport: builtIn, dataSource: nil, name: "Mac Studio Speakers"), .builtInSpeakers)
+        XCTAssertEqual(CallAudioGuard.route(transport: builtIn, dataSource: headphones, name: "Built-in Output"), .wiredHeadphones)
+        XCTAssertEqual(CallAudioGuard.route(transport: builtIn, dataSource: nil, name: "External Headphones"), .wiredHeadphones)
+        for transport in [
+            kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeUSB,
+            kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeVirtual,
+        ] {
+            XCTAssertEqual(CallAudioGuard.route(transport: transport, dataSource: nil, name: "AirPods"), .external)
+        }
+        XCTAssertEqual(CallAudioGuard.route(transport: nil, dataSource: nil, name: ""), .unknown)
+        XCTAssertEqual(CallAudioGuard.route(transport: kAudioDeviceTransportTypeUnknown, dataSource: nil, name: ""), .unknown)
+    }
+
+    // MARK: Wiring
+
+    func testReadingCoreAudioIsSafeOnThisMac() {
+        // What it answers depends on the Mac; that it answers does not.
+        _ = CallAudioGuard.currentOutputRoute()
+        _ = CallAudioGuard.currentMicrophoneUsers()
+        _ = CallAudioGuard.allowsSoundNow()
+    }
+
+    func testEverySoundYapPlaysByItselfAsksFirst() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
+        let app = try String(contentsOf: sources.appendingPathComponent("App.swift"), encoding: .utf8)
+        XCTAssertTrue(app.contains("guard config.sounds, CallAudioGuard.allowsSoundNow() else { return }\n        SoundPlayer.shared.play("))
+        XCTAssertEqual(app.components(separatedBy: "SoundPlayer.shared.play(").count - 1, 1, "a sound that goes round the guard")
+    }
+}

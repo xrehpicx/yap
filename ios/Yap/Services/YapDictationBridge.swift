@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WidgetKit
 import YapCore
 import YapTelemetry
@@ -236,6 +237,8 @@ final class YapAppModel: ObservableObject {
 
     // Marked Moments (Ambient & Meetings)
     @Published private(set) var bookmarks: [YapMomentBookmark] = []
+    /// When nothing was recorded, and why, for the timelines (`YapTimelineGapHairlineView`).
+    @Published private(set) var timelineGaps: [YapTimelineGapSpan] = []
     /// Sound-alikes learned on the Mac and synced here, without the forgotten ones.
     @Published private(set) var learnedCorrections: [YapLearnedCorrection] = []
 
@@ -368,6 +371,8 @@ final class YapAppModel: ObservableObject {
     private var simulatedMeetingTicks = 0
     #endif
     private var ambientStartedAt: Date?
+    /// Notices when a meeting or Ambient Listening stops taking audio in, and why.
+    private var gapRecorder = YapTimelineGapRecorder()
     /// "Auto-Start on App Open": one look per launch.
     private var ambientAutoStart = YapAmbientAutoStart()
     /// The session that just ended, so its last words still land in it.
@@ -404,6 +409,7 @@ final class YapAppModel: ObservableObject {
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
         self.bookmarks = store.loadBookmarks()
+        self.timelineGaps = store.loadTimelineGaps()
         self.meetingAnnotations = store.loadMeetingAnnotations()
         self.learnedCorrections = store.loadActiveLearnedCorrections()
         self.keyboardPreferences = store.loadKeyboardPreferences()
@@ -436,6 +442,7 @@ final class YapAppModel: ObservableObject {
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
             self?.setMeetingClockPaused(paused, reason: .interruption)
+            self?.noteTimelineGap()
             // Paused for a call or carrying on after one, Ambient Listening is still on:
             // the control is told again, which is exactly when its flag gets old.
             self?.renewAmbientActivity(force: true)
@@ -1461,16 +1468,16 @@ final class YapAppModel: ObservableObject {
         switch context.source {
         case .actionButton where context.isIsland:
             // The clipboard and history always get the text; the Mac is extra.
-            UIPasteboard.general.string = formatted
+            copyAutomatically(formatted)
             deliverIslandDictation(item, startedAt: context.startedAt)
             sync.requestAutoSync()
             return
         case .actionButton:
-            UIPasteboard.general.string = formatted
+            copyAutomatically(formatted)
             quickDictate = .copied(formatted)
             deliverToMac(item)
         case .app where settings.autoCopyDictations:
-            UIPasteboard.general.string = formatted
+            copyAutomatically(formatted)
         default:
             break
         }
@@ -1478,7 +1485,7 @@ final class YapAppModel: ObservableObject {
         if context.isSandbox {
             sandboxLastResult = formatted
             if settings.autoCopyDictations {
-                UIPasteboard.general.string = formatted
+                copyAutomatically(formatted)
             }
             context.onSandboxResult?(formatted)
         }
@@ -1557,9 +1564,17 @@ final class YapAppModel: ObservableObject {
         yapLog(.app, "history.cleared", ["count": removed.count])
     }
 
+    /// A Copy button. What was copied on purpose goes wherever the clipboard goes, a Mac
+    /// nearby included (Universal Clipboard).
     func copyToClipboard(_ text: String) {
         UIPasteboard.general.string = text
         YapHaptics.light()
+    }
+
+    /// A finished dictation, copied without anybody pressing Copy. It stays on this iPhone:
+    /// a dictation here never replaces what was just copied on a Mac.
+    private func copyAutomatically(_ text: String) {
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: text]], options: [.localOnly: true])
     }
 
     // MARK: - Action Button: Dictate & Copy
@@ -1896,7 +1911,7 @@ final class YapAppModel: ObservableObject {
             source: polishing.context.source
         ))
         history = store.loadHistory()
-        UIPasteboard.general.string = text
+        copyAutomatically(text)
         sync.requestAutoSync()
         return text
     }
@@ -2284,6 +2299,7 @@ final class YapAppModel: ObservableObject {
         ambientStartedAt = Date()
         ambientEndedAt = nil
         ambientStatusMessage = nil
+        noteTimelineGap()
         publishAmbientActivity(true)
     }
 
@@ -2298,6 +2314,7 @@ final class YapAppModel: ObservableObject {
         let startedAt = ambientStartedAt
         ambientStartedAt = nil
         ambientEndedAt = Date()
+        noteTimelineGap()
         publishAmbientActivity(false)
         stopConversationCaptureIfIdle()
         finalizeSession(named: "Ambient Session", startedAt: startedAt)
@@ -2459,6 +2476,7 @@ final class YapAppModel: ObservableObject {
             clock.pause(at: now, reason: .interruption)
         }
         meetingClock = clock
+        noteTimelineGap(at: now)
         meetingWaveform = YapWaveformMeter(
             interval: YapWaveformMeter.interval(lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
         )
@@ -2525,6 +2543,7 @@ final class YapAppModel: ObservableObject {
         activeMeeting = nil
         isMeetingPaused = false
         meetingClock = nil
+        noteTimelineGap(at: now)
         stopMeetingLevelTimer()
         store.saveMeetings(meetings)
         publishMeetingActivity(false)
@@ -2734,6 +2753,7 @@ final class YapAppModel: ObservableObject {
             // the microphone, or a call.
             meetingClock?.resume(at: now, reason: .user)
         }
+        noteTimelineGap(at: now)
         // Before the microphone is up this is remembered, and the capture begins paused.
         speechService.setAmbientCaptureHeld(paused)
         // Still being recorded, paused or not: the control is told again. So is Yap
@@ -2753,6 +2773,27 @@ final class YapAppModel: ObservableObject {
     /// the dictation, and the meeting's clock does not count time it is not recording.
     private func dictationOwnershipChanged() {
         setMeetingClockPaused(isDictating, reason: .dictation)
+        noteTimelineGap()
+    }
+
+    /// Something that decides whether audio is taken in has changed. When that ends a
+    /// stretch in which none was, the timeline is told how long it was and why.
+    private func noteTimelineGap(at now: Date = Date()) {
+        var reasons: Set<YapRecordingPauseReason> = []
+        if isMeetingPaused { reasons.insert(.user) }
+        if isDictating { reasons.insert(.dictation) }
+        if speechService.isAmbientCapturePaused { reasons.insert(.interruption) }
+        let ended = gapRecorder.update(
+            isCapturing: activeMeeting != nil || isAmbientListening,
+            sessionId: activeMeeting?.id,
+            reasons: reasons,
+            at: now
+        )
+        guard let ended else { return }
+        let gaps = store.appendTimelineGap(ended)
+        if gaps != timelineGaps {
+            timelineGaps = gaps
+        }
     }
 
     /// Pauses the meeting's clock for something other than its Pause button, or lifts
@@ -2983,6 +3024,7 @@ final class YapAppModel: ObservableObject {
         }
         bookmarks = store.loadBookmarks()
         YapWidgetReloader.shared.note(.bookmarksChanged)
+        timelineGaps = store.deleteTimelineGaps(sessionId: uuid)
         // Its audio, out of any player that has it open and then off the disk.
         YapMeetingPlaybackGate.shared.unloadAll()
         deleteTurns(turns.filter { $0.sessionId == uuid })
@@ -3332,12 +3374,14 @@ final class YapAppModel: ObservableObject {
     func clearAmbientTurns() {
         store.clearTurns()
         store.clearBookmarks()
+        store.clearTimelineGaps()
         // What was said goes, and so does the sound of it, from any player that has it open
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
         turns = []
         bookmarks = []
+        timelineGaps = []
         sampleMacMeetings = []
         recapEngine.clearCache()
         refreshCatchUp()
@@ -3377,25 +3421,46 @@ final class YapAppModel: ObservableObject {
 
     /// Bookmarks this moment in the running Ambient or Meeting session. Called from the
     /// Ambient tab and from the Live Activity's Mark button.
+    ///
+    /// The mark goes to the start of what is being said, or was a moment ago
+    /// (`YapMarkSnapper`), so that playing from it begins with the thought and not with its
+    /// last word. Its time and its offset move together: a meeting's page finds the turn,
+    /// and the platter its pin, by the time.
     @discardableResult
     func markMoment() -> YapMomentBookmark? {
         let now = Date()
         let bookmark: YapMomentBookmark
         if let meeting = activeMeeting {
+            // Where in the recording this is: the meeting's clock, which stands
+            // still while it is paused. Counted from the start on the wall, a mark
+            // made after a five-minute pause pointed five minutes past its place.
+            let tap = meetingClock?.elapsed(at: now) ?? now.timeIntervalSince(meeting.startedAt)
+            let mark = YapMarkSnapper.snap(
+                tapOffsetSeconds: tap,
+                utteranceWindows: YapMarkSnapper.windows(
+                    YapAmbientCaptureBox.recentUtterances(at: now), inMeeting: meeting.id, tapOffsetSeconds: tap
+                )
+            )
             bookmark = YapMomentBookmark(
-                timestamp: now,
+                timestamp: max(meeting.startedAt, mark.startedAt ?? now),
                 source: .meeting,
                 sessionId: meeting.id,
-                // Where in the recording this is: the meeting's clock, which stands
-                // still while it is paused. Counted from the start on the wall, a mark
-                // made after a five-minute pause pointed five minutes past its place.
-                offsetSeconds: meetingClock?.elapsed(at: now) ?? now.timeIntervalSince(meeting.startedAt)
+                offsetSeconds: mark.offsetSeconds,
+                rawTapOffsetSeconds: mark.rawTapOffsetSeconds
             )
         } else if isAmbientListening {
+            let start = ambientStartedAt ?? now
+            let mark = YapMarkSnapper.snap(
+                tapOffsetSeconds: now.timeIntervalSince(start),
+                utteranceWindows: YapMarkSnapper.windows(
+                    YapAmbientCaptureBox.recentUtterances(at: now), inAmbientSince: start
+                )
+            )
             bookmark = YapMomentBookmark(
-                timestamp: now,
+                timestamp: mark.startedAt ?? now,
                 source: .ambient,
-                offsetSeconds: now.timeIntervalSince(ambientStartedAt ?? now)
+                offsetSeconds: mark.offsetSeconds,
+                rawTapOffsetSeconds: mark.rawTapOffsetSeconds
             )
         } else {
             return nil

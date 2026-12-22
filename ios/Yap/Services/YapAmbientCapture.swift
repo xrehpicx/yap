@@ -37,6 +37,41 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     private var targetFormat: AVAudioFormat?
     private var inputSampleRate: Double = 48_000
     private var continuation: AsyncStream<YapCapturedUtterance>.Continuation?
+    /// When the last few utterances were said. Under `lock`, like the core.
+    private var trail = YapUtteranceTrail()
+
+    /// The box that is capturing. Mark asks it what was just being said.
+    private final class Live: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var stored: YapAmbientCaptureBox?
+
+        var box: YapAmbientCaptureBox? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return stored
+            }
+            set {
+                lock.lock()
+                stored = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    private static let live = Live()
+
+    /// When the last few utterances of the running capture were said, the one being said
+    /// right now included. Times only; empty while nothing is captured.
+    static func recentUtterances(at now: Date) -> [YapRecentUtterance] {
+        live.box?.recentUtterances(at: now) ?? []
+    }
+
+    private func recentUtterances(at now: Date) -> [YapRecentUtterance] {
+        lock.lock()
+        defer { lock.unlock() }
+        return core.gate.isOpen ? trail.recent(at: now, in: core) : []
+    }
 
     init(config: YapUtteranceSegmenterConfig = YapUtteranceSegmenterConfig()) {
         self.config = config
@@ -77,7 +112,9 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         let previous = self.continuation
         self.continuation = continuation
         core.begin(pausedFor: reasons)
+        trail.reset()
         lock.unlock()
+        Self.live.box = self
         previous?.finish()
         return stream
     }
@@ -194,7 +231,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     ) {
         guard let captured, let continuation else { return }
         drains.begin(captured.meetingId)
-        switch continuation.yield(Self.stamp(captured, config: config)) {
+        let stamped = Self.stamp(captured, config: config)
+        lock.lock()
+        trail.note(stamped.utterance, meetingId: stamped.meetingId, startedAt: stamped.startedAt)
+        lock.unlock()
+        switch continuation.yield(stamped) {
         case .enqueued:
             break
         case .dropped(let lost):

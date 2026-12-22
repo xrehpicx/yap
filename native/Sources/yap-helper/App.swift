@@ -3919,7 +3919,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func playSound(_ cue: SoundCue) {
-        guard config.sounds else { return }
+        // Not through the speakers into a call that has the microphone (`CallAudioGuard`).
+        guard config.sounds, CallAudioGuard.allowsSoundNow() else { return }
         SoundPlayer.shared.play(cue, in: SoundPack.named(config.soundPack))
     }
 
