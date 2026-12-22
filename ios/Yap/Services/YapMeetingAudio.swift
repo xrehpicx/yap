@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import MediaPlayer
 import UIKit
 import YapCore
 
@@ -15,6 +16,10 @@ import YapCore
 //   Player     `YapMeetingPlayback` plays it, and keeps the place in the meeting that a
 //              scrub platter shows. Not while Privacy Lock is on
 //              (`YapMeetingPlaybackGate`).
+//   Lock Screen  `YapMeetingNowPlaying` puts what is playing there, and takes what is
+//              pressed there and on AirPods.
+//   Stem       `YapMeetingStem` makes a squeeze of an AirPods stem the Pause button of the
+//              meeting being recorded.
 //
 // The audio never leaves this iPhone. Nothing here logs a title, a file name or a word.
 
@@ -272,6 +277,10 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
 /// It never takes the microphone, and never changes the audio session while Yap is
 /// listening or recording: it then plays through the session that is already there.
 ///
+/// Play picks up the thread (`YapPlaybackThread`): at the start of the sentence it was paused
+/// in, and further back after a longer pause. The place is kept between launches. Held to the
+/// ear, the iPhone plays through its earpiece, and headphones taken out pause it.
+///
 /// It plays nothing, and holds no audio, while Privacy Lock is on: the gate stops and
 /// unloads it the moment the lock comes on, and is asked again before every load and play.
 @MainActor
@@ -305,12 +314,48 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     static var isUsingAudioSession: Bool { sessionOwner != nil }
     /// Whether Yap has the microphone right now.
     var isMicrophoneInUse: () -> Bool = { false }
+    /// Each turn's place in the meeting: where Play may pick up, and a platter settle.
+    var turns: [YapPlaybackTimeline.Turn] = []
     private let gate: YapMeetingPlaybackGate
+    private let store: YapSharedStore
+    /// When it was paused, in this launch or an earlier one. `nil` once the user has chosen
+    /// a place themselves: Play then starts exactly there.
+    private var pausedAt: Date?
+    /// The playhead has moved since the place was last kept.
+    private var hasMoved = false
+    private var lastKept = Date()
+    /// The proximity sensor is on for this player.
+    private var watchesProximity = false {
+        didSet {
+            guard watchesProximity != oldValue else { return }
+            if watchesProximity {
+                Self.proximityOwner = self
+            } else if let owner = Self.proximityOwner, owner !== self {
+                // Another player has it on by now.
+                return
+            } else {
+                Self.proximityOwner = nil
+            }
+            UIDevice.current.isProximityMonitoringEnabled = watchesProximity
+        }
+    }
+    private static weak var proximityOwner: YapMeetingPlayback?
+    /// The sound goes to the earpiece.
+    private(set) var isAtEar = false
+    private var observers: [NSObjectProtocol] = []
 
-    /// - Parameter gate: the app's own, unless a test brings one.
-    init(gate: YapMeetingPlaybackGate? = nil) {
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    /// - Parameters:
+    ///   - gate: the app's own, unless a test brings one.
+    ///   - store: where the place in each meeting is kept: the app's own, unless a test
+    ///     brings one.
+    init(gate: YapMeetingPlaybackGate? = nil, store: YapSharedStore = .shared) {
         let gate = gate ?? .shared
         self.gate = gate
+        self.store = store
         super.init()
         gate.register(self) { [weak self] in
             self?.unload()
@@ -338,11 +383,22 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         if !isSame {
             stop()
             position = 0
+            pausedAt = nil
+            hasMoved = false
         }
         loaded = meeting
         self.startedAt = startedAt
         duration = span
         guard !isSame || player == nil else { return }
+        loadAudio(of: meeting)
+        if !isSame, let meeting, let place = store.playbackPlace(for: meeting), place.position < duration {
+            // Where it was left. Play goes back from here to pick up the thread.
+            position = place.position
+            pausedAt = place.pausedAt
+        }
+    }
+
+    private func loadAudio(of meeting: UUID?) {
         player = nil
         hasAudio = false
         timeline = YapMeetingAudioTimeline()
@@ -366,42 +422,73 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     func play() {
         guard !gate.isLocked, duration > 0, !isPlaying else { return }
+        var start = position
         if position >= duration - 0.05 {
             // At the end: Play starts again from the beginning.
-            position = 0
+            start = 0
+        } else if let pausedAt {
+            start = YapPlaybackThread.resume(
+                from: position, pausedFor: Date().timeIntervalSince(pausedAt), turns: turns, duration: duration
+            )
+            if !turns.contains(where: { $0.start == start }) {
+                start = quietPlace(near: start, notAfter: position)
+            }
         }
         if let player {
             activateSession()
-            player.currentTime = audioTime(for: position)
+            player.currentTime = audioTime(for: start)
             guard player.play() else {
                 releaseSession()
                 return
             }
         }
+        position = start
+        pausedAt = nil
+        hasMoved = true
         isPlaying = true
         lastTick = Date()
-        let ticker = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+        lastKept = lastTick
+        let ticker = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard self != nil else {
+                // Let go of while it was playing, without a word.
+                timer.invalidate()
+                Task { @MainActor in YapMeetingPlayback.cleanUpAfterOneThatIsGone() }
+                return
+            }
             Task { @MainActor [weak self] in
                 self?.tick()
             }
         }
         RunLoop.main.add(ticker, forMode: .common)
         self.ticker = ticker
+        startWatchingOutputs()
+        YapMeetingNowPlaying.shared.show(self)
     }
 
     func pause() {
         guard isPlaying else { return }
         player?.pause()
+        halt()
+        pausedAt = Date()
+        keepPlace()
+        YapMeetingNowPlaying.shared.show(self)
+    }
+
+    /// What pausing and coming to the end have in common.
+    private func halt() {
         isPlaying = false
         ticker?.invalidate()
         ticker = nil
+        stopWatchingOutputs()
         releaseSession()
     }
 
     /// The page is going away.
     func stop() {
         pause()
+        keepPlace()
         player?.stop()
+        YapMeetingNowPlaying.shared.clear(self)
     }
 
     /// Stops, and lets go of the meeting and its audio: Privacy Lock came on, or the audio
@@ -414,21 +501,71 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         hasAudio = false
         position = 0
         duration = 0
+        turns = []
+        pausedAt = nil
+        hasMoved = false
     }
 
     /// Moves the playhead to `seconds` into the meeting.
     func seek(to seconds: Double) {
+        scrub(to: seconds)
+        YapMeetingNowPlaying.shared.update(self)
+    }
+
+    /// The playhead is under a finger, at `seconds`. Exactly there: nothing snaps while it
+    /// is being dragged, and the Lock Screen is only told where it ends up (`release`).
+    func scrub(to seconds: Double) {
         let target = min(max(seconds.isFinite ? seconds : 0, 0), duration)
         position = target
+        pausedAt = nil
+        hasMoved = true
         lastTick = Date()
         if let player {
             player.currentTime = audioTime(for: target)
         }
     }
 
+    /// The platter has been let go of at `seconds`: it settles on the start of a turn that
+    /// is as good as there.
+    func release(at seconds: Double) {
+        seek(to: YapPlaybackThread.settle(seconds, starts: turns.map(\.start), duration: duration))
+    }
+
     /// Moves the playhead by `seconds`: fifteen back, fifteen on.
     func skip(_ seconds: Double) {
         seek(to: position + seconds)
+    }
+
+    /// Remembers where in the meeting the playhead is, for the next time it is opened. Not
+    /// for a meeting from the Mac, which has no recording here.
+    private func keepPlace() {
+        guard hasMoved, let loaded, duration > 0 else { return }
+        hasMoved = false
+        lastKept = Date()
+        store.notePlaybackPlace(meeting: loaded, position: position, duration: duration, at: pausedAt ?? lastKept)
+    }
+
+    /// The quiet between two words nearest to a place that no turn begins at. A few seconds
+    /// of the audio are read for it.
+    private func quietPlace(near place: Double, notAfter latest: Double) -> Double {
+        guard place > 0, let url = player?.url, let file = try? AVAudioFile(forReading: url) else { return place }
+        let rate = file.processingFormat.sampleRate
+        let reach = YapPlaybackThread.quietReach
+        let centre = audioTime(for: place)
+        let from = max(0, centre - reach)
+        let to = min(audioTime(for: latest), centre + reach / 2)
+        guard rate > 0, to > from,
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount((to - from) * rate)
+              ) else { return place }
+        file.framePosition = min(AVAudioFramePosition(from * rate), file.length)
+        guard (try? file.read(into: buffer, frameCount: buffer.frameCapacity)) != nil,
+              let channel = buffer.floatChannelData?[0],
+              let quiet = YapPlaybackThread.quietPoint(
+                  in: Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))), sampleRate: rate
+              ),
+              let date = timeline.date(forAudioTime: from + quiet) else { return place }
+        return min(max(date.timeIntervalSince(startedAt), 0), latest)
     }
 
     private func audioTime(for position: Double) -> Double {
@@ -438,6 +575,10 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     private func tick() {
         guard isPlaying else { return }
         let now = Date()
+        if watchesProximity, isMicrophoneInUse() {
+            // Something started recording: the audio session is no longer this player's.
+            settleOutput()
+        }
         if let player {
             guard player.isPlaying else {
                 // A call, or another app, has taken the sound: the playhead stops with it.
@@ -446,7 +587,13 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
                 return
             }
             if let date = timeline.date(forAudioTime: player.currentTime) {
+                let last = position
                 position = min(max(date.timeIntervalSince(startedAt), 0), duration)
+                if abs(position - last) > 1 {
+                    // Over a stretch the meeting was paused for: the Lock Screen counts on
+                    // by itself, and would be behind from here.
+                    YapMeetingNowPlaying.shared.update(self)
+                }
             }
         } else {
             position = min(duration, position + now.timeIntervalSince(lastTick))
@@ -455,20 +602,131 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             }
         }
         lastTick = now
+        if isPlaying, now.timeIntervalSince(lastKept) >= 15 {
+            // In case iOS ends Yap while it plays.
+            keepPlace()
+            hasMoved = true
+        }
     }
 
     private func finished() {
-        isPlaying = false
-        ticker?.invalidate()
-        ticker = nil
+        halt()
         position = duration
-        releaseSession()
+        pausedAt = nil
+        // Heard to the end: there is no place to come back to.
+        hasMoved = true
+        keepPlace()
+        YapMeetingNowPlaying.shared.show(self)
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let ended = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            self?.finished()
+            // Not the audio of a meeting that has been unloaded since.
+            guard let self, let current = self.player, ObjectIdentifier(current) == ended else { return }
+            self.finished()
         }
+    }
+
+    // MARK: Lock Screen
+
+    /// What the Lock Screen may show of it. `nil` while Privacy Lock is on, and when there
+    /// is nothing to be heard.
+    var nowPlaying: YapNowPlaying? {
+        YapNowPlaying(
+            isLocked: gate.isLocked, hasAudio: hasAudio, isPlaying: isPlaying, position: position, duration: duration
+        )
+    }
+
+    /// Whether what is pressed on the Lock Screen or on AirPods is done.
+    var acceptsRemoteCommands: Bool {
+        YapNowPlaying.accepts(isLocked: gate.isLocked, hasAudio: hasAudio)
+    }
+
+    // MARK: Ear & Headphones
+
+    private func startWatchingOutputs() {
+        guard player != nil, observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                MainActor.assumeIsolated {
+                    self?.routeChanged(raw.flatMap(AVAudioSession.RouteChangeReason.init))
+                }
+            },
+            center.addObserver(
+                forName: UIDevice.proximityStateDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.settleOutput()
+                }
+            },
+            // The sensor says nothing while Yap is in the background.
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.settleOutput()
+                }
+            }
+        ]
+        settleOutput()
+    }
+
+    /// The sensor goes off with it, always.
+    private func stopWatchingOutputs() {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+        watchesProximity = false
+        isAtEar = false
+    }
+
+    private func routeChanged(_ reason: AVAudioSession.RouteChangeReason?) {
+        guard isPlaying else { return }
+        if reason == .oldDeviceUnavailable {
+            // AirPods taken out, a cable pulled: a meeting does not go on out loud.
+            pause()
+            return
+        }
+        settleOutput()
+    }
+
+    /// Switches the proximity sensor on or off, and the sound to the earpiece or the speaker,
+    /// as things are now.
+    private func settleOutput() {
+        watchesProximity = YapPlaybackEar.watchesProximity(
+            isPlaying: isPlaying,
+            hasAudio: player != nil,
+            ownsSession: ownsSession,
+            isMicrophoneInUse: isMicrophoneInUse(),
+            outputs: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
+        )
+        let atEar = watchesProximity && UIDevice.current.proximityState
+        guard atEar != isAtEar else { return }
+        isAtEar = atEar
+        // Never while Yap is recording: the session is the recorder's.
+        guard ownsSession, !isMicrophoneInUse() else { return }
+        do {
+            try configureSession(atEar: atEar)
+        } catch {
+            yapLog(.audio, "playback.route_refused", ["ear": atEar, "code": YapDiagnosticLog.code(for: error)])
+        }
+        // A change of route can stop a player.
+        if isPlaying, let player, !player.isPlaying {
+            player.play()
+        }
+    }
+
+    /// A player was let go of while it played. What it had switched on goes off, unless
+    /// another has it by now.
+    private static func cleanUpAfterOneThatIsGone() {
+        if proximityOwner == nil {
+            UIDevice.current.isProximityMonitoringEnabled = false
+        }
+        YapMeetingNowPlaying.shared.clearIfAbandoned()
     }
 
     // MARK: Audio Session
@@ -480,12 +738,23 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         guard !isMicrophoneInUse() else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .spokenAudio, options: [])
+            try configureSession(atEar: false)
             try session.setActive(true, options: [])
             ownsSession = true
         } catch {
             ownsSession = false
             yapLog(.audio, "playback.session_refused", ["code": YapDiagnosticLog.code(for: error)])
+        }
+    }
+
+    /// The earpiece is only to be had with `.playAndRecord`, and without `.defaultToSpeaker`.
+    /// Nothing is recorded. Bluetooth is let in, so that AirPods put in meanwhile are heard.
+    private func configureSession(atEar: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        if atEar {
+            try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        } else {
+            try session.setCategory(.playback, mode: .spokenAudio, options: [])
         }
     }
 
@@ -495,5 +764,214 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         // Something started listening while this played: the session is theirs now.
         guard !isMicrophoneInUse() else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+// MARK: - Lock Screen
+
+/// The meeting being played on the Lock Screen, in Control Center and on AirPods: play and
+/// pause, fifteen seconds either way, and the place in it.
+///
+/// It says "Yap Meeting", never the meeting's title. Privacy Lock takes it down at once, with
+/// the player (`YapMeetingPlayback.unload`), and nothing pressed there does anything then.
+@MainActor
+final class YapMeetingNowPlaying {
+    static let shared = YapMeetingNowPlaying()
+
+    private weak var player: YapMeetingPlayback?
+    private var targets: [(command: MPRemoteCommand, target: Any)] = []
+
+    private init() {
+        // Whatever has become of the player, the lock takes this down.
+        YapMeetingPlaybackGate.shared.register(self) { [weak self] in
+            self?.clear()
+        }
+    }
+
+    /// `player` is the one the Lock Screen shows from here on.
+    func show(_ player: YapMeetingPlayback) {
+        guard player.nowPlaying != nil else {
+            clear(player)
+            return
+        }
+        self.player = player
+        if targets.isEmpty {
+            connect()
+        }
+        update(player)
+    }
+
+    /// The place in it, or whether it plays, has changed. Nothing for a player that is not
+    /// the one shown.
+    func update(_ player: YapMeetingPlayback) {
+        guard self.player === player else { return }
+        guard let card = player.nowPlaying else {
+            clear(player)
+            return
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: YapNowPlaying.title,
+            MPMediaItemPropertyPlaybackDuration: card.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: card.elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: card.rate,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
+        ]
+    }
+
+    /// Takes `player` off the Lock Screen. Another that is shown there stays.
+    func clear(_ player: YapMeetingPlayback) {
+        guard self.player === player else { return }
+        clear()
+    }
+
+    /// Takes down a player that is gone.
+    func clearIfAbandoned() {
+        if player == nil { clear() }
+    }
+
+    private func clear() {
+        player = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        for (command, target) in targets {
+            command.removeTarget(target)
+            command.isEnabled = false
+        }
+        targets = []
+    }
+
+    private func connect() {
+        let center = MPRemoteCommandCenter.shared()
+        let skip = YapNowPlaying.skipSeconds
+        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: skip)]
+        center.skipForwardCommand.preferredIntervals = [NSNumber(value: skip)]
+        on(center.playCommand) { player, _ in
+            player.play()
+            return player.isPlaying
+        }
+        on(center.pauseCommand) { player, _ in
+            player.pause()
+            return true
+        }
+        on(center.togglePlayPauseCommand) { player, _ in
+            player.toggle()
+            return true
+        }
+        on(center.skipBackwardCommand) { player, _ in
+            player.skip(-skip)
+            return true
+        }
+        on(center.skipForwardCommand) { player, _ in
+            player.skip(skip)
+            return true
+        }
+        on(center.changePlaybackPositionCommand) { player, seconds in
+            guard let seconds, seconds.isFinite else { return false }
+            player.seek(to: seconds)
+            return true
+        }
+    }
+
+    /// `action` is given the place asked for, when the command names one.
+    private func on(_ command: MPRemoteCommand, _ action: @escaping @MainActor (YapMeetingPlayback, Double?) -> Bool) {
+        command.isEnabled = true
+        let target = command.addTarget { event in
+            let seconds = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime
+            let perform: @Sendable () -> MPRemoteCommandHandlerStatus = {
+                MainActor.assumeIsolated {
+                    guard let player = YapMeetingNowPlaying.shared.player else { return .noActionableNowPlayingItem }
+                    // Asked again here: Privacy Lock may have come on since it was pressed.
+                    guard player.acceptsRemoteCommands else {
+                        YapMeetingNowPlaying.shared.clear(player)
+                        return .commandFailed
+                    }
+                    return action(player, seconds) ? .success : .commandFailed
+                }
+            }
+            return Thread.isMainThread ? perform() : DispatchQueue.main.sync(execute: perform)
+        }
+        targets.append((command, target))
+    }
+}
+
+// MARK: - Stem
+
+/// Makes a squeeze of an AirPods stem the Pause button of the meeting being recorded, and
+/// Pause in Yap the same as that squeeze: AirPods, the deck and the Lock Screen all agree.
+/// `YapStemMute` says what follows from what.
+@MainActor
+final class YapMeetingStem {
+    /// The stem was squeezed: the meeting is to be paused, or to go on.
+    var onPauseChange: (Bool) -> Void = { _ in }
+
+    private var state = YapStemMute()
+    private var observer: NSObjectProtocol?
+
+    /// A meeting is being recorded, and is not paused.
+    func begin() {
+        state.isRecording = true
+        state.isPaused = false
+        if #available(iOS 17.0, *), observer == nil {
+            observer = NotificationCenter.default.addObserver(
+                forName: AVAudioApplication.inputMuteStateChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.inputMuteChanged()
+                }
+            }
+        }
+        sync()
+    }
+
+    /// The meeting has stopped. Whatever else listens is heard again.
+    func end() {
+        guard state.isRecording else { return }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observer = nil
+        state.isPaused = false
+        sync()
+        state.isRecording = false
+    }
+
+    /// The meeting's Pause was switched, here or by the stem.
+    func setPaused(_ paused: Bool) {
+        state.isPaused = paused
+        sync()
+    }
+
+    /// A dictation has the microphone, or has given it back.
+    func setDictating(_ dictating: Bool) {
+        state.isDictating = dictating
+        if !dictating, #available(iOS 17.0, *),
+           state.pause(afterDictationWithInputMuted: AVAudioApplication.shared.isInputMuted) {
+            // Which comes back here with `setPaused`.
+            onPauseChange(true)
+            return
+        }
+        sync()
+    }
+
+    private func inputMuteChanged() {
+        guard #available(iOS 17.0, *) else { return }
+        // As it is now, and not as the notice says: one that was on its way while Pause was
+        // pressed again is out of date.
+        if let paused = state.pause(forInputMuted: AVAudioApplication.shared.isInputMuted) {
+            onPauseChange(paused)
+        }
+    }
+
+    private func sync() {
+        guard state.isRecording, #available(iOS 17.0, *) else { return }
+        let application = AVAudioApplication.shared
+        let wanted = state.wantsInputMuted
+        guard application.isInputMuted != wanted else { return }
+        do {
+            try application.setInputMuted(wanted)
+        } catch {
+            // Pause works without it: the capture itself is held.
+            yapLog(.audio, "stem.mute_refused", ["muted": wanted, "code": YapDiagnosticLog.code(for: error)])
+        }
     }
 }

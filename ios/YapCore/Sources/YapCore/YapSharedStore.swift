@@ -125,6 +125,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
         case meetingAnnotations = "yap.shared.meetingAnnotations.v1"
         case pendingMediaRemovals = "yap.shared.pendingMediaRemovals.v1"
+        case playbackPlaces = "yap.shared.playbackPlaces.v1"
     }
 
     public let appGroupID: String
@@ -912,6 +913,24 @@ public final class YapSharedStore: @unchecked Sendable {
 
     func saveMeetingAnnotationRecord(_ annotations: YapMeetingAnnotations) {
         save(annotations, for: .meetingAnnotations, mirrorToDefaults: false)
+    }
+
+    // MARK: - Playback Places
+    // The record only. What is kept in it is in `YapPlaybackThreadMath.swift`.
+
+    func loadPlaybackPlaces() -> YapPlaybackPlaces {
+        load(YapPlaybackPlaces.self, for: .playbackPlaces) ?? YapPlaybackPlaces()
+    }
+
+    /// Nothing is written when nothing changes.
+    func updatePlaybackPlaces(_ change: (inout YapPlaybackPlaces) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = loadUnlocked(YapPlaybackPlaces.self, for: .playbackPlaces) ?? YapPlaybackPlaces()
+        var next = stored
+        change(&next)
+        guard next != stored else { return }
+        saveUnlocked(next, for: .playbackPlaces, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

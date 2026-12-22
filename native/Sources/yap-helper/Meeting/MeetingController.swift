@@ -752,7 +752,9 @@ final class MeetingController: @unchecked Sendable {
     }
     /// Latest room state, mirrored from the engine on the main thread.
     private(set) var collabSnapshot = CollabRoomSnapshot.idle
+    /// The user's own microphone is muted, in a room or alone. Call audio is still recorded.
     private(set) var isCollabMuted = false
+    private let stemMute: MeetingStemMute
     private let busyLock = NSLock()
     private var busyIds: Set<String> = []
 
@@ -776,7 +778,8 @@ final class MeetingController: @unchecked Sendable {
     var micLevel: Float { recorder.micLevel }
     var systemLevel: Float { recorder.systemLevel }
 
-    init() {
+    init(stemMute: MeetingStemMute = MeetingStemMute()) {
+        self.stemMute = stemMute
         recorder.onSystemAudioPermissionWarning = { [weak self] warned in
             guard let self else { return }
             self.systemAudioWarning = warned
@@ -1011,6 +1014,9 @@ final class MeetingController: @unchecked Sendable {
         refreshBusyIds()
         isCollabMuted = false
         recorder.sourceZeroGate.setMuted(false)
+        collabManager?.setMuted(false)
+        let gate = recorder.sourceZeroGate
+        stemMute.begin(silence: { gate.setMuted($0) }, onChange: { [weak self] in self?.applyMute($0) })
         recorder.sourceZeroGate.setRoomPaused(false)
         recorder.sourceZeroGate.setArmed(false)
         guard let manager = collabManager, let dir = recorder.activeSessionDirectory else {
@@ -1061,13 +1067,29 @@ final class MeetingController: @unchecked Sendable {
         }
     }
 
-    /// The participant bar's Mute chip: zeroes this Mac's mic at the source (disk and network).
+    /// The participant bar's and the live header's Mute chip: zeroes this Mac's mic at the source
+    /// (disk and network), and tells the AirPods.
     func setCollabMuted(_ muted: Bool) {
+        guard isRecording, isCollabMuted != muted else { return }
+        applyMute(muted)
+        stemMute.setMuted(muted)
+    }
+
+    /// Mute as the chip or a squeeze of an AirPods stem left it.
+    private func applyMute(_ muted: Bool) {
         guard isRecording, isCollabMuted != muted else { return }
         isCollabMuted = muted
         recorder.sourceZeroGate.setMuted(muted)
         collabManager?.setMuted(muted)
         onStateChange?()
+    }
+
+    /// The recording is over: nothing stays muted for the next one.
+    private func endMute() {
+        stemMute.end()
+        isCollabMuted = false
+        recorder.sourceZeroGate.setMuted(false)
+        collabManager?.setMuted(false)
     }
 
     /// Hold-to-talk dictation started/ended. Immediately yields (`SIGSTOP`/`SIGCONT`) the off-ANE
@@ -1183,6 +1205,7 @@ final class MeetingController: @unchecked Sendable {
         guard let stopped = stoppedResult else {
             recorder.onCapturedPCM = nil
             collabManager?.endLocalSession()
+            endMute()
             isRecording = false
             isPaused = false
             onStateChange?()
@@ -1199,7 +1222,7 @@ final class MeetingController: @unchecked Sendable {
         elapsedSeconds = stopped.durationSeconds
         recorder.onCapturedPCM = nil
         collabManager?.endLocalSession()
-        isCollabMuted = false
+        endMute()
         refreshBusyIds()
 
         if !wasResumed && stopped.durationSeconds < 0.8 && !hasNotes
@@ -1365,6 +1388,7 @@ final class MeetingController: @unchecked Sendable {
         if isRecording {
             collabManager?.prepareForSleep()
             _ = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart)
+            endMute()
             recorder.onCapturedPCM = nil
             isRecording = false
             isPaused = false

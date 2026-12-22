@@ -1951,6 +1951,22 @@ struct HomeNotetakerView: View {
                 .background(badgeTint.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
                 }
 
+                // In a room the participant bar has the Mute chip.
+                if store.isMeetingMicMuted && !store.collabRoom.isInLiveRoom {
+                    Button {
+                        store.onToggleCollabMute?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.slash.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Muted")
+                        }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+                    .help("Your microphone is muted. Call audio is still recorded. Click to unmute.")
+                    .accessibilityLabel("Unmute my mic")
+                }
+
                 Spacer(minLength: 4)
 
                 if !deckIsFull {

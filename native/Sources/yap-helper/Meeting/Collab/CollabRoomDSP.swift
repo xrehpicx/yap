@@ -16,7 +16,9 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     private var roomPaused = false
     private var holdUntilUptime: TimeInterval = 0
     private var roomPauseHoldUntilUptime: TimeInterval = 0
-    /// Only rooms zero at the source; solo meetings keep their existing exclude-at-finalize behavior.
+    private var muteHoldUntilUptime: TimeInterval = 0
+    /// Dictation and a room's pause only zero at the source in rooms; solo meetings keep their
+    /// existing exclude-at-finalize behavior. Mute zeroes the mic in both.
     private var armed = false
 
     func setArmed(_ on: Bool) {
@@ -31,7 +33,7 @@ final class CollabSourceZeroGate: @unchecked Sendable {
 
     func setMuted(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
-        if muted && !on { holdUntilUptime = max(holdUntilUptime, now + Self.releaseHoldSeconds) }
+        if muted && !on { muteHoldUntilUptime = max(muteHoldUntilUptime, now + Self.releaseHoldSeconds) }
         muted = on
         lock.unlock()
     }
@@ -57,7 +59,7 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     func shouldZero(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return armed && (muted || dictating || roomPaused || now < holdUntilUptime)
+        return muted || now < muteHoldUntilUptime || (armed && (dictating || roomPaused || now < holdUntilUptime))
     }
 
     func shouldZeroForRoomPause(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {

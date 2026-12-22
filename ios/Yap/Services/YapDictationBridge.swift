@@ -224,6 +224,7 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var finishCountdown: Int? = nil
     /// Pause was pressed on the meeting recording.
     @Published private(set) var isMeetingPaused: Bool = false
+    private let meetingStem = YapMeetingStem()
     /// The meeting that was just stopped, while its speakers are gone over once more: its
     /// page says "Identifying speakers…" until this is `nil` again.
     @Published private(set) var identifyingSpeakersMeetingID: UUID? = nil
@@ -426,6 +427,14 @@ final class YapAppModel: ObservableObject {
         }
         speechService.onEngineLost = { [weak self] in
             self?.bridgeDidCool()
+        }
+        // A squeeze of an AirPods stem is a meeting's Pause button. A dictation during a
+        // paused meeting is heard all the same.
+        meetingStem.onPauseChange = { [weak self] paused in
+            self?.setMeetingPaused(paused)
+        }
+        speechService.onDictationHoldsMicrophone = { [weak self] holds in
+            self?.meetingStem.setDictating(holds)
         }
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
@@ -2464,6 +2473,7 @@ final class YapAppModel: ObservableObject {
             YapMeetingAudioRecorder.shared.begin(meeting: meeting.id)
         }
         speechService.setCaptureMeeting(meeting.id)
+        meetingStem.begin()
         // Its speakers are told apart from the first sentence on. The speaker model, if
         // this iPhone has it, is loaded now, off the main thread, so it is there before
         // that sentence ends.
@@ -2516,6 +2526,7 @@ final class YapAppModel: ObservableObject {
             // Ambient Listening underneath, if it is on, hears again.
             speechService.setAmbientCaptureHeld(false)
         }
+        meetingStem.end()
         activeMeeting = nil
         isMeetingPaused = false
         meetingClock = nil
@@ -2730,6 +2741,8 @@ final class YapAppModel: ObservableObject {
         }
         // Before the microphone is up this is remembered, and the capture begins paused.
         speechService.setAmbientCaptureHeld(paused)
+        // And AirPods say the same as the Pause button.
+        meetingStem.setPaused(paused)
         // Still being recorded, paused or not: the control is told again. So is Yap
         // Ambient: Ambient Listening underneath is held with the meeting, and still on.
         publishMeetingActivity(true)
@@ -2981,6 +2994,7 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.unloadAll()
         deleteTurns(turns.filter { $0.sessionId == uuid })
         YapMeetingAudioRecorder.shared.remove(meeting: uuid)
+        store.forgetPlaybackPlace(of: uuid)
         // And the cover composed for it, last and at once: by now nothing lists the
         // meeting, so no cover is asked for after this, and one asked for before it
         // (while the lines above were taking the meeting apart, or still being drawn)
@@ -3330,6 +3344,7 @@ final class YapAppModel: ObservableObject {
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
+        store.forgetPlaybackPlaces()
         turns = []
         bookmarks = []
         sampleMacMeetings = []

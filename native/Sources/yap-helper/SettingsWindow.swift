@@ -284,6 +284,8 @@ final class AppStore: ObservableObject {
     // Meeting Notetaker state
     @Published var isRecordingMeeting: Bool = false
     @Published var isMeetingPaused: Bool = false
+    /// The user's own microphone is muted in the meeting being recorded.
+    @Published var isMeetingMicMuted: Bool = false
     @Published var isFinalizingMeeting: Bool = false
     @Published var activeMeetingId: String? = nil
     @Published var finalizingMeetingIds: Set<String> = []

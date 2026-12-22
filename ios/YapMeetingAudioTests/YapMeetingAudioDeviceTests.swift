@@ -1,4 +1,5 @@
 import AVFoundation
+import MediaPlayer
 import XCTest
 @testable import YapCore
 
@@ -47,6 +48,19 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         return (meeting, try XCTUnwrap(stored.timeline.segments.first?.startedAt))
     }
 
+    /// A store of the test's own: `.shared` would be that of a Yap that is installed.
+    private func makeStore() throws -> YapSharedStore {
+        let home = try XCTUnwrap(ProcessInfo.processInfo.environment["YAP_MEETING_AUDIO_TESTS_HOME"])
+        let directory = URL(fileURLWithPath: home).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let name = "yap-meeting-audio-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return YapSharedStore(customContainerURL: directory, customDefaults: defaults, enableDarwinNotifications: false)
+    }
+
     private func exists(_ meeting: UUID) throws -> (audio: Bool, timeline: Bool) {
         let store = try XCTUnwrap(YapMeetingAudioRecorder.store)
         return (
@@ -77,7 +91,7 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
     func testPrivacyLockStopsTheMeetingThatIsPlayingAndNothingPlaysUntilItIsOff() async throws {
         let kept = try keepAudio(seconds: 6)
         let gate = YapMeetingPlaybackGate(isLocked: false)
-        let player = YapMeetingPlayback(gate: gate)
+        let player = YapMeetingPlayback(gate: gate, store: try makeStore())
         player.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 6)
         XCTAssertTrue(player.hasAudio)
         player.play()
@@ -112,6 +126,85 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         player.play()
         XCTAssertTrue(player.isPlaying)
         player.stop()
+    }
+
+    func testTheLockScreenShowsAMeetingWithoutItsTitleAndNothingOnceLocked() async throws {
+        let kept = try keepAudio(seconds: 6)
+        let gate = YapMeetingPlaybackGate(isLocked: false)
+        let player = YapMeetingPlayback(gate: gate, store: try makeStore())
+        player.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 6)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        player.play()
+        let info = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(info[MPMediaItemPropertyTitle] as? String, "Yap Meeting")
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1)
+        XCTAssertTrue(player.acceptsRemoteCommands)
+        player.pause()
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        player.play()
+
+        gate.setLocked(true)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertFalse(player.acceptsRemoteCommands)
+        XCTAssertFalse(UIDevice.current.isProximityMonitoringEnabled)
+    }
+
+    func testAMeetingIsPickedUpWhereItWasLeft() async throws {
+        let kept = try keepAudio(seconds: 12)
+        let gate = YapMeetingPlaybackGate(isLocked: false)
+        let store = try makeStore()
+        let turns = YapPlaybackTimeline(duration: 12, turns: [(0, 8), (4, 8), (8, 8)]).turns
+        let first = YapMeetingPlayback(gate: gate, store: store)
+        first.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 12)
+        first.turns = turns
+        first.seek(to: 9.5)
+        first.play()
+        XCTAssertEqual(first.position, 9.5, accuracy: 0.01, "a place the user chose is played from exactly")
+        first.pause()
+        first.play()
+        XCTAssertEqual(first.position, 8, accuracy: 0.01, "and a pause goes back to the start of the sentence")
+        first.seek(to: 9.5)
+        first.stop()
+
+        let second = YapMeetingPlayback(gate: gate, store: store)
+        second.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 12)
+        second.turns = turns
+        XCTAssertEqual(second.position, 9.5, accuracy: 0.05)
+        second.play()
+        XCTAssertEqual(second.position, 8, accuracy: 0.01)
+        // Under the finger it is exactly where the finger is, and settles when let go of.
+        second.scrub(to: 4.4)
+        XCTAssertEqual(second.position, 4.4)
+        second.release(at: 4.4)
+        XCTAssertEqual(second.position, 4)
+        second.release(at: 5)
+        XCTAssertEqual(second.position, 5)
+        second.stop()
+        XCTAssertFalse(YapMeetingPlayback.isUsingAudioSession)
+    }
+
+    func testHeadphonesTakenOutPauseIt() async throws {
+        let kept = try keepAudio(seconds: 6)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: try makeStore())
+        player.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 6)
+        player.play()
+        func post(_ reason: AVAudioSession.RouteChangeReason) {
+            NotificationCenter.default.post(
+                name: AVAudioSession.routeChangeNotification, object: nil,
+                userInfo: [AVAudioSessionRouteChangeReasonKey: reason.rawValue]
+            )
+        }
+        post(.newDeviceAvailable)
+        XCTAssertTrue(player.isPlaying)
+        post(.oldDeviceUnavailable)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertFalse(UIDevice.current.isProximityMonitoringEnabled)
+    }
+
+    func testTheEarpieceSessionIsOneIOSTakes() throws {
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertNoThrow(try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.allowBluetoothA2DP]))
+        XCTAssertNoThrow(try session.setCategory(.playback, mode: .spokenAudio, options: []))
     }
 
     func testDeletingAMeetingDeletesItsAudioAndItsTimeline() throws {
