@@ -106,55 +106,81 @@ public struct YapAudioImportStorageTarget: Equatable, Sendable {
 
     /// The file's place in the app's container.
     ///
-    /// Throws when the container, `ImportedAudio` or the file itself is a symbolic link, or
-    /// is not what it should be: the recording would be written wherever the link leads,
-    /// outside the protected container. `ImportedAudio` need not exist yet.
+    /// Throws when any folder on the way to the container, the container, `ImportedAudio` or
+    /// the file itself is a symbolic link, or is not what it should be: the recording would
+    /// be written wherever the link leads, outside the protected container. `ImportedAudio`
+    /// need not exist yet.
+    ///
+    /// The path has no links in it at all, "/private/var" where the container was given as
+    /// "/var", so it can be opened with `O_NOFOLLOW_ANY`.
     public func url(in container: URL) throws -> URL {
         guard !filename.isEmpty, !filename.hasPrefix("."), !filename.contains("/"), !filename.contains("\0") else {
             throw YapAudioImportStorageError.unsafeLocation
         }
-        let directory = try Self.directory(in: container)
-        let file = directory.appendingPathComponent(filename, isDirectory: false)
-        guard [.missing, .file].contains(Self.entry(at: file.path)) else { throw YapAudioImportStorageError.unsafeLocation }
-        return file
+        let path = try Self.path(of: container)
+        try Self.withFolder(path) { folder in
+            switch Self.entry(Self.directoryName, in: folder) {
+            case .missing: return
+            case .folder: break
+            case .file, .other: throw YapAudioImportStorageError.unsafeLocation
+            }
+            try Self.withFolder(Self.directoryName, in: folder) { directory in
+                guard [.missing, .file].contains(Self.entry(filename, in: directory)) else { throw YapAudioImportStorageError.unsafeLocation }
+            }
+        }
+        return Self.directory(inContainerAt: path).appendingPathComponent(filename, isDirectory: false)
     }
 
     /// Makes `ImportedAudio` when it is not there, protected as its files are, and checks it
     /// again afterwards. Call this before the first byte is written.
     @discardableResult
     public static func prepareDirectory(in container: URL) throws -> URL {
-        let directory = try directory(in: container)
-        if entry(at: directory.path) == .missing {
-            guard mkdir(directory.path, 0o700) == 0 || errno == EEXIST else {
+        let path = try path(of: container)
+        let directory = directory(inContainerAt: path)
+        try withFolder(path) { folder in
+            // Made in the folder that was checked, not in whatever is at its path by now.
+            guard mkdirat(folder, directoryName, 0o700) == 0 || errno == EEXIST else {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: directory.path])
             }
+            try withFolder(directoryName, in: folder) { _ in }
         }
-        guard entry(at: directory.path) == .folder else { throw YapAudioImportStorageError.unsafeLocation }
         #if os(iOS)
         try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: directory.path)
         #endif
         return directory
     }
 
-    private static func directory(in container: URL) throws -> URL {
+    private static func directory(inContainerAt path: String) -> URL {
+        URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent(directoryName, isDirectory: true)
+    }
+
+    /// The container's path, with the two links that are the system's own written out. Any
+    /// other link in it is found when it is opened.
+    private static func path(of container: URL) throws -> String {
         var path = container.path
         // "link/" and "link/." are what the link leads to, not the link.
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
-        guard container.isFileURL, path.hasPrefix("/"),
-              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
-              entry(at: path) == .folder else { throw YapAudioImportStorageError.unsafeLocation }
-        let directory = URL(fileURLWithPath: path, isDirectory: true)
-            .appendingPathComponent(directoryName, isDirectory: true)
-        guard [.missing, .folder].contains(entry(at: directory.path)) else { throw YapAudioImportStorageError.unsafeLocation }
-        return directory
+        guard container.isFileURL, path.hasPrefix("/"), !path.contains("\0"),
+              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { throw YapAudioImportStorageError.unsafeLocation }
+        return path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+    }
+
+    /// Opens a folder, and hands it over, only when no part of its path is a link. The system
+    /// checks every part while it opens it, so none can be swapped for a link in between, and
+    /// it needs no leave to look at the folders above the app's own.
+    private static func withFolder(_ path: String, in parent: Int32 = AT_FDCWD, _ body: (Int32) throws -> Void) throws {
+        let folder = openat(parent, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard folder >= 0 else { throw YapAudioImportStorageError.unsafeLocation }
+        defer { close(folder) }
+        try body(folder)
     }
 
     private enum Entry { case missing, folder, file, other }
 
-    /// What is at the path itself: a link is a link, not what it leads to.
-    private static func entry(at path: String) -> Entry {
+    /// What the name itself stands for: a link is a link, not what it leads to.
+    private static func entry(_ name: String, in folder: Int32) -> Entry {
         var info = stat()
-        guard lstat(path, &info) == 0 else { return errno == ENOENT ? .missing : .other }
+        guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? .missing : .other }
         switch info.st_mode & S_IFMT {
         case S_IFDIR: return .folder
         case S_IFREG: return .file

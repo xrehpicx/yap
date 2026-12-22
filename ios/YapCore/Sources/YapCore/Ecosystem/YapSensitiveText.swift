@@ -84,6 +84,11 @@ public enum YapSensitiveText {
     public static let maxLines = 1_000
     /// A longer line than this is not judged, and is left out.
     static let maxLineBytes = 4 * 1024
+    /// So is one with more ASCII characters than this and no space between them: a key, a
+    /// link full of them, or nothing anybody wrote. Scripts without spaces are not ASCII.
+    static let maxUnbrokenBytes = 256
+    /// Of a longer line than this, only the end is looked at for a label.
+    private static let maxLabelBytes = 512
 
     /// The lines that hold no secret, in order.
     ///
@@ -147,7 +152,7 @@ public enum YapSensitiveText {
     /// Whether the line, by itself, has a password, a key, a token, or a card or account
     /// number on it. A line too long to be judged counts as one that has.
     public static func containsSecret(_ line: String) -> Bool {
-        guard line.utf8.count <= maxLineBytes else { return true }
+        guard line.utf8.count <= maxLineBytes, !isUnbroken(line) else { return true }
         // Full-width letters and digits are read as the plain ones.
         let text = YapEcosystemText.singleLine(line.precomposedStringWithCompatibilityMapping)
         guard !text.isEmpty else { return false }
@@ -158,14 +163,23 @@ public enum YapSensitiveText {
             return true
         }
         if tokenFormats.contains(where: { YapEcosystemText.matches($0, text) }) { return true }
-        if text.contains(where: \.isNumber), hasCardNumber(text) { return true }
+        if hasCardNumber(text) { return true }
         return text.split(separator: " ").contains { looksGenerated(String($0)) }
+    }
+
+    private static func isUnbroken(_ line: String) -> Bool {
+        var run = 0
+        for byte in line.utf8 {
+            run = byte > 0x20 && byte < 0x7F ? run + 1 : 0
+            if run > maxUnbrokenBytes { return true }
+        }
+        return false
     }
 
     // MARK: - Labels
 
-    private static let strongLabel = YapEcosystemText.regex(
-        "\\b(?:pass\\s?-?(?:words?|codes?|phrases?|wd)|pwd|p/w|pw|psk|wpa[23]?|wep|passwort|kennwort|contrase(?:ñ|n)a|mot de passe|mdp|senha"
+    // "DB_PASSWORD", "dbPassword" and "MYSQLPASSWORD" are all passwords: a word may end in one.
+    private static let strongNames = "(?:pass(?:word|code|phrase|wd)s?|apikeys?|\\b(?:pass\\s?-?(?:words?|codes?|phrases?|wd)|pwd|p/w|pw|psk|wpa[23]?|wep|passwort|kennwort|contrase(?:ñ|n)a|mot de passe|mdp|senha"
             + "|api[\\s_-]?keys?|(?:secret|private|encryption|licen[cs]e|product|recovery|network|security|access|wi-?\\s?fi|ssh)[\\s_-]?keys?"
             + "|client[\\s_-]?secret|(?:access|auth|refresh|bearer|session|api)[\\s_-]?tokens?"
             + "|authorization[\"']?\\s*[:=]\\s*[\"']?(?:bearer|basic|digest|token)"
@@ -173,14 +187,14 @@ public enum YapSensitiveText {
             + "|(?:door|gate|alarm|verification|security|access|entry|login|one[\\s-]?time|2fa|mfa)[\\s_-]?(?:codes?|pins?)"
             + "|(?:wi-?\\s?fi|network|guest|login)\\s+pass|ssid"
             + "|cvv2?|cvc|(?:credit|debit)[\\s_-]?card|card[\\s_-]?(?:no|num(?:ber)?)\\b|iban|ssn|social security|sort code"
-            + "|(?:routing|account|passport)[\\s_-]?(?:no|num(?:ber)?)|credentials?)\\b"
-    )
+            + "|(?:routing|account|passport)[\\s_-]?(?:no|num(?:ber)?)|credentials?))\\b"
+    private static let strongLabel = YapEcosystemText.regex(strongNames)
     /// These are only secret with the number behind them: "Account 12345678", "2FA 482 913",
     /// "Safe combo 12-34-56".
     private static let numberedLabel = YapEcosystemText.regex(
-        "\\b(?:account|acct|a/c|alarm|safe|locker|vault|door|gate)\\b[\\s:=#]*(?:no\\.?|code|combo)?[\\s:=#]*\\d{4,}"
-            + "|\\b(?:code|pin|otp|2fa|mfa|totp)\\b[\\s:=#]*\\d{3}[ -]?\\d{3,5}\\b"
-            + "|\\bcomb(?:o|ination)\\b[\\s:=#]*\\d{1,2}\\D\\d{1,2}\\D\\d{1,2}\\b"
+        "\\b(?:account|acct|a/c|alarm|safe|locker|vault|door|gate)\\b[\\s:=#]*+(?:(?:no\\.?|code|combo)[\\s:=#]*+)?\\d{4,}"
+            + "|\\b(?:code|pin|otp|2fa|mfa|totp)\\b[\\s:=#]*+\\d{3}[ -]?\\d{3,5}\\b"
+            + "|\\bcomb(?:o|ination)\\b[\\s:=#]*+\\d{1,2}\\D\\d{1,2}\\D\\d{1,2}\\b"
             + "|\\bu(?:sr)?\\s*:\\s*\\S.{0,80}?\\bp\\s*:\\s*\\S"
     )
     /// Scripts in which words are not set apart by spaces, or `\b` does not help.
@@ -188,13 +202,17 @@ public enum YapSensitiveText {
 
     // Words a meeting may well be about: "PIN flow", "token budget", "Wi-Fi rollout". They
     // only count with a value next to them.
-    private static let weakNames = "(?:wi-?\\s?fi|wlan|ssid|network|hotspot|token|secret|pin|otp|2fa|mfa|totp|log-?\\s?in|username|user(?:\\s?id)?|code|pass)"
-    private static let weakLabel = YapEcosystemText.regex(
-        "\\b(?:wi-?\\s?fi|wlan|ssid|hotspot|token|bearer|secret|pin|otp|2fa|totp|log-?\\s?in|username|pass)\\b"
-    )
+    private static let weakNames = "(?:wi-?\\s?fi|wlan|ssid|network|hotspot|bearer|\\w*token|\\w*secret|pin|otp|2fa|mfa|totp|log-?\\s?in|username|user(?:\\s?id)?|code|pass)"
+    private static let weakLabelNames = "\\b(?:wi-?\\s?fi|wlan|ssid|hotspot|\\w*token|bearer|\\w*secret|pin|otp|2fa|totp|log-?\\s?in|username|pass)"
+    private static let weakLabel = YapEcosystemText.regex(weakLabelNames + "\\b")
     private static let weakLabelWithValue = YapEcosystemText.regex(
         "\\b\(weakNames)(?:\\s+(?:name|id|no))?\\s*(?:[=:→]|\\sis\\s|\\s[-–—]\\s)\\s*\\S|\\b(?:code|pin|otp)\\s*#?\\s*\\d{4,8}\\b"
+            + "|\\bpin\\s*#?\\s*\\d{3}\\b|\\bbearer[\\s:=]+\\S{3,}"
     )
+    /// A label at the end of its line, whatever stands in front of it: "Zoom password:",
+    /// "DB PASSWORD=", "The Zoom PIN is".
+    private static let labelAtEnd = YapEcosystemText.regex("(?:\(strongNames)|\(weakLabelNames)s?\\b)(?:\\s+is|\\s*[:=→-])\\W*$")
+    private static let bareLabelAtEnd = YapEcosystemText.regex("\(strongNames)\\W*$")
     private static let networkLabel = YapEcosystemText.regex("\\b(?:wi-?\\s?fi|wlan|ssid|hotspot|network)\\b\\s*(?:name\\s*)?[=:→-]")
     private static let labelFiller: Set<String> = [
         "guest", "office", "the", "our", "for", "name", "info", "details", "new", "home", "is", "and", "conference", "room"
@@ -202,10 +220,12 @@ public enum YapSensitiveText {
 
     private enum Label { case none, alone, network }
 
-    /// A line that is only a label ("Wi-Fi", "Guest password:") or names a network.
+    /// A line that is only a label ("Wi-Fi", "Guest password:"), ends in one ("Zoom
+    /// password:"), or names a network.
     private static func labelKind(_ line: String) -> Label {
-        guard line.utf8.count <= maxLineBytes else { return .none }
-        let text = unmasked(YapEcosystemText.singleLine(line))
+        // The end of a line says what comes below, also when the line is too long to be judged.
+        let end = line.utf8.count <= maxLabelBytes ? line : String(line.suffix(200))
+        let text = unmasked(YapEcosystemText.singleLine(end))
         guard !text.isEmpty else { return .none }
         var rest = YapEcosystemText.replace(strongLabel, in: text, with: " ")
         for word in strongWords { rest = rest.replacingOccurrences(of: word, with: " ") }
@@ -213,6 +233,12 @@ public enum YapSensitiveText {
         if rest != text {
             let left = rest.split { !$0.isLetter && !$0.isNumber }.filter { !labelFiller.contains(String($0)) }
             if left.isEmpty { return .alone }
+            if YapEcosystemText.matches(labelAtEnd, text) { return .alone }
+            // "Zoom password", but not a sentence that happens to end in the word.
+            if left.count <= 2, YapEcosystemText.matches(bareLabelAtEnd, text) { return .alone }
+            // "Password for Zoom:".
+            let tail = text.reversed().prefix { !$0.isLetter && !$0.isNumber }
+            if tail.contains(where: { ":=→".contains($0) }), YapEcosystemText.matches(strongLabel, text) { return .alone }
         }
         return YapEcosystemText.matches(networkLabel, text) ? .network : .none
     }
@@ -237,7 +263,7 @@ public enum YapSensitiveText {
         "\\bxox[abeoprs]-[\\w-]{8,}|\\bnpm_[A-Za-z0-9]{16,}|\\bhf_[A-Za-z0-9]{16,}",
         "\\b(?:AKIA|ASIA)[0-9A-Z]{12,}|\\bAIza[\\w-]{16,}|\\bya29\\.\\S+",
         "\\beyJ[\\w-]{8,}",
-        "-----\\s?BEGIN|\\bssh-(?:rsa|ed25519)\\b|(?i:\\bbearer[\\s:=]+\\S{8,})|otpauth://",
+        "-----\\s?BEGIN|\\bssh-(?:rsa|ed25519)\\b|otpauth://",
         "\\bWIFI:[STPH]:",
         "://[^\\s/:@]+:[^\\s/@]+@",
         "[?&#;](?:pwd|pass(?:word|code)?|token|key|api_?key|sig(?:nature)?|secret|code|auth)=\\S+",
@@ -258,12 +284,32 @@ public enum YapSensitiveText {
     /// nothing besides.
     private static let amount = YapEcosystemText.regex(
         "^[~<>=+]*\\$\\d[\\d,.]*(?:k|mm?|bn?|t)?(?:[-–→]\\$?\\d[\\d,.]*(?:k|mm?|bn?|t)?)?\\+?(?:/\\d{0,2}\\p{L}{1,10})?$"
-            + "|^(?:\\p{L}+[=+~<>-]+)?[\\d.,-]*\\d%$"
+            + "|^(?:\\p{L}++[=+~<>-]++)?[\\d.,-]*\\d%$"
     )
-    /// "SwiftUI", "iPhone16", "TikTok".
-    private static let productName = YapEcosystemText.regex(
-        "^\\p{Lu}?\\p{Ll}+(?:\\p{Lu}+\\p{Ll}*){0,2}\\d{0,2}$|^\\p{Lu}+\\p{Ll}+\\d{0,2}$", caseSensitive: true
-    )
+    /// "SwiftUI", "iPhone16", "TikTok", "UIKit": capitals and small letters in at most three
+    /// parts, and up to two digits behind them. Read once from front to back: as a pattern,
+    /// this took seconds on a long row of capitals.
+    static func isProductName(_ word: String) -> Bool {
+        var leadingCapitals = 0, laterCapitalRuns = 0, digits = 0
+        var hasSmall = false, wasCapital = false
+        for scalar in word.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter where digits == 0:
+                if !hasSmall { leadingCapitals += 1 } else if !wasCapital { laterCapitalRuns += 1 }
+                wasCapital = true
+            case .lowercaseLetter where digits == 0:
+                hasSmall = true
+                wasCapital = false
+            case .decimalNumber where hasSmall && digits < 2:
+                digits += 1
+            default:
+                return false
+            }
+            if laterCapitalRuns > (leadingCapitals > 1 ? 0 : 2) { return false }
+        }
+        return hasSmall
+    }
+
     private static let passwordMarks: Set<Character> = ["!", "@", "#", "$", "%", "^", "&", "*", "?", "~", "+", "="]
 
     /// Whether a word was made by a password or key generator, or chosen to satisfy one.
@@ -284,7 +330,7 @@ public enum YapSensitiveText {
         if capitals >= 2, marks.count >= 2 { return true }
         // "Q1/Q2/Q3/Q4", "iOS18/iOS26", "SwiftUI/UIKit": names in a row, not one long key.
         let parts = bare.split { "/→,".contains($0) }
-        if parts.count > 1, parts.allSatisfy({ $0.count <= 5 || YapEcosystemText.matches(productName, String($0)) }) { return false }
+        if parts.count > 1, parts.allSatisfy({ $0.count <= 5 || isProductName(String($0)) }) { return false }
         // "Pz8.vR2:xJ4": capitals and digits all over, whatever marks are in between.
         let kindsInside = bare.filter { $0.isLetter || $0.isNumber }.map(\.isNumber)
         if capitals >= 2, zip(kindsInside, kindsInside.dropFirst()).filter({ $0 != $1 }).count >= 5 { return true }
@@ -319,6 +365,7 @@ public enum YapSensitiveText {
     /// Grouped the way a card is, or digits with a card's check digit, whatever other
     /// numbers stand next to them ("4111111111111111 12/27").
     private static func hasCardNumber(_ text: String) -> Bool {
+        guard text.contains(where: \.isNumber), !isUnbroken(text) else { return false }
         let isGrouped = YapEcosystemText.strings(cardGroups, in: text).contains { group in
             let parts = group.split { " .-".contains($0) }
             // "2024 2025 2026 2027" is four years.

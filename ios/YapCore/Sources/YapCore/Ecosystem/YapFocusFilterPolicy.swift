@@ -142,7 +142,8 @@ public struct YapFocusEffectivePreferences: Equatable, Sendable {
     public var ambientListeningEnabled: Bool
     /// It is on in Settings, and the Focus is what keeps it from running.
     public var isAmbientSnoozedByFocus: Bool
-    /// What Ambient Listening hears may go to a paired Mac.
+    /// What Ambient Listening hears may go to a paired Mac. Never while a Focus snoozes it:
+    /// a snooze may stand for one Focus's snooze and another's "this device only".
     public var ambientMayLeaveDevice: Bool
     public var compute: YapComputePreference
     /// The Focus asks for the Mac first, and Settings let audio be streamed to one. Only a
@@ -169,7 +170,7 @@ public enum YapFocusFilterPolicy {
         return YapFocusEffectivePreferences(
             ambientListeningEnabled: base.ambientListeningEnabled && !isSnoozed,
             isAmbientSnoozedByFocus: isSnoozed,
-            ambientMayLeaveDevice: compute.mode != .thisDeviceOnly && profile.ambientPolicy != .localOnly,
+            ambientMayLeaveDevice: compute.mode != .thisDeviceOnly && profile.ambientPolicy == .unchanged,
             compute: compute,
             prefersMac: profile.computeOffload == .preferMac && compute.allowsThinClientStreaming,
             keyboardGlowEnabled: base.keyboardGlowEnabled,

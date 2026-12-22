@@ -279,15 +279,16 @@ public enum YapSpotlightLink {
     /// written the way `meeting(_:at:)` writes it. Any app can open a `yap://` link, so
     /// nothing in one is put right or guessed at.
     public static func destination(for url: URL) -> Destination? {
-        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme?.lowercased() == YapWidgetLink.scheme,
-              parts.host?.lowercased() == "meeting",
-              parts.user == nil, parts.password == nil, parts.port == nil,
-              parts.percentEncodedPath.utf8.count == 37, parts.percentEncodedPath.hasPrefix("/"),
-              let id = UUID(uuidString: String(parts.percentEncodedPath.dropFirst())) else { return nil }
-        let offsets = (parts.queryItems ?? []).filter { $0.name == "t" }
-        guard let offset = offsets.first else { return Destination(meetingID: id) }
-        guard offsets.count == 1, let seconds = offset.value.flatMap(self.seconds(from:)) else { return nil }
+        // The text itself, not `URLComponents`: that decodes "%74" to "t", and has no word
+        // for a "#" or an "&" with nothing behind it.
+        let text = url.absoluteString
+        let start = "\(YapWidgetLink.scheme)://meeting/"
+        guard text.utf8.count <= 100, text.prefix(start.count).lowercased() == start else { return nil }
+        let rest = text.dropFirst(start.count)
+        guard let id = UUID(uuidString: String(rest.prefix(36))) else { return nil }
+        let query = rest.dropFirst(36)
+        if query.isEmpty { return Destination(meetingID: id) }
+        guard query.hasPrefix("?t="), let seconds = seconds(from: String(query.dropFirst(3))) else { return nil }
         return Destination(meetingID: id, seconds: seconds)
     }
 

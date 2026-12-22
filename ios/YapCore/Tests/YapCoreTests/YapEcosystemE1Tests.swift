@@ -111,7 +111,8 @@ final class YapEcosystemE1Tests: XCTestCase {
             "Zoom Meeting: Design Review", "Design Review - Google Meet", "Design Review | Microsoft Teams Meeting",
             "[Zoom] Design Review", "Design Review (via Zoom)", "Design Review https://zoom.us/j/99887766?pwd=abcDEF123",
             "Fwd: Invitation: Design Review", "Zoom Meeting: Zoom Call - Design Review", "Design Review meet.google.com/abc-defg-hij",
-            "Design Review on Google Meet", "  Design\n Review  ", "Design Review Passcode: 123456", "Design Review Meeting ID: 998 877 665"
+            "Design Review on Google Meet", "  Design\n Review  ", "Design Review Meeting ID: 998 877 665",
+            "Design Review\nPasscode: 123456", "Design Review a-b.zoom.us/j/1"
         ]
         for raw in cases {
             XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject(raw), "Design Review", raw)
@@ -149,10 +150,32 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertEqual(calendar.suggestedTitle(for: event("e", "Sync API key: sunflower", with: ["Maya Chen", "Alex Rivera"])), "Maya & Alex")
         XCTAssertNil(calendar.suggestedTitle(for: event("e", "Sync API key: sunflower")))
         XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Design Review\nAPI key: sunflower"), "Design Review")
-        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Design Review Passcode: 123456 Meeting ID: 998 877 665"), "Design Review")
-        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Design Review (Passcode: 123456) - Zoom"), "Design Review")
+        // A line with a passcode on it goes as a whole, whatever else it says.
+        for line in ["Design Review Passcode: 123456", "Design Review (Passcode: 123456) - Zoom", "Design Review PIN 123"] {
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject(line), "", line)
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Launch plan\n" + line), "Launch plan", line)
+        }
         XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject(String(repeating: "roadmap ", count: 10_000)), "")
         XCTAssertNil(YapCalendarPersonName(raw: "Password Sunflower"))
+    }
+
+    func testALineWithAPasswordOnItIsDroppedWholeFromATitle() {
+        for line in [
+            "Password: 1234 - 5678", "Password: 1234, 5678", "PIN: 1234 - 5678", "Password: 1234 - sunflower fields", "Passcode: 1234 | 5678",
+            "Passcode 1234 / 5678", "Access code: 1234; 5678", "pwd = 1234) 5678", "PIN 1234 · 5678", "Zoom PIN: 1234 - 5678", "Meeting ID: 99 88 77 66 PIN: 1234 - 5678",
+            "https://zoom.us/j/1?pwd=abc Password: 1234 - 5678"
+        ] {
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Sync\n" + line), "Sync", line)
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject(line + "\r\nSync"), "Sync", line)
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Sync " + line), "", line)
+        }
+        // A link is taken off, but not a label at the end of one, nor from between a label
+        // and its value.
+        for lines in ["https://acme.com/Password:\nsunflower fields", "www.acme.com/?pwd=\nsunflower fields", "Password:\nhttps://zoom.us/j/1\nsunflower fields",
+                      "https://acme.com/password sunflower fields", "zoom.us/passcode sunflower fields"] {
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Sync\n" + lines), "Sync", lines)
+        }
+        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Sync\nhttps://acme.com/agenda:"), "Sync")
     }
 
     // MARK: - Calendar: Names
@@ -314,6 +337,46 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertEqual(YapSensitiveText.safeLines(["Launch plan", "", "Ship on Friday"]), ["Launch plan", "", "Ship on Friday"])
     }
 
+    func testALabelWithAnythingInFrontOfItTakesTheLineBelow() throws {
+        for label in [
+            "Zoom password:", "DB_PASSWORD=", "Zoom passcode :", "Acme passphrase:", "Zoom PIN:", "client.secret=", "GITHUB_TOKEN=", "OpenAI API key:",
+            "STRIPE-API-KEY =", "AWS access key:", "Deploy private_key:", "dbPassword:", "githubToken:", "MYSQLPASSWORD=", "ZOOM P@ssw0rd:", "Password for Zoom:",
+            "Zoom password", "Zoom password is", "Zoom password: \"", "Zoom password:-", "The new one for the Acme office Zoom password:", "Acme Wi-Fi:", "Zoom：password：",
+            String(repeating: "roadmap ", count: 600) + "password:"
+        ] {
+            for gap in ["\n", "\r\n", "\r", "\n\n", "\r\n\r\n", "\r\n \t\r\n---\r\n"] {
+                let text = "Launch plan\r\n" + label + gap + "sunflower fields\r\nShip on Friday"
+                XCTAssertEqual(YapSensitiveText.redacted(text), "Launch plan\nShip on Friday", "\(label.suffix(60)) \(gap.debugDescription)")
+            }
+            let board = "Launch plan\n\(label)\n\nsunflower fields"
+            let found = knowledge(capture(board))
+            XCTAssertEqual(found.timeline?.facts.map(\.text), ["Launch plan"], label)
+            XCTAssertFalse(found.heard.contains { $0.matches("sunflower") }, label)
+            var one = meeting(summary: board)
+            one.title = board
+            for item in spotlight(meetings: [one]).items {
+                XCTAssertEqual([item.title, item.contentDescription], ["Launch plan", "Launch plan"], label)
+            }
+            XCTAssertFalse(calendar.suggestedTitle(for: event("e", "Sync\r\n\(label)\r\n\r\nsunflower fields"))?.contains("sunflower") ?? false, label)
+        }
+        // A heading about something else takes nothing with it.
+        for heading in ["Agenda:", "Launch checklist =", "Login page redesign", "Token budget review", "Compass:", "Spinning:"] {
+            XCTAssertEqual(YapSensitiveText.redacted(heading + "\nShip on Friday"), heading + "\nShip on Friday")
+        }
+    }
+
+    func testAShortBearerTokenIsASecret() {
+        for line in [
+            "bearer abcdefg", "bearer abc", "Bearer abc", "BEARER ABC", "bEaReR abc", "bearer  abc", "bearer\tabc", "bearer: ab", "bearer=ab", "curl bearer abc",
+            "bearer_abc", "bearer \"abc\""
+        ] {
+            XCTAssertTrue(YapSensitiveText.containsSecret(line), line)
+            XCTAssertEqual(YapSensitiveText.redacted("Sync\n" + line), "Sync", line)
+            XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Sync\n" + line), "Sync", line)
+        }
+        XCTAssertFalse(YapSensitiveText.containsSecret("Forbearer study"))
+    }
+
     func testOnlyABoundedPartOfATextIsRead() {
         // The line the limit cuts through goes as a whole: half a card number is not
         // recognized as one.
@@ -358,6 +421,52 @@ final class YapEcosystemE1Tests: XCTestCase {
         for unit in ["1 ", "a.", "u: ", "a-", "x@", "A1 ", "4111\n"] {
             let hostile = String(repeating: unit, count: 200_000)
             XCTAssertLessThan(processorSeconds { _ = YapSensitiveText.redacted(hostile) }, 5, unit)
+        }
+    }
+
+    func testNoLineTakesLongToJudge() {
+        let long = "a" + String(repeating: "A", count: 3_990) + "!/a"
+        let six = Array(repeating: long, count: 6).joined(separator: "\n")
+        XCTAssertLessThan(processorSeconds { _ = YapSensitiveText.redacted(six) }, 0.05)
+        // Also as short enough lines to be judged.
+        let short = "a" + String(repeating: "A", count: 250) + "!/a"
+        XCTAssertLessThan(processorSeconds { _ = YapSensitiveText.redacted(Array(repeating: short, count: 6).joined(separator: "\n")) }, 0.05)
+
+        // The most of it that is ever read, and other lines that made a pattern start over
+        // at every letter.
+        var lines = [String(repeating: long + "\n", count: 1_000)]
+        for (start, unit, end) in [
+            ("a", "Aa", "!/a"), ("A", "a", "!/a"), ("", "a/", "!"), ("a", "-", "1!x"), ("$1", "1,", "!x"), ("safe", "=", "!"), ("account", " :", "!"), ("combo", "#", "!"),
+            ("", "p: ", ""), ("", "aAAAAAAAAAAAAAAA!/a ", ""), ("", "1 ", "!"), ("", "p:", ""), ("", "password ", ""), ("password", ":", "x"), ("", "4111 ", "x"), ("", "a.", "!"), ("", "bearer ", "")
+        ] {
+            let line = start + String(repeating: unit, count: (3_990 - start.count) / unit.count) + end
+            lines.append(String(repeating: line + "\n", count: 16))
+        }
+        for text in lines {
+            XCTAssertLessThan(processorSeconds { _ = YapSensitiveText.redacted(text) }, 0.8, "\(text.prefix(12))…")
+            XCTAssertLessThan(processorSeconds { _ = knowledge(capture(text)) }, 0.8, "\(text.prefix(12))…")
+        }
+        for unit in ["a.", "|", "a@", "-", "x-", "safe=", "zoom ", "a'", "www.", "("] {
+            let title = String(repeating: unit, count: 1_990 / unit.count)
+            XCTAssertLessThan(processorSeconds { _ = YapCalendarPrimingEngine.cleanSubject(title) }, 0.25, unit)
+        }
+    }
+
+    func testALongRowWithoutASpaceIsNotKept() {
+        XCTAssertFalse(YapSensitiveText.containsSecret("Plan " + String(repeating: "a", count: 256)))
+        XCTAssertTrue(YapSensitiveText.containsSecret("Plan " + String(repeating: "a", count: 257)))
+        // Not every script puts spaces between words.
+        XCTAssertFalse(YapSensitiveText.containsSecret(String(repeating: "会議の計画", count: 100)))
+        // It still says what the line below is.
+        XCTAssertNil(YapSensitiveText.redacted(String(repeating: "a", count: 600) + " password:\nsunflower fields"))
+    }
+
+    func testAProductNameIsReadLikeOne() {
+        for name in ["SwiftUI", "UIKit", "iPhone16", "TikTok", "YouTube", "LinkedIn", "iOS18", "ios", "Yap", "Éclair", "iCloudKit", "SWift"] {
+            XCTAssertTrue(YapSensitiveText.isProductName(name), name)
+        }
+        for other in ["", "A", "API", "16", "iPhone160", "i16Phone", "aBcDeFg", "SWiftUI", "Swift-UI", "Swift!", "名前", "a1b"] {
+            XCTAssertFalse(YapSensitiveText.isProductName(other), other)
         }
     }
 
@@ -549,6 +658,33 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertEqual(both.computeOffload, .onDeviceOnly)
     }
 
+    func testTwoFocusFiltersAllowNoMoreThanEitherDoes() {
+        let base = base(titles: true)
+        let local = YapFocusFilterProfile(ambientPolicy: .localOnly), snooze = YapFocusFilterProfile(ambientPolicy: .snooze)
+        for both in [local.combined(with: snooze), snooze.combined(with: local)] {
+            let result = YapFocusFilterPolicy.effective(base: base, profile: both)
+            XCTAssertFalse(result.ambientMayLeaveDevice)
+            XCTAssertFalse(result.ambientListeningEnabled)
+        }
+        var profiles: [YapFocusFilterProfile] = []
+        for ambient in YapFocusFilterProfile.AmbientPolicy.allCases {
+            for offload in YapFocusFilterProfile.ComputeOffload.allCases {
+                for dim in [true, false] { profiles.append(YapFocusFilterProfile(ambientPolicy: ambient, computeOffload: offload, keyboardDimGlow: dim)) }
+            }
+        }
+        for a in profiles {
+            for b in profiles {
+                let both = YapFocusFilterPolicy.effective(base: base, profile: a.combined(with: b))
+                for one in [a, b].map({ YapFocusFilterPolicy.effective(base: base, profile: $0) }) {
+                    XCTAssertTrue(!both.ambientListeningEnabled || one.ambientListeningEnabled)
+                    XCTAssertTrue(!both.ambientMayLeaveDevice || one.ambientMayLeaveDevice)
+                    XCTAssertTrue(!both.compute.allowsThinClientStreaming || one.compute.allowsThinClientStreaming)
+                    XCTAssertTrue(both.isKeyboardGlowDimmed || !one.isKeyboardGlowDimmed)
+                }
+            }
+        }
+    }
+
     func testAProfileSurvivesBeingSavedAndOtherBuilds() throws {
         var state = YapFocusFilterState()
         state.enter(YapFocusFilterPreset.sleep.profile)
@@ -688,13 +824,16 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertEqual(YapSpotlightLink.destination(for: try XCTUnwrap(URL(string: page + "?t=86400")))?.seconds, 86_400)
         for bad in [
             "?t=nan", "?t=NaN", "?t=inf", "?t=-inf", "?t=infinity", "?t=-1", "?t=-0", "?t=+5", "?t=86401", "?t=1e3", "?t=0x10", "?t=1e999",
+            "?foo=bar", "?T=4", "?t=4&foo=bar", "?foo=bar&t=4", "?t=1#frag", "?t=1#", "#frag", "#", "?t=1&", "?&t=1", "?%74=1", "?t=%31", "?t=1%26", "?", "?&", "?t=1?t=1",
+            "?t=1;x", "?t==1", "?t=1/",
             "?t=99999999999999999999", "?t=", "?t", "?t=abc", "?t=12abc", "?t=1.5", "?t=%201", "?t=١٢", "?t=1&t=2",
             "/extra?t=1", "/extra", "/?t=1", "//?t=1", "/../\(meetingID)", "%2Fextra?t=1", "x"
         ] {
             guard let url = URL(string: page + bad) else { continue }
             XCTAssertNil(YapSpotlightLink.destination(for: url), bad)
         }
-        for bad in ["yap://user@meeting/\(meetingID)", "yap://meeting:80/\(meetingID)", "yap://meeting//\(meetingID)", "yap:/meeting/\(meetingID)"] {
+        for bad in ["yap://user@meeting/\(meetingID)", "yap://meeting:80/\(meetingID)", "yap://meeting//\(meetingID)", "yap:/meeting/\(meetingID)",
+                    "yap://@meeting/\(meetingID)", "yap://meeting:/\(meetingID)", "yap://m%65eting/\(meetingID)"] {
             XCTAssertNil(YapSpotlightLink.destination(for: try XCTUnwrap(URL(string: bad))), bad)
         }
         for offset in ["-5", "+5", "86401", "nan", "1e3", "x"] {
@@ -806,7 +945,9 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertEqual(storage.protection, .completeUntilFirstUserAuthentication)
         XCTAssertTrue(storage.writingOptions.contains(.completeFileProtectionUntilFirstUserAuthentication))
         let container = try temporaryFolder()
-        XCTAssertEqual(try storage.url(in: container).path, container.path + "/ImportedAudio/3f2504e0-4f89-11d3-9a0c-0305e82c3301.m4a")
+        // "/var" is a link of the system's own: the path given back has none in it.
+        XCTAssertTrue(container.path.hasPrefix("/var/"), container.path)
+        XCTAssertEqual(try storage.url(in: container).path, "/private" + container.path + "/ImportedAudio/3f2504e0-4f89-11d3-9a0c-0305e82c3301.m4a")
     }
 
     private func temporaryFolder() throws -> URL {
@@ -858,6 +999,43 @@ final class YapEcosystemE1Tests: XCTestCase {
         assertUnsafe(outside.appendingPathComponent("missing"), "no container")
         assertUnsafe(try XCTUnwrap(URL(string: "https://example.com/tmp")), "not a file")
         XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path), [], "nothing was written outside")
+    }
+
+    func testALinkAnywhereAboveTheContainerIsRefused() throws {
+        let files = FileManager.default
+        let storage = try importing("a.m4a").get().storage
+        let outside = try temporaryFolder()
+        let real = outside.appendingPathComponent("a/b/container", isDirectory: true)
+        try files.createDirectory(at: real, withIntermediateDirectories: true)
+
+        let links = try temporaryFolder()
+        for (name, target) in [("top", outside.path), ("middle", outside.path + "/a"), ("near", outside.path + "/a/b"), ("relative", "../\(outside.lastPathComponent)")] {
+            try files.createSymbolicLink(atPath: links.path + "/" + name, withDestinationPath: target)
+        }
+        try files.createSymbolicLink(atPath: links.path + "/dangling", withDestinationPath: outside.path + "/missing")
+        try files.createSymbolicLink(atPath: links.path + "/loop", withDestinationPath: links.path + "/loop")
+        for path in ["top/a/b/container", "middle/b/container", "near/container", "relative/a/b/container", "dangling/container", "loop/container"] {
+            for prefix in [links.path, "/private" + links.path] {
+                let container = URL(fileURLWithPath: prefix + "/" + path, isDirectory: true)
+                XCTAssertThrowsError(try storage.url(in: container), path) {
+                    XCTAssertEqual($0 as? YapAudioImportStorageError, .unsafeLocation, path)
+                }
+                XCTAssertThrowsError(try YapAudioImportStorageTarget.prepareDirectory(in: container), path) {
+                    XCTAssertEqual($0 as? YapAudioImportStorageError, .unsafeLocation, path)
+                }
+            }
+        }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: real.path), [], "nothing was made outside")
+        XCTAssertFalse(files.fileExists(atPath: outside.path + "/missing"))
+
+        // The same folder by its own path is fine, spelled either way.
+        for path in [real.path, "/private" + real.path] {
+            let made = try YapAudioImportStorageTarget.prepareDirectory(in: URL(fileURLWithPath: path, isDirectory: true))
+            XCTAssertEqual(made.path, "/private" + real.path + "/ImportedAudio")
+        }
+        // Only the system's own two links are known by name.
+        XCTAssertThrowsError(try storage.url(in: URL(fileURLWithPath: "/etc/ssl", isDirectory: true)))
+        XCTAssertThrowsError(try storage.url(in: URL(fileURLWithPath: "/var", isDirectory: true)))
     }
 
     func testTheTitleIsMadeFromTheFilename() {

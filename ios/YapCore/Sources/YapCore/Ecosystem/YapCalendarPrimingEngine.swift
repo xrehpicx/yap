@@ -196,15 +196,17 @@ public struct YapCalendarPrimingEngine: Equatable, Sendable {
         + ")"
     private static let mailPrefix = "(?:re|fwd?|(?:updated\\s+)?invitation|accepted|tentative)"
 
-    /// Links and the codes a calendar app puts behind a title. These go first: what is left
-    /// is then judged for secrets. A password is only taken off at the end of the line and
-    /// when it is one word; with anything behind it, nobody can say where it ends.
-    private static let joiningDetails: [NSRegularExpression] = [
-        "(?:https?://|www\\.)[^\\s)\\]>]+",
-        "\\b(?:[\\w-]+\\.)*(?:zoom\\.us|meet\\.google\\.com|teams\\.microsoft\\.com|teams\\.live\\.com|webex\\.com)\\b[^\\s)\\]>]*",
-        "\\b(?:meeting\\s+id|pin|access\\s+code)\\s*[=:#]?\\s*\\d(?:[\\s-]?\\d){2,}+(?![^\\s)\\]>|·•,;/])",
-        "\\b(?:pass\\s?code|password|pwd)\\s*[=:#]\\s*(?:\\d{4,10}(?=\\s*[|·•,;)\\]–—-](?:\\s|$))|[^\\s)\\]>]+(?=[)\\]>\\s]*$))"
-    ].map { YapEcosystemText.regex($0) }
+    private static let links = [
+        "(?:https?://|www\\.)[^\\s)\\]>]++",
+        "(?<![\\w.-])[\\w.-]*?\\b(?:zoom\\.us|meet\\.google\\.com|teams\\.microsoft\\.com|teams\\.live\\.com|webex\\.com)\\b[^\\s)\\]>]*+"
+    ]
+    /// The links that say nothing about what stands behind them. One that ends
+    /// like a label ("…/password", "…?pwd=") stays until the line has been judged.
+    private static let closedLinks = links.map { YapEcosystemText.regex("(?:\($0))(?<!(?:[:=]|pass|word|code|phrase|passwd|pwd|pin|otp|token|secret|key)\\W{0,8})") }
+    /// Links and the number a calendar app puts behind a title. Never a passcode: a line with
+    /// one on it is gone by then.
+    private static let joiningDetails = (links + ["\\bmeeting\\s+id\\s*[=:#]?\\s*\\d(?:[\\s-]?\\d){2,}+(?![^\\s)\\]>|·•,;/])"])
+        .map { YapEcosystemText.regex($0) }
 
     /// `(pattern, what takes its place)`, applied over and over until nothing changes.
     private static let boilerplate: [(NSRegularExpression, String)] = [
@@ -212,26 +214,27 @@ public struct YapCalendarPrimingEngine: Equatable, Sendable {
         ("[(\\[{]\\s*[)\\]}]", " "),
         ("^\\s*\(mailPrefix)\\s*:\\s*", ""),
         ("^\\s*\(service)\\s*(?:[|:·•]+|\\s[-–—]+\\s)\\s*", ""),
-        ("\\s*(?:[|:·•]+|\\s[-–—/@]+)\\s*\(service)\\s*$", ""),
+        ("\\s*(?:(?<![|:·•])[|:·•]++|\\s[-–—/@]++)\\s*\(service)\\s*$", ""),
         ("\\s+(?:via|on|over)\\s+\(service)\\s*$", ""),
         // "Maya Chen's Zoom Meeting" is what Zoom calls a meeting nobody named.
         ("^\\s*(?:\\S+\\s+){0,3}\\S+['’]s?\\s+(?:personal\\s+)?(?:zoom|webex)\\s+(?:meeting|room)(?:\\s+room)?\\s*$", ""),
         ("^\\s*\(service)\\s*$", "")
     ].map { (YapEcosystemText.regex($0.0), $0.1) }
 
-    private static let email = YapEcosystemText.regex("(?:mailto:)?[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+")
+    private static let email = YapEcosystemText.regex("(?:mailto:)?(?<![\\w.+-])[\\w.+-]++@[\\w-]+(?:\\.[\\w-]+)+")
 
     /// The title without the lines that hold a password or a key; "" when it is one line and
     /// has one on it, or is too long to be a title.
     private static func withoutSecrets(_ raw: String) -> String {
         guard raw.utf8.count <= maxTitleBytes else { return "" }
-        let lines = YapEcosystemText.lines(of: raw, maxBytes: maxTitleBytes, maxLines: 50).map { line in
-            // Twice: a passcode in front of a meeting id is only then the end of the line.
-            (0..<2).reduce(YapEcosystemText.singleLine(line)) { text, _ in
-                joiningDetails.reduce(text) { YapEcosystemText.replace($1, in: $0, with: " ") }
-            }
+        func removing(_ patterns: [NSRegularExpression], from line: String) -> String {
+            patterns.reduce(YapEcosystemText.singleLine(line)) { YapEcosystemText.replace($1, in: $0, with: " ") }
         }
-        let text = YapEcosystemText.singleLine(YapSensitiveText.safeLines(lines).joined(separator: " "))
+        // Secrets are looked for in whole lines, before anything but a link is taken out of
+        // them: "Password: 1234 - 5678" without its first half does not look like one.
+        let lines = YapEcosystemText.lines(of: raw, maxBytes: maxTitleBytes, maxLines: 50).map { removing(closedLinks, from: $0) }
+        let safe = YapSensitiveText.safeLines(lines).map { removing(joiningDetails, from: $0) }
+        let text = YapEcosystemText.singleLine(safe.joined(separator: " "))
         return YapSensitiveText.containsSecret(text) ? "" : text
     }
 
