@@ -433,4 +433,122 @@ final class YapAudioSessionClaimsTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(audio.log, ["on 1", "off 1", "on 100"])
         XCTAssertTrue(audio.isActive)
     }
+
+    /// An in-flight `activatePreview` (already past `previewRefusal` and inside `switchOn`)
+    /// must make a concurrent `claim(whenOff:)` wait until preview `switchOn` finishes, so
+    /// meeting playback's `.playAndRecord` configuration runs strictly after preview `.playback`
+    /// and is never overwritten by it.
+    func testInFlightActivatePreviewMakesConcurrentClaimWhenOffWaitUntilSwitchOnCompletes() async throws {
+        final class Trace: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+
+            func append(_ event: String) {
+                lock.lock()
+                items.append(event)
+                lock.unlock()
+            }
+
+            var events: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let trace = Trace()
+        let preview = try XCTUnwrap(claims.claimPreview())
+        let enteredPreviewSwitchOn = expectation(description: "preview entered switchOn")
+        let unblockPreviewSwitchOn = DispatchSemaphore(value: 0)
+        let previewCompleted = expectation(description: "preview activate completed")
+
+        claims.activatePreview(
+            preview,
+            on: lane,
+            isEngineRunning: { false },
+            switchOn: {
+                trace.append("preview:playback:start")
+                enteredPreviewSwitchOn.fulfill()
+                unblockPreviewSwitchOn.wait()
+                trace.append("preview:playback:end")
+            },
+            completion: { _ in
+                previewCompleted.fulfill()
+            }
+        )
+        await fulfillment(of: [enteredPreviewSwitchOn], timeout: 5)
+
+        // Meeting playback claims while preview's `switchOn` is actively running on `lane`.
+        let exclusiveReady = expectation(description: "meeting whenOff fired after preview switchOn")
+        let (meetingClaim, mustWait) = claims.claim { claim in
+            XCTAssertTrue(self.claims.isCurrent(claim))
+            trace.append("meeting:playAndRecord")
+            exclusiveReady.fulfill()
+        }
+        XCTAssertTrue(mustWait, "claim(whenOff:) must wait while activatePreview is in flight")
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+        // Exclusive configuration must not have run while preview switchOn is still blocked.
+        XCTAssertEqual(trace.events, ["preview:playback:start"])
+
+        // Unblock preview switchOn; meeting playback's configuration must run strictly after it.
+        unblockPreviewSwitchOn.signal()
+        await fulfillment(of: [previewCompleted, exclusiveReady], timeout: 5)
+        XCTAssertEqual(
+            trace.events,
+            ["preview:playback:start", "preview:playback:end", "meeting:playAndRecord"]
+        )
+
+        // Releasing meeting playback clears exclusive ownership and leaves no stale wait state.
+        release(meetingClaim, clip: 2)
+        await drainLane()
+        let (followUp, followUpMustWait) = claims.claim { _ in
+            XCTFail("No preview activation or release is in flight")
+        }
+        XCTAssertFalse(followUpMustWait)
+        release(followUp, clip: 3)
+        await drainLane()
+    }
+
+    /// Even when `activatePreview` is queued behind other lane work (not yet inside `switchOn`)
+    /// or throws an error, a concurrent `claim(whenOff:)` waits cleanly and is always woken once
+    /// the lane finishes, without preview ever invoking `switchOn` after the exclusive claim.
+    func testQueuedActivatePreviewRefusesAndWakesWaitingClaimWhenOff() async throws {
+        let free = occupyLane()
+        let preview = try XCTUnwrap(claims.claimPreview())
+        let previewDone = expectation(description: "queued preview refused")
+        let audio = audio
+        claims.activatePreview(
+            preview,
+            on: lane,
+            isEngineRunning: { false },
+            switchOn: {
+                audio.set(true, by: 77)
+            },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTAssertEqual(error as? YapAudioSessionClaims.Refusal, .ownedByAnother)
+                } else {
+                    XCTFail("Expected ownedByAnother refusal")
+                }
+                previewDone.fulfill()
+            }
+        )
+
+        let woke = expectation(description: "waiting exclusive claim woken")
+        let (exclusive, mustWait) = claims.claim { claim in
+            XCTAssertTrue(self.claims.isCurrent(claim))
+            audio.set(true, by: 88)
+            woke.fulfill()
+        }
+        XCTAssertTrue(mustWait)
+        XCTAssertEqual(audio.log, [])
+
+        free.signal()
+        await fulfillment(of: [previewDone, woke], timeout: 5)
+        XCTAssertEqual(audio.log, ["on 88"])
+
+        release(exclusive, clip: 88)
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 88", "off 88"])
+    }
 }
