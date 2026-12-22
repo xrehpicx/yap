@@ -398,7 +398,17 @@ final class YapVisualCaptureService: ObservableObject {
         let kind = Self.clipKind(for: requestedKind)
         let startedAt = Date()
         let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
-        guard let prepared = await YapVisualVideoProcessor.prepare(movieAt: clip.url) else {
+        var read = await YapVisualVideoProcessor.prepare(movieAt: clip.url)
+        if read == nil, UIApplication.shared.applicationState != .active {
+            // The lock button ended the clip, and in the background iOS may refuse to decode
+            // its first frame. The clip is whole: it is read again once Yap is back.
+            yapLog(.app, "camera.clip_waits", ["kind": kind.rawValue])
+            while UIApplication.shared.applicationState != .active {
+                guard await YapPolling.pause(0.5) else { break }
+            }
+            read = await YapVisualVideoProcessor.prepare(movieAt: clip.url)
+        }
+        guard let prepared = read else {
             try? FileManager.default.removeItem(at: clip.url)
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "prepare", "video": true])
             return nil
