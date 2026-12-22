@@ -97,7 +97,7 @@ public enum YapReceiptLineReader {
     /// - Parameter label: the line without its amount, when it has one.
     private static func texts(of raw: String, label: String?) -> [String] {
         // An amount by itself, "USD 0.00" as much as "$0.00".
-        guard !YapPY2SecretScrubber.isAmountOnly(raw) else { return [] }
+        guard !YapPY2SecretScrubber.isAmountOnly(raw) else { return [raw] }
         guard let label else { return [raw] }
         guard label.contains(where: { $0.isLetter || $0.isNumber }) else { return [] }
         // The label has lost its tabs, and the colon of "PIN : $0.00".
@@ -136,17 +136,17 @@ public enum YapReceiptLineReader {
     /// The line without the amount at its end, and the amount.
     private static func split(_ line: String, exponent: Int) -> (label: String, amount: Int)? {
         var words = line.split(separator: " ").map(String.init)
-        // "12.50 A", "12.50 EUR", "12.50 €": a tax letter or the currency.
+        // "12.50 A", "12.50 EUR", "12.50 € TX": a tax letter or the currency.
         for _ in 0..<2 {
             guard words.count > 1, let last = words.last, !last.contains(where: \.isNumber),
-                  last.count == 1 || YapCurrencyCatalog.resolve(spoken: last) != nil else { break }
+                  last.count == 1 || YapPY2SecretScrubber.taxFlags.contains(last) || YapCurrencyCatalog.resolve(spoken: last) != nil else { break }
             words.removeLast()
         }
         guard let last = words.popLast(), let amount = amount(last, exponent: exponent) else { return nil }
         // "Tea - 3.00", "Tea $ 3.00", "Discount -$ 3.00", "Tea USD 3.00".
         var isNegative = false
         while let mark = words.last, isCurrencyMark(mark, isAlone: words.count == 1) {
-            isNegative = isNegative || (mark.count > 1 && mark.contains { "-−".contains($0) })
+            isNegative = isNegative || (mark.count > 1 && YapPY2SecretScrubber.plainNumbers(mark).contains("-"))
             words.removeLast()
         }
         return (words.joined(separator: " "), isNegative ? -abs(amount) : amount)
@@ -158,28 +158,29 @@ public enum YapReceiptLineReader {
     ///   "Crown 3.00" has.
     private static func isCurrencyMark(_ word: String, isAlone: Bool) -> Bool {
         guard word.contains(where: { $0.isLetter || $0.isNumber }) else { return true }
-        let name = word.trimmingCharacters(in: CharacterSet(charactersIn: "-−+():*"))
+        let name = word.trimmingCharacters(in: CharacterSet(charactersIn: "-−–—+():*"))
         guard let found = YapCurrencyCatalog.resolve(spoken: name) else { return false }
-        return !isAlone || name == found.code || name.unicodeScalars.contains { $0.properties.generalCategory == .currencySymbol }
+        return !isAlone || [found.code, found.code.lowercased()].contains(name) || name.unicodeScalars.contains { $0.properties.generalCategory == .currencySymbol }
     }
 
-    /// "12.50", "$1,234.50", "12,50€", "-3.00", "3.00-", "(3.00)". Only with exactly the
+    /// "12.50", "$1,234.50", "12,50€", "-3.00", "3.00-", "(3.00)", "$3.00A", "٣٫٥٠". Only with exactly the
     /// decimals the currency has: a "12" may be a table or a house number.
     static func amount(_ word: String, exponent: Int) -> Int? {
         guard word.utf8.count <= 32 else { return nil }
-        let characters = Array(word.precomposedStringWithCompatibilityMapping)
+        let characters = Array(YapPY2SecretScrubber.plainNumbers(word))
         guard let first = characters.firstIndex(where: \.isNumber), let last = characters.lastIndex(where: \.isNumber) else { return nil }
-        let around = characters[..<first] + characters[(last + 1)...]
-        let sign = around.filter { !"-−()".contains($0) }
-        guard sign.isEmpty || sign.count <= 3 && (YapCurrencyCatalog.resolve(spoken: String(sign)) != nil || sign == ["*"]) else { return nil }
-        let isNegative = around.contains { "-−(".contains($0) }
+        let (before, after) = (characters[..<first], characters[(last + 1)...])
+        guard let (sign, hasFlag) = sign(before: before, after: after) else { return nil }
+        // Without decimals and a currency, "12A" is a seat.
+        guard !hasFlag || exponent > 0 || !sign.isEmpty else { return nil }
+        let isNegative = (before + after).contains { "-(".contains($0) }
 
         var groups: [[Character]] = [[]]
         var separators: [Character] = []
         for character in characters[first...last] {
             if character.isASCII, character.isNumber {
                 groups[groups.count - 1].append(character)
-            } else if ".,'’".contains(character) {
+            } else if ".,'".contains(character) {
                 separators.append(character)
                 groups.append([])
             } else {
@@ -199,6 +200,18 @@ public enum YapReceiptLineReader {
         let digits = String(whole.joined() + decimals)
         guard digits.count <= 12, let amount = Int(digits), amount <= Int(YapMoneyLimits.maximumMinorUnits) else { return nil }
         return isNegative ? -amount : amount
+    }
+
+    /// The currency in what is around the digits of an amount, empty when there is none, and
+    /// whether a tax letter is behind them. `nil` when there is something else.
+    private static func sign(before: ArraySlice<Character>, after: ArraySlice<Character>) -> (currency: String, hasFlag: Bool)? {
+        let front = before.filter { !"-()*".contains($0) }
+        let back = after.filter { !"-()*#".contains($0) }
+        for length in 0...min(3, back.count) where length == 0 || YapPY2SecretScrubber.taxFlags.contains(String(back.suffix(length))) {
+            let currency = String(front + back.dropLast(length))
+            if currency.isEmpty || (currency.count <= 3 && YapCurrencyCatalog.resolve(spoken: currency) != nil) { return (currency, length > 0) }
+        }
+        return nil
     }
 
     /// "2 x Beer", "2x Beer", "2 Beer" and "Beer x2".
@@ -226,9 +239,13 @@ public enum YapReceiptLineReader {
         var codes = Set<String>()
         for line in lines {
             for word in line.split(separator: " ") where word.utf8.count <= 32 {
-                let sign = word.filter { !$0.isNumber && !".,-−()'’:*".contains($0) }
+                let characters = Array(YapPY2SecretScrubber.plainNumbers(String(word)))
+                var sign = characters.filter { !$0.isNumber && !".,-()':*".contains($0) }
+                // "$3.00A" is in "$".
+                if let first = characters.firstIndex(where: \.isNumber), let last = characters.lastIndex(where: \.isNumber),
+                   let found = Self.sign(before: characters[..<first], after: characters[(last + 1)...]) { sign = Array(found.currency) }
                 let isCode = sign.count == 3 && sign.allSatisfy { $0.isASCII && $0.isUppercase }
-                let isSign = sign.count <= 3 && sign.unicodeScalars.contains { $0.properties.generalCategory == .currencySymbol }
+                let isSign = sign.count <= 3 && String(sign).unicodeScalars.contains { $0.properties.generalCategory == .currencySymbol }
                 guard isCode || isSign, line.contains(where: \.isNumber),
                       let found = YapCurrencyCatalog.resolve(spoken: String(sign), preferring: home?.code) else { continue }
                 codes.insert(found.code)

@@ -1090,6 +1090,17 @@ final class YapPY2Tests: XCTestCase {
             "USD0.00", "0.00USD", "0.00 US$", "0.00 US $", "EUR 12,50", "GBP 1.50", "EUR 1.234,50", "usd 0.00", "Euro 0.00", "0.00 US dollars", "Rs. 0.00",
             "-USD 3.00", "USD -3.00", "-3.00 USD", "USD 3.00-", "(USD 3.00)", "USD (3.00)", "- USD 3.00", "-US$3.00", "USD: 0.00", "* USD 0.00 *",
             "USD", "US$", "USD 0", "¥0", "JPY 300", "KWD 0.000", "0.0", "0", "1", "2 x", "x2", "USD 0.00 A", "A USD 0.00", "A $0.00", "RON 0.00", "0.00 Kč",
+            // With a tax letter.
+            "USD 0.00A", "$0.00A", "0.00A", "€ 0,00 T", "EUR 0.00*", "CAD 0.00 N", "0.00 TX", "0.00TX", "$0.00 NT", "0.00 USD A", "0.00€A", "(0.00)", "0.00*",
+            "0.00 USDA", "0.00EURA", "0.00 U.S. dollarsA", "0.00 kr.TX", "U.S. 0.00", "0.00P", "USD 0.00R", "$0.00 T1", "T$0.00", "T0.00", "$0.00 CR", "$0.00 TAX", "$0.00 (A)", "0.00 each",
+            "USD " + String(repeating: ".", count: 90) + " 0.00", "﷼ 0.00", "د.إ 0.00", "0.00 лв", "Ft 0,00",
+            "0.00 #", "$0.00 T F", "¥0A", "2 x 0.00 A", "usd 0.00a",
+            // In any case, with dots, and by name.
+            "ron 0.00", "Ron 0.00", "0.00ron", "0.00 U.S. dollars", "0.00 U.S.A. dollars", "0.00 U. S. dollars", "0.00 U.K. pounds", "0.00 C.A. dollars",
+            "N.Z. $0.00", "H.K.$ 0.00", "A.U. dollars 0.00", "S.G. dollars 0.00", "E.U. euros 0.00", "U.S.D. 0.00", "$US 0.00", "0.00 $ CAN", "Fr. 0.00", "Kr. 0.00",
+            "Sh. 0.00", "Rs.0.00", "0.00 Jamaican dollars", "0.00 Romanian Leu", "0円",
+            // Other digits, points and minus signs, and an O for a zero.
+            "USD ٠٫٠٠", "٠٫٠٠", "USD ۰٫۰۰", "₹ ०.००", "¥ ０.００", "¥０．００", "USD ١٬٢٣٤٫٥٠", "USD −3.00", "–USD 3.00", "USD —3.00", "$O.OO", "USD O.0O",
             "USD\t0.00", "U\u{200B}SD 0.00", "ＵＳＤ ０.００", "U\u{0301}SD 0.00"
         ]
         for code in ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "INR", "CNY", "HKD", "SGD", "NZD", "MXN", "SEK", "NOK", "DKK", "KRW"] {
@@ -1116,13 +1127,44 @@ final class YapPY2Tests: XCTestCase {
     }
 
     func testOnlyAmountsAreAmounts() {
-        for text in ["Tea", "Tea USD 3.00", "Table 7", "4829", "482913", "12/21/2026", "555-1234", "P", "P4$$", "pa$$", "PIN", "OTP", "2 Beer", "Total USD 3.00", "", "---"] {
+        for text in ["12A", "Table 12A", "7UP", "1.5L", "4829A", "٤٨٢٩", "0.00 sunflower", "0TP", "0.00 Pa", "0.00 PIN", "US", "IN: 0.00", "0.00 P4$$", "P4$$ $0.00", "Code", "Tea", "Tea USD 3.00", "Table 7", "4829", "482913", "12/21/2026", "555-1234", "P", "P4$$", "pa$$", "PIN", "OTP", "2 Beer", "Total USD 3.00", "", "---"] {
             XCTAssertFalse(YapPY2SecretScrubber.isAmountOnly(text), text)
         }
         // The PIN itself is what the header is about, so the tea keeps its name.
         XCTAssertEqual(read(["PIN:", "4829", "Tea $1.00"])?.items.map(\.name), ["Tea"])
         // The beginning of a header is not an amount because of the "$$" in it.
         XCTAssertEqual(read(["P4$$", "w0rd:", "sunflower $3.00", "Tea $1.00"])?.items.map(\.name), ["", "Tea"])
+    }
+
+    /// The letter beside an amount may be a tax letter, or the first of the header below.
+    func testALetterBesideAnAmountMayBeginASecretHeader() {
+        for header in [["O $0.00", "TP:"], ["USD 0.00 O", "TP:"], ["T $0.00", "oken:"], ["$0.00 S", "ecret:"], ["P $0.00", "IN:"], ["0.00 P", "", "IN:"],
+                       ["P4$$ $0.00", "w0rd:"], ["$0.00 S3", "cret:"], ["$0.00P", "IN:"], ["P", "IN: $0.00"], ["PI", "N: $0.00"],
+                       ["Pas", "s: $0.00"], ["Pas", "s : $0.00"], ["Pas", "S:$0.00"]] {
+            XCTAssertEqual(read(header + ["sunflower $3.00", "Tea $1.00"])?.items.suffix(2).map(\.name), ["", "Tea"], "\(header)")
+            let items = header.map { ($0, 0, 1) } + [("sunflower", 300, 1), ("Tea", 100, 1)]
+            guard case .split(let split) = decide("Split the rest", of: receipt(items, tax: nil, tip: nil), trip: ["Maya"]) else { XCTFail("\(header)"); continue }
+            XCTAssertFalse(everything(in: split).contains("sunflower"), "\(header)")
+        }
+        XCTAssertEqual(read(["Tea $1.00 T", "0.00 A", "Enamel pin $5.00 T", "Cake $2.00"])?.items.map(\.name), ["Tea", "Enamel pin", "Cake"])
+    }
+
+    func testReadsAmountsWithTaxLettersAndOtherDigits() {
+        let taxed = read(["Noodle House", "Tea $1.00A", "Cake $2.00 TX", "Pie $3.00*", "Beer 4.00NT", "Total $10.00"])
+        XCTAssertEqual(taxed?.items.map(\.name), ["Tea", "Cake", "Pie", "Beer"])
+        XCTAssertEqual(taxed?.items.map(\.amountMinor), [100, 200, 300, 400])
+        XCTAssertEqual(taxed?.currencyCode, "USD")
+        XCTAssertEqual(read(["Tea €1,00A", "Total €1,00A"])?.currencyCode, "EUR")
+        XCTAssertEqual(read(["Tea A$1.00", "Total A$1.00"])?.currencyCode, "AUD")
+        let arabic = read(["Tea USD ١٬٢٣٤٫٥٠", "Coupon –٠٫٥٠", "Total USD ١٬٢٣٤٫٠٠"])
+        XCTAssertEqual(arabic?.items, [.init(name: "Tea", amountMinor: 123_450)])
+        XCTAssertEqual(arabic?.discountMinor, 50)
+        XCTAssertEqual(arabic?.currencyCode, "USD")
+        XCTAssertEqual(arabic?.addsUp(to: 123_400), true)
+        // The tax in a total is not an item.
+        XCTAssertEqual(read(["Tea $9.00", "Includes $2.00 VAT", "Total $9.00"])?.addsUp(to: 900), true)
+        XCTAssertNil(YapReceiptLineReader.amount("12A", exponent: 0))
+        XCTAssertEqual(YapReceiptLineReader.amount("¥300A", exponent: 0), 300)
     }
 
     func testACurrencyCodeInFrontOfAnAmountIsNotAName() {
@@ -1195,7 +1237,8 @@ final class YapPY2Tests: XCTestCase {
     func testAmounts() {
         let two: [(String, Int?)] = [
             ("12.50", 1_250), ("$1,234.50", 123_450), ("1.234,50€", 123_450), ("-3.00", -300), ("3.00-", -300), ("(3.00)", -300), ("0.05", 5),
-            ("12", nil), ("12.5", nil), ("1.234", nil), ("1.234.50", nil), ("12,34.50", nil), ("1/2.50", nil), ("99999999999999999999.00", nil), ("٣.٥٠", nil), ("abc3.00", nil)
+            ("12", nil), ("12.5", nil), ("1.234", nil), ("1.234.50", nil), ("12,34.50", nil), ("1/2.50", nil), ("99999999999999999999.00", nil), ("٣.٥٠", 350), ("٣٫٥٠", 350), ("३.५०", 350), ("−3.00", -300), ("3.00A", 300), ("$3.00TX", 300), ("3.00€A", 300), ("3.00Q", nil),
+            ("4.00AUD", 400), ("abc3.00", nil), ("A3.00", nil)
         ]
         for (word, amount) in two { XCTAssertEqual(YapReceiptLineReader.amount(word, exponent: 2), amount, word) }
         XCTAssertEqual(YapReceiptLineReader.amount("1,200", exponent: 0), 1_200)
@@ -1214,9 +1257,9 @@ final class YapPY2Tests: XCTestCase {
         assertFast(0.5, "a segment that is too long") {
             XCTAssertEqual(decide(String(repeating: "split ", count: 500_000)), .refused(.unclear))
         }
-        assertFast(8, "hostile receipt") {
-            for piece in ["a ", "1", "$", "1,", "x", "- ", ".", "USD "] {
-                _ = read(Array(repeating: String(repeating: piece, count: 510 / piece.count), count: 200))
+        for piece in ["a ", "1", "$", "1,", "x", "- ", ".", "USD ", "U.S. ", "0.00A ", "٠٫"] {
+            assertFast(5, "hostile receipt \(piece)") {
+                _ = read(Array(repeating: String(repeating: piece, count: 510 / piece.utf8.count), count: 200))
                 _ = read([String(repeating: piece, count: 1_000_000)])
             }
         }
