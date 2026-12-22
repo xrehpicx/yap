@@ -1,38 +1,43 @@
 import Foundation
 
-// What the four PY2 engines share: the two locks, and one check for text that is about to be
-// read out loud or shown on a receipt. Foundation only. Nothing here is stored or logged.
+// What the four PY2 engines share: the locks and Privacy Mute, and one check for text that is
+// about to be read out loud or shown on a receipt. Foundation only. Nothing here is stored or
+// logged.
 
-/// Privacy Lock and the Vault, as far as they are known right now.
+/// Privacy Lock, the Vault and Privacy Mute, as far as they are known right now.
 ///
-/// `nil` is "not known", and is treated as locked.
+/// `nil` is "not known", and is treated as on. None of them has a default: whoever asks has to
+/// say what is known about each.
 public struct YapPY2Gate: Equatable, Sendable {
     public var privacyLockEnabled: Bool?
     public var vaultLocked: Bool?
+    public var privacyMuted: Bool?
 
-    public init(privacyLockEnabled: Bool?, vaultLocked: Bool?) {
+    public init(privacyLockEnabled: Bool?, vaultLocked: Bool?, privacyMuted: Bool?) {
         self.privacyLockEnabled = privacyLockEnabled
         self.vaultLocked = vaultLocked
+        self.privacyMuted = privacyMuted
     }
 
-    public init(_ state: YapSeamlessPrivacyState?) {
-        self.init(privacyLockEnabled: state?.privacyLockEnabled, vaultLocked: state?.vaultLocked)
+    public init(_ state: YapSeamlessPrivacyState?, privacyMuted: Bool?) {
+        self.init(privacyLockEnabled: state?.privacyLockEnabled, vaultLocked: state?.vaultLocked, privacyMuted: privacyMuted)
     }
 
-    /// Both are known to be off.
-    public var isOpen: Bool { privacyLockEnabled == false && vaultLocked == false }
+    /// All three are known to be off.
+    public var isOpen: Bool { privacyLockEnabled == false && vaultLocked == false && privacyMuted == false }
 
-    public static let open = YapPY2Gate(privacyLockEnabled: false, vaultLocked: false)
-    public static let unknown = YapPY2Gate(privacyLockEnabled: nil, vaultLocked: nil)
+    public static let open = YapPY2Gate(privacyLockEnabled: false, vaultLocked: false, privacyMuted: false)
+    public static let unknown = YapPY2Gate(privacyLockEnabled: nil, vaultLocked: nil, privacyMuted: nil)
 }
 
 /// Keeps passwords, codes, tokens, card numbers and joining links out of what is said or shown.
 ///
 /// The words are judged by `YapSensitiveText` and `YapClipSecretScanner`. What is added here is
 /// how the text is read before that: characters nobody can see, accents piled on letters, look-
-/// alike letters and codes spelled out ("four eight two nine") would each hide a secret from
-/// them. A text is read a fixed number of times, and one longer than `maxBytes` is left out
-/// whole, so the time grows with the length of the text and nothing else.
+/// alike letters, a word broken in two by a tab ("pa⇥ssword") and codes spelled out ("four
+/// eight two nine") would each hide a secret from them. A text is read a fixed number of
+/// times, and one longer than `maxBytes` is left out whole, so the time grows with the length
+/// of the text and nothing else.
 enum YapPY2SecretScrubber {
     /// A promise, a title or a line of a receipt is far shorter.
     static let maxBytes = 2_048
@@ -55,11 +60,25 @@ enum YapPY2SecretScrubber {
         return line.contains(where: \.isLetter) ? line : nil
     }
 
-    /// The words that are not a link or an address, with everything invisible still in them.
+    /// The words that are not a link or an address, with everything invisible still in them
+    /// and the same tabs and line breaks between them: those are judged as well.
     static func withoutLinks(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).map(String.init)
-            .filter { !isLink(visible($0)) && !isLink(folded($0)) }
-            .joined(separator: " ")
+        var kept = "", word = ""
+        func close() {
+            // "Pa.ssword" is no host name, and what follows it is no less secret.
+            if !word.isEmpty, isPunctuatedSecretWord(folded(word)) || !(isLink(visible(word)) || isLink(folded(word))) { kept += word }
+            word = ""
+        }
+        for character in text {
+            if character.isWhitespace {
+                close()
+                kept.append(character)
+            } else {
+                word.append(character)
+            }
+        }
+        close()
+        return kept
     }
 
     /// `text` as a name on a receipt: one line, without article numbers. `nil` when there is a
@@ -74,6 +93,12 @@ enum YapPY2SecretScrubber {
         return YapEcosystemText.shortened(kept, limit: limit)
     }
 
+    /// `visible` takes something else out of the text than spaces, so the text has to be
+    /// judged before that.
+    static func hidesSomething(_ text: String) -> Bool {
+        visible(text) != text.split(separator: " ").joined(separator: " ")
+    }
+
     static func fits(_ text: String) -> Bool { text.utf8.prefix(maxBytes + 1).count <= maxBytes }
 
     /// One line of what can be seen: no control or format characters, single spaces.
@@ -86,13 +111,19 @@ enum YapPY2SecretScrubber {
     /// - Parameter isSpoken: also refuse long numbers without a label. Read out loud they are
     ///   a code, a phone number or a meeting ID, and no use to anyone listening.
     static func hasSecret(_ text: String, isSpoken: Bool) -> Bool {
-        guard fits(text) else { return true }
+        guard fits(text), !hasOddControl(text) else { return true }
         let plain = visible(text)
         let bare = folded(text)
+        guard !squeezed(bare).contains("password"), !bare.split(separator: " ").contains(where: { isPunctuatedSecretWord(String($0)) }) else {
+            return true
+        }
         let (joined, hasSpelledCode) = joiningSingles(bare)
+        // Without the tabs and line breaks altogether, and with only those gone that break a
+        // secret word or a number in two.
+        let tight = folded(withoutBreaks(text))
         // The same text, read as each of the ways a secret can be hidden in it.
         var readings = [plain]
-        for other in [scalars(of: text, hiddenAsSpace: true, dropsControls: false), bare, joined]
+        for other in [scalars(of: text, hiddenAsSpace: true, dropsControls: false), bare, joined, tight, mended(text)]
         where !readings.contains(other) {
             readings.append(other)
         }
@@ -100,6 +131,128 @@ enum YapPY2SecretScrubber {
         return readings.contains {
             YapSensitiveText.containsSecret($0) || YapClipSecretScanner.findsSecret(in: $0)
         }
+    }
+
+    /// A tab, a line break, or a space that is not the one on the keyboard.
+    private static func isBreak(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control: return (0x09...0x0D).contains(scalar.value) || scalar.value == 0x85
+        case .lineSeparator, .paragraphSeparator: return true
+        case .spaceSeparator: return scalar.value != 0x20
+        default: return false
+        }
+    }
+
+    /// "Green⇥Curry⇥$14.25" keeps its price apart: with it, a dish looks like a password.
+    private static func withoutBreaks(_ text: String) -> String {
+        var kept = String.UnicodeScalarView()
+        var wasBreak = false
+        for scalar in text.unicodeScalars {
+            if isBreak(scalar) {
+                wasBreak = true
+                continue
+            }
+            if wasBreak, scalar.properties.generalCategory == .currencySymbol { kept.append(" ") }
+            wasBreak = false
+            kept.append(scalar)
+        }
+        return String(kept)
+    }
+
+    /// An escape, a null, a bell: nobody types or says one, so a text that has one is not taken
+    /// at its word.
+    private static func hasOddControl(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.properties.generalCategory == .control && !isBreak($0) }
+    }
+
+    // MARK: Broken Words
+
+    private static let secretWords = [
+        "password", "passcode", "passphrase", "passwd", "otp", "totp", "pin", "bearer", "secret", "token", "credential",
+        "authorization", "apikey"
+    ]
+    /// "Send it to Ken" and "group P in 2027" are not broken. With a tab in them they are.
+    private static let ordinaryWhenApart: Set<String> = ["token", "pin"]
+
+    private static func isSecretWord(_ word: String) -> Bool {
+        secretWords.contains(word) || (word.hasSuffix("s") && secretWords.contains(String(word.dropLast())))
+    }
+
+    /// Lowercase letters and digits and nothing else, with "p4$$w0rd" as "password".
+    private static func squeezed(_ folded: String) -> String {
+        var kept = ""
+        for character in folded.lowercased() {
+            switch character {
+            case "0": kept.append("o")
+            case "1", "!": kept.append("i")
+            case "3": kept.append("e")
+            case "4", "@": kept.append("a")
+            case "5", "$": kept.append("s")
+            default: if character.isLetter || character.isNumber { kept.append(character) }
+            }
+        }
+        return kept
+    }
+
+    /// "To.ken", "s-e-c-r-e-t": a secret word with marks inside it.
+    private static func isPunctuatedSecretWord(_ folded: String) -> Bool {
+        let bare = folded.trimmingCharacters(in: .punctuationCharacters)
+        guard bare.utf8.count <= 40, bare.contains(where: { !$0.isLetter && !$0.isNumber }) else { return false }
+        return isSecretWord(squeezed(bare))
+    }
+
+    /// The bare text with the secret words that are in pieces put back together: "pa⇥ssword"
+    /// as "password", "O⇥TP⇥48⇥29" as "OTP 4829". From each word on, no more pieces are looked
+    /// at than the longest secret word has letters.
+    private static func mended(_ text: String) -> String {
+        // Read before the letters are folded, which makes every kind of space the plain one.
+        let marked = String(String.UnicodeScalarView(text.unicodeScalars.map { isBreak($0) ? "\t" : $0 }))
+        var pieces: [(text: String, isBroken: Bool)] = []
+        for (index, line) in marked.split(separator: "\t", omittingEmptySubsequences: false).enumerated() {
+            for (position, word) in folded(String(line)).split(separator: " ").enumerated() {
+                pieces.append((String(word), index > 0 && position == 0))
+            }
+        }
+        var words: [String] = []
+        var index = 0
+        while index < pieces.count {
+            if let (word, end) = secretWord(in: pieces, from: index) {
+                words.append(word)
+                index = end
+                continue
+            }
+            let piece = pieces[index]
+            if piece.isBroken, let last = words.last, last.allSatisfy(\.isNumber), piece.text.first?.isNumber == true {
+                words[words.count - 1] += piece.text
+            } else {
+                words.append(piece.text)
+            }
+            index += 1
+        }
+        return words.joined(separator: " ")
+    }
+
+    private static func secretWord(in pieces: [(text: String, isBroken: Bool)], from start: Int) -> (word: String, end: Int)? {
+        func isPart(_ character: Character) -> Bool { character.isLetter || character.isNumber || "@$!".contains(character) }
+        // "(pa" and "db_pa" begin with the "pa".
+        let first = pieces[start].text
+        let lead = first.reversed().drop { !isPart($0) }.prefix(while: isPart).reversed()
+        var joined = squeezed(String(lead))
+        var isAllBroken = true
+        var index = start + 1
+        while !joined.isEmpty, index < pieces.count, secretWords.contains(where: { $0.count > joined.count && $0.hasPrefix(joined) }) {
+            isAllBroken = isAllBroken && pieces[index].isBroken
+            let body = pieces[index].text.drop { !isPart($0) }
+            let part = body.prefix(while: isPart)
+            guard !part.isEmpty else { return nil }
+            joined += squeezed(String(part))
+            let rest = body[part.endIndex...]
+            if isSecretWord(joined), isAllBroken || !ordinaryWhenApart.contains(joined) { return (joined + rest, index + 1) }
+            // Something follows in the same piece, so the word ends here.
+            guard !rest.contains(where: isPart) else { return nil }
+            index += 1
+        }
+        return nil
     }
 
     private static func scalars(of text: String, hiddenAsSpace: Bool, dropsControls: Bool) -> String {
@@ -145,6 +298,10 @@ enum YapPY2SecretScrubber {
                 continue
             case .decimalNumber where !scalar.isASCII:
                 if let digit = Character(scalar).wholeNumberValue { kept.append(contentsOf: String(digit).unicodeScalars) }
+            case .lowercaseLetter where scalar == "ß":
+                kept.append(contentsOf: "ss".unicodeScalars)
+            case .uppercaseLetter where scalar == "ẞ":
+                kept.append(contentsOf: "SS".unicodeScalars)
             default:
                 kept.append(lookalikes[scalar] ?? scalar)
             }
@@ -154,8 +311,8 @@ enum YapPY2SecretScrubber {
 
     private static let lookalikes: [Unicode.Scalar: Unicode.Scalar] = {
         let pairs = zip(
-            "аеорсхуіѕјкмтвнАЕОРСХУІЅЈКМТВНοανρικτΑΒΕΗΙΚΜΝΟΡΤΧΥΖ".unicodeScalars,
-            "aeopcxyisjkmtbhAEOPCXYISJKMTBHoavpiktABEHIKMNOPTXYZ".unicodeScalars
+            "аеорсхуіѕјкмтвнԁԝһАЕОРСХУІЅЈКМТВНοανρικτωΑΒΕΗΙΚΜΝΟΡΤΧΥΖıɑɡøłđᴀʙᴄᴅᴇɪᴋɴᴏᴘʀꜱᴛᴡʏ".unicodeScalars,
+            "aeopcxyisjkmtbhdwhAEOPCXYISJKMTBHoavpiktwABEHIKMNOPTXYZiagoldabcdeiknoprstwy".unicodeScalars
         )
         return Dictionary(uniqueKeysWithValues: Array(pairs))
     }()

@@ -7,27 +7,32 @@ import Foundation
 // does not link. The tests of both packages hold the same table. A change to one belongs in
 // the other.
 
-/// Privacy Lock and the Vault, as far as they are known right now. `nil` is "not known", and is
-/// treated as locked.
+/// Privacy Lock, the Vault and Privacy Mute, as far as they are known right now. `nil` is "not
+/// known", and is treated as on.
 struct HardwareLEDGate: Equatable, Sendable {
     var privacyLockEnabled: Bool?
     var vaultLocked: Bool?
+    var privacyMuted: Bool?
 
-    /// Both are known to be off.
-    var isOpen: Bool { privacyLockEnabled == false && vaultLocked == false }
+    /// All three are known to be off.
+    var isOpen: Bool { privacyLockEnabled == false && vaultLocked == false && privacyMuted == false }
 
-    static let open = HardwareLEDGate(privacyLockEnabled: false, vaultLocked: false)
-    static let unknown = HardwareLEDGate(privacyLockEnabled: nil, vaultLocked: nil)
+    static let open = HardwareLEDGate(privacyLockEnabled: false, vaultLocked: false, privacyMuted: false)
+    static let unknown = HardwareLEDGate(privacyLockEnabled: nil, vaultLocked: nil, privacyMuted: nil)
 }
 
 /// What the light can say, the most important first.
 enum HardwareLEDState: String, CaseIterable, Sendable {
+    /// The microphone is live although Privacy Mute is on.
+    case liveDuringPrivacyMute
     case recording
     case ambientListening
     case microphoneMuted
+    /// Privacy Mute is known to be on.
+    case privacyMuted
     case overheating
     case lowBattery
-    /// Privacy Lock or the Vault is on, or it is not known whether they are.
+    /// Privacy Lock or the Vault is on, or it is not known whether they or Privacy Mute are.
     case locked
     case syncing
     case pairedMacActive
@@ -126,21 +131,26 @@ enum HardwareStatusLEDEngine {
     /// Everything that is going on, the most important first. Never empty.
     ///
     /// A live microphone comes before all else, the locks included: a light that hid it would
-    /// be a lie. While locked, neither syncing nor the paired Mac is shown.
+    /// be a lie. During Privacy Mute the light says so in as many words. While anything is
+    /// locked, muted or unknown, neither syncing nor the paired Mac is shown.
     static func activeStates(_ input: HardwareLEDInput) -> [HardwareLEDState] {
-        let isLocked = !input.gate.isOpen
+        let isClosed = !input.gate.isOpen
+        let isPrivacyMuted = input.gate.privacyMuted == true
+        let isLocked = input.gate.privacyLockEnabled != false || input.gate.vaultLocked != false || input.gate.privacyMuted == nil
         let isLive = input.isMicrophoneMuted != true
         let isLow = input.batteryPercent.map { (0...lowBatteryPercent).contains($0) } ?? false
         let active = HardwareLEDState.allCases.filter { state in
             switch state {
+            case .liveDuringPrivacyMute: return isPrivacyMuted && isLive && (input.isRecording || input.isAmbientListening)
             case .recording: return input.isRecording && isLive
             case .ambientListening: return input.isAmbientListening && isLive
             case .microphoneMuted: return !isLive
+            case .privacyMuted: return isPrivacyMuted
             case .overheating: return input.thermal.rawValue >= HardwareLEDInput.Thermal.serious.rawValue
             case .lowBattery: return isLow && !input.isCharging
             case .locked: return isLocked
-            case .syncing: return input.isSyncing && !isLocked
-            case .pairedMacActive: return input.isPairedMacActive && !isLocked
+            case .syncing: return input.isSyncing && !isClosed
+            case .pairedMacActive: return input.isPairedMacActive && !isClosed
             case .idle: return false
             }
         }
@@ -172,12 +182,19 @@ enum HardwareStatusLEDEngine {
     // No breath is shorter than two seconds: calm, and far from anything that flickers.
     private static func look(of state: HardwareLEDState) -> Look {
         switch state {
+        case .liveDuringPrivacyMute:
+            return Look(
+                rgb: 0xE93D82, pattern: .breathing(periodSeconds: 2.4), symbol: "exclamationmark.triangle.fill",
+                label: "Microphone is on during Privacy Mute"
+            )
         case .recording:
             return Look(rgb: 0xE5484D, pattern: .breathing(periodSeconds: 2.4), symbol: "record.circle.fill", label: "Recording")
         case .ambientListening:
             return Look(rgb: 0x3EB4A0, pattern: .breathing(periodSeconds: 4), symbol: "ear.fill", label: "Ambient listening is on")
         case .microphoneMuted:
             return Look(rgb: 0xF5A623, pattern: .solid, symbol: "mic.slash.fill", label: "Microphone muted")
+        case .privacyMuted:
+            return Look(rgb: 0xD97706, pattern: .solid, symbol: "hand.raised.fill", label: "Privacy Mute is on")
         case .overheating:
             return Look(rgb: 0xF76B15, pattern: .breathing(periodSeconds: 3), symbol: "thermometer.high", label: "Device is too warm")
         case .lowBattery:

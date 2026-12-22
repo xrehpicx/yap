@@ -14,23 +14,28 @@ public enum YapReceiptLineReader {
     ///   - lines: from top to bottom, the amount of an item in the same line as its name.
     ///   - currencyHint: the trip's currency. Settles what "$" is, and is used when the receipt
     ///     has no sign at all.
-    ///   - gate: nothing is read while anything is locked.
+    ///   - gate: nothing is read while anything is locked or muted.
     public static func receipt(
         lines: [String], capturedAt: Date, currencyHint: String?, gate: YapPY2Gate, id: UUID = UUID()
     ) -> YapReceipt? {
         guard gate.isOpen, lines.count <= maxLines else { return nil }
-        let readable = lines.filter { $0.utf8.prefix(maxLineBytes + 1).count <= maxLineBytes }.map(YapPY2SecretScrubber.visible)
+        let short = lines.filter { $0.utf8.prefix(maxLineBytes + 1).count <= maxLineBytes }
+        let readable = short.map(YapPY2SecretScrubber.visible)
+        // Judged as it was read: what `visible` takes out may be what broke a secret word up.
+        let isSecret = short.map { YapPY2SecretScrubber.hidesSomething($0) && YapPY2SecretScrubber.hasSecret($0, isSpoken: false) }
         let currency = currency(of: readable, hint: currencyHint)
         let exponent = currency?.minorUnitExponent ?? 2
 
         var receipt = YapReceipt(id: id, capturedAt: capturedAt, currencyCode: currency?.code, totalMinor: nil)
         var totals: [Int] = [], subtotals: [Int] = [], tips: [Int] = []
-        var taxes = 0, discounts = 0, hasTax = false, isReadable = true
-        for line in readable where !line.isEmpty {
+        var taxes = 0, discounts = 0, hasTax = false, isReadable = true, mayHaveName = true
+        for (line, isSecret) in zip(readable, isSecret) where !line.isEmpty {
             guard let (label, amount) = split(line, exponent: exponent) else {
                 // The first line of words that is not an amount is the name of the place.
-                if receipt.merchant == nil, receipt.items.isEmpty, line.contains(where: \.isLetter), kind(of: line) == .item {
-                    receipt.merchant = YapPY2SecretScrubber.label(line, limit: 60)
+                if mayHaveName, receipt.merchant == nil, receipt.items.isEmpty, line.contains(where: \.isLetter), kind(of: line) == .item {
+                    // Below "Wi-Fi password:" comes the password, and not the name of the place.
+                    mayHaveName = !isSecret && !YapPY2SecretScrubber.hasSecret(line, isSpoken: false)
+                    if mayHaveName { receipt.merchant = YapPY2SecretScrubber.label(line, limit: 60) }
                 }
                 continue
             }
@@ -52,7 +57,7 @@ public enum YapReceiptLineReader {
                     let (name, quantity) = quantity(of: label)
                     // An item that must not be shown still counts.
                     receipt.items.append(.init(
-                        name: YapPY2SecretScrubber.label(name, limit: 80) ?? "", amountMinor: amount, quantity: quantity
+                        name: isSecret ? "" : YapPY2SecretScrubber.label(name, limit: 80) ?? "", amountMinor: amount, quantity: quantity
                     ))
                 }
             }

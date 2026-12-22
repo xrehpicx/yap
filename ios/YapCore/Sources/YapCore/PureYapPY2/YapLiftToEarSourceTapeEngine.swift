@@ -64,7 +64,7 @@ public enum YapSourceTapeRoute: String, Sendable {
 }
 
 public enum YapSourceTapeBlock: String, CaseIterable, Sendable {
-    /// Privacy Lock or the Vault is on, or it is not known whether they are.
+    /// Privacy Lock, the Vault or Privacy Mute is on, or it is not known whether they are.
     case locked
     /// A call is under way, or it is not known.
     case callActive

@@ -3,15 +3,18 @@ import XCTest
 
 /// The Mac's copy of the status light in YapCore.
 final class HardwareStatusLEDEngineTests: XCTestCase {
-    /// Every way the two locks can stand that is not "both known to be off".
+    /// Every way the two locks and Privacy Mute can stand that is not "all known to be off".
     private let closedGates: [HardwareLEDGate] = {
         let states: [Bool?] = [false, true, nil]
-        return states.flatMap { privacy in states.map { HardwareLEDGate(privacyLockEnabled: privacy, vaultLocked: $0) } }
-            .filter { $0 != .open }
+        return states.flatMap { privacy in
+            states.flatMap { vault in states.map { HardwareLEDGate(privacyLockEnabled: privacy, vaultLocked: vault, privacyMuted: $0) } }
+        }.filter { $0 != .open }
     }()
 
-    func testOnlyTwoKnownOpenLocksAreOpen() {
-        XCTAssertEqual(closedGates.count, 8)
+    private let muted = HardwareLEDGate(privacyLockEnabled: false, vaultLocked: false, privacyMuted: true)
+
+    func testOnlyKnownOpenLocksWithoutAMuteAreOpen() {
+        XCTAssertEqual(closedGates.count, 26)
         XCTAssertTrue(closedGates.allSatisfy { !$0.isOpen })
         XCTAssertTrue(HardwareLEDGate.open.isOpen)
     }
@@ -23,6 +26,8 @@ final class HardwareStatusLEDEngineTests: XCTestCase {
             (.init(isRecording: true, gate: .open), "recording", 0xE5484D, .breathing(periodSeconds: 2.4), "Recording"),
             (.init(isAmbientListening: true, gate: .open), "ambientListening", 0x3EB4A0, .breathing(periodSeconds: 4), "Ambient listening is on"),
             (.init(isMicrophoneMuted: true, gate: .open), "microphoneMuted", 0xF5A623, .solid, "Microphone muted"),
+            (.init(isRecording: true, gate: muted), "liveDuringPrivacyMute", 0xE93D82, .breathing(periodSeconds: 2.4), "Microphone is on during Privacy Mute. Recording. Privacy Mute is on"),
+            (.init(gate: muted), "privacyMuted", 0xD97706, .solid, "Privacy Mute is on"),
             (.init(gate: .open, thermal: .serious), "overheating", 0xF76B15, .breathing(periodSeconds: 3), "Device is too warm"),
             (.init(gate: .open, batteryPercent: 20), "lowBattery", 0xF0D650, .breathing(periodSeconds: 3.6), "Battery is low"),
             (.init(gate: .unknown), "locked", 0xC2410C, .solid, "Locked for privacy"),
@@ -48,8 +53,13 @@ final class HardwareStatusLEDEngineTests: XCTestCase {
                 isRecording: true, isAmbientListening: true, isMicrophoneMuted: nil, gate: gate, isPairedMacActive: true, isSyncing: true,
                 thermal: .critical, batteryPercent: 1
             ))
-            XCTAssertEqual(light.state, .recording)
-            XCTAssertTrue(light.accessibilityLabel.hasPrefix("Recording. Ambient listening is on. Device is too warm. Battery is low"))
+            let isMuted = gate.privacyMuted == true
+            XCTAssertEqual(light.state, isMuted ? .liveDuringPrivacyMute : .recording)
+            XCTAssertTrue(light.accessibilityLabel.hasPrefix(
+                isMuted ? "Microphone is on during Privacy Mute. Recording. Ambient listening is on. Privacy Mute is on. Device is too warm"
+                    : "Recording. Ambient listening is on. Device is too warm. Battery is low"
+            ))
+            XCTAssertFalse(gate != .open && (light.accessibilityLabel.contains("Mac") || light.accessibilityLabel.contains("Syncing")))
         }
         let muted = HardwareStatusLEDEngine.indicator(.init(isRecording: true, isMicrophoneMuted: true, gate: .open))
         XCTAssertEqual(muted.state, .microphoneMuted)
@@ -58,8 +68,25 @@ final class HardwareStatusLEDEngineTests: XCTestCase {
     func testALockHidesTheMacAndSyncing() {
         for gate in closedGates {
             let light = HardwareStatusLEDEngine.indicator(.init(gate: gate, isPairedMacActive: true, isSyncing: true))
-            XCTAssertEqual(light.accessibilityLabel, "Locked for privacy")
+            let isLocked = gate.privacyLockEnabled != false || gate.vaultLocked != false || gate.privacyMuted == nil
+            let labels = [gate.privacyMuted == true ? "Privacy Mute is on" : nil, isLocked ? "Locked for privacy" : nil]
+            XCTAssertEqual(light.accessibilityLabel, labels.compactMap { $0 }.joined(separator: ". "))
         }
+    }
+
+    func testPrivacyMuteOnTheLight() {
+        // Nothing but the mute, and nothing but not knowing about it.
+        let unknown = HardwareLEDGate(privacyLockEnabled: false, vaultLocked: false, privacyMuted: nil)
+        for (gate, state) in [(muted, "privacyMuted"), (unknown, "locked")] {
+            let light = HardwareStatusLEDEngine.indicator(.init(gate: gate, isPairedMacActive: true, isSyncing: true))
+            XCTAssertEqual(light.state.rawValue, state)
+            XCTAssertNotNil(light.color)
+        }
+        // A microphone that is live during it is named, ambient or not. One that is muted is not live.
+        for input in [HardwareLEDInput(isRecording: true, gate: muted), .init(isAmbientListening: true, isMicrophoneMuted: nil, gate: muted)] {
+            XCTAssertEqual(HardwareStatusLEDEngine.indicator(input).state, .liveDuringPrivacyMute)
+        }
+        XCTAssertEqual(HardwareStatusLEDEngine.indicator(.init(isRecording: true, isMicrophoneMuted: true, gate: muted)).state, .microphoneMuted)
     }
 
     func testBatteryAndHeatLimits() {
@@ -73,7 +100,8 @@ final class HardwareStatusLEDEngineTests: XCTestCase {
     func testReduceMotionHoldsTheLightStill() {
         let states: [HardwareLEDInput] = [
             .init(isRecording: true, gate: .open), .init(isAmbientListening: true, gate: .open), .init(gate: .open, isSyncing: true),
-            .init(gate: .open, thermal: .critical), .init(gate: .open, batteryPercent: 3), .init(gate: .open), .init(gate: .unknown)
+            .init(gate: .open, thermal: .critical), .init(gate: .open, batteryPercent: 3), .init(gate: .open), .init(gate: .unknown),
+            .init(gate: muted), .init(isRecording: true, gate: muted)
         ]
         for input in states {
             var still = input

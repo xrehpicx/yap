@@ -53,6 +53,11 @@ struct YapReceiptSpeechReader {
     private static let corrections: Set<String> = [
         "actually", "wait", "sorry", "scratch", "correction", "no", "nope", "rather", "instead", "mean", "meant"
     ]
+    /// What may stand before the word that counts: "Oh wait, no".
+    private static let openers: Set<String> = [
+        ",", "oh", "ah", "um", "uh", "hm", "hmm", "well", "and", "but", "so", "sorry", "okay", "ok", "yeah", "please", "maybe",
+        "hey", "wait", "actually"
+    ]
     /// A question that asks what somebody had does not say it. "Can you split this" does.
     private static let askingWords: Set<String> = [
         "did", "do", "does", "who", "what", "was", "were", "is", "are", "should", "shall", "how", "which", "or"
@@ -81,11 +86,17 @@ struct YapReceiptSpeechReader {
     func statements(in segments: [YapReceiptSpokenSegment]) throws -> [YapReceiptStatement] {
         var found: [YapReceiptStatement] = []
         var wasCorrected = false
+        // Called off or doubted, and not yet said again.
+        var takenBack: [YapReceiptStatement] = []
         var tokenCount = 0
         let knownKeys = Set(knownParticipants.map(YapTripName.key))
         for segment in segments {
             guard YapPY2SecretScrubber.fits(segment.text) else { throw YapReceiptSplitRefusal.unclear }
-            let speaker = segment.speaker.map(YapTripName.display).flatMap { $0.isEmpty ? nil : $0 }
+            // A name that must not be shown is as good as none: "I" is then not known.
+            let speaker = segment.speaker.flatMap { YapPY2SecretScrubber.hasSecret($0, isSpoken: false) ? nil : YapTripName.display($0) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            // The time this takes is only spent on a segment that says something about the split.
+            var isKnownSafe = false
             let tokens = Self.spelledOut(YapSpokenLexer.tokens(YapPY2SecretScrubber.visible(segment.text)))
             tokenCount += tokens.count
             guard tokenCount <= Self.maxTokens else { throw YapReceiptSplitRefusal.unclear }
@@ -97,6 +108,11 @@ struct YapReceiptSpeechReader {
                 let isCorrection = sentence.tokens.contains { Self.corrections.contains($0.lower) }
                 if sentence.isQuestion, sentence.tokens.contains(where: { Self.askingWords.contains($0.lower) }) { continue }
                 let new = try reading.statements()
+                if !new.isEmpty, !isKnownSafe {
+                    // "The password is Hunter and Maya had the curry": Hunter is nobody.
+                    guard !YapPY2SecretScrubber.hasSecret(segment.text, isSpoken: false) else { throw YapReceiptSplitRefusal.unclear }
+                    isKnownSafe = true
+                }
                 let hasNumber = sentence.tokens.contains { $0.kind == .number || YapSpokenNumberReader.isNumberWord($0.lower) }
                 let isAboutIt = !new.isEmpty || sentence.tokens.contains {
                     Self.splitVerbs.contains($0.lower) || $0.lower == "ways" || menu.vocabulary.contains(YapReceiptMenu.word($0.text))
@@ -110,24 +126,130 @@ struct YapReceiptSpeechReader {
                     throw YapReceiptSplitRefusal.unclear
                 }
                 if new.isEmpty {
+                    guard !found.isEmpty else { continue }
                     // "No wait." and then what it should be. Or "Actually, four", which is lost.
-                    if isCorrection, !found.isEmpty {
+                    if isCorrection {
                         if isAboutIt || hasNumber { throw YapReceiptSplitRefusal.unclear }
                         wasCorrected = true
                     }
+                    // "Actually I got this" as well: it does not say what of the split still stands.
+                    if Self.takesBack(sentence.tokens, isWhole: true) || (isCorrection && Self.opensWithDoubt(sentence.tokens)) {
+                        takenBack += found
+                        found = []
+                    }
                     continue
                 }
-                if isCorrection || wasCorrected { found = Self.withoutReplaced(found, by: new) }
-                wasCorrected = false
+                let before = Array(sentence.tokens[..<reading.firstStart])
+                // "I had the ramen, scratch that, Maya had the curry": how much of it is gone?
+                guard !Self.takesBack(Array(sentence.tokens[reading.firstStart..<reading.lastStart]), isWhole: false) else {
+                    throw YapReceiptSplitRefusal.unclear
+                }
+                if Self.takesBack(Array(sentence.tokens[reading.lastStart...]), isWhole: false) {
+                    // "Split this two ways, scratch that."
+                    takenBack += found + new
+                    found = []
+                    continue
+                }
+                let matched = new.filter { !$0.isUnmatched }
+                if !matched.isEmpty {
+                    if !takenBack.isEmpty {
+                        // Of several things that somebody had, it is not known which were wrong.
+                        let old = takenBack.filter { !$0.isUnmatched }
+                        guard Self.areWhole(old) || Self.areWhole(matched) || old.count == 1, Self.corrected(old, by: matched) != nil else {
+                            throw YapReceiptSplitRefusal.unclear
+                        }
+                        takenBack = []
+                    }
+                    if before.contains(where: { Self.corrections.contains($0.lower) }) || Self.takesBack(before, isWhole: true)
+                        || sentence.tokens.contains(where: { ["instead", "meant"].contains($0.lower) }) {
+                        guard let left = Self.corrected(found, by: matched) else { throw YapReceiptSplitRefusal.unclear }
+                        found = left
+                    } else if isCorrection || wasCorrected {
+                        found = Self.withoutReplaced(found, by: matched)
+                    }
+                    wasCorrected = false
+                }
                 found += new
             }
         }
+        guard takenBack.isEmpty else { throw YapReceiptSplitRefusal.canceled }
         // What is not on the receipt only matters next to something that is.
         let unmatched = found.filter(\.isUnmatched)
         found.removeAll(where: \.isUnmatched)
         guard !found.isEmpty else { return [] }
         if !unmatched.isEmpty { found[0].isUnmatched = true }
         return found
+    }
+
+    /// "Actually …", "wait …", "no …", whatever comes after it.
+    private static func opensWithDoubt(_ tokens: [YapSpokenToken]) -> Bool {
+        let words = tokens.lazy.map(\.lower)
+        guard let first = words.first(where: { !openers.contains($0) || ["wait", "actually"].contains($0) }) else {
+            return words.contains("sorry")
+        }
+        return ["wait", "actually", "correction"].contains(first)
+    }
+
+    /// Whether this calls off what was said before it: "no, don't", "scratch that", "never
+    /// mind", "forget it". Errs towards yes: a split that is refused can be said again.
+    ///
+    /// - Parameter isWhole: nothing about the split stands before these words, so a "no" at
+    ///   their beginning is an answer. In "the ramen, no egg" it is not.
+    private static func takesBack(_ tokens: [YapSpokenToken], isWhole: Bool) -> Bool {
+        let words = tokens.map { $0.kind == .pause ? "," : $0.lower }
+        let first = isWhole ? words.firstIndex { !openers.contains($0) } : nil
+        func word(_ index: Int) -> String { words.indices.contains(index) ? words[index] : "" }
+        func isEnd(_ index: Int) -> Bool { ["", ","].contains(word(index)) }
+        for index in words.indices {
+            let next = word(index + 1)
+            switch words[index] {
+            case "cancel", "cancelled", "canceled", "nevermind", "undo", "disregard", "nope", "nah", "wrong", "incorrect":
+                return true
+            case "scratch", "scrap", "strike", "forget", "ignore", "drop", "delete", "leave", "skip":
+                if ["that", "it", "this", "about", "everything", "all"].contains(next) { return true }
+            case "never", "changed":
+                if next == "mind" || word(index + 2) == "mind" { return true }
+            case "take", "taking":
+                if ["that", "it"].contains(next), word(index + 2) == "back" { return true }
+            case "second":
+                if next.hasPrefix("thought") { return true }
+            case "hold":
+                if ["on", "off"].contains(next) { return true }
+            case "stop":
+                if index == first || isEnd(index + 1) || ["that", "it"].contains(next) { return true }
+            case "wait":
+                if isEnd(index + 1), !["can't", "cannot", "the", "to", "a", "long"].contains(word(index - 1)) { return true }
+            case "don't", "dont", "do", "not", "let's":
+                // "Don't", "do not", "let's not", "not like that".
+                let isNegated = ["don't", "dont", "not"].contains(words[index])
+                let end = isNegated ? index + 1 : index + 2
+                guard isNegated || next == "not" else { continue }
+                if words[index] == "not", index == first { return true }
+                if isEnd(end) || ["do", "split", "divide", "share", "bother", "please", "right", "like", "what", "anymore"].contains(word(end)) { return true }
+            case "no":
+                // "No problem" agrees.
+                if ["problem", "problems", "worry", "worries", "rush", "doubt"].contains(next) { continue }
+                if index == first || isEnd(index + 1) { return true }
+                if ["wait", "don't", "dont", "do", "not", "never", "stop", "way", "actually", "sorry", "please", "no"].contains(next) { return true }
+            default:
+                // "We shouldn't."
+                if words[index].hasSuffix("n't"), isEnd(index + 1) || ["do", "right"].contains(next) { return true }
+            }
+        }
+        return false
+    }
+
+    private static func areWhole(_ statements: [YapReceiptStatement]) -> Bool {
+        statements.contains { $0.target == .whole }
+    }
+
+    /// What is left of `old` once `new` has put it right. `nil` when it is not clear what was
+    /// wrong: after "I had the ramen", a "no, Maya had the curry" may add to it or not.
+    private static func corrected(_ old: [YapReceiptStatement], by new: [YapReceiptStatement]) -> [YapReceiptStatement]? {
+        let left = withoutReplaced(old, by: new)
+        if left != old || old.allSatisfy(\.isUnmatched) { return left }
+        // "I had the ramen. No, I had the curry."
+        return old.count == 1 && new.contains { $0.people != nil && $0.people == old[0].people } ? [] : nil
     }
 
     /// "Actually Maya had the curry": whoever had it before did not.
@@ -188,6 +310,9 @@ struct YapReceiptSpeechReader {
         let knownKeys: Set<String>
         /// "Everyone except Sam" was understood, "except" and all.
         var usedExcept = false
+        /// Where the first and the last statement begin.
+        private(set) var firstStart = 0
+        private(set) var lastStart = 0
 
         private var tokens: [YapSpokenToken] { reader.tokens }
 
@@ -196,7 +321,11 @@ struct YapReceiptSpeechReader {
             var index = 0
             while index < tokens.count {
                 if let (statement, end) = try statement(at: index) {
-                    found += statement.map { [$0] } ?? []
+                    if let statement {
+                        if found.isEmpty { firstStart = index }
+                        lastStart = index
+                        found.append(statement)
+                    }
                     index = max(end, index + 1)
                 } else {
                     index += 1

@@ -5,11 +5,12 @@ import XCTest
 final class YapPY2Tests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
-    /// Every way the two locks can stand that is not "both known to be off".
+    /// Every way the two locks and Privacy Mute can stand that is not "all known to be off".
     private let closedGates: [YapPY2Gate] = {
         let states: [Bool?] = [false, true, nil]
-        return states.flatMap { privacy in states.map { YapPY2Gate(privacyLockEnabled: privacy, vaultLocked: $0) } }
-            .filter { $0 != .open }
+        return states.flatMap { privacy in
+            states.flatMap { vault in states.map { YapPY2Gate(privacyLockEnabled: privacy, vaultLocked: vault, privacyMuted: $0) } }
+        }.filter { $0 != .open }
     }()
 
     private func assertFast(_ limit: TimeInterval, _ what: String, line: UInt = #line, _ body: () -> Void) {
@@ -20,13 +21,37 @@ final class YapPY2Tests: XCTestCase {
         XCTAssertLessThan(seconds, limit, what, line: line)
     }
 
-    func testOnlyTwoKnownOpenLocksAreOpen() {
-        XCTAssertEqual(closedGates.count, 8)
+    private let muted = YapPY2Gate(privacyLockEnabled: false, vaultLocked: false, privacyMuted: true)
+
+    func testOnlyKnownOpenLocksWithoutAMuteAreOpen() {
+        XCTAssertEqual(closedGates.count, 26)
         XCTAssertTrue(closedGates.allSatisfy { !$0.isOpen })
         XCTAssertTrue(YapPY2Gate.open.isOpen)
-        XCTAssertFalse(YapPY2Gate(nil).isOpen)
-        XCTAssertTrue(YapPY2Gate(.unlocked).isOpen)
-        XCTAssertFalse(YapPY2Gate(.locked).isOpen)
+        XCTAssertFalse(YapPY2Gate(nil, privacyMuted: false).isOpen)
+        XCTAssertTrue(YapPY2Gate(.unlocked, privacyMuted: false).isOpen)
+        XCTAssertFalse(YapPY2Gate(.locked, privacyMuted: false).isOpen)
+        for mute in [true, nil] as [Bool?] { XCTAssertFalse(YapPY2Gate(.unlocked, privacyMuted: mute).isOpen) }
+    }
+
+    func testPrivacyMuteAloneStopsEverything() {
+        for mute in [true, nil] as [Bool?] {
+            let gate = YapPY2Gate(.unlocked, privacyMuted: mute)
+            let held = tape(.held, at: 1, selection(10, 12), gate: gate)
+            XCTAssertEqual(YapLiftToEarSourceTapeEngine.decide(held), .blocked(.locked))
+            var player = YapLiftToEarSourceTapeEngine()
+            _ = player.update(tape(.away, at: 0, selection(10, 12)))
+            XCTAssertNotEqual(player.update(tape(.held, at: 1, selection(10, 12))), .none)
+            XCTAssertEqual(player.update(tape(.held, at: 2, selection(10, 12), gate: gate)), .stop)
+
+            var context = listening
+            context.gate = gate
+            var briefs = YapPreMeetingWhisperBriefEngine()
+            XCTAssertEqual(briefs.nextBrief(events: [event()], history: [], context: context, now: now), .refuse(.locked))
+
+            let split = YapReceiptSpokenSplitEngine(knownParticipants: ["Maya"]).split(receipt(), segments: said(["split this two ways"]), gate: gate)
+            XCTAssertEqual(split, .refused(.locked))
+            XCTAssertNil(YapReceiptLineReader.receipt(lines: ["Total 10.00"], capturedAt: now, currencyHint: "USD", gate: gate))
+        }
     }
 
     // MARK: - Lift To Ear
@@ -235,6 +260,14 @@ final class YapPY2Tests: XCTestCase {
         "p\u{0301}a\u{0301}s\u{0301}s\u{0301}w\u{0301}o\u{0301}r\u{0301}d\u{0301}: hunter2", "pa\u{0336}s\u{0336}s\u{0336}word: hunter2",
         "\u{0440}\u{0430}ssw\u{043E}rd: hunter2", "\u{FF50}\u{FF41}\u{FF53}\u{FF53}\u{FF57}\u{FF4F}\u{FF52}\u{FF44}: hunter2",
         "\u{1D5C9}\u{1D5BA}\u{1D5CC}\u{1D5CC}word: hunter2", "OTP \u{0664}\u{0668}\u{0662}\u{0669}\u{0661}\u{0663}",
+        // Broken in two by a tab, a line break, another space, an escape or a mark.
+        "pa\tssword: demo", "pa\u{1B}ssword: demo", "O\u{1B}TP 4829", "pa\u{0301}ssword: demo", "p\u{00E1}ssword: demo", "pa\u{00DF}word: demo",
+        "Authorization: bearer foo", "pa\nssword: demo", "pa\r\nssword: demo", "pa\u{2028}ssword: demo", "pa\u{0085}ssword: demo",
+        "pa\u{7F}ssword: demo", "pa\u{9B}ssword: demo", "pa\u{00A0}ssword: demo", "pa\u{200A}ssword: demo", "pa ssword: demo",
+        "pa\tssword\tis\tdemo", "my\tpa\tss\tword\tdemo", "db_pa\tssword\tdemo", "p4\t$$w0rd demo", "pa\t\u{00DF}word\tdemo",
+        "O\tTP 4829", "my\tO\tTP\t4829", "O TP 4829", "O\tTP\t48\t29", "P\tIN 4829", "to\tken: demo", "sec\tret: demo", "sec ret\t: demo",
+        "be\tarer foobar", "pass\tcode demo", "a\tpi key demo", "author\tization: bearer foo", "p\u{0301}a\u{1B}s\tsword demo", "pa.ssword: demo",
+        "to.ken: demo", "s-e-c-r-e-t: demo", "\u{1D18}\u{1D00}ss\u{1D21}\u{1D0F}\u{0280}\u{1D05}: demo", "p\u{0251}ssword: demo",
         // Spelled out.
         "p a s s w o r d is sunflower", "the code is four eight two nine one three", "type four, eight, two, nine",
         // Without a label, but nothing a listener could use.
@@ -243,7 +276,29 @@ final class YapPY2Tests: XCTestCase {
 
     func testSecretsAreNeverSpoken() {
         for secret in secrets {
+            XCTAssertNil(YapPY2SecretScrubber.spoken(secret), secret.debugDescription)
             XCTAssertNil(YapPY2SecretScrubber.spoken("Maya will \(secret)"), secret.debugDescription)
+        }
+    }
+
+    func testASecretWordBrokenAnywhereIsFound() {
+        let breaks = ["\t", "\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2029}", "\u{00A0}", "\u{3000}", "\u{200B}", "\u{0301}", "\u{0}", "\u{1B}", "\u{7F}"]
+        for (word, value) in [("password", ": demo"), ("passcode", " demo"), ("OTP", " 4829"), ("token", ": demo"), ("secret", ": demo"), ("bearer", " foobar")] {
+            for index in 1..<word.count {
+                for mark in breaks {
+                    let text = word.prefix(index) + mark + word.dropFirst(index) + value
+                    XCTAssertNil(YapPY2SecretScrubber.spoken(String(text)), text.debugDescription)
+                    XCTAssertNil(YapPY2SecretScrubber.label(String(text), limit: 40), text.debugDescription)
+                }
+            }
+        }
+    }
+
+    func testTabsInOrdinaryTextAreOnlySpaces() {
+        XCTAssertEqual(YapPY2SecretScrubber.spoken("Send\tthe deck\nto Ken by Friday"), "Send the deck to Ken by Friday")
+        XCTAssertEqual(YapPY2SecretScrubber.label("Green\tCurry\u{00A0}Large", limit: 40), "Green Curry Large")
+        for text in ["Give it to Ken: he asked", "Hot potato soup", "Group P in the main hall", "Compass code review", "Bypass the queue"] {
+            XCTAssertEqual(YapPY2SecretScrubber.spoken(text), text)
         }
     }
 
@@ -271,7 +326,7 @@ final class YapPY2Tests: XCTestCase {
 
     func testScrubbingTakesLinearTime() {
         let limit = YapPY2SecretScrubber.maxBytes
-        let hostile = ["a", "a.", "A ", "1 ", "1-", "a@", "password", "\u{0301}", "\u{200B}", "%2F", "four ", "://", "= ", "aA1", "."]
+        let hostile = ["a", "a.", "A ", "1 ", "1-", "a@", "password", "pa\tss", "pa ", "o\tt\t", "1\t", "\t", "p.", "\u{0301}", "\u{200B}", "%2F", "four ", "://", "= ", "aA1", "."]
         assertFast(3, "text as long as is read") {
             for piece in hostile {
                 let text = String(repeating: piece, count: limit / piece.utf8.count)
@@ -492,6 +547,8 @@ final class YapPY2Tests: XCTestCase {
             (.init(isRecording: true, gate: .open), "recording", 0xE5484D, .breathing(periodSeconds: 2.4), "Recording"),
             (.init(isAmbientListening: true, gate: .open), "ambientListening", 0x3EB4A0, .breathing(periodSeconds: 4), "Ambient listening is on"),
             (.init(isMicrophoneMuted: true, gate: .open), "microphoneMuted", 0xF5A623, .solid, "Microphone muted"),
+            (.init(isRecording: true, gate: muted), "liveDuringPrivacyMute", 0xE93D82, .breathing(periodSeconds: 2.4), "Microphone is on during Privacy Mute. Recording. Privacy Mute is on"),
+            (.init(gate: muted), "privacyMuted", 0xD97706, .solid, "Privacy Mute is on"),
             (.init(gate: .open, thermal: .serious), "overheating", 0xF76B15, .breathing(periodSeconds: 3), "Device is too warm"),
             (.init(gate: .open, batteryPercent: 20), "lowBattery", 0xF0D650, .breathing(periodSeconds: 3.6), "Battery is low"),
             (.init(gate: .unknown), "locked", 0xC2410C, .solid, "Locked for privacy"),
@@ -517,8 +574,13 @@ final class YapPY2Tests: XCTestCase {
                 isRecording: true, isAmbientListening: true, isMicrophoneMuted: nil, gate: gate, isPairedMacActive: true, isSyncing: true,
                 thermal: .critical, batteryPercent: 1
             ))
-            XCTAssertEqual(light.state, .recording)
-            XCTAssertTrue(light.accessibilityLabel.hasPrefix("Recording. Ambient listening is on. Device is too warm. Battery is low"))
+            let isMuted = gate.privacyMuted == true
+            XCTAssertEqual(light.state, isMuted ? .liveDuringPrivacyMute : .recording)
+            XCTAssertTrue(light.accessibilityLabel.hasPrefix(
+                isMuted ? "Microphone is on during Privacy Mute. Recording. Ambient listening is on. Privacy Mute is on. Device is too warm"
+                    : "Recording. Ambient listening is on. Device is too warm. Battery is low"
+            ))
+            XCTAssertFalse(gate != .open && (light.accessibilityLabel.contains("Mac") || light.accessibilityLabel.contains("Syncing")))
         }
         let muted = YapHardwareStatusLEDEngine.indicator(.init(isRecording: true, isMicrophoneMuted: true, gate: .open))
         XCTAssertEqual(muted.state, .microphoneMuted)
@@ -527,8 +589,25 @@ final class YapPY2Tests: XCTestCase {
     func testALockHidesTheMacAndSyncing() {
         for gate in closedGates {
             let light = YapHardwareStatusLEDEngine.indicator(.init(gate: gate, isPairedMacActive: true, isSyncing: true))
-            XCTAssertEqual(light.accessibilityLabel, "Locked for privacy")
+            let isLocked = gate.privacyLockEnabled != false || gate.vaultLocked != false || gate.privacyMuted == nil
+            let labels = [gate.privacyMuted == true ? "Privacy Mute is on" : nil, isLocked ? "Locked for privacy" : nil]
+            XCTAssertEqual(light.accessibilityLabel, labels.compactMap { $0 }.joined(separator: ". "))
         }
+    }
+
+    func testPrivacyMuteOnTheLight() {
+        // Nothing but the mute, and nothing but not knowing about it.
+        let unknown = YapPY2Gate(privacyLockEnabled: false, vaultLocked: false, privacyMuted: nil)
+        for (gate, state) in [(muted, "privacyMuted"), (unknown, "locked")] {
+            let light = YapHardwareStatusLEDEngine.indicator(.init(gate: gate, isPairedMacActive: true, isSyncing: true))
+            XCTAssertEqual(light.state.rawValue, state)
+            XCTAssertNotNil(light.color)
+        }
+        // A microphone that is live during it is named, ambient or not. One that is muted is not live.
+        for input in [YapHardwareLEDInput(isRecording: true, gate: muted), .init(isAmbientListening: true, isMicrophoneMuted: nil, gate: muted)] {
+            XCTAssertEqual(YapHardwareStatusLEDEngine.indicator(input).state, .liveDuringPrivacyMute)
+        }
+        XCTAssertEqual(YapHardwareStatusLEDEngine.indicator(.init(isRecording: true, isMicrophoneMuted: true, gate: muted)).state, .microphoneMuted)
     }
 
     func testBatteryAndHeatLimits() {
@@ -542,7 +621,8 @@ final class YapPY2Tests: XCTestCase {
     func testReduceMotionHoldsTheLightStill() {
         let states: [YapHardwareLEDInput] = [
             .init(isRecording: true, gate: .open), .init(isAmbientListening: true, gate: .open), .init(gate: .open, isSyncing: true),
-            .init(gate: .open, thermal: .critical), .init(gate: .open, batteryPercent: 3), .init(gate: .open), .init(gate: .unknown)
+            .init(gate: .open, thermal: .critical), .init(gate: .open, batteryPercent: 3), .init(gate: .open), .init(gate: .unknown),
+            .init(gate: muted), .init(isRecording: true, gate: muted)
         ]
         for input in states {
             var still = input
@@ -684,6 +764,86 @@ final class YapPY2Tests: XCTestCase {
         XCTAssertEqual(decide("Split this three ways.", "Actually, four."), .refused(.unclear))
     }
 
+    func testASplitThatIsTakenBackIsNotMade() {
+        for after in [
+            "No, don't.", "Scratch that.", "No.", "No", "Nope.", "Never mind.", "Nevermind.", "Cancel.", "Cancel that.", "Forget it.", "Forget about it.",
+            "Don't.", "Don’t do that.", "Do not.", "Please don't.", "Let's not.", "Not now.", "Oh wait, no.", "Wait.", "Hold on.", "Actually no.",
+            "Actually.", "Sorry, no.", "Undo that.", "Strike that.", "On second thought.", "I changed my mind.", "Take that back.", "No?", "No way.", "Stop.",
+            "Actually I got this.", "NO!", "No thanks.", "That's wrong.", "That's not right.", "That isn't right.", "We shouldn't.", "Scrap that.",
+            "I'd rather not.", "Not like that."
+        ] {
+            for texts in [["Split this two ways. \(after)"], ["Split this two ways.", after], ["Split this two ways.", "Nice.", after, "Good food."]] {
+                let decision = YapReceiptSpokenSplitEngine(knownParticipants: ["Maya"]).split(receipt(), segments: said(texts), gate: .open)
+                XCTAssertEqual(decision, .refused(.canceled), "\(texts)")
+            }
+            XCTAssertEqual(decide("I had the ramen, Maya had the curry, split the rest. \(after)"), .refused(.canceled), after)
+        }
+        // In one breath, and by somebody else.
+        for text in ["Split this two ways, no, don't", "split this two ways no don't", "split this two ways, scratch that", "split this two ways scratch that",
+                     "split this two ways, no", "split this two ways no", "split this two ways never mind", "split this two ways, cancel that", "split this two ways, wait"] {
+            guard case .refused = decide(text, trip: ["Maya"]) else { XCTFail(text); continue }
+        }
+        let others = said(["Split this two ways."]) + said(["No."], by: "Maya", at: 5) + said(["No."], by: nil, at: 6)
+        XCTAssertEqual(YapReceiptSpokenSplitEngine(knownParticipants: ["Maya"]).split(receipt(), segments: others, gate: .open), .refused(.canceled))
+        // Something that is not on the receipt is no new split.
+        XCTAssertEqual(decide("Split this two ways. Scratch that. Maya had the lasagna.", trip: ["Maya"]), .refused(.canceled))
+    }
+
+    func testASplitSaidAgainAfterItWasTakenBackCounts() {
+        let half = ["You": 2_886, "Maya": 2_886]
+        for text in [
+            "Split this three ways. Scratch that. Split it two ways.", "Split this three ways. No. Two ways.", "I had the ramen. Never mind. Split this two ways.",
+            "Split this three ways. Scratch that, split it in half.", "Split this three ways, no. Split it two ways.", "No. Split this two ways.",
+            "Split this three ways. Cancel that, split it two ways."
+        ] {
+            XCTAssertEqual(shares(decide(text, trip: ["Maya"])), half, text)
+        }
+        // Agreeing, or talking about something else, takes nothing back.
+        for after in ["No problem.", "No worries.", "Can't wait!", "I have no cash.", "Don't forget the tip.", "Don't worry about it.", "Did you cancel the taxi?", "Thanks."] {
+            XCTAssertEqual(shares(decide("Split this two ways. \(after)", trip: ["Maya"])), half, after)
+        }
+        XCTAssertEqual(shares(decide("Split the rest, Maya had the curry, I had the ramen, no egg")), ["You": 3_031, "Maya": 2_741])
+    }
+
+    func testACorrectionReplacesWhatItIsAboutOrIsRefused() {
+        let expected = ["You": 3_031, "Maya": 2_741]
+        for text in [
+            "I had the gyoza. No, I had the ramen. Maya had the curry. Split the rest.", "I had the gyoza. No wait. I had the ramen. Maya had the curry. Split the rest.",
+            "I had the gyoza. Scratch that. I had the ramen, Maya had the curry, split the rest.", "I had the curry. No, Maya had the curry. I had the ramen. Split the rest.",
+            "Split this two ways. No. I had the ramen, Maya had the curry, split the rest."
+        ] {
+            XCTAssertEqual(shares(decide(text)), expected, text)
+        }
+        // Which of it was wrong, or whether any was, is not said.
+        for text in [
+            "I had the ramen, scratch that, Maya had the curry, split the rest", "I had the ramen. No, Maya had the curry. Split the rest.",
+            "I had the ramen. Maya had the curry. Scratch that. Maya had the gyoza. Split the rest.", "I had the ramen. Wait. Maya had the curry. Split the rest.",
+            "I had the ramen. Maya had the curry. Actually, I had the gyoza. Split the rest."
+        ] {
+            XCTAssertEqual(decide(text), .refused(.unclear), text)
+        }
+        XCTAssertEqual(shares(decide("Maya had the curry. I had the ramen, no egg. Split the rest.")), expected)
+    }
+
+    func testNamesWithASecretInThemAreNotInASplit() throws {
+        for secret in ["password: demo", "pa\tssword: demo", "pa\u{1B}ssword: demo", "O\u{1B}TP 4829", "4111 1111 1111 1111", String(repeating: "x", count: 5_000)] {
+            // Still two people, so that the user does not pay for both.
+            guard case .split(let split) = decide("Split this two ways", trip: [secret]) else { XCTFail(secret); continue }
+            XCTAssertEqual(split.shares.map(\.participant), ["You", "Person 2"])
+            XCTAssertEqual(split.shares.map(\.amountMinor), [2_886, 2_886])
+            XCTAssertEqual(split.assumptions, [.peopleNotNamed])
+            XCTAssertTrue(split.needsConfirmation)
+            XCTAssertEqual(split.makeExpense(payer: "You", date: now).participants, ["You", "Person 2"])
+            // Somebody else is called that already.
+            guard case .split(let three) = decide("Split this evenly", trip: ["Person 3", secret]) else { XCTFail(secret); continue }
+            XCTAssertEqual(three.shares.map(\.participant), ["You", "Person 3", "Person 4"])
+            // Nor when it is the one who speaks.
+            XCTAssertEqual(decide("I had the ramen, split the rest", by: secret, trip: ["Maya"]), .refused(.unknownSpeaker))
+        }
+        XCTAssertEqual(decide("The password is Hunter and Maya had the curry"), .refused(.unclear))
+        XCTAssertEqual(decide("Split this", trip: Array(repeating: "Maya", count: 201)), .refused(.tooManyPeople))
+    }
+
     func testIIsWhoeverSaidIt() {
         let texts = [
             YapReceiptSpokenSegment(speaker: "Maya", text: "I had the curry", startedAt: now),
@@ -798,6 +958,19 @@ final class YapPY2Tests: XCTestCase {
         XCTAssertEqual([bill.subtotalMinor, bill.taxMinor, bill.tipMinor, bill.totalMinor], [4_475, 397, 900, 5_772])
         XCTAssertFalse(bill.savedToPhotos)
         XCTAssertEqual(shares(decide("I got the ramen, Maya had the curry, split the beers", of: bill)), ["You": 3_031, "Maya": 2_741])
+    }
+
+    func testSecretsAreNotReadOffAReceipt() {
+        for secret in ["pa\tssword: demo", "pa\u{1B}ssword: demo", "O\u{1B}TP 4829", "pa\u{0301}ssword: demo"] {
+            let bill = read([secret, "\(secret) $3.00", "Tea $1.00", "Total $4.00"])
+            XCTAssertNil(bill?.merchant)
+            XCTAssertEqual(bill?.items.map(\.name), ["", "Tea"])
+            XCTAssertEqual(bill?.totalMinor, 400)
+        }
+        XCTAssertNil(read(["Wi-Fi password:", "sunflower", "Tea $1.00", "Total $1.00"])?.merchant)
+        let tabbed = read(["Noodle\tHouse", "Tonkotsu\tRamen\t$16.50", "2\tGreen\tCurry\t$28.50", "Total\t$45.00"])
+        XCTAssertEqual(tabbed?.merchant, "Noodle House")
+        XCTAssertEqual(tabbed?.items.map(\.name), ["Tonkotsu Ramen", "Green Curry"])
     }
 
     func testReadsOtherCurrencies() {

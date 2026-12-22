@@ -112,7 +112,8 @@ public struct YapReceiptShare: Equatable, Sendable {
 
 /// Something the split takes for granted, for the user to check.
 public enum YapReceiptSplitAssumption: String, CaseIterable, Sendable {
-    /// "Three ways", and not everybody was named: there is a "Person 3".
+    /// "Three ways", and not everybody was named: there is a "Person 3". Or the name of
+    /// somebody on the trip has a secret in it and is not shown.
     case peopleNotNamed
     /// Shared by those who were named, though there are more people on the trip.
     case onlyNamedPeople
@@ -157,7 +158,7 @@ public struct YapReceiptSpokenSplit: Equatable, Sendable {
 
 /// Why there is no split. Carries no names and no amounts.
 public enum YapReceiptSplitRefusal: String, Error, CaseIterable, Sendable {
-    /// Privacy Lock or the Vault is on, or it is not known whether they are.
+    /// Privacy Lock, the Vault or Privacy Mute is on, or it is not known whether they are.
     case locked
     case noTotal
     case unknownCurrency
@@ -169,6 +170,8 @@ public enum YapReceiptSplitRefusal: String, Error, CaseIterable, Sendable {
     case nothingSaid
     /// Something was said that this does not understand well enough to divide money by.
     case unclear
+    /// "Scratch that", "no, don't", and nothing after it that says how to split instead.
+    case canceled
     case ambiguousItem
     /// Two people had the same thing, or it was to be split in two different ways.
     case conflicting
@@ -207,6 +210,8 @@ public struct YapReceiptSpokenSplitEngine: Sendable {
     public static let maxPeople = 20
     static let maxItems = 120
     static let maxSegments = 48
+    /// Names that are looked at, the same one twice included.
+    static let maxTable = 200
 
     /// The people on the trip, or at the table. The user is always one of them.
     public var knownParticipants: [String]
@@ -252,7 +257,8 @@ public struct YapReceiptSpokenSplitEngine: Sendable {
         // More than anybody says in forty seconds.
         guard near.count <= Self.maxSegments, receipt.items.count <= Self.maxItems else { throw YapReceiptSplitRefusal.unclear }
 
-        let table = Self.unique([YapTripName.you] + knownParticipants)
+        guard knownParticipants.count <= Self.maxTable else { throw YapReceiptSplitRefusal.tooManyPeople }
+        let (table, hidden) = Self.table(knownParticipants)
         guard table.count <= 40 else { throw YapReceiptSplitRefusal.tooManyPeople }
         let menu = YapReceiptMenu(items: receipt.items)
         let statements = try YapReceiptSpeechReader(menu: menu, knownParticipants: table).statements(in: near)
@@ -280,11 +286,35 @@ public struct YapReceiptSpokenSplitEngine: Sendable {
         guard shares.reduce(0, { $0 + $1.amountMinor }) == total else { throw YapReceiptSplitRefusal.invalidAmount }
         let isNew = table.count > 1 && !Set(division.named.map(YapTripName.key)).isSubset(of: Set(table.map(YapTripName.key)))
         if isNew { division.assumptions.insert(.newPerson) }
+        if shares.contains(where: { hidden.contains($0.participant) }) { division.assumptions.insert(.peopleNotNamed) }
         return YapReceiptSpokenSplit(
             receiptID: receipt.id, merchant: receipt.merchant.flatMap { YapPY2SecretScrubber.label($0, limit: 60) },
             currencyCode: currency.code, totalMinor: total, shares: shares, assumptions: division.assumptions,
             segmentIDs: Self.uniqueIDs(statements.map(\.segmentID))
         )
+    }
+
+    /// Everybody at the table, the user first. A name with a secret in it is not used, but the
+    /// person still counts: left out, the others would pay for them. They are a "Person 2",
+    /// and `hidden` has what they are called now.
+    private static func table(_ participants: [String]) -> (names: [String], hidden: Set<String>) {
+        let safe = participants.map { YapPY2SecretScrubber.hasSecret($0, isSpoken: false) ? nil : $0 }
+        var table = unique([YapTripName.you] + safe.compactMap { $0 })
+        var hidden = Set<String>()
+        for _ in Set(zip(participants, safe).filter { $1 == nil }.map(\.0)) {
+            let name = nextPlaceholder(in: table)
+            table.append(name)
+            hidden.insert(name)
+        }
+        return (table, hidden)
+    }
+
+    /// "Person 3" for the third one, unless somebody is called that already.
+    fileprivate static func nextPlaceholder(in names: [String]) -> String {
+        let keys = Set(names.map(YapTripName.key))
+        var number = names.count + 1
+        while keys.contains(YapTripName.key("Person \(number)")) { number += 1 }
+        return "Person \(number)"
     }
 
     fileprivate static func unique(_ names: [String]) -> [String] {
@@ -358,7 +388,7 @@ private struct Division {
             } else {
                 var some = YapReceiptSpokenSplitEngine.unique([YapTripName.you] + named)
                 guard some.count <= headcount else { throw YapReceiptSplitRefusal.headcountMismatch }
-                while some.count < headcount { some.append("Person \(some.count + 1)") }
+                while some.count < headcount { some.append(YapReceiptSpokenSplitEngine.nextPlaceholder(in: some)) }
                 assumptions.insert(.peopleNotNamed)
                 people = some
             }
