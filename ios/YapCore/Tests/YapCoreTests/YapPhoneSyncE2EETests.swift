@@ -1,0 +1,522 @@
+import CryptoKit
+import XCTest
+
+@testable import YapCore
+
+/// Sealed iPhone Sync, from the iPhone's side. `PhoneSyncE2EETests.swift` in yap-helper holds the
+/// Mac to the same golden vectors.
+final class YapPhoneSyncE2EETests: XCTestCase {
+    private typealias E2EE = YapPhoneSyncE2EE
+
+    private enum Golden {
+        // BEGIN GOLDEN VECTORS (scripts/phone-sync-e2ee-vectors.mjs)
+        static let token = "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f"
+        static let keyID = "3f911083cd5b3d7a86b9e43c351ac2f8"
+        static let requestHeader = "02010000000000013f911083cd5b3d7a86b9e43c351ac2f8101112131415161718191a1b1c1d1e1f404142434445464748494a4b4c4d4e4f0000000000000007000001a3185c50001b4269b1865b2ddf6e259116085e4d2a047934eff4fcbc4d0116c9a794be17e8"
+        static let requestBody = "d41a5180446e062c60b0f3c1e60dfd0504d271bb5d614aa708409b628475f163acecece196771800385157f85e552bcbb3d973380efc1721ee6583818a53d68e640de660340863bf1601c58ae7e015df4dde1e2baf555319e7e9"
+        static let queryHeader = "02010000000000013f911083cd5b3d7a86b9e43c351ac2f8202122232425262728292a2b2c2d2e2f404142434445464748494a4b4c4d4e4f0000000100000001000001a3185c50fa976ca120dc62f6e6c47b31bc99c87da459203a16a48cde27e1eb9944d1890672"
+        static let queryBody = "12328dd2af882d2fd51e2140fa063b2808057696"
+        static let answerHeader = "02020000000000013f911083cd5b3d7a86b9e43c351ac2f8303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0000000000000000000001a3185c5028d796e6d0c43f5bdd66d9f822bd9cd6930f256bcda480343860bf31e5d53b5005"
+        static let answerBody = "8df8430834189d603ff765a013e71b5764b22289b4574d7b33ba1d8a013c43d6447c676c76fe3d4a6ed0b69b1145611b88fba9e504950619ce94d4388d6933218d5e15b0683345cf4dbb83a3e60311fee0bc3ad693f4e73c7a9eae2419a6217c4f402b33ecf95c"
+        static let resyncHeader = "02020100000000013f911083cd5b3d7a86b9e43c351ac2f8606162636465666768696a6b6c6d6e6f505152535455565758595a5b5c5d5e5f0000000000000000000001a3185daf90456ce2294f22b43c19a5be1bf2cc0d6e2274c24f674789b637d0e2be33e97732"
+        static let resyncBody = "a5f82bef64559985608fd453db979fc79132021c"
+        // END GOLDEN VECTORS
+    }
+
+    private let token = Golden.token
+    private let at: UInt64 = 1_800_000_000_000
+    private let mac = YapSyncEndpoint(host: "192.168.1.20", port: 48391)
+
+    // MARK: - Fixtures
+
+    private static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+    private static func data(_ hex: String) -> Data {
+        let digits = Array(hex)
+        return Data(stride(from: 0, to: digits.count, by: 2).map { UInt8(String(digits[$0...($0 + 1)]), radix: 16)! })
+    }
+
+    private static func run(_ from: UInt8) -> Data { Data((0..<16).map { from + $0 }) }
+
+    private func header(
+        _ keys: E2EE.Keys, direction: E2EE.Direction = .toMac, salt: Data = E2EE.randomBytes(16),
+        instance: Data = run(0x40), timestamp: UInt64? = nil
+    ) -> E2EE.Header {
+        E2EE.Header(direction: direction, keys: keys, salt: salt, instance: instance, sequence: 1, timestamp: timestamp ?? at)
+    }
+
+    private func assertFails<T>(
+        _ expected: E2EE.Failure, _ work: @autoclosure () throws -> T, _ message: String = "", line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try work(), message, line: line) {
+            XCTAssertEqual($0 as? E2EE.Failure, expected, message, line: line)
+        }
+    }
+
+    // MARK: - Golden vectors
+
+    func testGoldenVectorsSealAndOpenByteForByte() throws {
+        let keys = E2EE.Keys(token: token)
+        XCTAssertEqual(Self.hex(keys.id), Golden.keyID)
+        let hash = Self.hex(Data(SHA256.hash(data: Data(token.utf8))))
+        XCTAssertEqual(E2EE.Keys(tokenHash: hash)?.id, keys.id, "the Mac has only the hash")
+
+        let status = "/v1/remote/status?windowMinutes=30&includeCatchUp=true"
+        func header(
+            _ direction: E2EE.Direction, _ kind: E2EE.Kind = .message, salt: UInt8, instance: UInt8 = 0x40,
+            sequence: UInt64 = 0, plus: UInt64
+        ) -> E2EE.Header {
+            E2EE.Header(
+                direction: direction, kind: kind, keys: keys, salt: Self.run(salt), instance: Self.run(instance),
+                sequence: sequence, timestamp: at + plus)
+        }
+        let cases: [(E2EE.Header, E2EE.Context, E2EE.Frame, String, String)] = [
+            (
+                header(.toMac, salt: 0x10, sequence: 7, plus: 0), E2EE.Context(method: "POST", target: "/v1/sync"),
+                E2EE.Frame(
+                    headers: ["content-type": "application/json"], body: Data(#"{"text":"Pick up oat milk — 牛奶"}"#.utf8)),
+                Golden.requestHeader, Golden.requestBody
+            ),
+            (
+                header(.toMac, salt: 0x20, sequence: 4_294_967_297, plus: 250), E2EE.Context(method: "GET", target: status),
+                E2EE.Frame(), Golden.queryHeader, Golden.queryBody
+            ),
+            (
+                header(.toPhone, salt: 0x30, plus: 40),
+                E2EE.Context(method: "POST", target: "/v1/sync", requestSalt: Self.run(0x10)),
+                E2EE.Frame(
+                    status: 200,
+                    headers: ["content-type": "application/json; charset=utf-8", "cache-control": "no-store"],
+                    body: Data(#"{"ok":true}"#.utf8)),
+                Golden.answerHeader, Golden.answerBody
+            ),
+            (
+                header(.toPhone, .resync, salt: 0x60, instance: 0x50, plus: 90_000),
+                E2EE.Context(method: "GET", target: status, requestSalt: Self.run(0x20)), E2EE.Frame(status: 200),
+                Golden.resyncHeader, Golden.resyncBody
+            ),
+        ]
+        for (header, context, frame, goldenHeader, goldenBody) in cases {
+            let sealed = try E2EE.seal(frame, header: header, context: context, keys: keys)
+            XCTAssertEqual(Self.hex(sealed.header), goldenHeader)
+            XCTAssertEqual(Self.hex(sealed.body), goldenBody)
+            XCTAssertEqual(sealed.body.startIndex, 0)
+            let golden = E2EE.Envelope(header: Self.data(goldenHeader), body: Self.data(goldenBody))
+            let opened = try E2EE.open(golden, direction: header.direction, context: context, keys: keys)
+            XCTAssertEqual(opened.header, header)
+            XCTAssertEqual(opened.frame, frame)
+        }
+    }
+
+    // MARK: - Refusals
+
+    func testAnythingChangedDoesNotOpen() throws {
+        let keys = E2EE.Keys(token: token)
+        let context = E2EE.Context(method: "POST", target: "/v1/paste")
+        let sealed = try E2EE.seal(E2EE.Frame(body: Data("hello".utf8)), header: header(keys), context: context, keys: keys)
+        XCTAssertEqual(try E2EE.open(sealed, direction: .toMac, context: context, keys: keys).frame.body, Data("hello".utf8))
+
+        // Every byte of the body, its tag included, and every byte of the header.
+        for index in sealed.body.indices {
+            var bad = sealed
+            bad.body[index] ^= 1
+            assertFails(.notAuthentic, try E2EE.open(bad, direction: .toMac, context: context, keys: keys), "body \(index)")
+        }
+        for index in sealed.header.indices {
+            var bad = sealed
+            bad.header[index] ^= 1
+            XCTAssertThrowsError(try E2EE.open(bad, direction: .toMac, context: context, keys: keys), "header \(index)")
+        }
+        // Another route, method or query, or a request passed off as an answer to another.
+        for other in [
+            E2EE.Context(method: "POST", target: "/v1/sync"), E2EE.Context(method: "GET", target: "/v1/paste"),
+            E2EE.Context(method: "POST", target: "/v1/paste?x=1"), E2EE.Context(method: "POST/v1", target: "/paste"),
+            E2EE.Context(method: "POST", target: "/v1/paste", requestSalt: Self.run(1)),
+        ] {
+            assertFails(.notAuthentic, try E2EE.open(sealed, direction: .toMac, context: other, keys: keys))
+        }
+        assertFails(.wrongDirection, try E2EE.open(sealed, direction: .toPhone, context: context, keys: keys))
+        var version = sealed
+        version.header[0] = 1
+        assertFails(.unsupportedVersion, try E2EE.open(version, direction: .toMac, context: context, keys: keys))
+        var turned = sealed
+        turned.header[1] = E2EE.Direction.toPhone.rawValue
+        assertFails(.notAuthentic, try E2EE.open(turned, direction: .toPhone, context: context, keys: keys))
+
+        assertFails(.unknownKey, try E2EE.open(
+            sealed, direction: .toMac, context: context, keys: E2EE.Keys(token: token + "0")))
+        let root = SymmetricKey(data: SHA256.hash(data: Data(token.utf8)))
+        assertFails(.wrongEpoch, try E2EE.open(
+            sealed, direction: .toMac, context: context, keys: E2EE.Keys(root: root, epoch: 2)))
+        XCTAssertNotEqual(E2EE.Keys(root: root, epoch: 2).id, keys.id)
+    }
+
+    func testMalformedAndOversizedEnvelopes() throws {
+        let keys = E2EE.Keys(token: token)
+        let context = E2EE.Context(method: "POST", target: "/v1/sync")
+        let sealed = try E2EE.seal(E2EE.Frame(), header: header(keys), context: context, keys: keys)
+        func open(_ header: Data, _ body: Data) throws {
+            _ = try E2EE.open(E2EE.Envelope(header: header, body: body), direction: .toMac, context: context, keys: keys)
+        }
+        assertFails(.malformed, try open(Data(), sealed.body))
+        assertFails(.malformed, try open(sealed.header.dropLast(), sealed.body))
+        assertFails(.malformed, try open(sealed.header + Data([0]), sealed.body))
+        assertFails(.malformed, try open(sealed.header, Data()))
+        assertFails(.malformed, try open(sealed.header, sealed.body.suffix(15)))
+        assertFails(.notAuthentic, try open(sealed.header, sealed.body.dropLast()))
+        assertFails(.tooLarge, try open(sealed.header, Data(count: E2EE.maxEnvelopeBytes)))
+        assertFails(.tooLarge, try E2EE.seal(
+            E2EE.Frame(body: Data(count: E2EE.maxEnvelopeBytes)), header: header(keys), context: context, keys: keys))
+        assertFails(.malformed, try E2EE.envelope(inAnswer: Data()))
+        assertFails(.malformed, try E2EE.envelope(inAnswer: Data(count: E2EE.Header.bytes + 15)))
+        assertFails(.tooLarge, try E2EE.envelope(inAnswer: Data(count: E2EE.maxEnvelopeBytes + 1)))
+        for headers in [["X-Upper": "a"], ["a": "b\r\nc"], ["": "a"], ["a b": "c"], ["a": String(repeating: "x", count: 4097)]] {
+            assertFails(.malformed, try E2EE.seal(
+                E2EE.Frame(headers: headers), header: header(keys), context: context, keys: keys))
+        }
+
+        XCTAssertNil(E2EE.Header.raw(inAuthorization: nil))
+        XCTAssertNil(E2EE.Header.raw(inAuthorization: "Bearer \(token)"))
+        XCTAssertEqual(E2EE.Header.raw(inAuthorization: "yap-e2ee"), Data())
+        XCTAssertEqual(E2EE.Header.raw(inAuthorization: "Yap-E2EE !!!!"), Data())
+        XCTAssertEqual(E2EE.Header.raw(inAuthorization: "Yap-E2EE " + String(repeating: "A", count: 1 << 16)), Data())
+        XCTAssertEqual(E2EE.Header.raw(inAuthorization: E2EE.Header.authorization(sealed.header)), sealed.header)
+        for hash in ["", "zz", String(repeating: "g", count: 64), String(repeating: "A", count: 64)] {
+            XCTAssertNil(E2EE.Keys(tokenHash: hash))
+        }
+    }
+
+    // MARK: - Replay window
+
+    func testReplayWindowTakesEachMessageOnceAndOnlyNearItsTime() {
+        let keys = E2EE.Keys(token: token)
+        let window = E2EE.ReplayWindow()
+        let first = header(keys, instance: window.instance)
+        XCTAssertEqual(window.admit(first, now: at), .accepted)
+        XCTAssertEqual(window.admit(first, now: at), .replayed)
+        XCTAssertTrue(window.contains(first))
+
+        let skew = E2EE.maxSkewMilliseconds
+        for (timestamp, verdict) in [
+            (at - skew, E2EE.ReplayWindow.Verdict.accepted), (at + skew, .accepted), (at - skew - 1, .stale),
+            (at + skew + 1, .stale), (0, .stale), (.max, .stale),
+        ] {
+            XCTAssertEqual(
+                window.admit(header(keys, instance: window.instance, timestamp: timestamp), now: at), verdict, "\(timestamp)")
+        }
+        XCTAssertEqual(window.admit(header(keys, instance: Self.run(9)), now: at), .stale, "another run of Yap")
+        XCTAssertNotEqual(E2EE.ReplayWindow().instance, window.instance)
+    }
+
+    func testReplayWindowStaysSmallAndNeverTakesWhatItForgot() {
+        let keys = E2EE.Keys(token: token)
+        let window = E2EE.ReplayWindow(capacity: 16)
+        let sent = (0..<200).map { header(keys, instance: window.instance, timestamp: at + UInt64($0)) }
+        for message in sent { XCTAssertEqual(window.admit(message, now: at), .accepted) }
+        XCTAssertLessThanOrEqual(window.count(keyID: keys.id), 16)
+        for message in sent { XCTAssertNotEqual(window.admit(message, now: at), .accepted) }
+
+        // The clock goes back an hour: another instance, so nothing from before counts.
+        let before = window.instance
+        XCTAssertEqual(window.admit(header(keys, instance: before, timestamp: at - 3_600_000), now: at - 3_600_000), .stale)
+        XCTAssertNotEqual(window.instance, before)
+        for message in sent { XCTAssertEqual(window.admit(message, now: at), .stale) }
+    }
+
+    func testReplayWindowUnderContention() {
+        let keys = E2EE.Keys(token: token)
+        let window = E2EE.ReplayWindow()
+        let instance = window.instance
+        let messages = (0..<200).map { header(keys, instance: instance, timestamp: at + UInt64($0)) }
+        let lock = NSLock()
+        var accepted: [Data: Int] = [:]
+        DispatchQueue.concurrentPerform(iterations: 1600) { index in
+            let message = messages[index % messages.count]
+            guard window.admit(message, now: self.at) == .accepted else { return }
+            lock.lock()
+            accepted[message.salt, default: 0] += 1
+            lock.unlock()
+        }
+        XCTAssertEqual(accepted.count, messages.count)
+        XCTAssertTrue(accepted.values.allSatisfy { $0 == 1 })
+        XCTAssertEqual(window.count(keyID: keys.id), messages.count)
+    }
+
+    // MARK: - Nothing secret in a description
+
+    func testDescriptionsSayNothing() {
+        let keys = E2EE.Keys(token: token)
+        let frame = E2EE.Frame(headers: ["etag": "private-etag"], body: Data("private words".utf8))
+        var dumped = ""
+        dump(keys, to: &dumped)
+        dump(frame, to: &dumped)
+        let text = "\(keys) \(String(reflecting: keys)) \(frame) \(String(reflecting: frame)) \(dumped)"
+        for secret in [token, "private", Golden.keyID, "SymmetricKey"] { XCTAssertFalse(text.contains(secret), secret) }
+    }
+
+    // MARK: - Negotiation
+
+    func testRoutes() {
+        XCTAssertEqual(E2EE.route(pinned: false, advertised: false), .plaintext)
+        XCTAssertEqual(E2EE.route(pinned: false, advertised: true), .offer)
+        XCTAssertEqual(E2EE.route(pinned: true, advertised: false), .sealed)
+        XCTAssertEqual(E2EE.route(pinned: false, advertised: false, requireEncryption: true), .sealed)
+        XCTAssertTrue(E2EE.isAdvertised(in: ["x-yap-e2ee": "2"]))
+        XCTAssertTrue(E2EE.isAdvertised(in: ["X-Yap-E2EE": "3, 2"]))
+        for value in ["", "1", "22", "2x", String(repeating: "2,", count: 64)] {
+            XCTAssertFalse(E2EE.isAdvertised(in: ["x-yap-e2ee": value]), value)
+        }
+    }
+
+    /// A Mac: Build 12, or one that can open what is sealed. Keeps what came in over the wire.
+    private final class FakeMac: YapSyncTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private let keys: E2EE.Keys
+        private let token: String
+        private var _requests: [YapHTTPRequest] = []
+        private var _acted: [String] = []
+        private var _sealing: Bool
+        private var _pinned = false
+        private var window = E2EE.ReplayWindow()
+        /// The Mac's clock, in milliseconds ahead of the iPhone's.
+        let ahead: Int64
+        private let now: UInt64
+        private var _tamper: ((YapHTTPRequest, YapHTTPResponse) -> YapHTTPResponse)?
+
+        init(token: String, sealing: Bool, now: UInt64, ahead: Int64 = 0) {
+            self.token = token
+            keys = E2EE.Keys(token: token)
+            _sealing = sealing
+            self.now = now
+            self.ahead = ahead
+        }
+
+        private func locked<T>(_ body: () -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+
+        var requests: [YapHTTPRequest] { locked { _requests } }
+        /// What it really did, by path.
+        var acted: [String] { locked { _acted } }
+        var sealing: Bool {
+            get { locked { _sealing } }
+            set { locked { _sealing = newValue } }
+        }
+        var tamper: ((YapHTTPRequest, YapHTTPResponse) -> YapHTTPResponse)? {
+            get { locked { _tamper } }
+            set { locked { _tamper = newValue } }
+        }
+        func restart() { locked { window = E2EE.ReplayWindow() } }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            locked {
+                _requests.append(request)
+                var answer = respond(request)
+                if _sealing { answer.headers["x-yap-e2ee"] = "2" }
+                return _tamper?(request, answer) ?? answer
+            }
+        }
+
+        private func respond(_ request: YapHTTPRequest) -> YapHTTPResponse {
+            if request.path == "/v1/ping" {
+                return YapHTTPResponse(status: 200, body: Data(#"{"app":"yap","version":"1","macName":"Mac","pairingActive":false}"#.utf8))
+            }
+            if _sealing, let raw = E2EE.Header.raw(inAuthorization: request.headers["Authorization"]) {
+                var context = E2EE.Context(method: request.method, target: request.path)
+                guard let opened = try? E2EE.open(
+                    E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: keys)
+                else { return YapHTTPResponse(status: 401) }
+                context.requestSalt = opened.header.salt
+                let clock = UInt64(Int64(now) + ahead)
+                var kind = E2EE.Kind.message
+                var frame = E2EE.Frame(status: 200)
+                if request.path != E2EE.helloPath {
+                    if window.admit(opened.header, now: clock) == .accepted {
+                        _pinned = true
+                        _acted.append(request.path)
+                        frame.headers = ["etag": "\"abc\""]
+                        frame.body = Data("sealed:".utf8) + opened.frame.body
+                    } else {
+                        kind = .resync
+                    }
+                }
+                let header = E2EE.Header(
+                    direction: .toPhone, kind: kind, keys: keys, instance: window.instance, sequence: 0, timestamp: clock)
+                let sealed = try! E2EE.seal(frame, header: header, context: context, keys: keys)
+                return YapHTTPResponse(status: 200, body: sealed.header + sealed.body)
+            }
+            if request.path == E2EE.helloPath { return YapHTTPResponse(status: 404) }
+            guard request.headers["Authorization"] == "Bearer \(token)", !_pinned else { return YapHTTPResponse(status: 401) }
+            _acted.append(request.path)
+            return YapHTTPResponse(status: 200, body: Data("plain:".utf8) + request.body)
+        }
+    }
+
+    private func transport(
+        _ mac: FakeMac, pins: YapSyncTokenStoring = YapInMemoryTokenStore(), requireEncryption: Bool = false
+    ) -> YapPhoneSyncE2EETransport {
+        let now = Date(timeIntervalSince1970: Double(at) / 1000)
+        return YapPhoneSyncE2EETransport(base: mac, pins: pins, requireEncryption: requireEncryption, now: { now })
+    }
+
+    private func request(_ path: String = "/v1/sync", method: String = "POST", body: String = "private words") -> YapHTTPRequest {
+        YapHTTPRequest(method: method, path: path, headers: ["Authorization": "Bearer \(token)"], body: Data(body.utf8))
+    }
+
+    private func send(_ request: YapHTTPRequest, _ transport: YapPhoneSyncE2EETransport) async throws -> String {
+        let answer = try await transport.send(request, to: mac, timeout: 5)
+        return answer.status == 200 ? String(decoding: answer.body, as: UTF8.self) : "\(answer.status)"
+    }
+
+    private func assertRefused(
+        _ request: YapHTTPRequest, _ transport: YapPhoneSyncE2EETransport, _ expected: YapPeerSyncError, line: UInt = #line
+    ) async {
+        do {
+            let answer = try await send(request, transport)
+            XCTFail("expected \(expected), got \(answer)", line: line)
+        } catch {
+            XCTAssertEqual(error as? YapPeerSyncError, expected, line: line)
+        }
+    }
+
+    func testABuild12MacGetsExactlyWhatItAlwaysGot() async throws {
+        let old = FakeMac(token: token, sealing: false, now: at)
+        let transport = transport(old)
+        let sent = [
+            YapHTTPRequest(method: "GET", path: "/v1/ping"), request(), request("/v1/vibes", method: "GET", body: ""), request(),
+        ]
+        for request in sent { _ = try await transport.send(request, to: mac, timeout: 5) }
+        XCTAssertEqual(old.requests, sent, "no probe, no header, not a byte of difference")
+    }
+
+    func testAnUpgradedMacIsSealedAfterItSaysSoAndTheTokenIsNeverSentAgain() async throws {
+        let new = FakeMac(token: token, sealing: true, now: at)
+        let transport = transport(new)
+        _ = try await transport.send(YapHTTPRequest(method: "GET", path: "/v1/ping"), to: mac, timeout: 5)
+        let first = try await send(request(), transport)
+        XCTAssertEqual(first, "sealed:private words")
+        let answer = try await transport.send(request("/v1/artwork/x", method: "GET", body: ""), to: mac, timeout: 5)
+        XCTAssertEqual(answer.headers["etag"], "\"abc\"")
+        XCTAssertEqual(new.requests.map(\.path), ["/v1/ping", E2EE.helloPath, "/v1/sync", "/v1/artwork/x"])
+        for request in new.requests {
+            let wire = String(decoding: request.serialized(hostHeader: "mac"), as: UTF8.self)
+            XCTAssertFalse(wire.contains(token))
+            XCTAssertFalse(wire.contains("private words"))
+        }
+    }
+
+    func testAPinnedMacIsNeverSpokenToInTheClearAgain() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let pins = YapInMemoryTokenStore()
+        let first = transport(mac, pins: pins)
+        _ = try await first.send(YapHTTPRequest(method: "GET", path: "/v1/ping"), to: self.mac, timeout: 5)
+        _ = try await send(request(), first)
+
+        // Everything on the way now claims to be a Build 12 Mac, and would take plaintext.
+        mac.sealing = false
+        let before = mac.requests.count
+        await assertRefused(request(), first, YapPhoneSyncE2EETransport.noLongerSealed)
+        // So does a new launch, from what the pin says.
+        await assertRefused(request(), transport(mac, pins: pins), YapPhoneSyncE2EETransport.noLongerSealed)
+        for request in mac.requests.dropFirst(before) {
+            XCTAssertTrue(request.headers["Authorization"]?.hasPrefix("Yap-E2EE ") == true)
+        }
+        // An answer in the clear is not believed, whatever it says.
+        mac.sealing = true
+        for status in [200, 304, 403, 404, 500] {
+            mac.tamper = { _, _ in YapHTTPResponse(status: status, body: Data("forged".utf8)) }
+            await assertRefused(request(), first, .badResponse)
+        }
+        mac.tamper = { _, _ in YapHTTPResponse(status: 503, body: Data("forged".utf8)) }
+        let busy = try await first.send(request(), to: self.mac, timeout: 5)
+        XCTAssertEqual(busy, YapHTTPResponse(status: 503), "the status alone")
+        // It really has forgotten this iPhone, and cannot prove it without the key.
+        mac.tamper = { _, _ in YapHTTPResponse(status: 401, headers: ["x-yap-e2ee": "2"]) }
+        let unpaired = try await first.send(request(), to: self.mac, timeout: 5)
+        XCTAssertEqual(unpaired, YapHTTPResponse(status: 401))
+        mac.tamper = nil
+        let again = try await send(request(), first)
+        XCTAssertEqual(again, "sealed:private words")
+    }
+
+    func testRequiringEncryptionRefusesABuild12Mac() async {
+        let old = FakeMac(token: token, sealing: false, now: at)
+        await assertRefused(request(), transport(old, requireEncryption: true), YapPhoneSyncE2EETransport.noLongerSealed)
+        XCTAssertEqual(old.requests.map(\.path), [E2EE.helloPath])
+        XCTAssertEqual(old.acted, [])
+    }
+
+    func testAForgedHintDoesNotLockOutABuild12Mac() async throws {
+        let old = FakeMac(token: token, sealing: false, now: at)
+        old.tamper = { _, answer in
+            var answer = answer
+            answer.headers["x-yap-e2ee"] = "2"
+            return answer
+        }
+        let transport = transport(old)
+        _ = try await transport.send(YapHTTPRequest(method: "GET", path: "/v1/ping"), to: mac, timeout: 5)
+        let answer = try await send(request(), transport)
+        XCTAssertEqual(answer, "plain:private words")
+    }
+
+    func testALostPinHealsAndTheRequestIsDoneOnce() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let first = transport(mac)
+        _ = try await first.send(YapHTTPRequest(method: "GET", path: "/v1/ping"), to: self.mac, timeout: 5)
+        _ = try await send(request(), first)
+        let answer = try await send(request("/v1/paste"), transport(mac))
+        XCTAssertEqual(answer, "sealed:private words")
+        XCTAssertEqual(mac.acted, ["/v1/sync", "/v1/paste"])
+    }
+
+    func testARestartedMacAndAClockHoursOffAreCaughtUpWithOnce() async throws {
+        for ahead: Int64 in [-7_200_000, 7_200_000] {
+            let mac = FakeMac(token: token, sealing: true, now: at, ahead: ahead)
+            let transport = transport(mac, requireEncryption: true)
+            _ = try await send(request("/v1/one"), transport)
+            mac.restart()
+            _ = try await send(request("/v1/two"), transport)
+            XCTAssertEqual(mac.acted, ["/v1/one", "/v1/two"])
+            XCTAssertEqual(mac.requests.map(\.path), [E2EE.helloPath, "/v1/one", "/v1/two", "/v1/two"])
+        }
+    }
+
+    func testAnAnswerToAnotherRequestIsRefused() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let transport = transport(mac, requireEncryption: true)
+        let kept = NSMutableArray()
+        mac.tamper = { request, answer in
+            guard request.path != E2EE.helloPath else { return answer }
+            kept.add(answer.body)
+            return YapHTTPResponse(status: 200, body: kept[0] as! Data)
+        }
+        _ = try await send(request(), transport)
+        await assertRefused(request(), transport, .badResponse)
+    }
+
+    func testAHelloNobodyAnswersCountsAsNothingSent() async {
+        struct Silent: YapSyncTransport {
+            func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+                throw YapPeerSyncError.timedOut
+            }
+        }
+        let transport = YapPhoneSyncE2EETransport(base: Silent(), pins: YapInMemoryTokenStore(), requireEncryption: true)
+        await assertRefused(request(), transport, .unreachable("No answer in time."))
+    }
+
+    func testManyRequestsAtOnceAreEachDoneOnce() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let transport = transport(mac)
+        _ = try await transport.send(YapHTTPRequest(method: "GET", path: "/v1/ping"), to: self.mac, timeout: 5)
+        try await withThrowingTaskGroup(of: String.self) { group in
+            for index in 0..<40 {
+                group.addTask { try await self.send(self.request("/v1/\(index)", body: "\(index)"), transport) }
+            }
+            for try await answer in group { XCTAssertTrue(answer.hasPrefix("sealed:")) }
+        }
+        XCTAssertEqual(Set(mac.acted).count, 40)
+        XCTAssertEqual(mac.acted.count, 40)
+    }
+}

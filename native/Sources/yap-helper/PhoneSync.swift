@@ -822,10 +822,14 @@ final class PhoneSyncPairing: @unchecked Sendable {
 struct PhoneSyncDevice: Codable, Equatable, Identifiable, Sendable {
     var deviceId: String
     var deviceName: String
-    /// SHA-256 of the bearer token. The token itself is only ever held by the iPhone.
+    /// SHA-256 of the bearer token. The token itself is only ever held by the iPhone. What
+    /// iPhone Sync is sealed with comes from this, so it is as secret as the token: never logged.
     var tokenHash: String
     var pairedAt: Double
     var lastSyncedAt: Double?
+    /// The version of sealed sync this iPhone has used. From then on its token alone, sent in
+    /// the clear, gets nobody in. Nil for one that never has: Build 12 and before.
+    var e2eeVersion: Int?
 
     var id: String { deviceId }
 }
@@ -902,6 +906,19 @@ final class PhoneSyncDeviceStore: @unchecked Sendable {
         all[index].lastSyncedAt = date.timeIntervalSince1970
         if let deviceName, !deviceName.isEmpty { all[index].deviceName = deviceName }
         saveLocked(all)
+    }
+
+    /// This iPhone seals what it sends now. There is no way back but pairing again.
+    func markEncrypted(deviceId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var all = loadLocked()
+        guard let index = all.firstIndex(where: { PhoneSyncText.sameID($0.deviceId, deviceId) }),
+              all[index].e2eeVersion == nil
+        else { return }
+        all[index].e2eeVersion = Int(PhoneSyncE2EE.version)
+        saveLocked(all)
+        Log.info("phone sync: a paired iPhone now seals what it sends")
     }
 
     private func loadLocked() -> [PhoneSyncDevice] {
@@ -1601,6 +1618,9 @@ struct PhoneSyncHTTPRequest: Equatable, Sendable {
     var body = Data()
     /// What followed `?` in the request target, as it was sent. Nil when there was none.
     var query: String?
+    /// The paired iPhone whose key opened this request. Set by `respondSealed` once it has, and
+    /// by nothing that reads a socket.
+    var openedFor: PhoneSyncDevice?
 }
 
 struct PhoneSyncHTTPResponse: Equatable, Sendable {
@@ -1888,6 +1908,7 @@ struct PhoneSyncHTTPAccumulator {
             // whoever `bodyLimit` knows as a paired iPhone, and 2 MB for everything else.
             let limit = admitted
                 ? PhoneSyncMedia.bodyLimit(forPath: path, method: method, authorized: true)
+                    + PhoneSyncEngine.sealedAllowance(for: request)
                 : bodyLimit?(request) ?? PhoneSyncProtocol.maxBodyBytes
             // Only a caller `refusal` let through gets this far, so only it is told about size.
             guard length <= limit else { return .tooLarge(request, limit: limit) }
@@ -1945,6 +1966,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// A paired iPhone's resource samples were just kept, so Settings → Resources can
         /// show them.
         var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
+        /// Take nothing in the clear from any paired iPhone, not even one that has never sealed
+        /// anything. Off, since Build 12 cannot.
+        var requireEncryption = false
     }
 
     let pairing: PhoneSyncPairing
@@ -1969,6 +1993,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let computeJobs = PhoneSyncComputeJobs()
     /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
     let streams: PhoneSyncStreamStore
+    /// Which sealed requests have been taken already. See `PhoneSyncE2EEEngine.swift`.
+    let sealedWindow = PhoneSyncE2EE.ReplayWindow()
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
     init(
@@ -1995,6 +2021,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         // Yap on iPhone never sends `Origin`; a web page does. That keeps a page open in some
         // browser on this network from guessing codes or probing the server.
         guard request.headers["origin"] == nil else { return .error(403, "Forbidden") }
+        // Opened, answered by this same function, and the answer sealed.
+        if Self.isSealed(request) { return await respondSealed(to: request, connection: connection) }
         switch request.path {
         case "/v1/ping":
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
@@ -2119,11 +2147,19 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// have this Mac hold megabytes for it. Any thread.
     func mediaAdmission(of request: PhoneSyncHTTPRequest) -> PhoneSyncHTTPAccumulator.Refusal? {
         guard request.headers["origin"] == nil else { return .init(status: 403, message: "Forbidden") }
-        guard authenticate(request) != nil else { return .init(status: 401, message: "Unauthorized") }
+        guard authenticateHead(request) != nil else { return .init(status: 401, message: "Unauthorized") }
         return nil
     }
 
+    /// The paired iPhone a whole request is from: the one whose key opened it, or the one whose
+    /// token it carries, unless that iPhone seals what it sends.
     func authenticate(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
+        if let device = request.openedFor { return device }
+        guard !host.requireEncryption, let device = bearerDevice(request), device.e2eeVersion == nil else { return nil }
+        return device
+    }
+
+    private func bearerDevice(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
         guard let header = request.headers["authorization"] else { return nil }
         let parts = header.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else { return nil }
@@ -2394,6 +2430,11 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// else can make this Mac hold either. A piece of a stream gets no more than anything else
     /// (2 MB), whoever sends it. Called on the server's queue, before any of the body is read.
     func bodyLimit(for head: PhoneSyncHTTPRequest) -> Int {
+        contentsLimit(for: head) + Self.sealedAllowance(for: head)
+    }
+
+    /// The same for what is inside a sealed request, once it is open.
+    func contentsLimit(for head: PhoneSyncHTTPRequest) -> Int {
         let larger: Int
         switch head.path {
         case PhoneSyncComputeRoute.transcribe: larger = PhoneSyncProtocol.maxComputeBodyBytes
@@ -2405,7 +2446,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         default: return PhoneSyncProtocol.maxBodyBytes
         }
-        guard head.method == "POST", head.headers["origin"] == nil, authenticate(head) != nil
+        guard head.method == "POST", head.headers["origin"] == nil, authenticateHead(head) != nil
         else { return PhoneSyncProtocol.maxBodyBytes }
         return larger
     }
@@ -2417,14 +2458,14 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// again, however much it said it would send.
     func refusalBeforeBody(for head: PhoneSyncHTTPRequest) -> PhoneSyncHTTPResponse? {
         guard head.headers["origin"] == nil else { return .error(403, "Forbidden") }
-        guard Self.needsPairedDevice(head.path), authenticate(head) == nil else { return nil }
+        guard Self.needsPairedDevice(head.path) || Self.isSealed(head), authenticateHead(head) == nil else { return nil }
         return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
     }
 
-    /// Whether these headers are a paired iPhone's own: its token, and no web page's `Origin`.
+    /// Whether these headers are a paired iPhone's own: its token or key, and no web page's `Origin`.
     /// What the server asks before it reads on from a caller it has refused. Any thread.
     func isPairedCaller(_ head: PhoneSyncHTTPRequest) -> Bool {
-        head.headers["origin"] == nil && authenticate(head) != nil
+        head.headers["origin"] == nil && authenticateHead(head) != nil
     }
 
     /// The endpoints `respond` answers only for a paired iPhone.

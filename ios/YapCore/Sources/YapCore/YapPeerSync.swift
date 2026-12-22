@@ -18,6 +18,9 @@ import Security
 //   GET  /v1/artwork/<id>  `Authorization: Bearer <token>`, `If-None-Match` → image bytes or 304
 //   /v1/compute/…   Paired Mac Compute; see `YapComputeModels.swift`
 //
+// Every `Authorization: Bearer` request goes sealed to a Mac that can open it, and never carries
+// the token there: see `PhoneSync/YapPhoneSyncE2EETransport.swift`.
+//
 // All timestamps on the wire are seconds since 1970 as doubles. Merging is idempotent:
 // dictations and ambient turns are unioned by id; vocabulary, snippets and learned
 // corrections are last-write-wins by `updatedAt`, with `deleted` tombstones.
@@ -1477,7 +1480,7 @@ public final class YapPeerSyncClient: Sendable {
 
     #if canImport(Network)
     public convenience init(timeout: TimeInterval = 8) {
-        self.init(transport: YapNetworkTransport(), timeout: timeout)
+        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout)
     }
     #endif
 

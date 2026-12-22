@@ -21,6 +21,7 @@ For Electron apps (Slack, VS Code, Discord…), Yap asks the app to build its ac
 | `~/Library/Application Support/yap/history.jsonl` | Transcripts, unless `history` is off (permissions `0600`) |
 | `~/Library/Application Support/yap/dictation-audio/` | The audio of each dictation in the history, as plain (unencrypted) AAC, unless `history` is off, Ambient is on Privacy Mute, or Ambient is encrypted with Touch ID. A clip is deleted after 24 hours, when its history entry is deleted, or when the history is cleared; the oldest go early if the folder passes 250 MB (folder `0700`, files `0600` from the moment they are created). Yap never follows a symbolic link in place of this folder or of a clip |
 | `~/Library/Application Support/yap/learned.json` | Candidate spelling corrections from edit learning, unless `learnFromEdits` is off (permissions `0600`) |
+| `~/Library/Application Support/yap/phone-sync-devices.json` | Paired iPhones, with a SHA-256 of each one's token (permissions `0600`). iPhone Sync is encrypted with keys derived from that hash, so treat this file as a secret |
 | `~/Library/Logs/yap/yap.log` | Timings and events, without transcript text unless `debug` is enabled (rotated at 5 MB, permissions `0600`) |
 | `~/Library/Application Support/FluidAudio/Models/` | Downloaded speech models, including the small model used for screen context |
 
@@ -31,6 +32,14 @@ Yap makes two optional, transparent network requests:
 - **Release update checks** against GitHub Releases (`checkForUpdates`, enabled by default; turn off in Settings or with `yap config set checkForUpdates false`). Updates are verified by SHA-256 and pinned Apple-notarized Developer ID code signature before installation.
 
 There is no telemetry, analytics, or cloud transcription. Your audio and transcripts never leave your Mac.
+
+## iPhone Sync
+
+Between a Mac and an iPhone that both support it, everything a paired iPhone sends and is told is encrypted and authenticated (ChaCha20-Poly1305, with keys derived from the pairing's token by HKDF-SHA256), each request is accepted once, and the token itself is no longer sent. Once a pairing has been encrypted, both sides refuse to go back to plain HTTP. What it does not cover:
+
+- Pairing itself is plain HTTP, and so is all of iPhone Sync with an iPhone or Mac on an older version. Someone recording the network then sees the token, and with it can read what is encrypted later. After updating both sides, pair again on a network you trust to get a token nobody has seen.
+- Which endpoint is asked for, when, and how large it is stay visible.
+- There is no forward secrecy: someone who later gets hold of the token, or of `phone-sync-devices.json`, can read traffic recorded before.
 
 ## Reporting a vulnerability
 

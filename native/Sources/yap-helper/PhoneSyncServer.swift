@@ -619,6 +619,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         guard !session.closed else { return }
         session.answering = true
         let lingering = refused == .drain
+        // Said with every answer, a refusal included. Build 12 does not look at it.
+        var response = response
+        response.headers[PhoneSyncE2EE.advertisementHeader] = String(PhoneSyncE2EE.version)
         if refused != nil {
             // Drained or not, a refused caller has its place no longer than this.
             setDeadline(session, after: Self.lingerTimeout) { [weak self, weak session] in
