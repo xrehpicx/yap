@@ -533,6 +533,7 @@ struct VibeInsightsView: View {
                     .filter { !$0.isEmpty }
             )
             var report = VibeAnalytics.buildReport(history: Array(entries.prefix(1000)), meetings: docs, youAliases: selfAliases)
+            report.sendLatency = DictationSendLatencyStore().summary()
             if entries.count > 1000 { report.trends.truncatedThrough = entries.last?.date }
             let built = report
             if Task.isCancelled { return }

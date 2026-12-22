@@ -10,6 +10,10 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     /// The field's `keyboardAppearance`. `.dark` and `.light` override the app's scheme.
     public var appearance: YapKeyboardAppearanceMode
     public var traits: YapTextFieldTraits
+    /// Whether the field itself said what `traits` holds of whatever could make it a private
+    /// one: secure entry, the keyboard and the content type. When it left one of them out,
+    /// or was never asked, the value in `traits` is a plain field's and proves nothing.
+    public private(set) var hasTraits = false
     /// `needsInputModeSwitchKey`: the deck carries a Globe key of its own.
     public var showsGlobe: Bool
     public var showsMic: Bool
@@ -33,7 +37,7 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     /// Reads a field's traits. Works for a `UITextDocumentProxy` and for any text view.
     ///
     /// Every trait is optional on the protocol: one the host leaves out gets the value a
-    /// plain text field would have.
+    /// plain text field would have, and `hasTraits` says whether that hides a private one.
     @MainActor
     public init(inputTraits: any UITextInputTraits, needsInputModeSwitchKey: Bool, showsMic: Bool = true) {
         let keyboardRawValue = (inputTraits.keyboardType ?? .default).rawValue
@@ -63,6 +67,10 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
             showsGlobe: needsInputModeSwitchKey,
             showsMic: showsMic
         )
+        // The outer optional of the content type: a field that has none still answers.
+        hasTraits = inputTraits.isSecureTextEntry != nil
+            && inputTraits.keyboardType != nil
+            && inputTraits.textContentType != nil
     }
 }
 

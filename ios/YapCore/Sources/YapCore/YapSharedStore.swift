@@ -323,6 +323,41 @@ public final class YapSharedStore: @unchecked Sendable {
         return settings
     }
 
+    /// Whether the saved settings say, in so many words, that Privacy Lock is off.
+    ///
+    /// `loadSettings()` answers with the defaults when nothing can be read, and those have the
+    /// lock off. For what must not be written down while it is on, that is not good enough:
+    /// here every copy there is has to be readable and has to say so, and one has to exist. One
+    /// that has the same key twice does not count as saying anything.
+    public func isPrivacyLockConfirmedOff() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        // The two are the same bytes unless one of them could not be written: read once then.
+        var copies: Set<Data> = []
+        let url = fileURL(for: .settings)
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard let data = try? Data(contentsOf: url) else { return false }
+            copies.insert(data)
+        } else if errno != ENOENT {
+            return false
+        }
+        if let mirrored = defaults.object(forKey: Key.settings.rawValue) {
+            guard let data = mirrored as? Data else { return false }
+            copies.insert(data)
+        }
+        return !copies.isEmpty && copies.allSatisfy { data in
+            YapStrictJSON.hasOneReading(data)
+                && (try? decoder.decode(YapSettings.self, from: data)) != nil
+                && (try? decoder.decode(SavedPrivacyLock.self, from: data))?.privacyLockEnabled == false
+        }
+    }
+
+    /// `YapSettings` takes a lock that is not in the file for one that is off. This does not.
+    private struct SavedPrivacyLock: Decodable {
+        let privacyLockEnabled: Bool
+    }
+
     public func saveSettings(_ settings: YapSettings) {
         save(settings, for: .settings)
         notifier?.post(.storeUpdated)
