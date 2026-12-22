@@ -465,6 +465,36 @@ final class PhoneSyncE2EETests: XCTestCase {
         XCTAssertEqual(refused.frame.status, 413)
     }
 
+    func testAMeetingTitleIsAskedForAndAnsweredSealed() async throws {
+        var config = Config()
+        config.phoneSyncComputeEnabled = true
+        let clock = Clock()
+        var host = PhoneSyncEngine.Host(readConfig: { [config] in config }, applyConfig: { _ in })
+        host.historyURL = tmp.appendingPathComponent("history.jsonl")
+        host.now = { clock.now }
+        host.compute.meetingTitle = { _ in PhoneSyncMeetingTitleOutput(title: "Bleed Gate Crash Fix") }
+        let engine = PhoneSyncEngine(
+            host: host, devices: PhoneSyncDeviceStore(url: devicesURL), stateURL: tmp.appendingPathComponent("state.json"),
+            diagnosticLog: PhoneSyncDiagnosticLog(url: logURL),
+            telemetry: PhoneResourceTelemetryStore(root: tmp.appendingPathComponent("telemetry")))
+        let rig = Rig(
+            engine: engine, clock: clock, token: try engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
+        let path = PhoneSyncComputeRoute.meetingTitle
+
+        let request = try sealed(rig, path, body: Data(#"{"transcript":"You: Fix the crash in the bleed gate"}"#.utf8))
+        let raw = await engine.respond(to: request.request, connection: connection)
+        XCTAssertNil(raw.body.range(of: Data("Bleed".utf8)), "nobody on the network can read it")
+        let titled = try E2EE.open(
+            E2EE.envelope(inAnswer: raw.body), direction: .toPhone, context: request.context, keys: rig.keys)
+        XCTAssertEqual(titled.frame.status, 200)
+        XCTAssertEqual(
+            try JSONDecoder().decode(PhoneSyncMeetingTitleResponse.self, from: titled.frame.body).title, "Bleed Gate Crash Fix")
+
+        let over = try await answer(
+            rig, try sealed(rig, path, body: Data(count: PhoneSyncProtocol.maxMeetingTitleBodyBytes + 1)))
+        XCTAssertEqual(over.frame.status, 413)
+    }
+
     // MARK: - Build 12
 
     func testABuild12IPhoneIsServedUntilItIsUpgradedAndNeverAfter() async throws {
