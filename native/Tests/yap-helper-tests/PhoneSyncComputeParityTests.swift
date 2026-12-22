@@ -579,7 +579,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
     func testImagePromptsAlwaysGoThroughTheSanitizer() async throws {
         for prompt in [
             "a woman smiling", "portrait of my friend Priya", "1girl", "old_man", "WomanWalking",
-            "wo\u{200B}man", "ｗｏｍａｎ", "a crowd of people in a street", "a red bicycle",
+            "wo\u{200B}man", "ｗｏｍａｎ", "wo-man", "a w.o.m.a.n", "a crowd of people in a street", "a red bicycle",
         ] {
             for style in PhoneSyncImageStyle.allCases {
                 let jobs = Box([PhoneSyncImageJob]())
@@ -593,6 +593,59 @@ final class PhoneSyncComputeParityTests: XCTestCase {
                     drawn.range(of: #"(?i)\b(woman|girl|friend|portrait|crowd)|(?<!sculp)\bman\b"#, options: .regularExpression),
                     "\(prompt) → \(drawn)")
             }
+        }
+    }
+
+    /// A picture of a person says so without a word for the sanitizer to find.
+    func testNoPictographReachesTheRenderer() async {
+        let jobs = Box([PhoneSyncImageJob]())
+        let handler = painter(jobs: jobs)
+        for pictograph in [
+            "👩‍💻", "🧑‍🚀", "🧑‍🎨", "👨‍👩‍👧‍👦", "👩🏽‍❤️‍💋‍👨🏿", "🏃🏻‍♀️‍➡️", "👤", "👥", "🗣️", "🫂", "👶", "🧜‍♀️", "🥷", "🕺",
+            "🙂", "☺", "☺️", "☹︎", "☻", "🤖", "🤝", "👋", "👋🏿", "✌️", "☝", "✍️", "🫱🏻‍🫲🏿", "💪", "👁️", "👄", "🦶", "🏽",
+            "♀", "⚕", "⛹️", "🚶", "🚹", "🚺", "🚻", "🯅", "🛀", "🇬🇧", "🚲", "\u{F8FF}", "(◕‿◕)", "( ͡° ͜ʖ ͡°)", "¯\\_(ツ)_/¯", "𓀀", "웃",
+            // A person joined with something other than a joiner, and one from a later Unicode.
+            "👩\u{200B}💻", "👩\u{FE0F}\u{200D}", "\u{1FAF9}", "\u{1FBFF}",
+        ] {
+            for prompt in ["a \(pictograph)", "\(pictograph) \(Self.canary)", "a red\(pictograph)bicycle"] {
+                let response = await handler.respond(
+                    to: post(PhoneSyncParityRoute.image, ["prompt": prompt]), device: device)
+                XCTAssertEqual(response.status, 400, prompt)
+                XCTAssertTrue(
+                    ["unsupported_symbols", "unsupported_language"].contains(code(response) ?? ""),
+                    "\(prompt) → \(code(response) ?? "")")
+                XCTAssertFalse(String(decoding: response.body, as: UTF8.self).contains(Self.canary))
+            }
+            let alone = await handler.respond(
+                to: post(PhoneSyncParityRoute.image, ["prompt": pictograph]), device: device)
+            XCTAssertEqual(alone.status, 400, pictograph)
+        }
+        XCTAssertTrue(jobs.now.isEmpty)
+    }
+
+    func testFacesTypedWithPunctuationAreTakenOut() throws {
+        for face in [":)", ":-)", ";-)", "=)", "(^_^)", "(>_<)", #"\o/"#, "<(o_o)>", "@>--", "{:|}"] {
+            let drawn = try PhoneSyncComputeImageHandler.prompt("a vase \(face)", style: .sticker)
+            XCTAssertNil(drawn.range(of: #"[^A-Za-z0-9 ,.'&%-]"#, options: .regularExpression), "\(face) → \(drawn)")
+        }
+    }
+
+    func testScenesWithoutPeopleAreDrawnAsWritten() async throws {
+        for (prompt, words) in [
+            ("a red bicycle", "a red bicycle"),
+            ("misty pine forest at dawn, 35mm film", "misty pine forest at dawn, 35 mm film"),
+            ("a café table — crème brûlée & espresso", "a cafe table - creme brulee & espresso"),
+            ("the fox’s den… at “blue hour”", "the fox's den... at blue hour"),
+            ("a lighthouse (at night); 45° angle", "a lighthouse at night 45 degrees angle"),
+            ("black-and-white mountains\nover a still lake", "black-and-white mountains over a still lake"),
+        ] {
+            let jobs = Box([PhoneSyncImageJob]())
+            let response = await painter(jobs: jobs).respond(
+                to: post(PhoneSyncParityRoute.image, ["prompt": prompt]), device: device)
+            XCTAssertEqual(response.status, 200, prompt)
+            let drawn = try XCTUnwrap(jobs.now.first?.prompt)
+            XCTAssertTrue(drawn.hasPrefix(words), "\(prompt) → \(drawn)")
+            XCTAssertTrue(drawn.hasSuffix(Flux2PromptSanitizer.nonHumanSuffix), prompt)
         }
     }
 

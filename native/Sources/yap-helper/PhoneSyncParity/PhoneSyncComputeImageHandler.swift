@@ -136,28 +136,63 @@ struct PhoneSyncComputeImageHandler: Sendable {
         let plain = try plainWords(text)
         let sanitized = Flux2PromptSanitizer.sanitize("\(plain), \(style.direction)")
         // It replaces what it finds, so nothing should be left. If something is, nothing is drawn.
-        guard !Flux2PromptSanitizer.containsHumanReference(sanitized) else {
+        guard !Flux2PromptSanitizer.containsHumanReference(sanitized),
+              sanitized.unicodeScalars.allSatisfy(\.isASCII)
+        else {
             throw PhoneSyncParityError.invalid("Yap does not draw people", code: "prompt_rejected")
         }
         return sanitized
     }
 
-    /// The prompt as words the sanitizer can recognize. It looks for whole English words, so
-    /// `1girl`, `old_man`, a word with an invisible character in it and one spelled with
-    /// lookalike letters would all pass it by.
+    /// The prompt as words the sanitizer can recognize, and nothing else. It looks for whole
+    /// English words, so `1girl`, `old_man`, a word with an invisible character in it, one spelled
+    /// with lookalike letters and a picture of a person (👩‍💻, 👋, ☺) would all pass it by.
+    ///
+    /// What may stay is listed, not what may not: every Unicode version brings new people.
     static func plainWords(_ text: String) throws -> String {
-        let scalars = text.precomposedStringWithCompatibilityMapping.unicodeScalars.filter {
-            $0.properties.generalCategory != .format
+        var spelled = ""
+        for scalar in text.precomposedStringWithCompatibilityMapping.unicodeScalars {
+            let properties = scalar.properties
+            if scalar.isASCII || properties.isAlphabetic {
+                spelled.unicodeScalars.append(scalar)
+            } else if let words = typography[scalar] {
+                spelled += words
+            } else {
+                switch properties.generalCategory {
+                case .format: continue
+                // Accents, which the folding below takes off.
+                case .nonspacingMark, .spacingMark, .enclosingMark: spelled.unicodeScalars.append(scalar)
+                case .dashPunctuation: spelled += "-"
+                case .connectorPunctuation, .openPunctuation, .closePunctuation, .initialPunctuation,
+                     .finalPunctuation, .otherPunctuation, .spaceSeparator, .lineSeparator, .paragraphSeparator:
+                    spelled += " "
+                default:
+                    throw PhoneSyncParityError.invalid(
+                        "Describe the picture in words, without emoji or symbols", code: "unsupported_symbols")
+                }
+            }
         }
-        var plain = String(String.UnicodeScalarView(scalars)).folding(options: .diacriticInsensitive, locale: nil)
-        guard plain.unicodeScalars.allSatisfy({ !$0.properties.isAlphabetic || $0.isASCII }) else {
+        var plain = spelled.folding(options: .diacriticInsensitive, locale: nil)
+        guard plain.unicodeScalars.allSatisfy(\.isASCII) else {
             throw PhoneSyncParityError.invalid("Describe the picture in English", code: "unsupported_language")
         }
-        for boundary in [#"[_\p{Cc}]+"#, #"(?<=[A-Za-z])(?=\d)"#, #"(?<=\d)(?=[A-Za-z])"#, #"(?<=[a-z])(?=[A-Z])"#] {
+        // "wo-man" and "w.o.m.a.n" are put back together for the sanitizer to find.
+        plain = plain.split(whereSeparator: \.isWhitespace).map { word in
+            let letters = String(word.filter(\.isLetter))
+            return Flux2PromptSanitizer.containsHumanReference(letters) ? letters : String(word)
+        }.joined(separator: " ")
+        // The first takes the faces and figures typed with punctuation: `:-)`, `(^_^)`, `\o/`.
+        for boundary in [#"[^A-Za-z0-9 ,.'&%-]+"#, #"(?<=[A-Za-z])(?=\d)"#, #"(?<=\d)(?=[A-Za-z])"#, #"(?<=[a-z])(?=[A-Z])"#] {
             plain = plain.replacingOccurrences(of: boundary, with: " ", options: .regularExpression)
         }
         return plain
     }
+
+    /// The symbols an ordinary description has in it, as an iPhone's keyboard types them.
+    private static let typography: [Unicode.Scalar: String] = [
+        "\u{2018}": "'", "\u{2019}": "'", "\u{2032}": "'", "\u{2212}": "-", "\u{2044}": " ",
+        "\u{D7}": " x ", "\u{B0}": " degrees ",
+    ]
 
     /// The size a PNG's header gives, nil when it is not a PNG of a size to send.
     static func size(ofPNG data: Data) -> (width: Int, height: Int)? {
