@@ -188,3 +188,131 @@ final class SpeechRewriterEngineTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
     }
 }
+
+/// Starting the engine for work that may never come. The "engine" is a shell script that stays up
+/// and never says it is ready, so nothing here loads a model or reaches the network.
+final class EnginePrewarmTests: XCTestCase {
+    private final class World: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _cached = true
+        private var _model = LocalLLMModelChoice.gemma4_e2b
+        private var _downloads = 0
+        private var _wanted = true
+        let directory: URL
+        var launches: URL { directory.appendingPathComponent("launches") }
+
+        init() throws {
+            directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("yap-prewarm-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let script = "#!/bin/sh\necho \"$2\" >> \"\(launches.path)\"\nexec sleep 20\n"
+            try script.write(to: binary, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        }
+
+        var binary: URL { directory.appendingPathComponent("engine") }
+        var cached: Bool { get { lock.withLock { _cached } } set { lock.withLock { _cached = newValue } } }
+        var model: LocalLLMModelChoice { get { lock.withLock { _model } } set { lock.withLock { _model = newValue } } }
+        var wanted: Bool { get { lock.withLock { _wanted } } set { lock.withLock { _wanted = newValue } } }
+        var downloads: Int { lock.withLock { _downloads } }
+        var launched: Int {
+            ((try? String(contentsOf: launches, encoding: .utf8)) ?? "").split(separator: "\n").count
+        }
+
+        func engine() -> SpeechRewriter {
+            SpeechRewriter(setup: SpeechRewriter.Setup(
+                backend: { .mlx(model: self.model, binary: self.binary) },
+                isCached: { _ in self.cached },
+                downloadMLX: { _, _ in
+                    self.lock.withLock { self._downloads += 1 }
+                    return false
+                },
+                downloadGGUF: { _ in self.lock.withLock { self._downloads += 1 } }))
+        }
+    }
+
+    private func makeWorld() throws -> World {
+        let world = try World()
+        addTeardownBlock { try? FileManager.default.removeItem(at: world.directory) }
+        return world
+    }
+
+    func testAPrewarmNeverDownloadsWeightsThatAreNotThere() async throws {
+        let world = try makeWorld()
+        world.cached = false
+        let engine = world.engine()
+        let none = await engine.prewarm(while: { true })
+        XCTAssertNil(none)
+        let ready = await engine.ensureReady(maxWaitSeconds: 5, allowDownload: false)
+        XCTAssertFalse(ready)
+        XCTAssertEqual(world.downloads, 0)
+
+        // Somebody who may download still does.
+        let asked = await engine.ensureReady(maxWaitSeconds: 5)
+        XCTAssertFalse(asked)
+        XCTAssertEqual(world.downloads, 1)
+        XCTAssertEqual(world.launched, 0)
+    }
+
+    func testAPrewarmRefusesToDownloadWeightsThatVanishBeforeItStarts() async throws {
+        let world = try makeWorld()
+        let engine = world.engine()
+        // There when it is asked for, gone by the last look before the launch.
+        let task = await engine.prewarm(while: {
+            world.cached = false
+            return true
+        })
+        let started = await task?.value
+        XCTAssertEqual(started, false)
+        XCTAssertEqual(world.downloads, 0)
+        XCTAssertEqual(world.launched, 0)
+
+        // It was no failure, so the next one is not held back.
+        world.cached = true
+        world.wanted = false
+        let next = await engine.prewarm(while: { world.wanted })
+        XCTAssertNotNil(next)
+        _ = await next?.value
+    }
+
+    func testAPrewarmIsNotStartedForAnotherModelOrOnceItIsNotWanted() async throws {
+        let world = try makeWorld()
+        let engine = world.engine()
+        let switched = await engine.prewarm(while: {
+            world.model = .qwen35_08b
+            return true
+        })
+        let first = await switched?.value
+        XCTAssertEqual(first, false)
+        let dictating = await engine.prewarm(while: { false })
+        let second = await dictating?.value
+        XCTAssertEqual(second, false)
+        XCTAssertEqual(world.launched, 0)
+        XCTAssertEqual(world.downloads, 0)
+        let starting = await engine.isStarting
+        XCTAssertFalse(starting)
+    }
+
+    func testADictationCallsOffAPrewarmNobodyNeedsYet() async throws {
+        let world = try makeWorld()
+        let engine = world.engine()
+        let task = await engine.prewarm(while: { true })
+        XCTAssertNotNil(task)
+        await engine.cancelPrewarm()
+        let started = await task?.value
+        XCTAssertEqual(started, false)
+        var starting = await engine.isStarting
+        XCTAssertFalse(starting)
+
+        // A take that waits for the engine makes it more than a pre-warm: it is left to finish.
+        let needed = await engine.prewarm(while: { true })
+        XCTAssertNotNil(needed, "calling one off holds nothing back")
+        _ = await engine.ensureReady(maxWaitSeconds: 0.05, allowDownload: false)
+        await engine.cancelPrewarm()
+        starting = await engine.isStarting
+        XCTAssertTrue(starting)
+        XCTAssertEqual(world.downloads, 0)
+        await engine.shutdown()
+        _ = await needed?.value
+    }
+}

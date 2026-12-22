@@ -261,7 +261,8 @@ public enum YapDictationRewriter {
         response: String,
         formattingRaw: Bool = false
     ) -> Resolution {
-        let cleaned = stripDelimiters(response, original: request.input)
+        let cleaned = YapMacFormatter.keepingOpenEnd(
+            stripDelimiters(response, original: request.input), of: request.input)
         let hints = request.hints.map { (heard: $0.heard, intended: $0.intended) }
         switch validate(input: request.input, output: cleaned, formattingRaw: formattingRaw, hints: hints) {
         case .accept:
@@ -336,7 +337,11 @@ public enum YapDictationRewriter {
         pattern:
             #"`[^`]+`|[A-Za-z0-9_-]+\.[a-z]{2,6}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b|(?<!\w)/[a-zA-Z0-9_-]+|\b[A-Z]{2,}-\d+\b"#
     )
-    private static let wordRegex = try! NSRegularExpression(pattern: #"[a-z0-9']+"#)
+    /// Letters and digits of any script, with the apostrophes between them: "don't" is one word,
+    /// and an apostrophe by itself is none.
+    private static let wordRegex = try! NSRegularExpression(
+        pattern: #"[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:'[\p{L}\p{M}\p{N}]+)*"#)
+    private static let curlyApostrophes = try! NSRegularExpression(pattern: "[’‘ʼ]")
     private static let repairTokenRegex = try! NSRegularExpression(pattern: #"\d+(?:[.,:/-]\d+)*|[a-z0-9']+"#)
 
     private static let spokenNumberToDigit: [String: String] = [
@@ -878,7 +883,9 @@ public enum YapDictationRewriter {
     }
 
     private static func extractWords(_ text: String) -> [String] {
-        matches(of: wordRegex, in: text.lowercased())
+        let straight = curlyApostrophes.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "'")
+        return matches(of: wordRegex, in: straight.lowercased())
     }
 
     private static func matches(of regex: NSRegularExpression, in text: String) -> [String] {

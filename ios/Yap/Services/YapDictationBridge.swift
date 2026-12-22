@@ -231,6 +231,7 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var finishCountdown: Int? = nil
     /// Pause was pressed on the meeting recording.
     @Published private(set) var isMeetingPaused: Bool = false
+    private let meetingStem = YapMeetingStem()
     /// The meeting that was just stopped, while its speakers are gone over once more: its
     /// page says "Identifying speakers…" until this is `nil` again.
     @Published private(set) var identifyingSpeakersMeetingID: UUID? = nil
@@ -282,6 +283,13 @@ final class YapAppModel: ObservableObject {
         var onSandboxResult: ((String) -> Void)?
         /// Shown in the Dynamic Island instead of in Yap.
         var isIsland: Bool = false
+        /// When the microphone closed; `nil` while it is recording.
+        var endedAt: Date?
+
+        /// `text` as it is typed, copied or sent. History keeps it as it was said.
+        func textForDelivery(_ text: String) -> String {
+            YapRelativeDateResolver.textForDelivery(text, startedAt: startedAt, endedAt: endedAt)
+        }
     }
 
     /// A dictation whose words are in and are being cleaned up.
@@ -420,6 +428,7 @@ final class YapAppModel: ObservableObject {
             privacyLockEnabled: loadedSettings.privacyLockEnabled
         )
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
+        speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -438,6 +447,14 @@ final class YapAppModel: ObservableObject {
         }
         speechService.onEngineLost = { [weak self] in
             self?.bridgeDidCool()
+        }
+        // A squeeze of an AirPods stem is a meeting's Pause button. A dictation during a
+        // paused meeting is heard all the same.
+        meetingStem.onPauseChange = { [weak self] paused in
+            self?.setMeetingPaused(paused)
+        }
+        speechService.onDictationHoldsMicrophone = { [weak self] holds in
+            self?.meetingStem.setDictating(holds)
         }
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
@@ -1126,7 +1143,8 @@ final class YapAppModel: ObservableObject {
         onSandboxResult: ((String) -> Void)? = nil,
         isIsland: Bool = false,
         autoStops: Bool = true,
-        startedAt: Date? = nil
+        startedAt: Date? = nil,
+        touchDownUptime: TimeInterval? = nil
     ) {
         if isDictating {
             // The same keyboard request arriving twice (URL plus Darwin command) is one dictation.
@@ -1209,6 +1227,7 @@ final class YapAppModel: ObservableObject {
             // waveform, and is transcribed once when it is stopped. In Yap and in Yap
             // Keyboard the words still appear as they are spoken.
             livePartials: !isIsland,
+            touchDownUptime: touchDownUptime,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
                 self.islandCaptureStarted = true
@@ -1224,6 +1243,7 @@ final class YapAppModel: ObservableObject {
                 self?.islandDictationIsFinishing()
             },
             onCaptureStopped: { [weak self] in
+                self?.context?.endedAt = Date()
                 self?.playDictationStopSound()
             },
             onCountdown: { [weak self] seconds in
@@ -1450,13 +1470,18 @@ final class YapAppModel: ObservableObject {
             processedBy: processedBy ?? YapProcessedBy.onDevice(engine: usedEngine)
         )
         store.appendDictation(item)
+        // "Tomorrow" is another day by now if midnight came in between. Only where the text
+        // goes: what was stored just now is what was said.
+        let delivered = context.textForDelivery(formatted)
+        var outgoing = item
+        outgoing.formattedText = delivered
         history = store.loadHistory()
         YapWidgetReloader.shared.note(.dictationsChanged)
 
         if let requestId = context.requestId, keyboardIsWaiting {
             keyboardSession = YapKeyboardSessionState(
                 status: .completed,
-                finalText: formatted,
+                finalText: delivered,
                 finalTextId: item.id,
                 engineLabel: usedEngine.shortName,
                 requestId: requestId
@@ -1468,26 +1493,26 @@ final class YapAppModel: ObservableObject {
         switch context.source {
         case .actionButton where context.isIsland:
             // The clipboard and history always get the text; the Mac is extra.
-            copyAutomatically(formatted)
-            deliverIslandDictation(item, startedAt: context.startedAt)
+            copyAutomatically(delivered)
+            deliverIslandDictation(outgoing, startedAt: context.startedAt)
             sync.requestAutoSync()
             return
         case .actionButton:
-            copyAutomatically(formatted)
-            quickDictate = .copied(formatted)
-            deliverToMac(item)
+            copyAutomatically(delivered)
+            quickDictate = .copied(delivered)
+            deliverToMac(outgoing)
         case .app where settings.autoCopyDictations:
-            copyAutomatically(formatted)
+            copyAutomatically(delivered)
         default:
             break
         }
 
         if context.isSandbox {
-            sandboxLastResult = formatted
+            sandboxLastResult = delivered
             if settings.autoCopyDictations {
-                copyAutomatically(formatted)
+                copyAutomatically(delivered)
             }
-            context.onSandboxResult?(formatted)
+            context.onSandboxResult?(delivered)
         }
 
         YapHaptics.success()
@@ -1911,9 +1936,10 @@ final class YapAppModel: ObservableObject {
             source: polishing.context.source
         ))
         history = store.loadHistory()
-        copyAutomatically(text)
+        let delivered = polishing.context.textForDelivery(text)
+        copyAutomatically(delivered)
         sync.requestAutoSync()
-        return text
+        return delivered
     }
 
     /// An Action Button dictation has been stopped and its text is still on its way.
@@ -2488,6 +2514,7 @@ final class YapAppModel: ObservableObject {
             YapMeetingAudioRecorder.shared.begin(meeting: meeting.id)
         }
         speechService.setCaptureMeeting(meeting.id)
+        meetingStem.begin()
         // Its speakers are told apart from the first sentence on. The speaker model, if
         // this iPhone has it, is loaded now, off the main thread, so it is there before
         // that sentence ends.
@@ -2540,6 +2567,7 @@ final class YapAppModel: ObservableObject {
             // Ambient Listening underneath, if it is on, hears again.
             speechService.setAmbientCaptureHeld(false)
         }
+        meetingStem.end()
         activeMeeting = nil
         isMeetingPaused = false
         meetingClock = nil
@@ -2756,6 +2784,8 @@ final class YapAppModel: ObservableObject {
         noteTimelineGap(at: now)
         // Before the microphone is up this is remembered, and the capture begins paused.
         speechService.setAmbientCaptureHeld(paused)
+        // And AirPods say the same as the Pause button.
+        meetingStem.setPaused(paused)
         // Still being recorded, paused or not: the control is told again. So is Yap
         // Ambient: Ambient Listening underneath is held with the meeting, and still on.
         publishMeetingActivity(true)
@@ -3029,6 +3059,7 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.unloadAll()
         deleteTurns(turns.filter { $0.sessionId == uuid })
         YapMeetingAudioRecorder.shared.remove(meeting: uuid)
+        store.forgetPlaybackPlace(of: uuid)
         // And the cover composed for it, last and at once: by now nothing lists the
         // meeting, so no cover is asked for after this, and one asked for before it
         // (while the lines above were taking the meeting apart, or still being drawn)
@@ -3381,6 +3412,7 @@ final class YapAppModel: ObservableObject {
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
+        store.forgetPlaybackPlaces()
         turns = []
         bookmarks = []
         timelineGaps = []
@@ -4299,6 +4331,8 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
+        speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // A meeting being played stops here, whichever page it is on, and none plays until
         // the lock is off.
         YapMeetingPlaybackGate.shared.setLocked(effects.stopsMeetingPlayback)
@@ -4503,7 +4537,8 @@ final class YapAppModel: ObservableObject {
             startDictation(
                 source: .keyboard,
                 requestId: command.requestId ?? UUID(),
-                trigger: command.trigger ?? .tap
+                trigger: command.trigger ?? .tap,
+                touchDownUptime: command.touchDownUptime
             )
         case .stopDictation:
             if isDictating, command.requestId == nil || command.requestId == context?.requestId {

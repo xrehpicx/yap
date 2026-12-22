@@ -772,7 +772,7 @@ struct HomeNotetakerView: View {
                 store.pendingMeetingJump = nil
                 store.meetingMomentJump = MeetingMomentJump(
                     meetingId: pending.meetingId, timestampSeconds: pending.timestampSeconds,
-                    segmentId: pending.segmentId)
+                    segmentId: pending.segmentId, autoplay: pending.autoplay)
             }
             .onChange(of: store.selectedMeetingDocument?.endedAt) { _, _ in
                 guard !libraryOnly else { return }
@@ -1949,6 +1949,22 @@ struct HomeNotetakerView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(badgeTint.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
+                }
+
+                // In a room the participant bar has the Mute chip.
+                if store.isMeetingMicMuted && !store.collabRoom.isInLiveRoom {
+                    Button {
+                        store.onToggleCollabMute?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.slash.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Muted")
+                        }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+                    .help("Your microphone is muted. Call audio is still recorded. Click to unmute.")
+                    .accessibilityLabel("Unmute my mic")
                 }
 
                 Spacer(minLength: 4)
@@ -4999,10 +5015,17 @@ struct HomeNotetakerView: View {
 
     /// A moment's `[14:22]` was clicked: play from there, show the transcript and highlight the turn.
     private func handleMomentJump(_ jump: MeetingMomentJump?) {
-        guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId else { return }
+        guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId,
+              // Not one from before a meeting was picked up from another device.
+              jump.epoch == PlaybackHandoff.epoch
+        else { return }
         if !sideBySideNotesActive { detailPane = .transcript }
         if audioPlayer.isAvailable {
-            audioPlayer.play(from: jump.timestampSeconds)
+            if !jump.autoplay { store.pendingMeetingJump = nil }
+            audioPlayer.go(to: jump.timestampSeconds, autoplay: jump.autoplay)
+        } else if !jump.autoplay {
+            // The jump is still pending, and is made again once the audio is there.
+            syncAudioPlayerToSelectedMeeting()
         }
         let target = jump.segmentId.flatMap { id in doc.segments.first { $0.id == id }?.id }
             ?? MeetingStore.extractContextWindow(

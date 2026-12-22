@@ -79,7 +79,7 @@ public struct YapCaptureGate: Equatable, Sendable {
 // MARK: - A Dictation's Recording
 
 /// The samples of one dictation, behind its gate. Not thread-safe by itself: the capture
-/// box in the app keeps it under the lock the audio thread takes.
+/// box in the app keeps it under its lock.
 public struct YapGatedSampleBuffer: Sendable {
     public private(set) var gate = YapCaptureGate()
     public private(set) var samples: [Float] = []
@@ -143,7 +143,7 @@ public struct YapGatedSampleBuffer: Sendable {
 /// segmenter that cuts the stream into utterances, the level for the waveform, and the
 /// meeting each utterance is for.
 ///
-/// An utterance is stamped with its meeting as it is cut, on the audio thread. Looking the
+/// An utterance is stamped with its meeting as it is cut from the audio. Looking the
 /// meeting up later, when the words have been transcribed, gave the last sentence of one
 /// meeting to the next one, or to none.
 public struct YapAmbientCaptureCore: Sendable {

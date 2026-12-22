@@ -204,6 +204,8 @@ struct AmbientMomentDrawer: View {
             // Loading ended without audio: nothing to wait for any more.
             if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
         }
+        // A meeting was picked up from another device: what was still loading does not play over it.
+        .onReceive(NotificationCenter.default.publisher(for: .yapHandoffWillOpen)) { _ in pendingAudioTime = nil }
     }
 
     // MARK: Action row

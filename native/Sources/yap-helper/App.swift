@@ -163,6 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var signalSources: [DispatchSourceSignal] = []
     private var store: AppStore!
     private var windowController: SettingsWindowController!
+    /// A meeting handed over while Yap was still launching.
+    private var handoffAtLaunch: PlaybackHandoff?
     private var changelogWindow: NSWindowController?
     private var hotkeySuspended = false
 
@@ -177,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
                 // A paired iPhone borrowing the recognizer or the LLM gives them back at once.
                 phoneSync?.engine.interactiveDictationBegan()
+                Task(priority: .userInitiated) { await SpeechRewriter.shared.cancelPrewarm() }
             }
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
@@ -620,6 +623,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.openSettings(tab: .home)
             }
         }
+        // After the window's own opening, which goes to Home.
+        if let handoff = handoffAtLaunch {
+            handoffAtLaunch = nil
+            continueHandoff(handoff)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -649,6 +657,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
         speaker.shutdown()
         onUpdater { $0.installOnQuitIfReady() }
+    }
+
+    // MARK: Same Place (Handoff from the iPhone)
+
+    /// A meeting that was open on the iPhone is picked up here (`PlaybackHandoff`).
+    func application(
+        _ application: NSApplication, continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard userActivity.activityType == PlaybackHandoff.activityType else { return false }
+        guard let handoff = PlaybackHandoff(
+            activityType: userActivity.activityType, userInfo: userActivity.userInfo)
+        else {
+            Log.info("handoff: unreadable meeting place ignored")
+            return false
+        }
+        // Handoff can launch Yap, and may then arrive before there is a window to open.
+        if windowController == nil {
+            handoffAtLaunch = handoff
+        } else {
+            continueHandoff(handoff)
+        }
+        return true
+    }
+
+    func application(
+        _ application: NSApplication, didFailToContinueUserActivityWithType userActivityType: String, error: Error
+    ) {
+        guard userActivityType == PlaybackHandoff.activityType else { return }
+        Log.info("handoff: failed (\((error as NSError).domain) \((error as NSError).code))")
+    }
+
+    private func continueHandoff(_ handoff: PlaybackHandoff) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let session = handoff.findSession()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The vault is asked last, as it is when something opens.
+                let vaultLocked = self.config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable
+                self.openHandoff(handoff.destination(for: session, ambientVaultLocked: vaultLocked))
+            }
+        }
+    }
+
+    @MainActor
+    private func openHandoff(_ destination: PlaybackHandoff.Destination) {
+        store?.openHandoff(destination)
+        switch destination {
+        case .meeting:
+            openSettings(tab: .home)
+        case .ambient:
+            openSettings(tab: .ambient)
+        case .lockedAmbient:
+            openSettings(tab: .ambient)
+            flashHandoffNotice(symbol: "lock.fill", "Locked on this Mac", detail: "Unlock it in Ambient to open it.")
+        case .unavailable:
+            openSettings()
+            flashHandoffNotice(
+                symbol: "iphone", "Not on this Mac", detail: "That meeting isn’t saved here.")
+        }
+    }
+
+    /// Never over a dictation: its own HUD stays up.
+    private func flashHandoffNotice(symbol: String, _ title: String, detail: String) {
+        guard case .idle = phase else { return }
+        hud.flash(symbol: symbol, title, detail: detail, for: 3)
     }
 
     @objc private func handleReopenNotification() {
@@ -1497,6 +1571,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if !previous.localPolish && normalized.localPolish {
             warmLocalPolish()
+        } else if previous.localPolish && !normalized.localPolish {
+            Task { await SpeechRewriter.shared.cancelPrewarm() }
         }
         if !normalized.learnFromEdits {
             editObserver.cancel()
@@ -2069,6 +2145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             },
             compute: phoneSyncComputeHost(),
             remote: phoneSyncRemoteHost(),
+            selectionEnvironment: .live(),
             // Settings → Resources shows an iPhone's samples as they come in.
             phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
         )
@@ -2182,6 +2259,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return PhoneSyncPolishOutput(text: job.text) }
                 let localPolish = await MainActor.run { self.config.localPolish }
                 return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            },
+            prewarmPolish: { [weak self] in
+                // A dictation begun here since the iPhone's first piece has this Mac to itself.
+                await PhoneSyncComputePipeline.prewarmEngine { [weak self] in
+                    guard let self else { return false }
+                    return self.config.localPolish && self.phase.isIdle
+                }
             }
         )
     }
@@ -3997,6 +4081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.isTranscribing, transcribing)
             publish(\.isRecordingMeeting, meetingController.isRecording)
             publish(\.isMeetingPaused, meetingController.isPaused)
+            publish(\.isMeetingMicMuted, meetingController.isCollabMuted)
             publish(\.isFinalizingMeeting, meetingController.isFinalizing)
             publish(\.activeMeetingId, meetingController.activeSessionID)
             publish(\.finalizingMeetingIds, meetingController.pendingFinalizingSessionIds)
@@ -4541,6 +4626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Config.persist("localPolish", config.localPolish)
         if config.localPolish {
             warmLocalPolish()
+        } else {
+            Task { await SpeechRewriter.shared.cancelPrewarm() }
         }
         refresh()
     }

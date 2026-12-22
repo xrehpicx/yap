@@ -240,6 +240,33 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertEqual(text(19.2, snapped: false), "10.0")
     }
 
+    /// `NSLock` cannot be taken twice. `drain` has it when it delivers an utterance, so a
+    /// `deliver` that took it as well would hang the capture at the end of the first sentence.
+    func testAnUtteranceIsNotedUnderTheLockThatIsAlreadyHeld() throws {
+        let box = try source("Yap/Services/YapAmbientCapture.swift")
+        func body(from start: String, to end: String) throws -> String {
+            let rest = box.components(separatedBy: start)
+            XCTAssertEqual(rest.count, 2, start)
+            return try XCTUnwrap(rest.last?.components(separatedBy: end).first)
+        }
+        for held in [
+            try body(from: "    private func drain() {", to: "\n    }\n"),
+            try body(from: "    private func deliver(", to: "\n    }\n"),
+        ] {
+            XCTAssertFalse(held.contains("lock()"), held)
+        }
+        // So everybody else hands over before letting go of it.
+        let callers = box.components(separatedBy: "        deliver(last, to: continuation)\n")
+        XCTAssertEqual(callers.count - 1, 4)
+        for after in callers.dropFirst() {
+            XCTAssertTrue(after.hasPrefix("        lock.unlock()\n"))
+        }
+        // A mark counts what the microphone has delivered and nobody has taken in yet.
+        let recent = try body(from: "    private func recentUtterances(at now: Date)", to: "\n    }\n")
+        let drained = try XCTUnwrap(recent.range(of: "drain()"))
+        XCTAssertNotNil(recent.range(of: "trail.recent(", range: drained.upperBound..<recent.endIndex))
+    }
+
     func testMarkMomentMovesTheTimeWithTheOffset() throws {
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
         let body = try XCTUnwrap(bridge.components(separatedBy: "func markMoment() -> YapMomentBookmark? {").last?
@@ -266,8 +293,9 @@ final class YapCraftC5Tests: XCTestCase {
             XCTAssertFalse(code.contains("UTType.plainText"), path)
         }
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
-        XCTAssertEqual(bridge.components(separatedBy: "copyAutomatically(formatted)").count - 1, 4)
-        XCTAssertEqual(bridge.components(separatedBy: "copyAutomatically(text)").count - 1, 1)
+        // All five copy the text with its days resolved, and none what was only said.
+        XCTAssertEqual(bridge.components(separatedBy: "copyAutomatically(delivered)").count - 1, 5)
+        XCTAssertEqual(bridge.components(separatedBy: "copyAutomatically(").count - 1, 6, "those and the function")
         XCTAssertFalse(try source("YapKeyboard/KeyboardViewController.swift").contains("import AVF"))
     }
 

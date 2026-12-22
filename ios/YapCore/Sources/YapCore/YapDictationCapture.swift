@@ -130,12 +130,19 @@ public struct YapSpeechActivityTracker: Equatable, Sendable {
     /// When speech was last detected. Zero until `heardSpeech`.
     public private(set) var lastVoiceAt: TimeInterval = 0
     private var gate = YapAdaptiveNoiseGate()
+    /// Nothing before this is judged.
+    private let maskedUntil: TimeInterval
 
-    public init() {}
+    /// - Parameter recovered: seconds at the front of the capture that were recorded before
+    ///   it began (`YapAudioPreRollRingBuffer`). The start haptic comes after them, so the
+    ///   mask reaches that much further.
+    public init(recovered: TimeInterval = 0) {
+        maskedUntil = max(0, recovered) + Self.startMask
+    }
 
     /// One chunk scored by the voice activity model.
     public mutating func ingest(vadProbability: Float, frameEnd: TimeInterval) {
-        guard frameEnd > Self.startMask else { return }
+        guard frameEnd > maskedUntil else { return }
         if vadProbability >= Self.speechProbability {
             isSpeaking = true
         } else if vadProbability < Self.silenceProbability {
@@ -148,7 +155,7 @@ public struct YapSpeechActivityTracker: Equatable, Sendable {
 
     /// One buffer's level, while there is no model to ask.
     public mutating func ingest(rms: Double, duration: TimeInterval, frameEnd: TimeInterval) {
-        guard frameEnd > Self.startMask else { return }
+        guard frameEnd > maskedUntil else { return }
         isSpeaking = gate.ingest(rms: rms, duration: duration)
         if isSpeaking {
             noteVoice(at: frameEnd)

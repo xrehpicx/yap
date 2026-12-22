@@ -335,7 +335,12 @@ public enum YapAmbientTimeline {
 
         let titles = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var episodes: [YapAmbientEpisode] = []
-        for moment in LocalVibes.moments(in: turns) {
+        // A sentence the Mac and this iPhone both heard is read once. A meeting recorded here
+        // is a marker and not its words, so it keeps all of its turns, and its place.
+        let told = turns.withoutOneRoomDuplicates
+        let toldIDs = Set(told.map(\.id))
+        let recorded = turns.filter { $0.source == .meeting && $0.sessionId != nil && !toldIDs.contains($0.id) }
+        for moment in LocalVibes.moments(in: told + recorded) {
             guard let first = moment.turns.first, let last = moment.turns.last else { continue }
             if moment.isAmbient {
                 episodes.append(episode(of: moment.turns))

@@ -59,6 +59,8 @@ final class YapSyncManager: ObservableObject {
     private var pendingAutoSync: Task<Void, Never>?
     private var isSyncing = false
     private var syncAgainWhenDone = false
+    /// How far each paired Mac's clock is from this iPhone's, from the syncs since launch.
+    private var clockSkew: [UUID: YapPeerClockSkewEstimator] = [:]
     private let diagnosticLog: YapDiagnosticLog
     /// This iPhone's resource samples, and how far each Mac has been sent them.
     let telemetryStore: YapResourceTelemetryStore
@@ -587,10 +589,18 @@ final class YapSyncManager: ObservableObject {
                 let attemptedAt = Date()
                 do {
                     let answer = try await client.syncReturningStatus(candidate, token: token, payload: payload)
+                    let answeredAt = Date()
                     response = answer.response
                     status = answer.status
                     reached = candidate
-                    latency = Int(Date().timeIntervalSince(attemptedAt) * 1000)
+                    latency = Int(answeredAt.timeIntervalSince(attemptedAt) * 1000)
+                    if let mac = cursor.primaryMac {
+                        clockSkew[mac.id, default: YapPeerClockSkewEstimator()].record(
+                            t0: attemptedAt.timeIntervalSince1970,
+                            tServer: answer.response.serverTime,
+                            t1: answeredAt.timeIntervalSince1970
+                        )
+                    }
                     break
                 } catch let error as YapPeerSyncError where Self.isConnectivity(error) {
                     yapLog(.sync, "sync.attempt_failed", [
@@ -837,7 +847,8 @@ final class YapSyncManager: ObservableObject {
             local: local,
             remote: response,
             deletedDictationIds: Set(next.deletedDictationIds),
-            deletedTurnIds: Set(next.deletedTurnIds ?? [])
+            deletedTurnIds: Set(next.deletedTurnIds ?? []),
+            macClockOffset: next.primaryMac.flatMap { clockSkew[$0.id]?.offset } ?? 0
         )
 
         var changed = false

@@ -296,7 +296,7 @@ struct KeyboardSettingsView: View {
                         .foregroundStyle(YapTheme.danger)
                         .accessibilityIdentifier("voice_bridge_message")
                 }
-                Text("Voice Bridge lets you dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you’re dictating. Auto-Return switches back to letters after a space, Return or an apostrophe.")
+                Text("Voice Bridge lets you dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you’re dictating. While Yap is open, the last second stays in memory so your first word isn’t cut off, unless Privacy Lock is on. Auto-Return switches back to letters after a space, Return or an apostrophe.")
             }
         }
     }

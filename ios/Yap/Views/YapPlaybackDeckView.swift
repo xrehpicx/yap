@@ -160,7 +160,12 @@ struct YapPlaybackDeckView<Header: View>: View {
     }
 
     private func scrub(_ seconds: Double, _ isDragging: Bool) {
-        playback.seek(to: seconds)
+        // It only settles on the start of a turn once it is let go of.
+        if isDragging {
+            playback.scrub(to: seconds)
+        } else {
+            playback.release(at: seconds)
+        }
     }
 
     /// The platter with its pins standing off it, in a box no taller than the pins need.

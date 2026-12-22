@@ -371,6 +371,10 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
     /// `nil` for a turn heard on this iPhone. A turn the Mac sent is already counted in the
     /// Mac's own Vibes, so the iPhone's leave it out.
     public var origin: YapTurnOrigin?
+    /// The clearer version of the same sentence, when the paired Mac and this iPhone both
+    /// heard it: `YapOneRoomDeduplicator`. This turn is kept as it is, and left out where the
+    /// two would be shown together (`withoutOneRoomDuplicates`). `nil` for every other turn.
+    public var duplicateOfTurnID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -382,7 +386,8 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         soundTags: [YapSoundTag] = [],
         moodTag: YapMoodTag? = nil,
         moodConfidence: Double? = nil,
-        origin: YapTurnOrigin? = nil
+        origin: YapTurnOrigin? = nil,
+        duplicateOfTurnID: UUID? = nil
     ) {
         self.id = id
         self.speaker = speaker
@@ -394,6 +399,7 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         self.moodTag = moodTag
         self.moodConfidence = moodConfidence
         self.origin = origin
+        self.duplicateOfTurnID = duplicateOfTurnID
     }
 
     /// Tolerant decoding: a turn saved by an older build has no confidence, and a turn
@@ -413,6 +419,7 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         moodTag = rawMood.flatMap(YapMoodTag.init(rawValue:))
         moodConfidence = try? c.decodeIfPresent(Double.self, forKey: .moodConfidence)
         origin = (try? c.decodeIfPresent(String.self, forKey: .origin)).flatMap(YapTurnOrigin.init(rawValue:))
+        duplicateOfTurnID = try? c.decodeIfPresent(UUID.self, forKey: .duplicateOfTurnID)
     }
 }
 
@@ -827,6 +834,10 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
     /// Identifies one dictation so the keyboard only inserts results it asked for.
     public var requestId: UUID?
     public var trigger: YapDictationTrigger?
+    /// When the finger touched the key, as `ProcessInfo.systemUptime`: the same clock in
+    /// every process. Nothing said before it is ever recovered. `nil` from a keyboard that
+    /// does not send it, and the dictation then begins where the microphone does.
+    public var touchDownUptime: TimeInterval?
 
     public init(
         id: UUID = UUID(),
@@ -835,7 +846,8 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
         windowMinutes: Int? = nil,
         timestamp: Date = Date(),
         requestId: UUID? = nil,
-        trigger: YapDictationTrigger? = nil
+        trigger: YapDictationTrigger? = nil,
+        touchDownUptime: TimeInterval? = nil
     ) {
         self.id = id
         self.action = action
@@ -844,6 +856,7 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
         self.timestamp = timestamp
         self.requestId = requestId
         self.trigger = trigger
+        self.touchDownUptime = touchDownUptime
     }
 }
 

@@ -504,6 +504,102 @@ final class YapBuild5Tests: XCTestCase {
         XCTAssertEqual(YapMoodTag.energetic.displayLabel, "Energetic")
     }
 
+    // MARK: - Unfinished phrases
+
+    func testAnUnfinishedPhraseIsNotClosedWithAPeriod() {
+        let formatter = YapTextFormatter()
+        XCTAssertEqual(formatter.format("I can just talk and then"), "I can just talk and then")
+        XCTAssertEqual(formatter.format("We try dictation, it will like"), "We try dictation, it will like")
+        XCTAssertEqual(formatter.format("we should ship it BECAUSE"), "We should ship it BECAUSE")
+        for word in ["by", "without", "between", "against", "during", "towards", "via", "per", "despite"] {
+            XCTAssertEqual(formatter.format("It was built \(word)"), "It was built \(word)")
+        }
+        XCTAssertEqual(formatter.format("We need to do this without"), "We need to do this without")
+        // Finished sentences still get their closing mark.
+        XCTAssertEqual(formatter.format("This is insane"), "This is insane.")
+        XCTAssertEqual(formatter.format("we shipped the new android"), "We shipped the new android.")
+        XCTAssertEqual(formatter.format("what is this for"), "What is this for?")
+        // What the speaker or the recognizer closed stays closed.
+        XCTAssertEqual(formatter.format("Turn the lights on."), "Turn the lights on.")
+        XCTAssertEqual(formatter.format("we need pens, paper, etc."), "We need pens, paper, etc.")
+    }
+
+    /// The same phrases as `FormatterTests` on the Mac.
+    func testAFinishedSentenceThatEndsInAParticleIsClosed() {
+        let formatter = YapTextFormatter()
+        XCTAssertEqual(formatter.format("The meeting is over"), "The meeting is over.")
+        XCTAssertEqual(formatter.format("I'll be right over"), "I'll be right over.")
+        XCTAssertEqual(formatter.format("Let's head out"), "Let's head out.")
+        XCTAssertEqual(formatter.format("Come on."), "Come on.")
+        XCTAssertEqual(formatter.format("I went to the"), "I went to the")
+        for closed in [
+            "The meeting is over", "I'll be right over", "Come on", "Let's head out", "Turn it on", "Count me in", "He walked in",
+            "The site is down", "The time is up", "The deal is off", "We made it through", "She turned around", "The end is near",
+            "We are falling behind", "The company went under", "I have seen this before", "I think so", "I know that",
+            "See you then", "The day after", "I will call her", "The book is his", "We chose plan A",
+        ] {
+            XCTAssertFalse(YapMacFormatter.endsOpen(closed), closed)
+            XCTAssertEqual(YapMacFormatter.keepingOpenEnd(closed + ".", of: closed), closed + ".")
+            XCTAssertEqual(formatter.format(closed + "."), closed + ".")
+        }
+        for open in [
+            "I can just talk and then", "We try dictation, it will like", "It was built by", "We need to do this without",
+            "I went to the", "Send it from", "Talked about", "Between", "During", "Into", "Without", "With", "Because", "And",
+            "It is going to be a", "this is for my", "we put it underneath", "and so", "we moved it so that",
+        ] {
+            XCTAssertTrue(YapMacFormatter.endsOpen(open), open)
+            XCTAssertEqual(YapMacFormatter.keepingOpenEnd(open + ".", of: open), open)
+            XCTAssertFalse(formatter.format(open).hasSuffix("."), open)
+        }
+        XCTAssertEqual(
+            YapMacFormatter.format("The meeting is over new line we ship it"), "The meeting is over.\nWe ship it")
+    }
+
+    func testAnUnfinishedLineBeforeASpokenLineBreakStaysOpen() {
+        XCTAssertEqual(
+            YapMacFormatter.format("I can just talk and then new line we ship it"), "I can just talk and then\nWe ship it")
+        XCTAssertEqual(
+            YapMacFormatter.format("Please turn the lights on. New line. We ship it."),
+            "Please turn the lights on.\nWe ship it.")
+        XCTAssertEqual(
+            YapMacFormatter.format("the release slipped again new line we ship it"),
+            "The release slipped again.\nWe ship it")
+        XCTAssertEqual(YapMacFormatter.format("It was built by new line we ship it"), "It was built by\nWe ship it")
+    }
+
+    func testAnAbbreviationKeepsItsPeriodBeforeASpokenLineBreak() {
+        XCTAssertEqual(YapMacFormatter.format("Dear Dr. new line go"), "Dear Dr.\nGo")
+        XCTAssertEqual(YapMacFormatter.format("Acme Inc. new paragraph go"), "Acme Inc.\n\nGo")
+        // Any other short line still ends in a comma.
+        XCTAssertEqual(YapMacFormatter.format("Dear team. new line go"), "Dear team,\nGo")
+        XCTAssertEqual(YapMacFormatter.format("Dear team new line go"), "Dear team,\nGo")
+    }
+
+    func testWordsAreCountedWhateverTheirApostropheOrScript() {
+        for short in ["I’m on my way", "I'm on my way", "Iʼm on my way", "'", "’ ' ‘ ʼ '", "we ' ' ' go", "", "don’t"] {
+            XCTAssertFalse(YapDictationRewriter.shouldPolish(short), short)
+        }
+        for long in ["I’m on my way home", "I'm on my way home", "où est passé l’été dernier", "мы сегодня идём домой пешком"] {
+            XCTAssertTrue(YapDictationRewriter.shouldPolish(long), long)
+        }
+    }
+
+    func testThePolishDoesNotCloseAnUnfinishedPhrase() async {
+        func polished(_ raw: String, answer: String) async -> String {
+            let stages = YapDictationStages(rewrite: { _ in .text(answer) })
+            return await YapDictationPipeline.run(raw, options: YapDictationOptions(), stages: stages).text
+        }
+        var text = await polished("I can just talk and then", answer: "I can just talk and then.")
+        XCTAssertEqual(text, "I can just talk and then")
+        text = await polished("We try dictation, it will like", answer: "We try dictation, it will like...")
+        XCTAssertEqual(text, "We try dictation, it will like")
+        text = await polished("I think that this is insane", answer: "I think that this is insane.")
+        XCTAssertEqual(text, "I think that this is insane.")
+        // A question the model recognized is a question.
+        text = await polished("so tell me what it looks like", answer: "So tell me, what does it look like?")
+        XCTAssertFalse(text.hasSuffix("."))
+    }
+
     // MARK: - Sound events
 
     func testSoundRulesPickCuratedSoundsAndIgnoreSpeech() {

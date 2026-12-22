@@ -126,6 +126,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
         case meetingAnnotations = "yap.shared.meetingAnnotations.v1"
         case pendingMediaRemovals = "yap.shared.pendingMediaRemovals.v1"
+        case playbackPlaces = "yap.shared.playbackPlaces.v1"
     }
 
     public let appGroupID: String
@@ -248,18 +249,30 @@ public final class YapSharedStore: @unchecked Sendable {
     }
 
     public func deleteTurn(id: UUID) {
-        var turns = loadTurns()
-        turns.removeAll { $0.id == id }
-        saveTurns(turns)
-        rememberDeletedTurns([id])
+        deleteTurns(ids: [id])
     }
 
     /// Removes several turns at once: a meeting's transcript, when the meeting is deleted.
+    ///
+    /// The other device's version of a deleted sentence goes with it, or what the user just
+    /// deleted would come back in other words. One that is part of a meeting recorded here
+    /// stays, as a turn of its own: it is in that meeting's transcript, which was not deleted.
     public func deleteTurns(ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        let removing = Set(ids)
-        saveTurns(loadTurns().filter { !removing.contains($0.id) })
-        rememberDeletedTurns(ids)
+        var removing = Set(ids)
+        let turns = loadTurns()
+        let copies = turns.filter { turn in
+            guard let original = turn.duplicateOfTurnID, turn.sessionId == nil else { return false }
+            return removing.contains(original) && !removing.contains(turn.id)
+        }.map(\.id)
+        removing.formUnion(copies)
+        saveTurns(turns.compactMap { turn in
+            guard !removing.contains(turn.id) else { return nil }
+            var kept = turn
+            if let original = kept.duplicateOfTurnID, removing.contains(original) { kept.duplicateOfTurnID = nil }
+            return kept
+        })
+        rememberDeletedTurns(ids + copies)
     }
 
     private func rememberDeletedTurns(_ ids: [UUID]) {
@@ -981,6 +994,24 @@ public final class YapSharedStore: @unchecked Sendable {
 
     func saveMeetingAnnotationRecord(_ annotations: YapMeetingAnnotations) {
         save(annotations, for: .meetingAnnotations, mirrorToDefaults: false)
+    }
+
+    // MARK: - Playback Places
+    // The record only. What is kept in it is in `YapPlaybackThreadMath.swift`.
+
+    func loadPlaybackPlaces() -> YapPlaybackPlaces {
+        load(YapPlaybackPlaces.self, for: .playbackPlaces) ?? YapPlaybackPlaces()
+    }
+
+    /// Nothing is written when nothing changes.
+    func updatePlaybackPlaces(_ change: (inout YapPlaybackPlaces) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = loadUnlocked(YapPlaybackPlaces.self, for: .playbackPlaces) ?? YapPlaybackPlaces()
+        var next = stored
+        change(&next)
+        guard next != stored else { return }
+        saveUnlocked(next, for: .playbackPlaces, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

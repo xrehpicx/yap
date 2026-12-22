@@ -191,13 +191,15 @@ public actor YapThinClientStream {
     public private(set) var state: State = .streaming
     /// The words the Mac has so far.
     public private(set) var liveText = ""
-    /// What each piece of an Ambient or meeting stream said, by the number the Mac's answer
-    /// names (`answer.seq`), not the number of the piece that was just sent: the answer says
-    /// whose words they are. A piece answered twice, also in reply to a later piece, counts
-    /// once.
+    /// What each piece of an Ambient or meeting stream said, by its number. Only from an answer
+    /// that names the piece it was sent for: see `everyPieceAnswered`.
     private var pieceTexts: [Int: String] = [:]
     /// Pieces the Mac took.
     public private(set) var acceptedChunkCount = 0
+    /// Every Ambient or meeting piece so far was answered as itself (`answer.seq` is the piece that
+    /// was sent) and with a `text`, which is `""` when nobody spoke in it. Otherwise what was in
+    /// some piece is not known, unless `finish` says it.
+    private var everyPieceAnswered = true
 
     public init(
         macID: UUID,
@@ -280,8 +282,13 @@ public actor YapThinClientStream {
                 let answer = try await transport.sendChunk(chunk)
                 // Cancelled or failed while this piece was on its way: its answer is not wanted.
                 guard state == .streaming || state == .finishing else { break }
+                // Another stream's words are not this one's.
+                guard answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
                 acceptedChunkCount += 1
-                note(answer)
+                // Nor are another piece's words this one's: they are not kept or shown.
+                let isItsOwn = answer.seq == chunk.seq
+                if !mode.gathers, !isItsOwn || answer.text == nil { everyPieceAnswered = false }
+                if isItsOwn { note(answer) }
             } catch {
                 await fail(YapMacComputeAPI.failure(for: error))
                 break
@@ -290,7 +297,7 @@ public actor YapThinClientStream {
         sender = nil
     }
 
-    /// Keeps what the Mac said, under the piece its answer names.
+    /// Keeps what the Mac said about the piece it was sent.
     private func note(_ answer: YapComputeStreamChunkResponse) {
         guard !mode.gathers else {
             // A dictation: the take so far, read again. The newest reading stands.
@@ -301,12 +308,9 @@ public actor YapThinClientStream {
             return
         }
         // Ambient or a meeting: `text` is this piece's words and nobody else's. Empty is a
-        // piece nobody spoke in, or one the Mac had already answered: neither takes back
-        // words that are here.
+        // piece nobody spoke in.
         let said = (answer.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !said.isEmpty else { return }
-        // Under the answer's own `seq`: a Mac that answers a later piece with an earlier
-        // piece's answer again has said those words once, not twice.
         pieceTexts[answer.seq] = said
         liveText = pieceTranscript
     }
@@ -370,6 +374,12 @@ public actor YapThinClientStream {
                 YapComputeStreamFinishRequest(sessionId: sessionId, mode: mode, applyPolish: applyPolish, language: language)
             )
             guard state == .finishing else { return .cancelled }
+            guard answer.sessionId.isEmpty || answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
+            // A piece whose words are missing or under another number, and nothing in `finish` to
+            // make up for it: that is not "heard nothing", and the other pieces are not the whole.
+            guard everyPieceAnswered || answer.finalText.contains(where: { !$0.isWhitespace }) else {
+                throw YapComputeFailure.badResponse
+            }
             state = .finished
             return .text(settled(answer))
         } catch {
@@ -396,14 +406,45 @@ public actor YapThinClientStream {
     }
 }
 
+/// What came of offering one utterance of Ambient Listening or a meeting to a paired Mac.
+public enum YapMacHearing: Equatable, Sendable {
+    /// The Mac's words, trimmed. Never empty.
+    case words(String)
+    /// The Mac answered for every piece it was sent, and there was not a word in any answer.
+    case nothing
+    /// The Mac did not read it: none was in reach, or it was busy, too slow or gone.
+    case unread
+
+    /// Whether this iPhone reads the utterance itself.
+    ///
+    /// Always when the Mac did not read it. When the Mac found nothing, a second read is a
+    /// check on that, since the voice detector heard something. The one case that skips it is
+    /// an Ambient clip of traffic with nobody in it (`YapSoundReading.isTrafficAlone`): two
+    /// models agree by then, and the second read only costs battery. A meeting always gets it.
+    public func needsLocalRead(isMeeting: Bool, sounds: YapSoundReading) -> Bool {
+        switch self {
+        case .words: return false
+        case .unread: return true
+        case .nothing: return isMeeting || !sounds.isTrafficAlone
+        }
+    }
+}
+
 public extension YapThinClientStream.Outcome {
+    /// What the Mac made of the utterance, with "it heard nothing" and "it did not read it"
+    /// told apart.
+    var hearing: YapMacHearing {
+        guard case .text = self else { return .unread }
+        return heardByMac.map(YapMacHearing.words) ?? .nothing
+    }
+
     /// The Mac's words for an utterance of Ambient Listening or a meeting, trimmed.
     ///
     /// `nil` means this iPhone reads the audio itself, for one of two reasons. The Mac let
     /// go (`.fallBack`: `503 busy`, a timeout, the network, an answer that cannot be read)
     /// or the stream was cancelled. Or the Mac answered and there is not a word in it,
     /// neither in `finish` nor in any piece: that is not taken on trust for audio the voice
-    /// detector heard speech in.
+    /// detector heard speech in, with the one exception `YapMacHearing.needsLocalRead` makes.
     var heardByMac: String? {
         guard case .text(let answer) = self else { return nil }
         let words = answer.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
