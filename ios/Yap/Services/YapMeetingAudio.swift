@@ -817,6 +817,8 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             return false
         }
         let session = AVAudioSession.sharedInstance()
+        // The camera may have just been closed, with its release of the session still queued.
+        _ = YapAudioSessionClaims.shared.claim()
         do {
             try configureSession(atEar: atEar)
             try session.setActive(true, options: [])

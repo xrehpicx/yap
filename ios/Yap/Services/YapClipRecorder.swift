@@ -32,14 +32,21 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     /// Whether Yap has the microphone right now. Asked on the main thread. Until the
     /// camera screen says otherwise the answer is yes, and no clip takes the microphone.
     var isMicrophoneInUse: () -> Bool = { true }
-    /// Switches the audio session off, away from the main thread. Called on the main thread.
-    var deactivateAudioSession: () -> Void = {}
+    /// Has the audio session switched on in turn with everything else that switches it on or
+    /// off, by the work it is handed, and waits for it. Called on the session queue. Until the
+    /// camera screen says otherwise it is refused.
+    var activateAudioSession: (YapAudioSessionClaims.Claim, () throws -> Void) throws -> Void = { _, _ in
+        throw YapAudioSessionClaims.Refusal.engineIsRunning
+    }
+    /// Has the audio session switched off, unless it has been claimed since. Not waited for.
+    /// Called on the main thread.
+    var deactivateAudioSession: (YapAudioSessionClaims.Claim) -> Void = { _ in }
 
     private let output = AVCaptureMovieFileOutput()
     // Only touched on the session queue.
     private var microphone: AVCaptureDeviceInput?
-    /// The camera switched the audio session on for a clip's sound.
-    private var activatedAudioSession = false
+    /// The camera switched the audio session on for a clip's sound, or tried to, as this claim.
+    private var audioClaim: YapAudioSessionClaims.Claim?
     private var completion: ((YapRecordedClip?) -> Void)?
     private var onStart: (() -> Void)?
     private var hasSound = false
@@ -92,7 +99,7 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             removeMicrophone(from: session)
             return track
         }
-        return addMicrophone(to: session) ? .sound : .pictureOnly(.microphoneDenied)
+        return addMicrophone(to: session)
     }
 
     /// Sets `session` up for clips once more after iOS had taken the camera away: a call
@@ -122,28 +129,35 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         releaseAudioSession()
     }
 
-    private func addMicrophone(to session: AVCaptureSession) -> Bool {
-        if microphone != nil { return true }
-        guard let device = AVCaptureDevice.default(for: .audio) else { return false }
-        let audio = AVAudioSession.sharedInstance()
+    private func addMicrophone(to session: AVCaptureSession) -> YapClipAudio.Track {
+        if microphone != nil { return .sound }
+        guard let device = AVCaptureDevice.default(for: .audio) else { return .pictureOnly(.microphoneDenied) }
+        // Claimed before anything is waited for: a release the last clip left on the audio
+        // queue is not to switch this one's session off.
+        let claim = YapAudioSessionClaims.shared.claim()
+        audioClaim = claim
         do {
-            try audio.setCategory(
-                .playAndRecord, mode: .videoRecording,
-                options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
-            )
-            try audio.setActive(true, options: [])
-            activatedAudioSession = true
+            try activateAudioSession(claim) {
+                let audio = AVAudioSession.sharedInstance()
+                try audio.setCategory(
+                    .playAndRecord, mode: .videoRecording,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+                )
+                try audio.setActive(true, options: [])
+            }
         } catch {
             yapLog(.audio, "camera.clip_audio_refused", ["code": YapDiagnosticLog.code(for: error)])
-            return false
+            // The claim may have called off the last clip's release: this one stands in for it.
+            releaseAudioSession()
+            return .pictureOnly(error is YapAudioSessionClaims.Refusal ? .recorderHasMicrophone : .microphoneDenied)
         }
         guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
             releaseAudioSession()
-            return false
+            return .pictureOnly(.microphoneDenied)
         }
         session.addInput(input)
         microphone = input
-        return true
+        return .sound
     }
 
     private func removeMicrophone(from session: AVCaptureSession) {
@@ -156,15 +170,16 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     /// it on and nothing has started listening since.
     ///
     /// Whether to is settled on the main thread, and it is not done there: it can take
-    /// seconds, and the viewfinder has just been closed.
+    /// seconds, and the viewfinder has just been closed. By the time it is done another clip
+    /// may have the session, so it is asked for by claim.
     private func releaseAudioSession() {
-        guard activatedAudioSession else { return }
-        activatedAudioSession = false
+        guard let claim = audioClaim else { return }
+        audioClaim = nil
         DispatchQueue.main.async {
             guard YapClipAudio.releasesAudioSession(
                 activatedByClip: true, isMicrophoneInUse: self.isMicrophoneInUse()
             ) else { return }
-            self.deactivateAudioSession()
+            self.deactivateAudioSession(claim)
         }
     }
 

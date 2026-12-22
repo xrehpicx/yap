@@ -1422,7 +1422,8 @@ struct YapCameraCaptureView: View {
         .onAppear {
             // A clip only ever takes the microphone when nothing else in Yap has it.
             camera.clips.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
-            camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseIdleAudioSession() }
+            camera.clips.activateAudioSession = { [speech = model.speechService] in try speech.activateClipAudioSession($0, switchOn: $1) }
+            camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseClipAudioSession($0) }
             meter.watch()
             camera.start()
         }
