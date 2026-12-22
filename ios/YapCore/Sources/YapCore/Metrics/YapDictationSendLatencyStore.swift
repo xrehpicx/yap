@@ -204,16 +204,14 @@ public struct YapDictationSendLatencyStore: Sendable {
     /// A path with `..` in it is refused before anything is opened or made. It leaves the
     /// folder it names, and past `/var` or `/tmp` where it ends up depends on their links.
     private func openDirectory(create: Bool) throws -> Int32 {
-        guard !directoryURL.path.split(separator: "/").contains("..") else { throw StoreError.unsafeLocation }
+        var existing = try Self.components(of: directoryURL.path)
         let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
-        var existing = Self.withoutSystemLinks(directoryURL.path) as NSString
         var missing: [String] = []
-        var directory = open(existing as String, flags | O_NOFOLLOW_ANY)
+        var directory = open("/" + existing.joined(separator: "/"), flags | O_NOFOLLOW_ANY)
         while directory < 0 {
-            guard create, errno == ENOENT, existing.length > 1 else { throw StoreError(errno) }
-            missing.append(existing.lastPathComponent)
-            existing = existing.deletingLastPathComponent as NSString
-            directory = open(existing as String, flags | O_NOFOLLOW_ANY)
+            guard create, errno == ENOENT, let name = existing.popLast() else { throw StoreError(errno) }
+            missing.append(name)
+            directory = open("/" + existing.joined(separator: "/"), flags | O_NOFOLLOW_ANY)
         }
         do {
             while let name = missing.popLast() {
@@ -234,9 +232,20 @@ public struct YapDictationSendLatencyStore: Sendable {
         return directory
     }
 
-    /// `/var` and `/tmp` are links that the system itself put there.
-    private static func withoutSystemLinks(_ path: String) -> String {
-        ["/var", "/tmp"].contains { path == $0 || path.hasPrefix($0 + "/") } ? "/private" + path : path
+    /// The names in a full path, split where the system splits them: at the byte for `/`. Swift
+    /// takes a `/` and a combining mark after it for one character, which is not a `/`.
+    static func components(of path: String) throws -> [String] {
+        let slash = UInt8(ascii: "/"), dot = UInt8(ascii: ".")
+        let bytes = Array(path.utf8)
+        // The system stops reading at a NUL, and would open something other than was checked.
+        guard bytes.first == slash, !bytes.contains(0) else { throw StoreError.unsafeLocation }
+        var components = bytes.split(separator: slash)
+        guard !components.contains([dot, dot]) else { throw StoreError.unsafeLocation }
+        // `/var` and `/tmp` are links that the system itself put there.
+        if let first = components.first, first == ArraySlice("var".utf8) || first == ArraySlice("tmp".utf8) {
+            components.insert(ArraySlice("private".utf8), at: 0)
+        }
+        return components.map { String(decoding: $0, as: UTF8.self) }
     }
 
     /// Made with `O_EXCL` or opened, never both in one call: when several writers do that at

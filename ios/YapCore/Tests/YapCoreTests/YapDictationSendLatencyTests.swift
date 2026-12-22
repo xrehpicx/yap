@@ -554,6 +554,56 @@ final class YapDictationSendLatencyTests: XCTestCase {
         XCTAssertEqual(try there(container.path + "/..a/b..").append(try sample(), now: now).sampleCount, 1)
     }
 
+    /// Swift takes `/` and the accent after it for one character. The system does not.
+    func testAnAccentAfterASlashDoesNotHideTheWayBackUp() throws {
+        let manager = FileManager.default
+        let there = { (path: String) in
+            YapDictationSendLatencyStore(containerURL: URL(fileURLWithPath: path, isDirectory: true), lockTimeout: 2)
+        }
+        let inside = container.appendingPathComponent("sandbox/sub", isDirectory: true)
+        try manager.createDirectory(at: inside, withIntermediateDirectories: true)
+        // What the path leads to, with samples in it. No "..", so this name is only a name.
+        let real = there(container.path + "/sandbox/\u{301}escape")
+        try real.append(try sample(), now: now)
+        XCTAssertEqual(real.load(now: now).count, 1)
+        let original = try Data(contentsOf: real.fileURL)
+        let before = try manager.subpathsOfDirectory(atPath: container.path).sorted()
+
+        for path in [
+            inside.path + "/../\u{301}escape", inside.path + "/../\u{301}new",
+            inside.path + "/missing/../../\u{301}new"
+        ] {
+            let store = there(path)
+            XCTAssertTrue(Array(store.directoryURL.path.utf8).split(separator: 0x2F).contains([0x2E, 0x2E]), path)
+            XCTAssertThrowsError(try store.append(try sample(), now: now), path) {
+                XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation, path)
+            }
+            XCTAssertThrowsError(try store.reset(now: now), path) {
+                XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation, path)
+            }
+            XCTAssertEqual(store.load(now: now), [], path)
+        }
+        XCTAssertEqual(try manager.subpathsOfDirectory(atPath: container.path).sorted(), before)
+        XCTAssertEqual(try Data(contentsOf: real.fileURL), original)
+    }
+
+    func testAPathIsSplitWhereTheSystemSplitsIt() throws {
+        let components = YapDictationSendLatencyStore.components
+        for path in ["/a/../\u{301}b", "/a/..", "/..", "/../\u{301}a", "/a\0b/c", "/a/..\0/b", "/a\0", "\0", "", "a/b"] {
+            XCTAssertThrowsError(try components(path), path.debugDescription) {
+                XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation, path.debugDescription)
+            }
+        }
+        func names(_ path: String) throws -> [[UInt8]] { try components(path).map { Array($0.utf8) } }
+        func bytes(_ names: String...) -> [[UInt8]] { names.map { Array($0.utf8) } }
+        XCTAssertEqual(try names("/"), [])
+        XCTAssertEqual(try names("//a/\u{301}b/..c/"), bytes("a", "\u{301}b", "..c"))
+        XCTAssertEqual(try names("/var/\u{301}a"), bytes("private", "var", "\u{301}a"))
+        XCTAssertEqual(try names("/tmp"), bytes("private", "tmp"))
+        XCTAssertEqual(try names("/variable/tmp"), bytes("variable", "tmp"))
+        XCTAssertEqual(try names("/var\u{301}/a"), bytes("var\u{301}", "a"))
+    }
+
     func testMissingFoldersAreMadeForThisUserOnly() throws {
         let parent = container.appendingPathComponent("a/b", isDirectory: true)
         let deep = YapDictationSendLatencyStore(containerURL: parent, lockTimeout: 2)
