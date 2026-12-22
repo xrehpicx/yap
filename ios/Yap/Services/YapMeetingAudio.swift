@@ -354,20 +354,23 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     static var sensor = YapProximitySensor.device
     /// Yap is in the background, where the sensor is always off.
     private var isInBackground = false
-    /// The sound goes to the earpiece.
+    /// The sound goes to the earpiece, or went there when it was paused with the iPhone locked:
+    /// played again on the Lock Screen, it goes there again.
     private(set) var isAtEar = false
+    /// What the Lock Screen knows this player by, also once it is gone.
+    fileprivate let nowPlayingID = UUID()
     private var observers: [NSObjectProtocol] = []
     /// For as long as the player is there: Play may be pressed on the Lock Screen.
     private var appObservers: [NSObjectProtocol] = []
 
     deinit {
         (observers + appObservers).forEach(NotificationCenter.default.removeObserver)
-        guard watchesProximity else { return }
-        // Let go of while the sensor was on for it.
+        // Let go of without `stop`, playing or paused.
+        let (id, hadSensor) = (nowPlayingID, watchesProximity)
         if Thread.isMainThread {
-            MainActor.assumeIsolated { Self.switchOffAbandonedSensor() }
+            MainActor.assumeIsolated { Self.cleanUp(after: id, hadSensor: hadSensor) }
         } else {
-            Task { @MainActor in YapMeetingPlayback.switchOffAbandonedSensor() }
+            Task { @MainActor in YapMeetingPlayback.cleanUp(after: id, hadSensor: hadSensor) }
         }
     }
 
@@ -469,7 +472,9 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             }
         }
         if let player {
-            activateSession()
+            // Locked, nothing says whether the iPhone is still at the ear: a meeting that was
+            // paused there goes on there, and is settled once Yap is back.
+            guard activateSession(atEar: isAtEar) else { return }
             player.currentTime = audioTime(for: start)
             guard player.play() else {
                 releaseSession()
@@ -484,9 +489,8 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         lastKept = lastTick
         let ticker = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             guard self != nil else {
-                // Let go of while it was playing, without a word.
+                // Let go of while it was playing. `deinit` has seen to the rest.
                 timer.invalidate()
-                Task { @MainActor in YapMeetingPlayback.cleanUpAfterOneThatIsGone() }
                 return
             }
             Task { @MainActor [weak self] in
@@ -522,6 +526,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         pause()
         keepPlace()
         player?.stop()
+        isAtEar = false
         YapMeetingNowPlaying.shared.clear(self)
     }
 
@@ -702,12 +707,13 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         settleOutput()
     }
 
-    /// The sensor goes off with it, always.
+    /// The sensor goes off with it, always. That it was at the ear is kept only while the iPhone
+    /// is locked, for Play on the Lock Screen: with Yap open, the sensor is asked again.
     private func stopWatchingOutputs() {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         watchesProximity = false
-        isAtEar = false
+        isAtEar = isInBackground && isAtEar
     }
 
     private func routeChanged(_ reason: AVAudioSession.RouteChangeReason?) {
@@ -754,17 +760,13 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
     }
 
-    /// A player was let go of while it played. What it had switched on goes off, unless
-    /// another has it by now.
-    private static func cleanUpAfterOneThatIsGone() {
-        switchOffAbandonedSensor()
-        YapMeetingNowPlaying.shared.clearIfAbandoned()
-    }
-
-    private static func switchOffAbandonedSensor() {
-        if proximityOwner == nil {
+    /// A player is gone. What it had switched on goes off, and it goes from the Lock Screen,
+    /// unless another has them by now.
+    private static func cleanUp(after id: UUID, hadSensor: Bool) {
+        if hadSensor, proximityOwner == nil {
             sensor.setEnabled(false)
         }
+        YapMeetingNowPlaying.shared.clear(id)
     }
 
     // MARK: Audio Session
@@ -772,16 +774,21 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// Yap is listening or recording: its audio session is the recorder's, and playback
     /// goes through it as it is. Otherwise the session is set up for playing, and given
     /// back when playing stops.
-    private func activateSession() {
-        guard !isMicrophoneInUse() else { return }
+    ///
+    /// Returns false when a meeting that belongs at the ear cannot be played there: it is then
+    /// not played at all, rather than out loud.
+    private func activateSession(atEar: Bool) -> Bool {
+        guard !isMicrophoneInUse() else { return true }
         let session = AVAudioSession.sharedInstance()
         do {
-            try configureSession(atEar: false)
+            try configureSession(atEar: atEar)
             try session.setActive(true, options: [])
             ownsSession = true
+            return true
         } catch {
             ownsSession = false
-            yapLog(.audio, "playback.session_refused", ["code": YapDiagnosticLog.code(for: error)])
+            yapLog(.audio, "playback.session_refused", ["ear": atEar, "code": YapDiagnosticLog.code(for: error)])
+            return !atEar
         }
     }
 
@@ -817,6 +824,8 @@ final class YapMeetingNowPlaying {
     static let shared = YapMeetingNowPlaying()
 
     private weak var player: YapMeetingPlayback?
+    /// The player shown. Unlike `player` it still says which one that was when it is gone.
+    private var shownID: UUID?
     private var targets: [(command: MPRemoteCommand, target: Any)] = []
 
     private init() {
@@ -833,6 +842,7 @@ final class YapMeetingNowPlaying {
             return
         }
         self.player = player
+        shownID = player.nowPlayingID
         if targets.isEmpty {
             connect()
         }
@@ -859,17 +869,18 @@ final class YapMeetingNowPlaying {
 
     /// Takes `player` off the Lock Screen. Another that is shown there stays.
     func clear(_ player: YapMeetingPlayback) {
-        guard self.player === player else { return }
-        clear()
+        clear(player.nowPlayingID)
     }
 
-    /// Takes down a player that is gone.
-    func clearIfAbandoned() {
-        if player == nil { clear() }
+    /// The same for one that may be gone already.
+    func clear(_ id: UUID) {
+        guard shownID == id else { return }
+        clear()
     }
 
     private func clear() {
         player = nil
+        shownID = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         for (command, target) in targets {
             command.removeTarget(target)

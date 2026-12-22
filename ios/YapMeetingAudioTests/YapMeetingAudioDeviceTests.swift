@@ -271,6 +271,95 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         XCTAssertFalse(sensor.isEnabled)
     }
 
+    func testAMeetingAtTheEarIsResumedAtTheEarFromTheLockScreen() throws {
+        let player = try playing()
+        sensor.isNear = true
+        post(UIDevice.proximityStateDidChangeNotification)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playAndRecord)
+        post(UIApplication.didEnterBackgroundNotification)
+        for _ in 0..<2 {
+            player.pause()
+            player.play()
+            XCTAssertTrue(player.isPlaying)
+            XCTAssertEqual(AVAudioSession.sharedInstance().category, .playAndRecord, "not out loud")
+            XCTAssertFalse(AVAudioSession.sharedInstance().categoryOptions.contains(.defaultToSpeaker))
+            XCTAssertTrue(player.isAtEar)
+            XCTAssertFalse(sensor.isEnabled)
+        }
+
+        // Back in Yap, and away from the ear: the speaker again.
+        sensor.isNear = false
+        post(UIApplication.didBecomeActiveNotification)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertFalse(player.isAtEar)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+
+        // Paused at the ear with Yap open, and then locked: the ear is not remembered.
+        sensor.isNear = true
+        post(UIDevice.proximityStateDidChangeNotification)
+        XCTAssertTrue(player.isAtEar)
+        player.pause()
+        post(UIApplication.didEnterBackgroundNotification)
+        player.play()
+        XCTAssertFalse(player.isAtEar)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        post(UIApplication.didBecomeActiveNotification)
+        XCTAssertTrue(player.isAtEar)
+
+        // Paused at the ear and looked at since: the Lock Screen plays it out loud, as any.
+        post(UIApplication.didEnterBackgroundNotification)
+        player.pause()
+        post(UIApplication.didBecomeActiveNotification)
+        post(UIApplication.didEnterBackgroundNotification)
+        player.play()
+        XCTAssertFalse(player.isAtEar)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        player.stop()
+    }
+
+    private var remoteCommands: [MPRemoteCommand] {
+        let center = MPRemoteCommandCenter.shared()
+        return [
+            center.playCommand, center.pauseCommand, center.togglePlayPauseCommand,
+            center.skipBackwardCommand, center.skipForwardCommand, center.changePlaybackPositionCommand
+        ]
+    }
+
+    func testAPausedPlayerThatIsLetGoOfLeavesTheLockScreen() async throws {
+        var player: YapMeetingPlayback? = try playing()
+        player?.pause()
+        let stillThere = { [weak player] in player != nil }
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertTrue(remoteCommands.allSatisfy(\.isEnabled))
+        player = nil
+        XCTAssertFalse(stillThere())
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        // They are switched off as their targets are taken away.
+        XCTAssertFalse(remoteCommands.contains(where: \.isEnabled))
+
+        // Another that is shown there by now stays.
+        var first: YapMeetingPlayback? = try playing()
+        first?.pause()
+        let second = try playing()
+        first = nil
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertTrue(remoteCommands.allSatisfy(\.isEnabled))
+        second.stop()
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+
+        // Let go of on another thread.
+        final class Box: @unchecked Sendable {
+            var player: YapMeetingPlayback?
+        }
+        let box = Box()
+        box.player = try playing()
+        box.player?.pause()
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        DispatchQueue.global().async { box.player = nil }
+        try await waitUntil { MPNowPlayingInfoCenter.default().nowPlayingInfo == nil }
+        XCTAssertFalse(remoteCommands.contains(where: \.isEnabled))
+    }
+
     func testAPlayerThatIsLetGoOfLeavesTheSensorOff() throws {
         var player: YapMeetingPlayback? = try playing()
         let stillThere = { [weak player] in player != nil }

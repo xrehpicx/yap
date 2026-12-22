@@ -14,6 +14,8 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     private var muted = false
     /// The recording whose AirPods stem may mute. See `claimMute`.
     private var muteOwner = 0
+    /// The last mute or unmute of that recording that was made. See `setMuted(_:owner:sequence:)`.
+    private var muteSequence: UInt64 = 0
     private var dictating = false
     private var roomPaused = false
     private var holdUntilUptime: TimeInterval = 0
@@ -57,14 +59,18 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         _ = changeMuteOwner(now: now)
     }
 
-    /// Mutes or unmutes for the recording of `owner`. Whether it is still that recording's gate
-    /// is asked under the lock that the change is made under, so nothing can come in between.
-    /// Returns false, having changed nothing, when it is not.
+    /// Mutes or unmutes for the recording of `owner`. Whether it is still that recording's gate,
+    /// and whether nothing later than `sequence` has been made, is asked under the lock that the
+    /// change is made under, so nothing can come in between. Returns false, having changed
+    /// nothing, when it is not.
     @discardableResult
-    func setMuted(_ on: Bool, owner: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+    func setMuted(
+        _ on: Bool, owner: Int, sequence: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard owner == muteOwner else { return false }
+        guard owner == muteOwner, sequence >= muteSequence else { return false }
+        muteSequence = sequence
         changeMuted(on, now: now)
         return true
     }
@@ -72,6 +78,7 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     /// Under the lock.
     private func changeMuteOwner(now: TimeInterval) -> Int {
         changeMuted(false, now: now)
+        muteSequence = 0
         muteOwner += 1
         return muteOwner
     }

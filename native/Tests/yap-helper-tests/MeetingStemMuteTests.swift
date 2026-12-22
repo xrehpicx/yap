@@ -54,7 +54,7 @@ final class MeetingStemMuteTests: XCTestCase {
         let stem = MeetingStemMute(system: fake.system)
         let gate = CollabSourceZeroGate() // Not armed: a meeting recorded alone.
         var shown: [Bool] = []
-        stem.begin(gate: gate, onChange: { shown.append($0) })
+        stem.begin(gate: gate, onChange: { muted, _ in shown.append(muted) })
         stem.waitForSystem()
 
         try fake.set(true)
@@ -81,7 +81,7 @@ final class MeetingStemMuteTests: XCTestCase {
         stem.waitForSystem()
         XCTAssertFalse(fake.isMuted, "nothing is being recorded")
 
-        stem.begin(gate: CollabSourceZeroGate(), onChange: { shown.append($0) })
+        stem.begin(gate: CollabSourceZeroGate(), onChange: { muted, _ in shown.append(muted) })
         stem.setMuted(true)
         stem.waitForSystem()
         XCTAssertTrue(fake.isMuted)
@@ -96,7 +96,7 @@ final class MeetingStemMuteTests: XCTestCase {
         XCTAssertEqual(shown, [true], "the meeting that is over is told nothing more")
 
         var next: [Bool] = []
-        stem.begin(gate: CollabSourceZeroGate(), onChange: { next.append($0) })
+        stem.begin(gate: CollabSourceZeroGate(), onChange: { muted, _ in next.append(muted) })
         stem.waitForSystem()
         try fake.set(true)
         settleMain()
@@ -122,7 +122,7 @@ final class MeetingStemMuteTests: XCTestCase {
             })
             var first: [Bool] = []
             var second: [Bool] = []
-            stem.begin(gate: gate, onChange: { first.append($0) })
+            stem.begin(gate: gate, onChange: { muted, _ in first.append(muted) })
             stem.waitForSystem()
             if !squeeze { try fake.set(true) }
             settleMain()
@@ -137,7 +137,7 @@ final class MeetingStemMuteTests: XCTestCase {
             XCTAssertEqual(heldUp.wait(timeout: .now() + 30), .success)
 
             stem.end()
-            stem.begin(gate: gate, onChange: { second.append($0) })
+            stem.begin(gate: gate, onChange: { muted, _ in second.append(muted) })
             stem.waitForSystem()
             // The second recording is muted by its own user, or not: the opposite of the squeeze.
             if !squeeze { try fake.set(true) }
@@ -161,20 +161,172 @@ final class MeetingStemMuteTests: XCTestCase {
         }
     }
 
+    /// Two squeezes of one recording: the first is held up before it reaches the gate, and goes
+    /// on once the second is through.
+    func testASqueezeHeldUpBehindALaterOneOfTheSameRecordingIsDropped() throws {
+        for heldUpMutes in [true, false] {
+            let fake = FakeSystem()
+            let gate = CollabSourceZeroGate()
+            let heldUp = DispatchSemaphore(value: 0)
+            let goOn = DispatchSemaphore(value: 0)
+            let isHolding = Flag()
+            let stem = MeetingStemMute(system: fake.system, willSilence: { _ in
+                guard isHolding.take() else { return }
+                heldUp.signal()
+                goOn.wait()
+            })
+            var shown: [Bool] = []
+            stem.begin(gate: gate, onChange: { muted, _ in shown.append(muted) })
+            stem.waitForSystem()
+            if !heldUpMutes { try fake.set(true) }
+            settleMain()
+            shown = []
+
+            isHolding.set()
+            let returned = expectation(description: "the first squeeze has returned")
+            Thread.detachNewThread {
+                do { try fake.set(heldUpMutes) } catch { XCTFail("\(error)") }
+                returned.fulfill()
+            }
+            XCTAssertEqual(heldUp.wait(timeout: .now() + 30), .success)
+            try fake.set(!heldUpMutes)
+            settleMain()
+
+            goOn.signal()
+            wait(for: [returned], timeout: 30)
+            settleMain()
+            let later = ProcessInfo.processInfo.systemUptime + 1
+            XCTAssertEqual(fake.isMuted, !heldUpMutes)
+            XCTAssertEqual(gate.shouldZero(now: later), !heldUpMutes, "the mic is as the later squeeze left it")
+            XCTAssertEqual(shown, [!heldUpMutes], "and so is what the UI and the room are told")
+            stem.end()
+            stem.waitForSystem()
+        }
+    }
+
+    /// The Mute chip is pressed while a squeeze is held up.
+    func testASqueezeHeldUpBehindTheMuteChipIsDropped() throws {
+        let fake = FakeSystem()
+        let gate = CollabSourceZeroGate()
+        let heldUp = DispatchSemaphore(value: 0)
+        let goOn = DispatchSemaphore(value: 0)
+        let isHolding = Flag()
+        let stem = MeetingStemMute(system: fake.system, willSilence: { _ in
+            guard isHolding.take() else { return }
+            heldUp.signal()
+            goOn.wait()
+        })
+        var state = MeetingMuteState()
+        state.begin(at: stem.begin(gate: gate, onChange: { _ = state.apply($0, at: $1) }))
+        stem.waitForSystem()
+        XCTAssertTrue(state.apply(true, at: try XCTUnwrap(stem.setMuted(true))))
+        XCTAssertTrue(gate.shouldZero(), "at once")
+        stem.waitForSystem()
+        settleMain()
+
+        isHolding.set()
+        let returned = expectation(description: "the squeeze has returned")
+        Thread.detachNewThread {
+            do { try fake.set(false) } catch { XCTFail("\(error)") }
+            returned.fulfill()
+        }
+        XCTAssertEqual(heldUp.wait(timeout: .now() + 30), .success)
+        _ = state.apply(true, at: try XCTUnwrap(stem.setMuted(true)))
+        stem.waitForSystem()
+        goOn.signal()
+        wait(for: [returned], timeout: 30)
+        settleMain()
+        XCTAssertTrue(fake.isMuted)
+        XCTAssertTrue(gate.shouldZero(now: ProcessInfo.processInfo.systemUptime + 1))
+        XCTAssertTrue(state.isMuted)
+        stem.end()
+        stem.waitForSystem()
+    }
+
+    /// macOS answers a press of the Mute chip with a call of its own. When that is held up, it
+    /// does not undo the next press.
+    func testTheAnswerToOnePressOfTheChipDoesNotUndoTheNext() throws {
+        for first in [true, false] {
+            let fake = FakeSystem()
+            let gate = CollabSourceZeroGate()
+            let heldUp = DispatchSemaphore(value: 0)
+            let goOn = DispatchSemaphore(value: 0)
+            let isHolding = Flag()
+            let stem = MeetingStemMute(system: fake.system, willSilence: { _ in
+                guard isHolding.take() else { return }
+                heldUp.signal()
+                goOn.wait()
+            })
+            var shown: [Bool] = []
+            stem.begin(gate: gate, onChange: { muted, _ in shown.append(muted) })
+            if !first { stem.setMuted(true) }
+            stem.waitForSystem()
+            settleMain()
+            shown = []
+
+            isHolding.set()
+            XCTAssertNotNil(stem.setMuted(first))
+            XCTAssertEqual(heldUp.wait(timeout: .now() + 30), .success)
+            XCTAssertNotNil(stem.setMuted(!first))
+            goOn.signal()
+            stem.waitForSystem()
+            settleMain()
+            XCTAssertEqual(fake.isMuted, !first)
+            XCTAssertEqual(gate.shouldZero(now: ProcessInfo.processInfo.systemUptime + 1), !first)
+            XCTAssertEqual(shown, [!first], "the first press is never shown again")
+            stem.end()
+            stem.waitForSystem()
+        }
+    }
+
+    /// `MeetingController`'s own check: two squeezes passed the gate in order, and the news of
+    /// them reached the main thread the other way round.
+    func testNewsThatComesInTheWrongOrderIsRefused() {
+        var state = MeetingMuteState()
+        XCTAssertFalse(state.apply(true, at: .init(generation: 1, sequence: 1)), "nothing is being recorded")
+        state.begin(at: .init(generation: 1, sequence: 10))
+        XCTAssertFalse(state.apply(true, at: .init(generation: 1, sequence: 9)))
+        XCTAssertTrue(state.apply(true, at: .init(generation: 1, sequence: 12)))
+        XCTAssertFalse(state.apply(false, at: .init(generation: 1, sequence: 11)))
+        XCTAssertTrue(state.isMuted)
+        // One that changes nothing is still the latest.
+        XCTAssertFalse(state.apply(true, at: .init(generation: 1, sequence: 14)))
+        XCTAssertFalse(state.apply(false, at: .init(generation: 1, sequence: 13)))
+        XCTAssertTrue(state.isMuted)
+
+        state.begin(at: .init(generation: 3, sequence: 16))
+        XCTAssertFalse(state.isMuted)
+        XCTAssertFalse(state.apply(true, at: .init(generation: 1, sequence: 17)), "of another recording")
+        XCTAssertTrue(state.apply(true, at: .init(generation: 3, sequence: 17)))
+        state.end()
+        XCTAssertFalse(state.isMuted)
+        XCTAssertFalse(state.apply(true, at: .init(generation: 3, sequence: 18)))
+    }
+
+    func testTheGateRefusesWhatIsOlderThanWhatItHas() {
+        let gate = CollabSourceZeroGate()
+        let owner = gate.claimMute(now: 0)
+        XCTAssertTrue(gate.setMuted(true, owner: owner, sequence: 3, now: 1))
+        XCTAssertFalse(gate.setMuted(false, owner: owner, sequence: 2, now: 1))
+        XCTAssertTrue(gate.shouldZero(now: 2))
+        XCTAssertTrue(gate.setMuted(false, owner: owner, sequence: 3, now: 2), "the same one again")
+        XCTAssertFalse(gate.shouldZero(now: 3))
+    }
+
     func testTheGateRefusesWhoeverHadItBefore() {
         let gate = CollabSourceZeroGate()
         let first = gate.claimMute(now: 0)
-        XCTAssertTrue(gate.setMuted(true, owner: first, now: 0))
+        XCTAssertTrue(gate.setMuted(true, owner: first, sequence: 5, now: 0))
         let second = gate.claimMute(now: 10)
         XCTAssertFalse(gate.shouldZero(now: 11), "a recording begins unmuted")
-        XCTAssertFalse(gate.setMuted(true, owner: first, now: 11))
+        XCTAssertFalse(gate.setMuted(true, owner: first, sequence: 6, now: 11))
         XCTAssertFalse(gate.shouldZero(now: 11))
-        XCTAssertTrue(gate.setMuted(true, owner: second, now: 11))
+        XCTAssertTrue(gate.setMuted(true, owner: second, sequence: 1, now: 11))
         gate.releaseMute(owner: first, now: 12)
         XCTAssertTrue(gate.shouldZero(now: 13), "the first has nothing to release any more")
         gate.releaseMute(owner: second, now: 14)
         XCTAssertFalse(gate.shouldZero(now: 15))
-        XCTAssertFalse(gate.setMuted(true, owner: second, now: 15), "nor after its end, with none begun since")
+        XCTAssertFalse(gate.setMuted(true, owner: second, sequence: 2, now: 15), "nor after its end, with none begun since")
         XCTAssertFalse(gate.shouldZero(now: 15))
     }
 
