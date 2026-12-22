@@ -1,0 +1,675 @@
+import XCTest
+@testable import YapCore
+
+/// Tells, Tape, Stretch and Stride: what is felt, how the text is wound back and forward,
+/// how a word is made longer, and how the phone is being held.
+final class YapKeyboardTactileCraftTests: XCTestCase {
+
+    // MARK: - Tells
+
+    private func tells(
+        _ profile: YapTellsHapticProfile = .crisp, enabled: Bool = false, blank: Bool = true, keyUp: Bool = true
+    ) -> YapTellsHapticEngine {
+        YapTellsHapticEngine(policy: YapTellsPolicy(
+            hapticProfile: profile, tellsEnabled: enabled, isBlankTheme: blank, keyUpEnabled: keyUp
+        ))
+    }
+
+    func testTellsAreOnForBlankThemesOrWhenAskedFor() {
+        for theme in ["blank", "glassBlank", "phantomGlass"] {
+            XCTAssertTrue(YapTellsPolicy.isBlankTheme(rawValue: theme), theme)
+        }
+        XCTAssertFalse(YapTellsPolicy.isBlankTheme(rawValue: "systemGlass"))
+
+        var settings = YapKeyboardRuntimeSettings()
+        XCTAssertFalse(YapTellsPolicy(settings: settings).feelsTyping)
+        XCTAssertTrue(YapTellsPolicy(settings: settings, tellsEnabled: true).feelsTyping)
+        settings.themeID = .blank
+        XCTAssertTrue(YapTellsPolicy(settings: settings).feelsTyping)
+        XCTAssertFalse(YapTellsPolicy(settings: settings, hapticProfile: .off, tellsEnabled: true).feelsTyping)
+        settings.hapticFeedbackEnabled = false
+        XCTAssertFalse(YapTellsPolicy(settings: settings, tellsEnabled: true).feelsTyping)
+        XCTAssertFalse(YapTellsPolicy(settings: settings, tellsEnabled: true).feelsGestures)
+    }
+
+    func testAKeyIsSoftGoingDownAndCrispComingUp() {
+        var engine = tells()
+        XCTAssertEqual(engine.keyDown("a", at: 1), .keyDownSoft(intensity: 0.45))
+        XCTAssertEqual(engine.keyUp("a", at: 1.05), .keyUpCrisp(intensity: 0.35))
+        XCTAssertNil(engine.keyUp("a", at: 1.1), "It is already up")
+        _ = engine.keyDown("b", at: 2)
+        engine.keyCancelled("b")
+        XCTAssertNil(engine.keyUp("b", at: 2.1))
+    }
+
+    func testFastTypingIsFeltGoingDownOnly() {
+        var engine = tells()
+        XCTAssertNotNil(engine.keyDown("a", at: 1))
+        XCTAssertNotNil(engine.keyDown("b", at: 1.074))
+        XCTAssertNil(engine.keyUp("a", at: 1.2))
+        XCTAssertNil(engine.keyUp("b", at: 1.25))
+        // Slow again, and felt again.
+        _ = engine.keyDown("c", at: 2)
+        XCTAssertNotNil(engine.keyUp("c", at: 2.06))
+    }
+
+    func testExactlySeventyFiveMillisecondsIsNotFast() {
+        var engine = tells()
+        _ = engine.keyDown("a", at: 1)
+        _ = engine.keyUp("a", at: 1.03)
+        _ = engine.keyDown("b", at: 1.075)
+        XCTAssertNotNil(engine.keyUp("b", at: 1.2))
+    }
+
+    func testAnUpStrokeRightAfterAnotherKeyWentDownIsLeftOut() {
+        var engine = tells()
+        _ = engine.keyDown("a", at: 1)
+        _ = engine.keyDown("b", at: 1.1)
+        XCTAssertNil(engine.keyUp("a", at: 1.11))
+        XCTAssertNotNil(engine.keyUp("b", at: 1.2))
+    }
+
+    func testTheProfileOrTheSwitchTurnsUpStrokesOff() {
+        for var engine in [tells(.whisper), tells(keyUp: false)] {
+            XCTAssertNotNil(engine.keyDown("a", at: 1))
+            XCTAssertNil(engine.keyUp("a", at: 1.2))
+        }
+    }
+
+    func testACorrectionIsTwoTicksAndNeverThree() {
+        for trigger in YapTellWordTrigger.allCases {
+            var engine = tells()
+            _ = engine.keyDown("space", at: 1)
+            let signal = engine.wordFinished(typed: "teh", committed: "the", isKnown: false, trigger: trigger, at: 1.09)
+            XCTAssertEqual(signal, .autocorrectDoubleTick(firstIntensity: 0.7, secondDelayMs: 70, secondIntensity: 0.9))
+            XCTAssertNil(engine.keyUp("space", at: 1.09))
+            _ = engine.keyDown("a", at: 1.5)
+            XCTAssertNotNil(engine.keyUp("a", at: 1.6))
+        }
+    }
+
+    func testAnUnknownWordIsAThudOnSpaceOnly() {
+        var engine = tells()
+        XCTAssertEqual(
+            engine.wordFinished(typed: "yapp", committed: "yapp", isKnown: false, trigger: .space, at: 1),
+            .unknownWordThud(intensity: 0.5)
+        )
+        XCTAssertNil(engine.wordFinished(typed: "yapp", committed: "yapp", isKnown: false, trigger: .punctuation, at: 2))
+        XCTAssertNil(engine.wordFinished(typed: "yes", committed: "yes", isKnown: true, trigger: .space, at: 3))
+        XCTAssertNil(engine.wordFinished(typed: "", committed: "", isKnown: false, trigger: .space, at: 4))
+        XCTAssertNil(
+            engine.wordFinished(typed: "don't", committed: "don’t", isKnown: true, trigger: .space, at: 5),
+            "A curly apostrophe is not a correction"
+        )
+    }
+
+    func testOffIsSilent() {
+        var engine = tells(.off, enabled: true)
+        XCTAssertNil(engine.keyDown("a", at: 1))
+        XCTAssertNil(engine.keyUp("a", at: 1.2))
+        XCTAssertNil(engine.wordFinished(typed: "teh", committed: "the", isKnown: false, trigger: .space, at: 2))
+        XCTAssertNil(engine.wordFinished(typed: "yapp", committed: "yapp", isKnown: false, trigger: .space, at: 3))
+        XCTAssertNil(engine.tapeDetent())
+        XCTAssertNil(engine.stretchTick())
+        XCTAssertNil(engine.hostDiverged())
+    }
+
+    func testGesturesAreFeltOnEveryTheme() {
+        var engine = tells(blank: false)
+        XCTAssertNil(engine.keyDown("a", at: 1))
+        XCTAssertEqual(engine.tapeDetent(), .tapeDetent(intensity: 0.5))
+        XCTAssertEqual(engine.stretchTick(), .stretchTick(intensity: 0.4))
+        XCTAssertEqual(engine.hostDiverged(), .hostDivergedThud(intensity: 0.7))
+    }
+
+    func testStrengthFollowsTheProfileAndNeverPassesOne() {
+        var mechanical = tells(.mechanical)
+        guard case .autocorrectDoubleTick(_, _, let second)? = mechanical.wordFinished(
+            typed: "teh", committed: "the", isKnown: false, trigger: .space, at: 1
+        ) else { return XCTFail("No double tick") }
+        XCTAssertEqual(second, 1)
+        var whisper = tells(.whisper)
+        XCTAssertEqual(whisper.keyDown("a", at: 1), .keyDownSoft(intensity: 0.45 * 0.6))
+    }
+
+    func testTellsSurviveTimesThatAreNotTimes() {
+        var engine = tells()
+        XCTAssertNotNil(engine.keyDown("a", at: .nan))
+        XCTAssertNil(engine.keyUp("a", at: .infinity))
+        _ = engine.keyDown("b", at: 5)
+        XCTAssertNotNil(engine.keyUp("b", at: 5.2))
+    }
+
+    // MARK: - Tape
+
+    /// A text field and the journal beside it, wired as the keyboard wires them.
+    private final class Deck {
+        let bridge: YapInMemoryTextBridge
+        var tape = YapTapeJournalEngine()
+        var isSensitive = false
+
+        init(_ text: String = "") {
+            bridge = YapInMemoryTextBridge(text: text, documentIdentifier: "one")
+            tape.sync(field)
+        }
+
+        var field: YapTapeField {
+            YapTapeField(
+                documentIdentifier: bridge.documentIdentifier,
+                isSensitive: isSensitive,
+                contextBeforeInput: bridge.documentContextBeforeInput,
+                hasSelection: bridge.selectedText != nil
+            )
+        }
+        var text: String { bridge.text }
+
+        func type(_ text: String) {
+            for character in text {
+                let before = bridge.textBeforeCursor
+                bridge.insertText(String(character))
+                if YapTapeJournalEngine.endsSentence(typing: String(character), after: before) {
+                    tape.record(.sentence, inserted: String(character), in: field)
+                } else {
+                    tape.noteTyping(inserted: String(character))
+                }
+            }
+        }
+
+        func backspace(_ count: Int = 1) {
+            for _ in 0..<count {
+                let last = bridge.textBeforeCursor.last.map(String.init) ?? ""
+                bridge.deleteBackward()
+                tape.noteTyping(deleted: last, inserted: "")
+            }
+        }
+
+        @discardableResult
+        func put(_ kind: YapTapeCheckpointKind, _ inserted: String, replacing deleted: String = "") -> YapTapeCheckpoint? {
+            for _ in deleted { bridge.deleteBackward() }
+            bridge.insertText(inserted)
+            return tape.record(kind, deleted: deleted, inserted: inserted, in: field)
+        }
+
+        @discardableResult
+        func apply(_ result: YapTapeStepResult) -> YapTapeStepResult {
+            if case .edit(let edit) = result {
+                for _ in 0..<edit.deleteBackwardCount { bridge.deleteBackward() }
+                if !edit.insertText.isEmpty { bridge.insertText(edit.insertText) }
+            }
+            return result
+        }
+
+        @discardableResult func undo() -> YapTapeStepResult { apply(tape.undo(in: field)) }
+        @discardableResult func redo() -> YapTapeStepResult { apply(tape.redo(in: field)) }
+        @discardableResult func move(to index: Int) -> YapTapeStepResult { apply(tape.move(to: index, in: field)) }
+    }
+
+    func testCheckpointsSayWhatTheyAre() {
+        let deck = Deck()
+        deck.type("Hi there. ")
+        deck.put(.dictation, "This was spoken. ")
+        deck.put(.paste, "https://example.com")
+        XCTAssertEqual(deck.tape.checkpoints.map(\.label), ["Sentence", "Dictation", "Paste"])
+        XCTAssertEqual(deck.tape.checkpoints.map(\.deltaText), ["Hi there. ", "This was spoken. ", "https://example.com"])
+        XCTAssertEqual(deck.tape.checkpoints[1].tailContext, "Hi there. This was spoken. ")
+        XCTAssertEqual(Set(deck.tape.checkpoints.map(\.id)).count, 3)
+        XCTAssertEqual(deck.tape.currentIndex, 3)
+    }
+
+    func testEveryCheckpointIsReachedExactlyFromEveryOther() {
+        let deck = Deck("Before. ")
+        var states = [deck.text]
+        deck.type("One 👨‍👩‍👧. "); states.append(deck.text)
+        deck.put(.dictation, "Café au lait is so"); states.append(deck.text)
+        deck.put(.stretch, "sooo", replacing: "so"); states.append(deck.text)
+        deck.put(.paste, "\nline\nline"); states.append(deck.text)
+        deck.put(.swipeBurst, " swiped"); states.append(deck.text)
+        XCTAssertEqual(deck.tape.checkpoints.count, 5)
+
+        for from in states.indices {
+            for to in states.indices {
+                deck.move(to: from)
+                XCTAssertEqual(deck.text, states[from], "at \(from)")
+                deck.move(to: to)
+                XCTAssertEqual(deck.text, states[to], "\(from) to \(to)")
+                XCTAssertEqual(deck.tape.currentIndex, to)
+            }
+        }
+    }
+
+    func testTheRibbonTicksAtEachDetentBothWaysAndStopsAtTheEnds() {
+        let deck = Deck()
+        for word in ["One. ", "Two. ", "Three. "] { deck.put(.dictation, word) }
+        XCTAssertTrue(deck.tape.beginScrub(in: deck.field))
+
+        XCTAssertEqual(deck.tape.scrub(dx: -23), YapTapeScrubTarget(index: 3, checkpoint: deck.tape.checkpoints[2], detentTicks: 0))
+        var target = deck.tape.scrub(dx: -24)
+        XCTAssertEqual(target.index, 2)
+        XCTAssertEqual(target.detentTicks, 1)
+        // A finger resting on the edge does not rattle.
+        XCTAssertEqual(deck.tape.scrub(dx: -23.5).detentTicks, 0)
+        XCTAssertEqual(deck.tape.scrub(dx: -24.2).detentTicks, 0)
+
+        target = deck.tape.scrub(dx: -500)
+        XCTAssertEqual(target, YapTapeScrubTarget(index: 0, checkpoint: nil, detentTicks: 2))
+        XCTAssertEqual(deck.apply(deck.tape.move(to: target.index, in: deck.field)),
+                       .edit(YapTapeStepEdit(deleteBackwardCount: 17, insertText: "", targetIndex: 0)))
+        XCTAssertEqual(deck.text, "")
+
+        target = deck.tape.scrub(dx: 0)
+        XCTAssertEqual(target.index, 3)
+        XCTAssertEqual(target.detentTicks, 3)
+        deck.move(to: target.index)
+        XCTAssertEqual(deck.text, "One. Two. Three. ")
+
+        for dx in [Double.nan, .infinity, -.infinity] {
+            XCTAssertEqual(deck.tape.scrub(dx: dx).detentTicks, 0)
+        }
+        deck.tape.endScrub()
+        XCTAssertEqual(deck.tape.scrub(dx: -48).index, 3)
+    }
+
+    func testTakingHoldOfTheRibbonKeepsWhatWasTyped() {
+        let deck = Deck()
+        deck.put(.dictation, "Spoken. ")
+        deck.type("and typed")
+        XCTAssertTrue(deck.tape.beginScrub(in: deck.field))
+        XCTAssertEqual(deck.tape.checkpoints.last?.label, "Typing")
+        deck.move(to: 1)
+        XCTAssertEqual(deck.text, "Spoken. ")
+        deck.move(to: 2)
+        XCTAssertEqual(deck.text, "Spoken. and typed")
+    }
+
+    func testTheRibbonHasNothingToHoldWhenThereIsNoHistoryOrTheTypedTextIsGone() {
+        let empty = Deck("Already here. ")
+        XCTAssertFalse(empty.tape.beginScrub(in: empty.field))
+        let deck = Deck()
+        deck.type("typed")
+        deck.bridge.setText("replaced")
+        XCTAssertFalse(deck.tape.beginScrub(in: deck.field))
+        XCTAssertEqual(deck.undo(), .unchanged)
+        XCTAssertEqual(deck.text, "replaced")
+    }
+
+    func testUndoingADictationLeavesWhatWasTypedAheadOfIt() {
+        let deck = Deck()
+        deck.type("Hi ")
+        deck.put(.dictation, "spoken words")
+        XCTAssertEqual(deck.tape.checkpoints.map(\.label), ["Typing", "Dictation"])
+        deck.undo()
+        XCTAssertEqual(deck.text, "Hi ")
+    }
+
+    func testTheHostChangingTheTextStopsEverything() {
+        let changes: [(String, (YapInMemoryTextBridge) -> Void)] = [
+            ("added", { $0.setText($0.text + "X") }),
+            ("rewrote", { $0.setText("Something else") }),
+            ("cleared", { $0.setText("") }),
+            ("cut the start off", { $0.setText("wo. ") }),
+            ("moved the cursor", { $0.moveCursor(toGraphemeOffset: 3) }),
+            ("selected", { $0.moveCursor(toGraphemeOffset: 5); $0.selectForward(graphemes: 5) })
+        ]
+        for (name, change) in changes {
+            let deck = Deck()
+            deck.put(.dictation, "One. ")
+            deck.put(.dictation, "Two. ")
+            let whole = deck.text
+            change(deck.bridge)
+            let after = deck.text
+            XCTAssertEqual(deck.undo(), .hostDiverged, name)
+            XCTAssertEqual(deck.move(to: 0), .hostDiverged, name)
+            XCTAssertEqual(deck.text, after, name)
+            XCTAssertEqual(deck.tape.currentIndex, 2, name)
+            // Put back, it works again.
+            deck.bridge.setText(whole)
+            deck.undo()
+            XCTAssertEqual(deck.text, "One. ", name)
+        }
+    }
+
+    func testRedoIsNotPutIntoAFieldThatWasCleared() {
+        let deck = Deck()
+        deck.put(.dictation, "One. ")
+        deck.put(.dictation, "Two. ")
+        deck.undo()
+        deck.bridge.setText("")
+        XCTAssertEqual(deck.redo(), .hostDiverged)
+        XCTAssertEqual(deck.text, "")
+    }
+
+    func testAHostThatShowsOnlyPartOfTheDeletionIsNotTrusted() {
+        let deck = Deck()
+        deck.put(.dictation, String(repeating: "word ", count: 40))
+        deck.bridge.contextWindow = 100
+        XCTAssertEqual(deck.undo(), .hostDiverged)
+        deck.bridge.contextWindow = 200
+        deck.undo()
+        XCTAssertEqual(deck.text, "")
+    }
+
+    func testRecordingAfterTheTextChangedStartsOver() {
+        let deck = Deck()
+        deck.put(.dictation, "One. ")
+        deck.bridge.setText("Not ours. ")
+        deck.put(.paste, "Pasted")
+        XCTAssertEqual(deck.tape.checkpoints.map(\.label), ["Paste"])
+        deck.undo()
+        XCTAssertEqual(deck.text, "Not ours. ")
+        XCTAssertEqual(deck.undo(), .unchanged)
+    }
+
+    func testAnotherDocumentOrNoneForgetsEverything() {
+        let deck = Deck()
+        deck.put(.dictation, "One. ")
+        deck.bridge.documentIdentifier = "two"
+        XCTAssertEqual(deck.undo(), .unchanged)
+        XCTAssertEqual(deck.text, "One. ")
+        XCTAssertTrue(deck.tape.checkpoints.isEmpty)
+        XCTAssertEqual(deck.tape.documentIdentifier, "two")
+
+        XCTAssertNotNil(deck.put(.dictation, "Two. "))
+        deck.bridge.documentIdentifier = nil
+        XCTAssertFalse(deck.tape.sync(deck.field))
+        XCTAssertTrue(deck.tape.checkpoints.isEmpty)
+        XCTAssertNil(deck.put(.dictation, "Three. "))
+        XCTAssertFalse(deck.tape.canUndo)
+    }
+
+    func testASensitiveFieldIsNeverRemembered() {
+        let deck = Deck()
+        deck.put(.dictation, "One. ")
+        deck.isSensitive = true
+        XCTAssertNil(deck.put(.paste, "hunter2"))
+        XCTAssertTrue(deck.tape.checkpoints.isEmpty)
+        deck.type("secret. ")
+        XCTAssertFalse(deck.tape.beginScrub(in: deck.field))
+        XCTAssertEqual(deck.undo(), .unchanged)
+        XCTAssertFalse(String(reflecting: deck.tape).contains("hunter2"))
+        XCTAssertFalse(String(reflecting: deck.tape).contains("secret"))
+    }
+
+    func testFortyCheckpointsAreKept() {
+        let deck = Deck()
+        for index in 0..<50 { deck.put(.dictation, "Part \(index). ") }
+        XCTAssertEqual(deck.tape.checkpoints.count, 40)
+        XCTAssertEqual(deck.tape.checkpoints.first?.deltaText, "Part 10. ")
+        XCTAssertEqual(deck.tape.currentIndex, 40)
+        let whole = deck.text
+        deck.move(to: 0)
+        XCTAssertEqual(deck.text, (0..<10).map { "Part \($0). " }.joined())
+        deck.move(to: 40)
+        XCTAssertEqual(deck.text, whole)
+    }
+
+    func testHugePastesDoNotPileUp() {
+        let deck = Deck()
+        let paste = String(repeating: "x", count: 150_000)
+        for _ in 0..<4 { deck.put(.paste, paste) }
+        XCTAssertEqual(deck.tape.checkpoints.count, 2)
+        XCTAssertNil(deck.put(.paste, String(repeating: "y", count: YapTapeJournalEngine.maximumRetainedBytes + 1)))
+        XCTAssertTrue(deck.tape.checkpoints.isEmpty)
+    }
+
+    func testTheButtonsGoFiveStepsBackAndAllTheWayForward() {
+        let deck = Deck()
+        for index in 0..<8 { deck.put(.dictation, "\(index). ") }
+        let whole = deck.text
+        XCTAssertFalse(deck.tape.canRedo)
+        for _ in 0..<5 { XCTAssertNotEqual(deck.undo(), .unchanged) }
+        XCTAssertEqual(deck.text, "0. 1. 2. ")
+        XCTAssertFalse(deck.tape.canUndo)
+        XCTAssertEqual(deck.undo(), .unchanged)
+        for _ in 0..<5 { XCTAssertNotEqual(deck.redo(), .unchanged) }
+        XCTAssertEqual(deck.text, whole)
+        XCTAssertEqual(deck.redo(), .unchanged)
+    }
+
+    func testTypingAfterUndoForgetsWhatWasUndone() {
+        let deck = Deck()
+        deck.put(.dictation, "One. ")
+        deck.put(.dictation, "Two. ")
+        deck.undo()
+        deck.type("x")
+        XCTAssertFalse(deck.tape.canRedo)
+        deck.undo()
+        XCTAssertEqual(deck.text, "One. ")
+        deck.redo()
+        XCTAssertEqual(deck.text, "One. x")
+    }
+
+    func testDeletingIntoACheckpointCanBeUndone() {
+        let deck = Deck()
+        deck.put(.dictation, "One two three")
+        deck.backspace(5)
+        deck.type("four. ")
+        deck.undo()
+        XCTAssertEqual(deck.text, "One two three")
+        deck.undo()
+        XCTAssertEqual(deck.text, "")
+        deck.move(to: 2)
+        XCTAssertEqual(deck.text, "One two four. ")
+    }
+
+    func testSwipesInARowAreOneCheckpoint() {
+        let deck = Deck()
+        for word in ["these ", "were ", "swiped "] { deck.put(.swipeBurst, word) }
+        XCTAssertEqual(deck.tape.checkpoints.map(\.deltaText), ["these were swiped "])
+        deck.type("x")
+        deck.put(.swipeBurst, "again ")
+        XCTAssertEqual(deck.tape.checkpoints.map(\.label), ["Swipe", "Typing", "Swipe"])
+    }
+
+    func testWhatEndsASentence() {
+        XCTAssertTrue(YapTapeJournalEngine.endsSentence(typing: " ", after: "Done."))
+        XCTAssertTrue(YapTapeJournalEngine.endsSentence(typing: " ", after: "“Done?”"))
+        XCTAssertTrue(YapTapeJournalEngine.endsSentence(typing: "\n", after: "Done"))
+        XCTAssertTrue(YapTapeJournalEngine.endsSentence(typing: ". ", after: "Done"))
+        XCTAssertFalse(YapTapeJournalEngine.endsSentence(typing: " ", after: "Done. "))
+        XCTAssertFalse(YapTapeJournalEngine.endsSentence(typing: " ", after: "Done"))
+        XCTAssertFalse(YapTapeJournalEngine.endsSentence(typing: ".", after: "Done"))
+        XCTAssertFalse(YapTapeJournalEngine.endsSentence(typing: "\n", after: ""))
+    }
+
+    // MARK: - Stretch
+
+    private func stretched(_ word: String, by count: Int) -> String? {
+        guard var engine = YapStretchWordEngine(word: word) else { return nil }
+        return engine.update(dx: Double(count) * 12).text
+    }
+
+    func testEachWordIsHeldWhereItIsSaid() {
+        let expected = [
+            "so": "soooo", "no": "noooo", "NO": "NOOOO", "yes": "yessss", "?": "????", "!": "!!!!",
+            "wait": "waaaait", "nice": "niiiice", "hey": "heyyyy", "hmm": "hmmmmm", "shh": "shhhhh",
+            "you": "youuuu", "love": "loooove", "the": "theeee", "oh": "ohhhh", "yeah": "yeahhhh",
+            "quick": "quiiiick", "Ok": "Ooook", "OK": "OOOOK", "I": "IIII", "don't": "doooon't",
+            "what?": "what????", "wait...": "wait......", "café": "caféééé", "😂": "😂😂😂😂", "why": "whyyyy"
+        ]
+        for (word, long) in expected {
+            XCTAssertEqual(stretched(word, by: 3), long, word)
+        }
+    }
+
+    func testSomeThingsAreNotStretched() {
+        for word in ["", " ", "two words", "100", "b4", "'", "“”"] {
+            XCTAssertNil(YapStretchWordEngine(word: word), word)
+        }
+    }
+
+    func testDraggingBackShrinksToTheWordItWas() throws {
+        var engine = try XCTUnwrap(YapStretchWordEngine(word: "wait"))
+        var shown = "wait"
+        for dx in [0.0, 11, 12, 30, 60, 144, 90, 36, 12, 5, 0] {
+            let update = engine.update(dx: dx)
+            shown = String(shown.dropLast(update.deleteBackwardCount)) + update.insertText
+            XCTAssertEqual(shown, update.text, "\(dx)")
+        }
+        XCTAssertEqual(shown, "wait")
+        XCTAssertEqual(engine.extraCount, 0)
+        XCTAssertFalse(engine.commit().autocorrectExempt)
+        XCTAssertEqual(engine.update(dx: -80).text, "wait")
+    }
+
+    func testOneTickForEachCharacterEitherWay() throws {
+        var engine = try XCTUnwrap(YapStretchWordEngine(word: "so"))
+        XCTAssertEqual(
+            engine.update(dx: 12),
+            YapStretchUpdate(text: "soo", extraCount: 1, tickCount: 1, deleteBackwardCount: 0, insertText: "o")
+        )
+        XCTAssertEqual(engine.update(dx: 13).tickCount, 0)
+        XCTAssertTrue(engine.update(dx: 11.5).isUnchanged, "The edge does not rattle")
+        XCTAssertEqual(engine.update(dx: 49).tickCount, 3)
+        XCTAssertEqual(
+            engine.update(dx: 24),
+            YapStretchUpdate(text: "sooo", extraCount: 2, tickCount: 2, deleteBackwardCount: 2, insertText: "")
+        )
+        XCTAssertEqual(engine.update(dx: .nan).tickCount, 0)
+        XCTAssertEqual(engine.update(dx: 0).tickCount, 2)
+    }
+
+    func testTwelveCharactersAreTheMost() throws {
+        var engine = try XCTUnwrap(YapStretchWordEngine(word: "so"))
+        let update = engine.update(dx: 10_000)
+        XCTAssertEqual(update.extraCount, 12)
+        XCTAssertEqual(update.tickCount, 12)
+        XCTAssertEqual(update.text, "so" + String(repeating: "o", count: 12))
+        XCTAssertEqual(engine.update(dx: .greatestFiniteMagnitude).tickCount, 0)
+    }
+
+    func testAStretchedWordIsLeftAloneByAutocorrect() throws {
+        var engine = try XCTUnwrap(YapStretchWordEngine(word: "so"))
+        _ = engine.update(dx: 24)
+        XCTAssertEqual(
+            engine.commit(),
+            YapStretchCommit(originalWord: "so", text: "sooo", extraCount: 2, autocorrectExempt: true)
+        )
+    }
+
+    // MARK: - Stride
+
+    /// Feeds `seconds` of motion at 25 Hz and returns every posture passed through.
+    @discardableResult
+    private func feed(
+        _ engine: inout YapStridePostureEngine, from start: TimeInterval, seconds: Double,
+        amplitude: Double = 0, frequency: Double = 2, flat: Bool = false, radius: Double? = nil
+    ) -> [YapStridePosture] {
+        var passed = [engine.posture]
+        for index in 0..<Int(seconds * 25) {
+            let time = start + Double(index) / 25
+            if let radius, index % 10 == 0 {
+                engine.ingest(YapTouchRadiusSample(majorRadius: radius, timestamp: time))
+            }
+            let bounce = amplitude * sin(2 * .pi * frequency * time)
+            let gravity = flat ? (0.0, 0.0, -1.0) : (0.0, -0.8, -0.6)
+            engine.ingest(YapMotionSample(
+                accelX: 0, accelY: bounce * gravity.1, accelZ: bounce * gravity.2,
+                gravityX: gravity.0, gravityY: gravity.1, gravityZ: gravity.2, timestamp: time
+            ))
+            if engine.posture != passed.last { passed.append(engine.posture) }
+        }
+        return passed
+    }
+
+    func testWalkingIsNoticedAndForgiven() {
+        for frequency in [1.6, 2.0, 2.5, 2.9] {
+            var engine = YapStridePostureEngine()
+            XCTAssertEqual(feed(&engine, from: 0, seconds: 8, amplitude: 0.2, frequency: frequency), [.standingThumb, .walking])
+            XCTAssertEqual(engine.adjustment.hitboxSliverMultiplier, 1.35)
+            XCTAssertEqual(engine.adjustment.autocorrectLooseness, 0.25)
+            XCTAssertEqual(engine.adjustment.offsetProfile, .thumb)
+            XCTAssertEqual(engine.gaitBandVariance, 0.02, accuracy: 0.006, "\(frequency) Hz")
+        }
+    }
+
+    func testStandingStillOrSwayingOrShakingIsNotWalking() {
+        for (amplitude, frequency) in [(0.0, 2.0), (0.02, 2.0), (0.2, 0.4), (0.2, 7.0)] {
+            var engine = YapStridePostureEngine()
+            XCTAssertEqual(feed(&engine, from: 0, seconds: 8, amplitude: amplitude, frequency: frequency), [.standingThumb])
+            XCTAssertEqual(engine.adjustment, .normal)
+            XCTAssertEqual(engine.adjustment.hitboxSliverMultiplier, 1)
+            XCTAssertEqual(engine.adjustment.autocorrectLooseness, 0)
+        }
+    }
+
+    func testWalkingDoesNotChatter() {
+        var engine = YapStridePostureEngine()
+        // Between the two thresholds: not enough to begin walking...
+        XCTAssertEqual(feed(&engine, from: 0, seconds: 6, amplitude: 0.055), [.standingThumb])
+        feed(&engine, from: 6, seconds: 6, amplitude: 0.2)
+        XCTAssertEqual(engine.posture, .walking)
+        // ...and not enough to stop.
+        XCTAssertEqual(feed(&engine, from: 12, seconds: 10, amplitude: 0.055), [.walking])
+        // One step missed at a curb is still a walk.
+        XCTAssertEqual(feed(&engine, from: 22, seconds: 0.8), [.walking])
+        XCTAssertEqual(feed(&engine, from: 22.8, seconds: 4, amplitude: 0.2), [.walking])
+        XCTAssertEqual(feed(&engine, from: 26.8, seconds: 8), [.walking, .standingThumb])
+    }
+
+    func testFlatWithSmallTouchesIsAFingertipOnADesk() {
+        var engine = YapStridePostureEngine()
+        XCTAssertEqual(feed(&engine, from: 0, seconds: 6, flat: true, radius: 14), [.standingThumb, .deskFingertip])
+        XCTAssertEqual(engine.adjustment.offsetProfile, .fingertip)
+        XCTAssertEqual(engine.adjustment.hitboxSliverMultiplier, 1)
+        // Radii between the two thresholds, and then none at all, change nothing.
+        XCTAssertEqual(feed(&engine, from: 6, seconds: 6, flat: true, radius: 25), [.deskFingertip])
+        XCTAssertEqual(feed(&engine, from: 12, seconds: 20, flat: true), [.deskFingertip])
+        // Picked up.
+        XCTAssertEqual(feed(&engine, from: 32, seconds: 6, radius: 30), [.deskFingertip, .standingThumb])
+        XCTAssertEqual(engine.adjustment.offsetProfile, .thumb)
+    }
+
+    func testADeskNeedsBothFlatnessAndSmallTouches() {
+        var thumbs = YapStridePostureEngine()
+        XCTAssertEqual(feed(&thumbs, from: 0, seconds: 6, flat: true, radius: 32), [.standingThumb])
+        var tilted = YapStridePostureEngine()
+        XCTAssertEqual(feed(&tilted, from: 0, seconds: 6, flat: false, radius: 14), [.standingThumb])
+        var untouched = YapStridePostureEngine()
+        XCTAssertEqual(feed(&untouched, from: 0, seconds: 6, flat: true), [.standingThumb])
+    }
+
+    func testReadingsThatAreNotNumbersChangeNothing() {
+        var engine = YapStridePostureEngine()
+        feed(&engine, from: 0, seconds: 6, amplitude: 0.2)
+        let before = engine.adjustment
+        for bad in [Double.nan, .infinity, -.infinity] {
+            for field in 0..<7 {
+                var values = [0.1, 0.1, 0.1, 0, -0.8, -0.6, 6.0]
+                values[field] = bad
+                engine.ingest(YapMotionSample(
+                    accelX: values[0], accelY: values[1], accelZ: values[2],
+                    gravityX: values[3], gravityY: values[4], gravityZ: values[5], timestamp: values[6]
+                ))
+            }
+            engine.ingest(YapTouchRadiusSample(majorRadius: bad, timestamp: 6))
+            engine.ingest(YapTouchRadiusSample(majorRadius: 10, timestamp: bad))
+        }
+        XCTAssertEqual(engine.adjustment, before)
+        XCTAssertEqual(feed(&engine, from: 6, seconds: 3, amplitude: 0.2), [.walking])
+        XCTAssertTrue(engine.gaitBandVariance.isFinite)
+
+        // Enormous but finite, and a clock that jumps far ahead and back.
+        engine.ingest(YapMotionSample(
+            accelX: .greatestFiniteMagnitude, accelY: 0, accelZ: 0,
+            gravityX: .greatestFiniteMagnitude, gravityY: 0, gravityZ: 0, timestamp: 1e15
+        ))
+        XCTAssertEqual(feed(&engine, from: 9, seconds: 8), [.walking, .standingThumb])
+        XCTAssertTrue(engine.gaitBandVariance.isFinite)
+    }
+
+    // MARK: - Sources
+
+    func testTheSourcesImportFoundationOnly() throws {
+        let folder = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/YapCore/Keyboard/TactileCraft", isDirectory: true)
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        XCTAssertEqual(files.count, 5)
+        for file in files {
+            let imports = try String(contentsOf: file, encoding: .utf8)
+                .components(separatedBy: .newlines).filter { $0.contains("import ") && !$0.contains("//") }
+            XCTAssertEqual(imports, ["import Foundation"], file.lastPathComponent)
+        }
+    }
+}
