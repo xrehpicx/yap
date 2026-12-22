@@ -427,6 +427,9 @@ public enum PrivacyScrubber {
         return "(?:" + first + "|" + other + ")" + blank + "++" + label("code|pin|password|passcode|number") + "|"
             + label("otp|passcode|2fa") + "|" + label("pin") + blank + "++" + label("code|number")
     }()
+    /// Those and what else says so before a colon or `is`: `Your OTP code`, `MFA:`.
+    private static let clearCodeLabel = "(?:" + clearCodeCue + ")(?:[\\-\\s" + unseen + "]++" + label("code|pin|password|passcode|number") + #"\b){0,2}+|(?:"#
+        + label("mfa") + #"|one[\s\-]?time|(?:two|2)[\s\-]?factor)(?="# + blank + "*+(?:[:=：＝]|" + label("is") + #"\b))"#
     /// What makes the digits next to it a code. Not a zip code, an area code or an error code.
     private static let codeCue = clearCodeCue + "|" + label("pin") + "|"
         + #"(?<!zip[ \-])(?<!area[ \-])(?<!error[ \-])(?<!status[ \-])(?<!exit[ \-])(?<!postal[ \-])(?<!country[ \-])(?<!dress[ \-])"#
@@ -446,21 +449,52 @@ public enum PrivacyScrubber {
         + "]{2,40})(?![A-Za-z0-9" + joiners + "]))"
     /// Nor are `10am`, `30min` and `6-digit` codes.
     private static let notAnAmount = #"(?!(?i:\d{1,4}-?(?:am|pm|st|nd|rd|th|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|times?|digits?|chars?|characters?|letters?|factor|step))(?![A-Za-z0-9]))"#
+    /// One of the parts that `A1B 2C3` is written in. Each has a digit, so the words after a code
+    /// are not part of it. Nor are an amount, a time, a date, a phone number or an address.
+    private static func codePart(_ letters: String, least: Int) -> String {
+        "(?!(?i:2fa)(?![A-Za-z0-9]))" // That is the label of the next one.
+            + #"(?!\d{1,4}-?(?:am|pm|st|nd|rd|th|ms|secs?|mins?|hrs?|h)(?![A-Za-z0-9]))"#
+            + #"(?!(?i:\d{1,4}[\s\-]?(?:am|pm|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|times?|digits?|characters?|attempts?|tries|percent|of))(?![A-Za-z0-9]))"#
+            + #"(?!\d{1,4}[\-\x{2010}-\x{2013}]\d{1,3}[\-\x{2010}-\x{2013}]\d{1,4}(?![A-Za-z0-9]))"#
+            + "(?=[" + letters + joiners + #"]{0,40}\d)["# + letters + "0-9](?:[" + joiners + "]?[" + letters + "0-9]){\(least - 1),39}+"
+            + #"(?![A-Za-z0-9@%]|[.,:/][A-Za-z0-9])"#
+    }
+    /// Two parts or more, with a letter somewhere. Without one they are found as digits.
+    private static func spacedCode(_ letters: String, least: Int = 2) -> String {
+        #"(?<![A-Za-z0-9])(?=[\d\s"# + joiners + unseen + "]{0,60}[" + letters + "])" + codePart(letters, least: least)
+            + "(?:" + blank + "++" + codePart(letters, least: least) + "){1,7}+"
+    }
+    /// The rest of the word that a code was found in, and the parts after that.
+    private static func rest(_ letters: String) -> String {
+        "(?:[" + joiners + "]?[A-Za-z0-9])*+(?:" + blank + "++" + codePart(letters, least: 2) + "){0,7}+"
+    }
 
     // Group 1 is the label when that comes first, and group 2 as much of the code as shows that
     // it is one. `wholeCodes` finds the rest of it.
     private static let codeAfterCue = TrustPattern(
-        #"(?i:\b("# + codeCue + #")\b)[^\d]{0,60}?("# + codeDigits + #"(?!\d)|"# + notAWordAndNumber + codeInCapitals + ")")
+        #"(?i:\b("# + codeCue + #")\b)[^\d]{0,60}?((?:"# + codeDigits + #"(?!\d)|"# + notAWordAndNumber + codeInCapitals + ")" + rest("A-Z")
+            + "|" + spacedCode("A-Z", least: 3) + ")")
     private static let codeRightAfterCue: TrustPattern = {
         let between = #"[\s:=：＝#"'“‘(\[>–—\-"# + unseen + "]"
         let says = "(?i:" + label("is") + ")"
+        // `for Yap`, before `is` or a colon.
+        let about = "(?i:" + blank + "++" + label("for|from|to|of|sent|value|today|now|again|here|below") + "(?:" + blank
+            + #"++[\p{L}'’]{1,20}+){0,3}(?="# + blank + "*+(?:[:=：＝]|" + label("is") + #"\b)))?"#
         return TrustPattern(
-            #"(?i:\b("# + clearCodeCue + #")\b)"# + between + "++(?:" + says + between + "++)?+(" + notAnAmount + mixedCode("A-Za-z", least: 4) + ")"
-                + #"|(?i:\b(?:"# + codeCue + #")\b)"# + blank + "*+(?:[:=：＝]|" + says + ")" + between + "*+()(" + notAnAmount + mixedCode("A-Z", least: 4) + ")")
+            #"(?i:\b("# + clearCodeLabel + #")\b)"# + about + between + "++(?:" + says + between + "++)?+(" + spacedCode("A-Za-z") + "|"
+                + notAnAmount + mixedCode("A-Za-z", least: 4) + rest("A-Za-z") + #"|\d(?:"# + spacer + #"\d){5,7}(?!\d)"# + rest("A-Za-z") + ")"
+                + #"|(?i:\b(?:"# + codeCue + #")\b)"# + blank + "*+(?:[:=：＝]|" + says + ")" + between + "*+()(" + spacedCode("A-Z") + "|"
+                + notAnAmount + mixedCode("A-Z", least: 4) + rest("A-Z") + ")")
     }()
-    private static let codeBeforeCue = TrustPattern(
-        #"()((?:(?<!\d)"# + codeDigits + "|" + codeInCapitals + ")(?:[" + joiners + "]?[A-Za-z0-9]){0,40}+)(?i:" + blank + "++" + label("is|as") + blank
-            + "++(?:" + label("your|the|my") + blank + #"++)?(?:[\p{L}\-]{1,20}"# + blank + "++){0,3}" + label("code|otp|pin|passcode") + #"\b)"#)
+    private static let codeBeforeCue: TrustPattern = {
+        let isYour = "(?i:" + blank + "++" + label("is|as") + blank + "++(?:" + label("your|the|my") + blank + #"++)?(?:[\p{L}\-]{1,20}"# + blank + "++){0,3}"
+        return TrustPattern(
+            "()(" + spacedCode("A-Z") + #"|(?:(?<!\d)"# + codeDigits + "|" + codeInCapitals + ")(?:[" + joiners + "]?[A-Za-z0-9]){0,40}+)"
+                + isYour + label("code|otp|pin|passcode") + #"\b)"#
+                // In small letters it takes a clear label and, so that `ios17` is none, two digits.
+                + "|()(" + spacedCode("A-Za-z") + "|(?<![A-Za-z0-9])" + notAnAmount + #"(?=(?:[A-Za-z"# + joiners + #"]{0,40}\d){2})"#
+                + mixedCode("A-Za-z", least: 4) + "(?![A-Za-z0-9]))" + isYour + "(?:" + clearCodeCue + #")\b)"#)
+    }()
 
     /// What `pattern` finds, to both ends of the word it is in: all of `1234AB`, `AB-1234` and
     /// `G-482913`, and not only the digits.

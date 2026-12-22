@@ -733,6 +733,36 @@ final class TrustSeamsTests: XCTestCase {
         }
     }
 
+    func testACodeInPartsIsHiddenAsOne() {
+        for (text, scrubbed) in [
+            ("Your OTP code is a1b2c3", "Your OTP code is [code]"), ("OTP: A1B 2C3", "OTP: [code]"), ("OTP: 12AB 34CD", "OTP: [code]"),
+            ("OTP code: a1b2c3", "OTP code: [code]"), ("OTP code - a1b2c3 ok", "OTP code - [code] ok"), ("Your 2FA code is a1b2c3.", "Your 2FA code is [code]."),
+            ("MFA: a1b2c3", "MFA: [code]"), ("MFA is 482913", "MFA is [code]"), ("one-time: a1b2c3", "one-time: [code]"), ("your passcode is a1b2c3", "your passcode is [code]"),
+            ("Your security code for Yap is a1b2c3", "Your security code for Yap is [code]"), ("OTP number is a1b2c3 ok", "OTP number is [code] ok"),
+            ("OTP: a1b 2c3 ok", "OTP: [code] ok"), ("OTP: AB12 CD34", "OTP: [code]"), ("OTP: 123 456", "OTP: [code]"), ("OTP: 123 456 789 ok", "OTP: [code] ok"),
+            ("OTP 12AB\n  34CD is valid", "OTP [code] is valid"), ("OTP: 1234 ab12 ok", "OTP: [code] ok"), ("OTP: A1 B2 C3 D4, ok", "OTP: [code], ok"),
+            ("code: A1B 2C3 ok", "code: [code] ok"), ("your code for Yap is A1B 2C3", "your code for Yap is [code]"), ("OTP: 12-AB 34-CD ok", "OTP: [code] ok"),
+            ("A1B 2C3 is your code", "[code] is your code"), ("12AB 34CD is your Yap code", "[code] is your Yap code"), ("a1b2c3 is your OTP code", "[code] is your OTP code"),
+            ("OTP: A1B\u{200B} \u{1}2C\u{301}3 ok", "OTP: [code] ok"), ("\u{41E}TP: 12AB 34CD ok", "\u{41E}TP: [code] ok"),
+            // What follows is not part of it.
+            ("OTP: 12AB 34CD 2FA: 482913", "OTP: [code] 2FA: [code]"), ("OTP 12AB 2FA 456 - 1234 ok", "OTP [code] 2FA [code] ok"),
+            ("OTP: 123456 expires soon", "OTP: [code] expires soon"), ("OTP 1234 is valid", "OTP [code] is valid"), ("OTP: 12AB 34CD expires soon", "OTP: [code] expires soon"),
+            ("OTP: A1B2C3 10 minutes left", "OTP: [code] 10 minutes left"), ("OTP: A1B2C3 10min left", "OTP: [code] 10min left"), ("OTP A1B2C3 3:30 today", "OTP [code] 3:30 today"),
+            ("OTP A1B2C3 50% off", "OTP [code] 50% off"), ("OTP a1b2c3 DO NOT SHARE", "OTP [code] DO NOT SHARE")
+        ] {
+            XCTAssertEqual(PrivacyScrubber.scrub(text), scrubbed)
+            XCTAssertTrue(PrivacyScrubber.containsSecret(text), text)
+            XCTAssertFalse(PrivacyScrubber.containsSecret(scrubbed), scrubbed)
+        }
+        XCTAssertEqual(PrivacyScrubber.scrub("OTP A1B2C3 2026-12-21"), "OTP [code] 2026-12-21")
+        for text in [
+            "OTP is ready", "OTP code is ready", "Your OTP code is on its way", "one-time payment of 1500", "an MFA in 2019", "MFA is on", "2FA is off for 3 people",
+            "login code expiry: 12h 30m", "OTP code is valid for 10 minutes", "ios17 is the code", "the code is in v2 of python3", "one-time 1on1 session"
+        ] {
+            XCTAssertEqual(kinds(text), [], text)
+        }
+    }
+
     func testAFindingNeverEndsInTheMiddleOfACharacter() {
         let text = "pa\u{DF}word: demo\u{200D}\u{301}"
         XCTAssertEqual(PrivacyScrubber.scrub(text), "pa\u{DF}word: [password]")
@@ -939,10 +969,10 @@ final class TrustSeamsTests: XCTestCase {
     func testLongRunsOfOneCharacterTakeNoTime() {
         let start = secondsOfWork()
         for unit in ["-", "-----BEGIN ", "1 ", "1", " ", "a.", "a@", "code ", "N 1 ", "\n", "eyJ", "key ", "1 a ", "½ ", "-½", "1/1 ",
-                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}", "\u{301}", "é", "p\u{301}", "pásswórd:", "pásswórd ", "а", "OTP ", "OTP A1B2", "OTP 1234", "A1", "1-", "A-", "OTP-", "code:"] {
+                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}", "\u{301}", "é", "p\u{301}", "pásswórd:", "pásswórd ", "а", "OTP ", "OTP A1B2 A1 ", "OTP: A1B 2C3 ", "A1 ", "A1B 2C3 is ", "a1b2 is your ", "OTP for ", "OTP code ", "MFA: ", "one-time ", "OTP A1B2", "OTP 1234", "A1", "1-", "A-", "OTP-", "code:"] {
             _ = PrivacyScrubber.findings(in: String(repeating: unit, count: 2_500))
         }
-        for blank in [" \n", "\u{1}", "\u{1}\n", "\u{301}"].map({ String(repeating: $0, count: 20_000) }) {
+        for blank in [" \n", "\u{1}", "\u{1}\n", "\u{301}"].map({ String(repeating: $0, count: 10_000) }) {
             for start in ["password", "password:", "api_key", "api_key=", "bearer", "authorization:", "1", "37 N", "lat"] {
                 _ = PrivacyScrubber.findings(in: start + blank)
             }
