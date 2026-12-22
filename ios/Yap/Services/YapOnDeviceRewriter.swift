@@ -93,6 +93,18 @@ enum YapOnDeviceRewriter {
         return .unavailable
     }
 
+    /// Asks the model to name a meeting (`YapMeetingTitle.modelRequest`). The session kept warm
+    /// for the next dictation is left where it is.
+    static func title(for request: YapDictationRewriter.Request) async -> String? {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *) {
+            guard case .available = SystemLanguageModel.default.availability else { return nil }
+            if case .text(let answer) = await race(request, usesWarmedSession: false) { return answer }
+        }
+        #endif
+        return nil
+    }
+
     #if canImport(FoundationModels)
     /// The Mac's chat transcript, turn for turn: the system prompt as instructions, then each
     /// few-shot example as a prompt and the answer it should get.
@@ -218,13 +230,16 @@ enum YapOnDeviceRewriter {
 
     /// Whichever comes first: the model's answer, or the timeout.
     @available(iOS 26.0, *)
-    private static func race(_ request: YapDictationRewriter.Request) async -> YapRewriteResponse {
+    private static func race(
+        _ request: YapDictationRewriter.Request,
+        usesWarmedSession: Bool = true
+    ) async -> YapRewriteResponse {
         let answer = YapOneAnswer<YapRewriteResponse>()
         let timeout = YapRewriteTimeout.seconds(for: request.input)
         let key = SessionKey(system: request.system, examples: request.examples)
         // The session that was warmed while the user talked. With learned hints in the
         // instructions it does not fit, and a new one is made for this dictation alone.
-        let warmed = SessionSlot.shared.take(for: key)
+        let warmed = usesWarmedSession ? SessionSlot.shared.take(for: key) : nil
         let reused = warmed != nil
         let held = warmed ?? HeldSession(session: makeSession(system: request.system, examples: request.examples), key: key)
 

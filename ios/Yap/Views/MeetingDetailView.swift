@@ -71,6 +71,8 @@ struct MeetingDetailView: View {
     @State private var handoff = YapPlaybackHandoffPublisher()
     /// The conversation has audio on this iPhone. Looked up when the page appears.
     @State private var hasAudio = false
+    /// The title as it was when somebody began to edit it.
+    @State private var titleBeforeEditing: String?
 
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
@@ -267,6 +269,7 @@ struct MeetingDetailView: View {
             // It plays through whatever audio session is there while Yap is listening.
             playback.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
             offerHandoff(handoffID(entry))
+            model.nameMeetingIfNeeded(id: entry.id)
         }
         .onChange(of: handoffID(entry)) { _, id in
             offerHandoff(id)
@@ -280,7 +283,11 @@ struct MeetingDetailView: View {
             if !titleFocused { titleDraft = title }
         }
         .onChange(of: titleFocused) { _, focused in
-            if !focused { commitTitle(entry) }
+            if focused {
+                titleBeforeEditing = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                commitTitle(entry)
+            }
         }
         .onChange(of: isPrivacyLocked) { _, locked in
             // The lock takes the notes off the screen; unlocked, they are read again.
@@ -652,12 +659,21 @@ struct MeetingDetailView: View {
 
     private func commitTitle(_ entry: YapMeetingLibraryEntry) {
         let name = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
+        // Left as it was, it does not go back over a title Yap found in the meantime.
+        guard !name.isEmpty, name != titleBeforeEditing else {
             titleDraft = entry.title
             return
         }
         if name != entry.title {
             model.renameMeeting(id: entry.id, to: name)
+        }
+    }
+
+    private func generateTitle(_ entry: YapMeetingLibraryEntry) {
+        Task { @MainActor in
+            if await !model.generateMeetingTitle(id: entry.id) {
+                show("No Title Found")
+            }
         }
     }
 
@@ -731,6 +747,15 @@ struct MeetingDetailView: View {
                 titleFocused = true
             } label: {
                 Label("Rename", systemImage: "pencil")
+            }
+            if !isPrivacyLocked, model.canNameMeeting(id: entry.id) {
+                Button {
+                    generateTitle(entry)
+                } label: {
+                    Label("Generate Title", systemImage: "text.badge.star")
+                }
+                .disabled(model.isNamingMeeting(id: entry.id))
+                .accessibilityIdentifier("meeting_detail_generate_title")
             }
             Section("Cover") {
                 coverMenu(entry)

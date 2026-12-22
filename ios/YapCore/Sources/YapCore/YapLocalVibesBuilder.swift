@@ -82,7 +82,7 @@ public enum YapLocalVibesBuilder {
                 guard let cutoff else { return true }
                 return item.createdAt > cutoff
             },
-            sessions: sessions,
+            sessions: sessions.hidingGeneratedTitles(privacyLockEnabled),
             privacyLockEnabled: privacyLockEnabled,
             now: now,
             calendar: calendar
@@ -102,7 +102,9 @@ public enum YapLocalVibesBuilder {
     }
 
     /// Removes what was said from a snapshot: every meeting's summary and highlights.
-    /// Titles, moods and sounds stay; they say how a moment felt, not what was in it.
+    /// Titles, moods and sounds stay; they say how a moment felt, not what was in it. A title
+    /// this iPhone made from what was said is hidden before it gets here
+    /// (`hidingGeneratedTitles`).
     public static func redacted(_ snapshot: YapVibesSnapshot) -> YapVibesSnapshot {
         var copy = snapshot
         copy.ambientLocked = true

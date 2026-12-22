@@ -79,7 +79,9 @@ actor MeetingTitleServerLease {
     private var keepWarm = false
 
     /// Returns false when the server can't be made ready (the lease is not held then).
-    func acquire(keepServerWarm: Bool) async -> Bool {
+    func acquire(
+        keepServerWarm: Bool, maxWaitSeconds: Double? = nil, allowDownload: Bool = true
+    ) async -> Bool {
         // Count the lease before any `await` so a concurrent acquire can't also see `active == 0`.
         active += 1
         keepWarm = keepWarm || keepServerWarm
@@ -87,7 +89,7 @@ actor MeetingTitleServerLease {
             let running = await SpeechRewriter.shared.isRunning
             startedByLease = startedByLease || !running
         }
-        guard await SpeechRewriter.shared.ensureReady() else {
+        guard await SpeechRewriter.shared.ensureReady(maxWaitSeconds: maxWaitSeconds, allowDownload: allowDownload) else {
             await release()
             return false
         }
@@ -219,60 +221,81 @@ enum MeetingTitleGenerator {
         }
 
         if !lines.isEmpty {
-            let full = lines.joined(separator: "\n")
-            let body: String
-            if full.count <= remaining {
-                body = full
-            } else {
-                // Sample opening (~55%), middle (~22%), and closing (~23%) cleanly on line boundaries.
-                let headBudget = Int(Double(remaining) * 0.55)
-                let midBudget = Int(Double(remaining) * 0.22)
-                let tailBudget = max(200, remaining - headBudget - midBudget - 16)
-
-                var headParts: [String] = []
-                var headLen = 0
-                var headEndIdx = 0
-                for (i, line) in lines.enumerated() {
-                    if headLen + line.count + 1 > headBudget && !headParts.isEmpty { break }
-                    headParts.append(String(line.prefix(headBudget)))
-                    headLen += min(line.count, headBudget) + 1
-                    headEndIdx = i + 1
-                }
-
-                var tailParts: [String] = []
-                var tailLen = 0
-                var tailStartIdx = lines.count
-                for i in stride(from: lines.count - 1, through: headEndIdx, by: -1) {
-                    let line = lines[i]
-                    if tailLen + line.count + 1 > tailBudget && !tailParts.isEmpty { break }
-                    tailParts.append(String(line.prefix(tailBudget)))
-                    tailLen += min(line.count, tailBudget) + 1
-                    tailStartIdx = i
-                }
-                tailParts.reverse()
-
-                var midParts: [String] = []
-                if tailStartIdx > headEndIdx {
-                    let midCenter = (headEndIdx + tailStartIdx) / 2
-                    var midLen = 0
-                    for i in midCenter..<tailStartIdx {
-                        let line = lines[i]
-                        if midLen + line.count + 1 > midBudget && !midParts.isEmpty { break }
-                        midParts.append(String(line.prefix(midBudget)))
-                        midLen += min(line.count, midBudget) + 1
-                    }
-                }
-
-                var chunks = [headParts.joined(separator: "\n")]
-                if !midParts.isEmpty { chunks.append(midParts.joined(separator: "\n")) }
-                if !tailParts.isEmpty { chunks.append(tailParts.joined(separator: "\n")) }
-                body = chunks.joined(separator: "\n[...]\n")
-            }
+            let body = sampledLines(lines, budget: remaining)
             sections.append("Transcript:\n\(body)")
         }
 
         let combined = sections.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return combined.isEmpty ? nil : combined
+    }
+
+    /// `lines` whole when they fit `budget` characters, otherwise the opening, the middle and the
+    /// end of them, cut between lines.
+    private static func sampledLines(_ lines: [String], budget: Int) -> String {
+        let full = lines.joined(separator: "\n")
+        guard full.count > budget else { return full }
+        // Sample opening (~55%), middle (~22%), and closing (~23%) cleanly on line boundaries.
+        let headBudget = Int(Double(budget) * 0.55)
+        let midBudget = Int(Double(budget) * 0.22)
+        let tailBudget = max(200, budget - headBudget - midBudget - 16)
+
+        var headParts: [String] = []
+        var headLen = 0
+        var headEndIdx = 0
+        for (i, line) in lines.enumerated() {
+            if headLen + line.count + 1 > headBudget && !headParts.isEmpty { break }
+            headParts.append(String(line.prefix(headBudget)))
+            headLen += min(line.count, headBudget) + 1
+            headEndIdx = i + 1
+        }
+
+        var tailParts: [String] = []
+        var tailLen = 0
+        var tailStartIdx = lines.count
+        for i in stride(from: lines.count - 1, through: headEndIdx, by: -1) {
+            let line = lines[i]
+            if tailLen + line.count + 1 > tailBudget && !tailParts.isEmpty { break }
+            tailParts.append(String(line.prefix(tailBudget)))
+            tailLen += min(line.count, tailBudget) + 1
+            tailStartIdx = i
+        }
+        tailParts.reverse()
+
+        var midParts: [String] = []
+        if tailStartIdx > headEndIdx {
+            let midCenter = (headEndIdx + tailStartIdx) / 2
+            var midLen = 0
+            for i in midCenter..<tailStartIdx {
+                let line = lines[i]
+                if midLen + line.count + 1 > midBudget && !midParts.isEmpty { break }
+                midParts.append(String(line.prefix(midBudget)))
+                midLen += min(line.count, midBudget) + 1
+            }
+        }
+
+        var chunks = [headParts.joined(separator: "\n")]
+        if !midParts.isEmpty { chunks.append(midParts.joined(separator: "\n")) }
+        if !tailParts.isEmpty { chunks.append(tailParts.joined(separator: "\n")) }
+        return chunks.joined(separator: "\n[...]\n")
+    }
+
+    /// The fewest words an iPhone's meeting needs. Lower than `minimumWordsForTitle`: the iPhone
+    /// has already left out recordings in which nothing much was said.
+    static let minimumTranscriptWords = 4
+
+    /// The same excerpt, made of a transcript an iPhone sent as `Speaker: text` lines. Nil when
+    /// there is too little in it to name.
+    static func buildContextExcerpt(transcript: String, maxChars: Int = 3_200) -> String? {
+        let lines = transcript.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let clean = String(String.UnicodeScalarView(line.unicodeScalars.map {
+                CharacterSet.controlCharacters.contains($0) ? " " : $0
+            }))
+            let text = clean.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return text.isEmpty ? nil : text
+        }
+        let words = lines.reduce(0) { $0 + $1.split(separator: " ").count }
+        guard words >= minimumTranscriptWords else { return nil }
+        return "Transcript:\n\(sampledLines(lines, budget: maxChars))"
     }
 
     /// Cleans and validates a raw LLM title response, returning `nil` if empty, generic, or drift.
@@ -328,8 +351,25 @@ enum MeetingTitleGenerator {
     ) async -> String? {
         guard isAvailable else { return nil }
         guard let excerpt = buildContextExcerpt(doc: doc, notes: notes) else { return nil }
+        return await generate(excerpt: excerpt, keepServerWarm: keepServerWarm, timeoutSeconds: timeoutSeconds)
+    }
 
-        guard await MeetingTitleServerLease.shared.acquire(keepServerWarm: keepServerWarm) else { return nil }
+    /// The same prompt and the same checks for an excerpt that is already built.
+    ///
+    /// - Parameters:
+    ///   - maxWaitSeconds: how long a cold server may take to start. Nil waits until it has.
+    ///   - allowDownload: false never fetches a model that is not on this Mac yet.
+    static func generate(
+        excerpt: String,
+        keepServerWarm: Bool,
+        timeoutSeconds: Double,
+        maxWaitSeconds: Double? = nil,
+        allowDownload: Bool = true,
+        priority: String? = nil
+    ) async -> String? {
+        guard await MeetingTitleServerLease.shared.acquire(
+            keepServerWarm: keepServerWarm, maxWaitSeconds: maxWaitSeconds, allowDownload: allowDownload)
+        else { return nil }
 
         var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
         messages.append(contentsOf: fewShotMessages)
@@ -339,7 +379,8 @@ enum MeetingTitleGenerator {
             messages: messages,
             maxTokens: 24,
             temperature: 0.1,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            priority: priority
         )
 
         await MeetingTitleServerLease.shared.release()

@@ -92,6 +92,7 @@ public extension YapSharedStore {
            let index = sessions.firstIndex(where: { $0.id == uuid }) {
             guard !name.isEmpty, sessions[index].title != name else { return annotations }
             sessions[index].title = name
+            sessions[index].titleOrigin = .user
             saveMeetings(sessions)
             return annotations
         }
@@ -325,7 +326,7 @@ public enum YapMeetingLibrary {
 
         var entries: [YapMeetingLibraryEntry] = []
         var used = Set<String>()
-        for session in sessions {
+        for session in sessions.hidingGeneratedTitles(privacyLockEnabled) {
             let id = localID(session.id)
             guard used.insert(id).inserted else { continue }
             let isRecording = session.id == recordingMeeting

@@ -138,6 +138,7 @@ private struct MeetingsLibraryView: View {
             }
         }
         .coordinateSpace(.named(Self.page))
+        .task { await model.nameRecentMeetings() }
         .scrollDismissesKeyboard(.interactively)
         .yapEditorialCanvas()
         .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
@@ -159,7 +160,8 @@ private struct MeetingsLibraryView: View {
             TextField("Title", text: $titleDraft)
             Button("Cancel", role: .cancel) {}
             Button("Save") {
-                if let renaming {
+                // Left as it was, it does not go over a title Yap found in the meantime.
+                if let renaming, titleDraft != renaming.title {
                     model.renameMeeting(id: renaming.id, to: titleDraft)
                 }
             }

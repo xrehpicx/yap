@@ -2308,6 +2308,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let localPolish = await MainActor.run { self.config.localPolish }
                 return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
             },
+            meetingTitle: { [weak self] job in
+                guard let self else { throw PhoneSyncComputeFailure.unavailable }
+                // As for this Mac's own meetings, a title does not need Local AI Polish to be on.
+                // Without it the LLM is let go of again once the title is made.
+                let keepWarm = await MainActor.run { self.config.localPolish || self.speaker.isSpeaking }
+                return try await PhoneSyncComputePipeline.meetingTitle(job, keepServerWarm: keepWarm)
+            },
             prewarmPolish: { [weak self] in
                 // A dictation begun here since the iPhone's first piece has this Mac to itself.
                 await PhoneSyncComputePipeline.prewarmEngine { [weak self] in
