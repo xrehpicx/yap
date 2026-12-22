@@ -215,11 +215,13 @@ final class YapRemoteMacSessionService {
     private var catchUpSessionID: String?
     /// What a Mac wrote for Catch-Up, kept with the session it was for: the status that
     /// comes with the next look has no bullets in it.
-    private var catchUpBullets: [String: (bullets: [String], windowMinutes: Int?)] = [:]
+    private(set) var catchUpBullets: [String: (bullets: [String], windowMinutes: Int?)] = [:]
     /// Macs that answered `404`: from before the remote session API. Not asked again until then.
     private var unsupportedUntil: [UUID: Date] = [:]
     /// Keeps a paused session's clock where it stood when the pause was first seen.
     private var pauseClock = YapRemoteMacPauseClock()
+    /// The newest control of which each Mac's answer is in `sessions`.
+    private var lastControl: [UUID: Int] = [:]
     /// Which Macs answered last, and which did not and why.
     private var board = YapPairedMacBoard()
     /// Rounds in a row in which no Mac answered at all. Out of the house, with every Mac
@@ -587,11 +589,12 @@ final class YapRemoteMacSessionService {
         }
         let startedAt = Date()
         let outcome: YapRemoteMacActionOutcome
+        let generation = poller.beginControl()
         do {
             let answer = try await api.sendRemoteAction(action, to: mac, privacyLocked: store.loadPrivacyLockEnabled())
             board.noteAnswer(from: macID, now: Date())
             if let status = answer.status {
-                await note(status, from: mac, keepsCatchUp: false)
+                await note(status, from: mac, generation: generation, keepsCatchUp: false)
             }
             updateMacStatuses()
             outcome = YapRemoteMacActionOutcome(answer: answer)
@@ -624,6 +627,7 @@ final class YapRemoteMacSessionService {
             return nil
         }
         let startedAt = Date()
+        let generation = poller.beginControl()
         do {
             // Privacy Lock as the store has it at the moment of asking: with it on, nothing
             // that was said is decoded from the Mac's answer.
@@ -640,7 +644,7 @@ final class YapRemoteMacSessionService {
                 "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
             ])
             guard let status = answer.status else { return nil }
-            await note(status, from: mac, keepsCatchUp: action == .catchUp)
+            await note(status, from: mac, generation: generation, keepsCatchUp: action == .catchUp)
             return status
         } catch {
             yapLog(.sync, "remote.action_failed", [
@@ -654,8 +658,15 @@ final class YapRemoteMacSessionService {
     /// Takes in a status that came with an answer, between two looks.
     ///
     /// The poller is told as well: were the next look to go unanswered, it would otherwise
-    /// go by what the Mac was doing before the control.
-    private func note(_ status: YapRemoteMacStatus, from mac: YapPairedMac, keepsCatchUp: Bool) async {
+    /// go by what the Mac was doing before the control. It also says when the answer is an
+    /// old one, to a control sent before another that this Mac has answered already.
+    ///
+    /// - Parameter generation: the control's number, taken before it was sent.
+    private func note(
+        _ status: YapRemoteMacStatus, from mac: YapPairedMac, generation: Int, keepsCatchUp: Bool
+    ) async {
+        // Read before anything is waited for as well: the lock may be off again after.
+        let status = status.presented(privacyLocked: store.loadPrivacyLockEnabled())
         // The words of Catch-Up are kept beside the session, not in it.
         var session = YapRemoteMacSession(
             macID: mac.id,
@@ -663,14 +674,23 @@ final class YapRemoteMacSessionService {
             status: status
         )
         session.status.catchUpBullets = []
-        await poller.note(session)
+        let kept = await poller.note(session, generation: generation)
         // From here on nothing waits, so Privacy Lock is as it is when the words are kept.
-        if keepsCatchUp, status.hasActiveSession, !status.hidesWords(privacyLocked: store.loadPrivacyLockEnabled()) {
+        //
+        // Catch-Up takes the Mac a while, and Mark or Pause may be answered before it. What
+        // it wrote is still wanted then, as long as that session is running.
+        let isRunning = kept != nil ? status.hasActiveSession : sessions.contains { $0.id == session.id }
+        let hidesWords = (kept?.status ?? status).hidesWords(privacyLocked: store.loadPrivacyLockEnabled())
+        if keepsCatchUp, isRunning, !hidesWords {
             catchUpBullets[session.id] = (status.catchUpBullets, status.catchUpWindowMinutes)
         }
+        // The poller took them in order, but two that were waiting for it may get here in
+        // the other one.
+        guard let kept, generation >= lastControl[mac.id] ?? 0 else { return }
+        lastControl[mac.id] = generation
         var next = sessions.filter { $0.macID != mac.id }
-        if status.hasActiveSession {
-            next.append(session)
+        if kept.status.hasActiveSession {
+            next.append(kept)
         }
         replaceSessions(with: pauseClock.settle(withoutHiddenWords(next)))
     }

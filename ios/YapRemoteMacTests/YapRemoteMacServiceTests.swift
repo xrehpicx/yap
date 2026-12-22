@@ -10,7 +10,8 @@ import YapCore
 /// together and runs them on a simulator. The store is the test's own, never Yap's.
 @MainActor
 final class YapRemoteMacServiceTests: XCTestCase {
-    /// A Mac. Each request waits for `meanwhile`, then gets what `answer` says by then.
+    /// The Macs. A request gets what `answer` said when it was sent, after `meanwhile`. Both
+    /// are by path, or by host and path (`"192.168.1.21/v1/remote/status"`) for one Mac only.
     private final class ScriptedMac: YapSyncTransport, @unchecked Sendable {
         private let lock = NSLock()
         private var bodies: [String: String] = [:]
@@ -22,18 +23,21 @@ final class YapRemoteMacServiceTests: XCTestCase {
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
             let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
-            let (body, hook) = lock.withLock { (bodies[path], hooks[path]) }
+            let own = "\(endpoint.name)\(path)"
+            let (body, hook) = lock.withLock { (bodies[own] ?? bodies[path], hooks[own] ?? hooks[path]) }
             await hook?()
             guard let body else { throw YapPeerSyncError.timedOut }
             return YapHTTPResponse(status: 200, body: Data(body.utf8))
         }
     }
 
-    private static let status = "/v1/remote/status"
-    private static let action = "/v1/remote/action"
-    private static let idle = #"{"macName":"Mac Studio","mode":"idle"}"#
-    private static let listening = #"{"macName":"Mac Studio","mode":"ambient","startedAt":9,"recentLine":"example"}"#
-    private static let started = #"{"ok":true,"status":\#(listening)}"#
+    private nonisolated static let status = "/v1/remote/status"
+    private nonisolated static let action = "/v1/remote/action"
+    private nonisolated static let idle = #"{"macName":"Mac Studio","mode":"idle"}"#
+    private nonisolated static let listening = #"{"macName":"Mac Studio","mode":"ambient","startedAt":9,"recentLine":"example"}"#
+    private nonisolated static let caughtUp = #"{"ok":true,"status":{"macName":"Mac Studio","mode":"ambient","startedAt":9,"catchUpBullets":["a point"]}}"#
+    private nonisolated static let stopped = #"{"ok":true,"status":\#(idle)}"#
+    private nonisolated static let started = #"{"ok":true,"status":\#(listening)}"#
 
     private let macID = UUID()
     private var folder: URL!
@@ -153,5 +157,109 @@ final class YapRemoteMacServiceTests: XCTestCase {
         await service.refresh()
         XCTAssertEqual(service.sessions.first?.isStale, true)
         XCTAssertNil(service.sessions.first?.status.recentLine)
+    }
+    /// A second Mac, at `192.168.1.21`.
+    private func pairAnother() -> UUID {
+        let second = YapPairedMac(
+            id: UUID(), macName: "MacBook Pro", token: "token", lastHost: "192.168.1.21",
+            pairedAt: Date(timeIntervalSince1970: 2)
+        )
+        let first = service.pairedMacs()
+        service.pairedMacs = { first + [second] }
+        return second.id
+    }
+
+    func testAMacThatAnswersUnderTheLockKeepsNoWordsWhenAnotherAnswersAfterIt() async throws {
+        let other = pairAnother()
+        mac.answer(Self.status, Self.listening)
+        // The first Mac answers with the lock on. The second answers once it is off again.
+        mac.meanwhile("192.168.1.20\(Self.status)") { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            await self?.setLock(true)
+        }
+        mac.meanwhile("192.168.1.21\(Self.status)") { [weak self] in
+            for _ in 0..<500 {
+                if await self?.store.loadPrivacyLockEnabled() == true { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            try? await Task.sleep(for: .milliseconds(1_000))
+            await self?.setLock(false)
+        }
+        await service.refresh()
+        XCTAssertFalse(store.loadPrivacyLockEnabled())
+        XCTAssertEqual(service.sessions.map(\.macID), [macID, other])
+        XCTAssertNil(service.sessions.first?.status.recentLine, "it answered under the lock")
+        XCTAssertEqual(service.sessions.last?.status.recentLine, "example")
+    }
+
+    func testSettingsThatCannotBeReadKeepNoWords() async throws {
+        // A new install, with nothing saved, is not locked.
+        XCTAssertFalse(store.loadPrivacyLockEnabled())
+        mac.answer(Self.status, Self.listening)
+        await service.refresh()
+        XCTAssertEqual(service.sessions.first?.status.recentLine, "example")
+
+        setLock(true)
+        let key = "yap.shared.settings.v1"
+        let garbage = Data("{ not json".utf8)
+        try garbage.write(to: folder.appendingPathComponent("\(key).json"))
+        try XCTUnwrap(UserDefaults(suiteName: suite)).set(garbage, forKey: key)
+        XCTAssertTrue(store.loadPrivacyLockEnabled())
+        await service.refresh()
+        XCTAssertEqual(service.sessions.first?.status.mode, .ambient)
+        XCTAssertNil(service.sessions.first?.status.recentLine)
+        XCTAssertNil(service.macStatuses.first?.latestLine)
+    }
+
+    func testALateAnswerToStartAmbientDoesNotUndoAStop() async throws {
+        mac.answer(Self.status, Self.idle)
+        await service.refresh()
+        XCTAssertEqual(state, .standby)
+
+        // Listen is sent first and answered last. While it is on its way the Mac is seen
+        // listening, Stop is pressed and answered, and then the Mac goes quiet.
+        mac.answer(Self.action, Self.started)
+        mac.meanwhile(Self.action) { [weak self, mac] in
+            mac?.meanwhile(Self.action, nil)
+            mac?.answer(Self.status, Self.listening)
+            await self?.stopWhileListenIsUnderWay()
+        }
+        let outcome = await service.control(.startAmbient, macID: macID, drawnFor: .standby)
+        XCTAssertEqual(outcome, .done)
+        XCTAssertEqual(state, .standby)
+        XCTAssertTrue(service.sessions.isEmpty)
+        // Nor does a look that times out bring it back.
+        for _ in 0..<5 {
+            await service.refresh()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(state, .standby)
+        XCTAssertTrue(service.sessions.isEmpty)
+    }
+
+    private func stopWhileListenIsUnderWay() async {
+        await service.refresh()
+        XCTAssertEqual(state, .listening)
+        mac.answer(Self.action, Self.stopped)
+        mac.answer(Self.status, nil)
+        let stop = await service.control(.stopSession, macID: macID, drawnFor: .listening)
+        XCTAssertEqual(stop, .done)
+        XCTAssertEqual(state, .standby)
+    }
+
+    func testCatchUpIsKeptWhenMarkIsAnsweredBeforeIt() async throws {
+        mac.answer(Self.status, Self.listening)
+        await service.refresh()
+        let id = try XCTUnwrap(service.sessions.first?.id)
+        // Catch-Up takes the Mac a while; Mark is pressed meanwhile and answered first.
+        mac.answer(Self.action, Self.caughtUp)
+        mac.meanwhile(Self.action) { [weak self, mac] in
+            mac?.meanwhile(Self.action, nil)
+            mac?.answer(Self.action, Self.started)
+            guard let self else { return }
+            await self.service.perform(.markMoment, macID: self.macID, sessionID: id)
+        }
+        await service.perform(.catchUp, macID: macID, sessionID: id)
+        XCTAssertEqual(service.catchUpBullets[id]?.bullets, ["a point"])
     }
 }

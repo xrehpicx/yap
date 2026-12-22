@@ -314,7 +314,7 @@ final class YapAmbientDeckDeviceTests: XCTestCase {
         XCTAssertEqual(state(before, after: 0), .standby)
 
         // Listen: the Mac says it is listening, and then misses the next round.
-        await poller.note(session(studioID, status(.ambient)), at: now.addingTimeInterval(1))
+        await poller.note(session(studioID, status(.ambient)), generation: poller.beginControl(), at: now.addingTimeInterval(1))
         board.noteAnswer(from: studioID, now: now.addingTimeInterval(1))
         asked.answer = .failure(.timeout)
         let missed = await round(poller, after: 2)
@@ -332,7 +332,7 @@ final class YapAmbientDeckDeviceTests: XCTestCase {
         let poller = poller(asked)
         let before = await round(poller, after: 0)
         XCTAssertEqual(before.sessions.count, 1)
-        await poller.note(session(studioID, status(.idle)), at: now.addingTimeInterval(1))
+        await poller.note(session(studioID, status(.idle)), generation: poller.beginControl(), at: now.addingTimeInterval(1))
         asked.answer = .failure(.timeout)
         let missed = await round(poller, after: 2)
         XCTAssertTrue(missed.sessions.isEmpty)
@@ -343,7 +343,7 @@ final class YapAmbientDeckDeviceTests: XCTestCase {
         let asked = Asked(.success(status(.idle)))
         let poller = poller(asked)
         let started = session(studioID, status(.ambient))
-        asked.meanwhile = { [now] in await poller.note(started, at: now.addingTimeInterval(1)) }
+        asked.meanwhile = { [now] in await poller.note(started, generation: poller.beginControl(), at: now.addingTimeInterval(1)) }
         let crossed = await round(poller, after: 0)
         XCTAssertEqual(crossed.sessions.map(\.status.mode), [.ambient])
         XCTAssertTrue(crossed.idleMacIDs.isEmpty)
@@ -365,7 +365,7 @@ final class YapAmbientDeckDeviceTests: XCTestCase {
         // Sent unlocked, so the answer was read with its line in it. The lock is on by the
         // time it is taken in, and off again before the next round, which times out.
         asked.isLocked = true
-        await poller.note(session(studioID, status(.ambient)), at: now)
+        await poller.note(session(studioID, status(.ambient)), generation: poller.beginControl(), at: now)
         asked.isLocked = false
         asked.answer = .failure(.timeout)
         let control = await round(poller, after: 2)
@@ -392,11 +392,93 @@ final class YapAmbientDeckDeviceTests: XCTestCase {
         XCTAssertNil(missed.sessions.first?.status.recentLine)
     }
 
+    /// Things that happened, for two Macs to wait on each other.
+    private final class Events: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: Set<String> = []
+        func add(_ event: String) { lock.withLock { _ = seen.insert(event) } }
+        func has(_ event: String) -> Bool { lock.withLock { seen.contains(event) } }
+        /// Gives up after `seconds`: a poller that never does the thing fails on what it kept.
+        func wait(for event: String, seconds: Double = 30) async {
+            let end = Date().addingTimeInterval(seconds)
+            while !has(event), Date() < end { try? await Task.sleep(for: .milliseconds(5)) }
+        }
+    }
+
+    func testAMacThatAnswersUnderTheLockKeepsNoWordsWhenAnotherAnswersAfterIt() async {
+        // Both are asked with the lock off. The Studio answers with it on, and the MacBook
+        // holds the round open until it is off again.
+        let events = Events()
+        let poller = YapRemoteMacSessionPoller(grace: 20, privacyLocked: {
+            let locked = events.has("locked") && !events.has("unlocked")
+            if locked { events.add("read under the lock") }
+            return locked
+        }) { [studioID, line] mac in
+            if mac.id == studioID {
+                await events.wait(for: "MacBook asked")
+                events.add("locked")
+            } else {
+                events.add("MacBook asked")
+                await events.wait(for: "unlocked")
+            }
+            return YapRemoteMacStatus(macName: mac.macName, mode: .ambient, startedAt: 1_766_200_000, recentLine: line)
+        }
+        let both = Array(macs.prefix(2))
+        async let round = poller.poll(macs: both, preference: YapRemoteLiveMirrorPreference(), now: now)
+        await events.wait(for: "read under the lock", seconds: 5)
+        events.add("unlocked")
+        let result = await round
+        XCTAssertEqual(result.sessions.map(\.macID), [studioID, bookID])
+        XCTAssertNil(result.sessions.first?.status.recentLine, "it answered under the lock")
+        XCTAssertEqual(result.sessions.last?.status.recentLine, line, "asked and answered with the lock off")
+    }
+
+    func testALockThatIsOnForPartOfARoundTakesTheWordsKeptFromBefore() async {
+        let asked = Asked(.success(status(.ambient)))
+        let poller = poller(asked)
+        let open = await round(poller, after: 0)
+        XCTAssertEqual(open.sessions.first?.status.recentLine, line)
+        // On when the Mac is asked, off by the time it has failed to answer.
+        asked.isLocked = true
+        asked.answer = .failure(.timeout)
+        asked.meanwhile = { asked.isLocked = false }
+        let missed = await round(poller, after: 2)
+        XCTAssertEqual(missed.sessions.first?.isStale, true)
+        XCTAssertNil(missed.sessions.first?.status.recentLine)
+    }
+
+    func testALateAnswerToAnEarlierControlDoesNotUndoALaterOne() async {
+        let asked = Asked(.failure(.timeout))
+        let poller = poller(asked)
+        let listen = poller.beginControl()
+        let stop = poller.beginControl()
+        XCTAssertLessThan(listen, stop)
+        // Stop is answered first, and then the Listen that was pressed before it.
+        let stopped = await poller.note(session(studioID, status(.idle)), generation: stop, at: now)
+        XCTAssertNotNil(stopped)
+        let late = await poller.note(session(studioID, status(.ambient)), generation: listen, at: now.addingTimeInterval(1))
+        XCTAssertNil(late)
+        let missed = await round(poller, after: 2)
+        XCTAssertTrue(missed.sessions.isEmpty, "the session that was stopped is not back")
+        // Another Mac's controls are its own.
+        let other = await poller.note(session(bookID, status(.ambient)), generation: listen, at: now)
+        XCTAssertNotNil(other)
+        // And the next Listen counts.
+        let again = await poller.note(
+            session(studioID, status(.ambient)), generation: poller.beginControl(), at: now.addingTimeInterval(3)
+        )
+        XCTAssertNotNil(again)
+        let kept = await round(poller, after: 4)
+        XCTAssertEqual(kept.sessions.map(\.status.mode), [.ambient])
+    }
+
     /// That the service does all this is tested on it (`ios/YapRemoteMacTests`), on a
     /// simulator. This holds the lines that matter where every run of the tests sees them.
     func testTheServiceTellsThePollerAndReadsTheLockLast() throws {
         let service = try source("Yap/Services/YapRemoteMacSessionService.swift")
-        XCTAssertTrue(service.contains("await poller.note(session)"))
+        XCTAssertTrue(service.contains("let kept = await poller.note(session, generation: generation)"))
+        // Both ways a control is sent take its number before the request is made.
+        XCTAssertEqual(service.components(separatedBy: "let generation = poller.beginControl()\n        do {").count - 1, 2)
         XCTAssertTrue(service.contains("replaceSessions(with: pauseClock.settle(withoutHiddenWords(next)))"))
         XCTAssertTrue(service.contains("let found = pauseClock.settle(withoutHiddenWords(answered))"))
         XCTAssertTrue(service.contains("Task { [poller] in await poller.forgetWords() }"))

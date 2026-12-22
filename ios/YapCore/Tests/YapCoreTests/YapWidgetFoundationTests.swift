@@ -243,6 +243,56 @@ final class YapWidgetFoundationTests: XCTestCase {
         XCTAssertFalse(store.loadPrivacyLockEnabled())
     }
 
+    func testSettingsThatCannotBeReadCountAsLocked() throws {
+        let key = "yap.shared.settings.v1"
+        let garbage = Data("{ not json".utf8)
+        /// The store after its two copies were made what is asked. `nil`: that copy is gone.
+        func lockedWith(file: Data?, defaults copy: Any?, savedLock: Bool = false) throws -> Bool {
+            let (store, defaults, cleanUp) = makeStore()
+            defer { cleanUp() }
+            setPrivacyLock(savedLock, in: store)
+            let url = store.containerURL.appendingPathComponent("\(key).json")
+            if let file { try file.write(to: url) } else { try FileManager.default.removeItem(at: url) }
+            defaults.set(copy, forKey: key)
+            XCTAssertEqual(store.loadSettings().privacyLockEnabled, store.loadPrivacyLockEnabled())
+            return store.loadPrivacyLockEnabled()
+        }
+        XCTAssertTrue(try lockedWith(file: garbage, defaults: garbage))
+        XCTAssertTrue(try lockedWith(file: garbage, defaults: nil))
+        XCTAssertTrue(try lockedWith(file: nil, defaults: garbage))
+        XCTAssertTrue(try lockedWith(file: garbage, defaults: "not even data"))
+        XCTAssertTrue(try lockedWith(file: Data(), defaults: nil), "a file with nothing in it is not a new install")
+        // One copy that can be read is enough, and says what it says.
+        for isOn in [false, true] {
+            var settings = YapSettings()
+            settings.privacyLockEnabled = isOn
+            let good = try JSONEncoder.yapStoreDates.encode(settings)
+            XCTAssertEqual(try lockedWith(file: garbage, defaults: good), isOn)
+            XCTAssertEqual(try lockedWith(file: nil, defaults: good), isOn)
+            XCTAssertEqual(try lockedWith(file: good, defaults: garbage), isOn)
+        }
+        // A new install has neither, and is not locked.
+        XCTAssertFalse(try lockedWith(file: nil, defaults: nil))
+    }
+
+    func testSettingsThatCannotBeReadAreUnlockedByTurningTheLockOff() throws {
+        let (store, defaults, cleanUp) = makeStore()
+        defer { cleanUp() }
+        let url = store.containerURL.appendingPathComponent("yap.shared.settings.v1.json")
+        try Data("x".utf8).write(to: url)
+        defaults.set(Data("x".utf8), forKey: "yap.shared.settings.v1")
+        XCTAssertTrue(store.loadPrivacyLockEnabled())
+        // A file that is there and cannot be opened is no different: here, a folder.
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        defaults.removeObject(forKey: "yap.shared.settings.v1")
+        XCTAssertTrue(store.loadPrivacyLockEnabled())
+        try FileManager.default.removeItem(at: url)
+        try Data("x".utf8).write(to: url)
+        setPrivacyLock(false, in: store)
+        XCTAssertFalse(store.loadPrivacyLockEnabled())
+    }
+
     // MARK: - What Was Pressed On A Widget
 
     func testInteractionStateIsKeptInItsOwnFileAndNowhereElse() throws {
@@ -2449,5 +2499,14 @@ final class YapWidgetFoundationTests: XCTestCase {
         XCTAssertTrue(reloader.contains("observe(UIApplication.didEnterBackgroundNotification) { $0.flush() }"))
         XCTAssertTrue(block(in: reloader, from: "func flush() {").contains("coalescer.collectAll(now: now())"))
         XCTAssertTrue(reloader.contains("observe(YapArtworkCache.widgetArtworkDidChange) { $0.note(.vibesChanged) }"))
+    }
+}
+
+private extension JSONEncoder {
+    /// Dates as `YapSharedStore` writes them.
+    static var yapStoreDates: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
     }
 }
