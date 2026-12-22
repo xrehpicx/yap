@@ -605,7 +605,8 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         }
         for prompt in [
             "w.o.m.a.n's", "w.o.m.a.n,red", "w.o.m.a.n-in-blue", "red,w.o.m.a.n", "a-w.o.m.a.n", "wo-man's hat",
-            "wom.an,red", "wom·an", "w·oman's", "wOmAn", "a wOm-An's hat", "w o m a n", "wo m a.n", "W. O. M. A. N.",
+            "wom.an,red", "wom·an", "w·oman's", "wOmAn", "a wOm-An's hat", "w o m a n", "W. O. M. A. N.",
+            "w  o m\na n", "w, o, m, a, n", "w - o - m - a - n", "a w o m a n's hat", "red,w o m a n", "“w o m a n”",
         ] {
             try assertGone("woman", from: prompt)
         }
@@ -617,6 +618,18 @@ final class PhoneSyncComputeParityTests: XCTestCase {
                     try assertGone(word, from: "a red \(split)\(tail) by the sea")
                 }
             }
+        }
+    }
+
+    /// The end of one abbreviation, a word and the start of another are not a word taken apart.
+    func testPiecesOfDifferentWordsAreNotPutTogether() throws {
+        for prompt in [
+            "a clock at 8 p.m. A N.Y. skyline", "an 8 a.m. A N.Y. train", "a clock at 8 p.m. A. N.Y. skyline",
+            "a clock at 8 P.M. A N. Y. skyline", "a clock at 8 p.m A N.Y skyline", "a clock at 8 p-m A N-Y skyline",
+            "a clock at 8 p.m. an N.Y. skyline", "a clock at 8 p.m.-an N.Y. skyline", "a size M. A N.Y. hat",
+        ] {
+            let drawn = try PhoneSyncComputeImageHandler.prompt(prompt, style: .sticker)
+            XCTAssertTrue(drawn.hasPrefix(prompt + ","), "\(prompt) → \(drawn)")
         }
     }
 

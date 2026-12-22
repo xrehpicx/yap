@@ -189,10 +189,10 @@ struct PhoneSyncComputeImageHandler: Sendable {
     /// Puts the words for people that were taken apart ("wo-man", "w.o.m.a.n's", "w o m a n") back
     /// together for the sanitizer to find, and leaves everything else as it was.
     ///
-    /// Every run of neighbouring pieces is tried, so it does not matter what is attached to the
-    /// word. Across spaces only three or more pieces of one or two letters count: "act or" and
-    /// "I'm an" are not an actor and a man. Found words are lowercased, or "wOmAn" would be taken
-    /// apart again where its case changes.
+    /// Inside a word every run of neighbouring pieces is tried, so it does not matter what is
+    /// attached to it. Across spaces only single letters count, all of them the same distance
+    /// apart: "act or" is not an actor, and there is no man in "8 p.m. A N.Y. skyline". Found words
+    /// are lowercased, or "wOmAn" would be taken apart again where its case changes.
     static func joiningSplitWords(_ text: String) -> String {
         var pieces: [Range<String.Index>] = []
         var index = text.startIndex
@@ -200,19 +200,31 @@ struct PhoneSyncComputeImageHandler: Sendable {
             index = text[start...].firstIndex { !$0.isLetter } ?? text.endIndex
             pieces.append(start..<index)
         }
+        let words = pieces.map { text[$0].lowercased() }
+        /// What is between each piece and the next, any amount of space counting as one.
+        let gaps = zip(pieces, pieces.dropFirst()).map { piece, next in
+            text[piece.upperBound..<next.lowerBound]
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        }
+        /// Whether two single letters are attached to each other, as in "p.m." and "N.Y.".
+        func isAbbreviation(at gap: Int) -> Bool {
+            gaps.indices.contains(gap) && !gaps[gap].contains(" ") && gaps[gap] != "'"
+                && words[gap].count == 1 && words[gap + 1].count == 1
+        }
         let candidates = pieces.indices.map { first in
-            var found: [(word: String, last: Int)] = []
-            var (word, longestPiece, isSpaced) = ("", 0, false)
-            for last in first..<pieces.count {
-                if last > first {
-                    let gap = text[pieces[last - 1].upperBound..<pieces[last].lowerBound]
-                    isSpaced = isSpaced || gap.contains(where: \.isWhitespace)
-                }
-                let piece = text[pieces[last]].lowercased()
-                word += piece
-                longestPiece = max(longestPiece, piece.count)
-                if last > first, word.count > maxSplitWordLetters || (isSpaced && longestPiece > 2) { break }
-                if !isSpaced || last - first >= 2 { found.append((word, last)) }
+            var word = words[first]
+            var found = [(word: word, last: first)]
+            // A time ends before what follows it: "8 p.m.-an owl".
+            let isTime = first > 0 && word == "m" && ["a", "p"].contains(words[first - 1]) && gaps[first - 1] == "."
+            if isTime, first < gaps.count, gaps[first].count > 1, gaps[first].hasPrefix(".") { return found }
+            let isSpaced = first < gaps.count && gaps[first].contains(" ")
+            if isSpaced, word.count > 1 || isAbbreviation(at: first - 1) { return found }
+            for last in pieces.indices.dropFirst(first + 1) {
+                let gap = gaps[last - 1]
+                guard isSpaced ? gap == gaps[first] && words[last].count == 1 : !gap.contains(" ") else { break }
+                word += words[last]
+                guard word.count <= maxSplitWordLetters else { break }
+                if !isSpaced || !isAbbreviation(at: last) { found.append((word, last)) }
             }
             return found
         }
