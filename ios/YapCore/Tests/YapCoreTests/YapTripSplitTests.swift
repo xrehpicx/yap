@@ -1326,14 +1326,17 @@ final class YapTripSplitTests: XCTestCase {
     /// a currency.
     func testNoNegativeAmountBecomesPositive() {
         let parser = YapVoiceExpenseParser(knownParticipants: ["You", "Alex"], defaultCurrency: "USD")
-        for sign in ["-", "\u{2212}", "–", "—", "\u{2011}", "\u{FE63}", "\u{FF0D}", "minus "] {
+        for sign in ["-", "\u{2212}", "–", "—", "\u{2011}", "\u{FE63}", "\u{FF0D}", "\u{2796}", "\u{2796}\u{FE0F}", "minus ", "negative "] {
             for amount in [
                 "\(sign)50", "\(sign) 50", "\(sign)50 dollars", "\(sign) 50 dollars", "\(sign).50 dollars",
                 "\(sign) .50 dollars", "\(sign)₩5000", "\(sign) ₩5000", "₩\(sign)5000", "₩ \(sign) 5000",
                 "\(sign)$50", "$\(sign)50", "$\(sign).50", "\(sign)$.50", "\(sign)CA$50", "\(sign)฿50", "\(sign)KWD 50",
                 "\(sign) KWD 50", "\(sign)kwd 50", "KWD \(sign)50", "KWD \(sign) 50", "\(sign)KWD50", "\(sign)Rs. 50",
                 "\(sign)fifty dollars", "\(sign) fifty dollars", "\(sign)a hundred dollars", "\(sign)\(sign)50 dollars",
-                "\(sign)(50 dollars)"
+                "\(sign)(50 dollars)", "\(sign)US $50", "\(sign) US $50", "\(sign)USD $50", "\(sign)USD $ 50", "\(sign)U.S. $50",
+                "\(sign)CA $50", "\(sign)AU $50", "\(sign)NZ $50", "\(sign)SG $50", "\(sign)Australian $50", "US $\(sign)50",
+                "US \(sign)$50", "USD $\(sign)50", "\(sign)point five dollars", "\(sign) point five dollars",
+                "\(sign)$ point five", "\(sign)USD point five", "\(sign)about 50 dollars"
             ] {
                 assertThrows(YapExpenseParseError.negativeAmount, amount) {
                     try parser.parse("paid \(amount) for dinner with Alex")
@@ -1347,6 +1350,87 @@ final class YapTripSplitTests: XCTestCase {
         for say in ["paid 84 euros for dinner minus 10", "paid 84 euros-10", "paid 84 euros - 10"] {
             assertThrows(YapExpenseParseError.multipleAmounts, say) { try parser.parse(say) }
             assertThrows(YapExpenseParseError.negativeAmount, say) { try parser.parse(say + " for Alex") }
+        }
+    }
+
+    /// The sentences of the second audit, word for word.
+    func testNoSignIsLostInFrontOfACurrencyOrAPoint() {
+        for say in [
+            "I paid -US $50 for lunch with Alex", "I paid \u{2212}USD $50 for lunch with Alex",
+            "I paid minus point five dollars for lunch with Alex", "I paid \u{2796}\u{FE0F}50 dollars for lunch with Alex",
+            "I paid \u{2796}50 dollars for lunch with Alex"
+        ] {
+            assertThrows(YapExpenseParseError.negativeAmount, say) { try YapVoiceExpenseParser().parse(say) }
+        }
+    }
+
+    func testNoDashIsLostAroundARepayment() throws {
+        let trip = YapVoiceExpenseParser(knownParticipants: ["You", "Alex", "Maya"], defaultCurrency: "USD")
+        for parser in [YapVoiceExpenseParser(), trip] {
+            for dash in ["-", "\u{2212}", "–", "—", "\u{2796}\u{FE0F}"] {
+                for say in [
+                    "Alex paid me back \(dash) 50 dollars", "Alex paid me \(dash) 50 dollars", "Alex paid Maya back \(dash) $50",
+                    "got \(dash) 50 dollars back from Alex", "Dinner with Alex \(dash) 50 dollars"
+                ] {
+                    assertThrows(YapExpenseParseError.negativeAmount, say) { try parser.parse(say) }
+                }
+                for say in [
+                    "Alex paid me back 30 dollars \(dash) 10", "Alex paid me back 30 dollars \(dash) and 10",
+                    "Alex paid me back 30 dollars \(dash) about 10", "Alex paid me back 30 dollars\(dash)10",
+                    "Alex paid me back $30 \(dash) $10", "Alex paid me back 30 dollars for dinner \(dash) 10",
+                    "got 30 dollars back from Alex \(dash) 10", "paid 84 euros for dinner \(dash) 10"
+                ] {
+                    assertThrows(YapExpenseParseError.multipleAmounts, say) { try parser.parse(say) }
+                }
+                // Less than nothing for Alex, or 10 off the total: refused as either.
+                XCTAssertThrowsError(try parser.parse("paid 84 euros for dinner with Alex \(dash) 10"), dash)
+            }
+            for say in ["Alex paid me back 30 dollars, 10", "Alex paid me back 30 dollars less 10",
+                        "Alex paid me back 30 dollars and then 10", "10 Alex paid me back 30 dollars"] {
+                assertThrows(YapExpenseParseError.multipleAmounts, say) { try parser.parse(say) }
+            }
+            // Numbers in passing are still fine.
+            XCTAssertEqual(try parser.parse("Alex paid me back 30 dollars for 2 beers").amountMinor, 3_000)
+        }
+    }
+
+    func testCentsThatCannotBeReadAreNotLeftOut() throws {
+        let cases: [(String, YapExpenseParseError)] = [
+            ("12 dollars and 1000000000000000 cents", .amountTooLarge), ("12 dollars 1000000000000000 cents", .amountTooLarge),
+            ("12 dollars and 99999999999999999999999999 cents", .amountTooLarge),
+            ("12 dollars 1000000000000000", .amountTooLarge), ("1000000000000000 cents", .amountTooLarge),
+            ("12 dollars and 150 cents", .ambiguousAmount), ("12 dollars and 5.5 cents", .ambiguousAmount),
+            ("12 dollars and 0.00000000000000000001 cents", .ambiguousAmount),
+            ("12 dollars and five six cents", .ambiguousAmount), ("12 dollars and 50 pence", .conflictingCurrencies)
+        ]
+        let parser = YapVoiceExpenseParser(knownParticipants: ["You", "Alex"], defaultCurrency: "USD")
+        for (amount, expected) in cases {
+            assertThrows(expected, amount) { try parser.parse("I paid \(amount) for lunch with Alex") }
+        }
+        for amount in ["12 dollars and 50 cents", "12 dollars and 50¢", "12 dollars 50"] {
+            XCTAssertEqual(try parser.parse("I paid \(amount) for lunch with Alex").amountMinor, 1_250, amount)
+        }
+    }
+
+    func testDecimalsSaidAsPoint() throws {
+        let cases: [(String, Int64)] = [
+            ("point five dollars", 50), ("$ point five", 50), ("zero point five dollars", 50), ("12 point 5 dollars", 1_250),
+            ("12 point five dollars", 1_250), ("twelve point oh five dollars", 1_205), ("US $50", 5_000), ("U.S. $50", 5_000)
+        ]
+        for (amount, minor) in cases {
+            check([Heard(say: "paid \(amount) for gum with Alex", amount: minor, purpose: "gum", people: ["You", "Alex"])])
+        }
+    }
+
+    func testAnAmountWithMoreToItIsNotCutShort() {
+        let parser = YapVoiceExpenseParser(knownParticipants: ["You", "Alex"], defaultCurrency: "JPY")
+        for amount in [
+            "one point five million yen", "one point five million", "1 point 5 million yen", "point five million yen",
+            "half a million yen", "two dollars and a half", "twelve and a half dollars", "1½ dollars", "a dollar fifty"
+        ] {
+            assertThrows(YapExpenseParseError.ambiguousAmount, amount) {
+                try parser.parse("paid \(amount) for the car with Alex")
+            }
         }
     }
 
@@ -1395,7 +1479,8 @@ final class YapTripSplitTests: XCTestCase {
         let words = [
             "paid", "Alex", "Maya", "me", "for", "with", "and", ",", ".", "$", "€", "84", "1,2", "-", "%", "fifty",
             "hundred", "point", "a", "the", "rest", "back", "to", "by", "owes", "everyone", "except", "split", "ways",
-            "3", "percent", "bucks", "dinner", "from", "got", "million", "👩‍👩‍👧", "9999999999999999", "0.0000000000000000000001", "—", "KWD", "half", "in", "50", "50"
+            "3", "percent", "bucks", "dinner", "from", "got", "million", "👩‍👩‍👧", "9999999999999999", "0.0000000000000000000001", "—", "KWD", "half", "in", "50", "50",
+            "minus", "\u{2796}\u{FE0F}", "US", "cents", "½", "dollars"
         ]
         var read = 0
         let parser = YapVoiceExpenseParser(knownParticipants: ["You", "Alex", "Maya"], defaultCurrency: "USD")

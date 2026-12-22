@@ -57,8 +57,9 @@ struct YapExpenseReading {
     mutating func draft() throws -> YapParsedExpenseDraft {
         guard tokens.contains(where: { $0.kind != .pause }) else { throw YapExpenseParseError.emptyUtterance }
         let headcount = takeHeadcount()
-        var amounts = YapSpokenMoneyReader.amounts(in: tokens).filter { !used[$0.range].contains(true) }
-        amounts.removeAll { isAside($0) }
+        var amounts = YapSpokenMoneyReader.amounts(in: tokens)
+        try refuseLostMinus(amounts)
+        amounts.removeAll { used[$0.range].contains(true) || isAside($0) }
         let verb = tokens.indices.first { Self.verbs[tokens[$0].lower] != nil && !used[$0] }
         try refuseWhatWasNotPaid()
 
@@ -67,7 +68,8 @@ struct YapExpenseReading {
             ?? amounts.firstIndex { !$0.isPercent }
         guard let mainIndex else { throw YapExpenseParseError.missingAmount }
         let main = amounts.remove(at: mainIndex)
-        guard !main.isNegative else { throw YapExpenseParseError.negativeAmount }
+        // "Dinner — 50 dollars" as well: the dash could be a minus.
+        guard !main.isNegative, !isBehindDash(main) else { throw YapExpenseParseError.negativeAmount }
         let currency = try currency(of: main)
         let total = try amount(of: main, in: currency, isTotal: true)
         try refusePerPerson(after: main)
@@ -81,16 +83,18 @@ struct YapExpenseReading {
         }
         let payer = try takePayer(verb: verb)
         if let verb, let settlement = try settlement(verb: verb, payer: payer) {
-            guard amounts.allSatisfy({ $0.currencyNames.isEmpty && !$0.isPercent && !$0.isNegative }) else {
-                throw YapExpenseParseError.multipleAmounts
-            }
+            // "For 2 beers" is fine. "30 dollars, 10" is not.
+            guard amounts.allSatisfy({
+                $0.currencyNames.isEmpty && !$0.isMinorUnits && !$0.isPercent && !isAdjustment($0, of: main)
+                    && $0.range.lowerBound > 0 && tokens[$0.range.lowerBound - 1].kind != .pause
+            }) else { throw YapExpenseParseError.multipleAmounts }
             return try repayment(from: settlement.from, to: settlement.to, total: total, currency: currency)
         }
 
         // "84 euros" or "paid 84" is the total whatever other numbers there are. "Room 12,
         // dinner 84" could be either.
         let isClearTotal = !main.currencyNames.isEmpty || main.isMinorUnits || main.range.lowerBound - 1 == verb
-        let shares = try takeShares(amounts, currency: currency, isClearTotal: isClearTotal)
+        let shares = try takeShares(amounts, of: main, currency: currency, isClearTotal: isClearTotal)
         var (people, isExact, objectNamed) = try takePeople(verb: verb)
         if tokens.indices.contains(where: { !used[$0] && ["except", "excluding"].contains(word($0)) }) {
             // Somebody was left out in a way that was not understood.
@@ -197,6 +201,8 @@ struct YapExpenseReading {
     /// A number that is not money: "20% tip", "7 pm".
     private func isAside(_ money: YapSpokenMoney) -> Bool {
         let next = word(money.range.upperBound)
+        // "Minus a 10% discount" was not taken off yet.
+        guard !money.isNegative, !isBehindDash(money) else { return false }
         if money.isPercent {
             return ["tip", "tax", "off", "discount", "service", "vat", "gratuity"].contains(next)
         }
@@ -205,32 +211,23 @@ struct YapExpenseReading {
 
     private mutating func currency(of money: YapSpokenMoney) throws -> YapCurrency {
         let home = parser.defaultCurrency
-        guard let first = money.currencyNames.first, let last = money.currencyNames.last else {
+        guard !money.currencyNames.isEmpty else {
             guard let home, let currency = YapCurrencyCatalog.currency(home) else {
                 throw YapExpenseParseError.missingCurrency
             }
             warnings.append(.currencyAssumed(currency.code))
             return currency
         }
-        guard var spoken = YapCurrencyCatalog.resolve(spoken: last, preferring: home) else {
-            throw YapExpenseParseError.missingCurrency
+        // "$20 Canadian": the name that is more exact settles the others.
+        let meanings = money.currencyNames.compactMap { YapCurrencyCatalog.resolve(spoken: $0, preferring: home) }
+        guard meanings.count == money.currencyNames.count else { throw YapExpenseParseError.missingCurrency }
+        guard let code = meanings.map(\.code).last(where: { code in
+            money.currencyNames.allSatisfy { YapCurrencyCatalog.resolve(spoken: $0, preferring: code)?.code == code }
+        }) else { throw YapExpenseParseError.conflictingCurrencies }
+        guard let currency = YapCurrencyCatalog.currency(code) else { throw YapExpenseParseError.missingCurrency }
+        if meanings.allSatisfy({ $0.isUncertain || $0.code != code }) {
+            warnings.append(.ambiguousCurrency(currency.code))
         }
-        if money.currencyNames.count > 1 {
-            // "$20 Canadian": the one that is more exact settles the other.
-            guard let start = YapCurrencyCatalog.resolve(spoken: first, preferring: home) else {
-                throw YapExpenseParseError.missingCurrency
-            }
-            if YapCurrencyCatalog.resolve(spoken: first, preferring: spoken.code)?.code != spoken.code {
-                guard YapCurrencyCatalog.resolve(spoken: last, preferring: start.code)?.code == start.code else {
-                    throw YapExpenseParseError.conflictingCurrencies
-                }
-                spoken = start
-            }
-        }
-        guard let currency = YapCurrencyCatalog.currency(spoken.code) else {
-            throw YapExpenseParseError.missingCurrency
-        }
-        if spoken.isUncertain { warnings.append(.ambiguousCurrency(currency.code)) }
         return currency
     }
 
@@ -421,7 +418,7 @@ struct YapExpenseReading {
 
     /// The amounts besides the total, each with the person it belongs to.
     private mutating func takeShares(
-        _ amounts: [YapSpokenMoney], currency: YapCurrency, isClearTotal: Bool
+        _ amounts: [YapSpokenMoney], of main: YapSpokenMoney, currency: YapCurrency, isClearTotal: Bool
     ) throws -> [Share] {
         guard !amounts.isEmpty else { return [] }
         let after = amounts.map { shareOwner(after: $0) }
@@ -441,8 +438,8 @@ struct YapExpenseReading {
             // "Tip 10", "plus 10": belongs to the total, and was not added up.
             // So does "minus 10". The dash in "COVID-19" takes nothing off.
             let hasExtra = tokens.contains { Self.extras.contains($0.lower) || $0.lower == "plus" }
-                || amounts.contains { $0.isNegative && !isInsideWord($0.range.lowerBound) }
-            if hasExtra || !isClearTotal || amounts.contains(where: { !$0.currencyNames.isEmpty }) { throw YapExpenseParseError.multipleAmounts }
+                || amounts.contains { isAdjustment($0, of: main) || $0.isMinorUnits || !$0.currencyNames.isEmpty }
+            if hasExtra || !isClearTotal { throw YapExpenseParseError.multipleAmounts }
             // "2 beers", "room 12": numbers in passing, unless one was given to somebody.
             guard zip(after, before).allSatisfy({ $0 == nil && $1 == nil }) else {
                 throw YapExpenseParseError.unclearShares
@@ -467,9 +464,43 @@ struct YapExpenseReading {
         return shares
     }
 
-    /// The dash in "COVID-19", but not the one in "84 euros-10".
+    /// Whether a number may change the total, and is not one in passing: "30 dollars – 10",
+    /// "84 euros minus 10", "12 dinars and 500 fils".
+    private func isAdjustment(_ money: YapSpokenMoney, of main: YapSpokenMoney) -> Bool {
+        if money.number.isTooLarge || isBehindDash(money) { return true }
+        if money.isNegative { return !isInsideWord(money.range.lowerBound) }
+        return startOfLead(money) == main.range.upperBound
+    }
+
+    /// Where the words that only lead up to an amount begin: the "and then" of "and then 10".
+    private func startOfLead(_ money: YapSpokenMoney) -> Int {
+        var start = money.range.lowerBound
+        while start > 0, YapSpokenMoneyReader.hedges.contains(word(start - 1))
+            || ["and", "plus", "then"].contains(word(start - 1)) || ["(", "."].contains(tokens[start - 1].text) {
+            start -= 1
+        }
+        return start
+    }
+
+    /// Whether a dash that was taken for a pause stands in front of the amount.
+    private func isBehindDash(_ money: YapSpokenMoney) -> Bool {
+        let index = startOfLead(money) - 1
+        return index >= 0 && tokens[index].kind == .pause && YapSpokenLexer.isDash(tokens[index].text)
+    }
+
+    /// "Minus" takes something off. When it is not part of an amount, what it takes off was
+    /// not understood.
+    private func refuseLostMinus(_ amounts: [YapSpokenMoney]) throws {
+        guard let minus = tokens.indices.first(where: { index in
+            word(index) == "minus" && !amounts.contains { $0.range.contains(index) }
+        }) else { return }
+        throw amounts.contains { $0.range.lowerBound > minus }
+            ? YapExpenseParseError.negativeAmount : YapExpenseParseError.unclearPerson
+    }
+
+    /// The dash in "COVID-19", but not the one in "84 euros-10" or "dinner−10".
     private func isInsideWord(_ dash: Int) -> Bool {
-        tokens[dash].isAttached && !word(dash - 1).isEmpty
+        tokens[dash].isAttached && ["-", "\u{2010}", "\u{2011}"].contains(tokens[dash].text) && !word(dash - 1).isEmpty
             && YapCurrencyCatalog.resolve(spoken: word(dash - 1)) == nil
     }
 
