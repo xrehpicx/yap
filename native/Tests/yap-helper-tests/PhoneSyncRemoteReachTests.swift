@@ -1,0 +1,527 @@
+import Foundation
+import XCTest
+
+@testable import yap_helper
+
+/// Reach: `GET /v1/remote/selection`, the text selected on this Mac.
+final class PhoneSyncRemoteReachTests: XCTestCase {
+    private var tmp: URL!
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    private let connection = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391)
+    private let evil = "https://evil.example"
+    private let responseKeys: Set<String> = [
+        "ok", "text", "sourceMacName", "charCount", "truncated", "capturedAt", "reason",
+    ]
+
+    override func setUpWithError() throws {
+        tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-remote-reach-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
+    // MARK: - Fixtures
+
+    /// Stands in for this Mac: its config, and what has focus on it. Main thread only, except
+    /// between requests, when nothing else runs.
+    private final class FakeMac: @unchecked Sendable {
+        var config = Config()
+        var vaultLocked = false
+        var unlocked = true
+        var trusted = true
+        var front: PhoneSyncPasteApp? = PhoneSyncPasteApp(name: "TextEdit", bundleID: "com.apple.TextEdit", pid: 4242)
+        var focus: PhoneSyncPasteElement? = PhoneSyncPasteElement(role: "AXTextArea")
+        var parentRole: String?
+        var parentSubrole: String?
+        var protected = false
+        var selected: String?
+        /// Looks at the focused element until the app has described itself.
+        var settlesAfter = 0
+        private(set) var trustAsks = 0
+        private(set) var looks = 0
+        /// How often the selected text itself was read.
+        private(set) var reads = 0
+
+        func environment() -> PhoneSyncSelectionEnvironment {
+            PhoneSyncSelectionEnvironment(
+                sessionUnlocked: { self.unlocked },
+                accessibilityTrusted: {
+                    self.trustAsks += 1
+                    return self.trusted
+                },
+                frontmostApp: { self.front },
+                focusedElement: { _ in
+                    self.looks += 1
+                    if self.looks <= self.settlesAfter {
+                        return PhoneSyncSelectionElement(
+                            focus: PhoneSyncPasteElement(settling: true), selectedText: { nil })
+                    }
+                    guard let focus = self.focus else { return nil }
+                    return PhoneSyncSelectionElement(
+                        focus: focus, parentRole: self.parentRole, parentSubrole: self.parentSubrole,
+                        protected: self.protected,
+                        selectedText: {
+                            self.reads += 1
+                            return self.selected
+                        })
+                })
+        }
+    }
+
+    private func makeRig(_ name: String = "rig", supplied: Bool = true) -> (engine: PhoneSyncEngine, mac: FakeMac) {
+        let mac = FakeMac()
+        let dir = tmp.appendingPathComponent(name, isDirectory: true)
+        let now = t0
+        var host = PhoneSyncEngine.Host(
+            readConfig: { mac.config },
+            applyConfig: { mac.config = $0 },
+            historyURL: dir.appendingPathComponent("history.jsonl"),
+            macName: { "Raj’s MacBook Pro" },
+            macId: { "5F1C0A7E-3B2D-5C4E-9A6F-0D1E2B3C4A5F" },
+            fallbackHost: { "192.168.1.20" },
+            now: { now })
+        host.pasteSettleDelay = 0
+        host.remote.session = { PhoneSyncRemoteSession(vaultLocked: mac.vaultLocked) }
+        if supplied { host.selectionEnvironment = mac.environment() }
+        let engine = PhoneSyncEngine(
+            host: host, devices: PhoneSyncDeviceStore(url: dir.appendingPathComponent("devices.json")),
+            stateURL: dir.appendingPathComponent("state.json"),
+            diagnosticLog: PhoneSyncDiagnosticLog(url: dir.appendingPathComponent("iphone.log")))
+        return (engine, mac)
+    }
+
+    private func pair(_ engine: PhoneSyncEngine) -> String {
+        engine.devices.pair(deviceId: "IPHONE-1", deviceName: "Raj’s iPhone", now: t0)
+    }
+
+    private func ask(
+        _ engine: PhoneSyncEngine, token: String?, method: String = "GET", origin: String? = nil
+    ) async -> PhoneSyncHTTPResponse {
+        var headers: [String: String] = [:]
+        if let token { headers["authorization"] = "Bearer \(token)" }
+        if let origin { headers["origin"] = origin }
+        return await engine.respond(
+            to: PhoneSyncHTTPRequest(method: method, path: PhoneSyncRemoteRoute.selection, headers: headers),
+            connection: connection)
+    }
+
+    private func object(_ response: PhoneSyncHTTPResponse) throws -> [String: Any] {
+        try XCTUnwrap(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    }
+
+    /// Asks as the paired iPhone, and checks what is true of every reply.
+    private func reach(
+        _ engine: PhoneSyncEngine, token: String, line: UInt = #line
+    ) async throws -> PhoneSyncRemoteSelectionResponse {
+        let response = await ask(engine, token: token)
+        XCTAssertEqual(response.status, 200, line: line)
+        XCTAssertEqual(response.cacheControl, "no-store", line: line)
+        XCTAssertEqual(Set(try object(response).keys), responseKeys, line: line)
+        let reply = try JSONDecoder().decode(PhoneSyncRemoteSelectionResponse.self, from: response.body)
+        XCTAssertEqual(reply.sourceMacName, "Raj’s MacBook Pro", line: line)
+        XCTAssertEqual(reply.capturedAt, 1_800_000_000, line: line)
+        XCTAssertEqual(reply.ok, reply.text != nil, line: line)
+        XCTAssertEqual(reply.ok, reply.reason == nil, line: line)
+        XCTAssertEqual(reply.charCount, reply.text?.count ?? 0, line: line)
+        return reply
+    }
+
+    private func assertDeclined(
+        _ engine: PhoneSyncEngine, token: String, _ reason: PhoneSyncSelectionDecline, _ what: String = "",
+        line: UInt = #line
+    ) async throws {
+        let reply = try await reach(engine, token: token, line: line)
+        XCTAssertNil(reply.text, what, line: line)
+        XCTAssertFalse(reply.truncated, what, line: line)
+        XCTAssertEqual(reply.reason, reason.rawValue, what, line: line)
+    }
+
+    // MARK: - Who may ask
+
+    func testReachNeedsAPairedIPhoneAndRefusesBrowsers() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "the quarterly numbers"
+        XCTAssertEqual(PhoneSyncRemoteRoute.selection, "/v1/remote/selection")
+        XCTAssertTrue(PhoneSyncRemoteRoute.isRemote(PhoneSyncRemoteRoute.selection))
+        XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(PhoneSyncRemoteRoute.selection))
+
+        for forged in [nil, PhoneSyncCrypto.makeToken(), "not-a-token"] {
+            let refused = await ask(engine, token: forged)
+            XCTAssertEqual(refused.status, 401)
+            XCTAssertEqual(refused.headers["WWW-Authenticate"], "Bearer")
+            XCTAssertEqual(try object(refused) as? [String: String], ["error": "Unauthorized"])
+        }
+        // A web page, even one that got hold of a good token.
+        for pageToken in [token, nil] {
+            let page = await ask(engine, token: pageToken, origin: evil)
+            XCTAssertEqual(page.status, 403)
+            XCTAssertEqual(try object(page) as? [String: String], ["error": "Forbidden"])
+        }
+        let posted = await ask(engine, token: token, method: "POST")
+        XCTAssertEqual(posted.status, 405)
+        XCTAssertEqual(posted.headers["Allow"], "GET")
+        // Refused by the server from the headers alone, too.
+        func head(_ headers: [String: String]) -> PhoneSyncHTTPRequest {
+            PhoneSyncHTTPRequest(method: "GET", path: PhoneSyncRemoteRoute.selection, headers: headers)
+        }
+        XCTAssertEqual(engine.refusalBeforeBody(for: head([:]))?.status, 401)
+        XCTAssertEqual(
+            engine.refusalBeforeBody(for: head(["authorization": "Bearer \(token)", "origin": evil]))?.status, 403)
+        XCTAssertNil(engine.refusalBeforeBody(for: head(["authorization": "Bearer \(token)"])))
+        XCTAssertEqual(mac.trustAsks + mac.looks + mac.reads, 0, "none of them had this Mac look at anything")
+
+        let allowed = try await reach(engine, token: token)
+        XCTAssertEqual(allowed.text, "the quarterly numbers")
+        engine.devices.unpair(deviceId: "IPHONE-1")
+        let unpaired = await ask(engine, token: token)
+        XCTAssertEqual(unpaired.status, 401)
+        XCTAssertEqual(mac.reads, 1)
+    }
+
+    // MARK: - What is sent
+
+    func testReachSendsTheSelectionTrimmed() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = " \n\t First line\r\n  second\u{1B}[31m 👩‍👩‍👧 line \u{FFFC}\n\n"
+        let raw = await ask(engine, token: token)
+        XCTAssertTrue(String(decoding: raw.body, as: UTF8.self).contains(#""reason":null"#))
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, "First line\n  second[31m 👩‍👩‍👧 line")
+        XCTAssertFalse(reply.truncated)
+    }
+
+    /// Nothing in the file can touch the clipboard, press a key, or put up a permission prompt.
+    func testReachHasNoWayToTheClipboardOrAPrompt() throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/yap-helper/PhoneSyncSelection.swift").standardizedFileURL
+        let code = try String(contentsOf: source, encoding: .utf8).split(separator: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+        XCTAssertTrue(code.contains("AXIsProcessTrusted()"))
+        for word in ["Pasteboard", "CGEvent", "AXIsProcessTrustedWithOptions", "Inserter"] {
+            XCTAssertFalse(code.contains(word), word)
+        }
+    }
+
+    func testReachCapsAt500Characters() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "  " + String(repeating: "a", count: 500) + "\n"
+        let exact = try await reach(engine, token: token)
+        XCTAssertEqual(exact.charCount, 500)
+        XCTAssertFalse(exact.truncated, "only blank edges were left out")
+
+        mac.selected = String(repeating: "a", count: 501)
+        let over = try await reach(engine, token: token)
+        XCTAssertEqual(over.text, String(repeating: "a", count: 500))
+        XCTAssertEqual(over.charCount, 500)
+        XCTAssertTrue(over.truncated)
+
+        // Never half an emoji.
+        mac.selected = String(repeating: "👩‍👩‍👧", count: 600)
+        let family = try await reach(engine, token: token)
+        XCTAssertTrue(family.truncated)
+        XCTAssertLessThanOrEqual(family.charCount, 500)
+        XCTAssertEqual(family.text, String(repeating: "👩‍👩‍👧", count: family.charCount))
+
+        // One character can carry any number of marks.
+        mac.selected = "start " + String(repeating: "a" + String(repeating: "\u{0301}", count: 500), count: 100)
+        let marks = try await reach(engine, token: token)
+        XCTAssertTrue(marks.truncated)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(marks.text).utf8.count, PhoneSyncSelection.maxBytes)
+    }
+
+    func testReachWithNothingSelected() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        for nothing in [nil, "", " \n\t ", "\u{FFFC}"] {
+            mac.selected = nothing
+            try await assertDeclined(engine, token: token, .empty)
+        }
+        mac.focus = nil
+        try await assertDeclined(engine, token: token, .empty, "nothing has focus")
+        mac.front = nil
+        try await assertDeclined(engine, token: token, .empty, "no app in front")
+        let raw = await ask(engine, token: token)
+        XCTAssertTrue(String(decoding: raw.body, as: UTF8.self).contains(#""text":null"#))
+    }
+
+    func testReachWaitsForAnAppStillDescribingItself() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "found it"
+        mac.settlesAfter = 2
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, "found it")
+        XCTAssertEqual(mac.looks, 3)
+
+        let (other, slow) = makeRig("slow")
+        slow.settlesAfter = .max
+        try await assertDeclined(other, token: pair(other), .empty)
+        XCTAssertEqual(slow.looks, PhoneSyncProtocol.pasteSettleAttempts, "and not for ever")
+    }
+
+    // MARK: - What is never read
+
+    func testReachNeverReadsASecureField() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "correct horse battery staple"
+        let secure: [(what: String, focus: PhoneSyncPasteElement)] = [
+            ("role", .init(role: "AXSecureTextField")),
+            ("subrole", .init(role: "AXTextField", subrole: "AXSecureTextField")),
+            ("a password role", .init(role: "AXPasswordField")),
+            ("secure keyboard entry", .init(role: "AXTextField", secureInput: true)),
+            ("an element that will not say", .init(role: nil)),
+        ]
+        for field in secure {
+            mac.focus = field.focus
+            try await assertDeclined(engine, token: token, .secureField, field.what)
+        }
+        mac.focus = PhoneSyncPasteElement(role: "AXStaticText")
+        mac.parentSubrole = "AXSecureTextField"
+        try await assertDeclined(engine, token: token, .secureField, "inside a password field")
+        mac.parentSubrole = nil
+        mac.parentRole = "AXSecureTextField"
+        try await assertDeclined(engine, token: token, .secureField, "inside a password field")
+        mac.parentRole = "AXGroup"
+        mac.protected = true
+        try await assertDeclined(engine, token: token, .secureField, "protected content")
+        XCTAssertEqual(mac.reads, 0, "the text was not even read")
+
+        mac.protected = false
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, "correct horse battery staple")
+    }
+
+    func testReachWithoutAccessibilityLooksAtNothing() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "hello"
+        mac.trusted = false
+        try await assertDeclined(engine, token: token, .noAccessibility)
+        XCTAssertEqual(mac.looks, 0)
+    }
+
+    func testReachNeverReadsAPasswordManagerOrAnExcludedApp() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "hello"
+        let blocked = [
+            "com.1password.1password", "com.1password.1password.helper", "com.agilebits.onepassword7",
+            "com.apple.keychainaccess", "com.apple.Passwords", "com.bitwarden.desktop", "com.dashlane.Dashlane",
+            "com.dashlane.dashlanephonefinal", "org.keepassxc.keepassxc", "com.apple.SecurityAgent",
+            "com.lastpass.LastPass", "me.proton.pass.electron",
+        ]
+        for id in blocked {
+            mac.front = PhoneSyncPasteApp(name: nil, bundleID: id, pid: 7)
+            try await assertDeclined(engine, token: token, .blockedApp, id)
+        }
+        for name in ["1Password", "Keychain Access", "Passwords", "Bitwarden", "Dashlane", "KeePassXC"] {
+            mac.front = PhoneSyncPasteApp(name: name, bundleID: nil, pid: 7)
+            try await assertDeclined(engine, token: token, .blockedApp, name)
+        }
+        XCTAssertEqual(mac.looks, 0, "their windows were not looked at")
+
+        // Quick access, floating over another app.
+        mac.front = PhoneSyncPasteApp(name: "Notes", bundleID: "com.apple.Notes", pid: 8)
+        mac.focus?.owner = PhoneSyncPasteApp(name: "1Password", bundleID: "com.1password.1password", pid: 9)
+        try await assertDeclined(engine, token: token, .blockedApp)
+        mac.focus?.owner = nil
+
+        mac.config.ambientExcludedApps = ["com.apple.notes"]
+        try await assertDeclined(engine, token: token, .blockedApp, "excluded by the user")
+        XCTAssertEqual(mac.reads, 0)
+        mac.config.ambientExcludedApps = []
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, "hello")
+    }
+
+    func testReachRespectsTheLockTheSwitchesAndTheVault() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "hello"
+        mac.unlocked = false
+        try await assertDeclined(engine, token: token, .screenLocked)
+        mac.unlocked = true
+        mac.config.paused = true
+        try await assertDeclined(engine, token: token, .paused)
+        mac.config.paused = false
+        mac.config.screenContext = false
+        try await assertDeclined(engine, token: token, .disabled)
+        mac.config.screenContext = true
+        XCTAssertEqual(mac.looks, 0)
+
+        // The vault keeps what Yap shows of it, and has no say over another app.
+        mac.vaultLocked = true
+        let elsewhere = try await reach(engine, token: token)
+        XCTAssertEqual(elsewhere.text, "hello")
+        let reads = mac.reads
+        let yap = PhoneSyncPasteApp(name: "Yap", bundleID: "sh.yap", pid: getpid())
+        mac.front = yap
+        try await assertDeclined(engine, token: token, .vaultLocked)
+        mac.vaultLocked = false
+        mac.config.ambientEncryptWithSecureEnclave = true
+        try await assertDeclined(engine, token: token, .vaultLocked)
+        mac.front = PhoneSyncPasteApp(name: "Notes", bundleID: "com.apple.Notes", pid: 8)
+        mac.focus?.owner = yap
+        try await assertDeclined(engine, token: token, .vaultLocked, "Yap's own floating panel")
+        XCTAssertEqual(mac.reads, reads)
+        mac.config.ambientEncryptWithSecureEnclave = false
+        let open = try await reach(engine, token: token)
+        XCTAssertEqual(open.text, "hello")
+    }
+
+    func testAMacThatWasGivenNothingToReadSendsNothing() async throws {
+        let (engine, _) = makeRig(supplied: false)
+        try await assertDeclined(engine, token: pair(engine), .screenLocked)
+    }
+
+    // MARK: - Secrets
+
+    /// Put together here, so that no scanner takes a made-up key in this file for a real one.
+    private let secrets: [String] = [
+        "sk-" + "abcdefghijklmnop", "export KEY=sk-" + "proj-Ab12Cd34Ef56", "sk_" + "live_abcdefgh12345678",
+        "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "github_pat_" + "11ABCDEFG0abcdef",
+        "xoxb-" + "123456789012-abcdef", "AKIA" + "IOSFODNN7EXAMPLE", "AIza" + "SyA1234567890abcdefghijklmnopqrstu",
+        "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+        "Authorization: Bearer " + "0123456789abcdef0123456789abcdef",
+        "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==", "b3BlbnNzaA==\n-----END " + "RSA PRIVATE KEY-----",
+        "password: hunter2", "Password: letmein", "API_KEY=\"a1b2c3d4\"", "postgres://admin:letmein@db.example/app",
+    ]
+    private let codes = ["1234", "123456", "12345678", " 482913\n", "123 456", "123-456", "1 2 3 4 5 6", "G-482913", "١٢٣٤٥٦"]
+    private let cards = [
+        "4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111", "378282246310005", "3782 822463 10005",
+        "Card 5555 5555 5555 4444 exp 12/29", "call 415 555 0123 4111 1111 1111 1111", "4111\u{00A0}1111\u{2013}1111 1111",
+        "41111111\u{200B}11111111", "6011111111111117", "6304 0000 0000 0000 00",
+    ]
+
+    func testReachRefusesSecretsCodesAndCards() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        for secret in secrets + codes + cards {
+            mac.selected = secret
+            try await assertDeclined(engine, token: token, .sensitiveText, secret)
+        }
+        // One the cut runs through: its first half is not sent either.
+        mac.selected = String(repeating: "word ", count: 98) + "sk-" + String(repeating: "x1", count: 20)
+        try await assertDeclined(engine, token: token, .sensitiveText)
+        mac.selected = String(repeating: "word ", count: 98) + "4111 1111 1111 1111"
+        try await assertDeclined(engine, token: token, .sensitiveText)
+    }
+
+    func testReachSendsWhatOnlyLooksALittleLikeASecret() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        let harmless = [
+            "The beta ships Thursday.", "task-force and risk-based planning", "123", "123456789", "in 2026", "$1,234.56",
+            "4111111111111112", "4111 1111 1111 1112", "1800000000000", "10 20 30 40 50 60 70 80 90 12 14 16",
+            "Forgot your password?", "https://yap.example/docs?page=2", "hey Jude",
+            "30ccfd9a8703a2cd942912d1986604d7d9d89a00",
+        ]
+        for text in harmless {
+            mac.selected = text
+            let reply = try await reach(engine, token: token)
+            XCTAssertEqual(reply.text, text)
+        }
+    }
+
+    // MARK: - The log
+
+    /// Everything `Log.info` wrote to stderr while `body` ran.
+    private func capturingLog(_ body: () async throws -> Void) async throws -> String {
+        let url = tmp.appendingPathComponent("stderr.log")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        fflush(stderr)
+        let saved = dup(STDERR_FILENO)
+        let descriptor = open(url.path, O_WRONLY | O_APPEND)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        dup2(descriptor, STDERR_FILENO)
+        close(descriptor)
+        defer {
+            fflush(stderr)
+            dup2(saved, STDERR_FILENO)
+            close(saved)
+        }
+        // The log is written in order on one queue, so what an earlier test logged and is only now
+        // written comes before this line, and once the last one is there, so is the rest.
+        let start = "log-start-\(UUID().uuidString)"
+        Log.info(start)
+        try await body()
+        let sentinel = "log-sentinel-\(UUID().uuidString)"
+        Log.info(sentinel)
+        for _ in 0..<500 {
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            if text.contains(sentinel), let began = text.range(of: start) { return String(text[began.upperBound...]) }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("the log never caught up")
+        return ""
+    }
+
+    func testReachLogsACountOrAReasonAndNeverAWord() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        let secret = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+        let log = try await capturingLog {
+            mac.selected = "quarterly numbers"
+            _ = try await self.reach(engine, token: token)
+            mac.selected = secret
+            _ = try await self.reach(engine, token: token)
+            mac.focus = PhoneSyncPasteElement(role: "AXSecureTextField")
+            _ = try await self.reach(engine, token: token)
+            mac.front = PhoneSyncPasteApp(name: "Bitwarden", bundleID: "com.bitwarden.desktop", pid: 7)
+            _ = try await self.reach(engine, token: token)
+            _ = await self.ask(engine, token: nil)
+        }
+        let marker = "phone sync: remote selection "
+        let lines = log.split(separator: "\n").compactMap { line in
+            line.range(of: marker).map { String(line[$0.upperBound...]) }
+        }
+        XCTAssertEqual(lines, ["(17 chars)", "(sensitiveText)", "(secureField)", "(blockedApp)"])
+        for word in ["quarterly", "numbers", secret, "ghp_", token, "TextEdit", "itwarden", "Raj"] {
+            XCTAssertFalse(log.contains(word), "“\(word)” reached the log")
+        }
+    }
+
+    // MARK: - Over the wire
+
+    func testReachOverLoopback() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "The beta ships Thursday."
+        let server = YapPhoneSyncServer(
+            engine: engine, preferredPort: 0, advertise: false, requestTimeout: 15,
+            addresses: { PhoneSyncNetwork.Addresses(lan: ["192.168.1.20"], tailscale: nil) })
+        server.start()
+        defer { server.stop() }
+        for _ in 0..<400 where server.status.port == nil || !server.status.isRunning {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let port = try XCTUnwrap(server.status.port)
+        func get(_ headers: [String: String]) async throws -> (status: Int, body: Data) {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1/remote/selection")))
+            request.timeoutInterval = 10
+            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            let (data, response) = try await session.data(for: request)
+            return (try XCTUnwrap(response as? HTTPURLResponse).statusCode, data)
+        }
+        let anonymous = try await get([:])
+        XCTAssertEqual(anonymous.status, 401)
+        let page = try await get(["Authorization": "Bearer \(token)", "Origin": evil])
+        XCTAssertEqual(page.status, 403)
+        XCTAssertEqual(mac.looks, 0)
+        let answered = try await get(["Authorization": "Bearer \(token)"])
+        XCTAssertEqual(answered.status, 200)
+        let reply = try JSONDecoder().decode(PhoneSyncRemoteSelectionResponse.self, from: answered.body)
+        XCTAssertEqual(reply, PhoneSyncRemoteSelectionResponse(
+            ok: true, text: "The beta ships Thursday.", sourceMacName: "Raj’s MacBook Pro", charCount: 24,
+            truncated: false, capturedAt: 1_800_000_000, reason: nil))
+    }
+}

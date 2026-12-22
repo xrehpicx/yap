@@ -484,7 +484,9 @@ enum ScreenContext {
             .replacingOccurrences(of: "\u{00A0}", with: " ")
     }
 
-    private static func selectedText(from element: AXUIElement) -> String? {
+    /// What is selected in this one element, read through accessibility alone. Trimmed; nil when
+    /// nothing is.
+    static func selectedText(from element: AXUIElement) -> String? {
         // Never read password / secure fields.
         if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return nil }
 
