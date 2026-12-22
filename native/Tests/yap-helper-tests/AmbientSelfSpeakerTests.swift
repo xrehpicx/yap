@@ -695,6 +695,36 @@ final class AmbientSelfSpeakerTests: XCTestCase {
         XCTAssertEqual(doc?.speakers.map(\.isYou), [true])
     }
 
+    /// In a call the microphone channel is you under any name, so whoever it is merged with is you
+    /// too, with and without a Voice ID, whichever of the two survives. Ambient has no such channel.
+    func testACallsMicrophoneStaysMeWhenMergedIntoAnExistingName() throws {
+        for (ambient, enrolled) in [(false, true), (false, false), (true, true), (true, false)] {
+            SpeakerVoiceprintStore.save(enrolled ? [raj()] : [], root: tmpRoot)
+            for source in ["YOU", "SPEAKER_01"] {
+                let target = source == "YOU" ? "SPEAKER_01" : "YOU"
+                let why = "ambient=\(ambient) enrolled=\(enrolled) source=\(source)"
+                var call = twoChannelDoc()
+                call.speakers = [
+                    MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                    MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 1"),
+                ]
+                call.speakerRenames = [target: "Raj Gupta"]
+                let dir = try store(call)
+                var saved = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+                saved.isAmbient = ambient
+                try MeetingStore.saveTranscript(saved, in: dir)
+                let merged = try XCTUnwrap(MeetingStore.renameSpeaker(
+                    id: saved.id, speakerId: source, displayName: "Raj Gupta", markAsSelf: false,
+                    enrollVoiceprint: false, root: tmpRoot))
+                for doc in [merged, try XCTUnwrap(MeetingStore.loadTranscript(in: dir))] {
+                    XCTAssertEqual(doc.speakers.map(\.id), [target], why)
+                    // Folding a voice into the speaker already marked as you never unmarks them.
+                    XCTAssertEqual(doc.speakers.map(\.isYou), [!ambient || target == "YOU"], why)
+                }
+            }
+        }
+    }
+
     func testRenamingMeToANewNameTakesTheMarkAway() throws {
         for (ambient, enrolled) in [(true, true), (true, false), (false, true)] {
             SpeakerVoiceprintStore.save(enrolled ? [raj()] : [], root: tmpRoot)

@@ -1974,8 +1974,10 @@ enum MeetingStore {
             doc.speakers[targetIdx].turnCount += source.turnCount
             doc.speakers[targetIdx].wordCount += source.wordCount
             // "Me" corrected to Visitor means that voice was never you: the mark only comes along
-            // under your own name.
-            let staysYou = source.isYou && !SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine)
+            // under your own name. A call's microphone channel is you under any name.
+            let callMic = !doc.isAmbient && (speakerId == "YOU" || targetId == "YOU")
+            let staysYou = source.isYou
+                && (callMic || !SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine))
             doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || markAsSelf || staysYou
             doc.speakers.remove(at: sourceIdx)
             doc.speakerRenames[targetId] = clean
