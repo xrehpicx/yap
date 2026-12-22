@@ -740,7 +740,8 @@ struct Config: Codable, Equatable {
     ///
     /// `load` answers with the defaults for a file, or a switch, that is missing or damaged, and
     /// those have Ambient unlocked. That is not good enough here: the file has to say, in so
-    /// many words, that Ambient is unlocked and that history is on.
+    /// many words, that Ambient is unlocked and that history is on. One that has the same key
+    /// twice does not: which of the two counts depends on who reads it.
     ///
     /// Privacy Mute is kept by the running app, which is asked separately, and Yap writes none of
     /// it here. So it may be missing, but a file that does have it has to say that it is off.
@@ -770,7 +771,7 @@ struct Config: Codable, Equatable {
                 isMuted = muted || hasEnd
             }
         }
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? Data(contentsOf: url), StrictJSON.hasOneReading(data),
               let saved = try? JSONDecoder().decode(Switches.self, from: data)
         else {
             return "Yap's settings file is missing, damaged or incomplete, so it does not say whether "

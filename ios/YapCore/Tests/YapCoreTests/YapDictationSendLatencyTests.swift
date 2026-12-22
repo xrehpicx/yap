@@ -427,6 +427,66 @@ final class YapDictationSendLatencyTests: XCTestCase {
         XCTAssertFalse(try isRecorded(file: nil, mirrored: "text"))
     }
 
+    /// `JSONDecoder` takes the first of the two and says nothing. Settings that say both do not
+    /// say that the lock is off.
+    func testNoSendIsRecordedWhenTheSavedSettingsSayTheSameThingTwice() throws {
+        let off = try settings(locked: false)
+        func adding(_ json: String) -> Data { off.dropLast() + Data(",\(json)}".utf8) }
+        for json in [
+            #""privacyLockEnabled":true"#, #""privacyLockEnabled":false"#, #""\u0070rivacyLockEnabled":true"#,
+            #""other":{"x":1,"x":2}"#,
+        ] {
+            XCTAssertFalse(try isRecorded(file: adding(json), mirrored: nil), "File: \(json)")
+            XCTAssertFalse(try isRecorded(file: adding(json), mirrored: off), "File, good defaults: \(json)")
+            XCTAssertFalse(try isRecorded(file: off, mirrored: adding(json)), "Defaults, good file: \(json)")
+            XCTAssertFalse(try isRecorded(file: nil, mirrored: adding(json)), "Defaults: \(json)")
+        }
+        let onThenOff = try settings(locked: true).dropLast() + Data(#","privacyLockEnabled":false}"#.utf8)
+        XCTAssertFalse(try isRecorded(file: onThenOff, mirrored: nil))
+        // The same name in two places is not the same key.
+        for json in [#""a":{"x":1},"b":{"x":2}"#, #""a":{"privacyLockEnabled":true}"#] {
+            XCTAssertTrue(try isRecorded(file: adding(json), mirrored: nil), json)
+        }
+    }
+
+    /// The files are read with `JSONDecoder`, which takes the first of two equal keys.
+    func testJSONWithTwoReadingsIsTold() {
+        let one = [
+            "{}", "[]", "0", " \t\r\n{ \"a\" : 1 } \n", #"{"a":{"x":1},"b":{"x":2}}"#, #"{"a":{"a":{"a":1}}}"#,
+            #"{"x":1,"a":[{"x":1},{"x":2}]}"#, #"{"a":"a","b":"a"}"#, #"["a","a"]"#, #"{"a":1,"A":2,"":3}"#,
+            #"{"a":"\"a\":1,\"a\":2}","b":"\\"}"#, #"{"a\"":1,"a":2,"a\\":3,"a\\\"":4}"#,
+            #"{"a":[-0,0.5,-1.25e+10,1E-2,10],"b":[true,false,null]}"#,
+            #"{"\b\f\n\r\t\/":"\u00e9\uD83D\ude00é😀"}"#, #"{"\\u0061":1,"a":2}"#, #"{"a\u0000":1,"a":2}"#,
+        ]
+        for json in one {
+            XCTAssertTrue(YapStrictJSON.hasOneReading(Data(json.utf8)), json)
+        }
+        let twoOrNone = [
+            #"{"a":1,"a":1}"#, #"{"a":1,"b":2,"a":3}"#, #"{"b":{"a":1,"a":2}}"#, #"[{"a":1,"a":2}]"#,
+            #"{"a":{"x":1},"b":2,"a":{"y":1}}"#, #"{"":1,"":2}"#,
+            #"{"a":1,"\u0061":2}"#, #"{"\u0061":1,"a":2}"#, #"{"\u004a":1,"\u004A":2}"#,
+            #"{"a\"":1,"a\u0022":2}"#, #"{"a\\":1,"a\u005C":2}"#, #"{"/":1,"\/":2}"#, #"{"\n":1,"\u000a":2}"#,
+            #"{"é":1,"\u00E9":2}"#, #"{"😀":1,"\uD83D\uDE00":2}"#,
+            // The same letter to a Swift `String`, and so to the decoders.
+            #"{"\u00E9":1,"e\u0301":2}"#,
+            "", " ", "{", "}", "[", "{} {}", "{}x", "{},", #"{"a":1"#, #"{"a":1,}"#, "[1,]", "[,1]", "[1 2]",
+            #"{"a"}"#, #"{"a":}"#, #"{"a" 1}"#, "{a:1}", "{1:1}", "{'a':1}", #"{"a":1 "b":2}"#, "[1}", "{}//",
+            "tru", "True", "NaN", "Infinity", "-", "+1", "01", "1.", ".5", "1e", "1e+", "0x1", "--1",
+            #"""#, #""a"#, #""\"#, #""\x""#, #""\u12""#, #""\u12G4""#, #""\u+123""#, "\"\n\"", "\"\0\"", "{}\0",
+            #""\uD83D""#, #""\uDE00""#, #""\uD83DA""#, #""\uD83Dx""#, #""\uDE00\uD83D""#, "\u{FEFF}{}",
+        ]
+        for json in twoOrNone {
+            XCTAssertFalse(YapStrictJSON.hasOneReading(Data(json.utf8)), json)
+        }
+        XCTAssertFalse(YapStrictJSON.hasOneReading(Data([0x22, 0xFF, 0x22])), "Not UTF-8")
+        XCTAssertFalse(YapStrictJSON.hasOneReading(#"{"a":1}"#.data(using: .utf16)!), "Not UTF-8 either")
+        func nested(_ depth: Int) -> Data {
+            Data((String(repeating: "[", count: depth) + String(repeating: "]", count: depth)).utf8)
+        }
+        XCTAssertTrue(YapStrictJSON.hasOneReading(nested(YapStrictJSON.maximumDepth)))
+        XCTAssertFalse(YapStrictJSON.hasOneReading(nested(100_000)), "Refused, not a crash")
+    }
+
     func testNoSendIsRecordedWhenThereAreNoSavedSettings() throws {
         XCTAssertFalse(try isRecorded(file: nil, mirrored: nil))
     }

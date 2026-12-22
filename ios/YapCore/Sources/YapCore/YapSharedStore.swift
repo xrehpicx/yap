@@ -289,7 +289,8 @@ public final class YapSharedStore: @unchecked Sendable {
     ///
     /// `loadSettings()` answers with the defaults when nothing can be read, and those have the
     /// lock off. For what must not be written down while it is on, that is not good enough:
-    /// here every copy there is has to be readable and has to say so, and one has to exist.
+    /// here every copy there is has to be readable and has to say so, and one has to exist. One
+    /// that has the same key twice does not count as saying anything.
     public func isPrivacyLockConfirmedOff() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -308,7 +309,8 @@ public final class YapSharedStore: @unchecked Sendable {
             copies.insert(data)
         }
         return !copies.isEmpty && copies.allSatisfy { data in
-            (try? decoder.decode(YapSettings.self, from: data)) != nil
+            YapStrictJSON.hasOneReading(data)
+                && (try? decoder.decode(YapSettings.self, from: data)) != nil
                 && (try? decoder.decode(SavedPrivacyLock.self, from: data))?.privacyLockEnabled == false
         }
     }

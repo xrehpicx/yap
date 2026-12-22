@@ -532,6 +532,76 @@ final class DictationSendLatencyTests: XCTestCase {
         XCTAssertFalse(try isRecorded(config: config { $0["privacyMuted"] = true }))
     }
 
+    /// `JSONDecoder` takes the first of the two and `yap`, in JavaScript, the last. A file that
+    /// says both does not say that nothing is locked.
+    func testNoSendIsRecordedWhenTheSettingsFileSaysTheSameThingTwice() throws {
+        let start = #"{"history":true,"ambientEncryptWithSecureEnclave":false"#
+        for json in [
+            start + #","privacyMuted":false,"privacyMuted":true}"#,
+            start + #","privacyMuted":true,"privacyMuted":false}"#,
+            start + #","privacyMuted":false,"\u0070rivacyMuted":true}"#,
+            start + #","privacyMuteUntil":null,"privacyMuteUntil":1}"#,
+            start + #","ambientPrivacyMuteUntil":null,"ambientPrivacyMuteUntil":1}"#,
+            #"{"history":true,"history":false,"ambientEncryptWithSecureEnclave":false}"#,
+            start + #","history":false}"#,
+            start + #","ambientEncryptWithSecureEnclave":true}"#,
+            start + #","\u0061mbientEncryptWithSecureEnclave":true}"#,
+            start + #","other":{"x":1,"x":2}}"#,
+            start + "} {}",
+        ] {
+            XCTAssertFalse(try isRecorded(config: Data(json.utf8)), json)
+        }
+        // The same name in two places is not the same key.
+        for json in [
+            start + #","a":{"x":1},"b":{"x":2}}"#,
+            start + #","a":{"privacyMuted":true,"history":false},"b":"\"history\":false"}"#,
+        ] {
+            XCTAssertTrue(try isRecorded(config: Data(json.utf8)), json)
+        }
+        // Yap's own file, which has many more settings in it.
+        let own = try config()
+        XCTAssertTrue(try isRecorded(config: own))
+        XCTAssertFalse(try isRecorded(config: own.dropLast() + Data(#","history":false}"#.utf8)))
+    }
+
+    /// The files are read with `JSONDecoder`, which takes the first of two equal keys.
+    func testJSONWithTwoReadingsIsTold() {
+        let one = [
+            "{}", "[]", "0", " \t\r\n{ \"a\" : 1 } \n", #"{"a":{"x":1},"b":{"x":2}}"#, #"{"a":{"a":{"a":1}}}"#,
+            #"{"x":1,"a":[{"x":1},{"x":2}]}"#, #"{"a":"a","b":"a"}"#, #"["a","a"]"#, #"{"a":1,"A":2,"":3}"#,
+            #"{"a":"\"a\":1,\"a\":2}","b":"\\"}"#, #"{"a\"":1,"a":2,"a\\":3,"a\\\"":4}"#,
+            #"{"a":[-0,0.5,-1.25e+10,1E-2,10],"b":[true,false,null]}"#,
+            #"{"\b\f\n\r\t\/":"\u00e9\uD83D\ude00é😀"}"#, #"{"\\u0061":1,"a":2}"#, #"{"a\u0000":1,"a":2}"#,
+        ]
+        for json in one {
+            XCTAssertTrue(StrictJSON.hasOneReading(Data(json.utf8)), json)
+        }
+        let twoOrNone = [
+            #"{"a":1,"a":1}"#, #"{"a":1,"b":2,"a":3}"#, #"{"b":{"a":1,"a":2}}"#, #"[{"a":1,"a":2}]"#,
+            #"{"a":{"x":1},"b":2,"a":{"y":1}}"#, #"{"":1,"":2}"#,
+            #"{"a":1,"\u0061":2}"#, #"{"\u0061":1,"a":2}"#, #"{"\u004a":1,"\u004A":2}"#,
+            #"{"a\"":1,"a\u0022":2}"#, #"{"a\\":1,"a\u005C":2}"#, #"{"/":1,"\/":2}"#, #"{"\n":1,"\u000a":2}"#,
+            #"{"é":1,"\u00E9":2}"#, #"{"😀":1,"\uD83D\uDE00":2}"#,
+            // The same letter to a Swift `String`, and so to the decoders.
+            #"{"\u00E9":1,"e\u0301":2}"#,
+            "", " ", "{", "}", "[", "{} {}", "{}x", "{},", #"{"a":1"#, #"{"a":1,}"#, "[1,]", "[,1]", "[1 2]",
+            #"{"a"}"#, #"{"a":}"#, #"{"a" 1}"#, "{a:1}", "{1:1}", "{'a':1}", #"{"a":1 "b":2}"#, "[1}", "{}//",
+            "tru", "True", "NaN", "Infinity", "-", "+1", "01", "1.", ".5", "1e", "1e+", "0x1", "--1",
+            #"""#, #""a"#, #""\"#, #""\x""#, #""\u12""#, #""\u12G4""#, #""\u+123""#, "\"\n\"", "\"\0\"", "{}\0",
+            #""\uD83D""#, #""\uDE00""#, #""\uD83DA""#, #""\uD83Dx""#, #""\uDE00\uD83D""#, "\u{FEFF}{}",
+        ]
+        for json in twoOrNone {
+            XCTAssertFalse(StrictJSON.hasOneReading(Data(json.utf8)), json)
+        }
+        XCTAssertFalse(StrictJSON.hasOneReading(Data([0x22, 0xFF, 0x22])), "Not UTF-8")
+        XCTAssertFalse(StrictJSON.hasOneReading(#"{"a":1}"#.data(using: .utf16)!), "Not UTF-8 either")
+        func nested(_ depth: Int) -> Data {
+            Data((String(repeating: "[", count: depth) + String(repeating: "]", count: depth)).utf8)
+        }
+        XCTAssertTrue(StrictJSON.hasOneReading(nested(StrictJSON.maximumDepth)))
+        XCTAssertFalse(StrictJSON.hasOneReading(nested(100_000)), "Refused, not a crash")
+    }
+
     func testNoSendIsRecordedWhenThereIsNoSettingsFile() throws {
         XCTAssertFalse(try isRecorded(config: nil))
     }
