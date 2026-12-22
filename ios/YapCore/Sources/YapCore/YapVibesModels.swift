@@ -422,6 +422,14 @@ public struct YapVibesMeeting: Codable, Equatable, Sendable, Identifiable {
 
     public static let lockedTitle = "Locked moment"
 
+    /// What it is called while Privacy Lock is on: "Meeting · 6:35 AM". Nothing in it is taken
+    /// from `title`.
+    public var neutralTitle: String {
+        if isLocked { return Self.lockedTitle }
+        if isAmbient { return "Ambient Moment" }
+        return createdDate.map { YapMeetingTitle.placeholder(for: $0) } ?? "Meeting"
+    }
+
     public init(
         id: String,
         title: String,

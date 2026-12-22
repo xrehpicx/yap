@@ -14,9 +14,10 @@ import Foundation
 //   - A photo taken in Yap and chosen as a day's cover is that day's cover, over the Mac's.
 //
 // With Privacy Lock on, nothing that was said is shown: meeting summaries and highlights are
-// removed, a day's cover made from a photo with writing in it or of an Ambient moment is left
-// out, and every Ambient moment heard on this iPhone becomes a "Locked moment" with no
-// moods, sounds or words, exactly as the Mac lists a moment its Ambient Vault has sealed.
+// removed, every meeting goes by when it was and not by its title, a day's cover made from a
+// photo with writing in it or of an Ambient moment is left out, and every Ambient moment heard
+// on this iPhone becomes a "Locked moment" with no moods, sounds or words, exactly as the Mac
+// lists a moment its Ambient Vault has sealed.
 
 public enum YapLocalVibesBuilder {
     public static let dayLimit = 30
@@ -101,17 +102,19 @@ public enum YapLocalVibesBuilder {
         return privacyLockEnabled ? redacted(merged) : merged
     }
 
-    /// Removes what was said from a snapshot: every meeting's summary and highlights.
-    /// Titles, moods and sounds stay; they say how a moment felt, not what was in it. A title
-    /// this iPhone made from what was said is hidden before it gets here
-    /// (`hidingGeneratedTitles`).
+    /// Removes what was said from a snapshot: every meeting's summary, highlights, caption and
+    /// title. A title is hidden whoever gave it: the Mac's meetings do not say whether it was
+    /// typed or made from what was said. Moods and sounds stay; they say how a moment felt, not
+    /// what was in it.
     public static func redacted(_ snapshot: YapVibesSnapshot) -> YapVibesSnapshot {
         var copy = snapshot
         copy.ambientLocked = true
         copy.meetings = copy.meetings.map { meeting in
             var meeting = meeting
+            meeting.title = meeting.neutralTitle
             meeting.summary = nil
             meeting.highlights = []
+            meeting.caption = nil
             return meeting
         }
         return copy

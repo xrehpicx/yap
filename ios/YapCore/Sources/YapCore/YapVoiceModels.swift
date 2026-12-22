@@ -437,6 +437,9 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
     /// Who gave the meeting the title it has. `nil` for the one it started with, and for a
     /// meeting from before Yap kept this.
     public var titleOrigin: YapMeetingTitleOrigin?
+    /// How often somebody has given the meeting a title. A title Yap is still working out is
+    /// dropped when this moves on, whatever was typed (`YapMeetingTitle.apply`).
+    public private(set) var titleRevision = 0
 
     public init(
         id: UUID = UUID(),
@@ -473,6 +476,14 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
         notes = try c.decode(String.self, forKey: .notes)
         speakerEngine = (try? c.decodeIfPresent(String.self, forKey: .speakerEngine)).flatMap(YapSpeakerEngine.init(rawValue:))
         titleOrigin = (try? c.decodeIfPresent(String.self, forKey: .titleOrigin)).flatMap(YapMeetingTitleOrigin.init(rawValue:))
+        titleRevision = (try? c.decodeIfPresent(Int.self, forKey: .titleRevision)) ?? 0
+    }
+
+    /// Gives the meeting a title somebody typed.
+    public mutating func rename(to title: String) {
+        self.title = title
+        titleOrigin = .user
+        titleRevision &+= 1
     }
 }
 

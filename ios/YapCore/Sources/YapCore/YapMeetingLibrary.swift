@@ -90,9 +90,11 @@ public extension YapSharedStore {
         var sessions = loadMeetings()
         if let uuid = YapMeetingLibrary.sessionID(fromLocalID: id),
            let index = sessions.firstIndex(where: { $0.id == uuid }) {
-            guard !name.isEmpty, sessions[index].title != name else { return annotations }
-            sessions[index].title = name
-            sessions[index].titleOrigin = .user
+            // The same words count when they were Yap's until now: somebody chose them.
+            guard !name.isEmpty, sessions[index].title != name || sessions[index].titleOrigin != .user else {
+                return annotations
+            }
+            sessions[index].rename(to: name)
             saveMeetings(sessions)
             return annotations
         }
@@ -300,7 +302,7 @@ public enum YapMeetingLibrary {
     ///   - vibes: the meetings of the Vibes snapshot, the Mac's and this iPhone's own.
     ///   - recordingMeeting: the meeting being recorded now.
     ///   - privacyLockEnabled: nothing that was said is put into an entry: no transcript,
-    ///     no brief, no notes.
+    ///     no brief, no notes, and no title but one somebody typed on this iPhone.
     public static func entries(
         sessions: [YapMeetingSession],
         vibes: [YapVibesMeeting],
@@ -355,9 +357,10 @@ public enum YapMeetingLibrary {
             let isLocal = meeting.id.hasPrefix(localPrefix)
             let ownTurns = sessionID(fromLocalID: meeting.id).flatMap { bySession[$0] } ?? byFirstTurn[meeting.id] ?? []
             let given = annotations.titles[meeting.id]
+            let shown = privacyLockEnabled ? meeting.neutralTitle : meeting.title
             entries.append(entry(
                 id: meeting.id,
-                title: meeting.isLocked ? meeting.title : (given ?? meeting.title),
+                title: meeting.isLocked ? shown : (given ?? shown),
                 startedAt: meeting.createdDate ?? Date(timeIntervalSince1970: 0),
                 duration: meeting.durationSeconds,
                 source: isLocal ? .iphone : .mac,

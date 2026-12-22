@@ -25,6 +25,19 @@ public enum YapMeetingTitleOrigin: String, Codable, Sendable {
     case generated
 }
 
+/// The title a meeting had when Yap began to work out another one for it.
+public struct YapMeetingTitleVersion: Equatable, Sendable {
+    fileprivate var title: String
+    fileprivate var origin: YapMeetingTitleOrigin?
+    fileprivate var revision: Int
+}
+
+public extension YapMeetingSession {
+    var titleVersion: YapMeetingTitleVersion {
+        YapMeetingTitleVersion(title: title, origin: titleOrigin, revision: titleRevision)
+    }
+}
+
 public extension [YapMeetingSession] {
     /// With Privacy Lock on, a title made from what was said is hidden like the rest of it:
     /// the meeting goes by when it was. A title somebody typed stays.
@@ -122,21 +135,14 @@ public enum YapMeetingTitle {
     /// A model's answer as a title of two to seven words, or `nil` when it is empty, generic,
     /// or not a title at all.
     public static func sanitized(_ raw: String) -> String? {
-        guard var title = raw.split(whereSeparator: \.isNewline).map({ oneLine(String($0)) }).first(where: { !$0.isEmpty }) else {
+        guard let line = raw.split(whereSeparator: \.isNewline).map({ oneLine(String($0)) }).first(where: { !$0.isEmpty }) else {
             return nil
         }
-        // Marks can be round the prefix, round the title, or both: **Title:** "Bleed Gate Fix".
-        for _ in 0..<2 {
-            title = trimmed(title)
-            let lowered = title.lowercased()
-            if let prefix = ["meeting title", "title", "subject", "topic", "summary"].first(where: { prefix in
-                lowered.hasPrefix(prefix)
-                    && lowered.dropFirst(prefix.count).drop(while: { "*_ ".contains($0) }).first == ":"
-            }) {
-                title = String(title.dropFirst(prefix.count).drop(while: { "*_ :".contains($0) }))
-            }
+        var title = trimmed(withoutMarkup(line))
+        for prefix in ["meeting title:", "title:", "subject:", "topic:", "summary:"] where title.lowercased().hasPrefix(prefix) {
+            title = trimmed(String(title.dropFirst(prefix.count)))
+            break
         }
-        title = trimmed(title)
 
         var words = title.split(separator: " ")
         // A little too long is cut. More than that is a sentence, and not a title.
@@ -156,6 +162,31 @@ public enum YapMeetingTitle {
         guard !refusals.contains(where: lowered.contains) else { return nil }
         return title
     }
+
+    /// `line` without quotation marks and Markdown, wherever in it they are: a link becomes its
+    /// label. An apostrophe stays ("Don't", "O'Brien's", "Users' Feedback"), and so does what
+    /// only looks like Markdown ("user_id", "Issue #42", "C#").
+    ///
+    /// Yap for Mac has the same rules in `MeetingTitleGenerator.withoutMarkup`. Keep them in step.
+    private static func withoutMarkup(_ line: String) -> String {
+        var text = String(line.prefix(500))
+        for (pattern, replacement) in markup {
+            text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return oneLine(text)
+    }
+
+    private static let markup: [(pattern: String, replacement: String)] = [
+        // [label](url), an image too, and one that was cut off before its ")".
+        (#"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\((?:[^()]|\([^()]*\))*(?:\)|$)"#, "$1"),
+        (#"["“”„‟«»＂`*]|~~|__"#, ""),
+        // _emphasis_, and not the "_" in a name.
+        (#"(?<![\p{L}\p{N}_])_([^_]+)_(?![\p{L}\p{N}_])"#, "$1"),
+        // 'Quoted', and not the apostrophes of "Rock 'n' Roll" or "the '90s".
+        (#"(?<![\p{L}\p{N}'‘’])['‘]+(?!n['’]|\d0s)((?:[^'‘’]|(?<=\p{L})['’](?=\p{L}))+)['’]+(?![\p{L}\p{N}'’])"#, "$1"),
+        // The "##" that may close a heading.
+        (#"\s#+\s*$"#, ""),
+    ]
 
     /// Written without spaces between words, as Chinese, Japanese and Thai are.
     private static func isUnspaced(_ text: some StringProtocol) -> Bool {
@@ -498,14 +529,18 @@ public enum YapMeetingTitle {
 
     // MARK: - Giving It
 
-    /// Puts `title` on the meeting `id`, unless it is gone or has a title of its own by now:
-    /// somebody may have typed one while this one was being worked out.
+    /// Puts `title` on the meeting `id`, unless it is gone or was renamed while this title was
+    /// being worked out. Then what somebody typed stays, even "Meeting", and even when they had
+    /// asked for a title: they asked before they typed it.
     ///
+    /// - Parameter version: the meeting's `titleVersion` when the work began.
     /// - Returns: whether `meetings` changed and has to be written to the store.
     public static func apply(
-        _ title: String, to id: UUID, in meetings: inout [YapMeetingSession], isAsked: Bool = false
+        _ title: String, to id: UUID, in meetings: inout [YapMeetingSession],
+        replacing version: YapMeetingTitleVersion, isAsked: Bool = false
     ) -> Bool {
         guard let title = sanitized(title), let index = meetings.firstIndex(where: { $0.id == id }),
+              meetings[index].titleVersion == version,
               awaitsTitle(meetings[index], isAsked: isAsked) else { return false }
         meetings[index].title = title
         meetings[index].titleOrigin = .generated

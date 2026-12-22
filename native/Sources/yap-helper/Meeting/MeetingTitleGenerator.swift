@@ -298,6 +298,31 @@ enum MeetingTitleGenerator {
         return "Transcript:\n\(sampledLines(lines, budget: maxChars))"
     }
 
+    /// `line` without quotation marks and Markdown, wherever in it they are: a link becomes its
+    /// label. An apostrophe stays ("Don't", "O'Brien's", "Users' Feedback"), and so does what
+    /// only looks like Markdown ("user_id", "Issue #42", "C#").
+    ///
+    /// Yap for iPhone has the same rules in `YapMeetingTitle.withoutMarkup`. Keep them in step.
+    private static func withoutMarkup(_ line: String) -> String {
+        var text = String(line.prefix(500))
+        for (pattern, replacement) in markup {
+            text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static let markup: [(pattern: String, replacement: String)] = [
+        // [label](url), an image too, and one that was cut off before its ")".
+        (#"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\((?:[^()]|\([^()]*\))*(?:\)|$)"#, "$1"),
+        (#"["“”„‟«»＂`*]|~~|__"#, ""),
+        // _emphasis_, and not the "_" in a name.
+        (#"(?<![\p{L}\p{N}_])_([^_]+)_(?![\p{L}\p{N}_])"#, "$1"),
+        // 'Quoted', and not the apostrophes of "Rock 'n' Roll" or "the '90s".
+        (#"(?<![\p{L}\p{N}'‘’])['‘]+(?!n['’]|\d0s)((?:[^'‘’]|(?<=\p{L})['’](?=\p{L}))+)['’]+(?![\p{L}\p{N}'’])"#, "$1"),
+        // The "##" that may close a heading.
+        (#"\s#+\s*$"#, ""),
+    ]
+
     /// Cleans and validates a raw LLM title response, returning `nil` if empty, generic, or drift.
     static func sanitizeTitle(_ raw: String) -> String? {
         let firstLine = raw
@@ -306,16 +331,21 @@ enum MeetingTitleGenerator {
             .first { !$0.isEmpty } ?? ""
         guard !firstLine.isEmpty else { return nil }
 
-        var s = firstLine
+        // Quotes and markdown go wherever they are, not only round the title.
+        var s = withoutMarkup(firstLine)
         // Strip leading markdown heading / bullet markers.
-        while let first = s.first, "#*-•> ".contains(first) {
-            s.removeFirst()
+        func stripLeadingMarkers() {
+            while let first = s.first, "#*-•> ".contains(first) {
+                s.removeFirst()
+            }
         }
+        stripLeadingMarkers()
         // Strip label prefixes like "Title:" / "Meeting Title:".
         let prefixes = ["meeting title:", "title:", "subject:", "topic:", "summary:"]
         let lowPrefix = s.lowercased()
         for p in prefixes where lowPrefix.hasPrefix(p) {
             s = String(s.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            stripLeadingMarkers()
             break
         }
         // Strip surrounding quotes / backticks / bold markers.

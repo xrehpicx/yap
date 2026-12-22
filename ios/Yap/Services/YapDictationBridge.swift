@@ -2861,8 +2861,7 @@ final class YapAppModel: ObservableObject {
     func renameActiveMeeting(_ title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var meeting = activeMeeting, meeting.title != trimmed else { return }
-        meeting.title = trimmed
-        meeting.titleOrigin = .user
+        meeting.rename(to: trimmed)
         activeMeeting = meeting
         if let index = meetings.firstIndex(where: { $0.id == meeting.id }) {
             meetings[index] = meeting
@@ -2999,7 +2998,8 @@ final class YapAppModel: ObservableObject {
     @discardableResult
     private func nameMeeting(_ id: UUID, isAsked: Bool = false) -> Task<Bool, Never>? {
         guard !namingMeetingIDs.contains(id), isAsked || !nameAttempts.contains(id),
-              let said = turnsToName(id, isAsked: isAsked) else { return nil }
+              let said = turnsToName(id, isAsked: isAsked),
+              let version = meetings.first(where: { $0.id == id })?.titleVersion else { return nil }
         nameAttempts.insert(id)
         namingMeetingIDs.insert(id)
         let background = YapBackgroundHold(name: "Yap meeting title")
@@ -3009,9 +3009,12 @@ final class YapAppModel: ObservableObject {
                 background.end()
             }
             guard let self, let (title, source) = await self.title(for: said, meeting: id) else { return false }
-            // Renamed or deleted meanwhile: it stays as it is now.
+            // Renamed or deleted meanwhile: it stays as it is now. One that was renamed has a
+            // title, so nobody is told that none was found.
             var all = self.meetings
-            guard self.activeMeeting?.id != id, YapMeetingTitle.apply(title, to: id, in: &all, isAsked: isAsked) else { return false }
+            if let now = all.first(where: { $0.id == id }), now.titleVersion != version { return true }
+            guard self.activeMeeting?.id != id,
+                  YapMeetingTitle.apply(title, to: id, in: &all, replacing: version, isAsked: isAsked) else { return false }
             self.meetings = all
             self.store.saveMeetings(all)
             YapWidgetReloader.shared.note(.sessionChanged)

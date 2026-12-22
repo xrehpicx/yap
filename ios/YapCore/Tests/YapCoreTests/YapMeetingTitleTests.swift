@@ -42,26 +42,89 @@ final class YapMeetingTitleTests: XCTestCase {
         }
     }
 
+    /// `apply` with nothing having happened to the meeting since the work on `title` began.
+    private func apply(_ title: String, to meetings: inout [YapMeetingSession], isAsked: Bool = false) -> Bool {
+        YapMeetingTitle.apply(title, to: meetingID, in: &meetings, replacing: meetings[0].titleVersion, isAsked: isAsked)
+    }
+
     func testATitleSomebodyGaveIsNeverReplaced() {
         var named = [meeting("Budget Review")]
-        XCTAssertFalse(YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &named))
-        XCTAssertFalse(YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &named, isAsked: true))
+        XCTAssertFalse(apply("Bleed Gate Fix", to: &named))
+        XCTAssertFalse(apply("Bleed Gate Fix", to: &named, isAsked: true))
         XCTAssertEqual(named[0].title, "Budget Review")
 
         // Somebody who typed "Meeting" meant it, until they ask for another.
         var typed = [meeting("Meeting", origin: .user)]
-        XCTAssertFalse(YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &typed))
+        XCTAssertFalse(apply("Bleed Gate Fix", to: &typed))
         XCTAssertEqual(typed[0].title, "Meeting")
-        XCTAssertTrue(YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &typed, isAsked: true))
+        XCTAssertTrue(apply("Bleed Gate Fix", to: &typed, isAsked: true))
         XCTAssertEqual(typed[0].title, "Bleed Gate Fix")
 
         var waiting = [meeting("Meeting · 6:35 AM")]
-        XCTAssertFalse(YapMeetingTitle.apply("Bleed Gate Fix", to: UUID(), in: &waiting), "deleted meanwhile")
-        XCTAssertFalse(YapMeetingTitle.apply("Meeting", to: meetingID, in: &waiting))
-        XCTAssertTrue(YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &waiting))
+        XCTAssertFalse(
+            YapMeetingTitle.apply("Bleed Gate Fix", to: UUID(), in: &waiting, replacing: waiting[0].titleVersion), "deleted meanwhile"
+        )
+        XCTAssertFalse(apply("Meeting", to: &waiting))
+        XCTAssertTrue(apply("Bleed Gate Fix", to: &waiting))
         XCTAssertEqual(waiting[0].title, "Bleed Gate Fix")
         XCTAssertEqual(waiting[0].titleOrigin, .generated)
-        XCTAssertFalse(YapMeetingTitle.apply("Another Title", to: meetingID, in: &waiting), "once it has one it keeps it")
+        XCTAssertFalse(apply("Another Title", to: &waiting), "once it has one it keeps it")
+    }
+
+    func testAMeetingRenamedWhileATitleIsWorkedOutKeepsWhatWasTyped() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-title-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = "com.yap.tests.meeting-title.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = YapSharedStore(customContainerURL: directory, customDefaults: defaults, enableDarwinNotifications: false)
+        let id = YapMeetingLibrary.localID(meetingID)
+
+        for before in [meeting("Meeting · 6:35 AM"), meeting("Meeting", origin: .user)] {
+            // Each is what was typed, one after another, before the answer came.
+            for typed in [["Meeting"], ["Meeting · 6:35 AM"], ["Meeting · 7:00 AM"], ["Budget Review"], ["Budget Review", before.title]] {
+                for isAsked in [true, false] {
+                    store.saveMeetings([before])
+                    let version = try XCTUnwrap(store.loadMeetings().first).titleVersion
+                    for name in typed { store.renameMeeting(id: id, to: name) }
+                    var meetings = store.loadMeetings()
+                    // Typing the very title they had given it before changes nothing.
+                    if before.titleOrigin == .user, typed == [before.title] { continue }
+                    XCTAssertFalse(
+                        YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &meetings, replacing: version, isAsked: isAsked),
+                        "\(before.title) → \(typed), asked \(isAsked)"
+                    )
+                    XCTAssertEqual(meetings.map(\.title), [try XCTUnwrap(typed.last)])
+                    XCTAssertEqual(meetings.map(\.titleOrigin), [.user])
+                }
+            }
+        }
+
+        // Asked for again after the rename, it is given one.
+        var meetings = store.loadMeetings()
+        meetings[0].rename(to: "Meeting")
+        XCTAssertTrue(apply("Bleed Gate Fix", to: &meetings, isAsked: true))
+        // Notes typed meanwhile do not cost the meeting its title.
+        var noted = [meeting("Meeting · 6:35 AM")]
+        let version = noted[0].titleVersion
+        noted[0].notes = "Call Sarah"
+        XCTAssertTrue(YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &noted, replacing: version))
+    }
+
+    func testTheAppGivesATitleOnlyToTheVersionItWasWorkedOutFor() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let bridge = try String(contentsOf: root.appendingPathComponent("Yap/Services/YapDictationBridge.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(bridge.range(of: "private func nameMeeting(_ id: UUID"))
+        let naming = bridge[start.lowerBound...].prefix(2_500)
+        let version = try XCTUnwrap(naming.range(of: "?.titleVersion else { return nil }"))
+        let work = try XCTUnwrap(naming.range(of: "await self.title(for: said"))
+        let given = try XCTUnwrap(naming.range(of: "replacing: version"))
+        XCTAssertTrue(version.lowerBound < work.lowerBound && work.lowerBound < given.lowerBound)
+        XCTAssertFalse(bridge.contains(".titleOrigin = .user"), "a rename goes through rename(to:), which counts it")
     }
 
     func testRenamingRecordsWhoseTitleItIsAndOldMeetingsStillLoad() throws {
@@ -69,6 +132,7 @@ final class YapMeetingTitleTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(YapMeetingSession.self, from: saved).titleOrigin, .generated)
         var old = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
         old["titleOrigin"] = nil
+        old["titleRevision"] = nil
         XCTAssertNil(try JSONDecoder().decode(YapMeetingSession.self, from: JSONSerialization.data(withJSONObject: old)).titleOrigin)
         old["titleOrigin"] = "something newer"
         XCTAssertNil(try JSONDecoder().decode(YapMeetingSession.self, from: JSONSerialization.data(withJSONObject: old)).titleOrigin)
@@ -102,6 +166,47 @@ final class YapMeetingTitleTests: XCTestCase {
         XCTAssertFalse(entries.contains { $0.title.contains("Bleed") })
     }
 
+    func testPrivacyLockHidesEveryMeetingTitleInYapLocalVibes() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let id = YapMeetingLibrary.localID(meetingID)
+        func fromMac(_ id: String, _ title: String, isAmbient: Bool = false, isLocked: Bool = false, at: String? = nil) -> YapVibesMeeting {
+            YapVibesMeeting(
+                id: id, title: title, createdAt: at ?? YapVibesDates.iso(start), isAmbient: isAmbient, isLocked: isLocked,
+                summary: "Secret summary", highlights: ["Secret highlight"], caption: "Secret caption"
+            )
+        }
+        let mac = YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(start), macName: "Studio", timeZone: "UTC",
+            meetings: [
+                fromMac(id, "Secret Project"), fromMac("mac-1", "Secret Merger"), fromMac("mac-2", "Secret Talk", isAmbient: true),
+                fromMac("mac-3", "Secret Vault", isAmbient: true, isLocked: true), fromMac("mac-4", "Secret Date", at: "nonsense"),
+            ]
+        )
+        let said = [YapTranscriptTurn(speaker: "You", text: "Hello there", timestamp: start, source: .meeting, sessionId: meetingID)]
+        for origin in [YapMeetingTitleOrigin.generated, .user, nil] {
+            let session = YapMeetingSession(id: meetingID, title: "Secret Project", startedAt: start, isActive: false, titleOrigin: origin)
+            func snapshot(_ isLocked: Bool) -> YapVibesSnapshot {
+                YapLocalVibesBuilder.snapshot(
+                    mac: mac, turns: said, dictations: [], sessions: [session], privacyLockEnabled: isLocked, now: start
+                )
+            }
+            XCTAssertEqual(snapshot(false).meetings.filter { $0.title == "Secret Project" }.count, 2)
+            let locked = snapshot(true)
+            XCTAssertEqual(locked.meetings.count, 6)
+            for meeting in locked.meetings where !meeting.isAmbient {
+                XCTAssertTrue(YapMeetingTitle.isPlaceholder(meeting.title), meeting.title)
+            }
+            XCTAssertEqual(locked.meetings.first { $0.id == "mac-1" }?.title, YapMeetingTitle.placeholder(for: start))
+            XCTAssertEqual(locked.meetings.first { $0.id == "mac-2" }?.title, "Ambient Moment")
+            XCTAssertEqual(locked.meetings.first { $0.id == "mac-3" }?.title, YapVibesMeeting.lockedTitle)
+            XCTAssertEqual(locked.meetings.first { $0.id == "mac-4" }?.title, "Meeting")
+            XCTAssertFalse(String(decoding: try JSONEncoder().encode(locked), as: UTF8.self).contains("Secret"))
+        }
+        // The Meetings tab hides them too when it is handed the Mac's meetings as they came.
+        let entries = YapMeetingLibrary.entries(sessions: [], vibes: mac.meetings, turns: [], privacyLockEnabled: true)
+        XCTAssertEqual(entries.filter { $0.title.contains("Secret") }.map(\.id), [])
+    }
+
     // MARK: - Cleaning
 
     func testAModelsAnswerIsCleaned() {
@@ -118,6 +223,34 @@ final class YapMeetingTitleTests: XCTestCase {
         ] {
             XCTAssertEqual(YapMeetingTitle.sanitized(raw), title, raw)
         }
+        // The same list as in the Mac's `testMeetingTitleLosesQuotesAndMarkdownWhereverTheyAre`.
+        for (raw, title) in [
+            (#"Roadmap "Q4" Review"#, "Roadmap Q4 Review"),
+            ("Q4 **Roadmap** Review", "Q4 Roadmap Review"),
+            ("Roadmap “Q4” Review", "Roadmap Q4 Review"),
+            ("Roadmap 'Q4' Review", "Roadmap Q4 Review"),
+            ("Roadmap ‘Q4 Plan’ Review", "Roadmap Q4 Plan Review"),
+            ("Fix `parseTitle` Crash", "Fix parseTitle Crash"),
+            ("Q4 __Roadmap__ *Budget* ~~Old~~ _Review_", "Q4 Roadmap Budget Old Review"),
+            ("***Q4*** Roadmap ** Review", "Q4 Roadmap Review"),
+            ("Q4 [Roadmap](https://example.com/a_(b)?q=1) Review", "Q4 Roadmap Review"),
+            ("[**Roadmap** Review](https://example.com)", "Roadmap Review"),
+            ("Roadmap Review [Notes](https://exam", "Roadmap Review Notes"),
+            ("**Title:** ## \"Q4\" Roadmap ##", "Q4 Roadmap"),
+            ("O'Brien's Budget Review", "O'Brien's Budget Review"),
+            ("Don’t Ship O’Brien’s Build", "Don’t Ship O’Brien’s Build"),
+            ("'Don't Ship' Decision", "Don't Ship Decision"),
+            ("Users' Feedback Review", "Users' Feedback Review"),
+            ("Rock 'n' Roll Playlist", "Rock 'n' Roll Playlist"),
+            ("Rename user_id Column", "Rename user_id Column"),
+            ("Fix C# Issue #42", "Fix C# Issue #42"),
+            ("Budget [Draft] Review (Q4)", "Budget [Draft] Review (Q4)"),
+        ] {
+            XCTAssertEqual(YapMeetingTitle.sanitized(raw), title, raw)
+            XCTAssertEqual(YapMeetingTitle.sanitized(title), title, "cleaning it again changes nothing")
+        }
+        XCTAssertNil(YapMeetingTitle.sanitized("Meeting **Summary**"))
+        XCTAssertNil(YapMeetingTitle.sanitized("[](https://example.com) \"\""))
         for raw in [
             "", "  \n ", "\"\"", "Meeting", "Transcript", "Summary", "Meeting Summary", "Team Discussion", "OneWord", "Untitled Meeting",
             "Meeting · 6:35 AM", "Meeting — Dec 7, 7:01 AM", "Sure, here is a title for your meeting.", "I cannot do that",

@@ -1040,6 +1040,37 @@ final class MeetingTests: XCTestCase {
         XCTAssertGreaterThan(updatedSize, firstSize)
     }
 
+    func testMeetingTitleLosesQuotesAndMarkdownWhereverTheyAre() {
+        // The same list as in the iPhone's `testAModelsAnswerIsCleaned`.
+        for (raw, title) in [
+            (#"Roadmap "Q4" Review"#, "Roadmap Q4 Review"),
+            ("Q4 **Roadmap** Review", "Q4 Roadmap Review"),
+            ("Roadmap “Q4” Review", "Roadmap Q4 Review"),
+            ("Roadmap 'Q4' Review", "Roadmap Q4 Review"),
+            ("Roadmap ‘Q4 Plan’ Review", "Roadmap Q4 Plan Review"),
+            ("Fix `parseTitle` Crash", "Fix parseTitle Crash"),
+            ("Q4 __Roadmap__ *Budget* ~~Old~~ _Review_", "Q4 Roadmap Budget Old Review"),
+            ("***Q4*** Roadmap ** Review", "Q4 Roadmap Review"),
+            ("Q4 [Roadmap](https://example.com/a_(b)?q=1) Review", "Q4 Roadmap Review"),
+            ("[**Roadmap** Review](https://example.com)", "Roadmap Review"),
+            ("Roadmap Review [Notes](https://exam", "Roadmap Review Notes"),
+            ("**Title:** ## \"Q4\" Roadmap ##", "Q4 Roadmap"),
+            ("O'Brien's Budget Review", "O'Brien's Budget Review"),
+            ("Don’t Ship O’Brien’s Build", "Don’t Ship O’Brien’s Build"),
+            ("'Don't Ship' Decision", "Don't Ship Decision"),
+            ("Users' Feedback Review", "Users' Feedback Review"),
+            ("Rock 'n' Roll Playlist", "Rock 'n' Roll Playlist"),
+            ("Rename user_id Column", "Rename user_id Column"),
+            ("Fix C# Issue #42", "Fix C# Issue #42"),
+            ("Budget [Draft] Review (Q4)", "Budget [Draft] Review (Q4)"),
+        ] {
+            XCTAssertEqual(MeetingTitleGenerator.sanitizeTitle(raw), title, raw)
+            XCTAssertEqual(MeetingTitleGenerator.sanitizeTitle(title), title, "cleaning it again changes nothing")
+        }
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Meeting **Summary**"))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("[](https://example.com) \"\""))
+    }
+
     func testMeetingTitleGeneratorDefaultCheckSanitizerAndExcerpt() throws {
         // Default vs custom title detection.
         XCTAssertTrue(MeetingTitleGenerator.isDefaultTitle(MeetingFormatting.defaultTitle()))
