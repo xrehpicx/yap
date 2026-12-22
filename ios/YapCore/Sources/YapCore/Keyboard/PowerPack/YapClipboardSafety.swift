@@ -17,8 +17,9 @@ public enum YapClipboardSkipReason: String, CaseIterable, Sendable {
 /// It would rather leave out something harmless than keep something secret: a copied "2026"
 /// is not kept, because a four-digit number may be a PIN.
 public enum YapClipboardSafety {
-    /// Longer than this is a document, not something to paste again from a keyboard.
-    public static let maximumBytes = 50_000
+    /// Longer than this is a document, not something to paste again from a keyboard. It also
+    /// keeps the look at any text under a millisecond.
+    public static let maximumBytes = 20_000
 
     /// The pasteboard types that mark a text as not to be kept (nspasteboard.org), and
     /// 1Password's own from before there were any.
@@ -35,101 +36,28 @@ public enum YapClipboardSafety {
     }
 
     /// Why the text must not be kept. `nil` when it may be. The types are looked at first,
-    /// so nothing of a concealed text is.
+    /// so nothing of a concealed text is, and then the length, so that nothing of a very long
+    /// one is either. What follows takes time in proportion to the length.
     public static func skipReason(text: String, pasteboardTypes: [String] = []) -> YapClipboardSkipReason? {
         if pasteboardTypes.contains(where: isConcealed) { return .concealed }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return .empty }
+        // One from the pasteboard is not in UTF-8 yet, and only says how long it is in UTF-16,
+        // which is never more. It is not converted to find out.
+        if text.utf8.withContiguousStorageIfAvailable({ _ in }) == nil, text.utf16.count > maximumBytes {
+            return .tooLong
+        }
+        var text = text
+        text.makeContiguousUTF8()
         if text.utf8.count > maximumBytes { return .tooLong }
-        if isOneTimeCode(trimmed) { return .oneTimeCode }
-        if containsCardNumber(trimmed) { return .cardNumber }
-        if containsSecret(trimmed) { return .secret }
-        return nil
+        // What cannot be seen may stand in the middle of a word or between two: both are tried.
+        let source = YapClipboardScan.Source(text)
+        if let reason = YapClipboardScan(source, invisibles: .removed).skipReason { return reason }
+        guard source.hasInvisibles else { return nil }
+        return YapClipboardScan(source, invisibles: .spaces).skipReason
     }
 
     static func isConcealed(_ type: String) -> Bool {
         let type = type.lowercased()
         return concealedTypes.contains(type) || type.hasPrefix("com.agilebits.onepassword")
-    }
-
-    // MARK: One-time codes
-
-    /// Words a message with a code in it has.
-    private static let codeWords = [
-        "verification code", "security code", "login code", "sign-in code", "access code", "confirmation code",
-        "authentication code", "one-time", "one time", "passcode", "otp", "2fa", "your code", "code is", "pin is"
-    ]
-
-    /// 4 to 8 digits on their own, also as "123 456", "123-456" and "G-123456", or in a
-    /// message that says it carries a code.
-    static func isOneTimeCode(_ text: String) -> Bool {
-        if text.utf8.count <= 24 {
-            var digits = 0
-            var letters = 0
-            var isPlain = true
-            for character in text {
-                if digit(character) != nil {
-                    digits += 1
-                } else if digits == 0, character.isLetter, letters < 3 {
-                    letters += 1
-                } else if !isSeparator(character) {
-                    isPlain = false
-                    break
-                }
-            }
-            // "G-123456" is a code; "May 2026" is not, and has no dash.
-            if isPlain, (4...8).contains(digits), letters == 0 || text.contains("-") { return true }
-        }
-        guard text.utf8.count <= 400 else { return false }
-        let lowered = text.lowercased()
-        guard codeWords.contains(where: { contains($0, in: lowered) }) else { return false }
-        return digitGroups(in: text).contains { run in
-            run.contains { (4...8).contains($0.count) }
-                || (run.count == 2 && run.allSatisfy { $0.count == 3 || $0.count == 4 })
-        }
-    }
-
-    /// `phrase` as whole words: "otp" is not in "hotplate".
-    private static func contains(_ phrase: String, in text: String) -> Bool {
-        var from = text.startIndex
-        while let range = text.range(of: phrase, range: from..<text.endIndex) {
-            let startsWord = range.lowerBound == text.startIndex
-                || !isWord(text[text.index(before: range.lowerBound)])
-            let endsWord = range.upperBound == text.endIndex || !isWord(text[range.upperBound])
-            if startsWord, endsWord { return true }
-            from = range.upperBound
-        }
-        return false
-    }
-
-    // MARK: Card numbers
-
-    /// The groups a card number is printed in, besides all in one.
-    private static func isCardShape(_ sizes: [Int]) -> Bool {
-        switch sizes.count {
-        case 1: return (13...19).contains(sizes[0])
-        // American Express, and Diners Club.
-        case 3: return sizes == [4, 6, 5] || sizes == [4, 6, 4]
-        case 4: return sizes.dropLast() == [4, 4, 4] && (1...4).contains(sizes[3])
-        case 5: return sizes.dropLast() == [4, 4, 4, 4] && (1...3).contains(sizes[4])
-        default: return false
-        }
-    }
-
-    /// 13 to 19 digits anywhere in the text, in one piece or grouped as cards are, that add
-    /// up as a card number does. Card numbers begin with 2 to 6: a time in milliseconds, 13
-    /// digits as well, begins with 1.
-    static func containsCardNumber(_ text: String) -> Bool {
-        for run in digitGroups(in: text) {
-            for first in run.indices {
-                guard let lead = run[first].first, (2...6).contains(lead) else { continue }
-                for last in first..<min(first + 5, run.count) {
-                    let groups = run[first...last]
-                    if isCardShape(groups.map(\.count)), passesLuhn(groups.flatMap { $0 }) { return true }
-                }
-            }
-        }
-        return false
     }
 
     /// The check every card number passes.
@@ -141,101 +69,6 @@ public enum YapClipboardSafety {
             sum += doubled > 9 ? doubled - 9 : doubled
         }
         return sum.isMultiple(of: 10) && sum > 0
-    }
-
-    /// The digits of the text: runs of groups, a run being groups with one space or dash
-    /// between them.
-    private static func digitGroups(in text: String) -> [[[Int]]] {
-        var runs: [[[Int]]] = []
-        var run: [[Int]] = []
-        var group: [Int] = []
-        var gap = 0
-        func closeGroup() {
-            if !group.isEmpty { run.append(group) }
-            group = []
-        }
-        for character in text {
-            if let digit = digit(character) {
-                group.append(digit)
-                gap = 0
-            } else {
-                closeGroup()
-                gap += 1
-                if !run.isEmpty, gap > 1 || !isSeparator(character) {
-                    runs.append(run)
-                    run = []
-                }
-            }
-        }
-        closeGroup()
-        if !run.isEmpty { runs.append(run) }
-        return runs
-    }
-
-    /// A decimal digit in any script: "４" and "٤" are both 4.
-    private static func digit(_ character: Character) -> Int? {
-        if let ascii = character.asciiValue {
-            return (0x30...0x39).contains(ascii) ? Int(ascii) - 0x30 : nil
-        }
-        guard character.unicodeScalars.first?.properties.numericType == .decimal else { return nil }
-        return character.wholeNumberValue
-    }
-
-    private static func isSeparator(_ character: Character) -> Bool {
-        switch character {
-        case " ", "-", "\u{A0}", "\u{202F}", "\u{2009}", "\u{2011}", "–": return true
-        default: return false
-        }
-    }
-
-    // MARK: Secrets
-
-    /// How a key begins, and how much has to follow for it to be one.
-    private static let secretPrefixes: [(prefix: String, minimum: Int)] = [
-        ("sk_live_", 4), ("sk_test_", 4), ("rk_live_", 4), ("whsec_", 8),
-        ("ghp_", 4), ("gho_", 4), ("ghu_", 4), ("ghs_", 4), ("ghr_", 4), ("github_pat_", 4), ("glpat-", 4),
-        ("xoxb-", 4), ("xoxp-", 4), ("xoxa-", 4), ("xoxr-", 4), ("xoxs-", 4), ("xapp-", 4),
-        ("AKIA", 16), ("ASIA", 16), ("AIza", 30), ("npm_", 20), ("hf_", 20), ("eyJ", 8)
-    ]
-
-    static func containsSecret(_ text: String) -> Bool {
-        if text.contains("-----BEGIN") || text.lowercased().contains("otpauth://") { return true }
-        // Keys are ASCII, and each begins where a word does.
-        let bytes = Array(text.utf8)
-        var start = 0
-        while start < bytes.count {
-            guard isKeyByte(bytes[start]) else {
-                start += 1
-                continue
-            }
-            var end = start
-            while end < bytes.count, isKeyByte(bytes[end]) { end += 1 }
-            if isSecret(bytes[start..<end]) { return true }
-            start = end
-        }
-        return false
-    }
-
-    private static func isSecret(_ token: ArraySlice<UInt8>) -> Bool {
-        for (prefix, minimum) in secretPrefixes
-        where token.count >= prefix.utf8.count + minimum && token.starts(with: prefix.utf8) {
-            return true
-        }
-        // "sk-learn" is a word; "sk-" with a digit in it or a good deal after it is a key.
-        guard token.starts(with: "sk-".utf8) else { return false }
-        let rest = token.dropFirst(3)
-        return rest.count >= 16 || (rest.count >= 4 && rest.contains { (0x30...0x39).contains($0) })
-    }
-
-    private static func isKeyByte(_ byte: UInt8) -> Bool {
-        switch byte {
-        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2D, 0x5F: return true
-        default: return false
-        }
-    }
-
-    private static func isWord(_ character: Character) -> Bool {
-        character.isLetter || character.isNumber
     }
 }
 

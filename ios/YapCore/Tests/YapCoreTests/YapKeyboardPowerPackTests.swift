@@ -161,7 +161,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
             XCTAssertTrue(YapClipboardSafety.shouldSkip(text: "hello", pasteboardTypes: ["public.text", type]), type)
         }
         let cases: [(String, YapClipboardSkipReason)] = [
-            ("", .empty), (" \n", .empty), (String(repeating: "a", count: 50_001), .tooLong),
+            ("", .empty), (" \n", .empty), (String(repeating: "a", count: 20_001), .tooLong),
             ("1234", .oneTimeCode), (" 123456\n", .oneTimeCode), ("12345678", .oneTimeCode),
             ("123 456", .oneTimeCode), ("123-456", .oneTimeCode), ("G-123456", .oneTimeCode),
             ("１２３４５６", .oneTimeCode), ("Your verification code is 482913.", .oneTimeCode),
@@ -183,10 +183,89 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         for text in [
             "Hello there", "See you at 10:30", "123", "123456789", "May 2026", "+1 (415) 555-0134",
             "4111 1111 1111 1112", "1766000000000", "pip install sk-learn-contrib", "task-12345678 is done",
-            "https://example.com/a?b=1", "The hotplate is 200 degrees", "$1,500.00"
+            "Forgot your password?", "The secret of good bread", "token_count = 5", "meeting 10:30", "spin: 3",
+            "Compass: north", "the bearer of bad news", "Shopping:\n\nmilk", "a = b", "https://example.com/reset-password?x=1",
+            "👨‍👩‍👧 see you there", "नमस्ते: दुनिया", "https://example.com/a?b=1", "The hotplate is 200 degrees", "$1,500.00"
         ] {
             XCTAssertNil(YapClipboardSafety.skipReason(text: text, pasteboardTypes: ["public.utf8-plain-text"]), text)
         }
+    }
+
+    func testLabelledSecretsAreSkipped() {
+        for text in [
+            "password: abc123", "passcode = hunter", "DB_PASSWORD=\nsecret", "secret:\n\nvalue",
+            "Password:\r\n\r\nswordfish", "Password:\u{2028}\u{2029}\u{3000}\u{A0}swordfish", "password\u{2003}:\u{85}x",
+            "password:" + String(repeating: " \n", count: 5_000) + "swordfish",
+            "Wi-Fi: Home\nPassword: hunter", "{\"password\": \"x\"}", "{\\\"api_key\\\":\\\"x\\\"}", "**Password**: x",
+            "api_key=abcdefghijkl", "API key: abc", "x-api-key: abc", "client_secret=a", "clientSecret: a",
+            "DB_PASSWORD_PROD=a", "password2=a", "dbPass=a", "pwd=a", "PIN: 12", "2FA: 12", "access_token=a",
+            "Recovery code: ab-cd", "verification_code: x", "ＰＡＳＳＷＯＲＤ：abc", "pass\u{200B}word: x", "pass\u{AD}word=x",
+            "password\u{FEFF}:\u{200B}x", "\u{202E}password: x", "password\u{000B}=\u{000C}x"
+        ] {
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: text), .secret, text.debugDescription)
+        }
+        XCTAssertEqual(YapClipboardSafety.skipReason(text: "passcode = 1234"), .oneTimeCode)
+    }
+
+    func testBearerTokensOfAnyLengthAreSkipped() {
+        for text in [
+            "Bearer abcdefghijklmnop", "Authorization: bearer abc", "bearer abc", "BEARER\nabc", "Bearer\u{A0}x",
+            "Bearer\u{200B}abcdefgh", "curl -H 'Bearer of-3f9'", "Bearer\u{000B}abc", "Bearer: abc"
+        ] {
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: text), .secret, text.debugDescription)
+        }
+    }
+
+    /// Taken out they join what is around them, and as a space they part it. Both are tried.
+    func testWhatCannotBeSeenHidesNothing() {
+        for hidden in [
+            "\u{000B}", "\u{000C}", "\u{0085}", "\u{0000}", "\u{200B}", "\u{200D}", "\u{2060}", "\u{00AD}", "\u{FEFF}",
+            "\u{202E}", "\u{2063}", "\u{E0020}", "\u{FE0F}"
+        ] {
+            let name = hidden.debugDescription
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "OTP\(hidden)482910"), .oneTimeCode, name)
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "O\(hidden)TP 482910"), .oneTimeCode, name)
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "48\(hidden)29\(hidden)10"), .oneTimeCode, name)
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "4111\(hidden)111111111111"), .cardNumber, name)
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "gh\(hidden)p_16C7e42F292c"), .secret, name)
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "a\(hidden)sk-abc123def456"), .secret, name)
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: hidden), .empty, name)
+            XCTAssertNil(YapClipboardSafety.skipReason(text: "Hello\(hidden)there"), name)
+        }
+        for space in ["\u{A0}", "\u{2003}", "\u{202F}", "\u{3000}", "\t", "\n", "\r\n", "\u{2028}"] {
+            XCTAssertEqual(YapClipboardSafety.skipReason(text: "OTP\(space)482910"), .oneTimeCode, space.debugDescription)
+        }
+    }
+
+    func testDigitsOfEveryScriptAreRead() {
+        for value in UInt32(0x80)...0x1FFFF {
+            guard let scalar = Unicode.Scalar(value), scalar.properties.numericType == .decimal,
+                  let digit = scalar.properties.numericValue else { continue }
+            XCTAssertEqual(YapClipboardScan.kind(of: scalar), .plain(0x30 + UInt8(digit)), String(value, radix: 16))
+        }
+    }
+
+    /// Four times the text may take about four times as long, and would take sixteen if
+    /// anything looked back over it. Processor time, so that a busy Mac counts for little.
+    func testLongTextsTakeNoLongerThanTheirLength() {
+        func seconds(_ text: String) -> Double {
+            (0..<5).map { _ in
+                var before = timespec(), after = timespec()
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before)
+                _ = YapClipboardSafety.skipReason(text: text)
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after)
+                return Double(after.tv_sec - before.tv_sec) + Double(after.tv_nsec - before.tv_nsec) / 1e9
+            }.min() ?? 0
+        }
+        let most = YapClipboardSafety.maximumBytes
+        for unit in ["a", "a=", "ass=", "A-A-A-A-e=", "-", "=", "\"", "a_", "a________________", "xpassword", "4111 ", "1", "bearer of ", "\u{200B}", " "] {
+            // One that cannot be seen, so that both ways are tried.
+            func text(_ bytes: Int) -> String {
+                String(repeating: unit, count: (bytes - 5) / unit.utf8.count) + "\u{200B}=x"
+            }
+            XCTAssertLessThan(seconds(text(most)), seconds(text(most / 4)) * 10 + 0.001, unit.debugDescription)
+        }
+        XCTAssertEqual(YapClipboardSafety.skipReason(text: String(repeating: "=", count: 20_000_000)), .tooLong)
     }
 
     func testLuhn() {
@@ -307,7 +386,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: clipboard().fileURL.path))
         XCTAssertThrowsError(try stickers(Self.refusing).addImage(Self.png(8, 8)))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stickers().directory.path), [".lock"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stickers().directory.path), [])
 
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: folder.path)
         let type = try FileManager.default.attributesOfItem(atPath: folder.path)[.protectionKey]

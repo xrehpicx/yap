@@ -252,6 +252,107 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
         XCTAssertEqual(try names(in: outside), ["here"])
     }
 
+    /// `parent` is the link, and the store's folder is somewhere behind it.
+    func testALinkAboveTheStoresFolderIsNotFollowed() throws {
+        let link = base.appendingPathComponent("parent")
+        try files.createDirectory(at: outside.appendingPathComponent("old/deep"), withIntermediateDirectories: true)
+        let there = outside.appendingPathComponent("old/deep")
+        try list(in: there).update(default: []) { $0 = ["planted"] }
+        try YapClipboardHistoryStore(containerURL: there, protector: Self.protecting) { false }.capture("planted", now: start)
+        let settings = there.appendingPathComponent(YapDrawerSharedFiles.settingsName)
+        try JSONEncoder().encode(YapSettings(privacyLockEnabled: false)).write(to: settings)
+
+        try files.createSymbolicLink(at: link, withDestinationURL: outside)
+        for path in ["new", "new/deeper/still", "old", "old/deep", "old/deep/new"] {
+            let root = link.appendingPathComponent(path)
+            let store = YapClipboardHistoryStore(containerURL: root, protector: Self.protecting) { false }
+            assertThrows(.unreadable, try store.capture("hello", now: start))
+            assertThrows(.unreadable, try store.clearAll())
+            XCTAssertEqual(store.items(now: start), [], path)
+            assertThrows(.unreadable, try list(in: root).update(default: []) { $0 = ["a"] })
+            assertThrows(.unreadable, try list(in: root).load())
+        }
+        XCTAssertEqual(try list(in: there).load(), ["planted"])
+        XCTAssertEqual(try names(in: outside), ["old"])
+        XCTAssertEqual(try names(in: outside.appendingPathComponent("old")), ["deep"])
+        XCTAssertEqual(try names(in: there), ["List", "KeyboardClipboard", settings.lastPathComponent])
+        // What the shared store has behind a link does not count either.
+        let behind = YapSharedStore(
+            customContainerURL: link.appendingPathComponent("old/deep"),
+            customDefaults: UserDefaults(suiteName: base.lastPathComponent), enableDarwinNotifications: false
+        )
+        XCTAssertTrue(YapDrawerSharedFiles(store: behind).isPrivacyLocked)
+
+        try files.removeItem(at: link)
+        let gone = outside.appendingPathComponent("gone")
+        try files.createSymbolicLink(at: link, withDestinationURL: gone)
+        assertThrows(.unreadable, try list(in: link.appendingPathComponent("new")).update(default: []) { $0 = ["a"] })
+        XCTAssertFalse(files.fileExists(atPath: gone.path))
+
+        // A link whose name only the system tells from what follows it.
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: outside)
+        let accented = URL(fileURLWithPath: link.path + "/\u{301}new")
+        assertThrows(.unreadable, try list(in: accented).update(default: []) { $0 = ["a"] })
+        XCTAssertEqual(try names(in: outside), ["old"])
+    }
+
+    func testMissingFoldersAreMadeOneByOne() throws {
+        let root = folder.appendingPathComponent("a/b/c")
+        let list = list(in: root)
+        XCTAssertNil(try list.load())
+        XCTAssertFalse(files.fileExists(atPath: folder.appendingPathComponent("a").path))
+        try list.update(default: []) { $0 = ["kept"] }
+        XCTAssertEqual(try list.load(), ["kept"])
+        for path in ["a", "a/b", "a/b/c", "a/b/c/List"] {
+            var info = stat()
+            XCTAssertEqual(lstat(folder.appendingPathComponent(path).path, &info), 0, path)
+            XCTAssertEqual(info.st_mode & 0o7777, 0o700, path)
+        }
+        // A file on the way.
+        try Data().write(to: folder.appendingPathComponent("file"))
+        let behind = self.list(in: folder.appendingPathComponent("file/new"))
+        assertThrows(.unreadable, try behind.update(default: []) { $0 = ["a"] })
+    }
+
+    func testOpeningFoldersLeavesNoDescriptorOpen() throws {
+        func count() -> Int { (0..<Int32(1_024)).filter { fcntl($0, F_GETFD) >= 0 }.count }
+        let link = base.appendingPathComponent("link")
+        try files.createSymbolicLink(at: link, withDestinationURL: outside)
+        let before = count()
+        for index in 0..<40 {
+            try list(in: folder.appendingPathComponent("\(index)/a/b")).update(default: []) { $0 = ["a"] }
+            _ = try? list(in: link.appendingPathComponent("a")).update(default: []) { $0 = ["a"] }
+        }
+        // Other threads of the test process may have opened a few.
+        XCTAssertLessThan(count(), before + 20)
+    }
+
+    func testOnlyTheSystemsOwnLinksAreWrittenOut() throws {
+        for (path, expected) in [
+            ("/var", "/private/var"), ("/var/mobile/a", "/private/var/mobile/a"), ("/tmp", "/private/tmp"),
+            ("/tmp/a", "/private/tmp/a"), ("/varfoo/a", "/varfoo/a"), ("/tmpfoo", "/tmpfoo"),
+            ("/data/var/a", "/data/var/a"), ("/a/tmp", "/a/tmp"), ("/private/var/a", "/private/var/a"),
+            ("/etc/a", "/etc/a"), ("/Var/a", "/Var/a"), ("/a/..b/c..", "/a/..b/c..")
+        ] {
+            let names = try YapDrawerFolder.names(of: URL(fileURLWithPath: path))
+            XCTAssertEqual("/" + names.joined(separator: "/"), expected)
+        }
+    }
+
+    func testAPathThatGoesUpIsRefused() throws {
+        for url in [
+            URL(fileURLWithPath: folder.path + "/../outside"), URL(fileURLWithPath: folder.path + "/new/.."),
+            // To Swift, "/" and the accent are one character.
+            URL(fileURLWithPath: folder.path + "/../\u{301}a"), URL(fileURLWithPath: folder.path + "/new/../\u{301}a"),
+            URL(fileURLWithPath: "../outside", relativeTo: folder), folder.appendingPathComponent("../outside"),
+            URL(string: "file://\(folder.path)/%2E%2E/outside")!, URL(string: "https://example.com/a")!
+        ] {
+            assertThrows(.unreadable, try list(in: url).update(default: []) { $0 = ["a"] })
+        }
+        XCTAssertEqual(try names(in: outside), [])
+    }
+
     func testALinkInAFilesPlaceIsNotFollowed() throws {
         _ = try clipboard.capture("hello", now: start)
         let planted = try Data(contentsOf: clipboard.fileURL)
@@ -323,6 +424,80 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
         XCTAssertEqual(
             checked, [".lock", "history.json", "stickers.json", "picture", "emoji-recents.json", "preferences.json"]
         )
+    }
+
+    /// One that was made before it could be protected, or by an older Yap.
+    func testALockFileThatWasThereIsProtectedToo() throws {
+        let probe = open(folder.path, O_RDONLY)
+        defer { close(probe) }
+        try XCTSkipUnless(fcntl(probe, F_SETPROTECTIONCLASS, 3) == 0
+            && fcntl(probe, F_GETPROTECTIONCLASS) == 3, "this disk has no protection classes")
+        let directory = folder.appendingPathComponent("KeyboardClipboard")
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let lockURL = directory.appendingPathComponent(".lock")
+        XCTAssertTrue(files.createFile(atPath: lockURL.path, contents: nil))
+        let file = open(lockURL.path, O_RDONLY)
+        defer { close(file) }
+        XCTAssertEqual(fcntl(file, F_SETPROTECTIONCLASS, 3), 0)
+        XCTAssertEqual(fcntl(file, F_GETPROTECTIONCLASS), 3)
+        _ = try YapClipboardHistoryStore(containerURL: folder) { false }.capture("hello", now: start)
+        XCTAssertEqual(fcntl(file, F_GETPROTECTIONCLASS), 2)
+    }
+
+    /// The disk refuses for one of the three alone, and nothing is kept.
+    func testNothingIsKeptWhenAnyPartCannotBeProtected() throws {
+        @Sendable func kind(_ file: Int32) -> String {
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(file, F_GETPATH, &path) == 0 else { return "" }
+            let name = (String(cString: path) as NSString).lastPathComponent
+            return name.hasPrefix(".unfinished-") ? "file" : name == ".lock" ? "lock" : "folder"
+        }
+        for refused in ["folder", "lock", "file"] {
+            for isThere in [false, true] {
+                let root = folder.appendingPathComponent("\(refused)-\(isThere)")
+                if isThere { try list(in: root).update(default: []) { $0 = ["kept"] } }
+                let refusing = YapProtectedJSONFile<[String]>(
+                    folder: YapDrawerFolder(
+                        root: root, name: "List", protector: YapDrawerProtector { kind($0) != refused }, lockWait: 1
+                    ),
+                    name: "list.json", maximumBytes: 1_024
+                )
+                assertThrows(.notSaved, try refusing.update(default: []) { $0.append("lost") })
+                XCTAssertEqual(try list(in: root).load(), isThere ? ["kept"] : nil, refused)
+                // The lock was let go of.
+                try list(in: root).update(default: []) { $0.append("more") }
+            }
+        }
+    }
+
+    func testOnlyADiskWithoutClassesMayRefuse() {
+        typealias Answer = YapDrawerProtector.Answer
+        func isProtected(_ before: Answer, _ set: Answer, _ after: Answer, allowed: Bool) -> Bool {
+            var answers = [before, after]
+            return YapDrawerProtector.isProtected(
+                current: { answers.removeFirst() }, set: { set }, allowsDisksWithoutClasses: allowed
+            )
+        }
+        for allowed in [false, true] {
+            XCTAssertTrue(isProtected(.value(2), .error(EIO), .error(EIO), allowed: allowed))
+            XCTAssertTrue(isProtected(.value(3), .value(0), .value(2), allowed: allowed))
+            // It said yes, and it is another class.
+            XCTAssertFalse(isProtected(.value(3), .value(0), .value(3), allowed: allowed))
+            for code in [EPERM, EACCES, EIO, EBADF, ENOSPC, EROFS] {
+                XCTAssertFalse(isProtected(.value(3), .error(code), .value(3), allowed: allowed))
+                XCTAssertFalse(isProtected(.value(3), .value(0), .error(code), allowed: allowed))
+            }
+            for code in [ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL] {
+                XCTAssertEqual(isProtected(.error(code), .error(code), .error(code), allowed: allowed), allowed)
+                XCTAssertEqual(isProtected(.error(code), .value(0), .error(code), allowed: allowed), allowed)
+            }
+        }
+    }
+
+    func testTheClipboardFolderIsKeptOutOfBackups() throws {
+        _ = try clipboard.capture("hello", now: start)
+        let directory = clipboard.fileURL.deletingLastPathComponent()
+        XCTAssertEqual(try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
     }
 
     // MARK: - 4. Damaged And Too Large

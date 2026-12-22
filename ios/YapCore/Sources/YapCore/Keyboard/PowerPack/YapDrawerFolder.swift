@@ -21,20 +21,58 @@ public enum YapDrawerStorageError: Error, Equatable, Sendable {
     case notSaved
 }
 
-/// Puts an open file under data protection, and says whether it is. The folder asks this and
-/// not the disk itself, so that a disk that refuses can be tested.
+/// Puts an open file or folder under data protection, and says whether it is. The folder asks
+/// this and not the disk itself, so that a disk that refuses can be tested.
 struct YapDrawerProtector: Sendable {
     /// `FileProtectionType.completeUnlessOpen`, as the system calls it on an open file: it
     /// cannot be opened while the iPhone is locked.
     static let completeUnlessOpen: Int32 = 2
+
+    /// Whether files may be kept on a disk that has no protection classes. A Mac's may have
+    /// none, and a Simulator's is a Mac's. An iPhone's always has them, so there every error
+    /// is one.
+    #if os(macOS) || targetEnvironment(simulator)
+    static let allowsDisksWithoutClasses = true
+    #else
+    static let allowsDisksWithoutClasses = false
+    #endif
+
+    /// What the system says when asked for a class or to set one.
+    enum Answer: Equatable {
+        case value(Int32)
+        /// Its `errno`.
+        case error(Int32)
+
+        init(_ result: Int32) { self = result < 0 ? .error(errno) : .value(result) }
+    }
 
     var protect: @Sendable (Int32) -> Bool
 
     /// By descriptor, so that it is the file that was opened and no other. A Simulator only
     /// answers this way as well.
     static let disk = YapDrawerProtector { file in
-        fcntl(file, F_SETPROTECTIONCLASS, completeUnlessOpen) == 0
-            && fcntl(file, F_GETPROTECTIONCLASS) == completeUnlessOpen
+        isProtected(
+            current: { Answer(fcntl(file, F_GETPROTECTIONCLASS)) },
+            set: { Answer(fcntl(file, F_SETPROTECTIONCLASS, completeUnlessOpen)) },
+            allowsDisksWithoutClasses: allowsDisksWithoutClasses
+        )
+    }
+
+    /// Sets the class where it is another, and then asks for it: that the system took it is
+    /// not enough.
+    static func isProtected(current: () -> Answer, set: () -> Answer, allowsDisksWithoutClasses: Bool) -> Bool {
+        if current() == .value(completeUnlessOpen) { return true }
+        var answer = set()
+        if case .value = answer { answer = current() }
+        switch answer {
+        case .value(let value): return value == completeUnlessOpen
+        case .error(let code): return allowsDisksWithoutClasses && meansNoClasses(code)
+        }
+    }
+
+    /// `EINVAL` is what an APFS disk that is not encrypted says.
+    private static func meansNoClasses(_ code: Int32) -> Bool {
+        [ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL].contains(code)
     }
 }
 
@@ -80,50 +118,88 @@ struct YapDrawerFolder: Sendable {
     ) throws -> Result? {
         guard let parent = try Self.descriptor(of: root, creating: creating) else { return nil }
         defer { close(parent) }
-        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var folder = openat(parent, name, flags)
-        // Only where the name is free: a link to a folder that is gone is not ENOENT.
-        if folder < 0, errno == ENOENT {
-            guard creating else { return nil }
-            guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw YapDrawerStorageError.notSaved }
-            folder = openat(parent, name, flags)
-        }
-        guard folder >= 0 else { throw YapDrawerStorageError.unreadable }
+        guard let folder = try Self.child(name, of: parent, creating: creating) else { return nil }
         defer { close(folder) }
         if creating {
             // What is made in it starts out in the same class.
-            _ = protector.protect(folder)
+            guard protector.protect(folder) else { throw YapDrawerStorageError.notSaved }
             if isExcludedFromBackup { Self.excludeFromBackup(folder) }
         }
         return try work(YapDrawerDirectory(descriptor: folder, protector: protector))
     }
 
-    /// The folder at `url`, opened. `nil` when there is none. A link in its place is not
-    /// followed; links further up are fine, as `/var` is one.
+    // MARK: Opening Folders
+
+    /// The folder at `url`, opened. `nil` when there is none and `creating` is off. A link
+    /// anywhere on the way to it is an error, and nothing is made behind one.
     static func descriptor(of url: URL, creating: Bool = false) throws -> Int32? {
-        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var folder = open(url.path, flags)
-        if folder < 0, errno == ENOENT {
-            guard creating else { return nil }
-            do {
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            } catch {
-                throw YapDrawerStorageError.notSaved
-            }
-            folder = open(url.path, flags)
+        var there = try names(of: url)
+        var missing: [String] = []
+        while true {
+            // The kernel refuses a link in any part of the path, in one step. Opening the
+            // parts one by one would not do: an app may not open the folders above its own.
+            let path = "/" + there.joined(separator: "/")
+            let folder = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            if folder >= 0 { return try descend(from: folder, to: missing.reversed()) }
+            guard errno == ENOENT else { throw YapDrawerStorageError.unreadable }
+            guard creating, let last = there.popLast() else { return nil }
+            missing.append(last)
         }
-        guard folder >= 0 else { throw YapDrawerStorageError.unreadable }
+    }
+
+    /// The names on the way to a folder. `/var` and `/tmp` are links of the system's own, and
+    /// the paths it gives to apps begin with them, so those two are written out. No other
+    /// link is allowed for, and neither is `..`, which leads elsewhere behind one.
+    static func names(of url: URL) throws -> [String] {
+        // By its bytes, as the system does: to Swift a "/" with an accent after it is another
+        // character, and what is on both sides of it one name.
+        func parts(_ path: String) -> [String] { path.utf8.split(separator: 0x2F).map { String(Substring($0)) } }
+        // The path as it was given too: making it absolute can take a `..` out of it.
+        let given = parts(url.relativePath)
+        var names = parts(url.absoluteURL.path).filter { $0 != "." }
+        guard url.isFileURL, !given.contains(".."), !names.contains(".."),
+              // C would take the path to end there.
+              !names.contains(where: { $0.utf8.contains(0) }) else { throw YapDrawerStorageError.unreadable }
+        if let first = names.first, first == "var" || first == "tmp" { names.insert("private", at: 0) }
+        return names
+    }
+
+    /// Goes down from an open folder, which it closes, and makes each one on the way.
+    private static func descend(from top: Int32, to names: [String]) throws -> Int32 {
+        var folder = top
+        for name in names {
+            let parent = folder
+            defer { close(parent) }
+            // Gone again right after it was made.
+            guard let next = try child(name, of: parent, creating: true) else { throw YapDrawerStorageError.notSaved }
+            folder = next
+        }
         return folder
     }
 
-    /// By the path the system gives for the folder that is open.
+    /// The folder `name` in an open one. `nil` when there is none.
+    private static func child(_ name: String, of parent: Int32, creating: Bool) throws -> Int32? {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var folder = openat(parent, name, flags)
+        // Only where the name is free: a link to a folder that is gone is not ENOENT.
+        if folder < 0, errno == ENOENT, creating {
+            // The other process may have made it since.
+            guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw YapDrawerStorageError.notSaved }
+            folder = openat(parent, name, flags)
+        }
+        if folder >= 0 { return folder }
+        guard errno == ENOENT else { throw YapDrawerStorageError.unreadable }
+        return nil
+    }
+
+    /// What `URLResourceValues.isExcludedFromBackup` sets, which only takes a path.
     private static func excludeFromBackup(_ folder: Int32) {
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard fcntl(folder, F_GETPATH, &path) == 0 else { return }
-        var url = URL(fileURLWithPath: String(cString: path), isDirectory: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
+        guard let mark = try? PropertyListSerialization.data(
+            fromPropertyList: "com.apple.backupd", format: .binary, options: 0
+        ) else { return }
+        _ = mark.withUnsafeBytes {
+            fsetxattr(folder, "com.apple.metadata:com_apple_backup_excludeItem", $0.baseAddress, $0.count, 0, 0)
+        }
     }
 }
 
@@ -257,24 +333,19 @@ struct YapDrawerDirectory {
 
     // MARK: Locking
 
-    /// The lock file, open and locked. Read-only is enough to lock it.
+    /// The lock file, open, protected and locked.
     func lock(until end: TimeInterval) throws -> Int32 {
-        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-        var file = openat(descriptor, YapDrawerFolder.lockName, flags)
-        // More than once: when two processes make the file at the same moment, the system
-        // can tell one of them that there is none, though it was asked to make it.
-        var attempts = 0
-        while file < 0, errno == ENOENT, attempts < 100 {
-            attempts += 1
-            file = openat(descriptor, YapDrawerFolder.lockName, flags | O_CREAT, 0o600)
-            // As the files, so that it can be opened whenever they can. There is nothing in it.
-            if file >= 0 { _ = protector.protect(file) }
-        }
-        guard file >= 0 else { throw YapDrawerStorageError.unreadable }
+        let file = try openLock()
         var info = stat()
         guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             close(file)
             throw YapDrawerStorageError.unreadable
+        }
+        // As the files, so that it can be opened whenever they can. One that was there too:
+        // whoever made it may have been ended before this.
+        guard protector.protect(file) else {
+            close(file)
+            throw YapDrawerStorageError.notSaved
         }
         while flock(file, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EINTR, ProcessInfo.processInfo.systemUptime < end else {
@@ -284,5 +355,23 @@ struct YapDrawerDirectory {
             Thread.sleep(forTimeInterval: 0.002)
         }
         return file
+    }
+
+    /// Opens the lock file, and makes it where there is none.
+    ///
+    /// Not with `O_CREAT` alone: when several processes make a file at the same moment, APFS
+    /// tells some of them that it does not exist. Nobody deletes it, so the next time round
+    /// it is there.
+    private func openLock() throws -> Int32 {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        for _ in 0..<100 {
+            var file = openat(descriptor, YapDrawerFolder.lockName, flags)
+            if file < 0, errno == ENOENT {
+                file = openat(descriptor, YapDrawerFolder.lockName, flags | O_CREAT | O_EXCL, 0o600)
+            }
+            if file >= 0 { return file }
+            guard errno == ENOENT || errno == EEXIST else { break }
+        }
+        throw YapDrawerStorageError.unreadable
     }
 }
