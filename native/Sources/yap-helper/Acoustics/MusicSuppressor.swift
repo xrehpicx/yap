@@ -14,8 +14,8 @@ import Foundation
 /// Both have to agree for a whole window before a stretch counts as music, so speech over music
 /// (which keeps its gaps and its glides) is left alone. The detector errs towards keeping audio:
 /// it catches sustained notes and misses percussive or busy music and close chords below about
-/// 300 Hz, whose notes it cannot tell apart. `MusicSuppressor` therefore
-/// prefers the bundled sound classifier and uses this only when that model is not installed.
+/// 300 Hz, whose notes it cannot tell apart. Yap itself therefore always asks the bundled sound
+/// classifier, and never falls back to this when that has no answer: it silences nothing instead.
 ///
 /// Every buffer is allocated in `init`. `push` allocates nothing, takes no lock and does a bounded
 /// amount of work per sample, so it may run on an audio thread.
@@ -218,7 +218,7 @@ final class MusicDominanceDetector {
             let f = history[(historyCursor + i) % Self.windowFrames]
             held += f.heldShare
             if i >= Self.windowFrames - Self.recentFrames { recent += f.heldShare }
-            histogram[max(0, min(Self.histogramBins - 1, Int(-f.levelDB)))] += 1
+            histogram[SafeSampleIndex.clamp(Double(-f.levelDB), limit: Self.histogramBins - 1)] += 1
         }
         // Loud level = 85th percentile, read off a 1 dB histogram (no sort, no allocation).
         var seen: Int32 = 0
@@ -229,7 +229,9 @@ final class MusicDominanceDetector {
             if seen > target { loud = b; break }
         }
         var gaps: Int32 = 0
-        let gapFrom = min(Self.histogramBins, loud + Int(thresholds.gapDepthDB))
+        let gapFrom = min(
+            Self.histogramBins,
+            loud + SafeSampleIndex.clamp(Double(thresholds.gapDepthDB), limit: Self.histogramBins))
         for b in gapFrom..<Self.histogramBins { gaps += histogram[b] }
         return Summary(
             levelDB: -Float(loud),
@@ -272,6 +274,23 @@ enum MusicSuppressor {
     static let minMusicScore: Float = 0.45
     /// Ramp at each edge of a silenced stretch.
     static let fadeSamples = 320
+    /// Kept at the end of every silenced stretch. Somebody who starts talking in the last moment of
+    /// a window is too short in it to be heard by the classifier.
+    static let attackGraceSamples = 4_000
+
+    /// How long to wait for the classifier, which usually needs 2 ms for each 1.3 s of audio.
+    struct Patience: Sendable {
+        /// Longest wait for one window, or for the model to load.
+        var stallSeconds: Double
+        var totalSeconds: Double
+
+        /// A finished recording, `seconds` long.
+        static func recording(seconds: Double) -> Patience {
+            Patience(stallSeconds: 20, totalSeconds: 30 + 0.05 * max(0, seconds))
+        }
+        /// Captions wait for this. The first chunks go through while the model is still loading.
+        static let live = Patience(stallSeconds: 0.5, totalSeconds: 0.75)
+    }
 
     static func isMusicOnly(speech: Float, music: Float) -> Bool {
         speech.isFinite && music.isFinite && speech < maxSpeechScore && music >= minMusicScore
@@ -279,37 +298,56 @@ enum MusicSuppressor {
 
     /// Sample ranges covered by a music verdict and by no other kind.
     static func musicOnlyRanges(_ verdicts: [Verdict]) -> [Range<Int>] {
-        var out: [Range<Int>] = []
-        for v in verdicts.sorted(by: { $0.start < $1.start }) where v.isMusicOnly && v.end > v.start {
-            if let last = out.last, v.start <= last.upperBound {
-                out[out.count - 1] = last.lowerBound..<max(last.upperBound, v.end)
-            } else {
-                out.append(v.start..<v.end)
+        func merged(_ isMusic: Bool) -> [Range<Int>] {
+            var out: [Range<Int>] = []
+            for v in verdicts.sorted(by: { $0.start < $1.start }) where v.isMusicOnly == isMusic && v.end > v.start {
+                if let last = out.last, v.start <= last.upperBound {
+                    out[out.count - 1] = last.lowerBound..<max(last.upperBound, v.end)
+                } else {
+                    out.append(v.start..<v.end)
+                }
             }
+            return out
         }
-        guard !out.isEmpty else { return [] }
-        for keep in verdicts where !keep.isMusicOnly && keep.end > keep.start {
-            var next: [Range<Int>] = []
-            for r in out {
-                if keep.end <= r.lowerBound || keep.start >= r.upperBound { next.append(r); continue }
-                if r.lowerBound < keep.start { next.append(r.lowerBound..<keep.start) }
-                if keep.end < r.upperBound { next.append(keep.end..<r.upperBound) }
+        return subtracting(merged(false), from: merged(true))
+    }
+
+    /// `ranges` without the parts in `holes`. Both in order and not overlapping; so is the result.
+    static func subtracting(_ holes: [Range<Int>], from ranges: [Range<Int>]) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var first = 0
+        for r in ranges {
+            while first < holes.count, holes[first].upperBound <= r.lowerBound { first += 1 }
+            var start = r.lowerBound
+            var i = first
+            while i < holes.count, holes[i].lowerBound < r.upperBound {
+                if holes[i].lowerBound > start { out.append(start..<holes[i].lowerBound) }
+                start = max(start, holes[i].upperBound)
+                i += 1
             }
-            out = next
+            if start < r.upperBound { out.append(start..<r.upperBound) }
         }
         return out
     }
 
-    /// Music-only stretches of 16 kHz mono `samples`. Pass `classifier: nil` to use the tone
-    /// detector alone.
+    /// Music-only stretches of 16 kHz mono `samples`, less a moment at the end of each. Empty, so
+    /// that every sound is kept, whenever `classifier` has no answer: not installed, would not load,
+    /// too slow. Pass `classifier: nil` to use the tone detector.
     static func musicOnlyRanges(
-        in samples: [Float], classifier: MeetingSoundEventDetector? = .shared
+        in samples: [Float], classifier: MeetingSoundEventDetector? = .shared, patience: Patience? = nil
     ) -> [Range<Int>] {
         guard samples.count >= 16_000 else { return [] }
-        if let classifier, let verdicts = classifier.musicVerdicts(samples16k: samples) {
-            return musicOnlyRanges(verdicts)
+        let verdicts: [Verdict]
+        if let classifier {
+            verdicts = classifier.musicVerdicts(
+                samples16k: samples,
+                patience: patience ?? .recording(seconds: Double(samples.count) / 16_000)) ?? []
+        } else {
+            verdicts = toneVerdicts(in: samples)
         }
-        return musicOnlyRanges(toneVerdicts(in: samples))
+        return musicOnlyRanges(verdicts).compactMap { r in
+            r.count > attackGraceSamples ? r.lowerBound..<(r.upperBound - attackGraceSamples) : nil
+        }
     }
 
     static func toneVerdicts(in samples: [Float]) -> [Verdict] {
@@ -352,11 +390,14 @@ enum MusicSuppressor {
 /// The lyric guard for live captions, which arrive a second or two at a time: each chunk is judged
 /// together with the few seconds before it. Not for an audio thread (it runs a model).
 ///
-/// The newest moment is covered by one window only, so a word that starts in the last instant of a
-/// chunk of music can be missed here. Captions are provisional; the finished transcript sees both
-/// sides of every moment.
+/// The newest moment is covered by one window only, and a voice that has just started is a small part
+/// of it. So the last quarter second always goes through (`MusicSuppressor.attackGraceSamples`), and
+/// the last three quarters do when they are louder than the music before them. Captions are provisional; the finished transcript sees
+/// both sides of every moment.
 final class LiveMusicGate {
     private static let contextSamples = MeetingSoundEventDetector.windowSamples * 2
+    private static let recentSamples = 12_000
+    private static let riseRatio: Float = 1.12
     private let classifier: MeetingSoundEventDetector?
     private var context: [Float] = []
 
@@ -366,11 +407,34 @@ final class LiveMusicGate {
 
     func reset() { context.removeAll(keepingCapacity: true) }
 
+    /// The loudest 50 ms of the newest stretch stand above everything before it.
+    private static func risesAtTheEnd(_ x: [Float]) -> Bool {
+        let block = 800
+        let split = x.count - recentSamples
+        guard split >= block else { return true }
+        var before: Float = 0
+        var recent: Float = 0
+        x.withUnsafeBufferPointer { buf in
+            var o = 0
+            while o + block <= buf.count {
+                var rms: Float = 0
+                vDSP_rmsqv(buf.baseAddress! + o, 1, &rms, vDSP_Length(block))
+                if o + block <= split { before = max(before, rms) } else { recent = max(recent, rms) }
+                o += block
+            }
+        }
+        // Written so that a level that is not a number counts as a rise.
+        return !(recent <= before * riseRatio)
+    }
+
     func process(_ chunk: [Float]) -> [Float] {
         guard !chunk.isEmpty else { return chunk }
         let offset = context.count
         context.append(contentsOf: chunk)
-        let ranges = MusicSuppressor.musicOnlyRanges(in: context, classifier: classifier)
+        var ranges = MusicSuppressor.musicOnlyRanges(in: context, classifier: classifier, patience: .live)
+        if Self.risesAtTheEnd(context) {
+            ranges = MusicSuppressor.subtracting([max(0, context.count - Self.recentSamples)..<context.count], from: ranges)
+        }
         if context.count > Self.contextSamples { context.removeFirst(context.count - Self.contextSamples) }
         let local = ranges.compactMap { r -> Range<Int>? in
             let lo = max(0, r.lowerBound - offset), hi = min(chunk.count, r.upperBound - offset)

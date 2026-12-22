@@ -2019,12 +2019,14 @@ enum MeetingASRRunner {
     }
 
     /// Scans 16 kHz mono audio in 20 ms frames and returns the total active duration (in seconds)
-    /// plus merged, padded sample ranges where RMS meets `thresholdRMS`.
+    /// plus merged, padded sample ranges where RMS meets `thresholdRMS`. Nothing in `skipping` (in
+    /// order, not overlapping) counts. Reads `samples` in place: they can be hours long.
     static func activeAudioSpans(
         _ samples: [Float],
         thresholdRMS: Float = 0.008,
         mergeGapSeconds: Double = 0.8,
-        padSeconds: Double = 0.3
+        padSeconds: Double = 0.3,
+        skipping: [Range<Int>] = []
     ) -> (activeSeconds: Double, spans: [(startSample: Int, endSample: Int)]) {
         guard !samples.isEmpty else { return (0, []) }
         let frame = 320 // 20 ms at 16 kHz
@@ -2037,12 +2039,15 @@ enum MeetingASRRunner {
         var activeFrames = 0
         var rawRanges: [(start: Int, end: Int)] = []
         var curStart: Int? = nil
+        var nextSkip = 0
 
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             for f in 0..<n {
                 var rms: Float = 0
-                vDSP_rmsqv(base + f * frame, 1, &rms, vDSP_Length(frame))
+                while nextSkip < skipping.count, skipping[nextSkip].upperBound <= f * frame { nextSkip += 1 }
+                let isSkipped = nextSkip < skipping.count && skipping[nextSkip].lowerBound < (f + 1) * frame
+                if !isSkipped { vDSP_rmsqv(base + f * frame, 1, &rms, vDSP_Length(frame)) }
                 if rms >= thresholdRMS {
                     activeFrames += 1
                     if curStart == nil { curStart = f }
@@ -2067,7 +2072,12 @@ enum MeetingASRRunner {
                 merged.append((s, e))
             }
         }
-        let spans = merged.map { (startSample: $0.start * frame, endSample: min(samples.count, $0.end * frame)) }
+        var spans = merged.map { (startSample: $0.start * frame, endSample: min(samples.count, $0.end * frame)) }
+        if !skipping.isEmpty {
+            // Padding and merged gaps can reach back into what was skipped.
+            spans = MusicSuppressor.subtracting(skipping, from: spans.map { $0.startSample..<$0.endSample })
+                .map { (startSample: $0.lowerBound, endSample: $0.upperBound) }
+        }
         return (Double(activeFrames) * 0.02, spans)
     }
 
@@ -2077,9 +2087,10 @@ enum MeetingASRRunner {
     static func buildSystemSpeechProbeBuffer(
         _ samples: [Float],
         thresholdRMS: Float = 0.008,
-        maxProbeSeconds: Double = 25.0
+        maxProbeSeconds: Double = 25.0,
+        skipping: [Range<Int>] = []
     ) -> (activeSeconds: Double, probeSamples: [Float]) {
-        let (activeSec, spans) = activeAudioSpans(samples, thresholdRMS: thresholdRMS)
+        let (activeSec, spans) = activeAudioSpans(samples, thresholdRMS: thresholdRMS, skipping: skipping)
         guard activeSec >= 0.4, !spans.isEmpty else { return (activeSec, []) }
 
         let maxSamples = max(sr, Int((maxProbeSeconds * Double(sr)).rounded()))
@@ -2134,18 +2145,8 @@ enum MeetingASRRunner {
         computeUnits: MLComputeUnits,
         musicOnly: [Range<Int>] = []
     ) async -> Bool {
-        var heard = sysSamples
-        if !musicOnly.isEmpty {
-            // Lyrics are words too: a song must not pass for somebody on a call.
-            heard = []
-            var cursor = 0
-            for r in musicOnly {
-                heard.append(contentsOf: sysSamples[min(cursor, r.lowerBound)..<r.lowerBound])
-                cursor = r.upperBound
-            }
-            if cursor < sysSamples.count { heard.append(contentsOf: sysSamples[cursor...]) }
-        }
-        let (activeSec, probe) = buildSystemSpeechProbeBuffer(heard, thresholdRMS: 0.008)
+        // Lyrics are words too: a song must not pass for somebody on a call.
+        let (activeSec, probe) = buildSystemSpeechProbeBuffer(sysSamples, thresholdRMS: 0.008, skipping: musicOnly)
         guard activeSec >= 0.4, !probe.isEmpty else { return false }
         let coreEngine: MeetingASREngineID = engine.isNativeCoreML ? engine : .fluidPro
         do {
@@ -2840,7 +2841,10 @@ enum MeetingFinalizer {
     static func droppingSilencedWords(_ words: [MeetingWord], audio: [Float], options: Options) -> [MeetingWord] {
         guard options.suppressMusic else { return words }
         return words.filter { w in
-            let lo = max(0, Int((w.start - 0.1) * 16_000)), hi = min(audio.count, Int((w.end + 0.1) * 16_000))
+            // A word with no usable time cannot be placed in a silence, so it stays.
+            guard OverlapSweep.isUsable(w.start, w.end) else { return true }
+            let lo = SafeSampleIndex.at(w.start - 0.1, limit: audio.count)
+            let hi = SafeSampleIndex.at(w.end + 0.1, limit: audio.count)
             return hi <= lo || audio[lo..<hi].contains { $0 != 0 }
         }
     }

@@ -20,8 +20,12 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
 
     let computeUnits: MLComputeUnits
 
-    init(computeUnits: MLComputeUnits = .cpuAndNeuralEngine) {
+    /// The only place to look for the model, when given.
+    private let directory: URL?
+
+    init(computeUnits: MLComputeUnits = .cpuAndNeuralEngine, directory: URL? = nil) {
         self.computeUnits = computeUnits
+        self.directory = directory
     }
 
     static let sampleRate = 16_000
@@ -247,6 +251,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
     }
 
     var activeDirectory: URL? {
+        if let directory { return Self.hasValidModel(in: directory) ? directory : nil }
         if let bundled = Self.bundledDirectory, Self.hasValidModel(in: bundled) {
             return bundled
         }
@@ -309,17 +314,36 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         "Female singing", "Child singing", "Synthetic singing", "Rapping", "Humming",
     ]
 
+    private let musicWork = BoundedWork()
+
     /// Judges every half-overlapped 2.55 s window as "music with nobody talking" or not. Nil when
-    /// the model is not installed. Windows too short, too quiet or unreadable count as not music.
-    func musicVerdicts(samples16k: [Float]) -> [MusicSuppressor.Verdict]? {
-        guard isAvailable, ensureLoaded(), let model, !labels.isEmpty else { return nil }
-        let speechIdx = labels.indices.filter { Self.speechRawLabels.contains(labels[$0]) }
-        let musicIdx = labels.indices.filter { Self.musicRawLabels.contains(labels[$0]) }
+    /// there is no answer to rely on: the model is not installed or would not load, or it ran out of
+    /// `patience`. Windows too short, too quiet or unreadable count as not music.
+    func musicVerdicts(
+        samples16k: [Float], patience: MusicSuppressor.Patience
+    ) -> [MusicSuppressor.Verdict]? {
+        guard isAvailable else { return nil }
+        return musicWork.run(stallSeconds: patience.stallSeconds, totalSeconds: patience.totalSeconds) { [self] run in
+            guard ensureLoaded(), let model, run.step() else { return nil }
+            return Self.musicVerdicts(samples16k: samples16k, labels: labels, isWanted: run.step) { window in
+                predictWindow(window, offset: 0, count: window.count, model: model)
+            }
+        }
+    }
+
+    /// The judging itself, with the model passed in. `isWanted` is asked after every window; nil when
+    /// it says no.
+    static func musicVerdicts(
+        samples16k: [Float], labels: [String], isWanted: () -> Bool = { true },
+        classify: ([Float]) -> [Float]?
+    ) -> [MusicSuppressor.Verdict]? {
+        let speechIdx = labels.indices.filter { speechRawLabels.contains(labels[$0]) }
+        let musicIdx = labels.indices.filter { musicRawLabels.contains(labels[$0]) }
         guard !speechIdx.isEmpty, !musicIdx.isEmpty else { return nil }
         var out: [MusicSuppressor.Verdict] = []
         var offset = 0
         while offset < samples16k.count {
-            let end = min(samples16k.count, offset + Self.windowSamples)
+            let end = min(samples16k.count, offset + windowSamples)
             var isMusic = false
             var rms: Float = 0
             samples16k.withUnsafeBufferPointer {
@@ -328,19 +352,25 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
             // Quiet windows are turned up to -30 dB first. The model hears less speech in quiet audio,
             // and someone across the room would otherwise be taken for part of the music.
             let gain = min(40, max(1, 0.0316 / max(rms, 1e-6)))
-            if end - offset >= Self.sampleRate, rms.isFinite, rms >= 0.0008,
-               let probs = predictWindow(
-                samples16k[offset..<end].map { $0 * gain }, offset: 0, count: end - offset, model: model)
+            if end - offset >= sampleRate, rms.isFinite, rms >= 0.0008,
+               let probs = classify(samples16k[offset..<end].map { $0 * gain }),
+               isReadable(probs, classes: labels.count)
             {
-                let speech = speechIdx.reduce(Float(0)) { $1 < probs.count ? max($0, probs[$1]) : $0 }
-                let music = musicIdx.reduce(Float(0)) { $1 < probs.count ? max($0, probs[$1]) : $0 }
+                let speech = speechIdx.reduce(Float(0)) { max($0, probs[$1]) }
+                let music = musicIdx.reduce(Float(0)) { max($0, probs[$1]) }
                 isMusic = MusicSuppressor.isMusicOnly(speech: speech, music: music)
             }
             out.append(.init(start: offset, end: end, isMusicOnly: isMusic))
+            guard isWanted() else { return nil }
             if end == samples16k.count { break }
-            offset += Self.hopSamples
+            offset += hopSamples
         }
         return out
+    }
+
+    /// One probability for every class. A short or broken answer must not read as "no speech here".
+    static func isReadable(_ probs: [Float], classes: Int) -> Bool {
+        classes > 0 && probs.count == classes && probs.allSatisfy { $0 >= -0.001 && $0 <= 1.001 }
     }
 
     /// Detects non-voice acoustic events across 16 kHz mono audio and merges adjacent hits into

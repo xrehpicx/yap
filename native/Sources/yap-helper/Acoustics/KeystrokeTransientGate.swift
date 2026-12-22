@@ -75,7 +75,7 @@ struct KeystrokeTransientGate {
     mutating func push(
         _ samples: UnsafePointer<Float>, count: Int, sampleRate: Double, emit: (Resolved) -> Void
     ) {
-        guard count > 0, sampleRate.isFinite, sampleRate >= 4_000 else { return }
+        guard count > 0, SafeSampleIndex.isUsable(sampleRate: sampleRate) else { return }
         let blockSize = max(8, Int(sampleRate * Self.blockSeconds))
         for i in 0..<count {
             let raw = samples[i]
@@ -225,9 +225,9 @@ struct KeystrokeTransientGate {
         }
         // Still undecided at the end: treat as a sound.
         if gate.position < samples.count { sounds.append(gate.position..<samples.count) }
-        guard !clicks.isEmpty else { return samples }
+        guard !clicks.isEmpty, guardSeconds.isFinite else { return samples }
         var out = samples
-        let reach = Int(guardSeconds * sampleRate)
+        let reach = SafeSampleIndex.at(guardSeconds, sampleRate: sampleRate, limit: samples.count)
         let ramp = max(1, Int(sampleRate * 0.001))
         var next = 0
         for c in clicks {

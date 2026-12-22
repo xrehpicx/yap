@@ -100,6 +100,7 @@ final class Recorder {
     private var clickGateSamples = 0
     /// How loudly this person talks, carried from take to take.
     private var voice = PersonalVoiceFloorTracker()
+    private var takeStartUptime: TimeInterval = 0
     /// Optional real-time chunk callback invoked on the audio tap thread `(monoSamples, sampleRate)`.
     private var chunkHandler: (([Float], Double) -> Void)?
 
@@ -298,8 +299,12 @@ final class Recorder {
         currentLevel = 0
         waveformBuffer.reset()
         let learned = voice
+        let heardSince = takeStartUptime
         lock.unlock()
-        PersonalVoiceFloorStore.save(learned, .dictation)
+        let kept = PersonalVoiceFloorStore.settle(learned, .dictation, heardSince: heardSince)
+        lock.lock()
+        voice = kept
+        lock.unlock()
         return all
     }
 
@@ -328,6 +333,7 @@ final class Recorder {
         samples.removeAll(keepingCapacity: true)
         currentLevel = 0
         waveformBuffer.reset()
+        takeStartUptime = ProcessInfo.processInfo.systemUptime
         heardSpeech = false
         lastSpeechUptime = 0
         noiseFloorRMS = .infinity
@@ -543,10 +549,15 @@ final class Recorder {
     /// Internal, not private, so tests can feed a take without a microphone.
     func ingestMono(_ mono: [Float], sampleRate rate: Double) {
         guard !mono.isEmpty else { return }
+        let handedRate = rate
+        // The audio is kept whatever the device says about itself; only the level timing needs a rate.
+        let rate = SafeSampleIndex.isUsable(sampleRate: rate) ? rate : 48_000
         var rms: Float = 0
         mono.withUnsafeBufferPointer { ptr in
             vDSP_rmsqv(ptr.baseAddress!, 1, &rms, vDSP_Length(mono.count))
         }
+        // One bad sample would otherwise stay in the noise floor for the rest of the take.
+        if !rms.isFinite { rms = 0 }
 
         lock.lock()
         samples.append(contentsOf: mono)
@@ -619,7 +630,7 @@ final class Recorder {
         let handler = chunkHandler
         lock.unlock()
 
-        handler?(mono, rate)
+        handler?(mono, handedRate)
     }
 }
 
@@ -659,7 +670,8 @@ struct AudioWaveformBuffer {
     }
 
     mutating func ingest(samples: UnsafeBufferPointer<Float>, sampleRate: Double, noiseFloor: Float) {
-        guard let base = samples.baseAddress, !samples.isEmpty, sampleRate > 0 else { return }
+        guard let base = samples.baseAddress, !samples.isEmpty, SafeSampleIndex.isUsable(sampleRate: sampleRate)
+        else { return }
         let targetSamples = max(1, Int((sampleRate * Self.windowSeconds).rounded()))
         var offset = 0
         while offset < samples.count {

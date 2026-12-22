@@ -27,7 +27,7 @@ final class TwoStageSpeechGate: @unchecked Sendable {
     private var stage1CooldownSeconds: Double = 0
     private var vadStreamState: VadStreamState = VadStreamState.initial()
     /// How this person talks, learned from their speech. Nil for audio that is not a microphone.
-    private(set) var voice: PersonalVoiceFloorTracker?
+    var voice: PersonalVoiceFloorTracker?
     private var clicks = KeystrokeTransientGate()
     private var clickPosition = 0
     /// Room noise in the voice band.
@@ -1194,8 +1194,11 @@ final class CrossSliceSpeakerStitcher {
             mappedPrevForNext.append((gid, absStart, absEnd))
 
             if !seg.words.isEmpty {
+                var relabelled = seg
+                for i in relabelled.words.indices { relabelled.words[i].speakerId = gid }
+                relabelled.relabelOverlap { localToGlobal[$0] ?? $0 }
                 var keptWords: [MeetingWord] = []
-                for w in seg.words {
+                for w in relabelled.words {
                     let ws = sliceStartSeconds + w.start
                     let we = sliceStartSeconds + w.end
                     if 0.5 * (ws + we) >= tCut {
@@ -1204,13 +1207,12 @@ final class CrossSliceSpeakerStitcher {
                             speakerId: gid, channel: w.channel, isOverlap: w.isOverlap, language: w.language,
                             overlapWith: w.overlapWith
                         ))
-                        keptWords[keptWords.count - 1].relabelOverlap { localToGlobal[$0] ?? $0 }
                     }
                 }
                 guard !keptWords.isEmpty else { continue }
                 committedWords.append(contentsOf: keptWords)
                 // Copy-and-mutate so emotion / emotionScore (SenseVoice mood) survive stitching.
-                var s = seg
+                var s = relabelled
                 s.speakerId = gid
                 s.speakerLabel = gid == "YOU" ? "You" : gid
                 s.start = keptWords[0].start
@@ -1377,9 +1379,7 @@ final class CrossSliceSpeakerStitcher {
             }
         }
         for idx in committedSegments.indices {
-            for w in committedSegments[idx].words.indices {
-                committedSegments[idx].words[w].relabelOverlap { $0 == drop ? keep : $0 }
-            }
+            committedSegments[idx].relabelOverlap { $0 == drop ? keep : $0 }
         }
         for idx in prevSliceSegments.indices where prevSliceSegments[idx].speakerId == drop {
             prevSliceSegments[idx].speakerId = keep

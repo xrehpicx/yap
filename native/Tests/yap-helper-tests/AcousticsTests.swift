@@ -1,4 +1,5 @@
 import AVFoundation
+import FluidAudio
 import XCTest
 
 @testable import yap_helper
@@ -140,11 +141,145 @@ final class MusicSuppressorTests: XCTestCase {
         let detector = MeetingSoundEventDetector.cpuOnly
         guard detector.isAvailable else { throw XCTSkip("sound classifier not installed") }
         let speech = try spoken("I will send the revised deck to Priya on Thursday, and then we should talk about the budget. What do you think about the timeline for the release?")
-        let music = Synth.music(seconds: Double(speech.count) / 16_000, db: -35)
+        let music = try ringtone(count: speech.count)
+        let answer = try XCTUnwrap(detector.musicVerdicts(
+            samples16k: music, patience: .init(stallSeconds: 120, totalSeconds: 240)))
+        XCTAssertTrue(answer.contains(where: \.isMusicOnly), "it does answer, and knows music when it hears it")
         for db in [-30, -50] as [Float] {
             let over = Synth.mix(Synth.at(db, speech), Synth.at(db - 5, music))
             XCTAssertEqual(MusicSuppressor.seconds(MusicSuppressor.musicOnlyRanges(in: over, classifier: detector)), 0)
         }
+    }
+
+    /// Music the classifier knows as music, which it does not think of plain chords.
+    private func ringtone(count: Int) throws -> [Float] {
+        let url = URL(fileURLWithPath: "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/Circuit.m4r")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("no ringtone on this Mac") }
+        let one = try AudioConverter().resampleAudioFile(path: url.path)
+        return Synth.at(-34, (0..<count).map { one[$0 % one.count] })
+    }
+
+    /// Captions judge a moment before what follows it has been heard.
+    private func checkLateStarts(_ music: [Float], voice: [Float], classifier: MeetingSoundEventDetector?) {
+        let quiet = LiveMusicGate(classifier: classifier)
+        _ = quiet.process(Array(music[..<96_000]))
+        let alone = quiet.process(Array(music[96_000..<128_000]))
+        XCTAssertGreaterThan(alone.filter { $0 == 0 }.count, 16_000, "music alone is still silenced")
+        for lateMs in [100, 200, 300, 400, 500, 700, 1_000] {
+            let gate = LiveMusicGate(classifier: classifier)
+            _ = gate.process(Array(music[..<96_000]))
+            let lead = 32_000 - lateMs * 16
+            let chunk = Synth.mix(
+                Array(music[96_000..<128_000]), [Float](repeating: 0, count: lead) + voice.prefix(32_000 - lead))
+            XCTAssertEqual(Array(gate.process(chunk)[lead...]), Array(chunk[lead...]), "\(lateMs) ms before the end")
+        }
+    }
+
+    func testSomebodyStartingToTalkAtTheEndOfALiveChunkIsKept() {
+        checkLateStarts(
+            Synth.music(seconds: 8, db: -34), voice: Synth.speech(seconds: 2, db: -24), classifier: nil)
+    }
+
+    func testTheClassifierKeepsAVoiceThatHasJustStarted() throws {
+        let detector = MeetingSoundEventDetector.cpuOnly
+        guard detector.isAvailable else { throw XCTSkip("sound classifier not installed") }
+        let music = try ringtone(count: 128_000)
+        let speech = Synth.at(-26, try spoken("Let us move the launch to Thursday and tell the whole team."))
+        let voice = Array(speech[(speech.firstIndex { abs($0) > 0.02 } ?? 0)...])
+        // Loads the model without the short wait captions allow.
+        _ = MusicSuppressor.musicOnlyRanges(in: music, classifier: detector)
+        checkLateStarts(music, voice: voice, classifier: detector)
+    }
+
+    // MARK: No answer from the classifier
+
+    private let labels = ["Speech", "Music", "Dog"]
+
+    private func verdicts(_ probs: [Float]?) -> [Range<Int>] {
+        let music = Synth.music(seconds: 8, db: -28)
+        return MusicSuppressor.musicOnlyRanges(
+            MeetingSoundEventDetector.musicVerdicts(samples16k: music, labels: labels) { _ in probs } ?? [])
+    }
+
+    func testABrokenAnswerFromTheClassifierSilencesNothing() {
+        XCTAssertGreaterThan(MusicSuppressor.seconds(verdicts([0.01, 0.9, 0])), 7, "a clear answer still works")
+        for bad: [Float]? in [nil, [], [.nan, 0.9, 0], [0.01, 0.9], [0.01, 0.9, 0, 0], [0.01, .infinity, 0],
+                              [-3, 0.9, 0], [0.01, 0.9, .nan], [0, 0, 0]] {
+            XCTAssertEqual(verdicts(bad), [], "\(String(describing: bad))")
+        }
+    }
+
+    func testAModelThatWillNotLoadSilencesNothing() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yap-ced-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = dir.appendingPathComponent("YapSoundTagger.mlmodelc")
+        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+        try Data("not a model".utf8).write(to: model.appendingPathComponent("coremldata.bin"))
+        try JSONEncoder().encode(labels).write(to: dir.appendingPathComponent("labels.json"))
+        let music = Synth.music(seconds: 12, db: -28)
+        XCTAssertGreaterThan(
+            MusicSuppressor.seconds(MusicSuppressor.musicOnlyRanges(in: music, classifier: nil)), 9,
+            "the tone detector would have silenced this")
+        for folder in [dir, dir.appendingPathComponent("missing")] {
+            let detector = MeetingSoundEventDetector(computeUnits: .cpuOnly, directory: folder)
+            XCTAssertEqual(MusicSuppressor.musicOnlyRanges(in: music, classifier: detector), [])
+            XCTAssertEqual(LiveMusicGate(classifier: detector).process(music), music)
+        }
+    }
+
+    func testAClassifierThatHangsIsNotWaitedFor() {
+        let work = BoundedWork()
+        let release = DispatchSemaphore(value: 0)
+        let began = Date()
+        XCTAssertNil(work.run(stallSeconds: 0.1, totalSeconds: 5) { _ -> Int? in release.wait(); return 1 })
+        for _ in 0..<50 {
+            XCTAssertNil(work.run(stallSeconds: 5, totalSeconds: 5) { _ in 2 }, "refused while the first is stuck")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 4)
+        release.signal()
+        let deadline = Date().addingTimeInterval(20)
+        var again: Int?
+        while again == nil, Date() < deadline {
+            again = work.run(stallSeconds: 5, totalSeconds: 5) { _ in 3 }
+            if again == nil { usleep(5_000) }
+        }
+        XCTAssertEqual(again, 3, "works again once it has returned")
+    }
+
+    func testSlowWorkThatMovesOnIsWaitedForUpToItsLimit() {
+        let work = BoundedWork()
+        XCTAssertEqual(work.run(stallSeconds: 5, totalSeconds: 60) { run -> Int? in
+            for _ in 0..<5 { usleep(20_000); guard run.step() else { return nil } }
+            return 5
+        }, 5)
+        XCTAssertNil(work.run(stallSeconds: 5, totalSeconds: 0.2) { run -> Int? in
+            while run.step() { usleep(5_000) }
+            return 1
+        })
+    }
+
+    // MARK: Looking for a remote speaker in a long call
+
+    func testTheProbeLeavesMusicOutAndStaysShort() {
+        // 20 minutes: music all through, somebody talking for ten seconds at the start and the end.
+        let total = 20 * 60 * 16_000, talk = 10 * 16_000
+        var track = [Float](repeating: 0.2, count: total)
+        for i in 0..<talk { track[i] = 0.1; track[total - 1 - i] = 0.1 }
+        let music = [talk..<(total - talk)]
+        let probe = MeetingASRRunner.buildSystemSpeechProbeBuffer(track, skipping: music)
+        XCTAssertEqual(probe.activeSeconds, 20, accuracy: 0.05)
+        XCTAssertFalse(probe.probeSamples.contains(0.2), "no music")
+        XCTAssertGreaterThan(probe.probeSamples.count, 19 * 16_000)
+        XCTAssertLessThanOrEqual(probe.probeSamples.count, 27 * 16_000)
+
+        XCTAssertEqual(MeetingASRRunner.buildSystemSpeechProbeBuffer(track, skipping: [0..<total]).probeSamples, [])
+        XCTAssertLessThanOrEqual(MeetingASRRunner.buildSystemSpeechProbeBuffer(track).probeSamples.count, 27 * 16_000)
+    }
+
+    func testSubtractingRanges() {
+        XCTAssertEqual(MusicSuppressor.subtracting([2..<4, 6..<7, 9..<20], from: [0..<5, 6..<10, 12..<14]), [0..<2, 4..<5, 7..<9])
+        XCTAssertEqual(MusicSuppressor.subtracting([], from: [1..<2]), [1..<2])
+        XCTAssertEqual(MusicSuppressor.subtracting([0..<50], from: [1..<2, 40..<60]), [50..<60])
     }
 
     private func spoken(_ text: String) throws -> [Float] {
@@ -193,9 +328,11 @@ final class MusicSuppressorTests: XCTestCase {
         let words = [
             MeetingWord(text: "kept", start: 0.2, end: 0.5), MeetingWord(text: "lyric", start: 1.3, end: 1.6),
             MeetingWord(text: "edge", start: 1.95, end: 2.2),
+            MeetingWord(text: "nowhere", start: .nan, end: .infinity), MeetingWord(text: "late", start: 1e300, end: 1e301),
         ]
         XCTAssertEqual(
-            MeetingFinalizer.droppingSilencedWords(words, audio: audio, options: options).map(\.text), ["kept", "edge"])
+            MeetingFinalizer.droppingSilencedWords(words, audio: audio, options: options).map(\.text),
+            ["kept", "edge", "nowhere", "late"])
     }
 }
 
@@ -258,6 +395,32 @@ final class KeystrokeTransientGateTests: XCTestCase {
             gate.push($0.baseAddress!, count: $0.count, sampleRate: 16_000) { XCTAssertTrue($0.sumSquares.isFinite) }
         }
         XCTAssertEqual(KeystrokeTransientGate.quietingIsolatedClicks(in: []), [])
+    }
+
+    func testImpossibleRatesAndTimesNeverTrap() {
+        let odd: [Double] = [.nan, .infinity, -.infinity, 0, -48_000, 1e-9, 1e300]
+        let recorder = Recorder(attachToAudioSystem: false)
+        var wave = AudioWaveformBuffer()
+        var level = VoiceLevelAnalyzer()
+        var gate = KeystrokeTransientGate()
+        let x = [Float](repeating: 0.1, count: 2_000)
+        for rate in odd {
+            recorder.ingestMono(x, sampleRate: rate)
+            x.withUnsafeBufferPointer {
+                wave.ingest(samples: $0, sampleRate: rate, noiseFloor: 0.001)
+                level.process($0.baseAddress!, count: $0.count, sampleRate: rate)
+                gate.push($0.baseAddress!, count: $0.count, sampleRate: rate) { _ in }
+            }
+            XCTAssertEqual(KeystrokeTransientGate.quietingIsolatedClicks(in: x, sampleRate: rate), x)
+            XCTAssertTrue((0...10).contains(SafeSampleIndex.at(rate, limit: 10)))
+            XCTAssertFalse(MicSwitchMark(atSessionSeconds: rate, microphone: "").id.isEmpty)
+        }
+        XCTAssertEqual(SafeSampleIndex.clamp(.infinity, limit: 7), 7)
+        XCTAssertEqual(SafeSampleIndex.clamp(.nan, limit: 7), 0)
+        XCTAssertEqual(SafeSampleIndex.clamp(6.9, limit: 7), 6)
+        recorder.ingestMono([.nan, .infinity], sampleRate: 48_000)
+        recorder.ingestMono(x, sampleRate: 48_000)
+        XCTAssertTrue(recorder.level.isFinite)
     }
 
     func testTypingDoesNotStartADictationButQuietSpeechDoes() {
@@ -329,14 +492,71 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         XCTAssertTrue(t.meterLevel(rms: 0.02, noiseRMS: .infinity).isFinite)
     }
 
-    func testIsRememberedBetweenLaunches() throws {
+    private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
         let suite = "yap.voice.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let t = learned(-36)
-        PersonalVoiceFloorStore.save(t, .meeting, to: defaults)
-        XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults).typicalDB, t.typicalDB, accuracy: 0.01)
-        XCTAssertEqual(PersonalVoiceFloorStore.load(.dictation, from: defaults), PersonalVoiceFloorTracker())
+        try body(defaults)
+    }
+
+    private let key = "yap.acoustics.voiceFloor.meeting"
+
+    func testIsRememberedBetweenLaunches() throws {
+        try withDefaults { defaults in
+            let policy = VoiceLearningPolicy()
+            policy.setPrivacyMuted(false, now: 1)
+            policy.setVaultOn(false, now: 1)
+            let t = learned(-36)
+            XCTAssertEqual(PersonalVoiceFloorStore.settle(t, .meeting, heardSince: 2, to: defaults, policy: policy), t)
+            XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults).typicalDB, t.typicalDB, accuracy: 0.01)
+            XCTAssertEqual(PersonalVoiceFloorStore.load(.dictation, from: defaults), PersonalVoiceFloorTracker())
+        }
+    }
+
+    func testNothingIsWrittenUnderALockOrBeforeTheLocksAreKnown() throws {
+        try withDefaults { defaults in
+            func settle(_ since: TimeInterval, _ set: (VoiceLearningPolicy) -> Void) -> PersonalVoiceFloorTracker {
+                let policy = VoiceLearningPolicy()
+                set(policy)
+                return PersonalVoiceFloorStore.settle(learned(-36), .meeting, heardSince: since, to: defaults, policy: policy)
+            }
+            let locked: [(String, (VoiceLearningPolicy) -> Void)] = [
+                ("nothing known", { _ in }),
+                ("vault unknown", { $0.setPrivacyMuted(false, now: 1) }),
+                ("mute unknown", { $0.setVaultOn(false, now: 1) }),
+                ("muted", { $0.setVaultOn(false, now: 1); $0.setPrivacyMuted(true, now: 1) }),
+                ("vault on", { $0.setPrivacyMuted(false, now: 1); $0.setVaultOn(true, now: 1) }),
+                ("muted for a while in the middle", {
+                    $0.setVaultOn(false, now: 1)
+                    $0.setPrivacyMuted(false, now: 1)
+                    $0.setPrivacyMuted(true, now: 20)
+                    $0.setPrivacyMuted(false, now: 30)
+                }),
+            ]
+            for (name, set) in locked {
+                XCTAssertEqual(settle(10, set), PersonalVoiceFloorTracker(), "\(name): what was heard is forgotten")
+                XCTAssertNil(defaults.data(forKey: key), name)
+            }
+        }
+        XCTAssertFalse(VoiceLearningPolicy().mayPersist(heardSince: .infinity))
+    }
+
+    func testDamagedSavedLevelsAreIgnored() throws {
+        func json(_ q: String, _ t: String, _ n: String) -> String { #"{"quietDB":\#(q),"typicalDB":\#(t),"learnedSeconds":\#(n)}"# }
+        try withDefaults { defaults in
+            defaults.set(Data(json("-40", "-30", "12").utf8), forKey: key)
+            XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults).quietDB, -40)
+            for bad in [
+                json("-91", "-30", "12"), json("-40", "0.5", "12"), json("-40", "3e30", "12"), json("-20", "-30", "12"),
+                json("-40", "-30", "-1"), json("-40", "-30", "601"), json("1e999", "-30", "1"), json("null", "-30", "1"),
+                #"{"quietDB":-40}"#, "", "[]", json("-40", "-30", "12") + String(repeating: " ", count: 300),
+            ] {
+                defaults.set(Data(bad.utf8), forKey: key)
+                XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults), PersonalVoiceFloorTracker(), bad)
+            }
+            defaults.set("text", forKey: key)
+            XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults), PersonalVoiceFloorTracker())
+        }
     }
 }
 
@@ -410,6 +630,180 @@ final class OverlapAttributionTests: XCTestCase {
         var clean = doc([words("I'll send the invoice to Priya.", from: 0, "YOU")])
         clean.speakers = d.speakers
         XCTAssertEqual(AmbientOpenLoopStore.extract(from: clean.excludingOverlappedSpans()).count, 1)
+    }
+
+    private func you(_ d: MeetingTranscriptDocument) -> MeetingTranscriptDocument {
+        var d = d
+        d.speakers = [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true)]
+        return d
+    }
+
+    private func temporaryLoops() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("yap-loops-\(UUID().uuidString).json")
+    }
+
+    /// The transcript goes in as it was saved; nobody has filtered it first.
+    func testPromisesFromCrossTalkNeverReachTheStore() {
+        let url = temporaryLoops()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let talkedOver = you(doc([words("I'll send the invoice to Priya.", from: 0, "YOU", overlapped: [3])]))
+        XCTAssertEqual(AmbientOpenLoopStore.extract(from: talkedOver).count, 1, "this is what would have been stored")
+        XCTAssertEqual(AmbientOpenLoopStore.ingestCommitments(from: talkedOver, in: url), [])
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
+
+        let clear = you(doc([words("I'll send the invoice to Priya.", from: 0, "YOU")]))
+        XCTAssertEqual(AmbientOpenLoopStore.ingestCommitments(from: clear, in: url).count, 1)
+    }
+
+    /// The same through Ambient itself: a slice is transcribed, committed, and its promises stored.
+    func testAnAmbientCommitStoresNoPromiseFromCrossTalk() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("yap-amb-overlap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for isTalkedOver in [true, false] {
+            let loops = root.appendingPathComponent("loops-\(isTalkedOver).json")
+            let controller = AmbientRecordingController(
+                hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+                storage: .init(
+                    meetingsRoot: root.appendingPathComponent("m-\(isTalkedOver)"),
+                    cuesURL: root.appendingPathComponent("cues.json"), loopsURL: loops))
+            let said = words("I'll send the invoice to Priya.", from: 0.5, "YOU", overlapped: isTalkedOver ? [1, 2] : [])
+            let slice = you(doc([said]))
+            controller.sliceTranscriberOverride = { _, _ in slice }
+            var config = Config()
+            config.ambientEnabled = true
+            config.paused = false
+            config.ambientDeferOnBatteryThermal = false
+            config.ambientRoomAlerts = false
+            config.ambientExtractOpenLoops = true
+            config.ambientAgentContext = false
+            config.meetingEmotionHeatmap = false
+            config.meetingAudioRetentionDays = 0
+            controller.applyConfig(config)
+            let samples = Synth.speech(seconds: 4, db: -26)
+            controller.ingestSealedSliceForTesting(SealedAudioSlice(
+                index: 0, episodeIndex: 0, startSeconds: 100, endSeconds: 104, overlapPrefixSeconds: 0,
+                trigger: .silence, confirmedSpeechSeconds: 4, primarySamples: samples, secondaryMicSamples: nil,
+                episodeStartSeconds: 100, startSample: 0, endSample: Int64(samples.count), overlapPrefixSamples: 0))
+            XCTAssertTrue(controller.waitUntilQuiescentForTesting(timeout: 60))
+            XCTAssertEqual(AmbientOpenLoopStore.load(from: loops).count, isTalkedOver ? 0 : 1)
+            controller.stop()
+        }
+    }
+
+    func testAMarkedTurnIsUnsafeEvenWhenItsWordsAreNot() {
+        var d = you(doc([words("I'll send the invoice to Priya.", from: 0, "YOU"), words("See you.", from: 9, "YOU")]))
+        d.segments[0].isOverlap = true
+        XCTAssertFalse(d.segments[0].isSafeForAttribution)
+        XCTAssertEqual(d.overlapSpans.map(\.start), [0])
+        let clean = d.excludingOverlappedSpans()
+        XCTAssertEqual(clean.segments, [d.segments[1]])
+        XCTAssertEqual(AmbientOpenLoopStore.extract(from: clean), [])
+        XCTAssertEqual(clean.excludingOverlappedSpans(), clean, "asking twice changes nothing")
+
+        // A mark on a turn with no usable times has no place on the timeline, and still counts.
+        d.segments[0].start = .nan
+        XCTAssertEqual(d.overlapSpans, [])
+        XCTAssertEqual(d.excludingOverlappedSpans().segments, [d.segments[1]])
+    }
+
+    func testAnUnfinishedRefusalIsCarriedAcrossALongPause() {
+        for pause in [2.5, 6, 30] {
+            let half = words("I don't think", from: 0, "YOU", overlapped: [1])
+            let d = you(doc([half, words("I'll send the invoice to Priya.", from: half[2].end + pause, "YOU")]))
+            XCTAssertEqual(AmbientOpenLoopStore.extract(from: d).count, 1)
+            XCTAssertEqual(AmbientOpenLoopStore.extract(from: d.excludingOverlappedSpans()), [], "\(pause) s")
+
+            // The same when the recognizer gave no word times.
+            var bare = d
+            for i in bare.segments.indices { bare.segments[i].words = [] }
+            XCTAssertEqual(AmbientOpenLoopStore.extract(from: bare.excludingOverlappedSpans()), [], "\(pause) s, no words")
+        }
+        let done = words("I don't think so.", from: 0, "YOU", overlapped: [1])
+        let d = you(doc([done, words("I'll send the invoice to Priya.", from: 5, "YOU")]))
+        XCTAssertEqual(AmbientOpenLoopStore.extract(from: d.excludingOverlappedSpans()).count, 1, "that sentence had ended")
+    }
+
+    func testATurnWithImpossibleTimesIsNeverQuoted() {
+        for bad in [Double.nan, .infinity, -5, 1e300] {
+            var d = you(doc([words("I'll send the invoice to Priya.", from: 0, "YOU")]))
+            d.segments[0].start = bad
+            XCTAssertEqual(AmbientOpenLoopStore.extract(from: d.excludingOverlappedSpans()), [])
+            d = you(doc([words("I'll send the invoice to Priya.", from: 0, "YOU")]))
+            d.segments[0].words[2].start = bad
+            XCTAssertEqual(AmbientOpenLoopStore.extract(from: d.excludingOverlappedSpans()), [])
+        }
+    }
+
+    func testImpossibleTimesAreLeftOutOfTheSpans() {
+        func piece(_ a: Double, _ b: Double, _ id: String, marked: Bool = false) -> OverlapSweep.Piece {
+            .init(start: a, end: b, speakerId: id, isOverlapped: marked)
+        }
+        let good = [piece(0, 4, "A"), piece(3, 6, "B")]
+        let bad = [
+            piece(.nan, 2, "C", marked: true), piece(1, .nan, "C", marked: true), piece(1, .infinity, "C", marked: true),
+            piece(-.infinity, 9, "C"), piece(-1, 9, "C", marked: true), piece(5, 1, "C", marked: true),
+        ]
+        let expected = [OverlapSpan(start: 3, end: 4, speakerIds: ["A", "B"])]
+        XCTAssertEqual(OverlapSweep.spans(of: good), expected)
+        XCTAssertEqual(OverlapSweep.spans(of: bad + good + bad), expected)
+        XCTAssertEqual(OverlapSweep.spans(of: bad), [])
+        XCTAssertEqual(OverlapSweep.spans(of: [piece(0, 1, "A"), piece(1, 2, "B")]), [], "touching is not overlapping")
+        XCTAssertEqual(OverlapSweep.spans(of: [piece(0, 1, "A"), piece(0.95, 2, "B")]), [], "nor is a hair's breadth")
+        XCTAssertEqual(OverlapSweep.spans(of: [piece(0, 9, "A"), piece(1, 5, "A")]), [], "nor is one person")
+        XCTAssertEqual(
+            OverlapSweep.spans(of: [piece(0, 9, "A"), piece(2, 8, "B"), piece(3, 4, "C")]),
+            [OverlapSpan(start: 2, end: 8, speakerIds: ["A", "B", "C"])])
+    }
+
+    /// Comparing every pair here would be 800 million pairs.
+    func testManyPeopleTalkingAtOnceStaysFast() {
+        let n = 40_000
+        let pieces = (0..<n).map { OverlapSweep.Piece(start: Double($0) * 1e-4, end: 100, speakerId: "S\($0 % 50)") }
+        let began = Date()
+        let spans = OverlapSweep.spans(of: pieces)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 20)
+        XCTAssertEqual(spans.count, 1)
+        XCTAssertEqual(spans[0].speakerIds.count, 50)
+        XCTAssertEqual(spans[0].end, 100)
+    }
+
+    func testTheNumberOfSpansIsBounded() {
+        let pieces = (0..<500).map { OverlapSweep.Piece(start: Double($0), end: Double($0) + 0.5, speakerId: "A", isOverlapped: true) }
+        XCTAssertEqual(OverlapSweep.spans(of: pieces).count, 500)
+        let capped = OverlapSweep.spans(of: pieces, maxSpans: 10)
+        XCTAssertEqual(capped.count, 10)
+        XCTAssertEqual(capped.last?.end, 499.5, "nothing after the limit is called clear")
+    }
+
+    func testDamagedDiarizationNeverTraps() {
+        let audio = [Float](repeating: 0.1, count: 32_000)
+        let word = [MeetingWord(text: "hm", start: 0.3, end: 1.2, speakerId: "A")]
+        let odd = [
+            MeetingWord(text: "a", start: .nan, end: .nan, speakerId: "A"),
+            MeetingWord(text: "b", start: -.infinity, end: .infinity, speakerId: "A"),
+            MeetingWord(text: "c", start: 1e300, end: 1e301, speakerId: "A"),
+        ]
+        let full = [Float](repeating: 0.9, count: 400)
+        for (probabilities, frame) in [([], 0.01), ([0.9], 0.01), (Array(full.prefix(3)), 0.01), (full, 0), (full, .nan), (full, 0.01), (full, 1e-300)] as [([Float], Double)] {
+            let m = SpeakerProbabilityMatrix(speakerIDs: ["A", "B"], frameDurationSeconds: frame, probabilities: probabilities)
+            for w in [word, odd] {
+                XCTAssertEqual(DoubleTalkDetector.refine(w, matrix: m, audio: audio).count, w.count)
+                XCTAssertEqual(MeetingSpeakerAttribution.attribute(words: w, matrix: m).count, w.count)
+            }
+        }
+        let empty = SpeakerProbabilityMatrix(speakerIDs: ["A", "B"], frameDurationSeconds: 0.01, probabilities: [])
+        XCTAssertEqual(empty.meanProbabilities(start: 0, end: 1), [])
+        XCTAssertEqual(DoubleTalkDetector.refine(word, matrix: empty, audio: audio), word)
+        let built = SpeakerProbabilityMatrix.fromSegments([("A", 0, 1), ("B", .nan, 2), ("C", 0, .infinity), ("D", -5, 0.5)])
+        XCTAssertEqual(built.speakerIDs, ["A", "D"])
+    }
+
+    func testMergingVoicesClearsTheTurnsMarkOnlyWhenItsWordsExplainedIt() {
+        var d = doc([words("we both talked.", from: 0, "A", overlapped: [1]), words("so did we.", from: 5, "A")])
+        d.segments[1].isOverlap = true
+        for i in d.segments.indices { d.segments[i].relabelOverlap { _ in "A" } }
+        XCTAssertEqual(d.segments.map(\.isOverlap), [false, true])
     }
 
     func testASentenceSplitAcrossTurnsGoesFromBoth() {
@@ -586,8 +980,11 @@ final class AutoMicSwitchEngineTests: XCTestCase {
         var defaultID: UInt32
         var selected: [UInt32?] = []
         var switched: [MicDevice] = []
+        /// The clock on the wall. Runs along with the audio in `hear`, and by itself in `wait`.
+        var now: TimeInterval = 1_000
         lazy var mover = MeetingAutoMic(
-            readDevices: { [unowned self] in (devices, defaultID) },
+            readDevices: { [unowned self] in (devices, defaultID) }, pollSeconds: nil,
+            uptime: { [unowned self] in now },
             selectMic: { [unowned self] in selected.append($0) },
             onSwitched: { [unowned self] in switched.append($0) })
         init(_ devices: [MicDevice], defaultID: UInt32) {
@@ -597,11 +994,20 @@ final class AutoMicSwitchEngineTests: XCTestCase {
         func hear(_ x: [Float], until stop: () -> Bool = { false }) -> Int {
             var o = 0
             while o < x.count, !stop() {
+                now += 0.04
                 mover.ingest(Array(x[o..<min(x.count, o + 640)]))
                 mover.waitUntilIdleForTesting()
                 o += 640
             }
             return min(o, x.count)
+        }
+        /// Time passes and no audio arrives.
+        func wait(_ seconds: Double) {
+            for _ in 0..<Int((seconds * 10).rounded()) {
+                now += 0.1
+                mover.poll()
+                mover.waitUntilIdleForTesting()
+            }
         }
     }
 
@@ -618,10 +1024,13 @@ final class AutoMicSwitchEngineTests: XCTestCase {
         // The voice is silent in the last 0.3 s of every 2 s, plus the gap in the syllable around it.
         let clean = Synth.speech(seconds: 60, db: -27)
         XCTAssertLessThan(Synth.rms(Array(clean[max(0, at - 640)..<at])), Synth.amplitude(-45))
-        XCTAssertEqual(rig.switched, [], "nothing is marked until the microphone has opened")
         rig.mover.microphoneOpened(studio.id)
         rig.mover.waitUntilIdleForTesting()
+        XCTAssertEqual(rig.switched, [], "nothing is marked until the new microphone has been heard")
+        _ = rig.hear(noisyTalk(seconds: 1))
         XCTAssertEqual(rig.switched, [studio])
+        rig.wait(4)
+        XCTAssertEqual(rig.selected, [studio.id])
     }
 
     func testPickingAnInputInSystemSettingsStopsIt() {
@@ -639,6 +1048,141 @@ final class AutoMicSwitchEngineTests: XCTestCase {
         _ = rig.hear(noisyTalk(seconds: 60))
         XCTAssertEqual(rig.selected, [studio.id, nil])
         XCTAssertEqual(rig.switched, [])
+    }
+
+    private func movedRig() -> Rig {
+        let rig = Rig([mac, studio], defaultID: mac.id)
+        _ = rig.hear(noisyTalk(seconds: 60)) { !rig.selected.isEmpty }
+        XCTAssertEqual(rig.selected, [studio.id])
+        return rig
+    }
+
+    /// It opens, and then no buffer ever comes. Nothing may wait for audio here.
+    func testAMicrophoneThatOpensAndDeliversNothingIsGivenUpByTheClock() {
+        let rig = movedRig()
+        rig.mover.microphoneOpened(studio.id)
+        rig.wait(4.5)
+        XCTAssertEqual(rig.selected, [studio.id], "it gets five seconds")
+        rig.wait(1)
+        XCTAssertEqual(rig.selected, [studio.id, nil])
+        XCTAssertEqual(rig.switched, [], "it never took over, so there is no mark")
+        rig.mover.microphoneOpened(mac.id)
+        _ = rig.hear(noisyTalk(seconds: 60))
+        XCTAssertEqual(rig.selected, [studio.id, nil], "and it is not tried again")
+    }
+
+    func testAMicrophoneThatNeverOpensIsGivenUpByTheClock() {
+        let rig = movedRig()
+        rig.wait(5.5)
+        XCTAssertEqual(rig.selected, [studio.id, nil])
+    }
+
+    func testAMicrophoneThatDeliversOnlyZerosIsGivenUp() {
+        let rig = movedRig()
+        rig.mover.microphoneOpened(studio.id)
+        _ = rig.hear([Float](repeating: 0, count: 16_000 * 7))
+        XCTAssertEqual(rig.selected, [studio.id, nil])
+        XCTAssertEqual(rig.switched, [])
+    }
+
+    func testAMicrophoneThatDiesLaterIsGivenUp() {
+        let rig = movedRig()
+        rig.mover.microphoneOpened(studio.id)
+        _ = rig.hear(noisyTalk(seconds: 2))
+        XCTAssertEqual(rig.switched, [studio])
+        rig.wait(9)
+        XCTAssertEqual(rig.selected, [studio.id, nil])
+    }
+
+    /// The Mac's own input was the poor one, so a failed second move does not go back to that.
+    func testAFailedMoveGoesBackToTheMicrophoneThatWorked() throws {
+        let desk = MicDevice(id: 6, label: "Desk Mic", kind: .wired, sampleRate: 48_000)
+        let rig = Rig([mac, studio, desk], defaultID: mac.id)
+        _ = rig.hear(noisyTalk(seconds: 60)) { !rig.selected.isEmpty }
+        let first = try XCTUnwrap(rig.selected.first ?? nil)
+        rig.mover.microphoneOpened(first)
+        _ = rig.hear(noisyTalk(seconds: 150)) { rig.selected.count > 1 }
+        let second = try XCTUnwrap(rig.selected.last ?? nil)
+        XCTAssertEqual(Set([first, second]), [studio.id, desk.id])
+        rig.mover.microphoneOpened(second)
+        rig.wait(6)
+        XCTAssertEqual(rig.selected, [first, second, first])
+        XCTAssertEqual(rig.switched.map(\.id), [first])
+    }
+
+    func testDevicesAreWatchedWhileNoAudioArrives() {
+        let rig = movedRig()
+        rig.mover.microphoneOpened(studio.id)
+        rig.wait(0.2)
+        rig.devices = [mac]
+        rig.wait(3.2)
+        XCTAssertEqual(rig.selected, [studio.id, nil], "unplugged")
+    }
+
+    func testAPauseSaysNothingAboutTheMicrophone() {
+        let rig = movedRig()
+        rig.mover.microphoneOpened(studio.id)
+        rig.wait(2)
+        rig.mover.setPaused(true)
+        rig.wait(120)
+        rig.mover.setPaused(false)
+        rig.wait(2)
+        XCTAssertEqual(rig.selected, [studio.id])
+        _ = rig.hear(noisyTalk(seconds: 1))
+        XCTAssertEqual(rig.switched, [studio])
+    }
+
+    /// Yap's real timer, and a real capture whose audio engine is played by the test.
+    func testTheTimerRunsByItselfAndTheCaptureStopsRetryingTheBrokenMicrophone() {
+        for opensButIsSilent in [true, false] {
+            let lock = NSLock()
+            var opened: [UInt32?] = []
+            var delivers = false
+            let mac = mac, studio = studio
+            let capture = MeetingMicCapture(
+                ringBuffer: SPSCFloatRingBuffer(), retryDelaysSeconds: [0.01, 0.01],
+                openForTesting: { id in
+                    lock.lock(); defer { lock.unlock() }
+                    opened.append(id)
+                    delivers = id != studio.id
+                    if id == studio.id, !opensButIsSilent { throw Recorder.RecorderError.noInputDevice }
+                    return id ?? mac.id
+                })
+            let mover = MeetingAutoMic(
+                readDevices: { ([mac, studio], mac.id) }, pollSeconds: 0.02, bindTimeoutSeconds: 0.3,
+                selectMic: { [weak capture] in capture?.setPreferredInputDevice($0) }, onSwitched: { _ in XCTFail() })
+            mover.follow(capture)
+            XCTAssertNoThrow(try capture.start())
+            func state() -> (opened: [UInt32?], delivers: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                return (opened, delivers)
+            }
+            let talk = noisyTalk(seconds: 60)
+            var o = 0
+            while o < talk.count, !state().opened.contains(studio.id) {
+                if state().delivers { mover.ingest(Array(talk[o..<min(talk.count, o + 1_600)])) }
+                mover.waitUntilIdleForTesting()
+                capture.waitUntilIdleForTesting()
+                o += 1_600
+            }
+            XCTAssertTrue(state().opened.contains(studio.id))
+            // From here on not one sample arrives.
+            let deadline = Date().addingTimeInterval(30)
+            while state().opened.last != .some(nil), Date() < deadline { usleep(10_000) }
+            XCTAssertEqual(state().opened.last, .some(nil), "back on the Mac's own input")
+            capture.stop()
+        }
+    }
+
+    func testTheRecorderListensForAMicrophoneThatCannotBeOpened() {
+        let recorder = MeetingRecorder()
+        recorder.isAutoMicSwitchEnabled = true
+        let capture = MeetingMicCapture(ringBuffer: SPSCFloatRingBuffer())
+        let mover = recorder.connect(capture)
+        XCTAssertNotNil(mover)
+        XCTAssertNotNil(capture.onRecoveryFailed)
+        XCTAssertNotNil(capture.onDeviceOpened)
+        XCTAssertNotNil(capture.onRecovered)
     }
 
     func testTheStartOfAWordEndsASilenceAtOnce() {

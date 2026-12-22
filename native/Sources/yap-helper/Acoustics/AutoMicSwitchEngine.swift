@@ -47,7 +47,7 @@ struct VoiceLevelAnalyzer {
     }
 
     mutating func process(_ samples: UnsafePointer<Float>, count: Int, sampleRate: Double) {
-        guard count > 0, sampleRate.isFinite, sampleRate >= 4_000 else { return }
+        guard count > 0, SafeSampleIndex.isUsable(sampleRate: sampleRate) else { return }
         let frame = max(1, Int(sampleRate * Self.frameSeconds))
         var offset = 0
         // In steps no longer than a frame, so a large buffer is measured as finely as a small one.
@@ -182,7 +182,7 @@ struct MicSwitchMark: Codable, Equatable, Identifiable, Sendable {
     var atSessionSeconds: Double
     var microphone: String
 
-    var id: String { "mic-\(Int((atSessionSeconds * 1000).rounded()))" }
+    var id: String { "mic-\(SafeSampleIndex.clamp((atSessionSeconds * 1000).rounded(), limit: .max))" }
 }
 
 // MARK: - The decision
@@ -310,6 +310,10 @@ struct AutoMicSwitchEngine {
 
 /// Runs the engine for one meeting recording. Audio arrives from the recorder's writer queue, never
 /// from an audio callback; everything here happens on its own queue.
+///
+/// How well a microphone hears is measured in audio. Whether one is working at all is measured by
+/// the clock on the wall, from a timer: a microphone that delivers nothing brings no audio to
+/// count, and it is exactly the one that has to be given up.
 final class MeetingAutoMic: @unchecked Sendable {
     private let queue = DispatchQueue(label: "yap.meeting.auto-mic", qos: .utility)
     private var engine = AutoMicSwitchEngine()
@@ -318,40 +322,95 @@ final class MeetingAutoMic: @unchecked Sendable {
     /// Points the recording at a microphone; nil follows the Mac's input setting.
     private let selectMic: (UInt32?) -> Void
     private let onSwitched: (MicDevice) -> Void
+    private let uptime: () -> TimeInterval
+    private var timer: DispatchSourceTimer?
 
+    /// Seconds of audio heard. Stands still while the meeting is paused.
     private var clock: Double = 0
-    private var nextDeviceCheck: Double = 0
     private var nextEvaluation: Double = 0
+    /// `uptime` from here on.
+    private var nextDeviceCheck: TimeInterval = 0
+    private var lastAudioAt: TimeInterval
+    private var pausedAt: TimeInterval?
+
+    private struct Request {
+        var device: MicDevice
+        /// Yap's own choice before this one, nil when it followed the Mac's.
+        var previous: MicDevice?
+        var at: TimeInterval
+        /// The recording says it is open. It has moved only once sound has come from it.
+        var isOpen = false
+        var heardSamples = 0
+    }
+
     private var knownIDs: Set<UInt32> = []
     private var defaultID: UInt32?
-    private var pinnedID: UInt32?
-    private var requested: (device: MicDevice, at: Double)?
-    /// A move failed: go back to the Mac's own choice at the next pause, not in the middle of a word.
+    private var pinned: MicDevice?
+    private var requested: Request?
+    /// A move failed: go back to the microphone before it at the next pause, not in the middle of a
+    /// word.
     private var releaseInPause = false
 
     static let deviceCheckSeconds = 3.0
-    private static let bindTimeoutSeconds = 5.0
+    /// A microphone that has worked gets longer: the recording first tries to reopen it itself.
+    private static let stallSeconds = 8.0
+    /// Sound from a new microphone before it counts as working. The first few batches after it opens
+    /// can still be what was left over from the old one.
+    private static let confirmSamples = 3_200
 
+    private let bindTimeoutSeconds: Double
+
+    /// `pollSeconds: nil` leaves the clock to the caller (`poll`).
     init(
         readDevices: @escaping () -> (devices: [MicDevice], defaultID: UInt32?) = MeetingAutoMic.systemDevices,
+        pollSeconds: Double? = 1,
+        bindTimeoutSeconds: Double = 5,
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         selectMic: @escaping (UInt32?) -> Void,
         onSwitched: @escaping (MicDevice) -> Void
     ) {
         self.readDevices = readDevices
+        self.uptime = uptime
+        self.bindTimeoutSeconds = bindTimeoutSeconds
         self.selectMic = selectMic
         self.onSwitched = onSwitched
+        lastAudioAt = uptime()
+        if let pollSeconds {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(
+                deadline: .now() + pollSeconds, repeating: pollSeconds,
+                leeway: .milliseconds(Int(min(250, pollSeconds * 250))))
+            timer.setEventHandler { [weak self] in self?.checkTime() }
+            self.timer = timer
+            timer.resume()
+        }
     }
 
-    /// Microphone audio, 16 kHz mono, in order.
-    func ingest(_ samples16k: [Float]) {
+    deinit { timer?.cancel() }
+
+    /// Microphone audio, 16 kHz mono, in order. With `mayMove` off nothing new is decided, but the
+    /// microphone in use is still known to be alive.
+    func ingest(_ samples16k: [Float], mayMove: Bool = true) {
         guard !samples16k.isEmpty else { return }
         queue.async { [self] in
+            lastAudioAt = uptime()
+            confirmMove(with: samples16k)
             samples16k.withUnsafeBufferPointer {
                 heard.process($0.baseAddress!, count: $0.count, sampleRate: 16_000)
             }
             clock += Double(samples16k.count) / 16_000
-            step()
+            checkTime()
+            if requested == nil, releaseInPause, heard.silenceSeconds >= engine.config.silenceGapSeconds { release() }
+            if mayMove { step() }
         }
+    }
+
+    /// Takes `capture`'s reports of what it could and could not open.
+    func follow(_ capture: MeetingMicCapture) {
+        capture.onDeviceOpened = { [weak self] id in self?.microphoneOpened(id) }
+        // Already logged. The capture's own watchdog keeps trying; this makes sure it is not for
+        // ever the microphone that does not work.
+        capture.onRecoveryFailed = { [weak self] _ in self?.captureFailed() }
     }
 
     /// The recording has opened a microphone, whoever asked for it.
@@ -359,51 +418,113 @@ final class MeetingAutoMic: @unchecked Sendable {
         queue.async { [self] in
             heard.microphoneChanged()
             guard let request = requested else { return }
-            requested = nil
             if request.device.id == id {
-                engine.noteSwitched(to: id, now: clock)
-                Log.info("meeting: moved to a better microphone (\(request.device.kind.rawValue))")
-                onSwitched(request.device)
+                requested?.isOpen = true
+                requested?.heardSamples = 0
             } else {
                 giveUp(on: request.device)
             }
         }
     }
 
+    /// The recording tried and tried and could not open a microphone. Yap's own choice is dropped,
+    /// so that the next try is for the Mac's.
+    func captureFailed() {
+        queue.async { [self] in
+            guard let device = requested?.device ?? pinned else { return }
+            abandon(device)
+        }
+    }
+
+    /// No audio arrives while the meeting is paused, and that says nothing about the microphone.
+    func setPaused(_ paused: Bool) {
+        queue.async { [self] in
+            let now = uptime()
+            if paused {
+                pausedAt = pausedAt ?? now
+            } else if let since = pausedAt {
+                pausedAt = nil
+                lastAudioAt = now
+                requested?.at += max(0, now - since)
+            }
+        }
+    }
+
+    /// What the timer does, for callers that keep their own time.
+    func poll() { queue.async { [self] in checkTime() } }
+
     func waitUntilIdleForTesting() { queue.sync {} }
 
-    private func step() {
-        if clock >= nextDeviceCheck {
-            nextDeviceCheck = clock + Self.deviceCheckSeconds
+    /// Everything that must happen whether or not any audio arrives.
+    private func checkTime() {
+        let now = uptime()
+        guard pausedAt == nil else { return }
+        if now >= nextDeviceCheck {
+            nextDeviceCheck = now + Self.deviceCheckSeconds
             checkDevices()
         }
+        let silentFor = now - lastAudioAt
         if let request = requested {
-            if clock - request.at >= Self.bindTimeoutSeconds {
-                requested = nil
+            guard now - request.at >= bindTimeoutSeconds else { return }
+            if silentFor >= 1 {
+                abandon(request.device)
+            } else {
+                // Still hearing something, so somebody may be in the middle of a word.
                 giveUp(on: request.device)
             }
-            return
+        } else if let pinned, silentFor >= Self.stallSeconds {
+            abandon(pinned)
+        } else if releaseInPause, silentFor >= 1 {
+            release()
         }
-        if releaseInPause, heard.silenceSeconds >= engine.config.silenceGapSeconds {
-            releaseInPause = false
-            selectMic(nil)
-        }
+    }
+
+    /// Decides from what has been heard.
+    private func step() {
+        guard requested == nil else { return }
         if clock >= nextEvaluation {
             nextEvaluation = clock + 0.5
             let active = engine.devices.first { $0.id == engine.activeID }
             engine.evaluate(quality: MicQuality(heard, isNarrowband: active?.isNarrowband ?? false), now: clock)
         }
         if !releaseInPause, let target = engine.takeSwitch(silenceSeconds: heard.silenceSeconds) {
-            requested = (target, clock)
-            pinnedID = target.id
+            requested = Request(device: target, previous: pinned, at: uptime())
+            pinned = target
             selectMic(target.id)
         }
     }
 
+    private func confirmMove(with samples: [Float]) {
+        guard var request = requested, request.isOpen else { return }
+        // Exact zeros are what a dead or muted input delivers. A live one always has some noise.
+        request.heardSamples += samples.reduce(0) { $1 != 0 && $1.isFinite ? $0 + 1 : $0 }
+        requested = request
+        guard request.heardSamples >= Self.confirmSamples else { return }
+        requested = nil
+        engine.noteSwitched(to: request.device.id, now: clock)
+        Log.info("meeting: moved to a better microphone (\(request.device.kind.rawValue))")
+        onSwitched(request.device)
+    }
+
     private func giveUp(on device: MicDevice) {
         engine.noteSwitchFailed(device.id)
-        pinnedID = nil
+        pinned = requested?.previous
+        requested = nil
         releaseInPause = true
+        nextDeviceCheck = 0
+    }
+
+    /// Gives a microphone up that is delivering nothing: there is no word to cut off, so at once.
+    private func abandon(_ device: MicDevice) {
+        giveUp(on: device)
+        Log.info("meeting: a microphone delivered no sound (\(device.kind.rawValue)); going back")
+        release()
+    }
+
+    private func release() {
+        releaseInPause = false
+        lastAudioAt = uptime()
+        selectMic(pinned?.id)
     }
 
     private func checkDevices() {
@@ -411,9 +532,10 @@ final class MeetingAutoMic: @unchecked Sendable {
         let ids = Set(now.devices.map(\.id))
         let previous = defaultID
         defaultID = now.defaultID
-        if let pin = pinnedID, !ids.contains(pin) {
-            pinnedID = nil
-            selectMic(nil)
+        if let pin = pinned, !ids.contains(pin.id) {
+            pinned = requested?.previous.flatMap { ids.contains($0.id) ? $0 : nil }
+            requested = nil
+            release()
         }
         // The Mac's input changed between two microphones that were both already there: a person did
         // that. A change to one that has just been plugged in, or away from one that has gone, is
@@ -421,13 +543,13 @@ final class MeetingAutoMic: @unchecked Sendable {
         if let previous, let current = now.defaultID, previous != current,
            knownIDs.contains(current), ids.contains(previous)
         {
-            pinnedID = nil
+            pinned = nil
             requested = nil
-            selectMic(nil)
+            release()
             engine.updateDevices(now.devices, activeID: current)
             engine.noteManualSelection(current)
         } else {
-            engine.updateDevices(now.devices, activeID: pinnedID ?? now.defaultID)
+            engine.updateDevices(now.devices, activeID: pinned?.id ?? now.defaultID)
         }
         knownIDs = ids
     }

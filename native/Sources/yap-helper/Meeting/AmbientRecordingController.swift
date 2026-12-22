@@ -223,6 +223,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastHALCallbackCount: UInt64 = 0
     private var halStallTicks: Int = 0
 
+    private var micOpenedUptime: TimeInterval = 0
     private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.load(.ambient))
     private let gateSys = TwoStageSpeechGate()
     private var sileroManager: VadManager?
@@ -231,7 +232,9 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     private var config = Config()
     private var isEnabled = false
-    private var privacyMuted = false
+    private var privacyMuted = false {
+        didSet { VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted) }
+    }
     /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
     private var liftedPrivacyMute: LiftedPrivacyMute?
     private struct LiftedPrivacyMute {
@@ -666,6 +669,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         workQueue.async { [self] in
             let wasEnabled = isEnabled
             config = newConfig
+            VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted)
             isEnabled = newConfig.ambientEnabled && !newConfig.paused
             if !newConfig.ambientAgentContext || !isEnabled {
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
@@ -1878,6 +1882,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     private func startMicCaptureLocked(deviceID: AudioDeviceID?) {
+        micOpenedUptime = ProcessInfo.processInfo.systemUptime
         // Prefer lightweight direct AUHAL capture (4096-frame IO buffer + zero-alloc SIMD raw pre-gate
         // -> ~11.7 hw wakeups/s and zero worker wakeups in a quiet room!).
         let hal = AmbientHALCapture(preferredInputDeviceID: deviceID, desiredBufferFrames: 4096)
@@ -1912,7 +1917,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         onAssistantReset?()
-        if let voice = gateMic.voice { PersonalVoiceFloorStore.save(voice, .ambient) }
+        if let voice = gateMic.voice { gateMic.voice = PersonalVoiceFloorStore.settle(voice, .ambient, heardSince: micOpenedUptime) }
         drainTimer?.cancel()
         drainTimer = nil
         housekeepingTimer?.cancel()
@@ -3547,7 +3552,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
         if plan.extractOpenLoops {
-            let updatedLoops = AmbientOpenLoopStore.ingest(document: doc, youAliases: selfAliases, in: storage.loopsURL)
+            let updatedLoops = AmbientOpenLoopStore.ingestCommitments(
+                from: doc, youAliases: selfAliases, in: storage.loopsURL)
             let loopsCb = onOpenLoopsUpdated
             let docCb = onOpenLoopsDocumentIngested
             DispatchQueue.main.async {

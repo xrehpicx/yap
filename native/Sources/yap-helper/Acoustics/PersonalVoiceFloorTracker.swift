@@ -18,6 +18,28 @@ struct PersonalVoiceFloorTracker: Codable, Equatable, Sendable {
     /// Seconds of speech learned from, capped: it only decides how fast to move.
     private(set) var learnedSeconds: Float = 0
 
+    static let maxLearnedSeconds: Float = 600
+    /// What a saved level may be. Anything else was not written by `observe`.
+    static let storedRange: ClosedRange<Float> = -90 ... 0
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey { case quietDB, typicalDB, learnedSeconds }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        quietDB = try c.decode(Float.self, forKey: .quietDB)
+        typicalDB = try c.decode(Float.self, forKey: .typicalDB)
+        learnedSeconds = try c.decode(Float.self, forKey: .learnedSeconds)
+        // Comparisons with NaN are false, so it fails here too.
+        guard Self.storedRange.contains(quietDB), Self.storedRange.contains(typicalDB), quietDB <= typicalDB,
+              (0...Self.maxLearnedSeconds).contains(learnedSeconds)
+        else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath, debugDescription: "voice level out of range"))
+        }
+    }
+
     /// The quiet end of this person's speech, always within `floorRange`.
     var floorDB: Float { min(Self.floorRange.upperBound, max(Self.floorRange.lowerBound, quietDB)) }
 
@@ -31,7 +53,7 @@ struct PersonalVoiceFloorTracker: Codable, Equatable, Sendable {
         typicalDB += db > typicalDB ? step * 0.5 : -step * 0.5
         quietDB = min(-10, max(-52, quietDB))
         typicalDB = min(-6, max(quietDB, typicalDB))
-        learnedSeconds = min(600, learnedSeconds + min(seconds, 0.1))
+        learnedSeconds = min(Self.maxLearnedSeconds, learnedSeconds + min(seconds, 0.1))
     }
 
     /// The level above which sound counts as this person talking. Never above `standard` (the
@@ -77,30 +99,76 @@ struct RoomLevelTracker: Equatable, Sendable {
     }
 }
 
+/// Whether what Yap learns about a voice may be written down right now.
+///
+/// How loudly somebody talks is a fact about them, so it is kept to the same rules as what they
+/// say. Until both answers are known the answer is no.
+final class VoiceLearningPolicy: @unchecked Sendable {
+    static let shared = VoiceLearningPolicy()
+
+    private let lock = NSLock()
+    private var isMuted: Bool?
+    private var isVaultOn: Bool?
+    private var openSince: TimeInterval?
+
+    /// Ambient's Privacy Mute, which is this Mac's Privacy Lock.
+    func setPrivacyMuted(_ muted: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock(); defer { lock.unlock() }
+        isMuted = muted
+        update(now)
+    }
+
+    func setVaultOn(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock(); defer { lock.unlock() }
+        isVaultOn = on
+        update(now)
+    }
+
+    private func update(_ now: TimeInterval) {
+        openSince = isMuted == false && isVaultOn == false ? openSince ?? now : nil
+    }
+
+    /// Whether what was heard from `start` (system uptime) until now may be kept: no lock is on, and
+    /// none was at any point in between.
+    func mayPersist(heardSince start: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return openSince.map { $0 <= start } ?? false
+    }
+}
+
 /// Remembers the learned levels between launches: a handful of decibel figures, no audio.
 /// Kept apart per use, because a desk mic and a room do not hear the same person equally loudly.
 enum PersonalVoiceFloorStore {
     enum Use: String { case dictation, meeting, ambient }
+
+    /// Three numbers and their names. Anything longer is not ours and is not parsed.
+    static let maxStoredBytes = 256
 
     static func load(
         _ use: Use, from defaults: UserDefaults = .standard,
         underTest: Bool = TestDataGuard.isRunningUnderXCTest
     ) -> PersonalVoiceFloorTracker {
         guard !(underTest && defaults === UserDefaults.standard),
-              let data = defaults.data(forKey: key(use)),
-              let saved = try? JSONDecoder().decode(PersonalVoiceFloorTracker.self, from: data),
-              saved.quietDB.isFinite, saved.typicalDB.isFinite, saved.learnedSeconds.isFinite
+              let data = defaults.data(forKey: key(use)), data.count <= maxStoredBytes,
+              let saved = try? JSONDecoder().decode(PersonalVoiceFloorTracker.self, from: data)
         else { return PersonalVoiceFloorTracker() }
         return saved
     }
 
-    static func save(
-        _ tracker: PersonalVoiceFloorTracker, _ use: Use, to defaults: UserDefaults = .standard,
+    /// Ends a stretch of listening and returns the levels to go on with: `learned` when it may be
+    /// kept, or else what was remembered before, so nothing heard under a lock is written later.
+    static func settle(
+        _ learned: PersonalVoiceFloorTracker, _ use: Use, heardSince start: TimeInterval,
+        to defaults: UserDefaults = .standard, policy: VoiceLearningPolicy = .shared,
         underTest: Bool = TestDataGuard.isRunningUnderXCTest
-    ) {
-        guard !(underTest && defaults === UserDefaults.standard), tracker.learnedSeconds > 2,
-              let data = try? JSONEncoder().encode(tracker) else { return }
-        defaults.set(data, forKey: key(use))
+    ) -> PersonalVoiceFloorTracker {
+        guard policy.mayPersist(heardSince: start) else { return load(use, from: defaults, underTest: underTest) }
+        if !(underTest && defaults === UserDefaults.standard), learned.learnedSeconds > 2,
+           let data = try? JSONEncoder().encode(learned)
+        {
+            defaults.set(data, forKey: key(use))
+        }
+        return learned
     }
 
     private static func key(_ use: Use) -> String { "yap.acoustics.voiceFloor.\(use.rawValue)" }

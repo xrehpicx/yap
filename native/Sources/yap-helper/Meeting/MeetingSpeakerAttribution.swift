@@ -11,7 +11,18 @@ struct SpeakerProbabilityMatrix: Sendable {
     let probabilities: [Float]
 
     var numSpeakers: Int { speakerIDs.count }
-    var numFrames: Int { numSpeakers > 0 ? probabilities.count / numSpeakers : 0 }
+    /// Whole frames only, and none when the frame length cannot place them in time.
+    var numFrames: Int {
+        guard numSpeakers > 0, frameDurationSeconds.isFinite, frameDurationSeconds > 0 else { return 0 }
+        return probabilities.count / numSpeakers
+    }
+
+    /// The frames `[startSeconds, endSeconds]` touches, whatever those are. Call only with frames.
+    private func frames(from startSeconds: Double, to endSeconds: Double) -> ClosedRange<Int> {
+        let last = numFrames - 1
+        let lo = SafeSampleIndex.clamp(floor(startSeconds / frameDurationSeconds), limit: last)
+        return lo...max(lo, SafeSampleIndex.clamp(ceil(endSeconds / frameDurationSeconds), limit: last))
+    }
 
     /// Converts hard speaker segments (e.g. from `OfflineDiarizerManager`) into a smooth probability
     /// matrix with soft linear edge ramps so Viterbi attribution still sees boundary uncertainty.
@@ -20,6 +31,10 @@ struct SpeakerProbabilityMatrix: Sendable {
         frameDurationSeconds: Double = 0.01,
         edgeRampSeconds: Double = 0.04
     ) -> SpeakerProbabilityMatrix {
+        // A time that is not a number, or is past any recording, would size the matrix.
+        let maxSeconds = 7.0 * 86_400
+        let segments = segments.filter { $0.start.isFinite && $0.end.isFinite && $0.end > 0 && $0.start < maxSeconds }
+            .map { (speakerId: $0.speakerId, start: max(0, $0.start), end: min($0.end, maxSeconds)) }
         var ids: [String] = []
         var idToIdx: [String: Int] = [:]
         var maxEnd = 0.0
@@ -30,7 +45,7 @@ struct SpeakerProbabilityMatrix: Sendable {
             }
             maxEnd = max(maxEnd, seg.end)
         }
-        guard !ids.isEmpty, maxEnd > 0 else {
+        guard !ids.isEmpty, maxEnd > 0, frameDurationSeconds.isFinite, frameDurationSeconds > 0 else {
             return SpeakerProbabilityMatrix(speakerIDs: [], frameDurationSeconds: frameDurationSeconds, probabilities: [])
         }
         let numFrames = Int(ceil(maxEnd / frameDurationSeconds)) + 2
@@ -66,11 +81,10 @@ struct SpeakerProbabilityMatrix: Sendable {
     func meanProbabilities(start startSeconds: Double, end endSeconds: Double) -> [Float] {
         let S = numSpeakers
         guard S > 0, numFrames > 0 else { return [] }
-        let lo = max(0, min(numFrames - 1, Int(floor(startSeconds / frameDurationSeconds))))
-        let hi = max(lo, min(numFrames - 1, Int(ceil(endSeconds / frameDurationSeconds))))
+        let range = frames(from: startSeconds, to: endSeconds)
         var sums = [Float](repeating: 0, count: S)
-        let count = Float(hi - lo + 1)
-        for f in lo...hi {
+        let count = Float(range.count)
+        for f in range {
             let base = f * S
             for s in 0..<S {
                 sums[s] += probabilities[base + s]
@@ -84,10 +98,9 @@ struct SpeakerProbabilityMatrix: Sendable {
     func peakProbabilities(start startSeconds: Double, end endSeconds: Double) -> [Float] {
         let S = numSpeakers
         guard S > 0, numFrames > 0 else { return [] }
-        let lo = max(0, min(numFrames - 1, Int(floor(startSeconds / frameDurationSeconds))))
-        let hi = max(lo, min(numFrames - 1, Int(ceil(endSeconds / frameDurationSeconds))))
+        let range = frames(from: startSeconds, to: endSeconds)
         var peaks = [Float](repeating: 0, count: S)
-        for f in lo...hi {
+        for f in range {
             let base = f * S
             for s in 0..<S {
                 let p = probabilities[base + s]

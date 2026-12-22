@@ -160,9 +160,7 @@ enum AmbientSpeakerCleanup {
                 for w in doc.segments[i].words.indices { doc.segments[i].words[w].speakerId = keep }
             }
             for i in doc.segments.indices {
-                for w in doc.segments[i].words.indices {
-                    doc.segments[i].words[w].relabelOverlap { $0 == drop ? keep : $0 }
-                }
+                doc.segments[i].relabelOverlap { $0 == drop ? keep : $0 }
             }
             doc.speakers.remove(at: dropIdx)
             if let r = doc.speakerRenames.removeValue(forKey: drop), doc.speakerRenames[keep] == nil {

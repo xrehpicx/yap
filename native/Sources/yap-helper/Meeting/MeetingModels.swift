@@ -1957,9 +1957,7 @@ enum MeetingStore {
                 doc.segments[i].speakerLabel = clean
             }
             for i in doc.segments.indices {
-                for w in doc.segments[i].words.indices {
-                    doc.segments[i].words[w].relabelOverlap { $0 == speakerId ? targetId : $0 }
-                }
+                doc.segments[i].relabelOverlap { $0 == speakerId ? targetId : $0 }
             }
         } else {
             doc.speakerRenames[speakerId] = clean
