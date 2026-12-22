@@ -418,18 +418,148 @@ final class YapFableFB2Tests: XCTestCase {
         gate.begin(.effect, at: 990, expectedDuration: 1)
         let token = try XCTUnwrap(gate.begin(.speech, at: 1_000, expectedDuration: 20))
         gate.observe(1_005)
-        gate.observe(3)
+        // It counts on the new clock at once, and on that one alone when it is sure.
+        for time in [3.0, 5, 8] {
+            gate.observe(time)
+            XCTAssertTrue(gate.isAudible(at: 17.9))
+            XCTAssertFalse(gate.isAudible(at: 18.4))
+            XCTAssertEqual(gate.isAudible(at: 1_002), time < 8)
+        }
         XCTAssertEqual(gate.windowCount, 1)
-        XCTAssertTrue(gate.isAudible(at: 17.9))
-        XCTAssertFalse(gate.isAudible(at: 18.4))
-        gate.end(token, at: 6)
-        XCTAssertFalse(gate.isAudible(at: 7))
+        gate.end(token, at: 9)
+        XCTAssertFalse(gate.isAudible(at: 10))
 
         // It had just ended: the room still rings.
-        gate.observe(6.1)
-        gate.observe(0)
-        XCTAssertTrue(gate.isAudible(at: 0.1))
-        XCTAssertFalse(gate.isAudible(at: 0.4))
+        gate.observe(9.1)
+        for time in [0.0, 5] {
+            gate.observe(time)
+            XCTAssertTrue(gate.isAudible(at: 0.1))
+            XCTAssertFalse(gate.isAudible(at: 0.4))
+        }
+    }
+
+    func testAnEndThatIsToldLateOnlyEndsItsOwnSound() throws {
+        var gate = YapOwnVoiceGate()
+        let first = try XCTUnwrap(gate.begin(.effect, at: 0, expectedDuration: 1))
+        gate.begin(.speech, at: 0.2, expectedDuration: 5)
+        gate.observe(4)
+        gate.end(first, at: 0.8)
+        gate.observe(4.1)
+        XCTAssertTrue(gate.isAudible(at: 4.1))
+        XCTAssertEqual(gate.verdict(from: 0, to: 5.4), .own)
+        XCTAssertFalse(gate.isAudible(at: 5.5))
+
+        // It ends when it said it did, not when that was heard of, and never before it began.
+        for (told, end) in [(0.8, 0.8), (-3, 0)] {
+            var gate = YapOwnVoiceGate(tailSeconds: 0.2)
+            let token = try XCTUnwrap(gate.begin(.playback, at: 0, expectedDuration: 10))
+            gate.observe(4)
+            gate.end(token, at: told)
+            XCTAssertTrue(gate.isAudible(at: end + 0.1))
+            XCTAssertFalse(gate.isAudible(at: end + 0.3))
+        }
+    }
+
+    func testARenewalThatIsToldLateOnlyRenewsItsOwnSound() throws {
+        var gate = YapOwnVoiceGate(tailSeconds: 0.2)
+        let music = try XCTUnwrap(gate.begin(.playback, at: 0, expectedDuration: 2))
+        gate.begin(.speech, at: 0.2, expectedDuration: 5)
+        gate.observe(4)
+        gate.renew(music, at: 1, expectedDuration: 6)
+        gate.observe(4.1)
+        XCTAssertEqual(gate.verdict(from: 0, to: 7.1), .own)
+        XCTAssertFalse(gate.isAudible(at: 7.3))
+        // It has said something newer since, and that stands.
+        gate.renew(music, at: 5, expectedDuration: 10)
+        let renewed = gate
+        gate.renew(music, at: 3, expectedDuration: 1)
+        XCTAssertEqual(gate, renewed)
+        // The speech was left alone by all of it.
+        gate.end(music, at: 1)
+        XCTAssertEqual(gate.verdict(from: 0, to: 5.3), .own)
+        XCTAssertFalse(gate.isAudible(at: 5.5))
+    }
+
+    func testOneTimeThatComesLateChangesNothing() {
+        var gate = YapOwnVoiceGate()
+        gate.begin(.speech, at: 0.2, expectedDuration: 5)
+        gate.observe(4)
+        var undisturbed = gate
+        for (late, next) in [(0.8, 4.1), (3.4, 4.2), (-900, 4.3)] {
+            gate.observe(late)
+            XCTAssertTrue(gate.isAudible(at: next))
+            gate.observe(next)
+            undisturbed.observe(next)
+            XCTAssertEqual(gate, undisturbed)
+        }
+        // A beginning that is told late is put where it belongs.
+        gate.begin(.effect, at: -2, expectedDuration: 0.1)
+        XCTAssertTrue(gate.isAudible(at: 4.4))
+        gate.observe(4.4)
+        XCTAssertTrue(gate.isAudible(at: -1.9))
+        XCTAssertFalse(gate.isAudible(at: -1))
+        XCTAssertTrue(gate.isAudible(at: 5.4))
+        XCTAssertFalse(gate.isAudible(at: 5.5))
+    }
+
+    func testWhatBeginsRightAfterTheClockStartedOverIsKept() throws {
+        var gate = YapOwnVoiceGate(tailSeconds: 0.2)
+        let old = try XCTUnwrap(gate.begin(.playback, at: 1_000, expectedDuration: 10))
+        gate.begin(.speech, at: 1_000, expectedDuration: 7)
+        gate.observe(1_005)
+        let new = try XCTUnwrap(gate.begin(.effect, at: 3, expectedDuration: 1))
+        gate.renew(new, at: 3.2, expectedDuration: 3)
+        gate.end(old, at: 3.3)
+        XCTAssertTrue(gate.isAudible(at: 3.3))
+        gate.observe(8)
+        // The speech had two seconds left, the new sound goes on until 6.2, the old one is gone.
+        XCTAssertEqual(gate.windowCount, 2)
+        XCTAssertEqual(gate.verdict(from: 3, to: 6.3), .own)
+        XCTAssertFalse(gate.isAudible(at: 6.5))
+        gate.end(new, at: 4)
+        XCTAssertTrue(gate.isAudible(at: 5.1))
+        XCTAssertFalse(gate.isAudible(at: 5.3))
+        XCTAssertFalse(gate.isAudible(at: 1_001))
+    }
+
+    func testSeveralLateTimesInARowCutNothingShort() throws {
+        var gate = YapOwnVoiceGate(tailSeconds: 0.2)
+        gate.begin(.speech, at: 0.2, expectedDuration: 20)
+        gate.observe(10)
+        for step in 0..<40 { gate.observe(1 + Double(step) / 10) }
+        XCTAssertTrue(gate.isAudible(at: 10.1))
+        gate.observe(10.1)
+        XCTAssertEqual(gate.verdict(from: 0.2, to: 20.3), .own)
+        XCTAssertFalse(gate.isAudible(at: 20.5))
+    }
+
+    func testAPlayerThatGoesOnOnANewClockIsHeardThere() throws {
+        var gate = YapOwnVoiceGate(tailSeconds: 0.2)
+        let token = try XCTUnwrap(gate.begin(.playback, at: 1_000, expectedDuration: 100))
+        gate.observe(1_050)
+        // Nobody but the player says a word.
+        gate.renew(token, at: 3, expectedDuration: 100)
+        XCTAssertTrue(gate.isAudible(at: 60))
+        gate.renew(token, at: 90, expectedDuration: 100)
+        XCTAssertTrue(gate.isAudible(at: 150))
+        gate.end(token, at: 160)
+        XCTAssertFalse(gate.isAudible(at: 161))
+        gate.observe(161)
+        gate.observe(166)
+        XCTAssertEqual(gate.verdict(from: 3, to: 160), .own)
+        XCTAssertFalse(gate.isAudible(at: 162))
+    }
+
+    func testAFullGateDoesNotJoinSoundsOfTwoClocks() {
+        for late in [1, 100, 400] {
+            var gate = YapOwnVoiceGate()
+            for index in 0..<200 { gate.begin(.playback, at: 1_000 + Double(index) / 1_000, expectedDuration: 50) }
+            for index in 0..<late { gate.begin(.playback, at: 3 + Double(index) / 1_000, expectedDuration: 5) }
+            XCTAssertLessThanOrEqual(gate.windowCount, YapOwnVoiceGate.capacity)
+            XCTAssertTrue(gate.isAudible(at: 4))
+            XCTAssertFalse(gate.isAudible(at: 500))
+            XCTAssertEqual(gate.verdict(from: 1_000, to: 1_050), .own)
+        }
     }
 
     func testTheGateNeverGrowsAndNeverClaimsASilence() {
@@ -478,19 +608,16 @@ final class YapFableFB2Tests: XCTestCase {
     }
 
     func testMakingRoomAfterBothRanOutKeepsWhatWasHeard() throws {
-        var gate = almostFullGate()
-        gate.begin(.playback, at: 0, expectedDuration: 100)
-        let second = try XCTUnwrap(gate.begin(.speech, at: 0.1, expectedDuration: 200))
-        gate.begin(.effect, at: 128, expectedDuration: 0.1)
-        XCTAssertTrue(gate.isAudible(at: 50))
-        gate.end(second, at: 128.2)
-        XCTAssertTrue(gate.isAudible(at: 50))
-        // Back to 1 from 128 is a clock that started over. Both had run out on the old one, so
-        // only the tick that still rings comes along.
-        gate.end(second, at: 1)
-        XCTAssertEqual(gate.windowCount, 1)
-        XCTAssertTrue(gate.isAudible(at: 1))
-        XCTAssertFalse(gate.isAudible(at: 50))
+        // However late it is told.
+        for told in [128.2, 1] {
+            var gate = almostFullGate()
+            gate.begin(.playback, at: 0, expectedDuration: 100)
+            let second = try XCTUnwrap(gate.begin(.speech, at: 0.1, expectedDuration: 200))
+            gate.begin(.effect, at: 128, expectedDuration: 0.1)
+            gate.end(second, at: told)
+            XCTAssertTrue(gate.isAudible(at: 50))
+            XCTAssertTrue(gate.isAudible(at: 128.1))
+        }
     }
 
     func testEndingOneOfTooManyNeverCutsAnotherShort() throws {
