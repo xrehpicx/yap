@@ -42,6 +42,9 @@ public enum YapVoiceprintMath {
         // In Double: the squares of large but finite Floats overflow a Float.
         let length = raw.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
         guard length > 1e-6 else { return .failure(.zero) }
+        // Already there, give or take what a Float rounds off: a voiceprint that is saved
+        // and read again stays the same to the last bit.
+        if abs(length - 1) <= 1e-7 { return .success(raw) }
         return .success(raw.map { Float(Double($0) / length) })
     }
 
@@ -49,21 +52,35 @@ public enum YapVoiceprintMath {
     /// either cannot be used.
     public static func cosine(_ a: [Float], _ b: [Float]) -> Float? {
         guard case .success(let first) = validated(a), case .success(let second) = validated(b) else { return nil }
-        return unitCosine(first, second)
+        return Float(similarity(first, second))
     }
 
-    /// The same for two that are known to be of unit length.
-    static func unitCosine(_ a: [Float], _ b: [Float]) -> Float {
-        var dot = 0.0
-        for index in 0..<min(a.count, b.count) { dot += Double(a[index]) * Double(b[index]) }
-        return Float(min(1, max(-1, dot)))
+    /// The same for two that are known to be usable. In Double and by their true lengths, so
+    /// that rounding never lifts a voice over a limit it is under.
+    static func similarity(_ a: [Float], _ b: [Float]) -> Double {
+        var dot = 0.0, aa = 0.0, bb = 0.0
+        for index in 0..<min(a.count, b.count) {
+            let x = Double(a[index]), y = Double(b[index])
+            dot += x * y
+            aa += x * x
+            bb += y * y
+        }
+        let lengths = (aa * bb).squareRoot()
+        return lengths > 0 ? min(1, max(-1, dot / lengths)) : -1
     }
 
-    /// The weighted average of two unit vectors, at unit length. `nil` when they cancel out.
-    static func blend(_ a: [Float], weight aWeight: Double, _ b: [Float], weight bWeight: Double) -> [Float]? {
-        guard a.count == b.count else { return nil }
-        let sum = a.indices.map { Float(Double(a[$0]) * aWeight + Double(b[$0]) * bWeight) }
-        return try? validated(sum).get()
+    /// The weighted average of unit vectors, at unit length: one sum, in the order given, and
+    /// brought to length once. `nil` when they cancel out.
+    static func average(_ parts: [(unit: [Float], weight: Double)]) -> [Float]? {
+        guard let first = parts.first, parts.allSatisfy({ $0.unit.count == dimension }) else { return nil }
+        if parts.count == 1 { return first.unit }
+        var sum = [Double](repeating: 0, count: dimension)
+        for part in parts {
+            for index in 0..<dimension { sum[index] += Double(part.unit[index]) * part.weight }
+        }
+        let length = sum.reduce(0) { $0 + $1 * $1 }.squareRoot()
+        guard length > 1e-6 else { return nil }
+        return sum.map { Float($0 / length) }
     }
 }
 
@@ -92,17 +109,59 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
     public internal(set) var updatedAt: Date
     /// Goes up by one with every change. 0 for a profile from a Mac, which does not count.
     public internal(set) var syncVersion: Int
-    /// Profiles of the same person made elsewhere that have been added to this one, and how
-    /// many samples of their own each brought, so that none is ever counted twice.
-    var absorbed: [String: Int]
+    /// What each profile of this person brought, by its id: this one's own samples, and those
+    /// of the profiles made elsewhere that were added to it. `centroid` and `sampleCount`
+    /// are worked out from these and nothing else. So none is ever counted twice, and it
+    /// does not matter in which order they came. Empty only in a redacted copy.
+    var contributions: [String: Contribution]
+
+    struct Contribution: Codable, Equatable, Sendable {
+        var sampleCount: Int
+        var centroid: [Float]
+        var updatedAt: Date
+        var syncVersion: Int
+
+        /// Of two states of the same contribution one is always the older, whichever is
+        /// asked about first. The date comes before the version: a Mac does not count those.
+        func isOlder(than other: Contribution) -> Bool {
+            let mine = (updatedAt, syncVersion, sampleCount), theirs = (other.updatedAt, other.syncVersion, other.sampleCount)
+            return mine != theirs ? mine < theirs : centroid.lexicographicallyPrecedes(other.centroid)
+        }
+    }
 
     static let sampleCountLimit = 1_000_000
 
-    /// Whose samples are in this profile: its own, and those of every profile in it.
-    var contributions: [String: Int] {
-        var all = absorbed
-        all[id] = max(0, sampleCount - absorbed.values.reduce(0, +))
-        return all
+    /// The contribution of a profile that nothing was added to.
+    private var undivided: Contribution {
+        Contribution(sampleCount: sampleCount, centroid: centroid, updatedAt: updatedAt, syncVersion: syncVersion)
+    }
+
+    /// Works out the centroid and the count again. In the order of the ids, so that the same
+    /// contributions give the same bits on every device. `false`, and nothing changed, when
+    /// the voices cancel out.
+    mutating func settle() -> Bool {
+        let parts = contributions.sorted { $0.key < $1.key }.map(\.value)
+        guard let average = YapVoiceprintMath.average(parts.map {
+            (unit: $0.centroid, weight: Double(min($0.sampleCount, YapVoiceprintStore.maxCentroidWeight)))
+        }) else { return false }
+        centroid = average
+        sampleCount = min(Self.sampleCountLimit, parts.reduce(0) { $0 + $1.sampleCount })
+        return true
+    }
+
+    /// Adds one sample to this profile's own contribution, which takes the profile's date
+    /// and version.
+    mutating func learn(_ unit: [Float]) -> Bool {
+        guard var own = contributions[id], let average = YapVoiceprintMath.average([
+            (unit: own.centroid, weight: Double(min(own.sampleCount, YapVoiceprintStore.maxCentroidWeight - 1))),
+            (unit: unit, weight: 1),
+        ]) else { return false }
+        own.centroid = average
+        own.sampleCount = min(Self.sampleCountLimit, own.sampleCount + 1)
+        own.updatedAt = updatedAt
+        own.syncVersion = syncVersion
+        contributions[id] = own
+        return settle()
     }
 
     /// `nil` when the name is empty or one Yap makes up ("Speaker 2"), or the centroid is not
@@ -125,7 +184,8 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         self.heardTopics = Self.topics(heardTopics)
         self.updatedAt = Self.wholeSeconds(updatedAt)
         self.syncVersion = max(0, syncVersion)
-        self.absorbed = [:]
+        self.contributions = [:]
+        self.contributions[self.id] = undivided
     }
 
     /// The same for the same id, on every device.
@@ -168,14 +228,14 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         copy.displayName = YapSpeakerLabel.unknown
         copy.centroid = []
         copy.heardTopics = []
-        copy.absorbed = [:]
+        copy.contributions = [:]
         return copy
     }
 
     private enum CodingKeys: String, CodingKey {
         case id
         case displayName = "name"
-        case centroid, sampleCount, heardTopics, updatedAt, syncVersion, modelVersion, absorbed
+        case centroid, sampleCount, heardTopics, updatedAt, syncVersion, modelVersion, contributions
     }
 
     public init(from decoder: Decoder) throws {
@@ -187,17 +247,29 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
                   id: try c.decodeIfPresent(String.self, forKey: .id) ?? name.lowercased(),
                   displayName: name,
                   centroid: try c.decode([Float].self, forKey: .centroid),
-                  sampleCount: (try? c.decodeIfPresent(Int.self, forKey: .sampleCount)) ?? 1,
-                  heardTopics: (try? c.decodeIfPresent([String].self, forKey: .heardTopics)) ?? [],
-                  updatedAt: (try? c.decodeIfPresent(String.self, forKey: .updatedAt))
+                  sampleCount: try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 1,
+                  heardTopics: try c.decodeIfPresent([String].self, forKey: .heardTopics) ?? [],
+                  updatedAt: try c.decodeIfPresent(String.self, forKey: .updatedAt)
                       .flatMap { ISO8601DateFormatter().date(from: $0) } ?? Date(timeIntervalSince1970: 0),
-                  syncVersion: (try? c.decodeIfPresent(Int.self, forKey: .syncVersion)) ?? 0
+                  syncVersion: try c.decodeIfPresent(Int.self, forKey: .syncVersion) ?? 0
               ) else {
-            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Not a usable voiceprint"))
+            throw Self.unusable(decoder)
         }
         self = profile
-        let others = (try? c.decodeIfPresent([String: Int].self, forKey: .absorbed)) ?? [:]
-        for (id, count) in others { absorbed[Self.opaqueID(id)] = min(Self.sampleCountLimit, max(0, count)) }
+        guard let parts = try c.decodeIfPresent([String: Contribution].self, forKey: .contributions) else { return }
+        contributions = [:]
+        for (raw, part) in parts {
+            guard case .success(let unit) = YapVoiceprintMath.validated(part.centroid) else { throw Self.unusable(decoder) }
+            contributions[Self.opaqueID(raw)] = Contribution(
+                sampleCount: min(Self.sampleCountLimit, max(1, part.sampleCount)), centroid: unit,
+                updatedAt: Self.wholeSeconds(part.updatedAt), syncVersion: max(0, part.syncVersion)
+            )
+        }
+        guard contributions[id] != nil, settle() else { throw Self.unusable(decoder) }
+    }
+
+    private static func unusable(_ decoder: Decoder) -> DecodingError {
+        .dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Not a usable voiceprint"))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -210,7 +282,8 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         try c.encode(ISO8601DateFormatter().string(from: updatedAt), forKey: .updatedAt)
         try c.encode(syncVersion, forKey: .syncVersion)
         try c.encode(YapVoiceprintMath.modelVersion, forKey: .modelVersion)
-        if !absorbed.isEmpty { try c.encode(absorbed, forKey: .absorbed) }
+        // Left out when it would only say the same again.
+        if contributions != [id: undivided] { try c.encode(contributions, forKey: .contributions) }
     }
 
     /// The usable profiles in a JSON list, such as a Mac's `voiceprints.json`. One without a
@@ -258,6 +331,8 @@ public enum YapVoiceprintDecision: Equatable, Sendable {
         case belowThreshold
         /// Two people are about as likely. Better nobody's than the wrong person's.
         case ambiguous
+        /// The voices cannot be read now. See `YapVoiceprintStore.storageProblem`.
+        case storageUnavailable
     }
 
     case matched(YapVoiceprintMatch)
@@ -282,6 +357,10 @@ public enum YapVoiceprintError: Error, Equatable, Sendable {
     /// The file is there and cannot be read or written now, as before the first unlock.
     /// Nothing was changed.
     case storageUnavailable
+    /// The file is there and is not one this store wrote whole: it is damaged, or a link to
+    /// somewhere else. It is left as it is, and nothing is learned or changed, until
+    /// `reset()`.
+    case storageCorrupt
 }
 
 /// What became of "That's Maya".
@@ -318,28 +397,21 @@ public struct YapVoiceprintMergeResult: Equatable, Sendable {
 public final class YapVoiceprintStore: @unchecked Sendable {
     public static let fileName = "voiceprints.json"
     public static let profileLimit = 200
-    /// A sample counts for no less than one part in this many, so a voice that changes over
-    /// the years is followed. The Mac keeps as many samples of a person.
+    /// A sample counts for no less than one part in this many of what its device knows, so a
+    /// voice that changes over the years is followed. The Mac keeps as many samples of a person.
     public static let maxCentroidWeight = 24
     /// Under this, a sample is not the voice of somebody with two or more samples. The Mac's
     /// `outlierEnrollCosine`.
-    public static let outlierSimilarity: Float = 0.55
+    public static let outlierSimilarity = 0.55
     static let deletedLimit = 1_000
 
+    /// Every key has to be there and every profile whole: a file that is only partly what was
+    /// written must not be taken for all there was, and then written over.
     private struct State: Codable, Equatable {
         var optedIn = false
         var profiles: [YapVoiceprintProfile] = []
         /// Ids of people who were deleted, oldest first. Ids only: not who they were.
         var deleted: [String] = []
-
-        init() {}
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            optedIn = try c.decodeIfPresent(Bool.self, forKey: .optedIn) ?? false
-            profiles = (try c.decodeIfPresent([YapVoiceprintProfile.Lossy].self, forKey: .profiles) ?? []).compactMap(\.profile)
-            deleted = try c.decodeIfPresent([String].self, forKey: .deleted) ?? []
-        }
     }
 
     public let fileURL: URL
@@ -353,6 +425,41 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     public init(directory: URL, policy: YapVoiceprintMatchPolicy = .strict) {
         self.fileURL = directory.appendingPathComponent(Self.fileName, isDirectory: false)
         self.policy = policy
+    }
+
+    // MARK: A file that cannot be used
+
+    /// Why the voices cannot be read, or `nil` when they can. While there is a problem
+    /// nobody is matched or listed, and every change throws it.
+    public var storageProblem: YapVoiceprintError? {
+        lock.withLock {
+            do {
+                _ = try state()
+                return nil
+            } catch {
+                return error as? YapVoiceprintError ?? .storageUnavailable
+            }
+        }
+    }
+
+    /// Deletes the file, damaged or not, and starts over: nobody is known and the user is not
+    /// opted in. Only for when the user says so. Who had been deleted is forgotten as well,
+    /// so a later sync can bring them back.
+    public func reset() throws {
+        try lock.withLock {
+            guard let type = try fileType() else {
+                loaded = State()
+                return
+            }
+            // A folder is nothing this store made, and may have anything in it.
+            guard type != .typeDirectory else { throw YapVoiceprintError.storageUnavailable }
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch {
+                throw YapVoiceprintError.storageUnavailable
+            }
+            loaded = State()
+        }
     }
 
     // MARK: Opting in
@@ -393,13 +500,14 @@ public final class YapVoiceprintStore: @unchecked Sendable {
 
     /// Whose voice this is, when it is clear.
     public func match(_ embedding: [Float], privacyLockEnabled: Bool) -> YapVoiceprintDecision {
-        guard let state = lock.withLock({ try? self.state() }), state.optedIn else { return .unlabeled(.notOptedIn) }
+        guard let state = lock.withLock({ try? self.state() }) else { return .unlabeled(.storageUnavailable) }
+        guard state.optedIn else { return .unlabeled(.notOptedIn) }
         guard case .success(let unit) = YapVoiceprintMath.validated(embedding) else { return .unlabeled(.invalidEmbedding) }
 
-        var best: (profile: YapVoiceprintProfile, similarity: Float)?
-        var second: Float = -1
+        var best: (profile: YapVoiceprintProfile, similarity: Double)?
+        var second = -1.0
         for profile in state.profiles {
-            let similarity = YapVoiceprintMath.unitCosine(unit, profile.centroid)
+            let similarity = YapVoiceprintMath.similarity(unit, profile.centroid)
             if let current = best, similarity <= current.similarity {
                 second = max(second, similarity)
             } else {
@@ -408,16 +516,14 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             }
         }
         guard let best else { return .unlabeled(.nobodyKnown) }
-        // Float rounding must not decide a voice that is exactly on the line.
-        let rounding: Float = 1e-5
-        guard best.similarity >= policy.threshold - rounding else { return .unlabeled(.belowThreshold) }
-        guard state.profiles.count == 1 || best.similarity - second >= policy.margin - rounding else {
+        guard best.similarity >= Double(policy.threshold) else { return .unlabeled(.belowThreshold) }
+        guard state.profiles.count == 1 || best.similarity - second >= Double(policy.margin) else {
             return .unlabeled(.ambiguous)
         }
         return .matched(YapVoiceprintMatch(
             profileID: best.profile.id,
             label: privacyLockEnabled ? YapSpeakerLabel.unknown : best.profile.displayName,
-            similarity: best.similarity
+            similarity: Float(best.similarity)
         ))
     }
 
@@ -445,16 +551,13 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                 state.profiles.append(profile)
                 return .created(profile)
             }
-            var profile = state.profiles[index]
-            let isOutlier = profile.sampleCount >= 2
-                && YapVoiceprintMath.unitCosine(unit, profile.centroid) < Self.outlierSimilarity
-            guard !isOutlier, let centroid = YapVoiceprintMath.blend(
-                profile.centroid, weight: Double(min(profile.sampleCount, Self.maxCentroidWeight - 1)), unit, weight: 1
-            ) else { return .keptOut(profile) }
-            profile.centroid = centroid
-            profile.sampleCount += 1
-            profile.heardTopics = YapVoiceprintProfile.topics(heardTopics + profile.heardTopics)
+            let known = state.profiles[index]
+            let isOutlier = known.sampleCount >= 2
+                && YapVoiceprintMath.similarity(unit, known.centroid) < Self.outlierSimilarity
+            var profile = known
             Self.stamp(&profile, now: now)
+            guard !isOutlier, profile.learn(unit) else { return .keptOut(known) }
+            profile.heardTopics = YapVoiceprintProfile.topics(heardTopics + profile.heardTopics)
             state.profiles[index] = profile
             return .updated(profile)
         }
@@ -491,22 +594,27 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     // MARK: Syncing with the Mac
 
     /// Takes in the profiles of a paired Mac or another iPhone. Doing it twice is the same
-    /// as doing it once.
+    /// as doing it once, and the order of `remote` makes no difference.
     ///
-    /// - The same id is the same profile: the later version is kept, whole.
+    /// - The same id is the same profile: the later name and topics are kept, and of each
+    ///   contribution to the voice the later state.
     /// - The same name under another id is the same person when the voices agree. Their
     ///   samples are added to this iPhone's, which keeps its id.
     /// - Somebody deleted here stays deleted, unless `restoringDeleted`.
     @discardableResult
-    public func merge(
-        remote: [YapVoiceprintProfile], restoringDeleted: Bool = false, now: Date = Date()
-    ) throws -> YapVoiceprintMergeResult {
+    public func merge(remote: [YapVoiceprintProfile], restoringDeleted: Bool = false) throws -> YapVoiceprintMergeResult {
         try change { state in
             guard state.optedIn else { throw YapVoiceprintError.notOptedIn }
             var result = YapVoiceprintMergeResult()
-            for incoming in remote {
-                // A redacted copy has no voice in it.
-                guard incoming.centroid.count == YapVoiceprintMath.dimension else { continue }
+            // Profiles that are known here by their id go first, and all go by id.
+            let known = Set(state.profiles.map(\.id))
+            let ordered = remote.sorted { a, b in
+                let first = known.contains(a.id), second = known.contains(b.id)
+                if first != second { return first }
+                return a.id != b.id ? a.id < b.id : Self.isOlder(a, than: b)
+            }
+            // A redacted copy has no voice in it.
+            for incoming in ordered where incoming.centroid.count == YapVoiceprintMath.dimension {
                 // Deleted here, or made there from the voice of somebody who was.
                 let contributors = incoming.contributions
                 if state.deleted.contains(where: { contributors[$0] != nil }) {
@@ -517,10 +625,10 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                     state.deleted.removeAll { contributors[$0] != nil }
                 }
                 if let index = state.profiles.firstIndex(where: { $0.id == incoming.id }) {
-                    Self.replace(index, with: incoming, in: &state, result: &result)
-                } else if let index = state.profiles.firstIndex(where: { $0.absorbed[incoming.id] != nil || contributors[$0.id] != nil })
+                    Self.reconcile(index, with: incoming, in: &state, result: &result)
+                } else if let index = state.profiles.firstIndex(where: { $0.contributions.keys.contains { contributors[$0] != nil } })
                             ?? Self.index(named: incoming.displayName, in: state) {
-                    Self.absorb(incoming, into: index, in: &state, now: now, result: &result)
+                    Self.absorb(incoming, into: index, in: &state, result: &result)
                 } else if state.profiles.count >= Self.profileLimit {
                     result.overLimit += 1
                 } else {
@@ -532,60 +640,75 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         }
     }
 
-    private static func isNewer(_ a: YapVoiceprintProfile, than b: YapVoiceprintProfile) -> Bool {
-        // The Mac does not count versions; there the date says.
-        if a.syncVersion > 0, b.syncVersion > 0, a.syncVersion != b.syncVersion { return a.syncVersion > b.syncVersion }
-        if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
-        return a.sampleCount > b.sampleCount
+    private static func isOlder(_ a: YapVoiceprintProfile, than b: YapVoiceprintProfile) -> Bool {
+        (a.updatedAt, a.syncVersion, a.sampleCount, a.displayName) < (b.updatedAt, b.syncVersion, b.sampleCount, b.displayName)
     }
 
-    private static func replace(
+    /// Two states of the same profile.
+    private static func reconcile(
         _ index: Int, with incoming: YapVoiceprintProfile, in state: inout State, result: inout YapVoiceprintMergeResult
     ) {
         let current = state.profiles[index]
-        guard isNewer(incoming, than: current) else {
-            result.unchanged += 1
+        let isLater = isOlder(current, than: incoming)
+        var next = current
+        if incoming.syncVersion == 0, current.contributions.count > 1 {
+            // From a Mac, which hands back one voice without saying whose samples are in it.
+            // Next to the contributions known here they would be counted again every time, so
+            // it is taken whole or not at all.
+            if isLater { next.contributions = incoming.contributions }
+        } else {
+            next.contributions.merge(incoming.contributions) { $0.isOlder(than: $1) ? $1 : $0 }
+        }
+        guard next.settle() else {
+            result.conflicts += 1
             return
         }
-        var next = incoming
-        next.syncVersion = max(incoming.syncVersion, current.syncVersion)
-        // The Mac has no topics to send, which is not the same as there being none.
-        if next.heardTopics.isEmpty { next.heardTopics = current.heardTopics }
-        // Renamed over there to what somebody else is called here.
-        if let other = Self.index(named: next.displayName, in: state), other != index {
-            next.displayName = current.displayName
+        if isLater {
+            // Not when it was renamed over there to what somebody else is called here.
+            if [nil, index].contains(Self.index(named: incoming.displayName, in: state)) { next.displayName = incoming.displayName }
+            // The Mac has no topics to send, which is not the same as there being none.
+            if !incoming.heardTopics.isEmpty { next.heardTopics = incoming.heardTopics }
+            next.updatedAt = incoming.updatedAt
+        }
+        next.syncVersion = max(current.syncVersion, incoming.syncVersion)
+        // Neither side had this.
+        if next.contributions != current.contributions, next.contributions != incoming.contributions { bump(&next) }
+        guard next != current else {
+            result.unchanged += 1
+            return
         }
         state.profiles[index] = next
         result.updated += 1
     }
 
+    /// The same person under another id.
     private static func absorb(
-        _ incoming: YapVoiceprintProfile, into index: Int, in state: inout State, now: Date,
-        result: inout YapVoiceprintMergeResult
+        _ incoming: YapVoiceprintProfile, into index: Int, in state: inout State, result: inout YapVoiceprintMergeResult
     ) {
-        var profile = state.profiles[index]
-        // Only what this profile has not counted: not its own samples coming back, and not
-        // those of a third device that reached both.
-        let theirs = incoming.contributions.filter { $0.key != profile.id }
-        let fresh = theirs.reduce(0) { $0 + max(0, $1.value - (profile.absorbed[$1.key] ?? 0)) }
-        guard fresh > 0 else {
-            result.unchanged += 1
+        let current = state.profiles[index]
+        var next = current
+        var isSomebodyElse = false
+        for (id, theirs) in incoming.contributions {
+            if let mine = current.contributions[id], !mine.isOlder(than: theirs) { continue }
+            // Held against this profile's own samples, which no merge changes: against the
+            // average, who fits would depend on who came first.
+            if id != current.id, let own = current.contributions[current.id],
+               YapVoiceprintMath.similarity(own.centroid, theirs.centroid) < outlierSimilarity {
+                isSomebodyElse = true
+                continue
+            }
+            next.contributions[id] = theirs
+        }
+        let isChanged = next.contributions != current.contributions
+        guard isChanged, next.settle() else {
+            if isChanged || isSomebodyElse { result.conflicts += 1 } else { result.unchanged += 1 }
             return
         }
-        guard YapVoiceprintMath.unitCosine(profile.centroid, incoming.centroid) >= outlierSimilarity,
-              let centroid = YapVoiceprintMath.blend(
-                  profile.centroid, weight: Double(min(profile.sampleCount, maxCentroidWeight)),
-                  incoming.centroid, weight: Double(min(fresh, maxCentroidWeight))
-              ) else {
-            result.conflicts += 1
-            return
-        }
-        profile.centroid = centroid
-        profile.sampleCount += fresh
-        profile.absorbed.merge(theirs) { max($0, $1) }
-        profile.heardTopics = YapVoiceprintProfile.topics(profile.heardTopics + incoming.heardTopics)
-        stamp(&profile, now: now)
-        state.profiles[index] = profile
+        next.heardTopics = YapVoiceprintProfile.topics(current.heardTopics + incoming.heardTopics)
+        next.updatedAt = max(current.updatedAt, incoming.updatedAt)
+        next.syncVersion = max(current.syncVersion, incoming.syncVersion)
+        bump(&next)
+        state.profiles[index] = next
         result.updated += 1
     }
 
@@ -596,12 +719,17 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     }
 
     private static func stamp(_ profile: inout YapVoiceprintProfile, now: Date) {
-        profile.updatedAt = YapVoiceprintProfile.wholeSeconds(now)
+        // Never back: a change made after the clock was set back is still the later one.
+        profile.updatedAt = max(profile.updatedAt, YapVoiceprintProfile.wholeSeconds(now))
+        bump(&profile)
+    }
+
+    private static func bump(_ profile: inout YapVoiceprintProfile) {
         profile.syncVersion = profile.syncVersion == .max ? .max : profile.syncVersion + 1
     }
 
     private static func bury(_ profiles: [YapVoiceprintProfile], in state: inout State) {
-        for id in profiles.flatMap({ [$0.id] + $0.absorbed.keys.sorted() }) where !state.deleted.contains(id) {
+        for id in profiles.flatMap({ [$0.id] + $0.contributions.keys.sorted() }) where !state.deleted.contains(id) {
             state.deleted.append(id)
         }
         state.deleted.removeFirst(max(0, state.deleted.count - deletedLimit))
@@ -612,21 +740,30 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         state.profiles = []
     }
 
-    /// The state, read from disk the first time. Throws when the file is there and cannot be
-    /// read, and is tried again the next time: taking that for "nobody is known" would write
-    /// an empty file over everybody.
-    private func state() throws -> State {
-        if let loaded { return loaded }
-        let data: Data
+    /// What is at `fileURL`, a link not followed. `nil` only when nothing is.
+    private func fileType() throws -> FileAttributeType? {
         do {
-            data = try Data(contentsOf: fileURL)
-        } catch CocoaError.fileReadNoSuchFile {
-            loaded = State()
-            return State()
+            return try FileManager.default.attributesOfItem(atPath: fileURL.path)[.type] as? FileAttributeType ?? .typeUnknown
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return nil
         } catch {
             throw YapVoiceprintError.storageUnavailable
         }
-        let state = (try? JSONDecoder().decode(State.self, from: data)) ?? State()
+    }
+
+    /// The state, read from disk the first time. Only when there is no file is nobody known.
+    /// One that cannot be read or understood throws, and is tried again the next time:
+    /// taking that for "nobody" would write an empty file over everybody.
+    private func state() throws -> State {
+        if let loaded { return loaded }
+        guard let type = try fileType() else {
+            let empty = State()
+            loaded = empty
+            return empty
+        }
+        guard type != .typeSymbolicLink else { throw YapVoiceprintError.storageCorrupt }
+        guard type == .typeRegular, let data = try? Data(contentsOf: fileURL) else { throw YapVoiceprintError.storageUnavailable }
+        guard let state = try? JSONDecoder().decode(State.self, from: data) else { throw YapVoiceprintError.storageCorrupt }
         loaded = state
         return state
     }

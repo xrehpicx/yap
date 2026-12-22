@@ -65,7 +65,9 @@ public struct YapStickerCutout: Codable, Equatable, Identifiable, Sendable, YapP
     public internal(set) var lastUsedAt: Date
     public let pixelWidth: Int
     public let pixelHeight: Int
-    public let byteCount: Int
+    /// The size of the PNG on disk. What the record says is only a note: the vault measures
+    /// the file each time it reads one.
+    public internal(set) var byteCount: Int
 
     /// Always `false`. Written in the record as well, and what a record says is not read.
     public var savedToPhotos: Bool { false }
@@ -123,7 +125,7 @@ public struct YapStickerCutout: Codable, Equatable, Identifiable, Sendable, YapP
             createdAt: try c.decode(Date.self, forKey: .createdAt),
             pixelWidth: try c.decode(Int.self, forKey: .pixelWidth),
             pixelHeight: try c.decode(Int.self, forKey: .pixelHeight),
-            byteCount: max(0, try c.decode(Int.self, forKey: .byteCount))
+            byteCount: max(0, (try? c.decode(Int.self, forKey: .byteCount)) ?? 0)
         )
         lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt) ?? createdAt
     }
@@ -217,9 +219,12 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
         directory.appendingPathComponent("\(id.uuidString).json", isDirectory: false)
     }
 
-    /// A file of ours, and not a link to somebody else's.
-    private func isRegularFile(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular
+    /// How big a file is on disk. `nil` when it is not a file of ours: not there, or a link
+    /// to somebody else's.
+    private func fileSize(_ url: URL) -> Int? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
+        return (attributes[.size] as? NSNumber)?.intValue
     }
 
     // MARK: Reading
@@ -232,7 +237,7 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
 
     /// The PNG, or `nil` when there is none or Privacy Lock is on.
     public func pngData(for id: UUID, privacyLockEnabled: Bool) -> Data? {
-        guard !privacyLockEnabled, isRegularFile(imageURL(id)), let data = try? Data(contentsOf: imageURL(id)),
+        guard !privacyLockEnabled, fileSize(imageURL(id)) != nil, let data = try? Data(contentsOf: imageURL(id)),
               YapPNGHeader.size(of: data) != nil else { return nil }
         return data
     }
@@ -240,8 +245,7 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
     private func records() -> [YapStickerCutout] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return names.compactMap { name -> YapStickerCutout? in
-            guard let id = YapStickerCutout.id(ofFilename: name), isRegularFile(imageURL(id)) else { return nil }
-            return record(id)
+            YapStickerCutout.id(ofFilename: name).flatMap(record)
         }.sorted {
             if $0.lastUsedAt != $1.lastUsedAt { return $0.lastUsedAt > $1.lastUsedAt }
             if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
@@ -249,15 +253,18 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
         }
     }
 
+    /// The record of a sticker whose PNG is there, with that PNG's real size.
     private func record(_ id: UUID) -> YapStickerCutout? {
-        guard isRegularFile(recordURL(id)), let data = try? Data(contentsOf: recordURL(id)),
-              let sticker = try? JSONDecoder().decode(YapStickerCutout.self, from: data), sticker.id == id else { return nil }
+        guard let size = fileSize(imageURL(id)), fileSize(recordURL(id)) != nil, let data = try? Data(contentsOf: recordURL(id)),
+              var sticker = try? JSONDecoder().decode(YapStickerCutout.self, from: data), sticker.id == id else { return nil }
+        sticker.byteCount = size
         return sticker
     }
 
     // MARK: Changing
 
-    /// Keeps a cutout. When there is no room, the ones not used for longest go.
+    /// Keeps a cutout. When there is no room, the ones not used for longest go. When they
+    /// cannot be deleted either, the new one is not kept.
     @discardableResult
     public func add(
         pngData: Data, caption: String? = nil, tag: String? = nil, now: Date = Date()
@@ -280,7 +287,10 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
                 removeFiles(sticker.id)
                 throw YapStickerVaultError.storageUnavailable
             }
-            makeRoom(keeping: sticker.id, now: now)
+            guard makeRoom(keeping: sticker.id, now: now) else {
+                removeFiles(sticker.id)
+                throw YapStickerVaultError.storageUnavailable
+            }
             return sticker
         }
     }
@@ -322,7 +332,7 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
 
     private func update(_ id: UUID, _ change: (inout YapStickerCutout) -> Void) throws {
         try lock.withLock {
-            guard isRegularFile(imageURL(id)), var sticker = record(id) else { throw YapStickerVaultError.unknownSticker }
+            guard var sticker = record(id) else { throw YapStickerVaultError.unknownSticker }
             change(&sticker)
             do { try write(sticker) } catch { throw YapStickerVaultError.storageUnavailable }
         }
@@ -334,27 +344,35 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
         try? FileManager.default.removeItem(at: imageURL(id))
     }
 
-    private func makeRoom(keeping newest: UUID, now: Date) {
+    /// Brings the vault within its limits, by what is on disk. `false` when that did not work.
+    private func makeRoom(keeping newest: UUID, now: Date) -> Bool {
         let all = records()
-        var count = 0
-        var bytes = 0
-        // The new one is counted first, whatever the clock said when the others were used.
-        for sticker in all.filter({ $0.id == newest }) + all.filter({ $0.id != newest }) {
-            count += 1
-            bytes += sticker.byteCount
-            if sticker.id != newest, count > limits.count || bytes > limits.totalBytes {
-                removeFiles(sticker.id)
-                count -= 1
-                bytes -= sticker.byteCount
-            }
-        }
-        // Half a sticker, from a save or a delete that was cut short.
+        // Half a sticker, from a save or a delete that was cut short, or one whose record is
+        // damaged. It goes when it is old or too big to be a sticker. Until then it takes room.
         let known = Set(all.map(\.id))
+        var bytes = 0
         for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] {
             guard let id = UUID(uuidString: (name as NSString).deletingPathExtension), !known.contains(id) else { continue }
             let url = directory.appendingPathComponent(name, isDirectory: false)
+            let size = fileSize(url) ?? 0
             let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-            if let modified, now.timeIntervalSince(modified) > Self.orphanAge { try? FileManager.default.removeItem(at: url) }
+            if size > limits.stickerBytes || modified.map({ now.timeIntervalSince($0) > Self.orphanAge }) ?? false {
+                try? FileManager.default.removeItem(at: url)
+            }
+            bytes += fileSize(url) ?? 0
         }
+        var count = 0
+        // The new one is counted first, whatever the clock said when the others were used.
+        for sticker in all.filter({ $0.id == newest }) + all.filter({ $0.id != newest }) {
+            if sticker.id != newest, count >= limits.count || bytes + sticker.byteCount > limits.totalBytes {
+                removeFiles(sticker.id)
+                // Gone, or still taking its room.
+                bytes += fileSize(imageURL(sticker.id)) ?? 0
+            } else {
+                count += 1
+                bytes += sticker.byteCount
+            }
+        }
+        return known.contains(newest) && bytes <= limits.totalBytes
     }
 }

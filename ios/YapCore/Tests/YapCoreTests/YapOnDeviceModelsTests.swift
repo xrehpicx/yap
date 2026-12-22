@@ -25,7 +25,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
         return vector
     }
 
-    /// A unit vector whose cosine to `axis(0)` is `a`, to `axis(1)` is `b`.
+    /// A unit vector whose cosine to `axis(0)` is `a`, to `axis(1)` is `b`. Only while a² + b² is at most 1.
     private func voice(_ a: Float, _ b: Float = 0) -> [Float] {
         var vector = axis(0, length: a)
         vector[1] = b
@@ -178,7 +178,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(store.match(axis(0), privacyLockEnabled: false), .unlabeled(.nobodyKnown))
         try store.confirm(name: "Maya", embedding: axis(0))
         XCTAssertEqual(store.match(voice(0.71), privacyLockEnabled: false), .unlabeled(.belowThreshold))
-        XCTAssertNotNil(store.match(voice(0.72), privacyLockEnabled: false).match)
+        XCTAssertNotNil(store.match(voice(0.7201), privacyLockEnabled: false).match)
 
         try store.confirm(name: "Alex", embedding: voice(0.9))
         // 1.0 like Alex and 0.9 like Maya; then in between the two.
@@ -186,12 +186,12 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(store.match(voice(0.975), privacyLockEnabled: false), .unlabeled(.ambiguous))
     }
 
-    func testTheMarginIsConfigurableAndOnTheLineCounts() throws {
+    func testTheMarginIsConfigurable() throws {
         let known = folder.appendingPathComponent("a", isDirectory: true)
         let store = try voices()
         try store.confirm(name: "Maya", embedding: axis(0))
         try store.confirm(name: "Alex", embedding: axis(1))
-        XCTAssertNotNil(store.match(voice(0.73, 0.67), privacyLockEnabled: false).match)
+        XCTAssertNotNil(store.match(voice(0.7301, 0.67), privacyLockEnabled: false).match)
         XCTAssertEqual(store.match(voice(0.73, 0.68), privacyLockEnabled: false), .unlabeled(.ambiguous))
         let looser = YapVoiceprintStore(directory: known, policy: YapVoiceprintMatchPolicy(threshold: 0.6, margin: 0.02))
         XCTAssertEqual(looser.match(voice(0.70, 0.67), privacyLockEnabled: false).match?.label, "Maya")
@@ -244,7 +244,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
         let maya = try store.confirm(name: "Maya", embedding: axis(0), now: now).profile
         let macMaya = try profile("maya", voice(0.8), samples: 3, version: 0)
         let priya = try profile("Priya", axis(5), samples: 2, version: 0)
-        let first = try store.merge(remote: [macMaya, priya], now: now)
+        let first = try store.merge(remote: [macMaya, priya])
         XCTAssertEqual([first.added, first.updated, first.conflicts], [1, 1, 0])
         let merged = try XCTUnwrap(store.profiles(privacyLockEnabled: false).first { $0.id == maya.id })
         XCTAssertEqual(merged.displayName, "Maya")
@@ -252,7 +252,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(merged.centroid[0], (1 + 3 * 0.8) / Float(3.4 * 3.4 + 1.8 * 1.8).squareRoot(), accuracy: 1e-4)
 
         // Again, and nothing is counted twice.
-        let again = try store.merge(remote: [macMaya, priya], now: now)
+        let again = try store.merge(remote: [macMaya, priya])
         XCTAssertEqual(again.unchanged, 2)
         XCTAssertFalse(again.changedAnything)
         XCTAssertEqual(store.profiles(privacyLockEnabled: false).first { $0.id == maya.id }, merged)
@@ -327,6 +327,138 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertNoThrow(try store.optIn())
     }
 
+    /// Finding 1: nothing under a limit passes, however little it is under.
+    func testAVoiceJustUnderALimitIsNeverNamed() throws {
+        let store = try voices()
+        try store.confirm(name: "Maya", embedding: axis(0))
+        for similarity: Float in [0.71999, 0.719995, 0.719999] {
+            XCTAssertEqual(store.match(voice(similarity), privacyLockEnabled: false), .unlabeled(.belowThreshold), "\(similarity)")
+        }
+        XCTAssertNotNil(store.match(voice(0.720001), privacyLockEnabled: false).match)
+
+        try store.confirm(name: "Alex", embedding: axis(1))
+        for runnerUp: Float in [0.670005, 0.670001] {
+            XCTAssertEqual(store.match(voice(0.73, runnerUp), privacyLockEnabled: false), .unlabeled(.ambiguous), "\(runnerUp)")
+        }
+        XCTAssertEqual(store.match(voice(0.73, 0.669999), privacyLockEnabled: false).match?.label, "Maya")
+
+        // Exactly on both lines, in numbers a Float holds exactly.
+        let exact = YapVoiceprintStore(
+            directory: store.fileURL.deletingLastPathComponent(), policy: YapVoiceprintMatchPolicy(threshold: 0.5, margin: 0.5)
+        )
+        var onTheLine = axis(0, length: 0.5)
+        for index in 2..<5 { onTheLine[index] = 0.5 }
+        XCTAssertEqual(exact.match(onTheLine, privacyLockEnabled: false).match?.label, "Maya")
+    }
+
+    /// Finding 2.
+    func testTheSampleCountStopsAtItsLimit() throws {
+        let limit = YapVoiceprintProfile.sampleCountLimit
+        let store = try voices()
+        let id = UUID().uuidString
+        try store.merge(remote: [profile("Maya", axis(0), id: id, samples: .max)])
+        func count() -> Int? { store.profiles(privacyLockEnabled: false).first?.sampleCount }
+        XCTAssertEqual(count(), limit)
+        for _ in 0..<2 { XCTAssertEqual(try store.confirm(name: "Maya", embedding: axis(0)).profile.sampleCount, limit) }
+        try store.merge(remote: [profile("Maya", axis(0), samples: .max), profile("Maya", voice(0.9), samples: limit)])
+        XCTAssertEqual(store.profiles(privacyLockEnabled: false).count, 1)
+        XCTAssertEqual(count(), limit)
+        let reread = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+        XCTAssertEqual(reread.profiles(privacyLockEnabled: false), store.profiles(privacyLockEnabled: false))
+    }
+
+    /// Finding 3.
+    func testMergingInAnyOrderGivesTheSameVoiceToTheLastBit() throws {
+        let remote = [
+            try profile("Maya", voice(0.9, 0.1), samples: 2), try profile("Maya", voice(0.8, 0.3), samples: 7),
+            try profile("Maya", voice(0.7, -0.4), samples: 40),
+        ]
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+        let local = try profile("Maya", axis(0), samples: 3)
+        var seen: [YapVoiceprintProfile] = []
+        for (number, order) in orders.enumerated() {
+            // At once and one after another, into somebody known and into nobody.
+            let atOnce = try voices(optedIn: true, "once\(number)"), inTurn = try voices(optedIn: true, "turn\(number)"), empty = try voices(optedIn: true, "empty\(number)")
+            try atOnce.merge(remote: [local])
+            try inTurn.merge(remote: [local])
+            try atOnce.merge(remote: order.map { remote[$0] })
+            for index in order { try inTurn.merge(remote: [remote[index]]) }
+            try empty.merge(remote: order.map { remote[$0] } + [local])
+            seen += [atOnce, inTurn, empty].flatMap { $0.profiles(privacyLockEnabled: false) }
+        }
+        XCTAssertEqual(seen.count, orders.count * 3)
+        XCTAssertEqual(Set(seen.map(\.centroid)).count, 1)
+        XCTAssertEqual(Set(seen.map(\.sampleCount)), [52])
+        // One sum, brought to unit length once, with no contribution over the weight limit.
+        let weights: [Float] = [3, 2, 7, 24]
+        let vectors = [axis(0)] + remote.map(\.centroid)
+        let sum = (0..<3).map { axis in zip(weights, vectors).reduce(Float(0)) { $0 + $1.0 * $1.1[axis] } }
+        let length = sum.reduce(0) { $0 + $1 * $1 }.squareRoot()
+        for axis in 0..<3 { XCTAssertEqual(seen[0].centroid[axis], sum[axis] / length, accuracy: 1e-5) }
+    }
+
+    /// Finding 4.
+    func testADamagedFileIsReportedAndLeftAloneUntilReset() throws {
+        let store = try voices()
+        try store.confirm(name: "Maya", embedding: axis(0))
+        let whole = try Data(contentsOf: store.fileURL)
+        let text = try XCTUnwrap(String(data: whole, encoding: .utf8))
+        let damaged = [
+            Data(), Data("{}".utf8), Data("[]".utf8), whole.dropLast(20),
+            // One person of the list is no longer usable, or a key is gone.
+            Data(text.replacingOccurrences(of: "\"centroid\"", with: "\"centre\"").utf8),
+            Data(text.replacingOccurrences(of: "\"optedIn\"", with: "\"opted\"").utf8),
+            Data(text.replacingOccurrences(of: "\"sampleCount\":1", with: "\"sampleCount\":\"x\"").utf8),
+        ]
+        for (number, data) in damaged.enumerated() {
+            try data.write(to: store.fileURL)
+            let reread = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+            XCTAssertEqual(reread.storageProblem, .storageCorrupt, "\(number)")
+            XCTAssertEqual(reread.match(axis(0), privacyLockEnabled: false), .unlabeled(.storageUnavailable))
+            let changes: [() throws -> Void] = [
+                { try reread.optIn() }, { try reread.optOut() }, { try reread.deleteAll() },
+                { try reread.confirm(name: "Alex", embedding: self.axis(1)) }, { try reread.merge(remote: []) },
+            ]
+            for change in changes {
+                XCTAssertThrowsError(try change()) { XCTAssertEqual($0 as? YapVoiceprintError, .storageCorrupt) }
+            }
+            XCTAssertEqual(try Data(contentsOf: store.fileURL), data, "\(number)")
+        }
+
+        let reread = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+        // Put back from somewhere, it is read again.
+        XCTAssertNotNil(reread.storageProblem)
+        try whole.write(to: store.fileURL)
+        XCTAssertNil(reread.storageProblem)
+        XCTAssertEqual(reread.profiles(privacyLockEnabled: false).map(\.displayName), ["Maya"])
+
+        try Data("x".utf8).write(to: store.fileURL)
+        let fresh = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+        try fresh.reset()
+        XCTAssertNil(fresh.storageProblem)
+        XCTAssertFalse(fresh.isOptedIn)
+        XCTAssertNoThrow(try fresh.optIn())
+    }
+
+    /// Finding 4: a link is neither followed nor replaced, and only a missing file is "nobody".
+    func testALinkInPlaceOfTheFileIsRefused() throws {
+        let missing = try voices(optedIn: false, "missing")
+        XCTAssertNil(missing.storageProblem)
+        let elsewhere = try voices(optedIn: true, "elsewhere")
+        try elsewhere.confirm(name: "Maya", embedding: axis(0))
+        let before = try Data(contentsOf: elsewhere.fileURL)
+        for (name, target) in [("link", elsewhere.fileURL), ("dangling", folder.appendingPathComponent("nothing"))] {
+            let store = try voices(optedIn: false, name)
+            try FileManager.default.createDirectory(at: store.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: store.fileURL, withDestinationURL: target)
+            XCTAssertEqual(store.storageProblem, .storageCorrupt, name)
+            XCTAssertThrowsError(try store.optIn(), name)
+            try store.reset()
+            XCTAssertNoThrow(try store.optIn(), name)
+        }
+        XCTAssertEqual(try Data(contentsOf: elsewhere.fileURL), before)
+    }
+
     // MARK: - Sound highlights
 
     private func frame(_ start: TimeInterval, _ probabilities: [String: Float]) -> YapAcousticFrame {
@@ -368,6 +500,40 @@ final class YapOnDeviceModelsTests: XCTestCase {
         let after = engine.process(frame(14, ["Speech": 0.9]))
         XCTAssertEqual(after.highlights, [.musicSpan(start: 2, end: 10)])
         XCTAssertNil(engine.currentMusicSpan)
+    }
+
+    /// Finding 5: what was decided for a moment does not change with what comes later.
+    func testEachMomentOfTheMusicKeepsItsOwnDecision() {
+        var engine = YapAcousticHighlightEngine()
+        _ = engine.process(frame(0, ["Music": 0.9]))
+        _ = engine.process(frame(2, ["Music": 0.9]))
+        _ = engine.process(frame(4, ["Music": 0.8, "Speech": 0.9]))
+        XCTAssertTrue(engine.shouldSuppressSpeechTranscription(at: 1))
+        XCTAssertFalse(engine.shouldSuppressSpeechTranscription(at: 5))
+        _ = engine.process(frame(6, ["Music": 0.9]))
+        func check(_ line: UInt = #line) {
+            XCTAssertEqual(engine.suppressedIntervals, [0..<4, 6..<8], line: line)
+            for time in [0, 3.9, 6, 7.9] { XCTAssertTrue(engine.shouldSuppressSpeechTranscription(at: time), "\(time)", line: line) }
+            for time in [-1, 4, 5.9, 8, 100, .nan] {
+                XCTAssertFalse(engine.shouldSuppressSpeechTranscription(at: time), "\(time)", line: line)
+            }
+        }
+        check()
+        // The recognizer is often behind: the answers outlast the music and the recording.
+        _ = engine.process(frame(20, ["Speech": 0.9]))
+        check()
+        _ = engine.finish()
+        check()
+        _ = engine.process(frame(0, ["Speech": 0.9]))
+        XCTAssertEqual(engine.suppressedIntervals, [])
+    }
+
+    func testWhereWindowsOverlapSpeechIsWrittenDown() {
+        var engine = YapAcousticHighlightEngine()
+        for (start, probabilities) in [
+            (0.0, ["Music": 0.9]), (1, ["Music": 0.9]), (2, ["Music": 0.9, "Speech": 0.9]), (3, ["Music": 0.9]), (4, ["Music": 0.9]),
+        ] as [(Double, [String: Float])] { _ = engine.process(frame(start, probabilities)) }
+        XCTAssertEqual(engine.suppressedIntervals, [0..<2, 4..<6])
     }
 
     func testMusicStillPlayingAtTheEndIsClosedAndAJingleIsNoSpan() {
@@ -533,6 +699,54 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertNil(YapMeetingCardTasks.parse("BULLETS:\n- Dinosaurs roamed ancient swamps", turns: meeting))
     }
 
+    /// Finding 7.
+    func testALineThatTurnsANoIntoAYesIsDropped() {
+        func isKept(_ line: String, _ said: String...) -> Bool {
+            let turns = said.map { turn($0, speaker: "Maya") } + [turn("The site copy is in review.", speaker: "Alex")]
+            let answer = "BULLETS:\n- The site copy is in review\nDECISIONS:\n- \(line)"
+            return YapMeetingCardTasks.parse(answer, turns: turns)?.decisions == [line]
+        }
+        let turnedAround: [(line: String, said: String)] = [
+            ("We approved the budget", "We did not approve the budget."),
+            ("We approved the budget", "We didn’t approve the budget."),
+            ("The team approved the budget", "We never approved the budget."),
+            ("Launch on Friday", "We won't launch on Friday."),
+            ("Launch on Friday", "We cannot launch on Friday."),
+            ("Launch on Friday", "We can't launch on Friday."),
+            ("Hire a second designer", "We don't hire a second designer."),
+            ("Hire a second designer", "There is no budget to hire a second designer."),
+            ("The vendor signed the contract", "The vendor refused to sign the contract."),
+            ("The vendor accepted the contract", "The vendor declined the contract."),
+            ("The release goes ahead", "The release is blocked."),
+            ("The proposal was accepted", "Legal rejected the proposal."),
+            // And the other way.
+            ("We did not approve the budget", "We approved the budget."),
+            ("The release is blocked", "The release is not blocked."),
+            ("The vendor declined the contract", "The vendor accepted the contract."),
+        ]
+        for (line, said) in turnedAround { XCTAssertFalse(isKept(line, said), "\(line) / \(said)") }
+        let faithful: [(line: String, said: String)] = [
+            ("We did not approve the budget", "We didn't approve the budget."),
+            ("Budget not approved", "We never approved the budget."),
+            ("The vendor did not sign the contract", "The vendor refused to sign the contract."),
+            ("The release is blocked", "The release is blocked."),
+            ("Launch on Friday", "No, we launch on Friday."),
+            ("Launch on Friday", "We launch on Friday, no worries."),
+            ("We approved the budget", "We approved the budget but not the venue."),
+        ]
+        for (line, said) in faithful { XCTAssertTrue(isKept(line, said), "\(line) / \(said)") }
+        // A no about something else does not count against it.
+        XCTAssertTrue(isKept("We approved the budget", "We approved the budget.", "We did not book the venue."))
+        XCTAssertFalse(isKept("We booked the venue", "We approved the budget.", "We did not book the venue."))
+    }
+
+    func testACardThatTurnsTheMeetingAroundIsReplacedByItsOwnWords() async {
+        let turns = [turn("We did not approve the budget."), turn("The venue is still open.")]
+        let card = await YapOnDeviceLLMPlanner(model: StubModel(answer: "BULLETS:\n- We approved the budget"))
+            .meetingCard(turns: turns, privacyLockEnabled: false)
+        XCTAssertEqual(card, YapMeetingCardTasks.extractive(turns: turns))
+    }
+
     func testWithoutTheModelTheCardQuotesTheMeeting() async {
         let card = await YapOnDeviceLLMPlanner(model: nil).meetingCard(turns: meeting, privacyLockEnabled: false)
         XCTAssertEqual(card.source, .extractive)
@@ -684,6 +898,38 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(YapStickerCutoutVault.Limits().count, 120)
     }
 
+    /// Finding 8: the limit goes by the files, and a record cannot talk it down.
+    func testARecordThatLiesAboutItsSizeDoesNotGetPastTheLimit() throws {
+        let data = png(padding: 400)
+        let vault = YapStickerCutoutVault(containerURL: folder, limits: .init(totalBytes: data.count * 2 + 1))
+        func lie(_ id: UUID, _ claim: String) throws {
+            let record = vault.directory.appendingPathComponent("\(id.uuidString).json")
+            let text = try String(contentsOf: record, encoding: .utf8)
+            XCTAssertTrue(text.contains("\"byteCount\":\(data.count)"))
+            try text.replacingOccurrences(of: "\"byteCount\":\(data.count)", with: "\"byteCount\":\(claim)")
+                .write(to: record, atomically: true, encoding: .utf8)
+        }
+        func bytesOnDisk() throws -> Int {
+            try FileManager.default.contentsOfDirectory(at: vault.directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "png" }.reduce(0) { try $0 + Data(contentsOf: $1).count }
+        }
+        for (index, claim) in ["0", "-5", "\"none\"", "9000000000000000000"].enumerated() {
+            let sticker = try vault.add(pngData: data, caption: "s\(index)", now: now.addingTimeInterval(Double(index)))
+            try lie(sticker.id, claim)
+            XCTAssertEqual(vault.stickers(privacyLockEnabled: false).first?.byteCount, data.count, claim)
+            XCTAssertLessThanOrEqual(try bytesOnDisk(), vault.limits.totalBytes)
+        }
+        XCTAssertEqual(vault.stickers(privacyLockEnabled: false).map(\.caption), ["s3", "s2"])
+
+        // A picture that grew after it was saved, and one whose record cannot be read.
+        let kept = vault.stickers(privacyLockEnabled: false)
+        try png(padding: 900).write(to: XCTUnwrap(vault.fileURL(filename: kept[0].filename)))
+        try Data("x".utf8).write(to: vault.directory.appendingPathComponent("\(kept[1].id.uuidString).json"))
+        try vault.add(pngData: data, caption: "s4", now: now.addingTimeInterval(9))
+        XCTAssertLessThanOrEqual(try bytesOnDisk(), vault.limits.totalBytes)
+        XCTAssertEqual(vault.stickers(privacyLockEnabled: false).map(\.caption), ["s4"])
+    }
+
     func testSearchCaptionsAndDeleting() throws {
         let vault = YapStickerCutoutVault(containerURL: folder)
         let otter = try vault.add(pngData: png(), caption: "Café otter", tag: "animals")
@@ -799,6 +1045,38 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(engine.cachedCount, 0)
     }
 
+    /// Finding 6.
+    func testADeletedTurnGetsNoSubtitleFromATranslationStillUnderWay() async {
+        let translator = StubTranslator()
+        let engine = translation(translator)
+        let (deleted, other) = (turn("Good morning"), turn("Good evening"))
+        let (en, es) = (english, spanish)
+        translator.during = { text in
+            guard text == "Good morning" else { return }
+            // Another turn's subtitle is under way at the same time, and is still wanted.
+            _ = await engine.attachSubtitle(to: other, from: en, to: es)
+            engine.removeSubtitle(turnID: deleted.id)
+        }
+        let late = await engine.attachSubtitle(to: deleted, from: english, to: spanish)
+        XCTAssertEqual(late, .failure(.superseded))
+        XCTAssertNil(engine.subtitle(for: deleted))
+        XCTAssertNotNil(engine.subtitle(for: other))
+        XCTAssertEqual(engine.cachedCount, 1)
+
+        // The same when it had a subtitle already and was being translated again.
+        translator.during = nil
+        _ = await engine.attachSubtitle(to: deleted, from: english, to: spanish)
+        XCTAssertNotNil(engine.subtitle(for: deleted))
+        var corrected = deleted
+        corrected.text = "Good morning, all"
+        translator.during = { _ in engine.removeSubtitle(turnID: deleted.id) }
+        let again = await engine.attachSubtitle(to: corrected, from: english, to: spanish)
+        XCTAssertEqual(again, .failure(.superseded))
+        XCTAssertNil(engine.subtitle(for: deleted))
+        XCTAssertNil(engine.subtitle(for: corrected))
+        XCTAssertEqual(engine.cachedCount, 1)
+    }
+
     // MARK: - Privacy of all five
 
     func testPrintingAValueDoesNotSayWhatIsInIt() throws {
@@ -810,6 +1088,8 @@ final class YapOnDeviceModelsTests: XCTestCase {
             YapVoiceprintConfirmation.created(try profile(secret, axis(0))),
             YapOnDevicePrompt(instructions: secret, prompt: secret, maxTokens: 1),
             YapDraftResult(text: secret, rejection: nil),
+            YapDraftTransform.replyFromHeard(context: secret),
+            [YapDraftTransform.replyFromHeard(context: secret)],
             YapOfflineMeetingCard(bullets: [secret], source: .model),
             YapSharedItem(url: secret, title: secret, text: secret),
             YapTranslationRequest(text: secret, source: language, target: spanish),
@@ -826,6 +1106,9 @@ final class YapOnDeviceModelsTests: XCTestCase {
                 XCTAssertFalse(text.contains(secret), "\(type(of: value))")
             }
         }
+        let transform = YapDraftTransform.replyFromHeard(context: secret)
+        XCTAssertFalse(transform.description.contains(secret) || transform.debugDescription.contains(secret))
+        XCTAssertTrue(Mirror(reflecting: transform).children.isEmpty)
     }
 
     /// The engines link nothing but Foundation, log nothing and reach no network.

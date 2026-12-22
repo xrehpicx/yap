@@ -101,12 +101,22 @@ public struct YapAcousticHighlightEngine: Sendable {
     }
 
     public let config: Config
+    /// What the last window said. For anything heard earlier, or not yet covered by a window,
+    /// ask `shouldSuppressSpeechTranscription(at:)`.
     public private(set) var shouldSuppressSpeechTranscription = false
-    /// Whether speech heard at `time` should be left out. Not when no window has said so
-    /// that recently: the tagger skips silence, and its last word must not stand for good.
+
+    /// When speech is to be left out, in order and apart from each other. A time belongs to
+    /// one of these when a window said so and no other window over the same time was to be
+    /// written down. Kept after `finish()` for what is still being transcribed, until the
+    /// next recording begins.
+    public private(set) var suppressedIntervals: [Range<TimeInterval>] = []
+    /// The end of the last window that was to be written down.
+    private var transcribedUntil = -TimeInterval.infinity
+
+    /// Whether speech heard at `time` should be left out: what was decided for that moment,
+    /// whatever has been heard since. Never for a time no window has covered.
     public func shouldSuppressSpeechTranscription(at time: TimeInterval) -> Bool {
-        guard shouldSuppressSpeechTranscription, let music else { return false }
-        return time >= music.start && time <= music.end
+        suppressedIntervals.last { $0.lowerBound <= time }?.contains(time) ?? false
     }
 
     /// The music playing now, up to the last window it was heard in.
@@ -188,6 +198,10 @@ public struct YapAcousticHighlightEngine: Sendable {
         if let last = lastFrameStart, frame.start < last {
             update.highlights += finish()
         }
+        if lastFrameStart == nil {
+            suppressedIntervals = []
+            transcribedUntil = -.infinity
+        }
         lastFrameStart = frame.start
         let end = frame.start + frame.duration
 
@@ -245,7 +259,31 @@ public struct YapAcousticHighlightEngine: Sendable {
         let singing = Self.strongest(Self.singingLabels, in: frame.probabilities)
         let isSpokenOver = speech >= config.speechOverMusic && speech >= singing
         shouldSuppressSpeechTranscription = isMusic && !isSpokenOver
+        note(frame.start..<end, isSuppressed: shouldSuppressSpeechTranscription)
         return closed
+    }
+
+    /// Windows come in the order they begin, and may overlap. Where two disagree the time is
+    /// written down: lyrics can be deleted, and what somebody said cannot be had back.
+    private mutating func note(_ window: Range<TimeInterval>, isSuppressed: Bool) {
+        if isSuppressed {
+            let start = max(window.lowerBound, transcribedUntil)
+            guard start < window.upperBound else { return }
+            if let last = suppressedIntervals.last, start <= last.upperBound {
+                suppressedIntervals[suppressedIntervals.count - 1] = last.lowerBound..<max(last.upperBound, window.upperBound)
+            } else {
+                suppressedIntervals.append(start..<window.upperBound)
+            }
+            return
+        }
+        transcribedUntil = max(transcribedUntil, window.upperBound)
+        var after: [Range<TimeInterval>] = []
+        while let last = suppressedIntervals.last, last.upperBound > window.lowerBound {
+            suppressedIntervals.removeLast()
+            if last.upperBound > window.upperBound { after.insert(max(last.lowerBound, window.upperBound)..<last.upperBound, at: 0) }
+            if last.lowerBound < window.lowerBound { after.insert(last.lowerBound..<window.lowerBound, at: 0) }
+        }
+        suppressedIntervals += after
     }
 
     private mutating func closeMusic() -> [YapAcousticHighlight] {

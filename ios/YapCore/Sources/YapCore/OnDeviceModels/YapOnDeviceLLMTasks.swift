@@ -123,11 +123,67 @@ enum YapOnDeviceText {
         })
     }
 
+    /// "No rush" and "can't wait" are manners, not a no.
+    private static func withoutManners(_ text: String) -> String {
+        replacing(#"\bno (?:rush|worries|problem|pressure)\b|\b(?:don't (?:hesitate|worry)|can't wait)\b"#, in: straight(text))
+    }
+
     static func isNegated(_ text: String) -> Bool {
-        // "No rush" and "can't wait" are manners, not a no.
-        let manners = #"\bno (?:rush|worries|problem|pressure)\b|\b(?:don't (?:hesitate|worry)|can't wait)\b"#
-        let plain = replacing(manners, in: straight(text))
-        return contains(#"\b(?:no|not|never|none|nothing|without|cannot|unable)\b|n't\b"#, in: plain)
+        contains(#"\b(?:no|not|never|none|nothing|without|cannot|unable)\b|n't\b"#, in: withoutManners(text))
+    }
+
+    // MARK: Yes and no
+
+    /// The part of a sentence that says one thing, and whether it says that it is not so.
+    struct Clause: Sendable {
+        var words: Set<String>
+        var isNegative: Bool
+    }
+
+    private static let negators =
+        #"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot|unable)\b|\b\w+n't\b|\b(?:ca|wo|do|does|did|is|are|was|were|has|have|had|could|should|would)nt\b"#
+    /// A no without a "not". With one it is a yes: "it isn't blocked".
+    private static let refusals =
+        #"\b(?:refus(?:e|es|ed|ing|al)|declin(?:e|es|ed|ing)|block(?:s|ed|er|ers|ing)?|reject(?:s|ed|ing|ion)?|den(?:y|ies|ied)|veto(?:es|ed)?|cancel\w*|call(?:ed|ing)? off|turn(?:ed|ing)? down|fail(?:s|ed)? to)\b"#
+    /// "No, …" answers somebody else, "…, didn't we?" asks, and "not only" is a yes.
+    private static let particles = #"^\W*no\b\s*[,.!]|\b\w+n't (?:i|we|you|he|she|it|they)\s*(?=\?)|\bnot only\b"#
+    /// Where a no stops counting. "And" only before a new subject: in "we didn't approve the
+    /// budget and the venue" it counts for both.
+    private static let clauseBreaks =
+        #"[;:—–]\s+|,?\s+(?:but|however|although|though|whereas|while|because|yet)\s+|,\s+(?=not\b)|,?\s+(?:and|so|then)\s+(?=(?:i|we|you|he|she|it|they|that|there|let's)\b)"#
+    /// The beginnings of the words for something being settled. Turned around, these do harm.
+    private static let outcomes: Set<String> = [
+        "appro", "agree", "accep", "confi", "launc", "relea", "merge", "finis", "compl", "ship", "shipp", "sign", "signe",
+        "hire", "hired", "fund", "funde",
+    ]
+
+    static func clauses(_ text: String) -> [Clause] {
+        sentences(withoutManners(text)).flatMap { sentence in
+            replacing(clauseBreaks, in: replacing(particles, in: sentence), with: "\n").components(separatedBy: "\n")
+        }.compactMap { part in
+            let words = content(replacing(negators, in: part, with: " "))
+            guard !words.isEmpty else { return nil }
+            return Clause(words: words, isNegative: contains(negators, in: part) != contains(refusals, in: part))
+        }
+    }
+
+    /// Whether `text` says yes where the conversation said no, or the other way around. It is
+    /// held against the clauses that share the most words with it. When those do not agree
+    /// among themselves there is no telling, and that counts as turned around too.
+    ///
+    /// - Parameter names: words that say who, not what. They are in too many clauses to tell.
+    static func turnsAround(_ text: String, said: [Clause], names: Set<String>) -> Bool {
+        clauses(text).contains { claim in
+            let words = claim.words.subtracting(names)
+            // "We did not approve it" has no budget in it, and is still about the budget.
+            for word in words.intersection(outcomes) {
+                let uses = said.filter { $0.words.contains(word) }
+                if !uses.isEmpty, uses.allSatisfy({ $0.isNegative != claim.isNegative }) { return true }
+            }
+            let shared = said.map { $0.words.intersection(words).count }
+            guard let most = shared.max(), most > 0, most * 2 >= words.count else { return false }
+            return zip(said, shared).contains { $1 == most && $0.isNegative != claim.isNegative }
+        }
     }
 
     /// Cut on a word when it is too long.
@@ -159,7 +215,8 @@ enum YapOnDeviceText {
 
 // MARK: - Keyboard drafts
 
-public enum YapDraftTransform: Equatable, Sendable {
+/// Private because of what was heard: a log line may well mention the transform.
+public enum YapDraftTransform: Equatable, Sendable, YapPrivateContent {
     case shorter
     case warmer
     case direct
@@ -483,6 +540,8 @@ public enum YapMeetingCardTasks {
         let source = YapOnDeviceText.content(transcript)
         let numbers = YapOnDeviceText.numbers(transcript)
         let links = YapOnDeviceText.links(transcript)
+        let said = turns.flatMap { YapOnDeviceText.clauses($0.text) }
+        let names = turns.reduce(into: Set<String>()) { $0.formUnion(YapOnDeviceText.content($1.speaker)) }
 
         var found: [Section: [String]] = [:]
         var section: Section?
@@ -499,7 +558,8 @@ public enum YapMeetingCardTasks {
             guard !line.isEmpty, section != nil || isListed else { continue }
             guard !YapOnDeviceText.contains(#"^\W*(?:none|n/a|nothing|no (?:decisions?|open (?:loops?|questions?|items?)))\b[^.]{0,20}\W*$"#, in: line) else { continue }
             guard YapOnDeviceText.numbers(line).isSubset(of: numbers), YapOnDeviceText.links(line).isSubset(of: links),
-                  YapOnDeviceText.support(for: line, in: source) >= 0.5 else { continue }
+                  YapOnDeviceText.support(for: line, in: source) >= 0.5,
+                  !YapOnDeviceText.turnsAround(line, said: said, names: names) else { continue }
             found[section ?? .bullets, default: []].append(line)
         }
         let card = YapOfflineMeetingCard(

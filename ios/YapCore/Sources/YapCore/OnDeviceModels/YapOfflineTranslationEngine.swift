@@ -85,7 +85,8 @@ public enum YapTranslationFailure: Error, Equatable, Sendable {
     /// These have to be downloaded first. Yap never does that by itself.
     case packsMissing([YapTranslationLanguage])
     case privacyLocked
-    /// The user typed on, Privacy Lock came on or a pack went, while this was under way.
+    /// The user typed on, the turn was deleted, Privacy Lock came on or a pack went, while
+    /// this was under way.
     case superseded
     case failed
 }
@@ -112,6 +113,15 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
         var cacheOrder: [YapTranslationRequest] = []
         var subtitles: [UUID: YapBilingualSubtitle] = [:]
         var subtitleOrder: [UUID] = []
+        /// Subtitles being made, by turn and by ticket. One whose ticket is gone when its
+        /// answer comes belongs to a turn that was deleted.
+        var attaching: [UUID: [Int: YapTranslationRequest]] = [:]
+        var latestTicket = 0
+
+        /// Whether a subtitle is still wanted. Yes for a translation that is for no turn.
+        func isWanted(_ ticket: Ticket?) -> Bool {
+            ticket.map { attaching[$0.turnID]?[$0.number] != nil } ?? true
+        }
 
         mutating func forgetText() {
             generation += 1
@@ -120,6 +130,11 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
             subtitles = [:]
             subtitleOrder = []
         }
+    }
+
+    private struct Ticket {
+        var turnID: UUID
+        var number: Int
     }
 
     private let translator: any YapOfflineTranslating
@@ -219,15 +234,25 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     public func translate(
         _ text: String, from source: YapTranslationLanguage, to target: YapTranslationLanguage
     ) async -> Result<YapTranslation, YapTranslationFailure> {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let request = YapTranslationRequest(text: text, source: source, target: target)
+        await translate(Self.request(text, from: source, to: target), for: nil)
+    }
+
+    private static func request(
+        _ text: String, from source: YapTranslationLanguage, to target: YapTranslationLanguage
+    ) -> YapTranslationRequest {
+        YapTranslationRequest(text: text.trimmingCharacters(in: .whitespacesAndNewlines), source: source, target: target)
+    }
+
+    private func translate(
+        _ request: YapTranslationRequest, for ticket: Ticket?
+    ) async -> Result<YapTranslation, YapTranslationFailure> {
         let generation: Int
         switch start(request) {
         case .answered(let result): return result
         case .ask(let current): generation = current
         }
         let answer = try? await translator.translate(request)
-        return finish(request, answer: answer, generation: generation)
+        return finish(request, answer: answer, generation: generation, ticket: ticket)
     }
 
     private func start(_ request: YapTranslationRequest) -> Start {
@@ -244,11 +269,11 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     }
 
     private func finish(
-        _ request: YapTranslationRequest, answer: String?, generation: Int
+        _ request: YapTranslationRequest, answer: String?, generation: Int, ticket: Ticket?
     ) -> Result<YapTranslation, YapTranslationFailure> {
         lock.withLock {
             guard !state.isLocked else { return .failure(.privacyLocked) }
-            guard state.generation == generation else { return .failure(.superseded) }
+            guard state.generation == generation, state.isWanted(ticket) else { return .failure(.superseded) }
             let translated = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !translated.isEmpty else { return .failure(.failed) }
             let translation = YapTranslation(
@@ -274,21 +299,32 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     public func attachSubtitle(
         to turn: YapTranscriptTurn, from source: YapTranslationLanguage, to target: YapTranslationLanguage
     ) async -> Result<YapBilingualSubtitle, YapTranslationFailure> {
-        let generation = lock.withLock { state.generation }
-        switch await translate(turn.text, from: source, to: target) {
+        let request = Self.request(turn.text, from: source, to: target)
+        let (generation, ticket) = lock.withLock {
+            state.latestTicket += 1
+            state.attaching[turn.id, default: [:]][state.latestTicket] = request
+            return (state.generation, Ticket(turnID: turn.id, number: state.latestTicket))
+        }
+        defer {
+            lock.withLock {
+                state.attaching[ticket.turnID]?[ticket.number] = nil
+                if state.attaching[ticket.turnID]?.isEmpty == true { state.attaching[ticket.turnID] = nil }
+            }
+        }
+        switch await translate(request, for: ticket) {
         case .failure(let failure): return .failure(failure)
         case .success(let translation):
             let subtitle = YapBilingualSubtitle(
                 turnID: turn.id, originalText: turn.text, translatedText: translation.translatedText,
                 sourceLanguage: source, targetLanguage: target
             )
-            return keep(subtitle, generation: generation) ? .success(subtitle) : .failure(.superseded)
+            return keep(subtitle, generation: generation, ticket: ticket) ? .success(subtitle) : .failure(.superseded)
         }
     }
 
-    private func keep(_ subtitle: YapBilingualSubtitle, generation: Int) -> Bool {
+    private func keep(_ subtitle: YapBilingualSubtitle, generation: Int, ticket: Ticket) -> Bool {
         lock.withLock {
-            guard !state.isLocked, state.generation == generation else { return false }
+            guard !state.isLocked, state.generation == generation, state.isWanted(ticket) else { return false }
             state.subtitles[subtitle.turnID] = subtitle
             state.subtitleOrder.removeAll { $0 == subtitle.turnID }
             state.subtitleOrder.append(subtitle.turnID)
@@ -303,14 +339,18 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
         lock.withLock { state.subtitles[turn.id] }.flatMap { $0.originalText == turn.text ? $0 : nil }
     }
 
-    /// The turn was deleted. What the cache has of it goes too.
+    /// The turn was deleted. What the cache has of it goes too, and a translation of it that
+    /// is still on its way is dropped when it comes. Those of other turns go on.
     public func removeSubtitle(turnID: UUID) {
         lock.withLock {
-            guard let gone = state.subtitles.removeValue(forKey: turnID) else { return }
-            state.subtitleOrder.removeAll { $0 == turnID }
-            let text = gone.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-            state.cacheOrder.removeAll { $0.text == text }
-            state.cache = state.cache.filter { $0.key.text != text }
+            var texts = Set((state.attaching.removeValue(forKey: turnID) ?? [:]).values.map(\.text))
+            if let gone = state.subtitles.removeValue(forKey: turnID) {
+                state.subtitleOrder.removeAll { $0 == turnID }
+                texts.insert(gone.originalText.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            guard !texts.isEmpty else { return }
+            state.cacheOrder.removeAll { texts.contains($0.text) }
+            state.cache = state.cache.filter { !texts.contains($0.key.text) }
         }
     }
 }
