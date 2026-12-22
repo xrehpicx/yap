@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import UIKit
+import YapCore
 
 /// Reads a photo or a cover for a widget without ever holding the whole picture in memory.
 ///
@@ -22,6 +23,9 @@ enum YapWidgetImageLoader {
     /// The most pictures one timeline entry decodes.
     static let maxThumbnailsPerEntry = 3
 
+    /// The largest file that is read, as it is on disk. Yap’s own are far smaller.
+    static let maxFileBytes = 8 * 1024 * 1024
+
     /// What is asked for, brought within 1 and `maxPixels`.
     static func clamped(_ maxPixelSize: Int) -> Int {
         min(maxPixels, max(1, maxPixelSize))
@@ -36,10 +40,11 @@ enum YapWidgetImageLoader {
     }
 
     static func cgThumbnail(at url: URL, maxPixelSize: Int = grid) -> CGImage? {
-        guard url.isFileURL else { return nil }
-        // The file is read as it is needed and never kept decoded at full size.
+        // Through the store, which follows no link. What is held is the compressed file: it is
+        // never kept decoded at full size.
+        guard let file = YapSharedStore.pictureData(at: url, maximumBytes: maxFileBytes) else { return nil }
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+        guard let source = CGImageSourceCreateWithData(file as CFData, sourceOptions),
               CGImageSourceGetCount(source) > 0 else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

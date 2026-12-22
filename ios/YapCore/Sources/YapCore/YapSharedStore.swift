@@ -1084,11 +1084,14 @@ public final class YapSharedStore: @unchecked Sendable {
         containerURL.appendingPathComponent("\(key.rawValue).json")
     }
 
+    private static func openedFolder(at url: URL) -> Int32 {
+        open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    }
+
     /// Yap's folder, opened, and never one that a link in its place leads to: that throws
     /// `unreadable`. `nil` when there is none and `creating` is off. The caller closes it.
     private func openFolder(creating: Bool) throws -> Int32? {
-        func opened() -> Int32 { open(containerURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
-        var folder = opened()
+        var folder = Self.openedFolder(at: containerURL)
         // Only where the name is free: a link to nowhere is not ENOENT.
         if folder < 0, errno == ENOENT, creating {
             do {
@@ -1097,7 +1100,7 @@ public final class YapSharedStore: @unchecked Sendable {
                 throw YapDrawerStorageError.notSaved
             }
             // A link may have been put there since, so this one does not follow it either.
-            folder = opened()
+            folder = Self.openedFolder(at: containerURL)
         }
         if folder >= 0 { return folder }
         guard errno == ENOENT else { throw YapDrawerStorageError.unreadable }
@@ -1126,6 +1129,44 @@ public final class YapSharedStore: @unchecked Sendable {
         defer { close(folder) }
         try YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
             .save(data, as: name, replacingLinks: true)
+    }
+
+    /// Does `work` in a folder inside Yap's, with both of them opened and neither a link:
+    /// one in place of either is an error, and nothing is read, written or deleted where it
+    /// leads. `nil`, with nothing done, when there is no folder and `creating` is off.
+    func withSubfolder<Result>(
+        _ name: String, creating: Bool = false, _ work: (YapDrawerDirectory) throws -> Result
+    ) throws -> Result? {
+        guard let root = try openFolder(creating: creating) else { return nil }
+        defer { close(root) }
+        guard let folder = try YapDrawerFolder.child(name, of: root, creating: creating) else { return nil }
+        defer { close(folder) }
+        return try work(YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder))
+    }
+
+    /// Deletes a folder inside Yap's with all that is in it. A link in its place is deleted,
+    /// and what it leads to is left alone.
+    func removeSubfolder(_ name: String) {
+        guard let root = try? openFolder(creating: false) else { return }
+        defer { close(root) }
+        try? YapDrawerDirectory(descriptor: root, protector: .sameAsFolder).removeAll(name)
+    }
+
+    /// What is in a photo or a cover, for whoever was handed its URL and has no store: a file
+    /// in a folder inside Yap's. `nil` when there is none, when it is larger than
+    /// `maximumBytes`, and when it, its folder or Yap's folder is a link.
+    public static func pictureData(at url: URL, maximumBytes: Int) -> Data? {
+        guard url.isFileURL else { return nil }
+        let folder = url.deletingLastPathComponent()
+        let root = openedFolder(at: folder.deletingLastPathComponent())
+        guard root >= 0 else { return nil }
+        defer { close(root) }
+        guard let descriptor = try? YapDrawerFolder.child(folder.lastPathComponent, of: root, creating: false) else {
+            return nil
+        }
+        defer { close(descriptor) }
+        return try? YapDrawerDirectory(descriptor: descriptor, protector: .sameAsFolder)
+            .data(of: url.lastPathComponent, maximumBytes: maximumBytes)
     }
 
     /// Returns whether the value can be read back: its file was written, or, where it is

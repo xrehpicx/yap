@@ -772,7 +772,22 @@ public extension YapSharedStore {
     }
 
     func visualMomentImageData(for moment: YapVisualMoment) -> Data? {
-        visualMomentImageURL(for: moment).flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+        visualMomentImageData(filename: moment.imageFilename)
+    }
+
+    // The photos and clips are read, saved and deleted in the opened folder (`withSubfolder`),
+    // so that a link in place of it, or of Yap's folder, is never followed.
+
+    func visualMomentImageData(filename: String) -> Data? {
+        guard YapVisualMoment.isValidImageFilename(filename) else { return nil }
+        return (try? withSubfolder(Self.visualMomentsDirectoryName) {
+            try $0.data(of: filename, maximumBytes: .max - 1)
+        }) ?? nil
+    }
+
+    internal func hasVisualMomentImage(filename: String) -> Bool {
+        guard YapVisualMoment.isValidImageFilename(filename) else { return false }
+        return (try? withSubfolder(Self.visualMomentsDirectoryName) { $0.hasFile(filename) }) ?? false
     }
 
     /// The most clips kept, and the most room they take. Past either the oldest go.
@@ -797,22 +812,21 @@ public extension YapSharedStore {
     @discardableResult
     func addVisualMoment(_ moment: YapVisualMoment, posterJPEG: Data, movieAt movieURL: URL) -> Bool {
         let fileManager = FileManager.default
-        guard let video = moment.video, let destination = visualMomentVideoURL(filename: video.filename) else {
+        guard let video = moment.video, YapVisualVideo.isValidFilename(video.filename) else {
             try? fileManager.removeItem(at: movieURL)
             return false
         }
         do {
-            try fileManager.createDirectory(at: visualMomentsDirectory, withIntermediateDirectories: true)
-            if fileManager.fileExists(atPath: destination.path) {
-                try fileManager.removeItem(at: destination)
+            let moved: Void? = try withSubfolder(Self.visualMomentsDirectoryName, creating: true) {
+                try $0.moveIn(fileAt: movieURL.path, as: video.filename)
             }
-            try fileManager.moveItem(at: movieURL, to: destination)
+            guard moved != nil else { throw YapDrawerStorageError.notSaved }
         } catch {
             try? fileManager.removeItem(at: movieURL)
             return false
         }
         guard addVisualMoment(moment, jpegData: posterJPEG) else {
-            try? fileManager.removeItem(at: destination)
+            removeVisualMomentFiles([video.filename])
             return false
         }
         return true
@@ -837,10 +851,12 @@ public extension YapSharedStore {
     /// a file that is not there. Returns `false` when the photo could not be written.
     @discardableResult
     func addVisualMoment(_ moment: YapVisualMoment, jpegData: Data) -> Bool {
-        guard !jpegData.isEmpty, let url = visualMomentImageURL(for: moment) else { return false }
+        guard !jpegData.isEmpty, YapVisualMoment.isValidImageFilename(moment.imageFilename) else { return false }
         do {
-            try FileManager.default.createDirectory(at: visualMomentsDirectory, withIntermediateDirectories: true)
-            try jpegData.write(to: url, options: .atomic)
+            let saved: Void? = try withSubfolder(Self.visualMomentsDirectoryName, creating: true) {
+                try $0.save(jpegData, as: moment.imageFilename, replacingLinks: true)
+            }
+            guard saved != nil else { return false }
         } catch {
             return false
         }
@@ -1015,7 +1031,7 @@ public extension YapSharedStore {
         rememberPrivateCovers(of: removed)
         rememberPhotoCoverVersions(of: removed)
         saveVisualMomentRecords([])
-        try? FileManager.default.removeItem(at: visualMomentsDirectory)
+        removeSubfolder(Self.visualMomentsDirectoryName)
     }
 
     // MARK: Covers the Mac Made From Private Photos
@@ -1170,29 +1186,28 @@ public extension YapSharedStore {
             saveVisualMomentRecords(moments.filter { survivors.contains($0.id) })
         }
         let named = Set(moments.filter { survivors.contains($0.id) }.flatMap(\.filenames))
-        for file in files where !named.contains(file.name) {
-            try? FileManager.default.removeItem(at: visualMomentsDirectory.appendingPathComponent(file.name))
-        }
+        removeVisualMomentFiles(files.map(\.name).filter { !named.contains($0) })
         return removed.map(\.id)
     }
 
     /// Deletes the moment's photo or poster, and its clip.
     private func removeVisualMomentImage(_ moment: YapVisualMoment) {
-        for url in [visualMomentImageURL(for: moment), visualMomentVideoURL(for: moment)] {
-            if let url {
-                try? FileManager.default.removeItem(at: url)
-            }
+        removeVisualMomentFiles(
+            [moment.imageFilename].filter(YapVisualMoment.isValidImageFilename)
+                + [moment.video?.filename].compactMap { $0 }.filter(YapVisualVideo.isValidFilename)
+        )
+    }
+
+    private func removeVisualMomentFiles(_ names: [String]) {
+        guard !names.isEmpty else { return }
+        _ = try? withSubfolder(Self.visualMomentsDirectoryName) { folder in
+            for name in names { try? folder.removeAll(name) }
         }
     }
 
     private func visualMomentFiles() -> [(name: String, bytes: Int)] {
-        let keys: [URLResourceKey] = [.fileSizeKey]
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: visualMomentsDirectory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
-        )) ?? []
-        return urls.map { url in
-            (url.lastPathComponent, (try? url.resourceValues(forKeys: Set(keys)))?.fileSize ?? 0)
-        }
+        let entries = (try? withSubfolder(Self.visualMomentsDirectoryName) { try $0.entries() }) ?? []
+        return entries.filter { !$0.name.hasPrefix(".") }.map { ($0.name, $0.byteCount) }
     }
 
     /// A day has one cover. When `preferred` is one, it replaces any other on its day;

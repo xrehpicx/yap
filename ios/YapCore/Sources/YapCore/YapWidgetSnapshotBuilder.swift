@@ -325,11 +325,7 @@ public enum YapWidgetSnapshotBuilder {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> YapVibesWidgetSnapshot {
-        func existing(_ url: URL?) -> URL? {
-            guard let url, FileManager.default.fileExists(atPath: url.path) else { return nil }
-            return url
-        }
-        return vibes(
+        vibes(
             mac: store.loadVibesSnapshot(),
             turns: store.loadTurns(),
             dictations: store.loadHistory(),
@@ -343,8 +339,8 @@ public enum YapWidgetSnapshotBuilder {
             privacyLockEnabled: store.loadPrivacyLockEnabled(),
             now: now,
             calendar: calendar,
-            localCoverURL: { existing(store.visualMomentImageURL(filename: $0)) },
-            mirroredArtworkURL: { existing(store.widgetArtworkURL(id: $0)) }
+            localCoverURL: { store.hasVisualMomentImage(filename: $0) ? store.visualMomentImageURL(filename: $0) : nil },
+            mirroredArtworkURL: { store.hasWidgetArtwork(id: $0) ? store.widgetArtworkURL(id: $0) : nil }
         )
     }
 

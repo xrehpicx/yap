@@ -811,10 +811,9 @@ final class YapVisualImageLoader: @unchecked Sendable {
         if let ready = memoryImage(filename: filename, maxPixel: maxPixel) {
             return ready
         }
-        guard let url = store.visualMomentImageURL(filename: filename) else { return nil }
         let generation = forgetCount(filename)
         let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+            guard let data = store.visualMomentImageData(filename: filename),
                   let image = YapVisualImageProcessor.decode(data, maxPixel: maxPixel) else { return nil }
             return UIImage(cgImage: image)
         }.value

@@ -195,7 +195,7 @@ struct YapDrawerFolder: Sendable {
     }
 
     /// The folder `name` in an open one. `nil` when there is none.
-    private static func child(_ name: String, of parent: Int32, creating: Bool) throws -> Int32? {
+    static func child(_ name: String, of parent: Int32, creating: Bool) throws -> Int32? {
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var folder = openat(parent, name, flags)
         // Only where the name is free: a link to a folder that is gone is not ENOENT.
@@ -237,6 +237,7 @@ struct YapDrawerDirectory {
         var isRegularFile: Bool
         var isDirectory: Bool
         var byteCount: Int
+        var modifiedAt: Date
     }
 
     // MARK: Reading
@@ -274,8 +275,14 @@ struct YapDrawerDirectory {
         }
     }
 
-    /// Everything in the folder but the lock.
-    func entries() throws -> [Entry] {
+    /// Whether there is a file of this name. A link is not one, wherever it leads.
+    func hasFile(_ name: String) -> Bool {
+        var info = stat()
+        return fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 && info.st_mode & S_IFMT == S_IFREG
+    }
+
+    /// Everything in the folder, and the lock only when it is asked for.
+    func entries(includingLock: Bool = false) throws -> [Entry] {
         // Opened again, as reading a folder moves its descriptor along.
         let listing = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard listing >= 0 else { throw YapDrawerStorageError.unreadable }
@@ -289,12 +296,14 @@ struct YapDrawerDirectory {
             let name = withUnsafePointer(to: &next.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(next.pointee.d_namlen) + 1) { String(cString: $0) }
             }
-            guard ![".", "..", YapDrawerFolder.lockName].contains(name) else { continue }
+            guard name != ".", name != "..", includingLock || name != YapDrawerFolder.lockName else { continue }
             var info = stat()
             guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
             let kind = info.st_mode & S_IFMT
             entries.append(Entry(
-                name: name, isRegularFile: kind == S_IFREG, isDirectory: kind == S_IFDIR, byteCount: Int(info.st_size)
+                name: name, isRegularFile: kind == S_IFREG, isDirectory: kind == S_IFDIR, byteCount: Int(info.st_size),
+                modifiedAt: Date(timeIntervalSince1970:
+                    TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
             ))
         }
         return entries
@@ -311,10 +320,15 @@ struct YapDrawerDirectory {
         if !replacingLinks, fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
             guard info.st_mode & S_IFMT == S_IFREG else { throw YapDrawerStorageError.unreadable }
         }
+        try replace(name) { Self.writeAll(data, to: $0) }
+    }
+
+    /// Puts a new file, filled by `fill`, in the place of `name` in one step.
+    private func replace(_ name: String, _ fill: (Int32) -> Bool) throws {
         let unfinished = Self.unfinishedPrefix + UUID().uuidString
         let file = openat(descriptor, unfinished, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw YapDrawerStorageError.notSaved }
-        let isWritten = protector.protect(file) && Self.writeAll(data, to: file) && fsync(file) == 0
+        let isWritten = protector.protect(file) && fill(file) && fsync(file) == 0
         close(file)
         guard isWritten, renameat(descriptor, unfinished, descriptor, name) == 0 else {
             unlinkat(descriptor, unfinished, 0)
@@ -326,6 +340,55 @@ struct YapDrawerDirectory {
     /// there is fine.
     func remove(_ name: String) throws {
         guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else { throw YapDrawerStorageError.notSaved }
+    }
+
+    /// Deletes whatever has this name: a file, a link and not what it leads to, or a folder
+    /// with all that is in it. Nothing there is fine.
+    func removeAll(_ name: String) throws {
+        if unlinkat(descriptor, name, 0) == 0 || errno == ENOENT { return }
+        guard let folder = try YapDrawerFolder.child(name, of: descriptor, creating: false) else { return }
+        defer { close(folder) }
+        let inside = YapDrawerDirectory(descriptor: folder, protector: protector)
+        for entry in try inside.entries(includingLock: true) { try inside.removeAll(entry.name) }
+        guard unlinkat(descriptor, name, AT_REMOVEDIR) == 0 || errno == ENOENT else {
+            throw YapDrawerStorageError.notSaved
+        }
+    }
+
+    /// Marks a file as changed now. A link in its place is marked, and not what it leads to.
+    func touch(_ name: String) {
+        utimensat(descriptor, name, nil, AT_SYMLINK_NOFOLLOW)
+    }
+
+    /// Moves the file at `path` here, in place of any of the same name. It keeps the
+    /// protection it has. Throws when it is not a file, a link to one included.
+    func moveIn(fileAt path: String, as name: String) throws {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw YapDrawerStorageError.unreadable }
+        if renameat(AT_FDCWD, path, descriptor, name) == 0 {
+            // Something else may have been put there since it was looked at.
+            guard hasFile(name) else {
+                try? removeAll(name)
+                throw YapDrawerStorageError.unreadable
+            }
+            return
+        }
+        // On another disk it can only be copied.
+        guard errno == EXDEV else { throw YapDrawerStorageError.notSaved }
+        try copyIn(fileAt: path, as: name)
+        unlink(path)
+    }
+
+    /// Copies the file at `path` here in one step, without holding it in memory.
+    func copyIn(fileAt path: String, as name: String) throws {
+        let source = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard source >= 0 else { throw YapDrawerStorageError.unreadable }
+        defer { close(source) }
+        var info = stat()
+        guard fstat(source, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw YapDrawerStorageError.unreadable
+        }
+        try replace(name) { fcopyfile(source, $0, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 }
     }
 
     /// Deletes what a process that was ended in the middle of `save` left. With the lock

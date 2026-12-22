@@ -186,6 +186,8 @@ public extension YapSharedStore {
     }
 
     // MARK: - Covers For The Widgets
+    // Everything here is done in the opened folder (`withSubfolder`). A link in place of it, or
+    // of Yap's folder, is not followed: there are no covers then, and none is saved or deleted.
 
     /// `widget-artwork/` in the shared container.
     var widgetArtworkDirectory: URL {
@@ -201,12 +203,13 @@ public extension YapSharedStore {
     }
 
     func hasWidgetArtwork(id: String) -> Bool {
-        widgetArtworkURL(id: id).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        guard let name = YapWidgetArtwork.filename(for: id) else { return false }
+        return (try? withSubfolder(YapWidgetArtwork.directoryName) { $0.hasFile(name) }) ?? false
     }
 
     /// The covers there are copies of, the one used last first.
     func widgetArtworkIDs() -> [String] {
-        widgetArtworkFiles().map(\.id)
+        ((try? withSubfolder(YapWidgetArtwork.directoryName) { Self.widgetArtworkFiles(in: $0) }) ?? []).map(\.id)
     }
 
     /// Keeps `jpegData` as the widgets' copy of cover `id`, then makes room.
@@ -217,16 +220,18 @@ public extension YapSharedStore {
     /// - Parameter privateIDs: those artwork ids. Read from the store when left out.
     @discardableResult
     func saveWidgetArtwork(jpegData: Data, id: String, privateIDs: Set<String>? = nil) -> Bool {
-        guard let url = widgetArtworkURL(id: id) else { return false }
+        guard let name = YapWidgetArtwork.filename(for: id) else { return false }
         let privateIDs = privateIDs ?? privateCoverArtworkIDs()
         guard !privateIDs.contains(id) else {
-            try? FileManager.default.removeItem(at: url)
+            removeWidgetArtwork(id: id)
             return false
         }
         guard !jpegData.isEmpty, jpegData.count <= YapWidgetArtwork.maxBytes else { return false }
         do {
-            try FileManager.default.createDirectory(at: widgetArtworkDirectory, withIntermediateDirectories: true)
-            try jpegData.write(to: url, options: .atomic)
+            let saved: Void? = try withSubfolder(YapWidgetArtwork.directoryName, creating: true) {
+                try $0.save(jpegData, as: name, replacingLinks: true)
+            }
+            guard saved != nil else { return false }
         } catch {
             return false
         }
@@ -236,25 +241,27 @@ public extension YapSharedStore {
 
     /// Marks a copy as just used, which is what making room goes by.
     func touchWidgetArtwork(id: String) {
-        guard let url = widgetArtworkURL(id: id) else { return }
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        guard let name = YapWidgetArtwork.filename(for: id) else { return }
+        _ = try? withSubfolder(YapWidgetArtwork.directoryName) { $0.touch(name) }
     }
 
     func removeWidgetArtwork(id: String) {
-        guard let url = widgetArtworkURL(id: id) else { return }
-        try? FileManager.default.removeItem(at: url)
+        guard let name = YapWidgetArtwork.filename(for: id) else { return }
+        _ = try? withSubfolder(YapWidgetArtwork.directoryName) { try $0.removeAll(name) }
     }
 
     /// Removes every copy of a cover Privacy Lock hides. Returns how many went.
     @discardableResult
     func purgePrivateWidgetArtwork(privateIDs: Set<String>? = nil) -> Int {
         let privateIDs = privateIDs ?? privateCoverArtworkIDs()
-        var removed = 0
-        for file in widgetArtworkFiles() where privateIDs.contains(file.id) {
-            try? FileManager.default.removeItem(at: file.url)
-            removed += 1
-        }
-        return removed
+        return (try? withSubfolder(YapWidgetArtwork.directoryName) { folder in
+            var removed = 0
+            for file in Self.widgetArtworkFiles(in: folder) where privateIDs.contains(file.id) {
+                try? folder.removeAll(file.name)
+                removed += 1
+            }
+            return removed
+        }) ?? 0
     }
 
     /// Removes what does not belong, every copy of a cover Privacy Lock hides, and then
@@ -262,44 +269,43 @@ public extension YapSharedStore {
     /// `maxBytes` are left. `kept` always stays.
     func pruneWidgetArtwork(keeping kept: String? = nil, privateIDs: Set<String>? = nil) {
         let privateIDs = privateIDs ?? privateCoverArtworkIDs()
-        var count = 0
-        var bytes = 0
-        for file in widgetArtworkFiles(removingStrays: true) {
-            if privateIDs.contains(file.id) {
-                try? FileManager.default.removeItem(at: file.url)
-                continue
-            }
-            let fits = count < YapWidgetArtwork.maxImages && bytes + file.bytes <= YapWidgetArtwork.maxBytes
-            if file.id == kept || fits {
-                count += 1
-                bytes += file.bytes
-            } else {
-                try? FileManager.default.removeItem(at: file.url)
+        _ = try? withSubfolder(YapWidgetArtwork.directoryName) { folder in
+            var count = 0
+            var bytes = 0
+            for file in Self.widgetArtworkFiles(in: folder, removingStrays: true) {
+                if privateIDs.contains(file.id) {
+                    try? folder.removeAll(file.name)
+                    continue
+                }
+                let fits = count < YapWidgetArtwork.maxImages && bytes + file.bytes <= YapWidgetArtwork.maxBytes
+                if file.id == kept || fits {
+                    count += 1
+                    bytes += file.bytes
+                } else {
+                    try? folder.removeAll(file.name)
+                }
             }
         }
     }
 
     /// Unpairing: the covers belonged to that computer.
     func clearWidgetArtwork() {
-        try? FileManager.default.removeItem(at: widgetArtworkDirectory)
+        removeSubfolder(YapWidgetArtwork.directoryName)
     }
 
     /// The copies in the directory, the one used last first, with the one being kept
     /// counted before any other when making room.
-    private func widgetArtworkFiles(removingStrays: Bool = false) -> [(id: String, url: URL, used: Date, bytes: Int)] {
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: widgetArtworkDirectory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
-        ) else { return [] }
-        var covers: [(id: String, url: URL, used: Date, bytes: Int)] = []
-        for file in files {
-            guard let id = YapWidgetArtwork.id(ofFileNamed: file.lastPathComponent) else {
-                // Nothing but covers belongs here.
-                if removingStrays { try? FileManager.default.removeItem(at: file) }
+    private static func widgetArtworkFiles(
+        in folder: YapDrawerDirectory, removingStrays: Bool = false
+    ) -> [(id: String, name: String, used: Date, bytes: Int)] {
+        var covers: [(id: String, name: String, used: Date, bytes: Int)] = []
+        for file in (try? folder.entries()) ?? [] where !file.name.hasPrefix(".") {
+            guard file.isRegularFile, let id = YapWidgetArtwork.id(ofFileNamed: file.name) else {
+                // Nothing but covers belongs here, and a link is not one.
+                if removingStrays { try? folder.removeAll(file.name) }
                 continue
             }
-            let values = try? file.resourceValues(forKeys: Set(keys))
-            covers.append((id, file, values?.contentModificationDate ?? .distantPast, values?.fileSize ?? 0))
+            covers.append((id, file.name, file.modifiedAt, file.byteCount))
         }
         return covers.sorted { $0.used != $1.used ? $0.used > $1.used : $0.id < $1.id }
     }

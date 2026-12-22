@@ -4,6 +4,7 @@ import XCTest
 
 /// Settings that are there and cannot be read have Privacy Lock on, wherever Yap reads them:
 /// the app, its keyboard and the keyboard's sandbox in the app all go through `loadSettings`.
+/// And nothing the store keeps is read, saved or deleted through a link.
 final class YapSettingsFailClosedTests: XCTestCase {
     private static let key = "yap.shared.settings.v1"
     private var folder: URL!
@@ -235,6 +236,242 @@ final class YapSettingsFailClosedTests: XCTestCase {
         XCTAssertTrue(store.loadSettings().autoCopyDictations, "read from its file")
         XCTAssertTrue(store.isPrivacyLockConfirmedOff())
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: deep.path), [file.lastPathComponent])
+    }
+
+    // MARK: Covers And Photos
+
+    private static let cover = String(repeating: "a", count: 32)
+    private static let otherCover = String(repeating: "b", count: 32)
+
+    /// Every file under `root`, and where every link in it leads.
+    private func tree(_ root: URL) throws -> [String: Data] {
+        var found: [String: Data] = [:]
+        for name in try FileManager.default.subpathsOfDirectory(atPath: root.path) {
+            let url = root.appendingPathComponent(name)
+            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) {
+                found[name] = Data("-> \(target)".utf8)
+            } else {
+                found[name] = (try? Data(contentsOf: url)) ?? Data("folder".utf8)
+            }
+        }
+        return found
+    }
+
+    private func newMovie() throws -> URL {
+        let url = folder.deletingLastPathComponent().appendingPathComponent("\(suite)-\(UUID().uuidString).mov")
+        try Data("movie".utf8).write(to: url)
+        return url
+    }
+
+    private func newClip() -> YapVisualMoment {
+        let id = UUID()
+        return YapVisualMoment(id: id, kind: .slide, video: YapVisualVideo(
+            filename: YapVisualVideo.filename(for: id), durationSeconds: 1, pixelWidth: 4, pixelHeight: 3, byteCount: 5
+        ))
+    }
+
+    /// Everything that saves, reads or deletes a cover or a photo, `kept` being one that is
+    /// there behind the link.
+    private func useEveryPicture(kept: YapVisualMoment, line: UInt = #line) throws {
+        XCTAssertFalse(store.saveWidgetArtwork(jpegData: Data([1, 2, 3]), id: Self.cover, privateIDs: []), line: line)
+        XCTAssertFalse(store.saveWidgetArtwork(jpegData: Data([1, 2, 3]), id: Self.otherCover, privateIDs: []), line: line)
+        // One that became private is deleted on the way, and not through a link.
+        XCTAssertFalse(store.saveWidgetArtwork(jpegData: Data([1]), id: Self.cover, privateIDs: [Self.cover]), line: line)
+        XCTAssertFalse(store.hasWidgetArtwork(id: Self.cover), line: line)
+        XCTAssertEqual(store.widgetArtworkIDs(), [], line: line)
+        XCTAssertEqual(store.purgePrivateWidgetArtwork(privateIDs: [Self.cover]), 0, line: line)
+        store.touchWidgetArtwork(id: Self.cover)
+        store.pruneWidgetArtwork(privateIDs: [Self.cover])
+        store.removeWidgetArtwork(id: Self.cover)
+        XCTAssertNil(YapSharedStore.pictureData(
+            at: try XCTUnwrap(store.widgetArtworkURL(id: Self.cover)), maximumBytes: 1_024), line: line)
+
+        XCTAssertNil(store.visualMomentImageData(for: kept), line: line)
+        XCTAssertFalse(store.hasVisualMomentImage(filename: kept.imageFilename), line: line)
+        XCTAssertNil(YapSharedStore.pictureData(
+            at: try XCTUnwrap(store.visualMomentImageURL(for: kept)), maximumBytes: 1_024), line: line)
+        XCTAssertFalse(store.addVisualMoment(YapVisualMoment(kind: .slide), jpegData: Data([1, 2, 3])), line: line)
+        let movie = try newMovie()
+        XCTAssertFalse(store.addVisualMoment(newClip(), posterJPEG: Data([1]), movieAt: movie), line: line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: movie.path), "the clip was left behind", line: line)
+        store.pruneVisualMoments(maxCount: 0)
+        store.deleteVisualMoment(id: kept.id)
+    }
+
+    /// One cover, one photo and a file of someone else's in each of the two folders.
+    private func savePictures() throws -> YapVisualMoment {
+        let photo = YapVisualMoment(kind: .slide)
+        XCTAssertTrue(store.saveWidgetArtwork(jpegData: Data([9]), id: Self.cover, privateIDs: []))
+        XCTAssertTrue(store.addVisualMoment(photo, jpegData: Data([8])))
+        for directory in [store.widgetArtworkDirectory, store.visualMomentsDirectory] {
+            try Data("sentinel".utf8).write(to: directory.appendingPathComponent("sentinel.txt"))
+        }
+        return photo
+    }
+
+    func testNoPictureIsSavedOrDeletedThroughALinkInPlaceOfTheFolder() throws {
+        let files = FileManager.default
+        let photo = try savePictures()
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try files.moveItem(at: folder, to: elsewhere)
+        defer { try? files.removeItem(at: elsewhere) }
+        try files.createSymbolicLink(at: folder, withDestinationURL: elsewhere)
+        let before = try tree(elsewhere)
+        let used = try files.attributesOfItem(
+            atPath: elsewhere.appendingPathComponent("widget-artwork/\(Self.cover).jpg").path)[.modificationDate] as? Date
+        try useEveryPicture(kept: photo)
+        store.clearWidgetArtwork()
+        store.clearVisualMoments()
+        XCTAssertEqual(try tree(elsewhere), before)
+        XCTAssertEqual(try files.attributesOfItem(
+            atPath: elsewhere.appendingPathComponent("widget-artwork/\(Self.cover).jpg").path)[.modificationDate] as? Date, used)
+
+        // Without the folders there, they are not made either.
+        for name in ["widget-artwork", "visual-moments"] { try files.removeItem(at: elsewhere.appendingPathComponent(name)) }
+        let without = try tree(elsewhere)
+        try useEveryPicture(kept: photo)
+        XCTAssertEqual(try tree(elsewhere), without)
+    }
+
+    func testNoPictureIsSavedOrDeletedThroughALinkInPlaceOfItsOwnFolder() throws {
+        let files = FileManager.default
+        let photo = try savePictures()
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try files.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: elsewhere) }
+        let directories = [store.widgetArtworkDirectory, store.visualMomentsDirectory]
+        for directory in directories {
+            let target = elsewhere.appendingPathComponent(directory.lastPathComponent)
+            try files.moveItem(at: directory, to: target)
+            try files.createSymbolicLink(at: directory, withDestinationURL: target)
+        }
+        let before = try tree(elsewhere)
+        try useEveryPicture(kept: photo)
+        XCTAssertEqual(try tree(elsewhere), before)
+
+        // Clearing takes the link away, and nothing of what it led to. Then there is room for
+        // a folder of Yap's own.
+        store.clearWidgetArtwork()
+        store.clearVisualMoments()
+        XCTAssertEqual(try tree(elsewhere), before)
+        XCTAssertTrue(store.saveWidgetArtwork(jpegData: Data([1]), id: Self.cover, privateIDs: []))
+        XCTAssertTrue(store.addVisualMoment(YapVisualMoment(kind: .slide), jpegData: Data([1])))
+        XCTAssertEqual(try tree(elsewhere), before)
+
+        // A link to nowhere: the folder it names is not made.
+        for directory in directories {
+            try files.removeItem(at: directory)
+            try files.createSymbolicLink(at: directory, withDestinationURL: elsewhere.appendingPathComponent("gone"))
+        }
+        try useEveryPicture(kept: photo)
+        XCTAssertEqual(try tree(elsewhere), before)
+    }
+
+    /// A link in place of one picture is not a picture. It can be replaced or deleted, and what
+    /// it leads to stays as it is.
+    func testALinkInPlaceOfAPictureIsNotFollowed() throws {
+        let files = FileManager.default
+        let photo = try savePictures()
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try files.createDirectory(at: elsewhere.appendingPathComponent("inside"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: elsewhere) }
+        let secret = elsewhere.appendingPathComponent("secret.jpg")
+        try Data("secret".utf8).write(to: secret)
+        try Data("secret".utf8).write(to: elsewhere.appendingPathComponent("inside/more.jpg"))
+        let before = try tree(elsewhere)
+        let cover = try XCTUnwrap(store.widgetArtworkURL(id: Self.cover))
+        let picture = try XCTUnwrap(store.visualMomentImageURL(for: photo))
+        func link(_ url: URL, to target: URL) throws {
+            try? files.removeItem(at: url)
+            try files.createSymbolicLink(at: url, withDestinationURL: target)
+        }
+
+        try link(cover, to: secret)
+        try link(picture, to: secret)
+        XCTAssertFalse(store.hasWidgetArtwork(id: Self.cover))
+        XCTAssertEqual(store.widgetArtworkIDs(), [])
+        XCTAssertNil(YapSharedStore.pictureData(at: cover, maximumBytes: 1_024))
+        XCTAssertNil(YapSharedStore.pictureData(at: picture, maximumBytes: 1_024))
+        XCTAssertNil(store.visualMomentImageData(for: photo))
+        XCTAssertFalse(store.hasVisualMomentImage(filename: photo.imageFilename))
+
+        // Replaced by a save.
+        XCTAssertTrue(store.saveWidgetArtwork(jpegData: Data([4]), id: Self.cover, privateIDs: []))
+        XCTAssertTrue(store.addVisualMoment(photo, jpegData: Data([5])))
+        XCTAssertEqual(YapSharedStore.pictureData(at: cover, maximumBytes: 1_024), Data([4]))
+        XCTAssertNil(YapSharedStore.pictureData(at: cover, maximumBytes: 0), "larger than was asked for")
+        XCTAssertEqual(store.visualMomentImageData(for: photo), Data([5]))
+        XCTAssertEqual(try tree(elsewhere), before)
+
+        // Deleted by everything that deletes, a link to a folder and one inside a folder too.
+        let strays = store.widgetArtworkDirectory.appendingPathComponent("strays/deeper", isDirectory: true)
+        for delete in [
+            { self.store.removeWidgetArtwork(id: Self.cover) },
+            { self.store.pruneWidgetArtwork(privateIDs: []) },
+            { self.store.clearWidgetArtwork() },
+        ] {
+            for target in [secret, elsewhere] {
+                try files.createDirectory(at: strays, withIntermediateDirectories: true)
+                try link(strays.appendingPathComponent("link"), to: elsewhere)
+                try link(cover, to: target)
+                delete()
+                XCTAssertThrowsError(try files.destinationOfSymbolicLink(atPath: cover.path), "still a link")
+                XCTAssertEqual(try tree(elsewhere), before)
+            }
+        }
+        XCTAssertFalse(files.fileExists(atPath: strays.path))
+        try link(picture, to: elsewhere)
+        store.deleteVisualMoment(id: photo.id)
+        XCTAssertThrowsError(try files.destinationOfSymbolicLink(atPath: picture.path), "still a link")
+        XCTAssertEqual(try tree(elsewhere), before)
+
+        // And a link is not taken for a clip.
+        let movie = try newMovie()
+        try link(movie, to: secret)
+        XCTAssertFalse(store.addVisualMoment(newClip(), posterJPEG: Data([1]), movieAt: movie))
+        XCTAssertEqual(try tree(elsewhere), before)
+    }
+
+    /// A clip on another disk is copied where it cannot be moved.
+    func testAClipCanBeCopiedIn() throws {
+        let movie = try newMovie()
+        defer { try? FileManager.default.removeItem(at: movie) }
+        let copied: Void? = try store.withSubfolder("clips", creating: true) {
+            try $0.copyIn(fileAt: movie.path, as: "a.mov")
+        }
+        XCTAssertNotNil(copied)
+        XCTAssertEqual(try tree(folder.appendingPathComponent("clips")), ["a.mov": Data("movie".utf8)])
+        let link = folder.appendingPathComponent("link.mov")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: movie)
+        XCTAssertThrowsError(try store.withSubfolder("clips") { try $0.copyIn(fileAt: link.path, as: "b.mov") })
+        XCTAssertEqual(try tree(folder.appendingPathComponent("clips")).count, 1)
+    }
+
+    /// Nothing in the store's own files or its extensions goes by path to what is in its folder.
+    func testTheStoreAndItsExtensionsOpenTheirFolderAndDoNotGoByPath() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/YapCore")
+        var checked: Set<String> = []
+        for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        where url.pathExtension == "swift" {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            guard text.contains("extension YapSharedStore") else { continue }
+            checked.insert(url.lastPathComponent)
+            for byPath in ["Data(contentsOf:", ".write(to:", "contentsOfDirectory(", "createDirectory(",
+                           "fileExists(atPath:", "setAttributes(", ".moveItem(", ".copyItem("] {
+                XCTAssertFalse(text.contains(byPath), "\(url.lastPathComponent): \(byPath)")
+            }
+            // Only the movie the camera handed over is deleted by its path.
+            for line in text.components(separatedBy: "\n") where line.contains("removeItem(") {
+                XCTAssertTrue(line.contains("removeItem(at: movieURL)"), "\(url.lastPathComponent): \(line)")
+            }
+        }
+        XCTAssertTrue(checked.isSuperset(of: [
+            "YapSharedStore+Widgets.swift", "YapSharedStore+KeyboardPreferences.swift", "YapVisualCaptureModels.swift",
+        ]), "\(checked)")
+        let loader = sources.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("YapLiveActivity/Widgets/YapWidgetImageLoader.swift")
+        XCTAssertTrue(try String(contentsOf: loader, encoding: .utf8).contains("YapSharedStore.pictureData(at: url"))
     }
 
     /// Every other setting is saved by reading them all, changing one and saving them again.
