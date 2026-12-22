@@ -312,7 +312,12 @@ public struct YapReleaseTail: Equatable, Sendable {
     }
 
     /// How many of the next `count` samples may still be added. They count as added.
-    public mutating func admit(_ count: Int) -> Int {
+    ///
+    /// - Parameter arrivedAt: when the microphone handed them over. Up to the release they
+    ///   are the dictation's own, all of them, however late they are looked at.
+    public mutating func admit(_ count: Int, arrivedAt: TimeInterval) -> Int {
+        if arrivedAt < releasedAt { return max(0, count) }
+        guard arrivedAt < closesAt else { return 0 }
         let admitted = max(0, min(count, Self.maximumSampleCount - keptSampleCount))
         keptSampleCount += admitted
         return admitted
@@ -324,6 +329,73 @@ public struct YapReleaseTail: Equatable, Sendable {
             silenceSeconds: silenceSeconds,
             heldSeconds: Double(keptSampleCount) / YapAudioPreRollRingBuffer.sampleRate
         ) <= 0
+    }
+}
+
+/// The end of a dictation, as everybody who takes audio in for it sees it.
+///
+/// The time of the release is read from the clock and made known in one step: whoever looks
+/// here waits for that step to be over. Audio that arrived after the release therefore
+/// cannot be looked at by anybody who does not know of the release yet, wherever the thread
+/// that ended the dictation is held up afterwards.
+///
+/// Safe to use from any thread but the audio thread, which never needs it.
+public final class YapReleaseCutoff: @unchecked Sendable {
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private var current: YapReleaseTail?
+
+    public init() {
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    /// The user has ended the dictation: now. Returns when that was. Ended twice, the first
+    /// time counts.
+    @discardableResult
+    public func release() -> TimeInterval {
+        release(clock: YapAudioTapQueue.now)
+    }
+
+    func release(clock: () -> TimeInterval) -> TimeInterval {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        if let current { return current.releasedAt }
+        let releasedAt = clock()
+        current = YapReleaseTail(releasedAt: releasedAt)
+        return releasedAt
+    }
+
+    /// Another dictation: nothing has been ended.
+    public func reset() {
+        os_unfair_lock_lock(lock)
+        current = nil
+        os_unfair_lock_unlock(lock)
+    }
+
+    /// `nil` until the dictation is ended.
+    public var tail: YapReleaseTail? {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        return current
+    }
+
+    /// How many of `count` samples that arrived at `arrivedAt` belong in the recording.
+    public func admit(_ count: Int, arrivedAt: TimeInterval) -> Int {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        return current?.admit(count, arrivedAt: arrivedAt) ?? count
+    }
+
+    /// Whether the release, or the end of its 300 ms, came between two buffers.
+    public func divides(_ earlier: TimeInterval, _ later: TimeInterval) -> Bool {
+        guard let tail else { return false }
+        return (earlier < tail.releasedAt) != (later < tail.releasedAt)
+            || (earlier < tail.closesAt) != (later < tail.closesAt)
     }
 }
 

@@ -304,8 +304,9 @@ private final class YapCaptureBox: @unchecked Sendable {
     /// Samples at the front of the recording that came out of `preRoll`.
     private var recoveredCount = 0
     private var silenceMeter = YapReleaseSilenceMeter()
-    /// The dictation has been ended and is held open for its last word.
-    private var tail: YapReleaseTail?
+    /// When the user ended the dictation, and how much may still be added. Has a lock of
+    /// its own: the release is known before `lock` is to be had.
+    private let cutoff = YapReleaseCutoff()
     private var tailTimer: DispatchSourceTimer?
     private var onTailOver: (@Sendable () -> Void)?
     /// The last word is in. Nothing more is recorded, though `end` has not been called yet.
@@ -320,9 +321,9 @@ private final class YapCaptureBox: @unchecked Sendable {
         }
     }
 
-    /// Called before the tap is installed, so the converter matches the hardware format.
-    /// Called again when the route changes mid-capture: what was captured so far is kept.
-    /// Returns the number the tap hands its audio in with.
+    /// Called before the microphone is connected, so the converter matches the hardware
+    /// format. Called again when the route changes mid-capture: what was captured so far is
+    /// kept. Returns the number its audio is handed in with.
     func configure(inputFormat: AVAudioFormat) -> Int? {
         let latency = AVAudioSession.sharedInstance().inputLatency
         lock.lock()
@@ -393,7 +394,7 @@ private final class YapCaptureBox: @unchecked Sendable {
         updateFeed()
     }
 
-    /// Whether the tap copies anything at all, and how much of it may be waiting. Under the
+    /// Whether anything is copied at all, and how much of it may be waiting. Under the
     /// lock. When nothing is wanted, what is waiting is wiped as well.
     private func updateFeed() {
         if mode == .idle {
@@ -403,7 +404,8 @@ private final class YapCaptureBox: @unchecked Sendable {
                 feed.closeAndDiscard()
             }
         } else if capture.admitsAudio, !isShut {
-            feed.open(closesAt: tail?.closesAt ?? .infinity)
+            let tail = cutoff.tail
+            feed.open(closesAt: tail?.closesAt ?? .infinity, isUrgent: tail != nil)
         } else {
             feed.closeAndDiscard()
         }
@@ -432,25 +434,37 @@ private final class YapCaptureBox: @unchecked Sendable {
 
     // MARK: The Last Word
 
-    /// The user has ended the dictation. In the middle of a word it stays open until the
-    /// word is over, and `onOver` is called then, on any thread; also when the capture is
-    /// ended or replaced meanwhile. Returns `false`, and never calls it, when there is
-    /// nothing to wait for.
+    /// The dictation has been ended, now, for whatever reason. Returns when that was, by the
+    /// clock of `YapAudioTapQueue.now()`. From here on no more than 300 ms of audio is added,
+    /// all of it from the 300 ms that follow, whatever the thread this is called on does
+    /// next and whenever `holdOpenForLastWord` or `end` is called.
+    ///
+    /// What has arrived by now is the dictation's own, looked at already or not.
+    func release() -> TimeInterval {
+        // Ahead of the lock, which may have to be waited for.
+        let releasedAt = cutoff.release()
+        lock.lock()
+        defer { lock.unlock() }
+        updateFeed()
+        return releasedAt
+    }
+
+    /// The user ended the dictation with `release`. In the middle of a word it stays open
+    /// until the word is over, and `onOver` is called then, on any thread; also when the
+    /// capture is ended or replaced meanwhile. Returns `false`, and never calls it, when
+    /// there is nothing to wait for.
     ///
     /// None of this waits for the main thread. Audio that arrives 300 ms after the release
-    /// is refused by the tap itself, no more than 300 ms of it is added to the recording,
-    /// and a timer shuts the recording, all wherever the main thread is.
-    func holdOpenForLastWord(releasedAt: TimeInterval, onOver: @escaping @Sendable () -> Void) -> Bool {
+    /// is not even copied, no more than 300 ms of it is added to the recording, and a timer
+    /// shuts the recording, all wherever the main thread is.
+    func holdOpenForLastWord(onOver: @escaping @Sendable () -> Void) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         drain()
-        guard mode != .idle, !capture.isPaused, tail == nil else { return false }
-        let tail = YapReleaseTail(releasedAt: releasedAt)
+        guard mode != .idle, !capture.isPaused, !isShut, onTailOver == nil, let tail = cutoff.tail else { return false }
         let now = YapAudioTapQueue.now()
         guard now < tail.closesAt, !tail.isOver(silenceSeconds: silenceMeter.silenceSeconds) else { return false }
-        self.tail = tail
         onTailOver = onOver
-        updateFeed()
 
         let generation = capture.generation
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: feed.queue)
@@ -466,10 +480,12 @@ private final class YapCaptureBox: @unchecked Sendable {
     private func shutTail(generation: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard capture.generation == generation, tail != nil else { return }
-        // What the tap let in was in time, however late this is.
+        guard capture.generation == generation, onTailOver != nil else { return }
+        // What the feed let in was in time, however late this is.
         drain()
-        shut()
+        if onTailOver != nil {
+            shut()
+        }
     }
 
     /// The last word is in, or its time is up. Under the lock.
@@ -487,7 +503,7 @@ private final class YapCaptureBox: @unchecked Sendable {
         if onTailOver != nil {
             shut()
         }
-        tail = nil
+        cutoff.reset()
         isShut = false
     }
 
@@ -601,14 +617,19 @@ private final class YapCaptureBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Runs on the audio thread. Never waits and never allocates.
-    func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
-        feed.write(buffer, at: time, source: source)
+    /// Runs on the audio thread: see `YapMicrophoneFeed.write`.
+    func write(
+        _ data: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        at time: UnsafePointer<AudioTimeStamp>,
+        source: Int
+    ) {
+        feed.write(data, frameCount: frameCount, at: time, source: source)
     }
 
     /// Takes in what the microphone has delivered. Under the lock.
     private func drain() {
-        feed.drain { audio in
+        feed.drain(dividing: cutoff.divides) { audio in
             if mode == .idle {
                 // Without a time there is no telling what came before a touch: not kept then.
                 if let startUptime = audio.startUptime {
@@ -641,7 +662,8 @@ private final class YapCaptureBox: @unchecked Sendable {
                 self.touchDownUptime = nil
             }
         }
-        if let admitted = tail?.admit(samples.count), admitted < samples.count {
+        let admitted = cutoff.admit(samples.count, arrivedAt: audio.arrivedAt)
+        if admitted < samples.count {
             samples.removeLast(samples.count - admitted)
         }
         // Apple's recognizer gets the 16 kHz audio too. Its format then never changes,
@@ -659,7 +681,9 @@ private final class YapCaptureBox: @unchecked Sendable {
                 frameEnd: Double(capture.samples.count) / Self.sampleRate
             )
         }
-        if let tail, tail.isOver(silenceSeconds: silenceMeter.silenceSeconds) {
+        // What was said before the release is recorded to the end, quiet or not.
+        if let tail = cutoff.tail, audio.arrivedAt >= tail.releasedAt,
+           tail.isOver(silenceSeconds: silenceMeter.silenceSeconds) {
             isShut = true
         }
     }
@@ -723,7 +747,7 @@ private final class YapAudioEngineHost: @unchecked Sendable {
     }
 
     enum Outcome {
-        /// The engine is running with the tap in place: started just now, or already.
+        /// The engine is running with the sink in place: started just now, or already.
         case running
         /// It could not be started. What the attempt left behind has been taken down.
         case failed(Failure)
@@ -739,7 +763,8 @@ private final class YapAudioEngineHost: @unchecked Sendable {
     /// was stopped, interrupted or suspended does not reliably start again.
     private var engine = AVAudioEngine()
     private var engineHasRun = false
-    private var tapInstalled = false
+    /// What takes the microphone's audio in. There is one while it is connected to `engine`.
+    private var sink: AVAudioSinkNode?
 
     /// "MicrophoneBuiltIn>Speaker": the kinds of port in use, never a device's name.
     static var routeDescription: String {
@@ -754,7 +779,7 @@ private final class YapAudioEngineHost: @unchecked Sendable {
     // None of these is `async`: each has put its work on the queue by the time it
     // returns, so what the main actor asks for in one order is done in that order.
 
-    /// One attempt at getting the engine running with the tap in place. Does nothing when
+    /// One attempt at getting the engine running with the sink in place. Does nothing when
     /// it already is. `answer` is called on the audio queue.
     func start(box: YapCaptureBox, ambient: YapAmbientCaptureBox, answer: @escaping (StartResult) -> Void) {
         lane.start({ self.startOnQueue(box: box, ambient: ambient) }, answer: answer)
@@ -784,10 +809,10 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         }
     }
 
-    /// Media services were reset: the engine there was is of no use, and its tap is gone.
+    /// Media services were reset: the engine there was is of no use, and its sink is gone.
     func mediaServicesWereReset() {
         lane.enqueue {
-            self.tapInstalled = false
+            self.sink = nil
             self.engineHasRun = true
         }
     }
@@ -832,16 +857,22 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         try session.setActive(true, options: [])
     }
 
-    /// Called on the audio thread: it only copies. See `YapMicrophoneFeed.write`.
-    private static func makeTap(
+    /// Called on the realtime thread of the audio hardware: it only copies. See
+    /// `YapMicrophoneFeed.write`.
+    ///
+    /// A sink rather than a tap. A tap is handed an `AVAudioPCMBuffer` and an `AVAudioTime`,
+    /// and there is no reading either without sending Objective-C messages. A sink is handed
+    /// the C structures those are made from.
+    private static func makeReceiver(
         for box: YapCaptureBox,
         source: Int,
         ambient: YapAmbientCaptureBox,
         ambientSource: Int
-    ) -> AVAudioNodeTapBlock {
-        { buffer, time in
-            box.write(buffer, at: time, source: source)
-            ambient.write(buffer, at: time, source: ambientSource)
+    ) -> AVAudioSinkNodeReceiverBlock {
+        { time, frameCount, data in
+            box.write(data, frameCount: frameCount, at: time, source: source)
+            ambient.write(data, frameCount: frameCount, at: time, source: ambientSource)
+            return noErr
         }
     }
 
@@ -855,38 +886,39 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         case ifEngineWasRunning
     }
 
-    /// Takes down what is there: the tap, the engine, and the audio session with them.
+    /// Takes down what is there: the engine, the sink, and the audio session with them.
     /// Nothing is left that takes audio in, whatever a start before this one brought up.
     private func takeDownOnQueue(releasesSession: SessionRelease) {
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
         let wasRunning = engine.isRunning
         if wasRunning {
             engine.stop()
             yapLog(.audio, "engine.stopped")
         }
+        removeSink()
         guard wasRunning || releasesSession == .always else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    /// After the engine has been stopped: its input chain is not to change while it runs.
+    private func removeSink() {
+        guard let sink else { return }
+        engine.detach(sink)
+        self.sink = nil
+    }
+
     /// Throws away the current engine and makes a new one.
     private func replaceEngine() {
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
         if engine.isRunning {
             engine.stop()
         }
+        removeSink()
         engine = AVAudioEngine()
         engineHasRun = false
     }
 
     private func startOnQueue(box: YapCaptureBox, ambient: YapAmbientCaptureBox) -> Outcome {
         // Something else may have started it while this waited its turn.
-        if engine.isRunning, tapInstalled {
+        if engine.isRunning, sink != nil {
             return .running
         }
         let startedAt = Date()
@@ -895,13 +927,16 @@ private final class YapAudioEngineHost: @unchecked Sendable {
 
             // Never start an engine that has run before: after a teardown, an interruption or
             // a suspension it can fail, or start and deliver nothing.
-            if engineHasRun || tapInstalled {
+            if engineHasRun || sink != nil {
                 replaceEngine()
             }
 
             let input = engine.inputNode
             let format = input.outputFormat(forBus: 0)
-            guard format.sampleRate > 0, format.channelCount > 0 else {
+            // The microphone's side of the node and ours are the same, or connecting them is
+            // an exception nobody can catch. In the middle of a route change they may not be.
+            guard format.sampleRate > 0, format.channelCount > 0,
+                  input.inputFormat(forBus: 0).sampleRate == format.sampleRate else {
                 throw EngineError.noInput
             }
             // Mid-capture this swaps the converters and keeps what was captured so far.
@@ -909,13 +944,14 @@ private final class YapAudioEngineHost: @unchecked Sendable {
                   let ambientSource = ambient.configure(inputFormat: format) else {
                 throw EngineError.converter
             }
-            input.installTap(
-                onBus: 0,
-                bufferSize: 1024,
-                format: format,
-                block: Self.makeTap(for: box, source: source, ambient: ambient, ambientSource: ambientSource)
+            // A sink converts nothing, so the connection has the microphone's own format.
+            // The engine stops when that changes, and the next start builds a new one.
+            let sink = AVAudioSinkNode(
+                receiverBlock: Self.makeReceiver(for: box, source: source, ambient: ambient, ambientSource: ambientSource)
             )
-            tapInstalled = true
+            engine.attach(sink)
+            self.sink = sink
+            engine.connect(input, to: sink, format: format)
 
             engine.prepare()
             engineHasRun = true
@@ -1282,7 +1318,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// How one attempt at starting the engine ended, as seen from the main actor once it
     /// is back from the audio queue.
     private enum EngineAttempt {
-        /// Running, with the tap in place.
+        /// Running, with the sink in place.
         case running
         case failed(YapAudioEngineHost.Failure)
         /// The engine was let go of while it was starting: it has been taken down again.
@@ -1292,7 +1328,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         case overtaken
     }
 
-    /// One attempt at getting the engine running with the tap in place.
+    /// One attempt at getting the engine running with the sink in place.
     ///
     /// The work is done on the audio queue (`YapAudioEngineHost`), and the main thread
     /// is free while it is: the engine can be let go of meanwhile, or the microphone
@@ -1810,7 +1846,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// Coming up takes three waits (the microphone prompt, speech recognition, the audio
     /// engine with its retries). `stopAmbientCapture()` can arrive during any of them, so
     /// the start is asked whether it is still wanted after each one, and inside the
-    /// engine's retry loop; only a start that still is goes on to install the tap, open
+    /// engine's retry loop; only a start that still is goes on to connect the microphone, open
     /// the capture and start the consumer. See `YapStartCoordinator`.
     func startAmbientCapture(
         preferredEngine: @escaping @MainActor () -> YapSpeechEngine,
@@ -2446,8 +2482,10 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// is over: 120 ms of quiet, and never more than 300 ms (`YapReleaseTailPolicy`). After
     /// a pause there is nothing to wait for and it closes at once.
     func stopDictation(reason: YapCaptureStopReason = .user) {
+        // Before anything else: whatever holds this thread up from here on, no more than
+        // 300 ms of audio is added. Nothing happens when there is no dictation.
+        let releasedAt = box.release()
         guard let dictation = active, !dictation.isStopping else { return }
-        let releasedAt = YapAudioTapQueue.now()
         active?.isStopping = true
         let id = dictation.id
         stopLevelTimer()
@@ -2492,7 +2530,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         // The box decides when it is over, and shuts the recording itself. What waits here
         // for the main actor is only the reading of it.
         let over = YapOneAnswer<Void>()
-        guard reason == .user, box.holdOpenForLastWord(releasedAt: releasedAt, onOver: { over.give(()) }) else {
+        guard reason == .user, box.holdOpenForLastWord(onOver: { over.give(()) }) else {
             finishCapture(id: id)
             return
         }

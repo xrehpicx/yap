@@ -4,14 +4,16 @@ import Speech
 import YapCore
 
 // The audio-thread half of Ambient Listening and meeting recording on a real microphone.
-// Nothing here is tied to the main actor: the tap calls in from the audio thread, the audio
+// Nothing here is tied to the main actor: the microphone calls in on the audio thread, the audio
 // is worked on on a queue of its own, and the speech recognizer answers on another.
 
-/// The way from the microphone tap to whoever keeps the audio.
+/// The way from the microphone to whoever keeps the audio.
 ///
-/// The thread a tap is called on must not wait and must not allocate, so `write` copies the
-/// samples into a `YapAudioTapQueue` and is done. They are resampled to 16 kHz and handed
-/// over on `queue`, or on the thread of whoever wants to be up to date (`drain`).
+/// `write` is called on the realtime thread of the audio hardware (`AVAudioSinkNode`). It
+/// must not wait, allocate, or send an Objective-C message, so it is given plain C pointers,
+/// copies the samples into a `YapAudioTapQueue` and is done. It does not even wake anybody:
+/// a timer on `queue` comes by for them, ten times a second. There, or on the thread of
+/// whoever wants to be up to date (`drain`), they are resampled to 16 kHz and handed over.
 ///
 /// The owner has a lock, and holds it for everything here but `write`.
 final class YapMicrophoneFeed: @unchecked Sendable {
@@ -24,9 +26,18 @@ final class YapMicrophoneFeed: @unchecked Sendable {
         /// When the first sample was said, by the clock of `ProcessInfo.systemUptime`;
         /// `nil` when the microphone gave no time.
         var startUptime: TimeInterval?
+        /// When the microphone handed it over, by the clock of `YapAudioTapQueue.now()`.
+        var arrivedAt: TimeInterval
     }
 
     static let sampleRate = 16_000.0
+    /// How often the queue is looked at.
+    private static let pace = 0.1
+    /// The same while somebody waits for the last word to be over.
+    private static let urgentPace = 0.02
+    /// What is waiting is handed over in pieces of this length: long enough to tell a level
+    /// from, whatever the hardware delivers at a time.
+    private static let joinedDuration = 0.1
     /// Longest stretch handed over in one go.
     private static let stretchDuration = 0.5
     /// The converter is given this much at a time. Given a tenth of a second at once, it
@@ -37,7 +48,11 @@ final class YapMicrophoneFeed: @unchecked Sendable {
     /// Where the owner is asked to `drain`.
     let queue: DispatchQueue
     private let audio = YapAudioTapQueue()
-    private let signal: DispatchSourceUserDataAdd
+    private let timer: DispatchSourceTimer
+    /// The pace the timer is set to; `nil` while it is off.
+    private var timerPace: Double?
+    /// Of the clock the hardware stamps its audio with. Read on the audio thread.
+    private let secondsPerTick: Double
 
     private var input: AVAudioPCMBuffer?
     private var output: AVAudioPCMBuffer?
@@ -61,27 +76,46 @@ final class YapMicrophoneFeed: @unchecked Sendable {
     init(label: String) {
         resampled.initialize(repeating: 0)
         queue = DispatchQueue(label: label, qos: .userInteractive)
-        signal = DispatchSource.makeUserDataAddSource(queue: queue)
+        timer = DispatchSource.makeTimerSource(queue: queue)
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        secondsPerTick = Double(timebase.numer) / Double(max(1, timebase.denom)) / 1_000_000_000
     }
 
     deinit {
-        signal.cancel()
+        timer.cancel()
         resampled.deallocate()
     }
 
-    /// `drain` is called on `queue` each time audio has come in. Once, before anything else.
+    /// `drain` is called on `queue` for as long as audio is taken in. Once, before anything
+    /// else.
     func start(_ drain: @escaping @Sendable () -> Void) {
-        signal.setEventHandler(handler: drain)
-        signal.activate()
+        timer.setEventHandler(handler: drain)
+        timer.schedule(deadline: .distantFuture)
+        timer.activate()
     }
 
-    /// Runs on the audio thread. Never waits and never allocates.
-    func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
-        guard let channel = buffer.floatChannelData?[0] else { return }
-        let uptime = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime) : nil
-        if audio.write(channel, count: Int(buffer.frameLength), stride: buffer.stride, uptime: uptime, source: source) {
-            signal.add(data: 1)
-        }
+    /// Runs on the audio thread. Never waits, never allocates, and sends no Objective-C
+    /// message.
+    func write(
+        _ data: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        at time: UnsafePointer<AudioTimeStamp>,
+        source: Int
+    ) {
+        // The first channel, whether each has a buffer of its own or they share one.
+        let buffer = data.pointee.mBuffers
+        let stride = Int(buffer.mNumberChannels)
+        guard data.pointee.mNumberBuffers > 0, stride > 0, let memory = buffer.mData else { return }
+        let available = Int(buffer.mDataByteSize) / (stride * MemoryLayout<Float>.stride)
+        let isTimed = time.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue != 0
+        audio.write(
+            UnsafePointer(memory.assumingMemoryBound(to: Float.self)),
+            count: min(Int(frameCount), available),
+            stride: stride,
+            uptime: isTimed ? Double(time.pointee.mHostTime) * secondsPerTick : nil,
+            source: source
+        )
     }
 
     // MARK: Under The Owner's Lock
@@ -120,31 +154,67 @@ final class YapMicrophoneFeed: @unchecked Sendable {
     /// - Parameters:
     ///   - duration: how much may be waiting at once; `nil` for as much as fits.
     ///   - closesAt: nothing that arrives at this time or later is taken in.
-    func open(waitingAtMost duration: TimeInterval? = nil, closesAt: TimeInterval = .infinity) {
+    ///   - isUrgent: somebody is waiting for what comes in.
+    func open(
+        waitingAtMost duration: TimeInterval? = nil,
+        closesAt: TimeInterval = .infinity,
+        isUrgent: Bool = false
+    ) {
         audio.open(
             limit: duration.map { Int($0 * inputSampleRate) } ?? YapAudioTapQueue.maximumSampleCount,
             closesAt: closesAt
         )
+        setPace(isUrgent ? Self.urgentPace : Self.pace)
     }
 
-    /// Takes nothing in from here on: the tap then does not even copy it. What was waiting
-    /// is overwritten with zeros before this returns.
+    private func setPace(_ pace: Double?) {
+        guard pace != timerPace else { return }
+        timerPace = pace
+        if let pace {
+            timer.schedule(deadline: .now() + pace, repeating: pace, leeway: .milliseconds(Int(pace * 100)))
+        } else {
+            timer.schedule(deadline: .distantFuture)
+        }
+    }
+
+    /// Takes nothing in from here on: it is then not even copied. What was waiting is
+    /// overwritten with zeros before this returns.
     func closeAndDiscard() {
+        setPace(nil)
         audio.closeAndDiscard()
         converterIsStale = true
     }
 
     /// Hands over everything that has come in, in order.
-    func drain(_ body: (Audio) -> Void) {
-        audio.take { samples, packet in
+    ///
+    /// - Parameter divides: whether two buffers that arrived at these times have to be kept
+    ///   apart. Asked after they were taken out of the queue.
+    func drain(
+        dividing divides: (TimeInterval, TimeInterval) -> Bool = { _, _ in false },
+        _ body: (Audio) -> Void
+    ) {
+        let rate = inputSampleRate
+        audio.take(joiningUpTo: Int(rate * Self.joinedDuration), where: { earlier, later in
+            guard earlier.source == later.source, !divides(earlier.arrivedAt, later.arrivedAt) else { return false }
+            switch (earlier.uptime, later.uptime) {
+            case (nil, nil): return true
+            // Nothing is missing in between, and every sample keeps its own time.
+            case let (from?, to?): return abs(to - from - Double(earlier.count) / rate) < 0.001
+            default: return false
+            }
+        }) { samples, packet in
             guard packet.source == source else { return }
+            // Whatever the hardware means by its time stamp, a buffer cannot have been said
+            // later than it takes to say it before it arrived. Read any later, what came
+            // before a touch would pass for what came after it.
+            let startUptime = packet.uptime.map { min($0, packet.arrivedAt - Double(packet.count) / rate) }
             let longest = max(1, Int(inputSampleRate * Self.stretchDuration))
             var offset = 0
             while offset < samples.count {
                 let count = min(samples.count - offset, longest)
                 let stretch = UnsafeBufferPointer(rebasing: samples[offset..<(offset + count)])
-                let uptime = packet.uptime.map { $0 + Double(offset) / inputSampleRate }
-                resample(stretch, uptime: uptime, body)
+                let uptime = startUptime.map { $0 + Double(offset) / inputSampleRate }
+                resample(stretch, uptime: uptime, arrivedAt: packet.arrivedAt, body)
                 offset += count
             }
         }
@@ -154,7 +224,12 @@ final class YapMicrophoneFeed: @unchecked Sendable {
         }
     }
 
-    private func resample(_ samples: UnsafeBufferPointer<Float>, uptime: TimeInterval?, _ body: (Audio) -> Void) {
+    private func resample(
+        _ samples: UnsafeBufferPointer<Float>,
+        uptime: TimeInterval?,
+        arrivedAt: TimeInterval,
+        _ body: (Audio) -> Void
+    ) {
         guard let converter, let input, let output, let base = samples.baseAddress,
               let taken = input.floatChannelData?[0], let given = output.floatChannelData?[0] else { return }
         if converterIsStale {
@@ -196,7 +271,8 @@ final class YapMicrophoneFeed: @unchecked Sendable {
         body(Audio(
             samples: UnsafeBufferPointer(rebasing: resampled[0..<count]),
             rms: (sum / Double(samples.count)).squareRoot(),
-            startUptime: startUptime
+            startUptime: startUptime,
+            arrivedAt: arrivedAt
         ))
         // Nothing of it stays behind here either.
         Self.wipe(taken, Int(input.frameCapacity))
@@ -253,8 +329,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         }
     }
 
-    /// Called before the tap is installed, so the converter matches the hardware format.
-    /// Returns the number the tap hands its audio in with.
+    /// Called before the microphone is connected, so the converter matches the hardware
+    /// format. Returns the number its audio is handed in with.
     func configure(inputFormat: AVAudioFormat) -> Int? {
         let latency = AVAudioSession.sharedInstance().inputLatency
         lock.lock()
@@ -344,12 +420,17 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         return core.takeLevel()
     }
 
-    /// Runs on the audio thread. Never waits and never allocates.
-    func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
-        feed.write(buffer, at: time, source: source)
+    /// Runs on the audio thread: see `YapMicrophoneFeed.write`.
+    func write(
+        _ data: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        at time: UnsafePointer<AudioTimeStamp>,
+        source: Int
+    ) {
+        feed.write(data, frameCount: frameCount, at: time, source: source)
     }
 
-    /// Whether the tap copies anything at all. Under the lock.
+    /// Whether anything is copied at all. Under the lock.
     private func updateFeed() {
         if core.admitsAudio {
             feed.open()

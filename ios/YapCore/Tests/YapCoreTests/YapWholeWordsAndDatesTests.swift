@@ -312,6 +312,30 @@ final class YapAudioTapQueueTests: XCTestCase {
         XCTAssertEqual(taken(queue), [1, 2, 3])
     }
 
+    func testSmallBuffersAreHandedOverTogether() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        queue.open()
+        for index in 1...7 {
+            XCTAssertTrue(write(queue, [Float(index)], uptime: Double(index), at: Double(index)))
+        }
+        var pieces: [[Float]] = []
+        var uptimes: [TimeInterval?] = []
+        queue.take(joiningUpTo: 3, where: { _, next in next.arrivedAt != 5 }) { samples, packet in
+            pieces.append(Array(samples))
+            uptimes.append(packet.uptime)
+        }
+        XCTAssertEqual(pieces, [[1, 2, 3], [4], [5, 6, 7]])
+        XCTAssertEqual(uptimes, [1, 4, 5], "the time of the first")
+        XCTAssertTrue(queue.isStorageZeroed)
+        // One that went into the other lane in between keeps its place.
+        XCTAssertTrue(write(queue, [1], at: 1))
+        queue.whileHoldingFirstLane { XCTAssertTrue(write(queue, [2], at: 2)) }
+        XCTAssertTrue(write(queue, [3], at: 3))
+        var order: [Float] = []
+        queue.take(joiningUpTo: 100) { samples, _ in order += samples }
+        XCTAssertEqual(order, [1, 2, 3])
+    }
+
     func testEverySecondSampleOfInterleavedAudio() {
         let queue = YapAudioTapQueue(capacity: 100)
         queue.open()
@@ -447,11 +471,11 @@ final class YapReleaseTailTests: XCTestCase {
         XCTAssertEqual(tail.closesAt, 100.3, accuracy: 1e-9)
         XCTAssertFalse(tail.isOver(silenceSeconds: 0))
         // Somebody who never stops talking, and nobody looking until it is far too late.
-        XCTAssertEqual(tail.admit(1_600), 1_600)
-        XCTAssertEqual(tail.admit(1_600), 1_600)
+        XCTAssertEqual(tail.admit(1_600, arrivedAt: 100), 1_600)
+        XCTAssertEqual(tail.admit(1_600, arrivedAt: 100.1), 1_600)
         XCTAssertFalse(tail.isOver(silenceSeconds: 0))
-        XCTAssertEqual(tail.admit(160_000), 1_600)
-        XCTAssertEqual(tail.admit(1), 0)
+        XCTAssertEqual(tail.admit(160_000, arrivedAt: 100.2), 1_600)
+        XCTAssertEqual(tail.admit(1, arrivedAt: 100.29), 0)
         XCTAssertTrue(tail.isOver(silenceSeconds: 0))
         XCTAssertTrue(YapReleaseTail(releasedAt: 1).isOver(silenceSeconds: 0.12))
         XCTAssertTrue(YapReleaseTail(releasedAt: 1).isOver(silenceSeconds: nil))
@@ -472,6 +496,110 @@ final class YapReleaseTailTests: XCTestCase {
         var click = YapReleaseSilenceMeter()
         click.ingest(quiet(0.3) + tone(0.02, amplitude: 0.9) + quiet(0.02))
         XCTAssertNil(click.silenceSeconds)
+    }
+}
+
+final class YapReleaseCutoffTests: XCTestCase {
+    /// The capture as the app has it: the queue the microphone writes to, and the recording
+    /// that is made of what the cutoff lets through.
+    private final class Recording {
+        let queue = YapAudioTapQueue()
+        let cutoff = YapReleaseCutoff()
+        private(set) var samples: [Float] = []
+
+        init() {
+            queue.open()
+        }
+
+        func deliver(_ value: Float, count: Int = 1_600, at arrivedAt: TimeInterval) {
+            [Float](repeating: value, count: count).withUnsafeBufferPointer {
+                _ = queue.write($0.baseAddress!, count: $0.count, uptime: nil, arrivedAt: arrivedAt)
+            }
+        }
+
+        func drain() {
+            queue.take(joiningUpTo: 1_600, where: { !self.cutoff.divides($0.arrivedAt, $1.arrivedAt) }) { audio, packet in
+                samples += audio.prefix(cutoff.admit(audio.count, arrivedAt: packet.arrivedAt))
+            }
+        }
+    }
+
+    /// The main thread ends the dictation and is held up at once, before the queue is told
+    /// when to close and before anybody has looked at what is in it. A second of audio,
+    /// ten buffers of 1,600 samples, comes in meanwhile.
+    func testAMainThreadThatStallsRightAfterTheReleaseAddsNoMoreThanThreeHundredMilliseconds() {
+        for readerKeepsUp in [false, true] {
+            let recording = Recording()
+            recording.deliver(1, at: 99.9)
+            recording.deliver(1, at: 99.99)
+            XCTAssertEqual(recording.cutoff.release(clock: { 100 }), 100)
+            for index in 0..<10 {
+                recording.deliver(2, at: 100.05 + Double(index) * 0.1)
+                if readerKeepsUp { recording.drain() }
+            }
+            recording.drain()
+            XCTAssertEqual(recording.samples.filter { $0 == 1 }.count, 3_200, "said before the release")
+            let added = recording.samples.filter { $0 == 2 }.count
+            XCTAssertLessThanOrEqual(added, 4_800)
+            XCTAssertEqual(added, 4_800, "what came in the 300 ms is kept")
+        }
+    }
+
+    func testWhatArrivesTooLateIsNotAddedEvenWhenThereIsRoomForIt() {
+        let recording = Recording()
+        _ = recording.cutoff.release(clock: { 100 })
+        recording.deliver(2, count: 100, at: 100.1)
+        recording.deliver(3, count: 100, at: 100.3)
+        recording.deliver(3, count: 100, at: 101)
+        recording.drain()
+        XCTAssertEqual(recording.samples, [Float](repeating: 2, count: 100))
+    }
+
+    func testSmallBuffersAcrossTheReleaseAreNotCountedAsOne() {
+        // A hundredth of a second at a time, as a sink delivers it.
+        let recording = Recording()
+        for index in 0..<100 {
+            recording.deliver(index < 50 ? 1 : 2, count: 160, at: 99.5 + (Double(index) + 0.5) * 0.01)
+        }
+        _ = recording.cutoff.release(clock: { 100 })
+        recording.drain()
+        XCTAssertEqual(recording.samples.filter { $0 == 1 }.count, 8_000)
+        XCTAssertEqual(recording.samples.filter { $0 == 2 }.count, 4_800)
+    }
+
+    func testTheFirstReleaseCountsUntilTheNextDictation() {
+        let cutoff = YapReleaseCutoff()
+        XCTAssertNil(cutoff.tail)
+        XCTAssertEqual(cutoff.admit(9_999, arrivedAt: 5), 9_999)
+        XCTAssertFalse(cutoff.divides(1, 1_000))
+        XCTAssertEqual(cutoff.release(clock: { 100 }), 100)
+        XCTAssertEqual(cutoff.release(clock: { 200 }), 100)
+        XCTAssertTrue(cutoff.divides(99.9, 100))
+        XCTAssertTrue(cutoff.divides(100.2, 100.3))
+        XCTAssertFalse(cutoff.divides(100, 100.2))
+        cutoff.reset()
+        XCTAssertNil(cutoff.tail)
+        XCTAssertEqual(cutoff.admit(9_999, arrivedAt: 500), 9_999)
+    }
+
+    /// Whoever takes a buffer in that arrived after the release knows of the release, even
+    /// when the thread that made it is stopped between reading the clock and saying so.
+    func testNobodySeesAudioFromAfterTheReleaseWithoutTheRelease() {
+        let cutoff = YapReleaseCutoff()
+        let reading = DispatchSemaphore(value: 0)
+        let finished = expectation(description: "released")
+        Thread.detachNewThread {
+            _ = cutoff.release(clock: {
+                let now = YapAudioTapQueue.now()
+                reading.signal()
+                Thread.sleep(forTimeInterval: 0.05)
+                return now
+            })
+            finished.fulfill()
+        }
+        reading.wait()
+        XCTAssertEqual(cutoff.admit(16_000, arrivedAt: YapAudioTapQueue.now()), 4_800)
+        wait(for: [finished], timeout: 10)
     }
 }
 
@@ -520,6 +648,11 @@ final class YapWholeWordsWiringTests: XCTestCase {
         let speech = try source("Yap/Services/YapSpeechService.swift")
         let stop = try slice(speech, from: "func stopDictation(reason:", to: "private func finishOnDevice(")
         XCTAssertTrue(stop.contains("guard reason == .user, box.holdOpenForLastWord("))
+        // The cutoff is the first thing that happens, ahead of the log and every callback.
+        let body = try XCTUnwrap(stop.range(of: "{\n")).upperBound
+        let first = stop[body...].split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.hasPrefix("//") }
+        XCTAssertEqual(first, "let releasedAt = box.release()")
         // Cancelled while it is held open: nothing is read.
         XCTAssertTrue(stop.contains("guard self.active?.id == id else { return }"))
         // The stop sound comes after the microphone has closed, so it is never recorded.
@@ -527,28 +660,39 @@ final class YapWholeWordsWiringTests: XCTestCase {
         XCTAssertNotNil(stop.range(of: "dictation.onCaptureStopped?()", range: closed.upperBound..<stop.endIndex))
     }
 
-    func testTheTapOnlyCopies() throws {
+    func testTheAudioCallbackOnlyCopiesAndReadsNoObjects() throws {
         let speech = try source("Yap/Services/YapSpeechService.swift")
         let ambient = try source("Yap/Services/YapAmbientCapture.swift")
-        let tap = try slice(speech, from: "private static func makeTap(", to: "private enum SessionRelease")
-        XCTAssertTrue(tap.contains("box.write(buffer, at: time, source: source)"))
-        XCTAssertTrue(tap.contains("ambient.write(buffer, at: time, source: ambientSource)"))
+        // A tap is handed objects, and there is no reading those without Objective-C.
+        for text in [speech, ambient] {
+            for call in ["installTap(", "AVAudioNodeTapBlock", "time: AVAudioTime", "AVAudioTime.seconds("] {
+                XCTAssertFalse(text.contains(call), call)
+            }
+        }
+        XCTAssertTrue(speech.contains("receiverBlock: Self.makeReceiver("))
+        XCTAssertTrue(speech.contains("engine.connect(input, to: sink, format: format)"))
+        let callback = try slice(speech, from: "private static func makeReceiver(", to: "private enum SessionRelease")
+        XCTAssertTrue(callback.contains("box.write(data, frameCount: frameCount, at: time, source: source)"))
+        XCTAssertTrue(callback.contains("ambient.write(data, frameCount: frameCount, at: time, source: ambientSource)"))
         // Both boxes pass it straight on, and the feed copies it into memory it has.
         for box in [speech, ambient] {
-            XCTAssertTrue(box.contains("""
-                func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
-                    feed.write(buffer, at: time, source: source)
-                }
-            """))
+            XCTAssertTrue(box.contains("        feed.write(data, frameCount: frameCount, at: time, source: source)\n    }\n"))
         }
-        let write = try slice(ambient, from: "    func write(_ buffer", to: "// MARK: Under The Owner's Lock")
+        let write = try slice(ambient, from: "    func write(\n", to: "// MARK: Under The Owner's Lock")
         let queue = try source("YapCore/Sources/YapCore/YapAudioTapQueue.swift")
         let copying = try slice(queue, from: "// MARK: The Audio Thread", to: "// MARK: The Reading Side")
-        for part in [tap, write, copying] {
-            for call in ["lock()", "unfair_lock_lock", "AVAudioPCMBuffer(", "Array(", "[Float]", ".async", ".sync", "yapLog("] {
+        for part in [callback, write, copying] {
+            for call in ["lock()", "unfair_lock_lock", "AVAudioPCMBuffer(", "Array(", "[Float]", ".async", ".sync",
+                         "signal", "yapLog("] {
                 XCTAssertFalse(part.contains(call), call)
             }
         }
+    }
+
+    /// The privacy boundary does not rest on what the hardware means by its time stamp.
+    func testAudioIsNeverTakenToBeNewerThanItCanBe() throws {
+        let feed = try source("Yap/Services/YapAmbientCapture.swift")
+        XCTAssertTrue(feed.contains("packet.uptime.map { min($0, packet.arrivedAt - Double(packet.count) / rate) }"))
     }
 
     func testTheConverterIsFedInPiecesItDoesNotHoldBack() throws {
@@ -563,8 +707,9 @@ final class YapWholeWordsWiringTests: XCTestCase {
         XCTAssertTrue(hold.contains("DispatchSource.makeTimerSource(flags: .strict, queue: feed.queue)"))
         XCTAssertFalse(hold.contains("MainActor"))
         XCTAssertFalse(hold.contains(".main"))
-        XCTAssertTrue(speech.contains("feed.open(closesAt: tail?.closesAt ?? .infinity)"))
-        XCTAssertTrue(speech.contains("tail?.admit(samples.count)"))
+        XCTAssertTrue(speech.contains("feed.open(closesAt: tail?.closesAt ?? .infinity, isUrgent: tail != nil)"))
+        XCTAssertTrue(speech.contains("feed.drain(dividing: cutoff.divides) { audio in"))
+        XCTAssertTrue(speech.contains("let admitted = cutoff.admit(samples.count, arrivedAt: audio.arrivedAt)"))
     }
 
     func testDeliveredTextIsResolvedAndStoredTextIsNot() throws {
@@ -592,7 +737,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
     }
 
     func testNothingOfItIsWrittenOrLoggedAndYapCoreStaysOnFoundation() throws {
-        for file in ["YapAudioPreRollRingBuffer", "YapAudioTapQueue", "YapRelativeDateResolver"] {
+        for file in ["YapAudioPreRollRingBuffer", "YapAudioTapQueue", "YapRelativeDateResolver", "YapCodeScanner"] {
             let text = try source("YapCore/Sources/YapCore/\(file).swift")
             let imports = text.components(separatedBy: "\n").filter { $0.hasPrefix("import ") }
             XCTAssertEqual(imports, ["import Foundation"], file)
@@ -712,6 +857,99 @@ final class YapRelativeDateResolverTests: XCTestCase {
             "Tuesday, see https://example.org/?when=tomorrow Monday."
         )
         XCTAssertEqual(try resolve("Ready today? Yes: tomorrow; \"tomorrow\"."), "Ready Monday? Yes: Tuesday; \"Tuesday\".")
+    }
+
+    func testCodeIsNeverChanged() throws {
+        // The four from the review.
+        try assertUntouched([
+            "let tomorrow = 42", "const today = new Date()", "if (tomorrow) { return today; }", "var arr = [today]"
+        ])
+        // Backticks, however many.
+        try assertUntouched([
+            "`tomorrow`", "``tomorrow``", "`` a ` tomorrow ``", "```tomorrow```", "Run ``let x = `due` tomorrow`` now",
+            "```\nsend it tomorrow\n```", "```swift\ntomorrow\n\ntoday\n```", "~~~\ntomorrow is here\n~~~",
+            "````\n```\ntomorrow\n```\ntoday\n````", "```\nnever closed, tomorrow"
+        ])
+        // Declarations and statements.
+        try assertUntouched([
+            "let tomorrow: Date", "let tomorrow;", "var tomorrow", "private var today: Date?", "static let today = Date()",
+            "func tomorrow() -> Date", "func today", "def tomorrow():", "def tomorrow(self):", "class tomorrow {",
+            "class tomorrow", "struct today: Codable {", "enum tomorrow { case a }", "type today = string", "return today;",
+            "return tomorrow", "  return today + 1", "foo(); return today;", "return isLate ? tomorrow : today;",
+            "return (today)", "import today", "import tomorrow from './days'", "import { today } from \"./days\"",
+            "from days import today", "export default today", "export { today, tomorrow }", "throw tomorrow;", "today;"
+        ])
+        // Assigning and comparing.
+        try assertUntouched([
+            "x = tomorrow", "tomorrow = x", "day = \"tomorrow\"", "tomorrow == x", "x === today", "today !== x",
+            "today != tomorrow", "x <= today", "today += 1", "today++", "const day = late ? tomorrow : today",
+            "this.day = pick(late, today)", "String day = late ? tomorrow : today;", "late && today", "x := today",
+            "let [today, tomorrow] = days", "WHERE due = today"
+        ])
+        // Calls, conditions, blocks, lists and closures.
+        try assertUntouched([
+            "print(today)", "print(day, today)", "plan( today )", "days[ tomorrow ]", "[today]", "[today, tomorrow]",
+            "[\"today\", \"tomorrow\"]", "if (tomorrow) return;", "if(tomorrow)", "if (late && tomorrow)", "} else if (tomorrow) {",
+            "while (today) { wait }", "if tomorrow {", "if tomorrow:", "x => today", "tomorrow => 3", "() -> today",
+            "(day, today) => day", "{ today }", "{\"due\": \"tomorrow\"}", "function f() {\n  // back tomorrow\n  return today\n}"
+        ])
+        // Only the code stays as it is.
+        XCTAssertEqual(
+            try resolve("Tomorrow I'll fix `let tomorrow = 1` and ``today``, not today."),
+            "Tuesday I'll fix `let tomorrow = 1` and ``today``, not Monday."
+        )
+        XCTAssertEqual(
+            try resolve("Ship tomorrow:\n```\nlet today = 1\n```\nThanks, back today"),
+            "Ship Tuesday:\n```\nlet today = 1\n```\nThanks, back Monday"
+        )
+        XCTAssertEqual(try resolve("Try this tomorrow.\nlet today = 1\nDone today."), "Try this Tuesday.\nlet today = 1\nDone Monday.")
+    }
+
+    func testSentencesThatLookALittleLikeCodeAreStillSentences() throws {
+        for (text, expected) in [
+            ("Let's meet (tomorrow) at 3", "Let's meet (Tuesday) at 3"),
+            ("tomorrow, I'll send it", "Tuesday, I'll send it"),
+            ("Let's meet (maybe tomorrow, maybe not) at 3", "Let's meet (maybe Tuesday, maybe not) at 3"),
+            ("Let me know if (tomorrow) works", "Let me know if (Tuesday) works"),
+            ("If (tomorrow) works, say so", "If (Tuesday) works, say so"),
+            ("I have class tomorrow", "I have class Tuesday"),
+            ("I have class tomorrow; gym after", "I have class Tuesday; gym after"),
+            ("I'll return tomorrow.", "I'll return Tuesday."),
+            ("I'll return tomorrow; she won't", "I'll return Tuesday; she won't"),
+            ("Return tomorrow", "Return Tuesday"),
+            ("Return it today or tomorrow.", "Return it Monday or Tuesday."),
+            ("Let today be the day", "Let Monday be the day"),
+            ("let tomorrow be better", "let Tuesday be better"),
+            ("Can you type today's date?", "Can you type Monday's date?"),
+            ("They import tomorrow and export today.", "They import Tuesday and export Monday."),
+            ("Just in case tomorrow is busy", "Just in case Tuesday is busy"),
+            ("While today was fun, tomorrow won't be", "While Monday was fun, Tuesday won't be"),
+            ("For tomorrow: bring snacks", "For Tuesday: bring snacks"),
+            ("Tomorrow; not today", "Tuesday; not Monday"),
+            ("See you tomorrow :) or today =)", "See you Tuesday :) or Monday =)"),
+            ("I'm sad :( see you tomorrow (or today)", "I'm sad :( see you Tuesday (or Monday)"),
+            ("Bring item(s) tomorrow", "Bring item(s) Tuesday"),
+            ("1) call Raj tomorrow\n2) rest today", "1) call Raj Tuesday\n2) rest Monday"),
+            ("- [ ] call Raj tomorrow\n- [x] done today", "- [ ] call Raj Tuesday\n- [x] done Monday"),
+            ("[He said he'd come tomorrow]", "[He said he'd come Tuesday]"),
+            ("Hi {name}, see you tomorrow", "Hi {name}, see you Tuesday"),
+            ("Salt & pepper today & tomorrow", "Salt & pepper Monday & Tuesday"),
+            ("If x = 3, we ship tomorrow", "If x = 3, we ship Tuesday"),
+            ("rock `n roll tomorrow", "rock `n roll Tuesday"),
+            ("Done today? Yes; tomorrow - maybe", "Done Monday? Yes; Tuesday - maybe")
+        ] {
+            XCTAssertEqual(try resolve(text), expected)
+        }
+    }
+
+    /// The patterns must not take forever on a text that is made to make them.
+    func testALongTextFullOfPunctuationIsReadQuickly() throws {
+        for piece in ["`", "(", "[", "{", " ", "= ", "a = ", "&& ", "if (", "a,", "return ", "`a``"] {
+            let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            _ = try resolve(String(repeating: piece, count: 5_000) + " tomorrow")
+            let seconds = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1_000_000_000
+            XCTAssertLessThan(seconds, 5, piece)
+        }
     }
 
     func testNamesAndSayingsStayInAnyCapitals() throws {

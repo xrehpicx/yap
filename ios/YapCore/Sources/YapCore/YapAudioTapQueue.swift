@@ -26,8 +26,9 @@ public final class YapAudioTapQueue: @unchecked Sendable {
         /// Which microphone set-up it came from: the writer's own number.
         public var source: Int
         var offset: Int
-        var count: Int
-        var arrivedAt: TimeInterval
+        public var count: Int
+        /// When it was handed over, by the clock of `now`.
+        public var arrivedAt: TimeInterval
     }
 
     private final class Block {
@@ -113,7 +114,10 @@ public final class YapAudioTapQueue: @unchecked Sendable {
 
     /// Copies one buffer in. Never waits and never allocates. Returns whether it was taken.
     ///
-    /// - Parameter stride: from one sample of the channel to the next.
+    /// - Parameters:
+    ///   - stride: from one sample of the channel to the next.
+    ///   - arrivedAt: `nil` is now. Not a default of `now()`: that is a static method, and
+    ///     calling it from another module looks the class up first.
     @discardableResult
     public func write(
         _ samples: UnsafePointer<Float>,
@@ -121,10 +125,12 @@ public final class YapAudioTapQueue: @unchecked Sendable {
         stride: Int = 1,
         uptime: TimeInterval?,
         source: Int = 0,
-        arrivedAt: TimeInterval = YapAudioTapQueue.now()
+        arrivedAt: TimeInterval? = nil
     ) -> Bool {
         guard count > 0, stride > 0 else { return false }
-        let packet = Packet(uptime: uptime, source: source, offset: 0, count: count, arrivedAt: arrivedAt)
+        let packet = Packet(
+            uptime: uptime, source: source, offset: 0, count: count, arrivedAt: arrivedAt ?? Self.now()
+        )
         var attempt = 0
         while attempt < Self.maximumAttempts {
             let lane = attempt % 2 == 0 ? first : second
@@ -200,7 +206,18 @@ public final class YapAudioTapQueue: @unchecked Sendable {
 
     /// Hands over everything that is waiting, in the order it arrived, and overwrites it
     /// with zeros afterwards. The samples are only there during the call.
-    public func take(_ body: (UnsafeBufferPointer<Float>, Packet) -> Void) {
+    ///
+    /// The microphone may deliver a hundredth of a second at a time. Buffers that lie next
+    /// to each other can be handed over as one, with the first one's packet.
+    ///
+    /// - Parameters:
+    ///   - limit: the most samples to put together.
+    ///   - joins: whether the second of two buffers in a row may be added to the first.
+    public func take(
+        joiningUpTo limit: Int = 0,
+        where joins: (Packet, Packet) -> Bool = { _, _ in true },
+        _ body: (UnsafeBufferPointer<Float>, Packet) -> Void
+    ) {
         swapOut(closing: false)
         refusedPacketCount += firstSpare.refused + secondSpare.refused
         var a = 0
@@ -209,9 +226,23 @@ public final class YapAudioTapQueue: @unchecked Sendable {
             let takesFirst = b == secondSpare.packetCount || (a < firstSpare.packetCount
                 && firstSpare.packets[a].arrivedAt <= secondSpare.packets[b].arrivedAt)
             let block = takesFirst ? firstSpare : secondSpare
-            let packet = block.packets[takesFirst ? a : b]
-            if takesFirst { a += 1 } else { b += 1 }
-            body(UnsafeBufferPointer(start: block.samples + packet.offset, count: packet.count), packet)
+            let other = takesFirst ? secondSpare : firstSpare
+            let otherIndex = takesFirst ? b : a
+            let nextOther = otherIndex < other.packetCount ? other.packets[otherIndex].arrivedAt : .infinity
+            var index = takesFirst ? a : b
+            let packet = block.packets[index]
+            var last = packet
+            var count = packet.count
+            index += 1
+            while index < block.packetCount {
+                let next = block.packets[index]
+                guard count + next.count <= limit, next.arrivedAt < nextOther, joins(last, next) else { break }
+                count += next.count
+                last = next
+                index += 1
+            }
+            if takesFirst { a = index } else { b = index }
+            body(UnsafeBufferPointer(start: block.samples + packet.offset, count: count), packet)
         }
         firstSpare.wipe()
         secondSpare.wipe()

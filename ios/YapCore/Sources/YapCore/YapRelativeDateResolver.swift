@@ -15,7 +15,7 @@ import Foundation
 ///   already begun, and "tonight" the night that is ending;
 /// - names and set phrases, in capitals or not ("USA Today", "TOMORROW NEVER DIES", "no
 ///   tomorrow"), and a day that is spelled out right after ("tomorrow, Tuesday");
-/// - links, addresses and code: "https://example.org/?when=tomorrow";
+/// - links, addresses and code: "https://example.org/?when=tomorrow", "let tomorrow = 42";
 /// - any language but English, whose words these are.
 ///
 /// Not built on `NSDataDetector`: it reads "tomorrow" from the current date and cannot be
@@ -46,6 +46,7 @@ public enum YapRelativeDateResolver {
         let matches = expression.matches(in: text, range: whole)
         guard !matches.isEmpty else { return text }
         let fixed = fixedExpressions.matches(in: text, range: whole).map(\.range)
+        let code = YapCodeScanner(text)
         let result = NSMutableString(string: text)
         // From the end, so that the ranges before it stay right.
         for match in matches.reversed() {
@@ -53,7 +54,7 @@ public enum YapRelativeDateResolver {
             let before = source.substring(to: match.range.location)
             let after = source.substring(from: NSMaxRange(match.range))
             guard !fixed.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
-                  !isInAddressOrCode(words, between: before, and: after),
+                  !isInAddress(words, between: before, and: after), !code.isCode(at: match.range),
                   let letterCase = LetterCase(of: words),
                   letterCase != .capitalized || startsSentence(after: before),
                   // In capitals it is the film as often as the day.
@@ -167,12 +168,10 @@ public enum YapRelativeDateResolver {
         )
     }()
 
-    /// Whether the words are a piece of a link, an address, a file name or code: anything
-    /// up to the nearest spaces that no sentence has in it. Changing that breaks it.
-    private static func isInAddressOrCode(_ words: String, between before: String, and after: String) -> Bool {
-        // Between backticks, spaces and all.
-        if before.filter({ $0 == "`" }).count % 2 == 1, after.contains("`") { return true }
-
+    /// Whether the words are a piece of a link, an address or a file name: of anything up to
+    /// the nearest spaces that no sentence has in it. Changing that breaks it. Code that has
+    /// spaces in it is for `YapCodeScanner`.
+    private static func isInAddress(_ words: String, between before: String, and after: String) -> Bool {
         let head = String(before.reversed().prefix { !$0.isWhitespace }.reversed())
         let tail = String(after.prefix { !$0.isWhitespace })
         // Punctuation a sentence puts around a word says nothing about the word.
