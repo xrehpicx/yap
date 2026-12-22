@@ -627,7 +627,8 @@ extension YapPersonalKeyboardModel {
         /// unlocked since it started, or the stamp is damaged. Nothing is loaded or saved. A
         /// damaged stamp stays that way until `resetAllLearnedData` replaces it.
         ///
-        /// Also thrown where a symbolic link stands in the place of a file or the folder.
+        /// Also thrown where a symbolic link stands in the place of a file or of any folder
+        /// above it.
         case unreadable
         /// Another process has been using the files for too long. Nothing is loaded or saved;
         /// the next `refresh` or `flush` tries again.
@@ -666,7 +667,7 @@ extension YapPersonalKeyboardModel {
     private func withFiles<T>(_ work: () throws -> T) throws -> T? {
         guard let storageURL, let stampURL else { return nil }
         return try YapLearningFileLock.withLock(
-            for: storageURL, and: [stampURL], timeout: fileLockTimeout, makeFolder: Self.makeFolder, work
+            for: storageURL, and: [stampURL], timeout: fileLockTimeout, setUpFolder: Self.setUpFolder, work
         )
     }
 
@@ -831,11 +832,12 @@ extension YapPersonalKeyboardModel {
         return stamp
     }
 
-    private static func makeFolder(at url: URL) throws {
+    /// For a folder that has just been made. Neither setting is worth losing a save over: each
+    /// file is written with its own protection.
+    private static func setUpFolder(at url: URL) {
         var folder = url
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: folder.path
         )
         // What was learned stays on this device: it is not copied into a backup.
         var values = URLResourceValues()

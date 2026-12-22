@@ -587,6 +587,85 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         }
     }
 
+    /// The link is above the learning folder, in the container's own place or higher up.
+    func testASymbolicLinkAnywhereAboveTheFolderStopsEverything() throws {
+        let files = FileManager.default
+        for isDangling in [false, true] {
+            for below in ["", "deeper", "deeper/still"] {
+                let name = "\(isDangling ? "dangling" : "live") link, container below it: '\(below)'"
+                let root = folder.appendingPathComponent(UUID().uuidString)
+                let real = root.appendingPathComponent("real")
+                let link = root.appendingPathComponent("container")
+                try files.createDirectory(at: isDangling ? root : real, withIntermediateDirectories: true)
+                try files.createSymbolicLink(at: link, withDestinationURL: real)
+
+                let container = below.isEmpty ? link : link.appendingPathComponent(below)
+                let model = YapPersonalKeyboardModel(
+                    storageURL: YapPersonalKeyboardModel.storageURL(inContainer: container)
+                )
+                teach("secret", to: model)
+                XCTAssertThrowsError(try model.flush(), name) {
+                    guard case YapPersonalKeyboardModel.StorageError.unreadable = $0 else { return XCTFail("\($0)") }
+                }
+                model.refresh()
+                XCTAssertEqual(model.weight(of: "secret"), 1, accuracy: 0.01, name)
+                XCTAssertFalse(model.resetAllLearnedData(), name)
+
+                XCTAssertEqual(try files.contentsOfDirectory(atPath: root.path).sorted(),
+                               isDangling ? ["container"] : ["container", "real"], name)
+                if !isDangling {
+                    XCTAssertEqual(try files.contentsOfDirectory(atPath: real.path), [], name)
+                }
+            }
+        }
+    }
+
+    /// A model that is really there is not read, saved over or reset through a link above it.
+    func testASavedModelIsOutOfReachThroughALinkAboveIt() throws {
+        let real = folder.appendingPathComponent("real")
+        let link = folder.appendingPathComponent("container")
+        let realURL = YapPersonalKeyboardModel.storageURL(inContainer: real)
+        let owner = YapPersonalKeyboardModel(storageURL: realURL)
+        teach("secret", to: owner)
+        XCTAssertTrue(try owner.flush(), "missing folders are still made")
+        let saved = try Data(contentsOf: realURL)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+
+        let other = YapPersonalKeyboardModel(storageURL: YapPersonalKeyboardModel.storageURL(inContainer: link))
+        XCTAssertEqual(other.counts.unigrams, 0)
+        teach("more", to: other)
+        XCTAssertThrowsError(try other.flush())
+        XCTAssertFalse(other.resetAllLearnedData())
+        XCTAssertEqual(try Data(contentsOf: realURL), saved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realURL.appendingPathExtension("reset").path))
+    }
+
+    /// `/tmp` and `/var` are links the system puts there itself. Nothing else gets that pass.
+    func testOnlyTheSystemsOwnLinksAreAllowed() throws {
+        let name = "yap-k1-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: "/private/tmp/\(name)") }
+        func model(in path: String) -> YapPersonalKeyboardModel {
+            YapPersonalKeyboardModel(
+                storageURL: YapPersonalKeyboardModel.storageURL(inContainer: URL(fileURLWithPath: path))
+            )
+        }
+        let short = model(in: "/tmp/\(name)")
+        teach("word", to: short)
+        XCTAssertTrue(try short.flush())
+        XCTAssertEqual(model(in: "/private/tmp/\(name)").counts.unigrams, 1)
+
+        // The test's own folder is under `/var`. Neither name counts further down a path.
+        for system in ["var", "tmp"] {
+            let link = folder.appendingPathComponent(system)
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/private/tmp/\(name)")
+            XCTAssertEqual(model(in: link.path).counts.unigrams, 0)
+            XCTAssertFalse(model(in: link.path).resetAllLearnedData())
+        }
+        // Nor does a name that only starts the same. This must fail rather than land in `/private`.
+        XCTAssertFalse(model(in: "/tmpfoo-\(name)").resetAllLearnedData())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/private/tmpfoo-\(name)"))
+    }
+
     func testALockFileThatIsAPipeDoesNotHang() throws {
         let keyboard = makeModel(stored: true)
         teach("word", to: keyboard)
