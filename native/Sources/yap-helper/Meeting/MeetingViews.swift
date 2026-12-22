@@ -5001,12 +5001,10 @@ struct HomeNotetakerView: View {
     private func handleMomentJump(_ jump: MeetingMomentJump?) {
         guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId else { return }
         if !sideBySideNotesActive { detailPane = .transcript }
-        if jump.autoplay {
-            if audioPlayer.isAvailable { audioPlayer.play(from: jump.timestampSeconds) }
-        } else if audioPlayer.isAvailable {
-            store.pendingMeetingJump = nil
-            audioPlayer.seek(to: jump.timestampSeconds)
-        } else {
+        if audioPlayer.isAvailable {
+            if !jump.autoplay { store.pendingMeetingJump = nil }
+            audioPlayer.go(to: jump.timestampSeconds, autoplay: jump.autoplay)
+        } else if !jump.autoplay {
             // The jump is still pending, and is made again once the audio is there.
             syncAudioPlayerToSelectedMeeting()
         }

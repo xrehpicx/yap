@@ -53,6 +53,8 @@ struct AmbientJumpTarget: Equatable {
     let sessionId: String
     let timestampSeconds: Double?
     let openFocusedView: Bool
+    /// Whether it plays from that time. When not, the playhead goes there and waits.
+    var autoplay = true
 }
 
 /// Owns the timeline's audio player without republishing its 30 Hz clock to the whole page:

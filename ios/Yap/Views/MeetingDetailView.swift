@@ -271,6 +271,11 @@ struct MeetingDetailView: View {
         .onChange(of: handoffID(entry)) { _, id in
             offerHandoff(id)
         }
+        // Another iPhone's meeting was picked up here. Yap for iPhone opens no meeting for it,
+        // and starts nothing: what is playing on this page stops, as it does on the Mac.
+        .onContinueUserActivity(YapPlaybackHandoff.activityType) { _ in
+            playback.pause()
+        }
         .onChange(of: entry.title) { _, title in
             if !titleFocused { titleDraft = title }
         }

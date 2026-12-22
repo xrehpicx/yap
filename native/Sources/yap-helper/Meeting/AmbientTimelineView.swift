@@ -131,7 +131,7 @@ struct AmbientTimelineView: View {
             _consumedJumpId = State(initialValue: rec.isEncrypted ? nil : jump.id)
             if jump.openFocusedView && !rec.isEncrypted {
                 _focus = State(initialValue: AmbientConversationFocus(
-                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds))
+                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay))
             }
         }
     }
@@ -404,6 +404,7 @@ struct AmbientTimelineView: View {
         .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
             if player.isPlaying { player.togglePlayPause() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .yapHandoffWillOpen)) { _ in playRequest = nil }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
             unlockRequest = nil
             if unlockedSession != nil {
@@ -515,11 +516,13 @@ struct AmbientTimelineView: View {
         filter = .all
         selectedDay = calendar.startOfDay(for: m.start)
         if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
-            unlockMoment(m, openFocusedAt: jump.openFocusedView ? (jump.timestampSeconds ?? 0) : nil)
+            unlockMoment(
+                m, openFocusedAt: jump.openFocusedView ? (jump.timestampSeconds ?? 0) : nil, autoplay: jump.autoplay)
         } else {
             expandedId = m.id
             focus = jump.openFocusedView
-                ? AmbientConversationFocus(sessionId: m.id, timestampSeconds: jump.timestampSeconds)
+                ? AmbientConversationFocus(
+                    sessionId: m.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay)
                 : nil
         }
     }
@@ -1772,7 +1775,7 @@ struct AmbientTimelineView: View {
     }
 
     /// Prompts Touch ID via the Mac's Secure Enclave to decrypt ONE Ambient moment for this single view.
-    private func unlockMoment(_ m: AmbientTimelineMoment, openFocusedAt: Double? = nil) {
+    private func unlockMoment(_ m: AmbientTimelineMoment, openFocusedAt: Double? = nil, autoplay: Bool = true) {
         guard unlockingId == nil else { return }
         lockActiveUnlockedSession()
         let request = AmbientUnlockRequest(sessionID: m.id)
@@ -1799,7 +1802,8 @@ struct AmbientTimelineView: View {
                     withAnimation(.snappy(duration: 0.22)) {
                         expandedId = m.id
                         if let t = openFocusedAt {
-                            focus = AmbientConversationFocus(sessionId: m.id, timestampSeconds: t)
+                            focus = AmbientConversationFocus(
+                                sessionId: m.id, timestampSeconds: t, autoplay: autoplay)
                         }
                     }
                 }

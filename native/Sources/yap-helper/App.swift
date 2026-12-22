@@ -699,14 +699,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    @MainActor
     private func openHandoff(_ destination: PlaybackHandoff.Destination) {
+        store?.openHandoff(destination)
         switch destination {
-        case .meeting(let id, let seconds):
-            store?.openHandedOverMeeting(id: id, at: seconds)
+        case .meeting:
             openSettings(tab: .home)
-        case .ambient(let id, let seconds):
-            // Without a time the reader opens on the whole moment, and nothing plays.
-            store?.openAmbientMoment(id: id, at: seconds > 0 ? seconds : nil, focused: true)
+        case .ambient:
             openSettings(tab: .ambient)
         case .lockedAmbient:
             openSettings(tab: .ambient)

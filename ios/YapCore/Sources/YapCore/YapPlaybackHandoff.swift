@@ -21,6 +21,8 @@ public struct YapPlaybackHandoff: Equatable, Sendable {
     public static let version = 1
     /// The same for every meeting.
     public static let neutralTitle = "Yap Meeting"
+    /// A day. No meeting is longer, so nothing further in is a place in one.
+    public static let maxOffsetSeconds: Double = 86_400
 
     public enum Key {
         public static let meetingID = "meetingID"
@@ -30,13 +32,15 @@ public struct YapPlaybackHandoff: Equatable, Sendable {
     }
 
     public let meetingID: UUID
-    /// Seconds into the meeting. Always finite, never negative.
+    /// Seconds into the meeting: from 0 to `maxOffsetSeconds`.
     public let offsetSeconds: Double
 
-    /// An offset that is not a place in a meeting becomes the beginning.
+    /// An offset that is not a place in a meeting becomes the beginning, and one past the
+    /// longest there can be is held to it.
     public init(meetingID: UUID, offsetSeconds: Double) {
         self.meetingID = meetingID
-        self.offsetSeconds = offsetSeconds.isFinite && offsetSeconds > 0 ? offsetSeconds : 0
+        self.offsetSeconds = offsetSeconds.isFinite && offsetSeconds > 0
+            ? min(offsetSeconds, Self.maxOffsetSeconds) : 0
     }
 
     /// What may be handed over for a meeting of the library, or `nil` for nothing at all:
@@ -52,12 +56,15 @@ public struct YapPlaybackHandoff: Equatable, Sendable {
         self.init(meetingID: id, offsetSeconds: offsetSeconds)
     }
 
-    /// Reads what another device sent. Anything not exactly as `userInfo` writes it is refused.
+    /// Reads what another device sent. Anything not exactly as `userInfo` writes it is refused,
+    /// and so is anything that comes with it: a payload with one key more is not Yap's.
     public init?(activityType: String, userInfo: [AnyHashable: Any]?) {
         guard activityType == Self.activityType, let userInfo,
+              userInfo.count == Key.all.count, Set(userInfo.keys) == Set(Key.all.map { AnyHashable($0) }),
               let version = Self.number(userInfo[Key.version]), version == Double(Self.version),
               let id = (userInfo[Key.meetingID] as? String).flatMap(Self.uuid),
-              let offset = Self.number(userInfo[Key.offsetSeconds]), offset.isFinite, offset >= 0
+              let offset = Self.number(userInfo[Key.offsetSeconds]), offset.isFinite,
+              (0...Self.maxOffsetSeconds).contains(offset)
         else { return nil }
         self.init(meetingID: id, offsetSeconds: offset)
     }
@@ -73,7 +80,7 @@ public struct YapPlaybackHandoff: Equatable, Sendable {
 
     /// Exactly a UUID, or nothing.
     private static func uuid(_ raw: String) -> UUID? {
-        guard let id = UUID(uuidString: raw),
+        guard raw.utf8.count == 36, let id = UUID(uuidString: raw),
               id.uuidString.caseInsensitiveCompare(raw) == .orderedSame else { return nil }
         return id
     }
@@ -102,14 +109,40 @@ public final class YapPlaybackHandoffPublisher: NSObject, NSUserActivityDelegate
     /// How long the playhead has to rest, after a smaller move, for its place to be offered.
     public static let settleInterval: TimeInterval = 0.4
 
-    /// The place to hand over. The system asks for it on a thread of its own choosing.
-    private final class Place: @unchecked Sendable {
+    /// The place to hand over, and the one activity it may be written into. The system asks
+    /// for it on a thread of its own choosing, and can still ask on behalf of an activity that
+    /// was taken back: that one is emptied, whatever is on offer by then.
+    private final class Offer: @unchecked Sendable {
         private let lock = NSLock()
-        private var stored: YapPlaybackHandoff?
+        private var activity: NSUserActivity?
+        private var place: YapPlaybackHandoff?
 
-        var value: YapPlaybackHandoff? {
-            get { lock.withLock { stored } }
-            set { lock.withLock { stored = newValue } }
+        func begin(_ activity: NSUserActivity, at place: YapPlaybackHandoff) {
+            lock.withLock {
+                self.activity = activity
+                self.place = place
+            }
+        }
+
+        func move(to seconds: Double) {
+            lock.withLock {
+                place = place.map { YapPlaybackHandoff(meetingID: $0.meetingID, offsetSeconds: seconds) }
+            }
+        }
+
+        func end() {
+            lock.withLock {
+                activity = nil
+                place = nil
+            }
+        }
+
+        /// Checked and written in one step, so an offer cannot be taken back in between.
+        func fill(_ asked: NSUserActivity) {
+            lock.withLock {
+                asked.title = YapPlaybackHandoff.neutralTitle
+                asked.userInfo = asked === activity ? place?.userInfo : nil
+            }
         }
     }
 
@@ -117,7 +150,7 @@ public final class YapPlaybackHandoffPublisher: NSObject, NSUserActivityDelegate
     public private(set) var activity: NSUserActivity?
 
     private let gate: YapMeetingPlaybackGate
-    private let place = Place()
+    private let standing = Offer()
     private var observations = Set<AnyCancellable>()
 
     /// - Parameter gate: the app's own, unless a test brings one.
@@ -143,12 +176,13 @@ public final class YapPlaybackHandoffPublisher: NSObject, NSUserActivityDelegate
         guard let entryID,
               let start = YapPlaybackHandoff(entryID: entryID, offsetSeconds: 0, isPrivacyLocked: gate.isLocked)
         else { return }
-        place.value = start
+        let activity = NSUserActivity(activityType: YapPlaybackHandoff.activityType)
+        standing.begin(activity, at: start)
 
         // Every step is noted, so whenever the system asks it gets the place as it is then.
         positions
             .sink { [weak self] position in
-                self?.place.value = YapPlaybackHandoff(meetingID: start.meetingID, offsetSeconds: position)
+                self?.standing.move(to: position)
             }
             .store(in: &observations)
         // The system is only told there is something new now and then: every few seconds
@@ -176,7 +210,6 @@ public final class YapPlaybackHandoffPublisher: NSObject, NSUserActivityDelegate
             }
             .store(in: &observations)
 
-        let activity = NSUserActivity(activityType: YapPlaybackHandoff.activityType)
         activity.isEligibleForHandoff = true
         // Never in Spotlight, never suggested by Siri: for the user's own devices, now.
         activity.isEligibleForSearch = false
@@ -185,8 +218,8 @@ public final class YapPlaybackHandoffPublisher: NSObject, NSUserActivityDelegate
         activity.isEligibleForPrediction = false
         #endif
         activity.requiredUserInfoKeys = YapPlaybackHandoff.Key.all
+        standing.fill(activity)
         activity.delegate = self
-        fill(activity)
         activity.needsSave = true
         self.activity = activity
         activity.becomeCurrent()
@@ -195,18 +228,14 @@ public final class YapPlaybackHandoffPublisher: NSObject, NSUserActivityDelegate
     /// Takes the offer back. Nothing of it is left for another device to pick up, and a save
     /// the system had already asked for finds nothing to write.
     public func withdraw() {
-        place.value = nil
+        standing.end()
         observations.removeAll()
+        activity?.userInfo = nil
         activity?.invalidate()
         activity = nil
     }
 
     public nonisolated func userActivityWillSave(_ userActivity: NSUserActivity) {
-        fill(userActivity)
-    }
-
-    private nonisolated func fill(_ activity: NSUserActivity) {
-        activity.title = YapPlaybackHandoff.neutralTitle
-        activity.userInfo = place.value?.userInfo ?? [:]
+        standing.fill(userActivity)
     }
 }

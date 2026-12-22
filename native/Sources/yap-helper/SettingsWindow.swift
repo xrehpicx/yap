@@ -826,10 +826,14 @@ final class AppStore: ObservableObject {
 
     /// Opens an ambient moment on the Ambient tab, never in MEETINGS: the timeline switches to its
     /// day and expands it, and with `focused` opens the conversation reader scoped to the
-    /// conversation around `timestampSeconds`. Leaves `selectedMeetingId` alone.
-    func openAmbientMoment(id: String, at timestampSeconds: Double? = nil, focused: Bool = false) {
+    /// conversation around `timestampSeconds`, playing from there unless `autoplay` is off.
+    /// Leaves `selectedMeetingId` alone.
+    func openAmbientMoment(
+        id: String, at timestampSeconds: Double? = nil, focused: Bool = false, autoplay: Bool = true
+    ) {
         pendingAmbientJump = AmbientJumpTarget(
-            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused)
+            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused,
+            autoplay: autoplay)
         showingSpeakerProfiles = false
         selectedTab = .ambient
     }

@@ -11,30 +11,39 @@ struct PlaybackHandoff: Equatable, Sendable {
     /// Also in `NSUserActivityTypes` of both apps' Info.plist (`scripts/build-native.mjs` here).
     static let activityType = "com.yap-dictate.activity.meeting-playback"
     static let version = 1
+    /// A day. No meeting is longer, so nothing further in is a place in one.
+    static let maxOffsetSeconds: Double = 86_400
 
     enum Key {
         static let meetingID = "meetingID"
         static let offsetSeconds = "offsetSeconds"
         static let version = "v"
+        static let all: Set<String> = [meetingID, offsetSeconds, version]
     }
 
     let meetingID: UUID
-    /// Seconds into the meeting. Always finite, never negative.
+    /// Seconds into the meeting: from 0 to `maxOffsetSeconds`.
     let offsetSeconds: Double
 
-    /// An offset that is not a place in a meeting becomes the beginning.
+    /// An offset that is not a place in a meeting becomes the beginning, and one past the longest
+    /// there can be is held to it.
     init(meetingID: UUID, offsetSeconds: Double) {
         self.meetingID = meetingID
-        self.offsetSeconds = offsetSeconds.isFinite && offsetSeconds > 0 ? offsetSeconds : 0
+        self.offsetSeconds = offsetSeconds.isFinite && offsetSeconds > 0
+            ? min(offsetSeconds, Self.maxOffsetSeconds) : 0
     }
 
-    /// Reads what another device sent. Anything not exactly as `userInfo` writes it is refused.
+    /// Reads what another device sent. Anything not exactly as `userInfo` writes it is refused, and
+    /// so is anything that comes with it: a payload with one key more is not Yap's.
     init?(activityType: String, userInfo: [AnyHashable: Any]?) {
         guard activityType == Self.activityType, let userInfo,
+              userInfo.count == Key.all.count, Set(userInfo.keys) == Set(Key.all.map { AnyHashable($0) }),
               let version = Self.number(userInfo[Key.version]), version == Double(Self.version),
+              // 36 characters, all hex digits and hyphens.
               let raw = userInfo[Key.meetingID] as? String,
               let id = PhoneSyncMedia.canonicalID(raw).flatMap(UUID.init(uuidString:)),
-              let offset = Self.number(userInfo[Key.offsetSeconds]), offset.isFinite, offset >= 0
+              let offset = Self.number(userInfo[Key.offsetSeconds]), offset.isFinite,
+              (0...Self.maxOffsetSeconds).contains(offset)
         else { return nil }
         self.init(meetingID: id, offsetSeconds: offset)
     }
@@ -105,12 +114,30 @@ struct PlaybackHandoff: Equatable, Sendable {
     }
 }
 
+extension Notification.Name {
+    /// Posted when a meeting is picked up from another device: everything Yap is playing pauses.
+    static let yapHandoffWillOpen = Notification.Name("yap.handoffWillOpen")
+}
+
 extension AppStore {
-    /// Opens a saved meeting where another device left off. The playhead goes there and waits:
-    /// a Mac that starts talking on its own is not what picking up a meeting should do.
-    func openHandedOverMeeting(id: String, at seconds: Double) {
+    /// Opens what another device left off. The playhead goes there and waits: a Mac that starts
+    /// talking on its own is not what picking up a meeting should do. So whatever was playing here
+    /// pauses, in every case, and nothing that was still to be played is.
+    @MainActor
+    func openHandoff(_ destination: PlaybackHandoff.Destination) {
+        pendingMeetingJump = nil
+        pendingAmbientJump = nil
+        DictationAudioPlayer.shared.stop()
+        NotificationCenter.default.post(name: .yapHandoffWillOpen, object: self)
         // At the very start there is no place to go to, and one this Mac is already at is kept.
-        if seconds > 0 { prepareMeetingJump(id: id, at: seconds, autoplay: false) }
-        openMeetingDetail(id: id)
+        switch destination {
+        case .meeting(let id, let seconds):
+            if seconds > 0 { prepareMeetingJump(id: id, at: seconds, autoplay: false) }
+            openMeetingDetail(id: id)
+        case .ambient(let id, let seconds):
+            openAmbientMoment(id: id, at: seconds > 0 ? seconds : nil, focused: true, autoplay: false)
+        case .lockedAmbient, .unavailable:
+            break
+        }
     }
 }

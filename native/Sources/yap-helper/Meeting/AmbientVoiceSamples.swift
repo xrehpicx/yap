@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 
 // MARK: - Voice samples ("Hear this voice")
@@ -252,6 +253,12 @@ final class AmbientClipPlayer: ObservableObject {
     private var clipIdForPlayer: String?
     private var timer: Timer?
     private var stopAt: Double = 0
+    private var handoffObservation: AnyCancellable?
+
+    init() {
+        handoffObservation = NotificationCenter.default.publisher(for: .yapHandoffWillOpen)
+            .sink { [weak self] _ in self?.stop() }
+    }
 
     func toggle(_ sample: AmbientVoiceSample, url: URL) {
         if playingId == sample.id {

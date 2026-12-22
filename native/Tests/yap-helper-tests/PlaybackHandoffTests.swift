@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import yap_helper
@@ -56,6 +57,8 @@ final class PlaybackHandoffTests: XCTestCase {
         let codec = repositoryFile("ios/YapCore/Sources/YapCore/YapPlaybackHandoff.swift")
         XCTAssertTrue(try String(contentsOf: codec, encoding: .utf8)
             .contains("activityType = \"\(PlaybackHandoff.activityType)\""))
+        XCTAssertEqual(PlaybackHandoff.maxOffsetSeconds, 86_400)
+        XCTAssertTrue(try String(contentsOf: codec, encoding: .utf8).contains("maxOffsetSeconds: Double = 86_400"))
     }
 
     func testTheAppBundleDeclaresTheActivity() throws {
@@ -96,6 +99,42 @@ final class PlaybackHandoffTests: XCTestCase {
             var missing = info()
             missing[key] = nil
             XCTAssertNil(decode(missing), key)
+        }
+    }
+
+    /// A payload is the three keys and nothing beside them, however well-formed those are.
+    func testAPayloadThatCarriesAnythingMoreIsRefused() {
+        let extras: [String: Any] = [
+            "title": "Board meeting", "transcript": String(repeating: "a", count: 1 << 20),
+            "speakers": ["Ana", "Bo"], "summary": "", "V": 1, "": 0,
+        ]
+        for (key, value) in extras {
+            XCTAssertNil(decode(info([key: value])), key)
+        }
+        XCTAssertNil(decode(info(extras)))
+        // One in place of another is no better than one more.
+        var swapped = info(["title": "Board meeting"])
+        swapped["v"] = nil
+        XCTAssertNil(decode(swapped))
+        var numbered = info()
+        numbered[7] = "seven"
+        XCTAssertNil(decode(numbered))
+    }
+
+    func testAnOversizedIdIsRefused() {
+        let id = Self.id.uuidString.lowercased()
+        for oversized in [id + id, id + String(repeating: "0", count: 1 << 20), id + " ", " " + id, id + "\0",
+                          String(repeating: "a", count: 1 << 20)] {
+            XCTAssertNil(decode(info(["meetingID": oversized])), "\(oversized.utf8.count) bytes")
+        }
+    }
+
+    func testAnOffsetPastTheLongestMeetingIsRefused() {
+        XCTAssertEqual(decode(info(["offsetSeconds": 86_400.0]))?.offsetSeconds, 86_400)
+        for offset in [86_400.001, 1e9, 1e100, .greatestFiniteMagnitude] as [Double] {
+            XCTAssertNil(decode(info(["offsetSeconds": offset])), "\(offset)")
+            // It is never sent either.
+            XCTAssertEqual(PlaybackHandoff(meetingID: Self.id, offsetSeconds: offset).offsetSeconds, 86_400)
         }
     }
 
@@ -171,7 +210,7 @@ final class PlaybackHandoffTests: XCTestCase {
     func testTheMeetingOpensAtThePlaceWithoutPlaying() {
         let store = store()
         store.selectedTab = .settings
-        store.openHandedOverMeeting(id: "handoff-test", at: 93.5)
+        store.openHandoff(.meeting(id: "handoff-test", seconds: 93.5))
         XCTAssertEqual(store.selectedTab, .home)
         XCTAssertEqual(store.selectedMeetingId, "handoff-test")
         XCTAssertEqual(store.pendingMeetingJump?.timestampSeconds, 93.5)
@@ -183,7 +222,7 @@ final class PlaybackHandoffTests: XCTestCase {
         let store = store()
         store.selectedMeetingId = "handoff-test"
         store.applyEarlyFinalizedTranscript(document("handoff-test"))
-        store.openHandedOverMeeting(id: "handoff-test", at: 93.5)
+        store.openHandoff(.meeting(id: "handoff-test", seconds: 93.5))
         XCTAssertEqual(store.meetingMomentJump?.timestampSeconds, 93.5)
         XCTAssertEqual(store.meetingMomentJump?.autoplay, false)
         XCTAssertEqual(store.pendingMeetingJump, store.meetingMomentJump)
@@ -197,9 +236,163 @@ final class PlaybackHandoffTests: XCTestCase {
     @MainActor
     func testTheVeryStartMovesNothing() {
         let store = store()
-        store.openHandedOverMeeting(id: "handoff-test", at: 0)
+        store.openHandoff(.meeting(id: "handoff-test", seconds: 0))
         XCTAssertEqual(store.selectedMeetingId, "handoff-test")
         XCTAssertNil(store.pendingMeetingJump)
         XCTAssertNil(store.meetingMomentJump)
+    }
+
+    // MARK: Never playing
+
+    /// A meeting folder with `seconds` of silence in it, so nothing is heard while the tests run.
+    private func silentMeeting(_ id: String, seconds: Int = 30) throws -> URL {
+        let directory = root.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try AmbientVoiceSamples.encodePCM16WAV(samples: [Float](repeating: 0, count: 16_000 * seconds), sampleRate: 16_000)
+            .write(to: directory.appendingPathComponent("audio.wav"))
+        return directory
+    }
+
+    @MainActor
+    private func wait(_ seconds: Double = 20, until done: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while !done(), Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        return done()
+    }
+
+    @MainActor
+    private func playingPlayer(_ id: String) throws -> MeetingAudioPlayer {
+        let player = MeetingAudioPlayer()
+        player.load(sessionId: id, directory: try silentMeeting(id), fallbackDuration: 30)
+        XCTAssertTrue(wait { player.isAvailable })
+        player.play(from: 2)
+        try XCTSkipUnless(player.isPlaying, "no audio output on this Mac")
+        return player
+    }
+
+    @MainActor
+    func testAMeetingThatIsPlayingIsPausedAtThePlace() throws {
+        let player = try playingPlayer("playing")
+        player.go(to: 12.5, autoplay: false)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(player.currentTime, 12.5, accuracy: 0.001)
+        _ = wait(0.3) { false }
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(player.currentTime, 12.5, accuracy: 0.001, "the audio itself stands still")
+
+        // Every other jump plays, as before.
+        player.go(to: 20, autoplay: true)
+        XCTAssertTrue(player.isPlaying)
+        player.stop()
+    }
+
+    /// Whatever it leads to, even the very start of a meeting or nothing at all.
+    @MainActor
+    func testEveryHandoffPausesWhatIsPlaying() throws {
+        let player = try playingPlayer("playing")
+        let store = store()
+        for destination in [
+            .meeting(id: "handoff-test", seconds: 0), .meeting(id: "handoff-test", seconds: 9),
+            .ambient(id: "handoff-test", seconds: 0), .ambient(id: "handoff-test", seconds: 9),
+            .lockedAmbient, .unavailable,
+        ] as [PlaybackHandoff.Destination] {
+            player.play(from: 3)
+            XCTAssertTrue(player.isPlaying)
+            store.openHandoff(destination)
+            XCTAssertFalse(player.isPlaying, "\(destination)")
+        }
+        player.stop()
+    }
+
+    /// The same without audio hardware, and for a clip: it is let go of, not left to resume.
+    @MainActor
+    func testAClipThatIsPlayingIsPaused() {
+        let player = MeetingAudioPlayer()
+        player.applyPreviewState(sessionId: "a", duration: 60, currentTime: 0, micBins: [], sysBins: [])
+        player.beginBoundedClipForTesting(clipId: "c", range: 5...9)
+        XCTAssertTrue(player.isPlaying)
+        store().openHandoff(.unavailable)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertNil(player.activeClipId)
+    }
+
+    @MainActor
+    func testAJumpStillWaitingToPlayIsDropped() {
+        let store = store()
+        store.prepareMeetingJump(id: "handoff-test", at: 40)
+        XCTAssertEqual(store.pendingMeetingJump?.autoplay, true)
+        store.openHandoff(.meeting(id: "handoff-test", seconds: 0))
+        XCTAssertNil(store.pendingMeetingJump)
+
+        store.openAmbientMoment(id: "handoff-test", at: 40, focused: true)
+        XCTAssertEqual(store.pendingAmbientJump?.autoplay, true)
+        store.openHandoff(.lockedAmbient)
+        XCTAssertNil(store.pendingAmbientJump)
+        store.openHandoff(.ambient(id: "handoff-test", seconds: 93.5))
+        XCTAssertEqual(store.selectedTab, .ambient)
+        XCTAssertEqual(store.pendingAmbientJump?.timestampSeconds, 93.5)
+        XCTAssertEqual(store.pendingAmbientJump?.openFocusedView, true)
+        XCTAssertEqual(store.pendingAmbientJump?.autoplay, false)
+    }
+
+    /// The Ambient reader itself, with real (silent) audio to load.
+    @MainActor
+    private func openReader(
+        player: MeetingAudioPlayer, directory: URL, autoplay: Bool, at seconds: Double
+    ) throws -> NSWindow {
+        var session = record("amb")
+        session.directoryPath = directory.path
+        session.isAmbient = true
+        session.durationSeconds = 30
+        var doc = MeetingTranscriptDocument(
+            id: "amb", title: "t", createdAt: "", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S1", displayName: "Ana")],
+            segments: [
+                MeetingSegment(id: "s1", speakerId: "S1", start: 1, end: 6, text: "One"),
+                MeetingSegment(id: "s2", speakerId: "S1", start: 8, end: 20, text: "Two"),
+            ], soundEvents: [], isAmbient: true)
+        doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        let store = AppStore(config: Config(), state: DaemonState())
+        let view = AmbientConversationView(
+            moment: try XCTUnwrap(AmbientTimelineStore.moments(from: [session]).first), doc: doc, isMissing: false,
+            revision: 1, quotes: [], cues: [], allCues: [], profiles: [], store: store, player: player,
+            playhead: player.clock,
+            focus: AmbientConversationFocus(sessionId: "amb", timestampSeconds: seconds, autoplay: autoplay),
+            previewPlayback: nil, unlockedSession: nil, onBack: {}, onForget: {})
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 760, height: 560), styleMask: [.borderless],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: view.frame(width: 760, height: 560))
+        window.orderBack(nil)
+        return window
+    }
+
+    @MainActor
+    func testAnAmbientMomentOpensAtTheVerySecondPaused() throws {
+        let directory = try silentMeeting("amb")
+        let player = MeetingAudioPlayer()
+        // 13.5 is inside a turn that starts at 8. The audio is loaded first, and is there already
+        // the second time.
+        for seconds in [13.5, 4.25] {
+            let window = try openReader(player: player, directory: directory, autoplay: false, at: seconds)
+            var played = false
+            XCTAssertTrue(wait {
+                played = played || player.isPlaying
+                return player.isAvailable && abs(player.currentTime - seconds) < 0.001
+            }, "at \(player.currentTime)")
+            _ = wait(0.3) { played = played || player.isPlaying; return false }
+            XCTAssertFalse(played)
+            XCTAssertEqual(player.currentTime, seconds, accuracy: 0.001)
+            window.close()
+        }
+
+        // Opened from inside Yap it plays from the start of the turn, as before.
+        let window = try openReader(player: player, directory: directory, autoplay: true, at: 13.5)
+        let started = wait(5) { player.isPlaying }
+        window.close()
+        defer { player.stop() }
+        try XCTSkipUnless(started, "no audio output on this Mac")
+        XCTAssertEqual(player.currentTime, 8, accuracy: 3)
     }
 }

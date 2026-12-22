@@ -84,6 +84,42 @@ final class YapPlaybackHandoffTests: XCTestCase {
         }
     }
 
+    /// A payload is the three keys and nothing beside them, however well-formed those are.
+    func testAPayloadThatCarriesAnythingMoreIsRefused() {
+        let extras: [String: Any] = [
+            "title": "Board meeting", "transcript": String(repeating: "a", count: 1 << 20),
+            "speakers": ["Ana", "Bo"], "summary": "", "V": 1, "": 0
+        ]
+        for (key, value) in extras {
+            XCTAssertNil(decode(info([key: value])), key)
+        }
+        XCTAssertNil(decode(info(extras)))
+        // One in place of another is no better than one more.
+        var swapped = info(["title": "Board meeting"])
+        swapped["v"] = nil
+        XCTAssertNil(decode(swapped))
+        var numbered = info()
+        numbered[7] = "seven"
+        XCTAssertNil(decode(numbered))
+    }
+
+    func testAnOversizedIdIsRefused() {
+        let id = Self.id.uuidString.lowercased()
+        for oversized in [id + id, id + String(repeating: "0", count: 1 << 20), id + " ", " " + id, id + "\0",
+                          String(repeating: "a", count: 1 << 20)] {
+            XCTAssertNil(decode(info(["meetingID": oversized])), "\(oversized.utf8.count) bytes")
+        }
+    }
+
+    func testAnOffsetPastTheLongestMeetingIsRefused() {
+        XCTAssertEqual(decode(info(["offsetSeconds": 86_400.0]))?.offsetSeconds, 86_400)
+        for offset in [86_400.001, 1e9, 1e100, .greatestFiniteMagnitude] as [Double] {
+            XCTAssertNil(decode(info(["offsetSeconds": offset])), "\(offset)")
+            // It is never sent either.
+            XCTAssertEqual(YapPlaybackHandoff(meetingID: Self.id, offsetSeconds: offset).offsetSeconds, 86_400)
+        }
+    }
+
     func testNothingIsHandedOverUnderPrivacyLock() {
         let entry = YapMeetingLibrary.localID(Self.id)
         XCTAssertNil(YapPlaybackHandoff(entryID: entry, offsetSeconds: 5, isPrivacyLocked: true))
@@ -174,6 +210,49 @@ final class YapPlaybackHandoffTests: XCTestCase {
         XCTAssertNil(publisher.activity)
     }
 
+    /// The system may still ask on behalf of an activity that was taken back. It must not be
+    /// given the meeting that is on offer by then.
+    @MainActor
+    func testAnActivityThatWasTakenBackIsNeverFilledAgain() throws {
+        let gate = YapMeetingPlaybackGate(isLocked: false)
+        let publisher = YapPlaybackHandoffPublisher(gate: gate)
+        let playhead = Playhead()
+        playhead.position.send(12)
+        playhead.offer(publisher, YapMeetingLibrary.localID(Self.id))
+        let stale = try XCTUnwrap(publisher.activity)
+        XCTAssertEqual(decode(stale.userInfo)?.meetingID, Self.id)
+
+        // Another meeting is on offer.
+        let other = UUID()
+        playhead.offer(publisher, YapMeetingLibrary.localID(other))
+        let active = try XCTUnwrap(publisher.activity)
+        XCTAssertFalse(active === stale)
+        XCTAssertEqual(stale.userInfo?.count ?? 0, 0, "taken back, it is empty")
+        playhead.position.send(300)
+        publisher.userActivityWillSave(stale)
+        XCTAssertEqual(stale.userInfo?.count ?? 0, 0)
+        publisher.userActivityWillSave(active)
+        XCTAssertEqual(decode(active.userInfo), YapPlaybackHandoff(meetingID: other, offsetSeconds: 300))
+
+        // One that was never this publisher's, already carrying something, is emptied too.
+        let foreign = NSUserActivity(activityType: YapPlaybackHandoff.activityType)
+        foreign.userInfo = ["meetingID": "x"]
+        publisher.userActivityWillSave(foreign)
+        XCTAssertEqual(foreign.userInfo?.count ?? 0, 0)
+
+        // Nothing is on offer, whether the page closed or Privacy Lock came on.
+        publisher.withdraw()
+        for activity in [stale, active] {
+            publisher.userActivityWillSave(activity)
+            XCTAssertEqual(activity.userInfo?.count ?? 0, 0)
+        }
+        playhead.offer(publisher, YapMeetingLibrary.localID(Self.id))
+        let locked = try XCTUnwrap(publisher.activity)
+        gate.setLocked(true)
+        publisher.userActivityWillSave(locked)
+        XCTAssertEqual(locked.userInfo?.count ?? 0, 0)
+    }
+
     @MainActor
     func testAMeetingThatMayNotBeOfferedReplacesTheOneThatWas() {
         let publisher = YapPlaybackHandoffPublisher(gate: YapMeetingPlaybackGate(isLocked: false))
@@ -191,6 +270,9 @@ final class YapPlaybackHandoffTests: XCTestCase {
         XCTAssertTrue(page.contains("isPrivacyLocked || entry.isLocked || entry.isRecording ? nil : entry.id"))
         XCTAssertTrue(page.contains("playback.unload()\n                handoff.withdraw()"))
         XCTAssertTrue(page.contains("handoff.withdraw()\n            playback.stop()"))
+        // Picked up on an iPhone, a meeting only ever stops what is playing.
+        XCTAssertTrue(page.contains(
+            ".onContinueUserActivity(YapPlaybackHandoff.activityType) { _ in\n            playback.pause()\n        }"))
     }
 
     func testBothAppsDeclareTheActivityAndHaveOneTeam() throws {
