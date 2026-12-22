@@ -222,8 +222,9 @@ struct ShadowReplayFixtureLoader {
     }
 
     /// The error says that a file is malformed and not where: the decoder's own quotes the file.
+    /// Strict, because a second `secrets` or `isPeerMutedRedaction` would otherwise go unnoticed.
     private func decode<Value: Decodable>(_ type: Value.Type, _ data: Data) throws -> Value {
-        guard String(data: data, encoding: .utf8) != nil, let value = try? JSONDecoder().decode(type, from: data)
+        guard ShadowReplayJSON.isStrict(data), let value = try? JSONDecoder().decode(type, from: data)
         else { throw ShadowReplayError.malformedFixture }
         return value
     }

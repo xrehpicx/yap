@@ -6,26 +6,30 @@ import Foundation
 
 // MARK: - Privacy
 
-/// The two locks, as far as this process can tell. There is no default: whoever starts a replay
-/// has to say how they stand, and `unknown` counts as locked.
+/// The three locks, as far as this process can tell. Each has to be known to be off: whoever
+/// starts a replay has to say how they stand, and `unknown` counts as locked.
 struct ShadowReplayPrivacyState: Equatable, Sendable {
     enum Lock: Equatable, Sendable { case off, on, unknown }
 
     var privacyMute: Lock
     var vault: Lock
+    /// Privacy Lock, which says nothing about the other two, nor they about it.
+    var privacyLock: Lock = .unknown
 
-    static let unlocked = ShadowReplayPrivacyState(privacyMute: .off, vault: .off)
+    static let unlocked = ShadowReplayPrivacyState(privacyMute: .off, vault: .off, privacyLock: .off)
     static let unknown = ShadowReplayPrivacyState(privacyMute: .unknown, vault: .unknown)
 
     var blockReason: ShadowReplayBlockReason? {
         if privacyMute == .on { return .privacyMuted }
+        if privacyLock == .on { return .privacyLocked }
         if vault == .on { return .vaultLocked }
-        return privacyMute == .off && vault == .off ? nil : .privacyUnknown
+        return self == .unlocked ? nil : .privacyUnknown
     }
 }
 
 enum ShadowReplayBlockReason: String, Encodable, Equatable, Sendable {
     case privacyMuted = "privacy_muted"
+    case privacyLocked = "privacy_locked"
     case vaultLocked = "vault_locked"
     case privacyUnknown = "privacy_state_unknown"
 }

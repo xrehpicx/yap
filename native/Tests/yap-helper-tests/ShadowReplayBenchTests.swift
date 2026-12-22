@@ -83,18 +83,24 @@ final class ShadowReplayBenchTests: XCTestCase {
 
     // MARK: Privacy
 
-    func testNothingIsReadOrReplayedUnlessBothLocksAreKnownToBeOff() async throws {
+    func testNothingIsReadOrReplayedUnlessEveryLockIsKnownToBeOff() async throws {
         try write(#"{"cases":[{"input":"hello there"}]}"#, "a.fixture.json")
         typealias Lock = ShadowReplayPrivacyState.Lock
-        let expected: [(Lock, Lock, ShadowReplayBlockReason)] = [
-            (.on, .off, .privacyMuted), (.off, .on, .vaultLocked), (.on, .on, .privacyMuted),
-            (.unknown, .off, .privacyUnknown), (.off, .unknown, .privacyUnknown), (.unknown, .unknown, .privacyUnknown),
-            (.unknown, .on, .vaultLocked), (.on, .unknown, .privacyMuted),
+        // Mute, vault, Privacy Lock.
+        let expected: [(Lock, Lock, Lock, ShadowReplayBlockReason)] = [
+            (.on, .off, .off, .privacyMuted), (.off, .on, .off, .vaultLocked), (.off, .off, .on, .privacyLocked),
+            (.unknown, .off, .off, .privacyUnknown), (.off, .unknown, .off, .privacyUnknown),
+            (.off, .off, .unknown, .privacyUnknown), (.unknown, .unknown, .unknown, .privacyUnknown),
+            (.on, .on, .on, .privacyMuted), (.unknown, .on, .on, .privacyLocked), (.unknown, .on, .unknown, .vaultLocked),
+            (.on, .unknown, .unknown, .privacyMuted), (.unknown, .unknown, .on, .privacyLocked),
         ]
-        for (mute, vault, reason) in expected {
+        XCTAssertNil(ShadowReplayPrivacyState.unlocked.blockReason)
+        // Whoever forgets the Privacy Lock has not said that it is off.
+        XCTAssertEqual(ShadowReplayPrivacyState(privacyMute: .off, vault: .off).blockReason, .privacyUnknown)
+        for (mute, vault, lock, reason) in expected {
             let calls = Counter()
             let spy = ShadowReplayTransform.text { calls.next(); return $0 }
-            let bench = ShadowReplayBench { ShadowReplayPrivacyState(privacyMute: mute, vault: vault) }
+            let bench = ShadowReplayBench { ShadowReplayPrivacyState(privacyMute: mute, vault: vault, privacyLock: lock) }
             let fromFolder = await bench.run(folder: root, baseline: spy, candidate: spy)
             let fromCases = await bench.run(cases: [item("hello")], baseline: spy, candidate: spy)
             // Blocked before the path is even looked at.
@@ -169,10 +175,146 @@ final class ShadowReplayBenchTests: XCTestCase {
         }
         XCTAssertEqual(vault(#"{"ambientEncryptWithSecureEnclave": true}"#), .on)
         XCTAssertEqual(vault(#"{"ambientEncryptWithSecureEnclave": false}"#), .off)
-        XCTAssertEqual(vault("{}"), .off)
-        XCTAssertEqual(vault(#"{"ambientEncryptWithSecureEnclave": "yes"}"#), .unknown)
+        XCTAssertEqual(vault("{}"), .unknown)
+        for value in ["null", "0", "1", #""yes""#, #""false""#, "[]", "{}", "[false]"] {
+            XCTAssertEqual(vault("{\"ambientEncryptWithSecureEnclave\": \(value)}"), .unknown, value)
+        }
         XCTAssertEqual(vault("not json"), .unknown)
         XCTAssertEqual(vault(nil), .unknown)
+    }
+
+    /// What the two files say, over a pair that has every lock off.
+    private func live(config: String? = nil, status: String? = nil) -> ShadowReplayPrivacyState {
+        ShadowReplayLivePrivacy.state(
+            config: Data((config ?? #"{"ambientEncryptWithSecureEnclave":false}"#).utf8),
+            status: Data((status ?? openStatus()).utf8)) { $0 == 7 }
+    }
+
+    private func openStatus(_ more: String = #","privacyLocked":false"#) -> String {
+        #"{"pid":7,"ambientEnabled":true,"ambientPhase":"Listening quietly""# + more + "}"
+    }
+
+    func testAKeyThatComesTwiceNeverUnlocks() async throws {
+        XCTAssertNil(live().blockReason)
+
+        for twice in [
+            #"{"ambientEncryptWithSecureEnclave":false,"ambientEncryptWithSecureEnclave":true}"#,
+            #"{"ambientEncryptWithSecureEnclave":false,"ambientEncryptWithSecureEnclave":false}"#,
+            #"{"ambientEncryptWithSecureEnclave":false,"\u0061mbientEncryptWithSecureEnclave":true}"#,
+            #"{"ambientEncryptWithSecureEnclave":false,"a":[{"b":{"c":1,"\u0063":2}}]}"#,
+        ] {
+            let state = live(config: twice)
+            XCTAssertEqual(state.vault, .unknown, twice)
+            XCTAssertEqual(state.blockReason, .privacyUnknown, twice)
+        }
+        for twice in [
+            #","privacyLocked":false,"ambientPhase":"Privacy muted""#,
+            #","privacyLocked":false,"\u0061mbientPhase":"Privacy muted""#,
+            #","privacyLocked":false,"privacyMuted":false,"privacyMuted":true"#,
+            #","privacyLocked":false,"privacyMuted":false,"\u0070rivacyMuted":true"#,
+            #","privacyLocked":false,"privacyMuteUntil":null,"privacyMuteUntil":5"#,
+            #","privacyLocked":false,"ambientPrivacyMuteUntil":null,"\u0061mbientPrivacyMuteUntil":5"#,
+            #","privacyLocked":false,"privacyLocked":true"#,
+            #","privacyLockEnabled":false,"privacyLock\u0045nabled":true"#,
+        ] {
+            let state = live(status: openStatus(twice))
+            XCTAssertEqual(state.privacyMute, .unknown, twice)
+            XCTAssertEqual(state.privacyLock, .unknown, twice)
+            XCTAssertEqual(state.blockReason, .privacyUnknown, twice)
+        }
+
+        // All the way through: nothing is read, not even to see whether the folder is there.
+        let state = live(config: #"{"ambientEncryptWithSecureEnclave":false,"ambientEncryptWithSecureEnclave":true}"#)
+        let outcome = await ShadowReplayRunner { state }.run([root.path + "/missing"])
+        XCTAssertEqual(outcome, .init(exitCode: 3, message: "blocked: privacy_state_unknown"))
+    }
+
+    func testEitherFileCanSayThatALockIsOn() {
+        func inConfig(_ more: String) -> ShadowReplayPrivacyState {
+            live(config: #"{"ambientEncryptWithSecureEnclave":false"# + more + "}")
+        }
+        func inStatus(_ more: String) -> ShadowReplayPrivacyState { live(status: openStatus(more)) }
+
+        for key in ["privacyLocked", "privacyLockEnabled"] {
+            XCTAssertNil(inStatus(",\"\(key)\":false").blockReason)
+            XCTAssertNil(inConfig(",\"\(key)\":false").blockReason)
+            XCTAssertEqual(inStatus(",\"\(key)\":true").blockReason, .privacyLocked)
+            XCTAssertEqual(inConfig(",\"\(key)\":true").blockReason, .privacyLocked)
+            for value in ["null", "0", #""false""#, "[]", "{}"] {
+                XCTAssertEqual(inStatus(",\"\(key)\":\(value)").privacyLock, .unknown, value)
+                XCTAssertEqual(inConfig(",\"\(key)\":\(value)").privacyLock, .unknown, value)
+            }
+        }
+        // One name for it saying "off" does not outweigh the other saying "on".
+        XCTAssertEqual(inStatus(#","privacyLocked":false,"privacyLockEnabled":true"#).blockReason, .privacyLocked)
+        // The Privacy Lock is its own: with the mute and the vault both off it still blocks.
+        let onlyLocked = inStatus(#","privacyLocked":true"#)
+        XCTAssertEqual(onlyLocked, .init(privacyMute: .off, vault: .off, privacyLock: .on))
+
+        // Nobody says anything about it, which is how Yap's files are today.
+        XCTAssertEqual(inStatus(""), .init(privacyMute: .off, vault: .off, privacyLock: .unknown))
+        XCTAssertEqual(inStatus("").blockReason, .privacyUnknown)
+        // Said by a Yap that has since quit.
+        XCTAssertEqual(live(status: openStatus().replacingOccurrences(of: ":7", with: ":8")).privacyLock, .unknown)
+
+        let off = #","privacyLocked":false"#
+        XCTAssertNil(inStatus(off + #","privacyMuted":false,"privacyMuteUntil":null,"ambientPrivacyMuteUntil":null"#).blockReason)
+        XCTAssertEqual(inStatus(off + #","privacyMuted":true"#).blockReason, .privacyMuted)
+        XCTAssertEqual(inConfig(#","privacyMuted":true"#).blockReason, .privacyMuted)
+        for value in ["null", "0", #""false""#] {
+            XCTAssertEqual(inStatus(off + ",\"privacyMuted\":\(value)").blockReason, .privacyUnknown, value)
+            XCTAssertEqual(inConfig(",\"privacyMuted\":\(value)").blockReason, .privacyUnknown, value)
+        }
+        for key in ["privacyMuteUntil", "ambientPrivacyMuteUntil"] {
+            for value in ["0", "788000000.5", #""2026-12-21T10:00:00Z""#, "false", "{}"] {
+                XCTAssertEqual(inStatus(off + ",\"\(key)\":\(value)").blockReason, .privacyMuted, value)
+                XCTAssertEqual(inConfig(",\"\(key)\":\(value)").blockReason, .privacyMuted, value)
+            }
+        }
+        // A file that cannot be read may have had any of them on.
+        XCTAssertEqual(live(config: "{"), .init(privacyMute: .unknown, vault: .unknown, privacyLock: .unknown))
+        XCTAssertEqual(live(status: "[]"), .init(privacyMute: .unknown, vault: .off, privacyLock: .unknown))
+    }
+
+    func testJSONThatCouldBeReadTwoWaysIsRefused() {
+        func isStrict(_ text: String) -> Bool { ShadowReplayJSON.isStrict(Data(text.utf8)) }
+        for good in [
+            "{}", "[]", " \t\r\n{ } \n", "null", "true", "-0", "0.5", "-12.25e+10", "1E-2", #""""#,
+            #"{"a":{"b":1},"b":[{"a":1},{"a":2}],"A":0}"#, #"["\"\\\/\b\f\n\r\t\u00e9\uD83D\uDE00","é😀"]"#,
+        ] { XCTAssertTrue(isStrict(good), good) }
+        for bad in [
+            "", " ", "{", "}", "[", "[1", "[1,]", "[,1]", "[1 2]", "{,}", #"{"a"}"#, #"{"a":}"#, #"{"a":1,}"#,
+            #"{"a":1 "b":2}"#, "{a:1}", "{1:1}", "{'a':1}", "{} {}", "{}x", "{}\u{0}", "\u{FEFF}{}", "\u{A0}{}",
+            "// a\n{}", "nul", "nulll", "True", "NaN", "Infinity", "-", "+1", "01", "-01", "1.", ".5", "1e", "1e+", "0x1",
+            #"""#, #""a"#, #""\"#, #""\x""#, #""\u12""#, #""\u12G4""#, #""\u+123""#, "\"\n\"", "\"\u{1F}\"",
+            #""\uD83D""#, #""\uD83Dx""#, #""\uD83D\n""#, #""\uD83D\u0041""#, #""\uD83D\uD83D""#, #""\uDE00""#,
+            #"{"\uD83D":1}"#, #"{"a":1,"a":1}"#, #"{"a":1,"\u0061":2}"#, #"[{"x":{"":1,"":2}}]"#,
+            #"{"/":1,"\/":2}"#, #"{"😀":1,"\uD83D\uDE00":2}"#, #"{"\u00e9":1,"e\u0301":2}"#,
+        ] { XCTAssertFalse(isStrict(bad), bad) }
+        // Bytes that are not UTF-8: stray, cut short, overlong, a surrogate, past the last scalar, UTF-16.
+        for bytes: [UInt8] in [[0xFF], [0xC3], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80]] {
+            XCTAssertFalse(ShadowReplayJSON.isStrict(Data([0x22] + bytes + [0x22])), "\(bytes)")
+        }
+        XCTAssertFalse(ShadowReplayJSON.isStrict("{}".data(using: .utf16LittleEndian)!))
+    }
+
+    func testContainersMayNestAHundredDeepAndNoDeeper() {
+        func nested(_ depth: Int, _ open: String, _ close: String, _ inside: String) -> Data {
+            Data((String(repeating: open, count: depth - 1) + inside + String(repeating: close, count: depth - 1)).utf8)
+        }
+        // `inside` is the innermost container.
+        for (open, close) in [("[", "]"), (#"{"a":"#, "}")] {
+            for inside in ["[]", "{}", "[1]", #"{"a":1}"#, #"[""]"#] {
+                XCTAssertTrue(ShadowReplayJSON.isStrict(nested(100, open, close, inside)), inside)
+                XCTAssertFalse(ShadowReplayJSON.isStrict(nested(101, open, close, inside)), inside)
+            }
+        }
+        // Side by side is not nested, and a very deep file is refused rather than overflowing the stack.
+        XCTAssertTrue(ShadowReplayJSON.isStrict(Data(("[" + String(repeating: "[],", count: 500) + "[]]").utf8)))
+        XCTAssertFalse(ShadowReplayJSON.isStrict(Data(String(repeating: "[", count: 1_000_000).utf8)))
+
+        let deep = String(decoding: nested(100, "[", "]", "[]"), as: UTF8.self)
+        XCTAssertEqual(live(config: #"{"ambientEncryptWithSecureEnclave":false,"a":"# + deep + "}").vault, .unknown)
     }
 
     func testSealedSessionsAreNeverOpened() async throws {
@@ -431,7 +573,7 @@ final class ShadowReplayBenchTests: XCTestCase {
     func testMalformedAndMissingFixtures() async throws {
         let empty = await bench().run(folder: root, baseline: same, candidate: same)
         XCTAssertEqual(empty, .failed(.noFixtures))
-        for text in ["", "{", "[]", #"{"cases":[{}]}"#, #"{"cases":[{"input":5}]}"#,
+        for text in ["", "{", "[]", #"{"cases":[{}]}"#, #"{"cases":[{"input":"a","secrets":["a"],"secrets":[]}]}"#, #"{"cases":[{"input":5}]}"#,
                      #"{"cases":[{"turns":[{"start":2,"end":1,"text":"a"}]}]}"#,
                      #"{"cases":[{"turns":[{"start":-1,"end":1e300,"text":"a"}]}]}"#] {
             try write(text, "a.fixture.json")

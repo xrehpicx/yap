@@ -86,12 +86,27 @@ enum ShadowReplayAdapters {
 /// How the locks stand, for a process that is not the app. It goes by the files the running app
 /// keeps, and answers `unknown` wherever they do not say.
 enum ShadowReplayLivePrivacy {
-    private struct Settings: Decodable { var ambientEncryptWithSecureEnclave: Bool? }
+    private typealias Lock = ShadowReplayPrivacyState.Lock
 
-    private struct Status: Decodable {
-        var pid: Int32
-        var ambientEnabled: Bool?
-        var ambientPhase: String?
+    /// A value as the file has it, so that a key that is missing, null or of the wrong type is not
+    /// mistaken for one that says "off".
+    private enum Value: Decodable, Equatable {
+        case null, flag(Bool), integer(Int32), text(String), other
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self = .null
+            } else if let flag = try? container.decode(Bool.self) {
+                self = .flag(flag)
+            } else if let integer = try? container.decode(Int32.self) {
+                self = .integer(integer)
+            } else if let text = try? container.decode(String.self) {
+                self = .text(text)
+            } else {
+                self = .other
+            }
+        }
     }
 
     static func current() -> ShadowReplayPrivacyState {
@@ -101,28 +116,60 @@ enum ShadowReplayLivePrivacy {
     }
 
     static func state(config: Data?, status: Data?, isYap: (Int32) -> Bool) -> ShadowReplayPrivacyState {
-        ShadowReplayPrivacyState(privacyMute: mute(status, isYap: isYap), vault: vault(config))
+        let config = members(config), status = members(status)
+        var isRunning = false
+        if case .integer(let pid)? = status?["pid"] { isRunning = isYap(pid) }
+
+        // Either file may name a lock, and one that cannot be read may have had it on.
+        let files = [config, status]
+        let mute = said(files, flags: ["privacyMuted"], times: ["privacyMuteUntil", "ambientPrivacyMuteUntil"])
+        let lock = said(files, flags: ["privacyLocked", "privacyLockEnabled"])
+        return ShadowReplayPrivacyState(
+            privacyMute: strictest(mute.union([phase(status, isRunning: isRunning)])),
+            vault: strictest(said([config], flags: ["ambientEncryptWithSecureEnclave"])),
+            // Yap publishes no Privacy Lock yet. Until it does, nobody can say that it is off.
+            privacyLock: strictest(isRunning ? lock : lock.union([.unknown])))
     }
 
-    /// `Config.load` falls back to its defaults when it cannot read the file, and by default the
-    /// vault is off. Here that has to be "unknown".
-    private static func vault(_ config: Data?) -> ShadowReplayPrivacyState.Lock {
-        guard let config, let settings = try? JSONDecoder().decode(Settings.self, from: config) else { return .unknown }
-        return settings.ambientEncryptWithSecureEnclave == true ? .on : .off
+    /// Nil unless the file is an object that can only be read one way.
+    private static func members(_ data: Data?) -> [String: Value]? {
+        guard let data, ShadowReplayJSON.isStrict(data) else { return nil }
+        return try? JSONDecoder().decode([String: Value].self, from: data)
+    }
+
+    /// Everything the files say about one lock. A flag is off only when it is `false`. A time says
+    /// when the lock ends, so any time at all means that it is on.
+    private static func said(_ files: [[String: Value]?], flags: [String], times: [String] = []) -> Set<Lock> {
+        var said = Set<Lock>()
+        for file in files {
+            guard let file else {
+                said.insert(.unknown)
+                continue
+            }
+            for value in flags.compactMap({ file[$0] }) {
+                said.insert(value == .flag(false) ? .off : value == .flag(true) ? .on : .unknown)
+            }
+            if times.contains(where: { file[$0].map { $0 != .null } ?? false }) { said.insert(.on) }
+        }
+        return said
+    }
+
+    /// Off only when something says so and nothing says otherwise.
+    private static func strictest(_ said: Set<Lock>) -> Lock {
+        said.contains(.on) ? .on : said == [.off] ? .off : .unknown
     }
 
     /// The app does not publish the mute itself, only what Ambient is doing. So the mute is known
     /// to be off only while Ambient does something it would not do muted. With Ambient off or the
     /// Mac asleep, or once the app that wrote the file has quit, nobody can say.
-    private static func mute(_ status: Data?, isYap: (Int32) -> Bool) -> ShadowReplayPrivacyState.Lock {
+    private static func phase(_ status: [String: Value]?, isRunning: Bool) -> Lock {
         typealias Phase = AmbientRecordingController.Phase
-        guard let status, let now = try? JSONDecoder().decode(Status.self, from: status), let phase = now.ambientPhase
-        else { return .unknown }
+        guard case .text(let phase)? = status?["ambientPhase"] else { return .unknown }
         if phase.hasPrefix(Phase.privacyMuted(until: nil).label) { return .on }
         let unmuted = [
             Phase.idleListening, .capturingEpisode(sessionId: ""), .pausedForManualMeeting, .pausedClamshell,
         ].map(\.label)
-        return now.ambientEnabled == true && unmuted.contains(phase) && isYap(now.pid) ? .off : .unknown
+        return isRunning && status?["ambientEnabled"] == .flag(true) && unmuted.contains(phase) ? .off : .unknown
     }
 
     /// Whether `pid` is a running Yap of this user's, and not some process that got its number.
