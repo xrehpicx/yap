@@ -1078,6 +1078,62 @@ final class YapPY2Tests: XCTestCase {
         }
     }
 
+    /// "USD 0.00" is as much of an amount as "$0.00", and is not what a header is about.
+    func testAnAmountWithACurrencyCodeDoesNotEndASecretHeader() throws {
+        let bill = try XCTUnwrap(read(["Wi-Fi password:", "USD 0.00", "sunflower $3.00", "Tea $1.00", "Total $4.00"], hint: "USD"))
+        XCTAssertEqual(bill.items.map(\.name), ["", "Tea"])
+        XCTAssertEqual(bill.items.map(\.amountMinor), [300, 100])
+        XCTAssertTrue(bill.addsUp(to: 400))
+
+        var amounts = [
+            "US$ 0.00", "CA$ 0.00", "US$0.00", "HK$0.00", "US $0.00", "US $ 0.00", "U.S.$ 0.00", "Cdn$ 0.00", "USD $0.00", "USD$0.00", "$0.00 USD",
+            "USD0.00", "0.00USD", "0.00 US$", "0.00 US $", "EUR 12,50", "GBP 1.50", "EUR 1.234,50", "usd 0.00", "Euro 0.00", "0.00 US dollars", "Rs. 0.00",
+            "-USD 3.00", "USD -3.00", "-3.00 USD", "USD 3.00-", "(USD 3.00)", "USD (3.00)", "- USD 3.00", "-US$3.00", "USD: 0.00", "* USD 0.00 *",
+            "USD", "US$", "USD 0", "¥0", "JPY 300", "KWD 0.000", "0.0", "0", "1", "2 x", "x2", "USD 0.00 A", "A USD 0.00", "A $0.00", "RON 0.00", "0.00 Kč",
+            "USD\t0.00", "U\u{200B}SD 0.00", "ＵＳＤ ０.００", "U\u{0301}SD 0.00"
+        ]
+        for code in ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "INR", "CNY", "HKD", "SGD", "NZD", "MXN", "SEK", "NOK", "DKK", "KRW"] {
+            amounts += ["\(code) 0.00", "0.00 \(code)", "\(code) -1.50"]
+        }
+        for sign in ["US$", "CA$", "A$", "HK$", "S$", "NZ$", "MX$", "NT$", "R$", "CN¥", "€", "£", "₩"] {
+            amounts += ["\(sign) 0.00", "\(sign)0.00", "0.00 \(sign)", "-\(sign) 1.50"]
+        }
+        for amount in amounts {
+            for lines in [["Wi-Fi password:", amount], ["Wi-Fi password:", amount, "", amount], ["Wi-Fi pass", amount, "word:", amount], ["PIN: $0.00", amount]] {
+                let below = ["sunflower $3.00", "Tea $1.00", "Total $4.00"]
+                for hint in ["USD", "JPY", nil] {
+                    let bill = read(lines + below, hint: hint)
+                    XCTAssertFalse(bill.map(everything(in:))?.contains("sunflower") ?? false, "\(lines) \(hint ?? "-")")
+                }
+                // The same as items, which have not been through the line reader.
+                let items = lines.map { ($0, 0, 1) } + [("sunflower", 300, 1), ("Tea", 100, 1)]
+                guard case .split(let split) = decide("Split the rest", of: receipt(items, tax: nil, tip: nil), trip: ["Maya"]) else { XCTFail("\(lines)"); continue }
+                XCTAssertFalse(everything(in: split).contains("sunflower"), "\(lines)")
+                XCTAssertEqual(split.shares.first?.items.suffix(2), ["Item \(lines.count + 1)", "Tea"], "\(lines)")
+                XCTAssertEqual(split.shares.map(\.amountMinor), [200, 200])
+            }
+        }
+    }
+
+    func testOnlyAmountsAreAmounts() {
+        for text in ["Tea", "Tea USD 3.00", "Table 7", "4829", "482913", "12/21/2026", "555-1234", "P", "P4$$", "pa$$", "PIN", "OTP", "2 Beer", "Total USD 3.00", "", "---"] {
+            XCTAssertFalse(YapPY2SecretScrubber.isAmountOnly(text), text)
+        }
+        // The PIN itself is what the header is about, so the tea keeps its name.
+        XCTAssertEqual(read(["PIN:", "4829", "Tea $1.00"])?.items.map(\.name), ["Tea"])
+        // The beginning of a header is not an amount because of the "$$" in it.
+        XCTAssertEqual(read(["P4$$", "w0rd:", "sunflower $3.00", "Tea $1.00"])?.items.map(\.name), ["", "Tea"])
+    }
+
+    func testACurrencyCodeInFrontOfAnAmountIsNotAName() {
+        let bill = read(["Noodle House", "Tea USD 3.00", "Cake US$ 2.00", "Pie 1.00 USD", "Crown 4.00", "Coupon -USD 1.00", "Total USD 9.00"])
+        XCTAssertEqual(bill?.items.map(\.name), ["Tea", "Cake", "Pie", "Crown"])
+        XCTAssertEqual(bill?.discountMinor, 100)
+        XCTAssertEqual(bill?.currencyCode, "USD")
+        XCTAssertEqual(bill?.addsUp(to: 900), true)
+        XCTAssertEqual(read(["Tea $1.00", "USD 0.00", "$0.00"])?.items.map(\.name), ["Tea"])
+    }
+
     func testOrdinaryLinesNextToEachOtherAreNotSecretHeaders() {
         for lines in [
             ["NOODLE HOUSE", "12 Main Street"], ["Chef's Secret", "Items:"], ["Key Lime Cafe", "Order 12:"], ["Promo code SAVE", "Items:"],
@@ -1159,7 +1215,7 @@ final class YapPY2Tests: XCTestCase {
             XCTAssertEqual(decide(String(repeating: "split ", count: 500_000)), .refused(.unclear))
         }
         assertFast(8, "hostile receipt") {
-            for piece in ["a ", "1", "$", "1,", "x", "- ", "."] {
+            for piece in ["a ", "1", "$", "1,", "x", "- ", ".", "USD "] {
                 _ = read(Array(repeating: String(repeating: piece, count: 510 / piece.count), count: 200))
                 _ = read([String(repeating: piece, count: 1_000_000)])
             }

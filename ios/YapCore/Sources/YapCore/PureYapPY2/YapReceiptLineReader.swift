@@ -96,8 +96,9 @@ public enum YapReceiptLineReader {
     ///
     /// - Parameter label: the line without its amount, when it has one.
     private static func texts(of raw: String, label: String?) -> [String] {
+        // An amount by itself, "USD 0.00" as much as "$0.00".
+        guard !YapPY2SecretScrubber.isAmountOnly(raw) else { return [] }
         guard let label else { return [raw] }
-        // An amount by itself.
         guard label.contains(where: { $0.isLetter || $0.isNumber }) else { return [] }
         // The label has lost its tabs, and the colon of "PIN : $0.00".
         guard let digit = raw.lastIndex(where: \.isNumber), let gap = raw[..<digit].lastIndex(where: \.isWhitespace) else { return [label] }
@@ -142,13 +143,24 @@ public enum YapReceiptLineReader {
             words.removeLast()
         }
         guard let last = words.popLast(), let amount = amount(last, exponent: exponent) else { return nil }
-        // "Tea - 3.00", "Tea $ 3.00", "Discount -$ 3.00".
+        // "Tea - 3.00", "Tea $ 3.00", "Discount -$ 3.00", "Tea USD 3.00".
         var isNegative = false
-        while let mark = words.last, !mark.contains(where: { $0.isLetter || $0.isNumber }) || YapCurrencyCatalog.resolve(spoken: mark) != nil && words.count > 1 {
+        while let mark = words.last, isCurrencyMark(mark, isAlone: words.count == 1) {
             isNegative = isNegative || (mark.count > 1 && mark.contains { "-−".contains($0) })
             words.removeLast()
         }
         return (words.joined(separator: " "), isNegative ? -abs(amount) : amount)
+    }
+
+    /// Whether a word in front of an amount belongs to the amount.
+    ///
+    /// - Parameter isAlone: nothing else is left of the line. "USD 3.00" has no name then, but
+    ///   "Crown 3.00" has.
+    private static func isCurrencyMark(_ word: String, isAlone: Bool) -> Bool {
+        guard word.contains(where: { $0.isLetter || $0.isNumber }) else { return true }
+        let name = word.trimmingCharacters(in: CharacterSet(charactersIn: "-−+():*"))
+        guard let found = YapCurrencyCatalog.resolve(spoken: name) else { return false }
+        return !isAlone || name == found.code || name.unicodeScalars.contains { $0.properties.generalCategory == .currencySymbol }
     }
 
     /// "12.50", "$1,234.50", "12,50€", "-3.00", "3.00-", "(3.00)". Only with exactly the

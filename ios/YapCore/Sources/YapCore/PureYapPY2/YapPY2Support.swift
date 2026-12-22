@@ -185,6 +185,101 @@ enum YapPY2SecretScrubber {
         return hasSecret(above + gap + second.prefix(maxSeamCharacters), isSpoken: false) && !hasSecret(above, isSpoken: false)
     }
 
+    /// Whether there is nothing in `text` but an amount, a currency or a quantity: "USD 0.00",
+    /// "-US$ 3.00", "0.00 EUR", "¥0", "2 x". Such a line has no secret in it, and does not take
+    /// the place of the one a header is about. A longer number without a currency may be a PIN.
+    static func isAmountOnly(_ text: String) -> Bool {
+        guard fits(text) else { return false }
+        return Set([visible(text), folded(text)]).contains(where: readsAsAmount)
+    }
+
+    private enum AmountPart {
+        case number(digits: Int, hasDecimals: Bool)
+        /// - Parameter isWord: nothing else is in the same word.
+        case sign(String, isWord: Bool)
+    }
+
+    private static func readsAsAmount(_ line: String) -> Bool {
+        guard line.utf8.count <= maxAmountBytes else { return false }
+        var parts: [AmountPart] = []
+        for word in line.split(separator: " ") {
+            guard let found = amountParts(of: Array(word)) else { return false }
+            parts += found
+        }
+        var hasNumber = false, hasCurrency = false, needsCurrency = false, letters = 0
+        var index = 0
+        while index < parts.count {
+            if case .number(let digits, let hasDecimals) = parts[index] {
+                hasNumber = true
+                needsCurrency = needsCurrency || (digits > 2 && !hasDecimals)
+                index += 1
+                continue
+            }
+            // "U.S.$" is three signs, "US $" and "US dollars" are two.
+            let signs = parts[index...].prefix(3).prefix { if case .sign = $0 { true } else { false } }
+                .map { part -> String in if case .sign(let sign, _) = part { sign } else { "" } }
+            if let count = (1...signs.count).reversed().first(where: { isCurrency(signs.prefix($0)) }) {
+                hasCurrency = true
+                index += count
+                continue
+            }
+            // "2 x", and the tax letter in "0.00 A". "P4$$" is the beginning of a password.
+            guard case .sign(let sign, let isWord) = parts[index], sign.count == 1, isWord || sign.lowercased() == "x" else { return false }
+            letters += 1
+            index += 1
+        }
+        return letters <= 1 && (hasNumber || (hasCurrency && letters == 0)) && (hasCurrency || !needsCurrency)
+    }
+
+    /// The numbers and the signs of one word. `nil` for "12/21" and "555-1234", which are no
+    /// amounts.
+    private static func amountParts(of word: [Character]) -> [AmountPart]? {
+        var parts: [AmountPart] = []
+        var index = 0
+        while index < word.count {
+            let start = index
+            if word[index].isNumber {
+                if case .number = parts.last { return nil }
+                var digits = 0, decimals: Int?
+                while index < word.count {
+                    if word[index].isNumber {
+                        digits += 1
+                        decimals = decimals.map { $0 + 1 }
+                    } else if ".,'’".contains(word[index]), index + 1 < word.count, word[index + 1].isNumber {
+                        decimals = 0
+                    } else {
+                        break
+                    }
+                    index += 1
+                }
+                parts.append(.number(digits: digits, hasDecimals: decimals.map { $0 <= 3 } ?? false))
+            } else if word[index].isLetter {
+                while index < word.count, word[index].isLetter { index += 1 }
+                parts.append(.sign(String(word[start..<index]), isWord: false))
+            } else {
+                if isCurrencySymbol(word[index]) { parts.append(.sign(String(word[index]), isWord: false)) }
+                index += 1
+            }
+        }
+        if parts.count == 1, case .sign(let sign, _) = parts[0] { return [.sign(sign, isWord: true)] }
+        return parts
+    }
+
+    private static func isCurrency(_ signs: ArraySlice<String>) -> Bool {
+        let name = signs.joined()
+        if signs.count == 1, name.allSatisfy(isCurrencySymbol) || otherCurrencies.contains(name) { return true }
+        return YapCurrencyCatalog.resolve(spoken: name) != nil || YapCurrencyCatalog.resolve(spoken: signs.joined(separator: " ")) != nil
+    }
+
+    private static func isCurrencySymbol(_ character: Character) -> Bool {
+        character.unicodeScalars.first?.properties.generalCategory == .currencySymbol
+    }
+
+    /// "Total due USD 1,234,567.00" is no longer than this, and has a word in it.
+    private static let maxAmountBytes = 64
+    /// What `YapCurrencyCatalog` has no rates for, or knows by another name.
+    private static let otherCurrencies = Set(Locale.commonISOCurrencyCodes).union(["Cdn", "CDN", "Mex", "MEX", "Fr", "SFr", "Kč", "Kc"])
+
     /// Whether there is a colon or the like behind the last word.
     static func endsInMark(_ text: String) -> Bool {
         folded(text).reversed().prefix { !$0.isLetter && !$0.isNumber }.contains(where: headerMarks.contains)
@@ -516,7 +611,8 @@ struct YapPY2HeaderTrail {
     mutating func pass(_ texts: [String], isPriced: Bool) -> (isSecret: Bool, isHeader: Bool) {
         let seen = texts.map(YapPY2SecretScrubber.visible)
         // Blank lines, rules and lone amounts are not what a header is about.
-        guard let text = seen.first(where: { $0.contains { $0.isLetter || $0.isNumber } }) else { return (isBelowHeader, false) }
+        guard let text = seen.first(where: { $0.contains { $0.isLetter || $0.isNumber } }),
+              !seen.contains(where: YapPY2SecretScrubber.isAmountOnly) else { return (isBelowHeader, false) }
         guard texts.allSatisfy(YapPY2SecretScrubber.fits) else {
             passUnreadable()
             return (true, true)
@@ -534,7 +630,8 @@ struct YapPY2HeaderTrail {
                 }
             }
         }
-        isBelowHeader = isHeader
+        // One letter is no secret: the "A" of "A USD 0.00".
+        isBelowHeader = isHeader || (isBelowHeader && text.filter { $0.isLetter || $0.isNumber }.count == 1)
         above = (text, isPriced)
         return (isSecret, isHeader)
     }
