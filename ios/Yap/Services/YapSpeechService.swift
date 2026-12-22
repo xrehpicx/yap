@@ -251,7 +251,9 @@ actor YapVoiceActivityModel {
 }
 
 /// State shared with the audio render thread. While `mode` is `.idle` every buffer is
-/// dropped untouched: nothing is stored, measured or recognized.
+/// dropped untouched: nothing is stored, measured or recognized. The one exception is
+/// `preRoll`, while it is armed: the last 0.85 s, in memory, so that a dictation can begin
+/// with the touch that asked for it.
 ///
 /// While a dictation runs, every buffer is resampled to 16 kHz and kept until the dictation
 /// ends, whichever recognizer is listening. That is what lets the audio be transcribed a
@@ -293,6 +295,24 @@ private final class YapCaptureBox: @unchecked Sendable {
     private var tracker = YapSpeechActivityTracker()
     /// The voice activity model is scoring this capture, so levels are no longer consulted.
     private var usesModel = false
+    /// The last moment before a dictation. It has a lock of its own, always taken inside
+    /// this one.
+    private let preRoll = YapAudioPreRollRingBuffer()
+    /// The touch the capture began with: nothing from before it is kept.
+    private var touchDownUptime: TimeInterval?
+    /// What a buffer carries that was still being converted for `preRoll` when the capture
+    /// began. It belongs to the capture then.
+    private var handedOverTicket: Int?
+    /// Samples at the front of the recording that came out of `preRoll`.
+    private var recoveredCount = 0
+    private var silenceMeter = YapReleaseSilenceMeter()
+    /// How far behind the audio's time stamps the microphone is: a moment, or a tenth of a
+    /// second and more over Bluetooth.
+    private var inputLatency: TimeInterval = 0
+    /// Audio the converter has taken in and not given out yet: a fraction of a millisecond.
+    private var withheld: TimeInterval = 0
+    /// Buffers have been dropped since the converter last ran. What it withholds is old.
+    private var converterIsStale = false
 
     /// Called before the tap is installed, so the converter matches the hardware format.
     /// Called again when the route changes mid-capture: what was captured so far is kept.
@@ -305,10 +325,15 @@ private final class YapCaptureBox: @unchecked Sendable {
         ), let converter = AVAudioConverter(from: inputFormat, to: target) else {
             return false
         }
+        // Asked before the lock is taken: the audio session may take its time to answer.
+        let latency = AVAudioSession.sharedInstance().inputLatency
         lock.lock()
         self.converter = converter
         self.targetFormat = target
         self.inputSampleRate = max(1, inputFormat.sampleRate)
+        inputLatency = latency.isFinite ? max(0, latency) : 0
+        withheld = 0
+        converterIsStale = false
         lock.unlock()
         return true
     }
@@ -318,16 +343,86 @@ private final class YapCaptureBox: @unchecked Sendable {
     /// - Parameter paused: Pause is already on. It can be pressed while the microphone
     ///   is still coming up, and the capture then has to open paused: it is taken over
     ///   here, under the lock the audio thread takes, in the step that turns capture on.
+    /// - Parameter touchDownUptime: when the key was touched. What `preRoll` has from then
+    ///   on becomes the beginning of the recording; `nil` recovers nothing. Either way
+    ///   `preRoll` is empty afterwards.
     @discardableResult
-    func begin(mode: Mode, request: SFSpeechAudioBufferRecognitionRequest? = nil, paused: Bool) -> Int {
+    func begin(
+        mode: Mode,
+        request: SFSpeechAudioBufferRecognitionRequest? = nil,
+        paused: Bool,
+        touchDownUptime: TimeInterval? = nil
+    ) -> Int {
         lock.lock()
         defer { lock.unlock() }
         self.mode = mode
         self.request = request
         level = 0
-        tracker = YapSpeechActivityTracker()
         usesModel = false
-        return capture.begin(paused: paused)
+        let generation = capture.begin(paused: paused)
+
+        let touchDown = YapPreRollPolicy.touchDown(touchDownUptime, now: ProcessInfo.processInfo.systemUptime)
+        self.touchDownUptime = touchDown
+        var recovered: [Float] = []
+        handedOverTicket = nil
+        // A dictation that opens paused records nothing before Resume.
+        if let touchDown, !paused {
+            handedOverTicket = preRoll.ticket
+            recovered = preRoll.extractSamples(sinceUptime: touchDown)
+        }
+        preRoll.clear()
+        capture.append(recovered, generation: generation)
+        recoveredCount = recovered.count
+        tracker = YapSpeechActivityTracker(recovered: Double(recovered.count) / Self.sampleRate)
+        silenceMeter = YapReleaseSilenceMeter()
+        silenceMeter.ingest(recovered)
+        // Under the lock: the audio thread adds to the request once it sees the new mode,
+        // and what came first has to be in it by then.
+        if mode == .apple, let buffer = Self.makeBuffer(recovered, format: targetFormat) {
+            request?.append(buffer)
+        }
+        return generation
+    }
+
+    /// Whether the last moment of a warm microphone is kept. Switching it off wipes it
+    /// before this returns.
+    func setPreRollArmed(_ armed: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if armed {
+            preRoll.arm()
+        } else {
+            preRoll.disarm()
+        }
+    }
+
+    private static func makeBuffer(_ samples: [Float], format: AVAudioFormat?) -> AVAudioPCMBuffer? {
+        guard !samples.isEmpty, let format,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = buffer.floatChannelData?[0] else { return nil }
+        samples.withUnsafeBufferPointer { source in
+            if let base = source.baseAddress {
+                channel.update(from: base, count: samples.count)
+            }
+        }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        return buffer
+    }
+
+    /// How much of the recording was said before it began, in samples.
+    var recoveredSampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return recoveredCount
+    }
+
+    /// Seconds since speech was last heard, to within 20 ms; `nil` when none was, and
+    /// while nothing is being recorded.
+    var releaseSilence: TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mode != .idle, !capture.isPaused else { return nil }
+        return silenceMeter.silenceSeconds
     }
 
     /// Stops adding to the recording, or carries on with it. Nothing captured so far is
@@ -352,6 +447,10 @@ private final class YapCaptureBox: @unchecked Sendable {
         request = nil
         level = 0
         usesModel = false
+        touchDownUptime = nil
+        handedOverTicket = nil
+        recoveredCount = 0
+        silenceMeter = YapReleaseSilenceMeter()
         return capture.end()
     }
 
@@ -431,7 +530,7 @@ private final class YapCaptureBox: @unchecked Sendable {
     }
 
     /// Runs on the audio thread.
-    func process(_ buffer: AVAudioPCMBuffer) {
+    func process(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
         lock.lock()
         let mode = self.mode
         let request = self.request
@@ -440,10 +539,23 @@ private final class YapCaptureBox: @unchecked Sendable {
         let ratio = Self.sampleRate / inputSampleRate
         let generation = capture.generation
         let admitsAudio = capture.admitsAudio
+        let touchDownUptime = self.touchDownUptime
+        // Without a time there is no telling what came before a touch: not kept then.
+        let preRollTicket = mode == .idle && time.isHostTimeValid ? preRoll.ticket : nil
+        let isWanted = preRollTicket != nil || (mode != .idle && admitsAudio)
+        let startsAfresh = isWanted && converterIsStale
+        converterIsStale = !isWanted
+        if startsAfresh {
+            withheld = 0
+        }
+        // When the first sample the converter gives out was said.
+        let startUptime = time.isHostTimeValid
+            ? AVAudioTime.seconds(forHostTime: time.hostTime) - inputLatency - withheld
+            : nil
         lock.unlock()
 
         // Paused audio is dropped here, before anything is measured or converted.
-        guard mode != .idle, admitsAudio else { return }
+        guard isWanted else { return }
 
         var rms: Double = 0
         if let channel = buffer.floatChannelData?[0] {
@@ -459,6 +571,9 @@ private final class YapCaptureBox: @unchecked Sendable {
         }
 
         guard let converter, let targetFormat else { return }
+        if startsAfresh {
+            converter.reset()
+        }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
         var error: NSError?
@@ -476,16 +591,42 @@ private final class YapCaptureBox: @unchecked Sendable {
         if let data = output.floatChannelData?[0] {
             converted = Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
         }
+        let gained = Double(buffer.frameLength) * ratio / Self.sampleRate - Double(converted.count) / Self.sampleRate
+
+        if let preRollTicket, let startUptime {
+            keepPreRoll(converted, startUptime: startUptime, ticket: preRollTicket, converter: converter, gained: gained)
+            return
+        }
+
+        // The microphone delivers a tenth of a second at once: the first buffer of a
+        // capture can reach back to before the touch. With no time on it there is no
+        // telling, and that one buffer is not kept.
+        let arrived = converted.count
+        if let touchDownUptime {
+            converted = startUptime.map {
+                YapAudioPreRollRingBuffer.clip(converted, startUptime: $0, sinceUptime: touchDownUptime)
+            } ?? []
+        }
         // Apple's recognizer gets the 16 kHz audio too. Its format then never changes,
         // whatever the route does underneath.
-        if mode == .apple, output.frameLength > 0 {
-            request?.append(output)
+        if mode == .apple, !converted.isEmpty {
+            if converted.count == arrived {
+                request?.append(output)
+            } else if let clipped = Self.makeBuffer(converted, format: targetFormat) {
+                request?.append(clipped)
+            }
         }
 
         lock.lock()
+        noteWithheld(gained, by: converter)
+        if startUptime == nil, capture.generation == generation {
+            // What comes after it was said after the capture began, and so after the touch.
+            self.touchDownUptime = nil
+        }
         // The dictation may have ended, or been paused, while this buffer was being
         // converted: the gate is asked again, and keeps nothing if so.
         if self.mode == mode, capture.append(converted, generation: generation) {
+            silenceMeter.ingest(converted)
             level = min(1.0, max(0.05, rms * 6.0))
             if !usesModel {
                 tracker.ingest(
@@ -496,6 +637,39 @@ private final class YapCaptureBox: @unchecked Sendable {
             }
         }
         lock.unlock()
+    }
+
+    /// Audio that arrived with no dictation running. A dictation may have begun while it
+    /// was being converted: it is the newest part of what was recovered then, and goes into
+    /// the recording after it instead of being lost between the two.
+    private func keepPreRoll(
+        _ samples: [Float],
+        startUptime: TimeInterval,
+        ticket: Int,
+        converter: AVAudioConverter,
+        gained: TimeInterval
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        noteWithheld(gained, by: converter)
+        if mode == .idle {
+            // Refused if it was disarmed or wiped since this audio arrived.
+            preRoll.append(samples, startUptime: startUptime, ticket: ticket)
+            return
+        }
+        guard ticket == handedOverTicket, let touchDownUptime else { return }
+        let kept = YapAudioPreRollRingBuffer.clip(samples, startUptime: startUptime, sinceUptime: touchDownUptime)
+        guard capture.append(kept, generation: capture.generation) else { return }
+        silenceMeter.ingest(kept)
+        if mode == .apple, let buffer = Self.makeBuffer(kept, format: targetFormat) {
+            request?.append(buffer)
+        }
+    }
+
+    /// Called under the lock. Nothing to note for a converter that has been replaced.
+    private func noteWithheld(_ gained: TimeInterval, by converter: AVAudioConverter) {
+        guard converter === self.converter else { return }
+        withheld = max(0, withheld + gained)
     }
 }
 
@@ -670,8 +844,8 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         for box: YapCaptureBox,
         ambient: YapAmbientCaptureBox
     ) -> AVAudioNodeTapBlock {
-        { buffer, _ in
-            box.process(buffer)
+        { buffer, time in
+            box.process(buffer, at: time)
             ambient.process(buffer)
         }
     }
@@ -784,7 +958,9 @@ private final class YapAudioEngineHost: @unchecked Sendable {
 /// iOS refuses to *start* a mixable recording from the background, so a keyboard in another
 /// app can only get audio from Yap if Yap's audio engine is already running. While the bridge
 /// is kept warm the engine stays up (iOS shows the microphone indicator) and every buffer is
-/// thrown away until a dictation begins.
+/// thrown away until a dictation begins. With Yap on screen and Privacy Lock off, the last
+/// 0.85 s is thrown away that much later (`YapAudioPreRollRingBuffer`): a dictation can then
+/// begin with the touch that asked for it, and never with anything said before.
 @MainActor
 final class YapSpeechService: NSObject, ObservableObject {
     @Published var parakeetStatus: ParakeetModelStatus = .notDownloaded
@@ -792,6 +968,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// The audio engine is running and ready to capture immediately.
     @Published private(set) var isEngineHot: Bool = false {
         didSet {
+            updatePreRoll()
             noteAmbientCapturePause()
             if isEngineHot, !oldValue, isAmbientCaptureInterrupted {
                 settleInterruptionSoon()
@@ -843,7 +1020,13 @@ final class YapSpeechService: NSObject, ObservableObject {
     private var ambientStreamTarget: String?
 
     /// Keep the engine running between dictations. Set by the voice bridge.
-    private(set) var keepsEngineWarm = false
+    private(set) var keepsEngineWarm = false {
+        didSet { updatePreRoll() }
+    }
+    /// Until the app says otherwise, and until Yap is known to be on screen, nothing is
+    /// kept ahead of a dictation.
+    private var isPrivacyLocked = true
+    private var isInForeground = false
 
     /// Ambient Listening or a meeting recording is taking in the microphone.
     @Published private(set) var isAmbientCapturing = false {
@@ -1367,8 +1550,56 @@ final class YapSpeechService: NSObject, ObservableObject {
         releaseEngineIfIdle()
     }
 
+    // MARK: The Last Moment Before A Dictation
+
+    /// Privacy Lock was switched, or is being read at launch. Switched on, what is in
+    /// memory of the time before a dictation is wiped before this returns.
+    func setPrivacyLocked(_ locked: Bool) {
+        isPrivacyLocked = locked
+        updatePreRoll()
+    }
+
+    private func updatePreRoll() {
+        box.setPreRollArmed(YapPreRollPolicy.isArmed(
+            keepsEngineWarm: keepsEngineWarm,
+            isEngineRunning: isEngineHot,
+            isPrivacyLocked: isPrivacyLocked,
+            isInForeground: isInForeground
+        ))
+    }
+
+    // Both are posted on the main thread, and are dealt with before they return: a turn
+    // later is too late for something that has to be gone by the time Yap is off screen.
+
+    @objc private nonisolated func handleDidBecomeActive() {
+        MainActor.assumeIsolated {
+            isInForeground = true
+            updatePreRoll()
+        }
+    }
+
+    @objc private nonisolated func handleDidEnterBackground() {
+        MainActor.assumeIsolated {
+            isInForeground = false
+            updatePreRoll()
+        }
+    }
+
     private func observeAudioSystem() {
+        isInForeground = UIApplication.shared.applicationState == .active
         let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
         center.addObserver(
             self,
             selector: #selector(handleInterruption(_:)),
@@ -2053,6 +2284,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     ///   - usesPairedMac: offer the finished recording to a paired Mac first, when Settings
     ///     → Compute asks for one. `false` keeps the audio on this iPhone: it is read by
     ///     Parakeet or Apple's recognizer here and goes nowhere.
+    ///   - touchDownUptime: when the finger touched the key, as `ProcessInfo.systemUptime`.
+    ///     What a warm microphone heard from then on is the beginning of the recording, up
+    ///     to 0.85 s of it, and nothing from before then is. `nil` begins with the capture.
     ///   - onComplete: the text, the engine that read it, and the seconds of audio that
     ///     were recorded (without pauses, and without the time the reading took).
     func startDictation(
@@ -2061,6 +2295,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         giveUpIfSilentFor: TimeInterval? = nil,
         livePartials: Bool = true,
         usesPairedMac: Bool = true,
+        touchDownUptime: TimeInterval? = nil,
         onCaptureStarted: (@MainActor () -> Void)? = nil,
         onFinishing: (@MainActor () -> Void)? = nil,
         onCaptureStopped: (@MainActor () -> Void)? = nil,
@@ -2161,7 +2396,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             switch captureMode {
             case .liveParakeet, .bufferedParakeet:
                 self.active?.engine = .parakeetLocal
-                generation = self.box.begin(mode: .parakeet, paused: startsPaused)
+                generation = self.box.begin(mode: .parakeet, paused: startsPaused, touchDownUptime: touchDownUptime)
                 if loadsLocalModelNow {
                     self.startLocalRecognition(id: id, captureMode: captureMode)
                 }
@@ -2175,10 +2410,14 @@ final class YapSpeechService: NSObject, ObservableObject {
                     self.fail(id: id, message: "On-device speech recognition isn't available right now.")
                     return
                 }
-                generation = self.box.begin(mode: .appleBuffered, paused: startsPaused)
+                generation = self.box.begin(mode: .appleBuffered, paused: startsPaused, touchDownUptime: touchDownUptime)
             case .liveSystem:
                 self.active?.engine = .appleOnDevice
-                guard let begun = self.startAppleRecognition(id: id, paused: startsPaused) else { return }
+                guard let begun = self.startAppleRecognition(
+                    id: id,
+                    paused: startsPaused,
+                    touchDownUptime: touchDownUptime
+                ) else { return }
                 generation = begun
             }
             if let stream {
@@ -2193,6 +2432,7 @@ final class YapSpeechService: NSObject, ObservableObject {
                 "local_model": loadsLocalModelNow,
                 "streams": captureMode.streamsLiveRecognition,
                 "paused": startsPaused,
+                "recovered_ms": self.box.recoveredSampleCount * 1000 / Int(YapCaptureBox.sampleRate),
                 "app_state": Self.appStateDescription,
                 "route": Self.routeDescription,
                 "vad": YapVoiceActivityModel.isCached
@@ -2205,6 +2445,10 @@ final class YapSpeechService: NSObject, ObservableObject {
     ///
     /// Whatever the reason, the audio captured so far goes to the recognizer. Only
     /// `cancelDictation()` throws it away.
+    ///
+    /// Ended by the user in the middle of a word, the microphone stays open until the word
+    /// is over: 120 ms of quiet, and never more than 300 ms (`YapReleaseTailPolicy`). After
+    /// a pause there is nothing to wait for and it closes at once.
     func stopDictation(reason: YapCaptureStopReason = .user) {
         guard let dictation = active, !dictation.isStopping else { return }
         active?.isStopping = true
@@ -2248,6 +2492,36 @@ final class YapSpeechService: NSObject, ObservableObject {
             return
         }
 
+        let hold = reason == .user
+            ? YapReleaseTailPolicy.remainingHold(silenceSeconds: box.releaseSilence, heldSeconds: 0)
+            : 0
+        guard hold > 0 else {
+            finishCapture(id: id)
+            return
+        }
+        let releasedAt = ProcessInfo.processInfo.systemUptime
+        Task { @MainActor in
+            var remaining = hold
+            while remaining > 0 {
+                // In short steps: how quiet it is is only known once the audio is in.
+                try? await Task.sleep(for: .seconds(min(remaining, 0.02)))
+                // Cancelled, or replaced by another dictation.
+                guard self.active?.id == id else { return }
+                remaining = YapReleaseTailPolicy.remainingHold(
+                    silenceSeconds: self.box.releaseSilence,
+                    heldSeconds: ProcessInfo.processInfo.systemUptime - releasedAt
+                )
+            }
+            yapLog(.audio, "capture.release_tail", [
+                "ms": Int((ProcessInfo.processInfo.systemUptime - releasedAt) * 1000)
+            ])
+            self.finishCapture(id: id)
+        }
+    }
+
+    /// Closes the recording of a dictation that has been stopped, and has it read.
+    private func finishCapture(id: UUID) {
+        guard let dictation = active, dictation.id == id else { return }
         let mode = box.currentMode
         let samples = box.end()
         dictation.onCaptureStopped?()
@@ -2818,7 +3092,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             // From here on: audio that came in before the model was ready was already
             // judged by level. Never from the very start, though: the start haptic lands
             // in the first quarter second, and no chunk the model scores may contain it.
-            let masked = Int(YapSpeechActivityTracker.startMask * YapCaptureBox.sampleRate)
+            // What was recovered from before the capture comes ahead of that.
+            let masked = box.recoveredSampleCount + Int(YapSpeechActivityTracker.startMask * YapCaptureBox.sampleRate)
             var cursor = max(box.sampleCount, masked)
             box.setUsesModel(true, generation: generation)
             while !Task.isCancelled, box.isCurrent(generation) {
@@ -3039,7 +3314,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     }
 
     /// Returns the capture's generation, or `nil` when the recognizer could not be started.
-    private func startAppleRecognition(id: UUID, paused: Bool) -> Int? {
+    private func startAppleRecognition(id: UUID, paused: Bool, touchDownUptime: TimeInterval?) -> Int? {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
         guard let recognizer, recognizer.isAvailable else {
             yapLog(.audio, "speech_recognition.unavailable")
@@ -3058,7 +3333,12 @@ final class YapSpeechService: NSObject, ObservableObject {
         // The words the user taught Yap, so the recognizer leans toward them.
         request.contextualStrings = YapSpeechVocabulary.shared.strings
         recognitionRequest = request
-        let generation = box.begin(mode: .apple, request: request, paused: paused)
+        let generation = box.begin(
+            mode: .apple,
+            request: request,
+            paused: paused,
+            touchDownUptime: touchDownUptime
+        )
 
         recognitionTask = recognizer.recognitionTask(
             with: request,

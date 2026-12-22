@@ -827,6 +827,10 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
     /// Identifies one dictation so the keyboard only inserts results it asked for.
     public var requestId: UUID?
     public var trigger: YapDictationTrigger?
+    /// When the finger touched the key, as `ProcessInfo.systemUptime`: the same clock in
+    /// every process. Nothing said before it is ever recovered. `nil` from a keyboard that
+    /// does not send it, and the dictation then begins where the microphone does.
+    public var touchDownUptime: TimeInterval?
 
     public init(
         id: UUID = UUID(),
@@ -835,7 +839,8 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
         windowMinutes: Int? = nil,
         timestamp: Date = Date(),
         requestId: UUID? = nil,
-        trigger: YapDictationTrigger? = nil
+        trigger: YapDictationTrigger? = nil,
+        touchDownUptime: TimeInterval? = nil
     ) {
         self.id = id
         self.action = action
@@ -844,6 +849,7 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
         self.timestamp = timestamp
         self.requestId = requestId
         self.trigger = trigger
+        self.touchDownUptime = touchDownUptime
     }
 }
 

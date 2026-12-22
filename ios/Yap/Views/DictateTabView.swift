@@ -256,12 +256,14 @@ struct DictateContentView: View {
                     return
                 }
                 guard pressTask == nil else { return }
+                // What is said from here on belongs to the dictation, if it becomes one.
+                let touchDown = ProcessInfo.processInfo.systemUptime
                 pressTask = Task { @MainActor in
                     try? await Task.sleep(for: Self.holdThreshold)
                     guard !Task.isCancelled, !model.isDictating else { return }
                     isHoldDictating = true
                     YapHaptics.medium()
-                    model.startDictation(source: .app, trigger: .hold)
+                    model.startDictation(source: .app, trigger: .hold, touchDownUptime: touchDown)
                 }
             }
             .onEnded { _ in

@@ -408,6 +408,7 @@ final class YapAppModel: ObservableObject {
             privacyLockEnabled: loadedSettings.privacyLockEnabled
         )
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
+        speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -1113,7 +1114,8 @@ final class YapAppModel: ObservableObject {
         onSandboxResult: ((String) -> Void)? = nil,
         isIsland: Bool = false,
         autoStops: Bool = true,
-        startedAt: Date? = nil
+        startedAt: Date? = nil,
+        touchDownUptime: TimeInterval? = nil
     ) {
         if isDictating {
             // The same keyboard request arriving twice (URL plus Darwin command) is one dictation.
@@ -1196,6 +1198,7 @@ final class YapAppModel: ObservableObject {
             // waveform, and is transcribed once when it is stopped. In Yap and in Yap
             // Keyboard the words still appear as they are spoken.
             livePartials: !isIsland,
+            touchDownUptime: touchDownUptime,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
                 self.islandCaptureStarted = true
@@ -4174,6 +4177,8 @@ final class YapAppModel: ObservableObject {
 
     private func applyPrivacyLockEffects(_ effects: YapPrivacyLockEffects) {
         guard effects.changed else { return }
+        // The moment of audio a warm microphone keeps in memory is gone before anything else.
+        speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // First, and without the wait other changes are gathered up in: the setting is
         // already saved, and no widget is left showing what the lock now hides.
         if effects.refreshesWidgets {
@@ -4383,7 +4388,8 @@ final class YapAppModel: ObservableObject {
             startDictation(
                 source: .keyboard,
                 requestId: command.requestId ?? UUID(),
-                trigger: command.trigger ?? .tap
+                trigger: command.trigger ?? .tap,
+                touchDownUptime: command.touchDownUptime
             )
         case .stopDictation:
             if isDictating, command.requestId == nil || command.requestId == context?.requestId {
