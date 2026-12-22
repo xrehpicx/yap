@@ -621,6 +621,9 @@ struct YapCoverCrownBackdrop: View {
     /// The cover Yap composed for a meeting on this iPhone.
     var generated: YapGeneratedCover? = nil
     var height: CGFloat = 340
+    /// Comes up out of the canvas instead of starting at full strength: for a page where
+    /// something else ends above it, and not the navigation bar.
+    var risesFromCanvas = false
 
     @Environment(\.colorScheme) private var scheme
 
@@ -673,7 +676,7 @@ struct YapCoverCrownBackdrop: View {
         .mask {
             LinearGradient(
                 stops: [
-                    .init(color: .black, location: 0),
+                    .init(color: .black.opacity(risesFromCanvas ? 0 : 1), location: 0),
                     .init(color: .black.opacity(0.86), location: 0.3),
                     .init(color: .black.opacity(0.4), location: 0.68),
                     .init(color: .clear, location: 1),

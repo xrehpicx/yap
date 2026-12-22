@@ -222,10 +222,10 @@ final class YapBuild10KeyboardLayoutTests: XCTestCase {
 
     // MARK: - The Surface
 
-    func testTheSurfacesThreeLayersAreItsBoundsAfterEveryLayout() throws {
+    func testTheSurfacesLayersAreItsBoundsAfterEveryLayout() throws {
         let surface = code(try source("Shared/Keyboard/YapKeyboardSurfaceController.swift"))
         let layers = block(in: surface, from: "private var layers: [UIView] {")
-        XCTAssertTrue(layers.contains("[hosting.view, deck, overlay]"))
+        XCTAssertTrue(layers.contains("[tray, hosting.view, deck, overlay]"))
 
         let didLoad = block(in: surface, from: "public override func viewDidLoad() {")
         let each = block(in: didLoad, from: "for layer in layers {")

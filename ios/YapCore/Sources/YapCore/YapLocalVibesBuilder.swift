@@ -479,18 +479,26 @@ struct MoodTally: Equatable {
 
     /// Largest share first.
     var shares: [YapVibesMoodShare] {
-        YapVibeMood.allCases.enumerated()
-            .filter { (counts[$0.element] ?? 0) > 0 || (weights[$0.element] ?? 0) > 0 }
-            .map { index, mood in
-                (index, YapVibesMoodShare(
-                    mood: mood.rawValue,
-                    label: mood.label,
-                    count: counts[mood] ?? 0,
-                    fraction: YapLocalVibesBuilder.rounded(fraction(mood), places: 3)
-                ))
-            }
-            .sorted { $0.1.fraction != $1.1.fraction ? $0.1.fraction > $1.1.fraction : $0.0 < $1.0 }
-            .map(\.1)
+        // In steps with their types spelled out: as one chain it took the type checker a
+        // second and a half, and Xcode 26.3 gives up on less in a Release build.
+        var ranked: [(index: Int, share: YapVibesMoodShare)] = []
+        for (index, mood) in YapVibeMood.allCases.enumerated() {
+            let count: Int = counts[mood] ?? 0
+            let weight: Double = weights[mood] ?? 0
+            guard count > 0 || weight > 0 else { continue }
+            let share = YapVibesMoodShare(
+                mood: mood.rawValue,
+                label: mood.label,
+                count: count,
+                fraction: YapLocalVibesBuilder.rounded(fraction(mood), places: 3)
+            )
+            ranked.append((index, share))
+        }
+        ranked.sort { a, b in
+            if a.share.fraction != b.share.fraction { return a.share.fraction > b.share.fraction }
+            return a.index < b.index
+        }
+        return ranked.map { $0.share }
     }
 }
 

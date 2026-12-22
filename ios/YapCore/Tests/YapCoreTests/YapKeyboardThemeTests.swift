@@ -70,20 +70,20 @@ final class YapKeyboardThemeTests: XCTestCase {
         ]
     }
 
-    // MARK: - The Fourteen
+    // MARK: - The Sixteen
 
-    func testThereAreFourteenThemesInTheOrderSettingsListsThem() {
+    func testThereAreSixteenThemesInTheOrderSettingsListsThem() {
         XCTAssertEqual(YapKeyboardThemeID.allCases, [
-            .systemGlass, .porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic, .leicaNoctilux,
+            .systemGlass, .glassBlank, .phantomGlass, .porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic, .leicaNoctilux,
             .editorialPaper, .matchaBotanical, .nordicSlate, .kyotoClay, .draftsmanMono, .graphiteBrass, .swissGrid
         ])
-        XCTAssertEqual(YapKeyboardThemeID.allCases.count, 14)
+        XCTAssertEqual(YapKeyboardThemeID.allCases.count, 16)
         XCTAssertEqual(YapKeyboardThemeID.defaultTheme, .systemGlass)
         XCTAssertEqual(YapKeyboardThemeID.allCases.first, .systemGlass, "the default leads the list")
 
         // The raw values are what is saved: none may change.
         XCTAssertEqual(YapKeyboardThemeID.allCases.map(\.rawValue), [
-            "systemGlass", "porcelainSculpt", "bramsOrange", "blank", "atelierBraun", "hhkbClassic", "leicaNoctilux",
+            "systemGlass", "glassBlank", "phantomGlass", "porcelainSculpt", "bramsOrange", "blank", "atelierBraun", "hhkbClassic", "leicaNoctilux",
             "editorialPaper", "matchaBotanical", "nordicSlate", "kyotoClay", "draftsmanMono", "graphiteBrass", "swissGrid"
         ])
         for theme in YapKeyboardThemeID.allCases {
@@ -93,11 +93,11 @@ final class YapKeyboardThemeTests: XCTestCase {
 
     func testEveryThemeIsNamedForThePicker() {
         XCTAssertEqual(YapKeyboardThemeID.allCases.map(\.displayName), [
-            "System Glass", "Porcelain", "Analog Orange", "Blank", "Atelier", "Classic Topre", "Noctilux",
+            "System Glass", "Glass Blank", "Phantom", "Porcelain", "Analog Orange", "Blank", "Atelier", "Classic Topre", "Noctilux",
             "Editorial Paper", "Botanical", "Nordic Slate", "Kyoto Clay", "Blueprint", "Obsidian Brass", "Swiss Grid"
         ])
-        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.displayName)).count, 14)
-        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.summary)).count, 14)
+        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.displayName)).count, 16)
+        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.summary)).count, 16)
         for theme in YapKeyboardThemeID.allCases {
             XCTAssertFalse(theme.summary.isEmpty, theme.rawValue)
             // One line under the name on a card half a phone wide.
@@ -122,7 +122,7 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertNotEqual(light.alpha.legend, dark.alpha.legend, theme.rawValue)
             XCTAssertNotEqual(light.modifier.fill, dark.modifier.fill, theme.rawValue)
             XCTAssertNotEqual(signature(light), signature(dark), theme.rawValue)
-            if theme != .systemGlass {
+            if !theme.isGlass {
                 XCTAssertNotEqual(light.tray, dark.tray, theme.rawValue)
             }
 
@@ -147,17 +147,17 @@ final class YapKeyboardThemeTests: XCTestCase {
     func testNoTwoThemesShareAPalette() {
         for isDark in [false, true] {
             let signatures = YapKeyboardThemeID.allCases.map { signature(Theme.variant($0, isDark: isDark)) }
-            XCTAssertEqual(Set(signatures).count, 14, isDark ? "dark" : "light")
+            XCTAssertEqual(Set(signatures).count, 16, isDark ? "dark" : "light")
             // Not even the letter cap and its tray together.
             let pairs = YapKeyboardThemeID.allCases.map { theme -> [YapThemeColor?] in
                 let variant = Theme.variant(theme, isDark: isDark)
                 return [variant.alpha.fill, variant.tray]
             }
-            XCTAssertEqual(Set(pairs).count, 14, isDark ? "dark" : "light")
+            XCTAssertEqual(Set(pairs).count, 16, isDark ? "dark" : "light")
         }
-        // Twenty-eight variants, twenty-eight palettes.
-        XCTAssertEqual(Set(everyVariant.map { signature($0) }).count, 28)
-        XCTAssertEqual(Set(everyVariant).count, 28)
+        // Thirty-two variants, thirty-two palettes.
+        XCTAssertEqual(Set(everyVariant.map { signature($0) }).count, 32)
+        XCTAssertEqual(Set(everyVariant).count, 32)
     }
 
     func testEveryLegendIsLegibleOnItsCap() {
@@ -379,7 +379,7 @@ final class YapKeyboardThemeTests: XCTestCase {
     }
 
     func testWhatIsWrittenOnTheBarAndTheVoiceKeyboardIsLegible() {
-        for variant in everyVariant where variant.themeID != .systemGlass {
+        for variant in everyVariant where !variant.themeID.isGlass {
             let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
             let tray = variant.trayBackdrop
             XCTAssertEqual(tray, variant.tray, name)
@@ -425,7 +425,7 @@ final class YapKeyboardThemeTests: XCTestCase {
     }
 
     func testIncreaseContrastPrintsTheBarAndTheVoiceKeyboardInBlackOrWhite() {
-        for variant in everyVariant where variant.themeID != .systemGlass {
+        for variant in everyVariant where !variant.themeID.isGlass {
             let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
             let tray = variant.trayBackdrop
             let strongest: YapThemeColor = variant.trayIsDark ? .white : .black
@@ -551,8 +551,8 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertEqual(glass.surface, .flatGlass)
             XCTAssertFalse(glass.surface.isSculpted)
             XCTAssertNil(glass.tray, "no tint over the system's keyboard material")
-            XCTAssertNil(glass.trayFill(opaque: false))
-            XCTAssertNil(glass.trayFill(opaque: true))
+            XCTAssertEqual(glass.trayTreatment(hostIsDark: isDark, solid: false), .none)
+            XCTAssertEqual(glass.trayTreatment(hostIsDark: isDark, solid: true), .none)
             XCTAssertNil(glass.stroke)
             XCTAssertFalse(glass.accentsPlainReturn, "a plain Return is a plain key, as on the system keyboard")
             XCTAssertEqual(glass.alpha.fill, glass.modifier.fill, "one flat fill for every key")
@@ -562,8 +562,8 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertFalse(glass.printsCapitals)
             XCTAssertEqual(glass.trayIsDark, isDark)
         }
-        // It is the only one built that way: every other theme draws its caps once, as images.
-        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+        // Every theme but the glass ones draws its caps once, as images.
+        for theme in YapKeyboardThemeID.allCases where !theme.isGlass {
             for isDark in [false, true] {
                 let variant = Theme.variant(theme, isDark: isDark)
                 XCTAssertTrue(variant.surface.isSculpted, theme.rawValue)
@@ -851,8 +851,8 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertFalse(blank.isHomingKey(output: nil))
             XCTAssertFalse(blank.isHomingKey(output: "4"))
         }
-        // No other theme hides a letter or marks a key.
-        for variant in everyVariant where variant.themeID != .blank {
+        // No theme but the three blank ones hides a letter or marks a key.
+        for variant in everyVariant where ![.blank, .glassBlank, .phantomGlass].contains(variant.themeID) {
             XCTAssertFalse(variant.hidesLetterLegends, variant.themeID.rawValue)
             XCTAssertTrue(variant.homingKeys.isEmpty, variant.themeID.rawValue)
             XCTAssertFalse(variant.isHomingKey(output: "f"), variant.themeID.rawValue)
@@ -973,21 +973,273 @@ final class YapKeyboardThemeTests: XCTestCase {
 
     // MARK: - The Tray
 
-    func testTheTrayIsOpaqueForReduceTransparencyAndIncreaseContrast() {
-        for variant in everyVariant where variant.themeID != .systemGlass {
-            let tray = try? XCTUnwrap(variant.tray)
-            XCTAssertEqual(tray?.alpha, 1, variant.themeID.rawValue)
-            // Over the system's material it is a breath short of opaque, and fully opaque
-            // when the user has asked for less transparency or more contrast.
-            XCTAssertEqual(variant.trayFill(opaque: true)?.alpha, 1, variant.themeID.rawValue)
-            let tinted = variant.trayFill(opaque: false)
-            XCTAssertEqual(tinted?.alpha ?? 0, 0.94, accuracy: 0.001, variant.themeID.rawValue)
-            XCTAssertEqual(tinted?.opacity(1), tray, variant.themeID.rawValue)
+    func testTheTrayIsATintOnGlassOfItsOwnKindAndWholeOtherwise() throws {
+        for variant in everyVariant where !variant.themeID.isGlass {
+            let name = variant.themeID.rawValue
+            let tray = try XCTUnwrap(variant.tray)
+            XCTAssertEqual(tray.alpha, 1, name)
+            // Light on light, dark on dark: no more than a tint of the system's glass.
+            guard case .veil(let tint) = variant.trayTreatment(hostIsDark: variant.trayIsDark, solid: false) else {
+                return XCTFail("\(name): a tray over its own kind of glass is a tint")
+            }
+            XCTAssertEqual(tint.opacity(1), tray, name)
+            XCTAssertLessThanOrEqual(tint.alpha, 0.35, "\(name): not the 94% slab that ended in a line")
+            // Over the other kind, and for less transparency or more contrast: all of it.
+            let whole = YapKeyboardTrayTreatment.plate(tray, foot: YapKeyboardTrayTreatment.bottomFeather)
+            XCTAssertEqual(variant.trayTreatment(hostIsDark: !variant.trayIsDark, solid: false), whole, name)
+            XCTAssertEqual(variant.trayTreatment(hostIsDark: variant.trayIsDark, solid: true), whole, name)
+            XCTAssertEqual(variant.trayTreatment(hostIsDark: !variant.trayIsDark, solid: true), whole, name)
+            XCTAssertEqual(variant.seenBackdrop(hostIsDark: !variant.trayIsDark, solid: false), tray, name)
         }
         // The tray decides how the bar over it is drawn, not the variant's name.
-        for variant in everyVariant where variant.themeID != .systemGlass && variant.themeID != .bramsOrange {
+        for variant in everyVariant where !variant.themeID.isGlass && variant.themeID != .bramsOrange {
             XCTAssertEqual(variant.trayIsDark, variant.isDark, variant.themeID.rawValue)
         }
+    }
+
+    /// The strip under every keyboard is the system's. Nothing of a tray may be left where
+    /// it begins, whatever the theme, the glass and the settings.
+    func testNoTrayEndsInALineAboveTheSystemsStrip() {
+        for variant in everyVariant {
+            for hostIsDark in [false, true] {
+                for solid in [false, true] {
+                    let name = "\(variant.themeID.rawValue) \(variant.isDark) on \(hostIsDark), solid \(solid)"
+                    let treatment = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid)
+                    // The keyboard at each of its heights: letters, voice, landscape.
+                    for height in [236.0, 252, 162, 30] {
+                        let stops = treatment.stops(height: height)
+                        guard treatment != .none else {
+                            XCTAssertTrue(stops.isEmpty, name)
+                            continue
+                        }
+                        XCTAssertEqual(stops.first?.location ?? -1, 0, accuracy: 0.0001, name)
+                        XCTAssertEqual(stops.last?.location ?? -1, 1, accuracy: 0.0001, name)
+                        XCTAssertEqual(stops.first?.strength, 0, name)
+                        XCTAssertEqual(stops.last?.strength, 0, "\(name): nothing left at the bottom edge")
+                        XCTAssertEqual(stops.map(\.location), stops.map(\.location).sorted(), name)
+                        XCTAssertEqual(stops.map(\.strength).max(), 1, name)
+                        // Eased at both ends: no step of the fade is a jump the eye finds.
+                        for (a, b) in zip(stops, stops.dropFirst()) {
+                            XCTAssertLessThan(abs(a.strength - b.strength), 0.3, name)
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(YapKeyboardTrayTreatment.veil(.black).stops(height: 0).isEmpty)
+        XCTAssertTrue((24...32).contains(YapKeyboardTrayTreatment.bottomFeather))
+        // The bar's text is centred 21 pt down: a plate is whole before it begins.
+        XCTAssertLessThanOrEqual(YapKeyboardTrayTreatment.plateTopFeather, 14)
+    }
+
+    /// "Blend with Bottom Dock" is on until it is switched off, and is kept like the theme.
+    func testBlendWithBottomDockIsOnByDefaultAndRoundTrips() throws {
+        XCTAssertTrue(YapKeyboardPreferences.default.blendWithBottomDock)
+        XCTAssertTrue(YapKeyboardRuntimeSettings.default.blendWithBottomDock)
+        let decoder = JSONDecoder()
+        // Saved before there was a switch, or with something in it that is not one.
+        for saved in ["{}", #"{"themeID":"nordicSlate"}"#, #"{"blendWithBottomDock":"no"}"#] {
+            XCTAssertTrue(try decoder.decode(YapKeyboardPreferences.self, from: json(saved)).blendWithBottomDock, saved)
+        }
+
+        // Switched off in the app, read by the keyboard in its own process.
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-dock-tests-\(UUID().uuidString)", isDirectory: true)
+        let suite = "com.yap-dictate.tests.dock.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let app = YapSharedStore(customContainerURL: folder, customDefaults: defaults)
+        let keyboard = YapSharedStore(customContainerURL: folder, customDefaults: defaults)
+        XCTAssertTrue(keyboard.loadKeyboardPreferences().blendWithBottomDock)
+        for isOn in [false, true] {
+            app.updateKeyboardPreferences { $0.blendWithBottomDock = isOn }
+            let loaded = keyboard.loadKeyboardPreferences()
+            XCTAssertEqual(loaded.blendWithBottomDock, isOn)
+            XCTAssertEqual(YapKeyboardRuntimeSettings(preferences: loaded).blendWithBottomDock, isOn)
+            XCTAssertEqual(loaded.isAtDefaults, isOn)
+            XCTAssertTrue(loaded.resettingSettings().blendWithBottomDock)
+        }
+    }
+
+    /// Off, a theme's background is all of its color, down to a crisp edge at the bottom.
+    /// On, it is what it is without the switch.
+    func testBlendWithBottomDockOffPaintsTheWholeBackgroundToTheEdge() {
+        for variant in everyVariant {
+            for hostIsDark in [false, true] {
+                for solid in [false, true] {
+                    let name = "\(variant.themeID.rawValue) \(variant.isDark) on \(hostIsDark), solid \(solid)"
+                    let blended = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: true)
+                    XCTAssertEqual(blended, variant.trayTreatment(hostIsDark: hostIsDark, solid: solid), name)
+
+                    let crisp = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: false)
+                    guard variant.tray != nil || variant.isDark != hostIsDark else {
+                        XCTAssertEqual(crisp, .none, "\(name): the system's own glass has no background to show")
+                        continue
+                    }
+                    XCTAssertEqual(crisp, .plate(variant.trayBackdrop, foot: 0), name)
+                    XCTAssertEqual(crisp.color?.alpha, 1, name)
+                    XCTAssertEqual(
+                        variant.seenBackdrop(hostIsDark: hostIsDark, solid: solid, blendsWithDock: false),
+                        variant.trayBackdrop, name
+                    )
+                    for height in [236.0, 252, 162, 30, 10] {
+                        let stops = crisp.stops(height: height)
+                        // Whole from under the top edge's fade to the very last point.
+                        XCTAssertEqual(stops.first?.strength, 0, name)
+                        XCTAssertEqual(stops.last, .init(location: 1, strength: 1), name)
+                        XCTAssertEqual(stops.map(\.location), stops.map(\.location).sorted(), name)
+                        XCTAssertEqual(stops.map(\.strength), stops.map(\.strength).sorted(), "\(name): it never fades again")
+                    }
+                    // The bar over it is measured on that color, and still reads.
+                    let seated = variant.seated(hostIsDark: hostIsDark, solid: solid, blendsWithDock: false)
+                    for ink in [
+                        seated.trayLabel(increaseContrast: false),
+                        seated.traySecondaryLabel(increaseContrast: false),
+                        seated.candidateLabel(increaseContrast: false)
+                    ] where !variant.themeID.isGlass {
+                        XCTAssertGreaterThanOrEqual(
+                            ink.compositedContrast(on: variant.trayBackdrop), YapKeyboardLegibility.text, name
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// The switch sits under the theme in Settings, and the keys, the bar and the picker's
+    /// preview all go by it.
+    func testBlendWithBottomDockIsWiredFromSettingsToTheKeyboard() throws {
+        let settings = code(try source("Yap/Views/KeyboardSettingsView.swift"))
+        let section = try XCTUnwrap(settings.range(of: "private var themeSection: some View {"))
+        let end = try XCTUnwrap(settings[section.upperBound...].range(of: "\n    }\n"))
+        XCTAssertTrue(settings[section.upperBound..<end.lowerBound].contains(
+            "toggle(\"Blend with Bottom Dock\", \\.blendWithBottomDock, id: \"blend_dock\")"
+        ))
+        let deck = code(try source("Shared/Keyboard/YapKeyDeckSurfaceView.swift"))
+        XCTAssertEqual(count(of: "blendsWithDock: session.settings.blendWithBottomDock", in: deck), 2)
+        let view = code(try source("Shared/YapKeyboardView.swift"))
+        XCTAssertTrue(view.contains("blendsWithDock: typing.settings.blendWithBottomDock"))
+        let picker = code(try source("Yap/Views/KeyboardThemePickerView.swift"))
+        XCTAssertEqual(count(of: "blendsWithDock: prefs.blendWithBottomDock", in: picker), 2)
+    }
+
+    /// What is written on the bar is measured on what is seen behind it: the tray's tint
+    /// over the glass, not the tray alone.
+    func testTheBarReadsOverEveryGlass() {
+        for variant in everyVariant {
+            for hostIsDark in [false, true] {
+                for increase in [false, true] {
+                    let name = "\(variant.themeID.rawValue) \(variant.isDark) on \(hostIsDark), contrast \(increase)"
+                    let seated = variant.seated(hostIsDark: hostIsDark, solid: increase)
+                    let behind = variant.seenBackdrop(hostIsDark: hostIsDark, solid: increase)
+                    if !variant.themeID.isGlass { XCTAssertEqual(seated.trayBackdrop, behind, name) }
+                    XCTAssertEqual(seated.trayIsDark, variant.trayIsDark, name)
+                    for ink in [
+                        seated.trayLabel(increaseContrast: increase),
+                        seated.traySecondaryLabel(increaseContrast: increase),
+                        seated.candidateLabel(increaseContrast: increase)
+                    ] {
+                        XCTAssertGreaterThanOrEqual(
+                            ink.compositedContrast(on: behind), increase ? YapKeyboardLegibility.increasedText : YapKeyboardLegibility.text, name
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Glass Blank and Phantom
+
+    func testTheTwoBlankGlassThemesPrintNoLettersAndEverythingElse() {
+        let layers: [YapKeyboardLayer] = [.numbers, .symbols]
+        for theme in [YapKeyboardThemeID.glassBlank, .phantomGlass] {
+            XCTAssertTrue(theme.isGlass)
+            for isDark in [false, true] {
+                let variant = Theme.variant(theme, isDark: isDark)
+                let name = "\(theme.rawValue) \(isDark)"
+                XCTAssertEqual(variant.surface, .flatGlass, name)
+                XCTAssertNil(variant.tray, name)
+                XCTAssertEqual(variant.trayTreatment(hostIsDark: isDark, solid: false), .none, "\(name): the system's own glass")
+                XCTAssertTrue(variant.hidesLetterLegends, name)
+                // Every letter of the real layout is blank, Shift or no Shift.
+                let letters = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 402, showsMic: true))
+                    .keys.filter { $0.role == .character }
+                XCTAssertEqual(letters.count, 26, name)
+                for key in letters {
+                    for shifted in [false, true] {
+                        let label = key.label(shifted: shifted)
+                        XCTAssertFalse(variant.showsLegend(forCharacterLabel: label), "\(name) \(label)")
+                        // And none jumps out in a bubble either: the glass lights up instead.
+                        XCTAssertFalse(variant.showsCallout(forLabel: label), "\(name) \(label)")
+                    }
+                }
+                // Home is found by two marks and no more.
+                XCTAssertEqual(letters.filter { variant.isHomingKey(output: $0.output) }.compactMap(\.output), ["f", "j"], name)
+                // Every key of 123 and #+= is printed, so a password can be typed.
+                for layer in layers {
+                    let keys = YapKeyLayoutEngine.layout(
+                        YapKeyLayoutRequest(availableWidth: 402, layer: layer, showsMic: true)
+                    ).keys.filter { $0.role == .character }
+                    XCTAssertGreaterThanOrEqual(keys.count, 25, name)
+                    for key in keys {
+                        let label = key.label(shifted: false)
+                        XCTAssertTrue(variant.showsLegend(forCharacterLabel: label), "\(name) \(label)")
+                        XCTAssertTrue(variant.showsCallout(forLabel: label), "\(name) \(label)")
+                    }
+                }
+            }
+        }
+        // Every other theme still raises its bubbles, Blank included.
+        XCTAssertTrue(Theme.variant(.blank, isDark: true).showsCallout(forLabel: "a"))
+        XCTAssertTrue(Theme.variant(.systemGlass, isDark: true).showsCallout(forLabel: "a"))
+    }
+
+    func testOnlyPhantomHasNoKeycapsAndItsLegendsReadOnBareGlass() {
+        XCTAssertEqual(Set(everyVariant.filter(\.hidesKeycaps).map(\.themeID)), [.phantomGlass])
+        for isDark in [false, true] {
+            let phantom = Theme.variant(.phantomGlass, isDark: isDark)
+            let glass = YapKeyboardThemeVariant.systemBackdrop(isDark: isDark)
+            XCTAssertEqual(phantom.homingMarkShape, .dot)
+            XCTAssertEqual(Theme.variant(.glassBlank, isDark: isDark).homingMarkShape, .hairline)
+            XCTAssertEqual(Theme.variant(.blank, isDark: isDark).homingMarkShape, .dash)
+            // There is no cap: what a finish calls its fill is the glass itself.
+            XCTAssertEqual(phantom.alpha.fill, glass)
+            XCTAssertGreaterThanOrEqual(phantom.alpha.legend.contrast(against: glass), 7)
+            for ink in [
+                phantom.homingMark(increaseContrast: false),
+                phantom.functionLegend(.modifier, increaseContrast: false),
+                phantom.functionLegend(.delete, increaseContrast: false)
+            ] {
+                XCTAssertGreaterThanOrEqual(ink.compositedContrast(on: glass), YapKeyboardLegibility.symbol)
+            }
+            // "Go" is a word, in a color, on nothing.
+            XCTAssertGreaterThanOrEqual(phantom.action.legend.contrast(against: glass), YapKeyboardLegibility.text)
+            // Held against the glass it brings its own, and that fades out under its symbols.
+            XCTAssertEqual(
+                phantom.trayTreatment(hostIsDark: !isDark, solid: false),
+                .plate(glass, foot: YapKeyboardTrayTreatment.bareFoot)
+            )
+        }
+    }
+
+    func testTheBlankGlassThemesAreWiredOnTheDeck() throws {
+        let palette = code(try source("Shared/Keyboard/YapKeyboardSurfacePalette.swift"))
+        // Increase Contrast leaves the system palette's outline on every key, Phantom's too.
+        XCTAssertTrue(palette.contains("if !contrast {\n            palette.keyStroke = variant.hidesKeycaps ? nil :"))
+        let deck = code(try source("Shared/Keyboard/YapKeyDeckSurfaceView.swift"))
+        XCTAssertTrue(deck.contains("if settings.keyCallouts, palette.theme.showsCallout(forLabel: label) {"))
+        // Nothing is animated as a finger lands; the light goes out when it lifts.
+        let renderer = code(try source("Shared/Keyboard/YapKeycapRenderer.swift"))
+        XCTAssertTrue(renderer.contains("cap.removeAnimation(forKey: Self.releaseKey)\n        guard !isPressed else { return }"))
+        // The sandbox lays the same tray over the glass's own color.
+        let sandbox = code(try source("Yap/Views/KeyboardSandboxView.swift"))
+        XCTAssertTrue(sandbox.contains("YapKeyboardThemeVariant.systemBackdrop("))
+        XCTAssertFalse(sandbox.contains("palette.backdrop"))
+        XCTAssertTrue(code(try source("Shared/Keyboard/YapKeyboardSurfaceController.swift"))
+            .contains("chrome: AnyView(chrome), isOverSystemBackdrop: true)"))
     }
 
     // MARK: - Colors
@@ -1028,7 +1280,8 @@ final class YapKeyboardThemeTests: XCTestCase {
         // System Glass is the palette the keyboard had before themes, untouched.
         XCTAssertTrue(palette.contains("guard theme != .systemGlass else { return system }"))
         // Accessibility: an opaque tray, a line round every cap and legends at full strength.
-        XCTAssertTrue(palette.contains("variant.trayFill(opaque: accessibility.reduceTransparency || contrast)"))
+        XCTAssertTrue(palette.contains("let solid = accessibility.reduceTransparency || contrast"))
+        XCTAssertEqual(count(of: "palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)", in: palette), 2)
         XCTAssertTrue(palette.contains("variant.functionLegendOpacity(increaseContrast: contrast)"))
         // Every legend and Blank's home marks come from the theme, where they are measured.
         XCTAssertTrue(palette.contains("UIColor(finish.legend(increaseContrast: contrast))"))
@@ -1050,11 +1303,12 @@ final class YapKeyboardThemeTests: XCTestCase {
         // The tray is painted behind the bar, the voice keyboard and the keys alike.
         let surface = code(try source("Shared/Keyboard/YapKeyboardSurfaceController.swift"))
         XCTAssertTrue(surface.contains("deck.onPaletteChange = { [weak self] palette in self?.paintTray(palette) }"))
-        XCTAssertTrue(surface.contains("view.backgroundColor = palette.trayFill ?? .clear"))
+        XCTAssertTrue(surface.contains("tray.treatment = palette.tray"))
+        XCTAssertFalse(surface.contains("palette.tray.color"), "nothing solid that ends at the system's strip")
 
         // The SwiftUI bar and voice keyboard take their colors from the same theme.
         let view = code(try source("Shared/YapKeyboardView.swift"))
-        XCTAssertTrue(view.contains("YapKeyboardPalette.resolve(\n            themeVariant,"))
+        XCTAssertTrue(view.contains("hostIsDark: glassIsDark, solid: asksForSolid, blendsWithDock: typing.settings.blendWithBottomDock"))
         XCTAssertTrue(view.contains("increaseContrast: colorSchemeContrast == .increased,"))
         // System Glass alone is let through to the system's glass, as the letter keys are.
         XCTAssertTrue(view.contains("translucent: sitsOnSystemGlass"))
@@ -1073,7 +1327,7 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(view.contains("tone: palette.deleteTone,"))
         XCTAssertTrue(view.contains("palette: palette, isFunction: true, tone: palette.returnTone, insets: cellInsets,"))
         // System Glass is the system's own look, as it was before there were themes.
-        XCTAssertTrue(view.contains("guard variant.themeID != .systemGlass, let tray = variant.tray else {"))
+        XCTAssertTrue(view.contains("guard !variant.themeID.isGlass, let tray = variant.tray else {"))
 
         // Nothing written on a themed bar or voice keyboard is at an opacity of the
         // view's own: each color is the theme's, measured on what is behind it.
@@ -1299,15 +1553,15 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(picker.contains("private let renderer = YapKeycapRenderer()"))
         XCTAssertTrue(picker.contains("YapKeyboardSurfacePalette.resolve("))
         XCTAssertTrue(picker.contains("renderer.render(snapshot, state: YapKeycapRenderState("))
-        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, style: .keyboard)"))
-        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: theme, isDark: showsDark, style: .swatch)"))
+        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .keyboard)"))
+        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: theme, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .swatch)"))
         // The swatch shows the home keys (Blank's marks) and the top row (the numerals).
         XCTAssertTrue(picker.contains("letters(\"qwerty\", in: 0, from: 0)"))
         XCTAssertTrue(picker.contains("letters(\"fghj\", in: 1, from: 1)"))
 
-        // The sandbox paints the theme's tray, and takes a new theme as its switches do.
+        // The sandbox paints the system's glass under the theme, and takes a new theme as its switches do.
         let sandbox = code(try source("Yap/Views/KeyboardSandboxView.swift"))
-        XCTAssertTrue(sandbox.contains("sandbox.session.settings.themeVariant(field: sandbox.appearance, fallbackIsDark: colorScheme == .dark)"))
+        XCTAssertTrue(sandbox.contains("isDark: sandbox.appearance.isDark(fallbackIsDark: colorScheme == .dark)"))
         XCTAssertTrue(sandbox.contains(".onChange(of: model.keyboardPreferences) { _, preferences in"))
     }
 }

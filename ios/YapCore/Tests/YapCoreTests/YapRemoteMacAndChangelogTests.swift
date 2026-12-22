@@ -428,7 +428,7 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
     func testActionKindsAreSpelledAsTheMacReadsThem() {
         XCTAssertEqual(
             YapRemoteMacActionKind.allCases.map(\.rawValue),
-            ["startMeeting", "stopSession", "togglePause", "markMoment", "catchUp"]
+            ["startMeeting", "startAmbient", "stopSession", "togglePause", "markMoment", "catchUp"]
         )
         for kind in YapRemoteMacActionKind.allCases {
             XCTAssertFalse(kind.title.isEmpty)

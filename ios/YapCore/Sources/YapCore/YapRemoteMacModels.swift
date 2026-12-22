@@ -270,6 +270,9 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
 
 public enum YapRemoteMacActionKind: String, Codable, CaseIterable, Sendable {
     case startMeeting
+    /// Switches Ambient Listening on. A Mac from before this refuses it as an action it does
+    /// not know (`YapRemoteMacActionOutcome.unsupported`).
+    case startAmbient
     /// Ends whatever is running: the meeting is saved, Ambient is switched off.
     case stopSession
     case togglePause
@@ -280,6 +283,7 @@ public enum YapRemoteMacActionKind: String, Codable, CaseIterable, Sendable {
     public var title: String {
         switch self {
         case .startMeeting: return "Start Meeting"
+        case .startAmbient: return "Listen"
         case .stopSession: return "Stop"
         case .togglePause: return "Pause"
         case .markMoment: return "Mark"
@@ -290,6 +294,7 @@ public enum YapRemoteMacActionKind: String, Codable, CaseIterable, Sendable {
     public var symbolName: String {
         switch self {
         case .startMeeting: return "person.2.wave.2"
+        case .startAmbient: return "waveform"
         case .stopSession: return "stop.fill"
         case .togglePause: return "pause.fill"
         case .markMoment: return "bookmark.fill"

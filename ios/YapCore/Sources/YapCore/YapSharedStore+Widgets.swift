@@ -55,7 +55,8 @@ public extension YapSharedStore {
     // MARK: - Privacy Lock
 
     /// Whether Privacy Lock is on. Every widget asks before it reads anything else, and
-    /// every button on a widget that copies asks again when it is pressed.
+    /// every button on a widget that copies asks again when it is pressed. Settings that are
+    /// there and cannot be read count as on (`loadSettings`).
     func loadPrivacyLockEnabled() -> Bool {
         loadSettings().privacyLockEnabled
     }

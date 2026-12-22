@@ -8,8 +8,8 @@ private struct AmbientLinkRequest: Equatable {
     var reset: Int
 }
 
-/// The Ambient tab, where Yap opens: the deck that says what is being heard right now,
-/// and under it one day of what was heard, as a timeline.
+/// The Ambient tab: the deck that says what is being heard right now, and under it one day
+/// of what was heard, as a timeline. Meetings is the first tab, and the one Yap opens on.
 ///
 ///   Deck         the first screen: the platter or the screen of the housing chosen in
 ///                Settings, the newest line, the newest photo, and Record, Mark, Camera,
@@ -43,6 +43,8 @@ struct AmbientTabView: View {
     /// The photo the Visual Notes widget was tapped on, or one tapped on the rail.
     @State private var openedPhoto: OpenedPhoto?
     @State private var toast: String?
+    /// Without its lip. It changes with the page's own height, not as the page scrolls.
+    @State private var deckHeight: CGFloat = 0
 
     private struct OpenedPhoto: Identifiable {
         let id: UUID
@@ -151,6 +153,7 @@ struct AmbientTabView: View {
 
     /// Where the timeline begins, under the deck: Search brings it to the top.
     private static let timelineAnchor = "ambient-timeline"
+    private static let deckAnchor = "ambient-deck"
 
     private func timelinePage(scroller: ScrollViewProxy) -> some View {
         let day = library.ambientDay(dayKey) ?? YapAmbientDay(key: dayKey, items: [])
@@ -170,11 +173,15 @@ struct AmbientTabView: View {
                         }
                         searchFocused = true
                     } : nil,
-                    onToast: show
+                    onToast: show,
+                    onHeight: { deckHeight = $0 }
                 )
                 .yapDeckPullDown(deck)
                 .padding(.horizontal, -YapEditorialPalette.margin)
                 .padding(.top, -4)
+                // Over the page it stands on, so its shadow falls on what comes next.
+                .zIndex(1)
+                .id(Self.deckAnchor)
 
                 AmbientDayHeader(
                     dayKey: dayKey,
@@ -192,15 +199,17 @@ struct AmbientTabView: View {
                     },
                     onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
                 )
-                .padding(.top, 14)
-                // The day's cover, washed across the top of its timeline.
+                .padding(.top, 30)
+                // The day's cover, washed across the top of its timeline. It rises out of
+                // the canvas under the deck, and has no edge of its own against it.
                 .background(alignment: .top) {
                     YapCoverCrownBackdrop(
                         seed: dayKey,
                         reference: vibesDay?.artwork,
                         palette: vibesDay?.displayPalette,
                         localCoverFilename: vibesDay?.localCoverFilename,
-                        height: 300
+                        height: 300,
+                        risesFromCanvas: true
                     )
                     .padding(.horizontal, -YapEditorialPalette.margin - 8)
                     .allowsHitTesting(false)
@@ -210,8 +219,12 @@ struct AmbientTabView: View {
                 statusNotes
                     .padding(.top, 12)
 
-                if let remote = model.remoteMacSession {
+                // Not for the Mac that is on the deck already. A tap puts it there.
+                if let remote = model.remoteMacSession, remote.macID != model.ambientDeckDevice.macID {
                     YapRemoteMacSessionCard(session: remote)
+                        .contentShape(Rectangle())
+                        .onTapGesture { showOnDeck(remote.macID, scroller: scroller) }
+                        .accessibilityAction(named: "Show on Deck") { showOnDeck(remote.macID, scroller: scroller) }
                         .padding(.top, 14)
                 }
 
@@ -251,12 +264,12 @@ struct AmbientTabView: View {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
+        // The bars are the housing's only while the housing is against them.
+        .yapDeckScrollBars(deck, viewport: viewport.size.height, deckHeight: deckHeight)
         }
         .background {
             YapEditorialPalette.canvas.ignoresSafeArea()
         }
-        .yapDeckBars(deck)
-        .yapDeckTabBar(deck)
         .navigationTitle("Ambient")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -285,6 +298,16 @@ struct AmbientTabView: View {
             return YapEditorialPalette.accent
         }
         return palette.accent.color
+    }
+
+    /// Turns the deck to a paired Mac and brings it back into view.
+    private func showOnDeck(_ macID: UUID, scroller: ScrollViewProxy) {
+        guard model.pairedMacStatuses.contains(where: { $0.macID == macID }) else { return }
+        YapHaptics.light()
+        withAnimation(.snappy(duration: 0.35)) {
+            model.showOnAmbientDeck(.pairedMac(macID))
+            scroller.scrollTo(Self.deckAnchor, anchor: .top)
+        }
     }
 
     private func show(_ message: String) {

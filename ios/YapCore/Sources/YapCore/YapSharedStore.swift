@@ -281,8 +281,33 @@ public final class YapSharedStore: @unchecked Sendable {
 
     // MARK: - Settings
 
+    /// The settings as they were saved. The defaults on a new install, where there are none.
+    ///
+    /// When there are some and neither copy can be read, the defaults with Privacy Lock on:
+    /// whether it was on cannot be told, and what it hides is not shown on a guess. Turning
+    /// it off in Settings saves settings that can be read again.
     public func loadSettings() -> YapSettings {
-        load(YapSettings.self, for: .settings) ?? YapSettings()
+        lock.lock()
+        defer { lock.unlock() }
+        // Each copy is read once, so that settings another process saves in between are not
+        // taken for ones that cannot be read.
+        var isNewInstall = true
+        do {
+            let data = try Data(contentsOf: fileURL(for: .settings))
+            if let settings = try? decoder.decode(YapSettings.self, from: data) { return settings }
+            isNewInstall = false
+        } catch {
+            // Any failure other than "there is no such file" is a file that is there.
+            isNewInstall = (error as? CocoaError)?.code == .fileReadNoSuchFile
+        }
+        if let stored = defaults.object(forKey: Key.settings.rawValue) {
+            if let data = stored as? Data,
+               let settings = try? decoder.decode(YapSettings.self, from: data) { return settings }
+            isNewInstall = false
+        }
+        var settings = YapSettings()
+        settings.privacyLockEnabled = !isNewInstall
+        return settings
     }
 
     public func saveSettings(_ settings: YapSettings) {
