@@ -32,7 +32,7 @@ public enum YapMacSettingsPane: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The nine rows of Settings on the iPhone, in order.
+/// The parts of Settings on the iPhone, in order.
 public enum YapSettingsPage: String, CaseIterable, Identifiable, Sendable {
     case lookAndFeel
     case sound
@@ -43,6 +43,8 @@ public enum YapSettingsPage: String, CaseIterable, Identifiable, Sendable {
     case mac
     case privacyAndStorage
     case shortcutsAndWidgets
+    /// What's New and the setup guide.
+    case about
 
     public var id: String { rawValue }
 
@@ -57,13 +59,14 @@ public enum YapSettingsPage: String, CaseIterable, Identifiable, Sendable {
         case .mac: return "Mac"
         case .privacyAndStorage: return "Privacy & Storage"
         case .shortcutsAndWidgets: return "Shortcuts & Widgets"
+        case .about: return "About & Setup"
         }
     }
 
     /// The pane on the Mac that covers the same ground. Every pane has at least one page.
     public var macPane: YapMacSettingsPane {
         switch self {
-        case .lookAndFeel, .sound: return .general
+        case .lookAndFeel, .sound, .about: return .general
         case .keyboard, .shortcutsAndWidgets: return .shortcuts
         case .dictation: return .dictation
         case .ambientAndMeetings: return .meetingsAndAmbient
@@ -190,6 +193,8 @@ public struct AnyYapSetting<Root>: Identifiable {
     private let summarizer: (Root) -> String?
     private let equal: (Root, Root) -> Bool
     private let copier: (Root, inout Root) -> Void
+    private let switchReader: ((Root) -> Bool)?
+    private let switchWriter: ((inout Root, Bool) -> Void)?
 
     public init<Value>(_ setting: YapSetting<Root, Value>) {
         id = setting.id
@@ -204,11 +209,23 @@ public struct AnyYapSetting<Root>: Identifiable {
         summarizer = { setting.summary(in: $0) }
         equal = { setting.value(in: $0) == setting.value(in: $1) }
         copier = { setting.set(setting.value(in: $0), in: &$1) }
+        let onOff = setting as? YapSetting<Root, Bool>
+        switchReader = onOff.map { flag in { flag.value(in: $0) } }
+        switchWriter = onOff.map { flag in { flag.set($1, in: &$0) } }
     }
 
     public func isModified(in root: Root, comparedTo defaults: Root) -> Bool { modified(root, defaults) }
     public func reset(in root: inout Root, to defaults: Root) { resetter(&root, defaults) }
     public func summary(in root: Root) -> String? { summarizer(root) }
+
+    // MARK: Switches
+
+    /// On or off and nothing else, so search can show the switch itself.
+    public var isSwitch: Bool { switchReader != nil }
+    /// `nil` when it is not a switch.
+    public func isOn(in root: Root) -> Bool? { switchReader?(root) }
+    /// Changes nothing when it is not a switch.
+    public func setOn(_ isOn: Bool, in root: inout Root) { switchWriter?(&root, isOn) }
 
     /// Whether it has the same value in both.
     public func hasSameValue(in a: Root, and b: Root) -> Bool { equal(a, b) }
@@ -234,6 +251,8 @@ public struct YapSettingsDestination: Identifiable, Equatable, Sendable {
     public let tier: YapSettingTier
     /// Deletes something for good, and asks first.
     public let isDestructive: Bool
+    /// A whole page, found by its own name.
+    public let isPage: Bool
 
     public init(
         id: String,
@@ -241,7 +260,8 @@ public struct YapSettingsDestination: Identifiable, Equatable, Sendable {
         keywords: [String] = [],
         page: YapSettingsPage,
         tier: YapSettingTier = .primary,
-        isDestructive: Bool = false
+        isDestructive: Bool = false,
+        isPage: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -249,9 +269,10 @@ public struct YapSettingsDestination: Identifiable, Equatable, Sendable {
         self.page = page
         self.tier = tier
         self.isDestructive = isDestructive
+        self.isPage = isPage
     }
 
-    public var breadcrumb: String { tier.breadcrumb(page: page, title: title) }
+    public var breadcrumb: String { isPage ? title : tier.breadcrumb(page: page, title: title) }
 }
 
 // MARK: - Search
@@ -262,6 +283,7 @@ public struct YapSettingsMatch: Identifiable, Equatable, Sendable {
         case setting
         case destination
         case destructive
+        case page
     }
 
     public let id: String
@@ -269,9 +291,25 @@ public struct YapSettingsMatch: Identifiable, Equatable, Sendable {
     public let page: YapSettingsPage
     public let tier: YapSettingTier
     public let breadcrumb: String
+    /// The heading it is under on its page.
+    public let section: String?
     public let kind: Kind
     /// Higher is better. Only worth comparing within one search.
     public let score: Int
+
+    /// The line under its title in the results: `Keyboard › Fine-Tune · Touch & Gestures`.
+    public var location: String {
+        guard kind != .page else { return "Settings" }
+        let path = tier == .fineTune ? "\(page.title) › \(YapSettingTier.fineTuneTitle)" : page.title
+        guard let section, section != page.title, section != title else { return path }
+        return "\(path) · \(section)"
+    }
+
+    fileprivate func scored(_ score: Int) -> YapSettingsMatch {
+        YapSettingsMatch(
+            id: id, title: title, page: page, tier: tier, breadcrumb: breadcrumb, section: section,
+            kind: kind, score: score)
+    }
 }
 
 enum YapSettingsSearch {
@@ -289,14 +327,15 @@ enum YapSettingsSearch {
         /// The title run together, so `autocorrection` finds "Auto-Correction".
         let compactTitle: String
         let keywordTokens: [String]
-        let pageTokens: [String]
+        /// The words of the line under the title: its page, and the heading it is under there.
+        let locationTokens: [String]
 
         init(match: YapSettingsMatch, keywords: [String]) {
             self.match = match
             titleTokens = YapSettingsSearch.tokens(match.title)
             compactTitle = titleTokens.joined()
             keywordTokens = keywords.flatMap(YapSettingsSearch.tokens)
-            pageTokens = YapSettingsSearch.tokens(match.page.title)
+            locationTokens = YapSettingsSearch.tokens("\(match.page.title) \(match.location)")
         }
 
         /// How well the row answers `query`, or `nil` when any of its words is not in the row.
@@ -325,10 +364,12 @@ enum YapSettingsSearch {
 
         private func score(word: String) -> Int {
             if titleTokens.contains(word) { return 100 }
-            if keywordTokens.contains(word) { return 80 }
+            // As good as the title: `haptics` is Haptic Feedback before the rows under it. Between
+            // equals the order of the registry decides.
+            if keywordTokens.contains(word) { return 100 }
             if titleTokens.contains(where: { $0.hasPrefix(word) }) || compactTitle.hasPrefix(word) { return 60 }
             if keywordTokens.contains(where: { $0.hasPrefix(word) }) { return 40 }
-            if pageTokens.contains(where: { $0.hasPrefix(word) }) { return 20 }
+            if locationTokens.contains(where: { $0.hasPrefix(word) }) { return 20 }
             return 0
         }
     }
@@ -343,20 +384,26 @@ public struct YapSettingsRegistry<Root> {
     public let destinations: [YapSettingsDestination]
     private let index: [YapSettingsSearch.Entry]
 
-    public init(settings: [AnyYapSetting<Root>], destinations: [YapSettingsDestination] = []) {
+    /// - Parameter sections: the heading each row is under on its page, by the row's ID.
+    public init(
+        settings: [AnyYapSetting<Root>],
+        destinations: [YapSettingsDestination] = [],
+        sections: [String: String] = [:]
+    ) {
         self.settings = settings
         self.destinations = destinations
         index = settings.map { setting in
             .init(
                 match: YapSettingsMatch(
                     id: setting.id, title: setting.title, page: setting.page, tier: setting.tier,
-                    breadcrumb: setting.breadcrumb, kind: .setting, score: 0),
+                    breadcrumb: setting.breadcrumb, section: sections[setting.id], kind: .setting, score: 0),
                 keywords: setting.keywords)
         } + destinations.map { row in
             .init(
                 match: YapSettingsMatch(
                     id: row.id, title: row.title, page: row.page, tier: row.tier,
-                    breadcrumb: row.breadcrumb, kind: row.isDestructive ? .destructive : .destination, score: 0),
+                    breadcrumb: row.breadcrumb, section: sections[row.id],
+                    kind: row.isPage ? .page : row.isDestructive ? .destructive : .destination, score: 0),
                 keywords: row.keywords)
         }
         assert(Set(index.map(\.match.id)).count == index.count, "Two settings have the same id")
@@ -374,7 +421,7 @@ public struct YapSettingsRegistry<Root> {
     // MARK: Search
 
     /// The rows that answer `query`, best first. Every word has to be found, in the title, the
-    /// keywords or the page's name, as a whole or as the start of one. A page's own rows have a
+    /// keywords or where the row is, as a whole or as the start of one. A page's own rows have a
     /// head start on its Fine-Tune, and between equals the order of the registry decides.
     public func search(query: String, limit: Int = .max) -> [YapSettingsMatch] {
         let words = YapSettingsSearch.tokens(query)
@@ -388,11 +435,7 @@ public struct YapSettingsRegistry<Root> {
             return a.offset < b.offset
         }
         .prefix(limit)
-        .map { found in
-            YapSettingsMatch(
-                id: found.match.id, title: found.match.title, page: found.match.page, tier: found.match.tier,
-                breadcrumb: found.match.breadcrumb, kind: found.match.kind, score: found.score)
-        }
+        .map { $0.match.scored($0.score) }
     }
 
     // MARK: Changed

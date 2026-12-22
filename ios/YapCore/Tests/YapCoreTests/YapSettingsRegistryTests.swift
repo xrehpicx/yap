@@ -367,7 +367,7 @@ final class YapSettingsRegistryTests: XCTestCase {
     // MARK: - Pages and Breadcrumbs
 
     func testPagesAndPanes() {
-        XCTAssertEqual(YapSettingsPage.allCases.count, 9)
+        XCTAssertEqual(YapSettingsPage.allCases.count, 10)
         XCTAssertEqual(YapMacSettingsPane.allCases.count, 7)
         XCTAssertEqual(Set(YapSettingsPage.allCases.map(\.macPane)), Set(YapMacSettingsPane.allCases))
         for page in YapSettingsPage.allCases {
@@ -454,7 +454,7 @@ final class YapSettingsRegistryTests: XCTestCase {
         XCTAssertEqual(registry.changedCount(for: .keyboard, tier: .primary, in: state, comparedTo: defaults), 2)
 
         state.feelTuning.keyPopScale = 1.25
-        state.keyboard.keyboardClicks = false
+        state.keyboard.adaptiveHitboxes = false
         XCTAssertEqual(registry.fineTuneLabel(for: .keyboard, in: state, comparedTo: defaults), "Fine-Tune · 2 changed")
         XCTAssertEqual(registry.changedCount(for: .keyboard, in: state, comparedTo: defaults), 4)
         XCTAssertTrue(registry.hasCustomizations(for: .keyboard, tier: .fineTune, in: state, comparedTo: defaults))
@@ -545,7 +545,7 @@ final class YapSettingsRegistryTests: XCTestCase {
 
     func testResettingEachPageClearsItsBadgeAndUndoPutsItBackExactly() throws {
         let changed = everythingChanged()
-        for page in YapSettingsPage.allCases where page != .shortcutsAndWidgets {
+        for page in YapSettingsPage.allCases where page != .shortcutsAndWidgets && page != .about {
             var state = changed
             let undo = try XCTUnwrap(registry.reset(page: page, in: &state, to: defaults, at: start), "\(page)")
             XCTAssertEqual(registry.changedCount(for: page, in: state, comparedTo: defaults), 0, "\(page)")
@@ -573,10 +573,10 @@ final class YapSettingsRegistryTests: XCTestCase {
         var state = defaults
         state.selectFeel(.crisp)
         state.feelTuning.hapticProfile = .soft
-        state.keyboard.glideTyping = false
+        state.keyboard.enableCapsLock = false
         XCTAssertNotNil(registry.reset(page: .keyboard, tier: .fineTune, in: &state, to: defaults))
         XCTAssertEqual(state.feelPreset, .crisp)
-        XCTAssertTrue(state.keyboard.glideTyping)
+        XCTAssertTrue(state.keyboard.enableCapsLock)
         XCTAssertEqual(registry.fineTuneLabel(for: .keyboard, in: state, comparedTo: defaults), "Fine-Tune")
     }
 

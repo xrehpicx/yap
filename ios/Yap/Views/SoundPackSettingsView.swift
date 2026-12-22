@@ -4,11 +4,14 @@ import YapCore
 /// Settings → Sound Pack: a tactile studio for auditioning and choosing Yap's acoustic packs.
 /// Tapping any pack chooses it and plays its Press → Release signature cadence; explicit preview
 /// buttons audition Press, Release, Latch, or the full Press → Latch → Release cycle.
+///
+/// The pack follows the hardware deck until one is chosen here; "Match Deck" goes back to that.
 struct SoundPackSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @YapSettingsMotionReader private var motion
 
     @State private var activeCue: YapSoundCue = .press
     @State private var playingCue: YapSoundCue?
@@ -19,6 +22,7 @@ struct SoundPackSettingsView: View {
 
     private var selectedPack: YapSoundPack { model.settings.soundPack }
     private var selectedAccent: Color { Color(hex: selectedPack.accentHex) }
+    private var isFollowingDeck: Bool { model.settingsState.overrides.isFollowingDeck(.soundPack) }
 
     private var gridColumns: [GridItem] {
         if dynamicTypeSize.isAccessibilitySize {
@@ -227,7 +231,7 @@ struct SoundPackSettingsView: View {
                     )
             }
             .scaleEffect(isHighlighted && !reduceMotion ? 0.97 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: isHighlighted)
+            .animation(motion.curve(for: .soundCue).map(Animation.init), value: isHighlighted)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("sound_preview_\(cue.rawValue)")
@@ -281,12 +285,55 @@ struct SoundPackSettingsView: View {
             }
             .padding(.horizontal, 4)
 
+            matchDeckCard
+
             LazyVGrid(columns: gridColumns, spacing: 11) {
                 ForEach(YapSoundPack.allCases) { pack in
                     packCard(pack)
                 }
             }
         }
+    }
+
+    /// The deck's own pack, and the sounds change with the deck again.
+    private var matchDeckCard: some View {
+        let deck = model.settings.hardwareDeckStyle
+        let companion = YapHardwareSet.companion(for: deck).soundPack
+        return Button {
+            selectPack(nil)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "link")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isFollowingDeck ? YapEditorialPalette.accent : .secondary)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Match Deck")
+                        .font(.yap(14.5, .medium, relativeTo: .subheadline, limit: 1.3))
+                        .foregroundStyle(YapEditorialPalette.ink)
+                    Text("\(companion.displayName), with \(deck.displayName)")
+                        .font(.yap(12, relativeTo: .caption1, limit: 1.3))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if isFollowingDeck {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(YapEditorialPalette.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .yapEditorialCard(radius: 14)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("The sounds change with the hardware deck.")
+        .accessibilityAddTraits(isFollowingDeck ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("sound_pack_match_deck")
     }
 
     private func packCard(_ pack: YapSoundPack) -> some View {
@@ -389,8 +436,16 @@ struct SoundPackSettingsView: View {
 
     // MARK: - Audition Actions
 
-    private func selectPack(_ pack: YapSoundPack) {
+    /// `nil` matches the deck.
+    private func selectPack(_ choice: YapSoundPack?) {
         isPlayingCycle = false
+        let before = selectedPack
+        // Saved as a choice apart from the deck, or as following it, before it is played.
+        model.changeSettings { $0.selectSoundPack(choice) }
+        let pack = selectedPack
+        if pack != before {
+            yapLog(.app, "sound.pack", ["pack": pack.rawValue])
+        }
         model.setSoundPack(
             pack,
             onCue: { cue in

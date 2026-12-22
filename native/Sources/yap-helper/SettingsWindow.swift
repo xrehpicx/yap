@@ -148,7 +148,7 @@ final class AppStore: ObservableObject {
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "snippets", "learned": return .vocabulary
             case "updates", "general", "feedback", "sounds", "app", "home", "homeHeader", "iphone", "phonesync": return .general
-            default: return nil
+            default: return MacSettingsSection(rawValue: anchor)?.category
             }
         }
     }
@@ -2082,6 +2082,21 @@ final class AppStore: ObservableObject {
         }
         undoManager.setActionName("Hardware Deck Style")
         HardwareDeckStyle.store(style, in: defaults)
+    }
+
+    /// The deck and the sound pack as they are in effect.
+    func hardwareSet(in defaults: UserDefaults = .standard) -> MacHardwareSet {
+        MacHardwareSet(deck: .current(in: defaults), soundPack: .named(config.soundPack))
+    }
+
+    /// Changes the deck and the sound pack in one step, which one Undo takes back.
+    func applyHardwareSet(_ set: MacHardwareSet, defaults: UserDefaults = .standard) {
+        guard set != hardwareSet(in: defaults) else { return }
+        undoManager.beginUndoGrouping()
+        setHardwareDeckStyle(set.deck, defaults: defaults)
+        updateConfig { $0.soundPack = set.soundPack.rawValue }
+        undoManager.setActionName("Hardware Set")
+        undoManager.endUndoGrouping()
     }
 
     func setVibeLayoutStyle(_ style: VibeLayoutStyle) {
@@ -5935,74 +5950,52 @@ private struct SettingsView: View {
         ("F18", "f18"),
     ]
 
-    private struct SearchEntry: Identifiable {
-        let id: String
-        let sectionID: String
-        let title: String
-        let keywords: String
-        let category: AppStore.SettingsCategory
-    }
-
-    private static let searchCatalog: [SearchEntry] = [
-        SearchEntry(id: "hotkey-key", sectionID: "hotkey", title: "Dictation key & presets", keywords: "hotkey shortcut fn option command space f18 trigger hold toggle hands-free", category: .shortcuts),
-        SearchEntry(id: "hotkey-meeting", sectionID: "hotkey", title: "Meeting toggle shortcut", keywords: "meeting record hotkey shortcut keybind", category: .shortcuts),
-        SearchEntry(id: "hotkey-bookmark", sectionID: "hotkey", title: "Meeting bookmark & note shortcuts", keywords: "bookmark meeting note timestamp moment mark pin quick note keybind shortcut", category: .shortcuts),
-        SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
-        SearchEntry(id: "hotkey-speak-image", sectionID: "hotkey", title: "Speak-an-Image shortcut", keywords: "speak image art flux klein visual picture overlay keybind shortcut", category: .shortcuts),
-        SearchEntry(id: "models-storage", sectionID: "storage", title: "Model storage & tiers", keywords: "storage tier disk space free reclaim trim delete core essentials smart expressive full studio pack model manager", category: .models),
-        SearchEntry(id: "models-localllm", sectionID: "localllm", title: "Local language model", keywords: "llm mlx gemma qwen lfm language model rewrite polish ram memory download local ai", category: .models),
-        SearchEntry(id: "models-imggen", sectionID: "imggen", title: "Local album art & Speak-an-Image (FLUX.2-Klein-4B)", keywords: "image album art cover flux klein 4b mlx 512 visual speak-an-image color tinting download apache", category: .models),
-        SearchEntry(id: "models-tts", sectionID: "tts", title: "Read Aloud Voice", keywords: "lyla narration caramel voice automatic tone pauses phonon tts", category: .models),
-        SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
-        SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
-        SearchEntry(id: "dictation-live-typing", sectionID: "text", title: "Type as you speak & liquid ink shimmer", keywords: "live typing type as you speak stream real time realtime shimmer liquid ink animation caret glow cursor", category: .dictation),
-        SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections numbers digits dates currency dollars percent itn inverse text normalization", category: .dictation),
-        SearchEntry(id: "dictation-voice-commands", sectionID: "voicecommands", title: "Voice commands", keywords: "voice command trigger phrase send message submit return shortcut undo clear", category: .dictation),
-        SearchEntry(id: "dictation-autosend", sectionID: "autosend", title: "Auto-Send apps", keywords: "auto send return enter chat slack discord messages", category: .dictation),
-        SearchEntry(id: "vocab-learned", sectionID: "learned", title: "Learned from your fixes", keywords: "learned corrections pronunciation fixes edits mishearing remember forget", category: .vocabulary),
-        SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
-        SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
-        SearchEntry(id: "vocab-snippets", sectionID: "snippets", title: "Snippets", keywords: "snippets trigger expansion expand shortcut phrase boilerplate address signature iphone sync", category: .vocabulary),
-        SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder auto-identification sensitivity strict balanced relaxed voice id confidence unsure", category: .meetings),
-        SearchEntry(id: "lyla", sectionID: "lyla", title: "LYLA assistant (Beta)", keywords: "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell", category: .ambient),
-        SearchEntry(id: "ambient-deck", sectionID: "hardwareDeck", title: "Hardware deck style", keywords: "hardware deck style appearance look monolith disc te composer sampler alabaster platter knob keys ambient meeting playback rotary dial theme", category: .ambient),
-        SearchEntry(id: "ambient-recording", sectionID: "ambient", title: "Always-On Ambient Recording", keywords: "ambient always on listening background capture conversations timeline airpods", category: .ambient),
-        SearchEntry(id: "ambient-privacy", sectionID: "ambient", title: "Ambient privacy controls", keywords: "privacy mute snooze forget erase delete pause last 15 minutes hour episode", category: .ambient),
-        SearchEntry(id: "ambient-defer", sectionID: "ambient", title: "Defer processing on low battery or high heat", keywords: "battery thermal heat low power defer postpone transcription energy", category: .ambient),
-        SearchEntry(id: "ambient-alerts", sectionID: "ambient", title: "Headphones-on room alerts", keywords: "room alerts door knock doorbell phone ring alarm headphones airpods hud notify", category: .ambient),
-        SearchEntry(id: "ambient-names", sectionID: "ambient", title: "Call names", keywords: "name call nickname someone calling my name alert", category: .ambient),
-        SearchEntry(id: "ambient-loops", sectionID: "ambient", title: "Capture open loops & promises", keywords: "open loops promises commitments todo follow up remind tasks", category: .ambient),
-        SearchEntry(id: "ambient-agents", sectionID: "ambient", title: "Share rolling 15m context with coding agents", keywords: "agent context recent.md coding agents claude codex share rolling 15 minutes", category: .ambient),
-        SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms", category: .meetings),
-        SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
-        SearchEntry(id: "resources-timeline", sectionID: "resources", title: "Today’s resource usage timeline", keywords: "resources memory ram cpu usage timeline performance activity footprint peak idle compute history midnight today clear iphone thermal battery telemetry device", category: .resources),
-        SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
-        SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
-        SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
-        SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip history privacy", category: .general),
-        SearchEntry(id: "general-sounds", sectionID: "sounds", title: "Sounds & sound pack", keywords: "sounds sound pack clicks audio mute press release latch classic shutter walnut detent transport frost tap felt halo", category: .general),
-        SearchEntry(id: "general-iphone", sectionID: "iphone", title: "iPhone Sync", keywords: "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets action button auto-paste autopaste paste", category: .general),
-        SearchEntry(id: "general-iphone-compute", sectionID: "iphone", title: "Allow iPhone compute offload", keywords: "compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook", category: .general),
-        SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release notes automatic check install version changelog change log what’s new whats new", category: .general),
-        SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
-    ]
-
     private var trimmedSearch: String {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var searchMatches: [SearchEntry] {
-        let q = trimmedSearch.lowercased()
-        guard !q.isEmpty else { return [] }
-        let tokens = q.split(separator: " ").map(String.init)
-        return Self.searchCatalog.filter { entry in
-            let hay = "\(entry.title) \(entry.keywords) \(entry.category.title)".lowercased()
-            return tokens.allSatisfy { hay.contains($0) }
+    private var searchMatches: [MacSettingsCatalog.Entry] {
+        MacSettingsCatalog.search(trimmedSearch)
+    }
+
+    /// One section of Settings, by its name in `MacSettingsCatalog`.
+    @ViewBuilder
+    private func section(_ id: MacSettingsSection) -> some View {
+        switch id {
+        case .hotkey: hotkeySection
+        case .storage: ModelStorageSection(store: store)
+        case .model: modelSection
+        case .localllm: LocalLLMModelSection(store: store)
+        case .imggen: LocalImageModelSection(store: store)
+        case .tts: readAloudVoiceSection
+        case .text: textSection
+        case .voicecommands: voiceCommandsSection
+        case .autosend: autoSendSection
+        case .learned: learnedSection
+        case .vocabulary: vocabularySection
+        case .replacements: replacementsSection
+        case .snippets: snippetsSection
+        case .meetings: meetingsSection
+        case .nearby: NearbySettingsSection(store: store)
+        case .hardwareDeck: hardwareDeckSection
+        case .lyla: LylaSettingsSection(store: store)
+        case .ambient: ambientSection
+        case .vibesLayout: vibesLayoutSection
+        case .vibesMood: vibesMoodSection
+        case .ai: AISettingsSection(store: store)
+        case .resources: resourceTimelineSection
+        case .homeHeader: homeSection
+        case .feedback: feedbackSection
+        case .sounds: soundsSection
+        case .iphone: PhoneSyncSettingsSection(store: store)
+        case .updates: updatesSection
+        case .app: appSection
         }
     }
 
-    private var matchingSectionIDs: Set<String> {
-        Set(searchMatches.map(\.sectionID))
+    /// Leaves search for the section a result is in.
+    private func open(_ entry: MacSettingsCatalog.Entry) {
+        store.focusSettingsAnchor = entry.section.rawValue
     }
 
     var body: some View {
@@ -6018,8 +6011,9 @@ private struct SettingsView: View {
                 ScrollViewReader { proxy in
                     Form {
                         if !trimmedSearch.isEmpty {
-                            let ids = matchingSectionIDs
-                            if ids.isEmpty {
+                            // Best match first, each section once.
+                            let sections = MacSettingsCatalog.sections(of: searchMatches)
+                            if sections.isEmpty {
                                 VStack(spacing: 8) {
                                     Image(systemName: "magnifyingglass")
                                         .font(.system(size: 22, weight: .light))
@@ -6032,34 +6026,9 @@ private struct SettingsView: View {
                                 .padding(.vertical, 48)
                                 .listRowBackground(Color.clear)
                             } else {
-                                if ids.contains("hotkey") { hotkeySection.id("hotkey") }
-                                if ids.contains("storage") { ModelStorageSection(store: store).id("storage") }
-                                if ids.contains("model") { modelSection.id("model") }
-                                if ids.contains("localllm") { LocalLLMModelSection(store: store).id("localllm") }
-                                if ids.contains("imggen") { LocalImageModelSection(store: store).id("imggen") }
-                                if ids.contains("tts") { readAloudVoiceSection.id("tts") }
-                                if ids.contains("text") { textSection.id("text") }
-                                if ids.contains("voicecommands") { voiceCommandsSection.id("voicecommands") }
-                                if ids.contains("autosend") { autoSendSection.id("autosend") }
-                                if ids.contains("learned") { learnedSection.id("learned") }
-                                if ids.contains("vocabulary") { vocabularySection.id("vocabulary") }
-                                if ids.contains("replacements") { replacementsSection.id("replacements") }
-                                if ids.contains("snippets") { snippetsSection.id("snippets") }
-                                if ids.contains("meetings") { meetingsSection.id("meetings") }
-                                if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
-                                if ids.contains("lyla") { LylaSettingsSection(store: store).id("lyla") }
-                                if ids.contains("hardwareDeck") { hardwareDeckSection.id("hardwareDeck") }
-                                if ids.contains("ambient") { ambientSection.id("ambient") }
-                                if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
-                                if ids.contains("resources") { resourceTimelineSection.id("resources") }
-                                if ids.contains("homeHeader") { homeSection.id("homeHeader") }
-                                if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
-                                if ids.contains("vibesMood") { vibesMoodSection.id("vibesMood") }
-                                if ids.contains("feedback") { feedbackSection.id("feedback") }
-                                if ids.contains("sounds") { soundsSection.id("sounds") }
-                                if ids.contains("iphone") { PhoneSyncSettingsSection(store: store).id("iphone") }
-                                if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
-                                if ids.contains("app") { appSection.id("app") }
+                                ForEach(sections) { id in
+                                    section(id).id(id.rawValue)
+                                }
                             }
                         } else {
                             switch navigation.selectedCategory {
@@ -6137,6 +6106,9 @@ private struct SettingsView: View {
                     font: .system(size: 12)
                 )
                 .onExitCommand { searchQuery = "" }
+                .onSubmit {
+                    if let best = searchMatches.first { open(best) }
+                }
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
@@ -6161,20 +6133,14 @@ private struct SettingsView: View {
             )
 
             if !trimmedSearch.isEmpty {
-                let matchedCategories = Set(searchMatches.map(\.category))
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(AppStore.SettingsCategory.allCases.filter { matchedCategories.contains($0) }) { category in
-                        SettingsSidebarRow(
-                            category: category,
-                            selected: false,
-                            badgeCount: nil,
-                            showAttentionDot: false
-                        ) {
-                            store.selectedSettingsCategory = category
-                            searchQuery = ""
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(searchMatches) { entry in
+                            SettingsSearchResultRow(entry: entry) { open(entry) }
                         }
                     }
                 }
+                .scrollIndicators(.never)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(AppStore.SettingsCategory.allCases) { category in
@@ -7076,16 +7042,33 @@ private struct SettingsView: View {
     }
 
     /// The look of the recording decks: Ambient, a live meeting and saved-conversation playback.
+    /// Its sound pack goes with the deck, as on the iPhone, unless another was chosen.
     private var hardwareDeckSection: some View {
-        Section {
+        let current = MacHardwareSet(
+            deck: HardwareDeckStyle.resolve(hardwareDeckStyleRaw), soundPack: .named(store.config.soundPack))
+        return Section {
             HardwareDeckStylePicker(
                 selection: Binding(
-                    get: { HardwareDeckStyle.resolve(hardwareDeckStyleRaw) },
-                    set: { store.setHardwareDeckStyle($0) }
+                    get: { current.deck },
+                    set: { store.applyHardwareSet(current.choosing($0)) }
                 )
             )
+            LabeledContent {
+                if current.isMatched {
+                    Text("Matched")
+                } else {
+                    Button("Match Deck") { store.applyHardwareSet(current.matched) }
+                        .buttonStyle(MatteButtonStyle())
+                        .help("Goes back to \(current.matched.soundPack.name), the sounds that go with \(current.deck.title)")
+                }
+            } label: {
+                Text("Hardware set")
+                Text("\(current.soundPack.name) sounds")
+            }
         } header: {
             Text("Hardware Deck")
+        } footer: {
+            Text("Each deck brings its own sound pack, unless you chose another in General.")
         }
     }
 
@@ -7631,6 +7614,44 @@ private struct SettingsView: View {
         store.updateConfig { $0.snippets[trigger] = expansion }
         newSnippetTrigger = ""
         newSnippetExpansion = ""
+    }
+}
+
+/// One result under the search field: the setting, and the page it is on.
+private struct SettingsSearchResultRow: View {
+    let entry: MacSettingsCatalog.Entry
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: entry.category.symbol)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 17, alignment: .center)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.title)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(entry.category.title)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.primary.opacity(hovering ? 0.06 : 0))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel("\(entry.title), \(entry.category.title)")
     }
 }
 

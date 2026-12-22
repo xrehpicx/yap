@@ -11,8 +11,10 @@ struct DictationSettingsView: View {
         Form {
             deliverySection
             formattingSection
+            fineTuneSection
             personalizationSection
         }
+        .yapSettingsPage()
         .navigationTitle("Dictation & Correction")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -22,16 +24,16 @@ struct DictationSettingsView: View {
     private var deliverySection: some View {
         Section {
             Toggle("Copy Dictations to Clipboard", isOn: model.settingBinding(\.autoCopyDictations))
-                .accessibilityIdentifier("settings_auto_copy")
+                .yapSettingRow("settings_auto_copy")
 
             if sync.isPaired {
                 Toggle("Auto-Paste to Paired Mac", isOn: model.settingBinding(\.autoPasteToMacEnabled))
-                    .accessibilityIdentifier("settings_auto_paste")
+                    .yapSettingRow("settings_auto_paste")
             } else {
                 NavigationLink(value: YapSettingsRoute.macSync) {
                     LabeledContent("Auto-Paste to Paired Mac", value: "Pair a Mac first")
                 }
-                .accessibilityIdentifier("settings_auto_paste_pair_mac")
+                .yapSettingRow("settings_auto_paste")
             }
 
             Picker("Stay Ready For", selection: Binding(
@@ -42,7 +44,7 @@ struct DictationSettingsView: View {
                     Text(YapSettings.keepWarmLabel(minutes)).tag(minutes)
                 }
             }
-            .accessibilityIdentifier("settings_keep_warm")
+            .yapSettingRow("settings_keep_warm")
         } header: {
             Text("Output & Delivery")
         } footer: {
@@ -59,21 +61,32 @@ struct DictationSettingsView: View {
 
     // MARK: - Formatting & Repair
 
-    /// The five stages a dictation goes through, in the order they run.
     private var formattingSection: some View {
         Section {
-            stage(1, "Remove Filler Words", isOn: model.settingBinding(\.formatting.removeFillerWords))
-            stage(2, "Clean Up Restarts", isOn: model.settingBinding(\.formatting.cleanSelfRepairs))
-            stage(3, "Smart Punctuation", isOn: model.settingBinding(\.formatting.smartPunctuation))
-            stage(4, "Auto-Capitalization", isOn: model.settingBinding(\.formatting.autoCapitalize))
-            stage(5, "Neural Formatting & Repair", isOn: model.settingBinding(\.neuralFormattingEnabled))
-                .accessibilityIdentifier("settings_neural_formatting")
+            Toggle("Neural Formatting & Repair", isOn: model.settingBinding(\.neuralFormattingEnabled))
+                .yapSettingRow("settings_neural_formatting")
             Toggle("AI Dictation Polish", isOn: model.settingBinding(\.smartRewriteEnabled))
-                .accessibilityIdentifier("settings_ai_polish")
+                .yapSettingRow("settings_ai_polish")
         } header: {
             Text("Formatting & Repair")
         } footer: {
-            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction. Neural Formatting and AI Dictation Polish run on this iPhone, or on a paired Mac when Compute sends a dictation there, and a polish that changes what you said is thrown away.")
+            Text("Neural Formatting and AI Dictation Polish run on this iPhone, or on a paired Mac when Compute sends a dictation there, and a polish that changes what you said is thrown away.")
+        }
+    }
+
+    /// The four stages every dictation goes through first, in the order they run.
+    private var fineTuneSection: some View {
+        YapFineTuneSection(page: .dictation) {
+            stage(1, "Remove Filler Words", isOn: model.settingBinding(\.formatting.removeFillerWords))
+                .yapSettingRow("settings_stage_fillers")
+            stage(2, "Clean Up Restarts", isOn: model.settingBinding(\.formatting.cleanSelfRepairs))
+                .yapSettingRow("settings_stage_restarts")
+            stage(3, "Smart Punctuation", isOn: model.settingBinding(\.formatting.smartPunctuation))
+                .yapSettingRow("settings_stage_punctuation")
+            stage(4, "Auto-Capitalization", isOn: model.settingBinding(\.formatting.autoCapitalize))
+                .yapSettingRow("settings_stage_capitalization")
+        } footer: {
+            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction. These run before Neural Formatting, in this order.")
         }
     }
 
