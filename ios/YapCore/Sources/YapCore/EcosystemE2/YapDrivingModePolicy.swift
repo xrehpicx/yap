@@ -37,8 +37,13 @@ public enum YapDrivingModePolicy {
     public static let drivingVoiceTargetScale = 1.35
     public static let drivingEndpointingMultiplier = 1.4
 
+    /// - Parameter allowCarSpeakerConfirmation: the user has turned this on. Everybody in the car
+    ///   hears its speakers, so without it Yap confirms only into headphones.
     public static func profile(
-        for context: YapDrivingContext, route: YapAudioOutputRoute, isPrivacyLocked: Bool
+        for context: YapDrivingContext,
+        route: YapAudioOutputRoute,
+        isPrivacyLocked: Bool,
+        allowCarSpeakerConfirmation: Bool = false
     ) -> YapDrivingModeProfile {
         let isDriving = context.isDriving
         return YapDrivingModeProfile(
@@ -47,7 +52,8 @@ public enum YapDrivingModePolicy {
             dictationEndpointingMultiplier: isDriving ? drivingEndpointingMultiplier : 1,
             preferVoiceOverTyping: isDriving,
             suppressSwipeNudges: isDriving,
-            spokenConfirmationAllowed: isDriving && !isPrivacyLocked && (route == .carAudio || route.isPrivateHeadphones)
+            spokenConfirmationAllowed: isDriving && !isPrivacyLocked
+                && (route.isPrivateHeadphones || (route == .carAudio && allowCarSpeakerConfirmation))
         )
     }
 }

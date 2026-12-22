@@ -105,13 +105,16 @@ final class YapEcosystemE2Tests: XCTestCase {
         for path in [
             "", "/etc/passwd", "../a.mp4", "a/../../b", "a/..", "./a", "a//b", "a/", "~/a", "a\\..\\b", "file:a",
             "%2e%2e/a", "%252e%252e/a", "a%2f..%2fb", "a\0b", "a/\u{301}/../b", String(repeating: "a", count: 600),
+            // What cannot be decoded is not let through undecoded.
+            "%00%z", "%2e%2e/foo%zz", "%2e%2e%zz", "%25252e%25252e", "100%.png", "%",
+            "sub/a.mp4", "a..b", "..", ".", "ü.jpg", "a\u{202E}.jpg", "\u{FF0E}\u{FF0E}", "a\u{2215}b", "a\nb", "a\u{7F}",
         ] {
             XCTAssertNil(YapShareRelativePath.validated(path), path)
             XCTAssertThrowsError(try YapShareInboxItem(mediaKind: .video, localRelativeMediaPath: path), path)
             XCTAssertThrowsError(try YapShareInboxItem(mediaKind: .video, localRelativeThumbnailPath: path), path)
             XCTAssertThrowsError(try YapShareInboxItem(mediaKind: .video, voiceCaptionRelativeAudioPath: path), path)
         }
-        for path in ["a.mp4", "2026/reel..final.mp4", "a b/ü.jpg", "100%.png"] {
+        for path in ["a.mp4", "reel.final.mp4", "a b.jpg", "\(UUID().uuidString).m4a"] {
             XCTAssertEqual(YapShareRelativePath.validated(path), path)
         }
     }
@@ -269,6 +272,59 @@ final class YapEcosystemE2Tests: XCTestCase {
         XCTAssertEqual(try store.delete(id: item.id), [])
     }
 
+    /// The share sheet and Yap each have a store of their own on the folder.
+    func testDeletingWaitsForAChangeSoTheItemStaysDeleted() throws {
+        let item = try link("https://example.com/a")
+        try store.save(item)
+        let other = YapShareInboxStore(directory: directory)
+        let deleted = DispatchSemaphore(value: 0)
+        try store.update(id: item.id) {
+            DispatchQueue.global().async {
+                _ = try? other.delete(id: item.id)
+                deleted.signal()
+            }
+            // Read already and not written yet: this is when a delete used to be undone.
+            XCTAssertEqual(deleted.wait(timeout: .now() + 0.5), .timedOut)
+            $0.optionalNote = "late"
+        }
+        XCTAssertEqual(deleted.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(store.items(), [])
+        XCTAssertNil(try store.update(id: item.id) { $0.optionalNote = "later" })
+        XCTAssertEqual(other.items(), [])
+    }
+
+    #if os(macOS)
+    func testAnotherProcessWithTheLockIsWaitedFor() throws {
+        let item = try link("https://example.com/a")
+        try store.save(item)
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        holder.arguments = [
+            "-e", "$| = 1; open(F, '+<', $ARGV[0]) or die; flock(F, 2) or die; print 'locked'; <STDIN>; unlink $ARGV[1];",
+            directory.appendingPathComponent(".lock").path,
+            directory.appendingPathComponent("items/\(item.id.uuidString).json").path,
+        ]
+        let input = Pipe(), output = Pipe()
+        holder.standardInput = input
+        holder.standardOutput = output
+        try holder.run()
+        defer { holder.terminate() }
+        XCTAssertEqual(String(decoding: output.fileHandleForReading.availableData, as: UTF8.self), "locked")
+
+        let store = try XCTUnwrap(store)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? store.update(id: item.id) { $0.optionalNote = "late" }
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 0.5), .timedOut)
+        // It deletes the item, then ends, which is what frees the lock.
+        try input.fileHandleForWriting.close()
+        XCTAssertEqual(done.wait(timeout: .now() + 30), .success)
+        XCTAssertEqual(store.items(), [])
+    }
+    #endif
+
     func testALinkOnDiskDoesNotLeadOutOfTheMediaFolder() throws {
         try store.prepareDirectories()
         try FileManager.default.createSymbolicLink(
@@ -276,7 +332,7 @@ final class YapEcosystemE2Tests: XCTestCase {
         )
         XCTAssertNil(store.mediaURL(forRelativePath: "out/items"))
         XCTAssertNil(store.mediaURL(forRelativePath: "out"))
-        XCTAssertNotNil(store.mediaURL(forRelativePath: "in/a.mp4"))
+        XCTAssertNotNil(store.mediaURL(forRelativePath: "a.mp4"))
     }
 
     func testAFileThatCannotBeReadCostsOneItem() throws {
@@ -547,6 +603,23 @@ final class YapEcosystemE2Tests: XCTestCase {
         XCTAssertEqual(router.route(envelope(mark), now: noon), .stale)
     }
 
+    func testBothTimesOfAMarkHaveToBeCurrent() {
+        var router = YapWatchRemoteRouter()
+        func isStale(issued: TimeInterval, tapped: TimeInterval) -> Bool {
+            let mark = YapWatchRemoteCommand.markMoment(
+                commandID: UUID(), tappedAt: noon.addingTimeInterval(tapped), snapToThoughtStart: false
+            )
+            return router.route(envelope(mark, at: issued), now: noon) == .stale
+        }
+        for good in [-60.0, 0, 60] {
+            XCTAssertFalse(isStale(issued: good, tapped: -good))
+            for bad in [-86_400.0, -61, 61, 86_400, .infinity] {
+                XCTAssertTrue(isStale(issued: bad, tapped: good), "issued \(bad), tapped \(good)")
+                XCTAssertTrue(isStale(issued: good, tapped: bad), "issued \(good), tapped \(bad)")
+            }
+        }
+    }
+
     func testAMarkGoesToTheStartOfTheThoughtWhenAsked() {
         var router = YapWatchRemoteRouter()
         let starts = [-200, -40, -12, 5].map { noon.addingTimeInterval($0) }
@@ -653,7 +726,7 @@ final class YapEcosystemE2Tests: XCTestCase {
             spoken(["[00:12] Speaker 2: Um, we decided to ship, you know, on Friday. See https://example.com/a?b=1."]),
             "Just now, we decided to ship, on Friday."
         )
-        XCTAssertEqual(spoken(["12:04 Maya: Lunch is at 3:30 tomorrow."]), "Just now, Lunch is at 3:30 tomorrow.")
+        XCTAssertEqual(spoken(["12:04 Maya: Lunch is at 3:30 tomorrow."]), "Just now, Lunch is tomorrow.")
         XCTAssertEqual(
             spoken(["Can you book the room?", "We'll go with the blue one."]),
             "Just now, someone asked, can you book the room, and we'll go with the blue one."
@@ -664,13 +737,50 @@ final class YapEcosystemE2Tests: XCTestCase {
         XCTAssertLessThanOrEqual(spoken([String(repeating: "会議", count: 400)])?.count ?? .max, 240)
     }
 
+    func testNoLinkIsReadOutLoud() {
+        for link in [
+            "https://example.com/a?b=1", "http://example.museum", "HTTPS://EXAMPLE.COM/A", "www.example.photography/x", "t.me/maya",
+            "example.io", "example.ai/x", "g.co", "my-site.app", "a.b.example.dev/x?y=1#z", "example.com:8080/x", "example.com?id=7",
+            "example.technology", "example.xn--p1ai", "münchen.de/plan", "пример.рф", "192.168.1.1/admin", "yap://open/secret",
+            "https%3A%2F%2Fexample.com%2Fsecret", "https%253A%252F%252Fexample.com", "example%2Ecom%2Fsecret", "example.com/%zz%41",
+            "maya@example.com",
+        ] {
+            for text in ["We decided to ship \(link) on Friday.", "We decided to ship (\(link)) on Friday."] {
+                XCTAssertEqual(spoken([text]), "Just now, we decided to ship on Friday.", text)
+            }
+            XCTAssertEqual(spoken(["We decided to ship on Friday \(link)."]), "Just now, we decided to ship on Friday.", link)
+        }
+        XCTAssertEqual(spoken(["会議の資料はexample.meにありますので見てください"])?.contains("example"), false)
+        XCTAssertEqual(spoken(["Version 2.5 is 50% faster than before."]), "Just now, Version 2.5 is 50% faster than before.")
+        XCTAssertEqual(
+            YapShareQuoteExtractor.quote(from: "The best one is at example.me/x because it never closes."),
+            "The best one is at because it never closes."
+        )
+    }
+
+    func testNoTimestampIsReadOutLoud() {
+        for time in [
+            "0:12", "00:12", "00:12.5", "00:12.500", "1:02:03", "01:02:03.250", "01:02:03,250", "[00:12.500]", "[01:02:03]",
+            "(00:12.500)", "00:12.500 --> 00:14.000", "at 3:30", "at 3:30pm", "at 3:30 p.m.",
+        ] {
+            XCTAssertEqual(
+                spoken(["We decided to ship \(time) on Friday."]), "Just now, we decided to ship on Friday.", time
+            )
+        }
+        for start in ["00:12.500 ", "[00:12.500] ", "00:12.500 - ", "00:12.500 Maya: ", "[00:12.500] Speaker 2: "] {
+            XCTAssertEqual(spoken([start + "We decided to ship on Friday."]), "Just now, we decided to ship on Friday.", start)
+        }
+    }
+
     // MARK: - Driving
 
     func testDrivingMode() {
         func profile(
-            _ context: YapDrivingContext, _ route: YapAudioOutputRoute = .carAudio, locked: Bool = false
+            _ context: YapDrivingContext, _ route: YapAudioOutputRoute = .airPods, locked: Bool = false, speaker: Bool = false
         ) -> YapDrivingModeProfile {
-            YapDrivingModePolicy.profile(for: context, route: route, isPrivacyLocked: locked)
+            YapDrivingModePolicy.profile(
+                for: context, route: route, isPrivacyLocked: locked, allowCarSpeakerConfirmation: speaker
+            )
         }
         for context in [
             YapDrivingContext(isCarPlayConnected: true), YapDrivingContext(isAutomotiveBluetooth: true),
@@ -690,9 +800,17 @@ final class YapEcosystemE2Tests: XCTestCase {
         let car = YapDrivingContext(isCarPlayConnected: true)
         XCTAssertFalse(profile(car, locked: true).spokenConfirmationAllowed)
         XCTAssertTrue(profile(car, locked: true).isDrivingActive)
-        XCTAssertTrue(profile(car, .airPods).spokenConfirmationAllowed)
-        XCTAssertFalse(profile(car, .builtInSpeaker).spokenConfirmationAllowed)
-        XCTAssertFalse(profile(car, .unknown).spokenConfirmationAllowed)
+        // Passengers hear the car's speakers.
+        XCTAssertFalse(YapDrivingModePolicy.profile(for: car, route: .carAudio, isPrivacyLocked: false).spokenConfirmationAllowed)
+        for route in YapAudioOutputRoute.allCases {
+            XCTAssertEqual(profile(car, route).spokenConfirmationAllowed, route.isPrivateHeadphones, route.rawValue)
+            XCTAssertEqual(
+                profile(car, route, speaker: true).spokenConfirmationAllowed,
+                route.isPrivateHeadphones || route == .carAudio, route.rawValue
+            )
+            XCTAssertFalse(profile(car, route, locked: true, speaker: true).spokenConfirmationAllowed)
+            XCTAssertFalse(profile(YapDrivingContext(), route, speaker: true).spokenConfirmationAllowed)
+        }
     }
 
     // MARK: - The Folder

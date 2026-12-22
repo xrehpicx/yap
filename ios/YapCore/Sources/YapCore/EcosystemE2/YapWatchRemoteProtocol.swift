@@ -134,10 +134,10 @@ public struct YapWatchRemoteRouter: Codable, Equatable, Sendable {
         // Asked first: one that was carried out and is sent again late was not too late.
         guard !recentIDs.contains(command.commandID) else { return .duplicate }
 
-        var issuedAt = envelope.issuedAt
-        if case .markMoment(_, let tappedAt, _) = command { issuedAt = min(issuedAt, tappedAt) }
-        let age = now.timeIntervalSince(issuedAt)
-        guard age <= Self.staleAfter, age >= -Self.clockSkewAllowance else { return .stale }
+        // Each on its own: a good tap does not vouch for an envelope from the future, nor a good
+        // envelope for the tap in it.
+        guard Self.isCurrent(envelope.issuedAt, now: now) else { return .stale }
+        if case .markMoment(_, let tappedAt, _) = command, !Self.isCurrent(tappedAt, now: now) { return .stale }
 
         recentIDs.append(command.commandID)
         if recentIDs.count > Self.rememberedCommands {
@@ -162,6 +162,10 @@ public struct YapWatchRemoteRouter: Codable, Equatable, Sendable {
     public static func clampedSnooze(_ seconds: TimeInterval) -> TimeInterval {
         guard seconds.isFinite, seconds > 0 else { return defaultSnooze }
         return min(max(seconds, minimumSnooze), maximumSnooze)
+    }
+
+    private static func isCurrent(_ date: Date, now: Date) -> Bool {
+        (-clockSkewAllowance...staleAfter).contains(now.timeIntervalSince(date))
     }
 
     private static func thoughtStart(before tap: Date, in starts: [Date]) -> Date? {

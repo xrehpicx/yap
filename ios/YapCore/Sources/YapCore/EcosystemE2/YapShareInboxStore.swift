@@ -18,6 +18,9 @@ public struct YapShareSaveResult: Equatable, Sendable {
 /// means that a file that cannot be read costs one item, and that before the first unlock,
 /// when none of them can be, nothing is taken for empty and written over.
 ///
+/// Every change is made under a lock file that both processes take, from reading an item to
+/// writing it: otherwise one could delete an item between the two, and the other bring it back.
+///
 /// Whether Ambient Listening is on is never asked here.
 public final class YapShareInboxStore: @unchecked Sendable {
     /// Nothing shared into Yap goes to Photos.
@@ -42,6 +45,27 @@ public final class YapShareInboxStore: @unchecked Sendable {
     /// The inbox in Yap's App Group container.
     public convenience init(sharedStore: YapSharedStore) {
         self.init(directory: sharedStore.containerURL.appendingPathComponent("ShareInbox", isDirectory: true))
+    }
+
+    /// Runs `body` while no other store on this folder, here or in another process, changes it.
+    /// The system lets go of the lock when a process ends, however it ends. The file stays: a
+    /// new one in its place would be a second lock.
+    private func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
+        try lock.withLock {
+            try prepareDirectories()
+            let path = directory.appendingPathComponent(".lock", isDirectory: false).path
+            let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard descriptor >= 0 else { throw Self.lastPOSIXError() }
+            defer { close(descriptor) }
+            while flock(descriptor, LOCK_EX) != 0 {
+                guard errno == EINTR else { throw Self.lastPOSIXError() }
+            }
+            return try body()
+        }
+    }
+
+    private static func lastPOSIXError() -> Error {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     /// Makes the folders, protected, so that a file made in one is from its first byte.
@@ -70,7 +94,7 @@ public final class YapShareInboxStore: @unchecked Sendable {
     /// Saves `item`, or adds it to the same thing shared less than a minute earlier or later.
     @discardableResult
     public func save(_ item: YapShareInboxItem) throws -> YapShareSaveResult {
-        try lock.withLock {
+        try withExclusiveAccess {
             var all = readAll()
             guard let index = all.firstIndex(where: { Self.isSame($0, item) }) else {
                 try write(item)
@@ -94,9 +118,12 @@ public final class YapShareInboxStore: @unchecked Sendable {
 
     /// Changes an item as it is on disk now, so that a note added meanwhile is not lost.
     /// `nil` when it has been deleted: what was read from it late does not bring it back.
+    ///
+    /// `change` runs under the lock, so it must be quick and not use the store: transcribe
+    /// first, then call this. iOS ends an app that is suspended while it holds the lock.
     @discardableResult
     public func update(id: UUID, _ change: (inout YapShareInboxItem) throws -> Void) throws -> YapShareInboxItem? {
-        try lock.withLock {
+        try withExclusiveAccess {
             guard var item = read(url(for: id)) else { return nil }
             try change(&item)
             try write(item)
@@ -107,7 +134,7 @@ public final class YapShareInboxStore: @unchecked Sendable {
     /// Deletes an item. Returns the relative paths of its files, for `purgeFiles(_:)`.
     @discardableResult
     public func delete(id: UUID) throws -> [String] {
-        try lock.withLock {
+        try withExclusiveAccess {
             guard let item = read(url(for: id)) else { return [] }
             try FileManager.default.removeItem(at: url(for: id))
             return Self.orphans(of: [item], kept: readAll())
@@ -120,14 +147,10 @@ public final class YapShareInboxStore: @unchecked Sendable {
     /// name or through a symbolic link.
     public func mediaURL(forRelativePath path: String) -> URL? {
         guard let safe = YapShareRelativePath.validated(path) else { return nil }
-        var url = mediaDirectory
-        for part in safe.split(separator: "/") {
-            url.appendPathComponent(String(part))
-            // Asks about the link itself, and not what it leads to.
-            let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
-            if type == .typeSymbolicLink { return nil }
-        }
-        return url
+        let url = mediaDirectory.appendingPathComponent(safe, isDirectory: false)
+        // Asks about the link itself, and not what it leads to.
+        let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        return type == .typeSymbolicLink ? nil : url
     }
 
     /// Deletes the files at `paths`. One that is not there, or not Yap's, is passed over.

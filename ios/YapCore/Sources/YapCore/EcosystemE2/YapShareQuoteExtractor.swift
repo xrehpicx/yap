@@ -49,18 +49,32 @@ enum YapSpokenText {
     /// Longest a cut may be, for a language that puts no spaces between its words.
     static let maxCharacters = 220
 
-    /// In this order: a link may hold a time, and a speaker's name may follow one.
+    /// The rest of a link, without the mark that ends the sentence it is in.
+    private static let linkTail = #"(?:\S*[^\s.,!?;:)\]])?"#
+    /// What a part of a host name is made of. Scripts written without spaces are left out: a
+    /// whole sentence would be taken for the start of the name.
+    private static let hostLetters = #"\p{Latin}\p{Cyrillic}\p{Greek}"#
+    /// "0:12", "00:12.500", "1:02:03,250".
+    private static let time = #"(?<!\d)\d{1,3}:\d{2}(?::\d{2}){0,2}(?:[.,]\d{1,3})?(?!\d)"#
+
+    /// In this order: a link may hold a time, and a speaker's name may follow one. Any host and
+    /// any time goes, "Node.js" and "at 3:30" with them: better that than a link read out loud.
     private static let removals: [(pattern: String, replacement: String)] = [
-        (#"(?i)\b(?:https?://|www\.)\S*[^\s.,!?;:)\]]"#, " "),
-        (#"\S+@\S+\.\w+"#, " "),
-        (#"(?i)\b(?:[a-z0-9-]+\.)+(?:com|org|net|io|app|co|ai|dev|be|tv|gg)\b(?:/[^\s,!?;)\]]*)?"#, " "),
+        (#"(?i)(?<![a-z0-9])(?:[a-z][a-z0-9+.-]{1,20}://|www\.)\#(linkTail)"#, " "),
+        // Percent-encoded, as a link inside another one is. "50% of it" is not.
+        (#"(?i)(?<![!-~&&[^(\[]])[!-~&&[^(\[]]*%[0-9a-f]{2}\#(linkTail)"#, " "),
+        (#"(?<![^\s(\[])[^\s(\[]+@\S+\.\w+"#, " "),
+        // A host under any top-level domain, or an address in numbers. "2.5" is neither.
+        (#"(?i)(?<![\#(hostLetters)\p{N}_-])(?:(?:[\#(hostLetters)\p{N}_-]++\.)+(?:xn--[a-z0-9-]{2,59}|[\#(hostLetters)]{2,24})(?![\#(hostLetters)\p{N}])|\d{1,3}(?:\.\d{1,3}){3}(?!\d))(?::\d{2,5}(?!\d))?(?:/\#(linkTail)|[?#]\S*[^\s.,!?;:)\]])?"#, " "),
         // Subtitle times, then anything in square or angle brackets: "[00:12]", "[Speaker 2]".
-        (#"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"#, " "),
+        (#"\#(time)\s*-->\s*\#(time)"#, " "),
         (#"\[[^\]]*\]|<[^>]*>"#, " "),
-        (#"(?i)\(\s*(?:\d{1,2}:\d{2}(?::\d{2})?|speaker\s*\w{1,3}|laugh\w*|music|applause|inaudible|crosstalk|noise|silence|cough\w*)\s*\)"#, " "),
-        (#"\b\d{1,2}:\d{2}:\d{2}\b"#, " "),
-        // "12:04 Maya: ..." and "12:04 - ..." are times; "3:30 works for me" is what was said.
-        (#"(?m)^\s*\d{1,2}:\d{2}\s*(?:[-–—|]\s*|(?=[^\s:]+(?:\s[^\s:]+)?:\s))"#, ""),
+        (#"(?i)\(\s*(?:speaker\s*\w{1,3}|laugh\w*|music|applause|inaudible|crosstalk|noise|silence|cough\w*)\s*\)"#, " "),
+        // "12:04 - ..." at the start of a line, then every other time, with the "at" before it
+        // and the "pm" after it.
+        (#"(?m)^\s*\#(time)\s*[-–—|]\s*"#, ""),
+        (#"(?i)(?:\b(?:at|by|around|before|after|until|till|from)\s+)?[\[(]?\#(time)(?:\s*[ap]\.?m\b\.?)?[\])]?"#, " "),
+        (#"\(\s*\)|\[\s*\]"#, " "),
         (#"(?m)^\s*(?:(?i:speaker\s*\w{1,3}|you)|\p{Lu}[\w'’]+(?:\s\p{Lu}[\w'’]+)?)\s*:\s+"#, ""),
         (#"(?i),\s*(?:you know|i mean|like)\s*,"#, ","),
         (#"(?i)(?<![\w'’-])(?:u+m+|u+h+|er|erm+|a+h+|h+m+|m+h+m+|mm+|uh-huh)(?![\w'’-]),?"#, " "),

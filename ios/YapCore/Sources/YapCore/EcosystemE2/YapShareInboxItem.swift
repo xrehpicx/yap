@@ -95,35 +95,28 @@ public enum YapShareStoragePolicy {
     public static let saveToPhotosLibraryByDefault = false
 }
 
-/// A path under the shared media folder, checked so that it cannot lead out of it.
+/// The path of a file in the shared media folder, checked so that it cannot lead out of it.
+/// The folder is flat, so this is the name of a file and nothing more.
 public enum YapShareRelativePath {
-    static let maxLength = 512
+    static let maxLength = 255
 
-    /// `path` as it was given when it is safe, otherwise `nil`: absolute, `~`, `.` or `..`
-    /// in it, written as a URL, or any of those percent-encoded.
+    /// `path` as it was given when it is safe, otherwise `nil`. Safe is printable ASCII with no
+    /// slash of either kind, colon or ".." in it, that does not start with "~".
+    ///
+    /// Nor may there be a "%": "%2e%2e" is harmless as a file name, but not once somebody makes
+    /// a URL of it. It is refused and not decoded, because what cannot be decoded ("%00%z")
+    /// cannot be checked either. Yap names these files itself and needs none of this.
     public static func validated(_ path: String) -> String? {
-        guard isSafe(path) else { return nil }
-        // "%2e%2e/" is harmless as a file name, but not once somebody makes a URL of it.
-        // Decoded until nothing changes, so encoding it twice does not help.
-        var decoded = path
-        while let next = decoded.removingPercentEncoding, next != decoded {
-            guard isSafe(next) else { return nil }
-            decoded = next
-        }
+        // As bytes, as the disk reads it. As characters, a slash with a combining mark after it
+        // is not a slash.
+        let bytes = Array(path.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxLength, bytes[0] != UInt8(ascii: "~"),
+              bytes.allSatisfy({ (0x20...0x7E).contains($0) && !refused.contains($0) }),
+              path != ".", !path.contains("..") else { return nil }
         return path
     }
 
-    /// Read as bytes, as the disk does. As characters, a slash with a combining mark after it
-    /// is not a slash.
-    private static func isSafe(_ path: String) -> Bool {
-        let bytes = Array(path.utf8)
-        guard !bytes.isEmpty, bytes.count <= maxLength, bytes[0] != UInt8(ascii: "~") else { return false }
-        guard !bytes.contains(where: { $0 < 0x20 || $0 == 0x7F || $0 == UInt8(ascii: "\\") || $0 == UInt8(ascii: ":") })
-        else { return false }
-        // An empty part is a leading, trailing or doubled slash.
-        return bytes.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
-            .allSatisfy { !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8) }
-    }
+    private static let refused = Set(#"%/\:"#.utf8)
 }
 
 public enum YapShareInboxError: Error, Equatable, Sendable {
