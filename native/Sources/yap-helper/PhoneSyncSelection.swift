@@ -283,16 +283,20 @@ enum PhoneSyncSecrets {
         // A one-time code with the words that go with one, on either side of it.
         codeWords + #"[\s\S]{0,40}?"# + codeDigits,
         codeDigits + #"[\s\S]{0,40}?"# + codeWords,
-        #"(?i)\b(?:pin|cvv|cvc|cvv2|(?:your|the|this|use|enter)\s+(?:[a-z0-9-]+\s+){0,2}code)(?:\s+(?:code|number))?(?:\s+is\b)?[\s:=#]*"#
-            + codeDigits,
-        codeDigits + #"(?i)\s+(?:is|as)\s+(?:your|the)\b[^.\n]{0,40}\bcode\b"#,
+        // Any code or PIN right beside its digits, whatever it is for: an error code is refused too.
+        #"(?i)\b(?:codes?|pins?|cvv2?|cvc)(?:\s+(?:code|number))?(?:\s+(?:is|was|are)\b)?[\s:=#"'“‘*(\[<-]{0,10}"#
+            + codeDigitGroups,
+        codeDigits + #"(?i)\s+(?:(?:is|as)\s+(?:your|the)\b[^.\n]{0,40}|(?:[\w-]+\s+){0,2})\b(?:code|pin)\b"#,
+        // Google's.
+        #"(?i)(?<![a-z0-9])g-[0-9]{4,8}(?![a-z0-9])"#,
         // A password inside an address.
         #"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"#,
     ]
 
     /// 4 to 8 digits, together or in the halves they are often shown in.
-    private static let codeDigits =
-        #"(?<![A-Za-z0-9])(?:[0-9]{4,8}|[0-9]{2,4}[ -][0-9]{2,4}|[0-9](?:[ -][0-9]){3,7})(?![A-Za-z0-9])"#
+    private static let codeDigits = #"(?<![A-Za-z0-9])"# + codeDigitGroups
+    private static let codeDigitGroups =
+        #"(?:[0-9]{4,8}|[0-9]{2,4}[ -][0-9]{2,4}|[0-9](?:[ -][0-9]){3,7})(?![A-Za-z0-9])"#
 
     /// What a message calls the one-time code it brings.
     private static let codeWords =

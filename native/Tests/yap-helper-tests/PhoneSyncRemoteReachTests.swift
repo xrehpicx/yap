@@ -341,12 +341,23 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             let element = FakeElement()
             if hasRange { element.select(0, 9_000) }
             element.attributes[kAXSelectedTextAttribute] = String(repeating: "b", count: 9_000) as CFString
+            element.attributes[kAXNumberOfCharactersAttribute] = 100_000 as CFNumber
             mac.element = element
             let reply = try await reach(engine, token: token)
             XCTAssertEqual(reply.text, String(repeating: "b", count: 500))
             XCTAssertTrue(reply.truncated)
 
-            // Known to be huge, and with no way to read less of it.
+            // In a document that is huge, says nothing of its size or says it is empty.
+            for size in [100_001, 5_000_000, 0, -1, nil] {
+                element.attributes[kAXNumberOfCharactersAttribute] = size.map { $0 as CFNumber }
+                let before = element.asked.count
+                try await assertDeclined(engine, token: token, .empty, "\(String(describing: size))")
+                XCTAssertEqual(element.asked.last, kAXNumberOfCharactersAttribute)
+                XCTAssertFalse(element.asked[before...].contains(kAXSelectedTextAttribute))
+            }
+
+            // Known to be huge itself, and with no way to read less of it.
+            element.attributes[kAXNumberOfCharactersAttribute] = 100_000 as CFNumber
             element.select(0, 5_000_000)
             let before = element.asked.count
             try await assertDeclined(engine, token: token, .empty)
@@ -362,10 +373,27 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         let reply = try await reach(engine, token: token)
         XCTAssertEqual(reply.text, "from the page")
         XCTAssertFalse(reply.truncated)
-        page.markerLength = 5_000_000
-        let before = page.asked.count
-        try await assertDeclined(engine, token: token, .empty)
-        XCTAssertFalse(page.asked[before...].contains("AXStringForTextMarkerRange"))
+        // Nor is the other way in tried, though it would answer.
+        page.attributes[kAXNumberOfCharactersAttribute] = 13 as CFNumber
+        page.attributes[kAXSelectedTextAttribute] = "from the page" as CFString
+        for length in [100_001, 5_000_000, 0, -1, nil] {
+            page.markerLength = length
+            let before = page.asked.count
+            try await assertDeclined(engine, token: token, .empty, "\(String(describing: length))")
+            XCTAssertEqual(page.asked.last, "AXLengthForTextMarkerRange")
+            XCTAssertFalse(page.asked[before...].contains("AXStringForTextMarkerRange"))
+            XCTAssertFalse(page.asked[before...].contains(kAXSelectedTextAttribute))
+        }
+
+        // The longest that is read, and markers that give no text.
+        page.markerLength = 100_000
+        page.markerText = String(repeating: "c", count: 100_000)
+        let long = try await reach(engine, token: token)
+        XCTAssertEqual(long.text, String(repeating: "c", count: 500))
+        XCTAssertTrue(long.truncated)
+        page.markerText = nil
+        let other = try await reach(engine, token: token)
+        XCTAssertEqual(other.text, "from the page")
     }
 
     func testReachAsksAHungAppNothingMore() async throws {
@@ -373,9 +401,15 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         let token = pair(engine)
         for question in [
             kAXSubroleAttribute, kAXSelectedTextRangeAttribute, kAXStringForRangeParameterizedAttribute,
-            "AXSelectedTextMarkerRange", kAXSelectedTextAttribute,
+            "AXSelectedTextMarkerRange", "AXLengthForTextMarkerRange", "AXStringForTextMarkerRange",
+            kAXNumberOfCharactersAttribute, kAXSelectedTextAttribute,
         ] {
             let element = FakeElement()
+            element.attributes[kAXNumberOfCharactersAttribute] = 5 as CFNumber
+            if question.hasSuffix("ForTextMarkerRange") {
+                element.attributes["AXSelectedTextMarkerRange"] = "markers" as CFString
+                element.markerLength = 5
+            }
             if question == kAXStringForRangeParameterizedAttribute { element.select(0, 5) }
             element.string = { _ in "hello" }
             element.hangsOn = question
@@ -557,6 +591,9 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         "security code is 847291", "YOUR VERIFICATION CODE IS:\n\n123456\n\nIt expires in 10 minutes.",
         "123456 is your Acme verification code.", "G-482913 is your Google code", "Enter code 4821 to sign in",
         "Your one-time password for Acme is 48291034", "Your code is 482-913", "PIN: 4821",
+        "Code: 123456", "Google code: 123456", "G-123456", "PIN: 4829", "Use G-123456 to continue", "code 123456",
+        "CODE - 4829", "Code\n\n123 456", "code=\"123456\"", "Code123456", "Backup codes: 1234 5678", "pin number is 4829",
+        "123456 is your PIN", "4829 Acme login code", "123456 code", "error code 5021",
     ]
     private let codes = ["1234", "123456", "12345678", " 482913\n", "123 456", "123-456", "1 2 3 4 5 6", "G-482913", "١٢٣٤٥٦"]
     private let cards = [
@@ -588,7 +625,7 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             "4111111111111112", "4111 1111 1111 1112", "1800000000000", "10 20 30 40 50 60 70 80 90 12 14 16",
             "Forgot your password?", "https://yap.example/docs?page=2", "hey Jude",
             "30ccfd9a8703a2cd942912d1986604d7d9d89a00", "max_tokens = 4096", "compass: north", "bypass = on",
-            "error code 5021", "Pin the 2026 roadmap", "Review the security code today", "4111\n1111\n1111\n1112",
+            "error code E5021", "Clean up the code. 2026 can wait", "opcode 5021", "Code review for 12 files", "Pin the 2026 roadmap", "Review the security code today", "4111\n1111\n1111\n1112",
         ]
         for text in harmless {
             mac.selected = text

@@ -515,12 +515,13 @@ enum ScreenContext {
         var clipped: Bool
     }
 
-    /// A selection that can only be read whole is left alone when it says it is longer than this.
+    /// A selection that can only be read whole is read only if it is known to be no longer than this.
     static let maxWholeSelection = 100_000
 
     /// The first `maxLength` UTF-16 units selected in one element, untrimmed; nil when nothing is
     /// or the app does not answer. The range is asked for first, so a selection of any size costs
-    /// no more than its start. Only an element without ranges is asked for all of its selection.
+    /// no more than its start. An element that cannot read part of its selection is asked for all of
+    /// it only once it has said how much that can be; one that will not say is not read.
     static func selectedPrefix(_ reader: SelectionReader, maxLength: Int) -> SelectionPrefix? {
         // An app that let one question time out would do the same with the next.
         func hung(_ answer: SelectionReader.Answer) -> Bool { answer.error == .cannotComplete }
@@ -529,7 +530,12 @@ enum ScreenContext {
         let subrole = reader.attribute(kAXSubroleAttribute)
         if hung(subrole) || subrole.value as? String == "AXSecureTextField" { return nil }
 
-        var length: Int?
+        /// Whether text of this length may be read whole. One that is not known may not.
+        func isReadable(_ length: SelectionReader.Answer) -> Bool {
+            guard let length = length.value as? Int else { return false }
+            return length > 0 && length <= maxWholeSelection
+        }
+
         let selected = reader.attribute(kAXSelectedTextRangeAttribute)
         if hung(selected) { return nil }
         var range = CFRange(location: 0, length: 0)
@@ -537,7 +543,6 @@ enum ScreenContext {
             AXValueGetValue(value as! AXValue, .cfRange, &range)
         {
             guard range.length > 0 else { return nil }
-            length = range.length
             var start = CFRange(location: range.location, length: min(range.length, maxLength))
             if range.location >= 0, let parameter = AXValueCreate(.cfRange, &start) {
                 let read = reader.parameterized(kAXStringForRangeParameterizedAttribute, parameter)
@@ -546,29 +551,23 @@ enum ScreenContext {
                     return prefix(of: text, maxLength: maxLength, clipped: range.length > maxLength)
                 }
             }
+            guard range.length <= maxWholeSelection else { return nil }
         }
 
-        // Web pages describe a selection by markers, which can at least say how long it is.
+        // Web pages describe a selection by markers, which can say how long it is.
         let markers = reader.attribute("AXSelectedTextMarkerRange")
         if hung(markers) { return nil }
         if let markerRange = markers.value {
-            let count = reader.parameterized("AXLengthForTextMarkerRange", markerRange)
-            if hung(count) { return nil }
-            if let count = count.value as? Int { length = max(length ?? 0, count) }
+            guard isReadable(reader.parameterized("AXLengthForTextMarkerRange", markerRange)) else { return nil }
+            let marked = reader.parameterized("AXStringForTextMarkerRange", markerRange)
+            if hung(marked) { return nil }
+            if let text = marked.value as? String, !text.isEmpty { return prefix(of: text, maxLength: maxLength) }
         }
-        if let length, length > maxWholeSelection { return nil }
 
-        let whole = reader.attribute(kAXSelectedTextAttribute)
-        if hung(whole) { return nil }
-        if let text = whole.value as? String, !text.isEmpty {
-            return prefix(of: text, maxLength: maxLength)
-        }
-        if let markerRange = markers.value,
-            let text = reader.parameterized("AXStringForTextMarkerRange", markerRange).value as? String, !text.isEmpty
-        {
-            return prefix(of: text, maxLength: maxLength)
-        }
-        return nil
+        // Nothing says how long this selection is, but it cannot be longer than all the text there.
+        guard isReadable(reader.attribute(kAXNumberOfCharactersAttribute)) else { return nil }
+        guard let text = reader.attribute(kAXSelectedTextAttribute).value as? String, !text.isEmpty else { return nil }
+        return prefix(of: text, maxLength: maxLength)
     }
 
     private static func prefix(of text: String, maxLength: Int, clipped: Bool = false) -> SelectionPrefix {
