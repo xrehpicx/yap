@@ -114,6 +114,7 @@ final class CallAudioGuardTests: XCTestCase {
             get { lock.withLock { stored } }
             set { lock.withLock { stored = newValue } }
         }
+        func increment() where Value == Int { lock.withLock { stored += 1 } }
     }
 
     func testASoundNeverWaitsForCoreAudio() {
@@ -183,6 +184,65 @@ final class CallAudioGuardTests: XCTestCase {
         queue.resume()
         queue.sync {}
         XCTAssertEqual(asked.value, 1)
+    }
+
+    // MARK: Listening, and no longer listening
+
+    /// Changes the list of audio devices, with a device only this process can see, and
+    /// comes back once `witness` has heard of it: whoever else listens has been told too.
+    private func changeDevices(heardBy witness: Box<Int>) throws {
+        func waitForNews(after count: Int) {
+            let deadline = Date().addingTimeInterval(60)
+            while witness.value <= count, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+            XCTAssertGreaterThan(witness.value, count, "the change was never told")
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        let uid = "yap-test-\(UUID().uuidString)"
+        let device = [
+            kAudioAggregateDeviceUIDKey: uid, kAudioAggregateDeviceNameKey: uid, kAudioAggregateDeviceIsPrivateKey: 1,
+        ] as [String: Any]
+        var id = AudioObjectID(kAudioObjectUnknown)
+        var count = witness.value
+        guard AudioHardwareCreateAggregateDevice(device as CFDictionary, &id) == noErr else {
+            throw XCTSkip("This Mac cannot make an audio device to test with.")
+        }
+        waitForNews(after: count)
+        count = witness.value
+        XCTAssertEqual(AudioHardwareDestroyAggregateDevice(id), noErr)
+        waitForNews(after: count)
+    }
+
+    func testListenersThatWereTakenOffAreNeverCalledAgain() throws {
+        let devices = CallAudioListeners.Property(
+            object: AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDevices)
+        let heard = Box(0)
+        let witnessed = Box(0)
+        let witness = CallAudioListeners { witnessed.increment() }
+        witness.follow([devices])
+        defer { witness.follow([]) }
+
+        var listeners: CallAudioListeners? = CallAudioListeners { heard.increment() }
+        for _ in 0..<10 {
+            listeners?.follow([devices])
+            listeners?.follow([])
+        }
+        try changeDevices(heardBy: witnessed)
+        XCTAssertEqual(heard.value, 0, "a listener that was taken off is still called")
+
+        // After all that it can still listen, and is told as often as one that never stopped.
+        listeners?.follow([devices])
+        let before = witnessed.value
+        try changeDevices(heardBy: witnessed)
+        let told = witnessed.value - before
+        let deadline = Date().addingTimeInterval(60)
+        while heard.value < told, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(heard.value, told, "told more than once of one change, or not at all")
+
+        // And going away takes it off as well.
+        let last = heard.value
+        listeners = nil
+        try changeDevices(heardBy: witnessed)
+        XCTAssertEqual(heard.value, last)
     }
 
     func testStringsFromCoreAudioAreReleased() throws {

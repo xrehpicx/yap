@@ -82,18 +82,20 @@ enum CallAudioGuard {
 
     private static let monitor: CallAudioMonitor = {
         let queue = DispatchQueue(label: "com.yap-dictate.call-audio-guard", qos: .utility)
-        let changes = CallAudioChanges(queue: queue)
-        let monitor = CallAudioMonitor(queue: queue) {
+        let listeners = CallAudioListeners { refreshAnswer() }
+        return CallAudioMonitor(queue: queue) {
             // Listened to first and read second, so that nothing changes unseen in between.
-            changes.follow()
+            listeners.follow(CallAudioListeners.currentProperties())
             return allowsSound(output: currentOutputRoute(), microphoneUsers: currentMicrophoneUsers())
         }
-        changes.onChange = { [weak monitor] in monitor?.refresh() }
-        return monitor
     }()
 
     /// Finds out in the background, so that the first sound already has an answer to look at.
     static func startWatching() {
+        refreshAnswer()
+    }
+
+    private static func refreshAnswer() {
         monitor.refresh()
     }
 
@@ -236,48 +238,80 @@ final class CallAudioMonitor: @unchecked Sendable {
     }
 }
 
-/// Tells when an answer may have changed: another output, or a microphone in use by someone
-/// else. Everything here happens on `queue`, where CoreAudio delivers its changes as well.
-private final class CallAudioChanges: @unchecked Sendable {
-    private struct Property: Hashable {
+/// Tells when one of the properties it follows changes, on a thread of CoreAudio's.
+///
+/// It listens with a C function, not a block. Swift makes a new block out of a closure each
+/// time it hands one over, so CoreAudio never finds the one it is asked to take off, says
+/// that all went well, and goes on calling it.
+final class CallAudioListeners: @unchecked Sendable {
+    struct Property: Hashable {
         var object: AudioObjectID
         var selector: AudioObjectPropertySelector
         var scope = kAudioObjectPropertyScopeGlobal
     }
 
-    private let queue: DispatchQueue
-    /// Set once, before anything is followed.
-    var onChange: () -> Void = {}
-    private var followed: Set<Property> = []
-    /// One block for all of them; CoreAudio wants the same one back to stop.
-    private lazy var listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.onChange() }
-
-    init(queue: DispatchQueue) {
-        self.queue = queue
+    private struct Entry {
+        weak var listeners: CallAudioListeners?
     }
 
-    /// Follows what matters now: other devices and processes than last time, perhaps.
-    func follow() {
-        // Before that, CoreAudio does not say who has the microphone, and nothing depends on it.
-        guard #available(macOS 14.2, *) else { return }
-        let wanted = properties()
+    /// CoreAudio is given a number to call back with, not a pointer: a call that is already
+    /// on its way when its listener is taken off then finds nobody, and touches no memory.
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [Int: Entry] = [:]
+    nonisolated(unsafe) private static var lastNumber = 0
+
+    private static let listener: AudioObjectPropertyListenerProc = { _, _, _, context in
+        let number = Int(bitPattern: context)
+        CallAudioListeners.lock.withLock { CallAudioListeners.entries[number]?.listeners }?.onChange()
+        return noErr
+    }
+
+    private let number: Int
+    private let onChange: @Sendable () -> Void
+    private var followed: Set<Property> = []
+
+    init(onChange: @escaping @Sendable () -> Void) {
+        self.onChange = onChange
+        number = Self.lock.withLock {
+            Self.lastNumber += 1
+            return Self.lastNumber
+        }
+        Self.lock.withLock { Self.entries[number] = Entry(listeners: self) }
+    }
+
+    deinit {
+        follow([])
+        _ = Self.lock.withLock { Self.entries.removeValue(forKey: number) }
+    }
+
+    /// Follows these and nothing else. Called from one queue only.
+    func follow(_ wanted: Set<Property>) {
+        let context = UnsafeMutableRawPointer(bitPattern: number)
         for property in followed.subtracting(wanted) {
             // A process that has quit took its listener with it; the error says only that.
             var address = CallAudioGuard.address(property.selector, scope: property.scope)
-            AudioObjectRemovePropertyListenerBlock(property.object, &address, queue, listener)
+            AudioObjectRemovePropertyListener(property.object, &address, Self.listener, context)
             followed.remove(property)
         }
         for property in wanted.subtracting(followed) {
             var address = CallAudioGuard.address(property.selector, scope: property.scope)
             // One that fails is tried again next time.
-            if AudioObjectAddPropertyListenerBlock(property.object, &address, queue, listener) == noErr {
+            if AudioObjectAddPropertyListener(property.object, &address, Self.listener, context) == noErr {
                 followed.insert(property)
             }
         }
     }
 
+    /// What an answer depends on now: the output, and who else has a microphone. Other
+    /// devices and processes than last time, perhaps.
+    static func currentProperties() -> Set<Property> {
+        // Before that, CoreAudio does not say who has the microphone, and nothing depends on it.
+        guard #available(macOS 14.2, *) else { return [] }
+        return properties()
+    }
+
     @available(macOS 14.2, *)
-    private func properties() -> Set<Property> {
+    private static func properties() -> Set<Property> {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var wanted: Set<Property> = [
             Property(object: system, selector: kAudioHardwarePropertyDefaultOutputDevice),

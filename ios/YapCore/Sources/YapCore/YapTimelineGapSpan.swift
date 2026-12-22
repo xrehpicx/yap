@@ -118,10 +118,11 @@ public struct YapTimelineGapRecorder: Equatable, Sendable {
         var reason: YapRecordingPauseReason
         var sessionId: UUID?
 
-        /// The gap, ending `now`. The clock can have been set back to before it began: it
-        /// then ends when it was last seen, or is left out when that says nothing either.
+        /// The gap, ending `now`, or when it was last seen if the clock has been set back
+        /// since: what it was seen to last is certain. Set back to before it began, with
+        /// nothing seen of it in between, it is left out.
         func closed(at now: Date) -> YapTimelineGapSpan? {
-            let end = now >= startDate ? now : lastSeen
+            let end = max(now, lastSeen)
             guard now >= startDate || end > startDate else { return nil }
             return YapTimelineGapSpan(startDate: startDate, endDate: end, reason: reason, sessionId: sessionId)
         }

@@ -384,6 +384,22 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertEqual(paused?.label, "Paused · 8 min")
     }
 
+    func testAClockSetBackPartOfTheWayKeepsWhatWasSeen() {
+        var recorder = YapTimelineGapRecorder()
+        func at(_ offset: Double, _ reasons: Set<YapRecordingPauseReason>) -> YapTimelineGapSpan? {
+            recorder.update(isCapturing: true, sessionId: nil, reasons: reasons, at: start.addingTimeInterval(offset))
+        }
+        // Seen until 400, and over at 110 by a clock that was set back, though not to before 100.
+        XCTAssertNil(at(100, [.interruption]))
+        XCTAssertNil(at(400, [.interruption]))
+        let call = at(110, [])
+        XCTAssertEqual(call?.startDate, start.addingTimeInterval(100))
+        XCTAssertEqual(call?.endDate, start.addingTimeInterval(400))
+        XCTAssertEqual(call?.duration, 300)
+        // Long enough to be shown, which ten seconds were not.
+        XCTAssertEqual(YapTimelineGapSpan.coalesced([call].compactMap { $0 }).map(\.label), ["On a call · 5 min"])
+    }
+
     func testShortGapsInARowAddUpInTheStore() {
         let store = makeStore()
         let first = gap(0, 10)
