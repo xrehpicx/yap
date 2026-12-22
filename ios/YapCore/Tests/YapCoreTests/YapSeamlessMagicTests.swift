@@ -1,0 +1,529 @@
+import XCTest
+@testable import YapCore
+
+final class YapSeamlessMagicTests: XCTestCase {
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    private let open = YapSessionMigrationAuthorization(isPairedPeer: true, privacy: .unlocked)
+
+    // MARK: - Fixtures
+
+    private func position(_ id: String = "s1", elapsed: Double = 100) -> YapLiveSessionPosition {
+        YapLiveSessionPosition(
+            sessionID: id, mode: .meeting, elapsedSeconds: elapsed, lastUtteranceEndOffset: elapsed - 2, sequenceCursor: 7
+        )
+    }
+
+    private func token(from engine: inout YapSessionMigrationEngine, elapsed: Double = 100, at date: Date? = nil) throws -> YapLiveSessionMigrationToken {
+        try engine.issue(position(elapsed: elapsed), trigger: .manualTransfer, authorization: open, now: date ?? t0).get()
+    }
+
+    private func turn(_ id: String, _ start: Double, _ end: Double, _ text: String, sequence: Int = 0) -> YapMigratedTurn {
+        YapMigratedTurn(id: id, sequence: sequence, start: start, end: end, text: text)
+    }
+
+    private func refusal<T>(_ result: Result<T, YapSessionMigrationRefusal>) -> YapSessionMigrationRefusal? {
+        if case .failure(let refusal) = result { return refusal }
+        return nil
+    }
+
+    // MARK: - Wire format (the same JSON is read by SeamlessMagicTests in native)
+
+    static let tokenJSON = #"{"elapsedSeconds":100.5,"expiresAt":1800000045,"issuedAt":1800000000,"lastUtteranceEndOffset":98,"mode":"ambient","originDeviceID":"mac","sequenceCursor":7,"sessionID":"s1","tokenID":"t1","trigger":"macLidClosing"}"#
+    static let receiptJSON = #"{"continuationOffset":102.5,"destinationDeviceID":"phone","sessionID":"s1","tokenID":"t1"}"#
+    static let whisperJSON = #"{"direction":"macToAirPods","issuedAt":1800000000,"message":"Tea is ready","preferredEngine":"caramel","priority":"gentle","ttlSeconds":20,"whisperID":"w1"}"#
+    static let roomJSON = #"{"clockOffsetMs":250.5,"farFieldPhoneDeviceID":"phone","primaryMacDeviceID":"mac","roomSessionID":"r1","rttMs":8,"sampleRate":16000}"#
+    static let jobJSON = #"{"dayKey":"2026-12-21","dependsOn":["voiceIsolation|a|c1"],"id":"fullDiarization|a|c1","inputChecksum":"c1","priority":1,"recordingIDs":["a"],"task":"fullDiarization"}"#
+
+    private func assertRoundTrip<T: Codable & Equatable>(_ json: String, as type: T.Type, file: StaticString = #filePath, line: UInt = #line) throws -> T {
+        let value = try JSONDecoder().decode(type, from: Data(json.utf8))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        XCTAssertEqual(String(decoding: try encoder.encode(value), as: UTF8.self), json, file: file, line: line)
+        return value
+    }
+
+    func testWireFormatMatchesTheMac() throws {
+        XCTAssertTrue(try assertRoundTrip(Self.tokenJSON, as: YapLiveSessionMigrationToken.self).isWellFormed)
+        _ = try assertRoundTrip(Self.receiptJSON, as: YapSessionMigrationReceipt.self)
+        _ = try assertRoundTrip(Self.whisperJSON, as: YapIntercomWhisper.self)
+        XCTAssertTrue(try assertRoundTrip(Self.roomJSON, as: YapDualMicRoomSession.self).isWellFormed)
+        XCTAssertTrue(try assertRoundTrip(Self.jobJSON, as: YapMasteringJob.self).isWellFormed)
+        XCTAssertEqual(YapOvernightMasteringPlanner.dayChecksum(["a": "c1", "b": "c2"]), "2425e1a3f6edbfdf")
+    }
+
+    // MARK: - Handoff
+
+    func testHandoffContinuesTheSameSession() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        let token = try token(from: &mac)
+        XCTAssertEqual(token.expiresAt - token.issuedAt, 45)
+        XCTAssertEqual(mac.originState(sessionID: "s1", elapsedSeconds: 101, now: t0 + 1), .awaitingDestination)
+
+        let continuation = try phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 3).get()
+        XCTAssertEqual(continuation.sessionID, "s1")
+        XCTAssertEqual(continuation.continuationOffset, 103)
+        XCTAssertEqual(continuation.nextSequence, 7)
+
+        XCTAssertEqual(mac.confirm(continuation.receipt), .release(stopOffset: 107))
+        XCTAssertEqual(mac.confirm(continuation.receipt), .release(stopOffset: 107))
+        XCTAssertEqual(mac.originState(sessionID: "s1", elapsedSeconds: 105, now: t0 + 5), .overlapping(untilOffset: 107))
+        XCTAssertEqual(mac.originState(sessionID: "s1", elapsedSeconds: 107, now: t0 + 7), .released)
+    }
+
+    func testHandoffWorksBackTheOtherWay() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        let out = try token(from: &mac)
+        _ = mac.confirm(try phone.accept(out, liveSessionID: nil, authorization: open, now: t0 + 1).get().receipt)
+        let back = try token(from: &phone, elapsed: 200, at: t0 + 100)
+        let continuation = try mac.accept(back, liveSessionID: nil, authorization: open, now: t0 + 101).get()
+        XCTAssertEqual(continuation.sessionID, "s1")
+        XCTAssertEqual(mac.originState(sessionID: "s1", elapsedSeconds: 201, now: t0 + 101), .notMigrating)
+        // The first token is of no use any more, on either device.
+        XCTAssertEqual(refusal(phone.accept(out, liveSessionID: nil, authorization: open, now: t0 + 2)), .alreadyConsumed)
+        XCTAssertNoThrow(try token(from: &mac, elapsed: 300, at: t0 + 200))
+    }
+
+    func testTokenExpiresAfter45Seconds() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        var token = try token(from: &mac)
+        XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 45.1)), .expired)
+        token.expiresAt = token.issuedAt + 3600
+        XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 46)), .expired)
+        XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: open, now: t0 - 6)), .clockMismatch)
+        // Measured against the origin's clock when the difference is known.
+        XCTAssertNotNil(try? phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 145, clockOffsetSeconds: 100).get())
+        XCTAssertEqual(mac.originState(sessionID: "s1", elapsedSeconds: 146, now: t0 + 46), .keepsRecording)
+    }
+
+    func testTokenWorksOnceAlsoAfterARestart() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        let token = try token(from: &mac)
+        let receipt = try phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 1).get().receipt
+        var restored = try JSONDecoder().decode(YapSessionMigrationEngine.self, from: JSONEncoder().encode(phone))
+        XCTAssertEqual(refusal(restored.accept(token, liveSessionID: nil, authorization: open, now: t0 + 2)), .alreadyConsumed)
+        XCTAssertEqual(restored, phone)
+        XCTAssertEqual(restored.receipt(forTokenID: token.tokenID), receipt)
+    }
+
+    func testRefusedTokenIsNotUsedUp() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        let token = try token(from: &mac)
+        XCTAssertEqual(refusal(phone.accept(token, liveSessionID: "other", authorization: open, now: t0)), .sessionAlreadyLive)
+        XCTAssertEqual(refusal(mac.accept(token, liveSessionID: nil, authorization: open, now: t0)), .sameDevice)
+        XCTAssertNotNil(try? phone.accept(token, liveSessionID: nil, authorization: open, now: t0).get())
+    }
+
+    func testLocksAndUnpairedDevicesBlockHandoff() throws {
+        let privacyLock = YapSeamlessPrivacyState(privacyLockEnabled: true, vaultLocked: false)
+        let vault = YapSeamlessPrivacyState(privacyLockEnabled: false, vaultLocked: true)
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        let token = try token(from: &mac)
+        for lock in [privacyLock, vault, .locked] {
+            var fresh = YapSessionMigrationEngine(deviceID: "mac")
+            let blocked = YapSessionMigrationAuthorization(isPairedPeer: true, privacy: lock)
+            XCTAssertEqual(refusal(fresh.issue(position(), trigger: .airPodsRouteSwitched, authorization: blocked, now: t0)), .privacyLocked)
+            XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: blocked, now: t0)), .privacyLocked)
+        }
+        let stranger = YapSessionMigrationAuthorization(isPairedPeer: false, privacy: .unlocked, userAuthenticated: true)
+        XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: stranger, now: t0)), .unpairedDevice)
+        let unlockedByUser = YapSessionMigrationAuthorization(isPairedPeer: true, privacy: .locked, userAuthenticated: true)
+        XCTAssertNotNil(try? phone.accept(token, liveSessionID: nil, authorization: unlockedByUser, now: t0).get())
+    }
+
+    func testSeveralTriggersMakeOneToken() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac")
+        let first = try mac.issue(position(), trigger: .airPodsRouteSwitched, authorization: open, now: t0).get()
+        let second = try mac.issue(position(elapsed: 102), trigger: .macLidClosing, authorization: open, now: t0 + 2).get()
+        XCTAssertEqual(first, second)
+    }
+
+    func testReceiptForATokenThatRanOutStillCounts() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        let first = try token(from: &mac)
+        let receipt = try phone.accept(first, liveSessionID: nil, authorization: open, now: t0 + 44).get().receipt
+        let second = try token(from: &mac, elapsed: 150, at: t0 + 50)
+        XCTAssertNotEqual(first.tokenID, second.tokenID)
+        XCTAssertEqual(mac.confirm(receipt), .release(stopOffset: 148))
+    }
+
+    func testOnlyOneDeviceGetsTheSession() throws {
+        var mac = YapSessionMigrationEngine(deviceID: "mac"), phone = YapSessionMigrationEngine(deviceID: "phone")
+        var tablet = YapSessionMigrationEngine(deviceID: "tablet")
+        let token = try token(from: &mac)
+        _ = mac.confirm(try phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 1).get().receipt)
+        let late = try tablet.accept(token, liveSessionID: nil, authorization: open, now: t0 + 2).get().receipt
+        XCTAssertEqual(mac.confirm(late), .claimedByAnotherDevice)
+        var forged = late
+        forged.tokenID = "nope"
+        XCTAssertEqual(mac.confirm(forged), .unknownToken)
+    }
+
+    func testMalformedTokensAreRefused() throws {
+        var phone = YapSessionMigrationEngine(deviceID: "phone")
+        var mac = YapSessionMigrationEngine(deviceID: "mac")
+        let good = try token(from: &mac)
+        let edits: [(inout YapLiveSessionMigrationToken) -> Void] = [
+            { $0.sessionID = "" }, { $0.tokenID = "a\nb" }, { $0.elapsedSeconds = .nan }, { $0.elapsedSeconds = -1 },
+            { $0.sequenceCursor = -1 }, { $0.lastUtteranceEndOffset = 500 }, { $0.expiresAt = $0.issuedAt },
+        ]
+        for edit in edits {
+            var bad = good
+            edit(&bad)
+            XCTAssertEqual(refusal(phone.accept(bad, liveSessionID: nil, authorization: open, now: t0)), .malformed)
+        }
+    }
+
+    // MARK: - Stitching
+
+    private func stitch(_ origin: [YapMigratedTurn], _ added: [YapMigratedTurn], at offset: Double = 100, through: Double = 104) throws -> YapMigratedSession {
+        try XCTUnwrap(YapSessionMigrationEngine.stitch(
+            YapMigratedSession(sessionID: "s1", turns: origin, capturedThrough: through),
+            with: YapSessionContinuationRecording(sessionID: "s1", continuationOffset: offset, turns: added, capturedThrough: 130)
+        ))
+    }
+
+    func testStitchMakesOneTurnOfWhatBothHeard() throws {
+        let origin = [turn("a", 90, 95, "Good morning everyone", sequence: 5), turn("b", 98, 104, "let us look at the budget for next", sequence: 6)]
+        let added = [turn("x", 100, 107, "At the budget, for next year please"), turn("y", 110, 112, "Sounds good")]
+        let result = try stitch(origin, added)
+        XCTAssertEqual(result.sessionID, "s1")
+        XCTAssertEqual(result.turns.map(\.id), ["a", "b", "y"])
+        XCTAssertEqual(result.turns[1].text, "let us look at the budget for next year please")
+        XCTAssertEqual(result.turns[1].end, 107)
+        XCTAssertEqual(result.turns.map(\.sequence), [5, 6, 7])
+        XCTAssertEqual(result.gapSeconds, 0)
+
+        let again = try XCTUnwrap(YapSessionMigrationEngine.stitch(result, with: YapSessionContinuationRecording(
+            sessionID: "s1", continuationOffset: 100, turns: added, capturedThrough: 130
+        )))
+        XCTAssertEqual(again, result)
+    }
+
+    func testStitchKeepsDifferentSpeechApart() throws {
+        let crossTalk = try stitch(
+            [turn("a", 99, 103, "I think we should ship it on Friday")],
+            [turn("x", 100, 103, "no wait, the tests are still red")]
+        )
+        XCTAssertEqual(crossTalk.turns.count, 2)
+        // The same words after the overlap were said twice.
+        let repeated = try stitch([turn("a", 99, 103.9, "sounds good to me")], [turn("x", 105, 107, "sounds good to me")])
+        XCTAssertEqual(repeated.turns.count, 2)
+    }
+
+    func testStitchFoldsSeveralTurnsIntoOne() throws {
+        let result = try stitch(
+            [turn("a", 100, 101.8, "first we eat"), turn("b", 102, 104, "then we walk")],
+            [turn("x", 100, 104, "first we eat then we walk")]
+        )
+        XCTAssertEqual(result.turns.map(\.text), ["first we eat then we walk"])
+        XCTAssertEqual(result.turns.count, 1)
+    }
+
+    func testStitchHandlesTextWithoutSpaces() throws {
+        let result = try stitch([turn("a", 100, 103, "今天天气很")], [turn("x", 100, 104, "今天天气很好")])
+        XCTAssertEqual(result.turns.map(\.text), ["今天天气很好"])
+    }
+
+    func testStitchReportsAGapAndRefusesAnotherSession() throws {
+        let result = try stitch([turn("a", 90, 95, "one two")], [turn("x", 101, 103, "three four")], through: 97)
+        XCTAssertEqual(result.gapSeconds, 3)
+        XCTAssertEqual(result.turns.count, 2)
+        XCTAssertNil(YapSessionMigrationEngine.stitch(result, with: YapSessionContinuationRecording(
+            sessionID: "s2", continuationOffset: 100, turns: [], capturedThrough: 130
+        )))
+    }
+
+    func testTrimmingDropsWhatTheOriginRecordedTooLong() {
+        let session = YapMigratedSession(
+            sessionID: "s1", turns: [turn("a", 100, 105, "one"), turn("b", 104, 108, "two")], capturedThrough: 110
+        ).trimmed(toStopOffset: 104)
+        XCTAssertEqual(session.turns.map(\.id), ["a"])
+        XCTAssertEqual(session.capturedThrough, 104)
+    }
+
+    // MARK: - Overnight mastering
+
+    private let good = YapMasteringConditions(
+        isPluggedIn: true, isOnWiFi: true, isPairedMacReachable: true, batteryLevel: 0.35, thermalStateNominal: true
+    )
+
+    private func recording(_ id: String, day: String = "2026-12-21", at start: Double = 0, checksum: String = "c", inProgress: Bool = false) -> YapMasteringRecording {
+        YapMasteringRecording(id: id, dayKey: day, startedAt: start, durationSeconds: 60, audioChecksum: checksum, isInProgress: inProgress)
+    }
+
+    private func manifest(_ recordings: [YapMasteringRecording], _ ledger: YapMasteringLedger = .init()) -> YapMasteringManifest? {
+        YapOvernightMasteringPlanner.manifest(recordings: recordings, ledger: ledger, originDeviceID: "phone", now: t0)
+    }
+
+    func testEligibilityNeedsEveryCondition() {
+        XCTAssertTrue(YapOvernightMasteringPlanner.isEligible(good))
+        let cases: [(YapMasteringBlocker, (inout YapMasteringConditions) -> Void)] = [
+            (.notPluggedIn, { $0.isPluggedIn = false }), (.notOnWiFi, { $0.isOnWiFi = false }),
+            (.macUnreachable, { $0.isPairedMacReachable = false }), (.batteryLow, { $0.batteryLevel = 0.349 }),
+            (.batteryLow, { $0.batteryLevel = -1 }), (.batteryLow, { $0.batteryLevel = .nan }),
+            (.tooWarm, { $0.thermalStateNominal = false }),
+        ]
+        for (blocker, edit) in cases {
+            var conditions = good
+            edit(&conditions)
+            XCTAssertEqual(YapOvernightMasteringPlanner.blockers(conditions), [blocker])
+        }
+    }
+
+    func testQuietHoursRunPastMidnight() {
+        let night = YapMasteringQuietHours(startMinute: 22 * 60, endMinute: 6 * 60)
+        XCTAssertTrue(night.contains(minuteOfDay: 23 * 60))
+        XCTAssertTrue(night.contains(minuteOfDay: 0))
+        XCTAssertFalse(night.contains(minuteOfDay: 6 * 60))
+        XCTAssertFalse(night.contains(minuteOfDay: 12 * 60))
+        XCTAssertTrue(YapMasteringQuietHours(startMinute: 60, endMinute: 60).contains(minuteOfDay: 700))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        // 08:00 UTC.
+        XCTAssertEqual(YapOvernightMasteringPlanner.blockers(good, quietHours: night, now: t0, calendar: utc), [.outsideQuietHours])
+    }
+
+    func testManifestOrdersJobsAndTheirPrerequisites() throws {
+        let manifest = try XCTUnwrap(manifest([
+            recording("old", day: "2026-12-20"), recording("b", at: 2), recording("a", at: 1), recording("a", at: 1),
+        ]))
+        XCTAssertEqual(manifest.jobs.prefix(8).map(\.task), [
+            .voiceIsolation, .voiceIsolation, .fullDiarization, .fullDiarization, .moodRibbon, .moodRibbon, .fluxDayCover, .mlxDailyDigest,
+        ])
+        XCTAssertEqual(manifest.jobs.count, 13)
+        XCTAssertEqual(manifest.jobs.map(\.priority), Array(0..<13))
+        XCTAssertEqual(manifest.jobs[0].recordingIDs, ["a"])
+        XCTAssertEqual(manifest.jobs[6].recordingIDs, ["a", "b"])
+        XCTAssertTrue(manifest.jobs.allSatisfy(\.isWellFormed))
+        var seen = Set<String>()
+        for job in manifest.jobs {
+            XCTAssertTrue(seen.isSuperset(of: job.dependsOn))
+            seen.insert(job.id)
+        }
+    }
+
+    func testFinishedJobsDoNotRunAgain() throws {
+        var ledger = YapMasteringLedger()
+        let recordings = [recording("a")]
+        let first = try XCTUnwrap(manifest(recordings))
+        XCTAssertEqual(first.manifestID, manifest(recordings.reversed())?.manifestID)
+        for job in first.jobs {
+            let done = YapMasteringCompletion(jobID: job.id, inputChecksum: job.inputChecksum, outputChecksum: "o", completedAt: 1)
+            XCTAssertEqual(ledger.record(done, for: job, receivedChecksum: "damaged"), .checksumMismatch)
+            XCTAssertFalse(ledger.isCompleted(job.id))
+            XCTAssertEqual(ledger.record(done, for: job, receivedChecksum: "o"), .recorded)
+            XCTAssertEqual(ledger.record(done, for: job, receivedChecksum: "o"), .alreadyCompleted)
+        }
+        let restored = try JSONDecoder().decode(YapMasteringLedger.self, from: JSONEncoder().encode(ledger))
+        XCTAssertNil(manifest(recordings, restored))
+        XCTAssertEqual(manifest([recording("a", checksum: "cut")], restored)?.jobs.count, 5)
+        // A new recording that day: its own three jobs, and the day's two again.
+        XCTAssertEqual(manifest(recordings + [recording("b")], restored)?.jobs.count, 5)
+        XCTAssertEqual(ledger.record(
+            YapMasteringCompletion(jobID: "x", inputChecksum: "c", outputChecksum: "o", completedAt: 1), for: first.jobs[0], receivedChecksum: "o"
+        ), .wrongInput)
+    }
+
+    func testADayStillUnderWayGetsNoCoverOrDigest() throws {
+        let manifest = try XCTUnwrap(manifest([recording("a"), recording("b", inProgress: true)]))
+        XCTAssertEqual(manifest.jobs.map(\.task), [.voiceIsolation, .fullDiarization, .moodRibbon])
+    }
+
+    func testSyncBackKeepsWhatTheUserWrote() {
+        func mark(_ id: String, _ offset: Double, _ label: String, edited: Bool = false) -> YapMasteringMark {
+            YapMasteringMark(id: id, offsetSeconds: offset, label: label, isUserEdited: edited)
+        }
+        let current = YapMasteredRecordingDetails(
+            recordingID: "a", title: "Mine", isTitleUserEdited: true,
+            marks: [mark("m1", 5, "Mine", edited: true), mark("m2", 9, "auto")], deletedMarkIDs: ["m3"]
+        )
+        let mastered = YapMasteredRecordingDetails(
+            recordingID: "a", title: "Better", isTitleUserEdited: false,
+            marks: [mark("m1", 5, "Mac"), mark("m3", 1, "back again"), mark("m4", 2, "new")]
+        )
+        let merged = YapOvernightMasteringPlanner.merge(mastered: mastered, into: current)
+        XCTAssertEqual(merged.title, "Mine")
+        XCTAssertEqual(merged.marks.map(\.label), ["new", "Mine", "auto"])
+        XCTAssertEqual(YapOvernightMasteringPlanner.merge(mastered: mastered, into: merged), merged)
+
+        var untouched = current
+        untouched.isTitleUserEdited = false
+        XCTAssertEqual(YapOvernightMasteringPlanner.merge(mastered: mastered, into: untouched).title, "Better")
+    }
+
+    // MARK: - Dual mic
+
+    private func room(rtt: Double = 8, offset: Double = 0) -> YapDualMicRoomSession {
+        YapDualMicRoomSession(
+            roomSessionID: "r", primaryMacDeviceID: "mac", farFieldPhoneDeviceID: "phone",
+            clockOffsetMs: offset, rttMs: rtt, sampleRate: 16_000
+        )
+    }
+
+    private func probe(at mac: Double, offset: Double, rtt: Double = 6, skew: Double = 0) -> YapDualMicClockProbe {
+        let arrival = mac + rtt / 2 + skew
+        return YapDualMicClockProbe(macSentMs: mac, phoneReceivedMs: arrival + offset, phoneSentMs: arrival + offset + 1, macReceivedMs: mac + rtt + 1)
+    }
+
+    private func speech(_ start: Double, _ end: Double, rms: Double, noise: Double = 0.01, clipped: Double = 0) -> YapDualMicUtterance {
+        YapDualMicUtterance(startMs: start, endMs: end, rms: rms, noiseFloor: noise, clippedFraction: clipped)
+    }
+
+    func testClockFollowsDrift() throws {
+        // 40 ppm: 144 ms in an hour.
+        let probes = stride(from: 0.0, through: 3_600_000, by: 60_000).map { probe(at: $0, offset: 5_000 + $0 * 40e-6) }
+        let clock = try XCTUnwrap(YapDualMicClock(probes: probes + [probe(at: 1_000, offset: 5_000, rtt: 400, skew: 150)]))
+        XCTAssertEqual(clock.driftPpm, 40, accuracy: 0.5)
+        XCTAssertEqual(clock.macMs(forPhoneMs: 3_600_000 + 5_144), 3_600_000, accuracy: 0.5)
+        XCTAssertEqual(clock.macMs(forPhoneMs: clock.phoneMs(forMacMs: 1_234_567)), 1_234_567, accuracy: 1e-6)
+    }
+
+    func testClockIgnoresDriftItCannotKnow() throws {
+        let short = try XCTUnwrap(YapDualMicClock(probes: [probe(at: 0, offset: 10), probe(at: 100, offset: 12), probe(at: 200, offset: 14)]))
+        XCTAssertEqual(short.driftPpm, 0)
+        XCTAssertEqual(YapDualMicClock(referenceMacMs: 0, offsetMs: 0, driftPpm: 9_000, rttMs: 1).driftPpm, 200)
+        XCTAssertNil(YapDualMicClock(probes: [YapDualMicClockProbe(macSentMs: 10, phoneReceivedMs: 0, phoneSentMs: 50, macReceivedMs: 11)]))
+    }
+
+    func testSamplesLineUpAcrossDevices() throws {
+        var coordinator = try XCTUnwrap(YapDualMicCaptureCoordinator(session: room(offset: 250)))
+        XCTAssertEqual(coordinator.macSampleIndex(forPhoneSample: 1_600, phoneStartMs: 1_250, macStartMs: 900), 3_200, accuracy: 1e-6)
+        XCTAssertTrue(coordinator.updateClock(probes: [probe(at: 0, offset: 300)]))
+        XCTAssertEqual(coordinator.session.clockOffsetMs, 300, accuracy: 1e-9)
+        XCTAssertFalse(coordinator.updateClock(probes: []))
+        var bad = room()
+        bad.farFieldPhoneDeviceID = "mac"
+        XCTAssertNil(YapDualMicCaptureCoordinator(session: bad))
+    }
+
+    func testClearerMicrophoneWins() throws {
+        let coordinator = try XCTUnwrap(YapDualMicCaptureCoordinator(session: room()))
+        let near = speech(0, 1_000, rms: 0.2), far = speech(0, 1_000, rms: 0.05)
+        XCTAssertEqual(coordinator.dominantChannel(mac: near, phone: far), .primaryNear)
+        XCTAssertEqual(coordinator.dominantChannel(mac: far, phone: near), .farFieldPhone)
+        XCTAssertEqual(coordinator.dominantChannel(mac: near, phone: near), .blended)
+        XCTAssertEqual(coordinator.dominantChannel(mac: nil, phone: far), .farFieldPhone)
+        XCTAssertNil(coordinator.dominantChannel(mac: nil, phone: nil))
+        // Louder only because the whole recording is louder.
+        XCTAssertEqual(coordinator.dominantChannel(mac: speech(0, 1_000, rms: 0.4, noise: 0.05), phone: far), .primaryNear)
+        XCTAssertEqual(coordinator.dominantChannel(mac: speech(0, 1_000, rms: 0.4, noise: 0.2), phone: far), .farFieldPhone)
+        XCTAssertEqual(coordinator.dominantChannel(mac: speech(0, 1_000, rms: 0.2, clipped: 0.1), phone: near), .farFieldPhone)
+        let slow = try XCTUnwrap(YapDualMicCaptureCoordinator(session: room(rtt: 80)))
+        XCTAssertNotEqual(slow.dominantChannel(mac: near, phone: near), .blended)
+    }
+
+    func testChannelDoesNotFlicker() throws {
+        let coordinator = try XCTUnwrap(YapDualMicCaptureCoordinator(session: room()))
+        // 3.5 dB clearer on the iPhone.
+        let mac = speech(0, 1_000, rms: 0.1), phone = speech(0, 1_000, rms: 0.1496)
+        XCTAssertEqual(coordinator.dominantChannel(mac: mac, phone: phone), .farFieldPhone)
+        XCTAssertEqual(coordinator.dominantChannel(mac: mac, phone: phone, previous: .primaryNear), .blended)
+        XCTAssertEqual(coordinator.dominantChannel(mac: mac, phone: phone, previous: .farFieldPhone), .farFieldPhone)
+    }
+
+    func testNothingIsTranscribedTwice() throws {
+        let coordinator = try XCTUnwrap(YapDualMicCaptureCoordinator(session: room(offset: 500)))
+        let assignments = coordinator.assignments(
+            mac: [speech(0, 2_000, rms: 0.3), speech(3_000, 5_000, rms: 0.03), speech(9_000, 10_000, rms: 0.3)],
+            phone: [speech(550, 2_450, rms: 0.05), speech(3_500, 4_400, rms: 0.3), speech(4_600, 5_600, rms: 0.3),
+                    speech(7_500, 8_500, rms: 0.2), speech(10_300, 12_500, rms: 0.3)]
+        )
+        XCTAssertEqual(assignments.map(\.channel), [.primaryNear, .farFieldPhone, .farFieldPhone, .primaryNear, .farFieldPhone])
+        XCTAssertEqual(assignments.map(\.startMs), [0, 3_000, 7_000, 9_000, 10_000])
+        XCTAssertEqual(assignments.map(\.endMs), [2_000, 5_100, 8_000, 10_000, 12_000])
+        for (earlier, later) in zip(assignments, assignments.dropFirst()) {
+            XCTAssertLessThanOrEqual(earlier.endMs, later.startMs)
+        }
+    }
+
+    // MARK: - Intercom
+
+    private func whisper(_ direction: YapIntercomDirection = .macToAirPods, id: String = "w", ttl: Int = 20, saying message: String = "secret words") -> YapIntercomWhisper {
+        YapIntercomWhisper(whisperID: id, direction: direction, message: message, ttlSeconds: ttl, issuedAt: t0.timeIntervalSince1970)
+    }
+
+    private func context(
+        _ route: YapIntercomRoute = .airPods, worn: Bool = true, call: Bool = false, privacy: YapSeamlessPrivacyState = .unlocked
+    ) -> YapIntercomContext {
+        YapIntercomContext(route: route, isActivelyWorn: worn, isCallActive: call, privacy: privacy)
+    }
+
+    private func refusal(_ result: Result<YapIntercomWhisper, YapIntercomRefusal>) -> YapIntercomRefusal? {
+        if case .failure(let refusal) = result { return refusal }
+        return nil
+    }
+
+    func testWhisperLimitsHoldHoweverItIsMade() throws {
+        XCTAssertEqual(whisper(saying: String(repeating: "a", count: 500)).message.count, 240)
+        XCTAssertEqual(whisper(saying: " a\n\n b\u{0000}c ").message, "a b c")
+        XCTAssertEqual(whisper(ttl: 1).ttlSeconds, 5)
+        XCTAssertEqual(whisper(ttl: 999).ttlSeconds, 60)
+        XCTAssertLessThanOrEqual(whisper(saying: "e" + String(repeating: "\u{0301}", count: 9_000)).message.unicodeScalars.count, 960)
+
+        let long = String(repeating: "b", count: 300)
+        let json = Self.whisperJSON.replacingOccurrences(of: "Tea is ready", with: long).replacingOccurrences(of: ":20,", with: ":9000,")
+        let decoded = try YapIntercomWhisperCodec.decode(Data(json.utf8))
+        XCTAssertEqual(decoded.message.count, 240)
+        XCTAssertEqual(decoded.ttlSeconds, 60)
+    }
+
+    func testCodecRefusesWhatItCannotUse() throws {
+        let sent = whisper()
+        XCTAssertEqual(try YapIntercomWhisperCodec.decode(YapIntercomWhisperCodec.encode(sent, privacy: .unlocked)), sent)
+        XCTAssertThrowsError(try YapIntercomWhisperCodec.encode(sent, privacy: .locked)) {
+            XCTAssertEqual($0 as? YapIntercomRefusal, .privacyLocked)
+        }
+        XCTAssertThrowsError(try YapIntercomWhisperCodec.encode(whisper(saying: " \n "), privacy: .unlocked))
+        XCTAssertThrowsError(try YapIntercomWhisperCodec.decode(Data(repeating: 32, count: 20_000))) {
+            XCTAssertEqual($0 as? YapIntercomWhisperCodec.Failure, .tooLarge)
+        }
+        XCTAssertThrowsError(try YapIntercomWhisperCodec.decode(Data(#"{"message":"secret words"}"#.utf8))) {
+            XCTAssertFalse("\($0)".contains("secret"))
+        }
+    }
+
+    func testMacToAirPodsNeverUsesALoudspeaker() {
+        for route in YapIntercomRoute.allCases {
+            var gate = YapIntercomWhisperGate()
+            let isHeadphones = [.airPods, .bluetoothHeadphones, .wiredHeadphones].contains(route)
+            XCTAssertEqual(refusal(gate.admit(whisper(), context: context(route), now: t0)), isHeadphones ? nil : .routeNotPrivate)
+            var other = YapIntercomWhisperGate()
+            XCTAssertNotNil(refusal(other.admit(whisper(), context: context(route, worn: false), now: t0)))
+        }
+        var gate = YapIntercomWhisperGate()
+        XCTAssertNil(refusal(gate.admit(whisper(.phoneToMacSpeaker), context: context(.builtInSpeaker, worn: false), now: t0)))
+    }
+
+    func testCallsAndLocksStopWhispersBothWays() {
+        for direction in YapIntercomDirection.allCases {
+            var gate = YapIntercomWhisperGate()
+            XCTAssertEqual(refusal(gate.admit(whisper(direction), context: context(call: true), now: t0)), .callActive)
+            for lock in [YapSeamlessPrivacyState(privacyLockEnabled: true, vaultLocked: false), .init(privacyLockEnabled: false, vaultLocked: true)] {
+                XCTAssertEqual(refusal(gate.admit(whisper(direction), context: context(privacy: lock), now: t0)), .privacyLocked)
+                XCTAssertEqual(YapIntercomWhisperGate.refusal(for: direction, context: context(privacy: lock)), .privacyLocked)
+            }
+        }
+    }
+
+    func testWhisperIsSpokenOnceAndInTime() {
+        var gate = YapIntercomWhisperGate()
+        XCTAssertEqual(refusal(gate.admit(whisper(), context: context(worn: false), now: t0)), .headphonesNotWorn)
+        XCTAssertNil(refusal(gate.admit(whisper(), context: context(), now: t0 + 1)))
+        XCTAssertEqual(refusal(gate.admit(whisper(id: "W"), context: context(), now: t0 + 2)), .duplicate)
+        XCTAssertEqual(refusal(gate.admit(whisper(id: "late"), context: context(), now: t0 + 21)), .expired)
+        XCTAssertEqual(refusal(gate.admit(whisper(id: "early"), context: context(), now: t0 - 6)), .clockMismatch)
+    }
+
+    func testDescriptionsDoNotShowWhatWasSaid() throws {
+        var gate = YapIntercomWhisperGate()
+        let turn = turn("a", 0, 1, "secret words")
+        let session = YapMigratedSession(sessionID: "s", turns: [turn], capturedThrough: 1)
+        for value: Any in [whisper(), gate.admit(whisper(), context: context(), now: t0), gate, turn, session] {
+            var dumped = ""
+            dump(value, to: &dumped)
+            for text in ["\(value)", String(reflecting: value), dumped] {
+                XCTAssertFalse(text.contains("secret"), text)
+            }
+        }
+    }
+}
