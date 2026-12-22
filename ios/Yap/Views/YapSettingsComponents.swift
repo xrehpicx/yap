@@ -184,6 +184,27 @@ extension YapAppModel {
     }
 }
 
+// MARK: - Motion
+
+/// `withAnimation` for Settings: with Reduce Motion on, the same change happens at once.
+@MainActor
+func withSettingsAnimation(_ animation: Animation = .default, reduceMotion: Bool, _ change: () -> Void) {
+    guard reduceMotion else {
+        withAnimation(animation, change)
+        return
+    }
+    withTransaction(.yapStill, change)
+}
+
+private extension Transaction {
+    /// Nothing moves, whatever animations the views in it ask for.
+    static var yapStill: Transaction {
+        var still = Transaction(animation: nil)
+        still.disablesAnimations = true
+        return still
+    }
+}
+
 // MARK: - Landing on a Row
 
 private struct YapFocusedSettingRowKey: EnvironmentKey {
@@ -220,6 +241,7 @@ private struct YapFocusedRowBackground: View {
 
 private struct YapSettingsPageModifier: ViewModifier {
     @Environment(\.yapFocusedSettingRow) private var focusedRow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         ScrollViewReader { proxy in
@@ -232,13 +254,13 @@ private struct YapSettingsPageModifier: ViewModifier {
                     if let page = YapSettingsCatalog.fineTunePage(ofRow: focusedRow) {
                         // A list only makes the rows it shows: Fine-Tune has to be on screen
                         // before it can open, and open before its row is there to go to.
-                        withAnimation {
+                        withSettingsAnimation(reduceMotion: reduceMotion) {
                             proxy.scrollTo(page.fineTuneRow, anchor: .center)
                         }
                         try? await Task.sleep(for: .milliseconds(450))
                         guard !Task.isCancelled else { return }
                     }
-                    withAnimation {
+                    withSettingsAnimation(reduceMotion: reduceMotion) {
                         proxy.scrollTo(focusedRow, anchor: .center)
                     }
                 }
@@ -268,11 +290,23 @@ struct YapFineTuneSection<Rows: View, Footer: View>: View {
 
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.yapFocusedSettingRow) private var focusedRow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded = false
+
+    /// A tap on the group opens it with an animation of its own, which this takes out.
+    private var expansion: Binding<Bool> {
+        guard reduceMotion else { return $isExpanded }
+        return Binding(
+            get: { isExpanded },
+            set: { newValue in
+                withSettingsAnimation(reduceMotion: true) { isExpanded = newValue }
+            }
+        )
+    }
 
     var body: some View {
         Section {
-            DisclosureGroup(isExpanded: $isExpanded) {
+            DisclosureGroup(isExpanded: expansion) {
                 rows
             } label: {
                 Text(YapSettingsCatalog.shown.fineTuneLabel(
@@ -289,7 +323,7 @@ struct YapFineTuneSection<Rows: View, Footer: View>: View {
         }
         .onChange(of: focusedRow, initial: true) { _, row in
             guard let row, YapSettingsCatalog.fineTunePage(ofRow: row) == page else { return }
-            isExpanded = true
+            expansion.wrappedValue = true
         }
     }
 }

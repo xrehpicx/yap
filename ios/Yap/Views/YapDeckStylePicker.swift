@@ -10,6 +10,7 @@ import YapCore
 /// chosen separately. `YapHardwareSetRow` under the cards says which.
 struct YapDeckStylePicker: View {
     @EnvironmentObject private var model: YapAppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -27,7 +28,7 @@ struct YapDeckStylePicker: View {
         return Button {
             guard !isSelected else { return }
             YapHaptics.light()
-            withAnimation(.snappy(duration: 0.2)) {
+            withSettingsAnimation(.snappy(duration: 0.2), reduceMotion: reduceMotion) {
                 model.changeSettings { $0.selectDeck(style) }
             }
         } label: {

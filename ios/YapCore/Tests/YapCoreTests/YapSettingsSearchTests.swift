@@ -285,6 +285,27 @@ final class YapSettingsSearchTests: XCTestCase {
         XCTAssertTrue(next.settings.privacyLockEnabled)
     }
 
+    // MARK: - Reduce Motion
+
+    /// Landing on a row, Fine-Tune, decks and presets move only when Reduce Motion is off.
+    func testSettingsKeepStillWithReduceMotion() throws {
+        for name in ["SettingsTabView", "YapDeckStylePicker", "YapSettingsComponents", "KeyboardSettingsView"] {
+            var text = try source("Yap/Views/\(name).swift")
+            XCTAssertTrue(text.contains("@Environment(\\.accessibilityReduceMotion)"), name)
+            if name == "YapSettingsComponents" {
+                // The one place that animates, after it has looked at Reduce Motion.
+                let helper = "guard reduceMotion else {\n        withAnimation(animation, change)"
+                XCTAssertTrue(text.contains(helper), name)
+                text = text.replacingOccurrences(of: helper, with: "").replacingOccurrences(of: "/// `withAnimation`", with: "")
+                XCTAssertTrue(text.contains("DisclosureGroup(isExpanded: expansion)"), name)
+            }
+            XCTAssertFalse(text.contains("withAnimation"), "\(name) animates without asking about Reduce Motion")
+            for line in text.components(separatedBy: "\n") where line.contains(".animation(") {
+                XCTAssertTrue(line.contains("reduceMotion ? nil"), "\(name): \(line)")
+            }
+        }
+    }
+
     // MARK: - Files
 
     private var ios: URL {

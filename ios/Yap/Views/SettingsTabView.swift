@@ -19,6 +19,7 @@ import YapCore
 struct SettingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isShowingSetupGuide = false
     /// Compute, opened from the Compute & Sync widget.
@@ -76,7 +77,7 @@ struct SettingsTabView: View {
             guard focusedRow != nil else { return }
             try? await Task.sleep(for: .seconds(2.5))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.4)) {
+            withSettingsAnimation(.easeOut(duration: 0.4), reduceMotion: reduceMotion) {
                 focusedRow = nil
             }
         }
