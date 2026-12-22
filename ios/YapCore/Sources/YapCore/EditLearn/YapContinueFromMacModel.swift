@@ -46,6 +46,43 @@ struct YapMacHandoff: Sendable {
             name: "handled-mac-drafts.json", maximumBytes: 64 * 1_024
         )
     }
+
+    /// Whose a draft is.
+    enum Claim: Equatable { case won, lost }
+
+    /// How long a tap waits, on the main thread, while other files of the drawers are being
+    /// written. That takes a few milliseconds.
+    static let claimWait: TimeInterval = 0.4
+
+    /// Makes a draft this keyboard's to handle, and saves that before it returns. Of all the
+    /// keyboards there are, in this process and in others, one wins: whether it was handled
+    /// is looked up and written down in one step, with the folder's lock held.
+    ///
+    /// - Parameter known: what this keyboard handled before. Goes in with it, in case it could
+    ///   not be saved then.
+    /// - Throws: when it could not be saved. Then it is nobody's.
+    static func claim(_ id: UUID, known: YapHandledMacDrafts, in store: YapSharedStore) throws -> Claim {
+        let file = handledFile(in: store)
+        var folder = file.folder
+        folder.lockWait = claimWait
+        let claim = try folder.withLock(creating: true) { directory -> Claim in
+            var saved = YapHandledMacDrafts()
+            do {
+                saved = try file.value(in: directory) ?? saved
+            } catch YapDrawerStorageError.corrupt, YapDrawerStorageError.oversized {
+                // Identifiers only. Left as it is, nothing could be claimed ever again.
+            }
+            guard !saved.contains(id) else { return .lost }
+            // What was saved counts as older, so that it is what goes when there are too many.
+            var all = known
+            all.merge(saved)
+            all.insert(id)
+            try file.save(all, in: directory)
+            return .won
+        }
+        guard let claim else { throw YapDrawerStorageError.notSaved }
+        return claim
+    }
 }
 
 /// The chip in the keyboard's bar. Everything it says and gives out goes through the engine,
@@ -150,20 +187,41 @@ public final class YapContinueFromMacModel: ObservableObject {
     }
 
     /// The chip was tapped. The text to type, once; `nil` when it is no longer to be had.
+    ///
+    /// Once for every keyboard there is: another one, in another app, may show the same chip.
+    /// So the draft is claimed in the shared store first, here and not on the worker, and the
+    /// text is only given out to the one that got it.
     public func insert(_ shown: YapContinueFromMacChip) -> String? {
         guard let store else { return nil }
         // Read again: Privacy Lock may have gone on in Yap a moment ago.
         if YapDrawerSharedFiles(store: store).isPrivacyLocked { setPrivacyLocked(true) }
-        let text = engine.insert(shown, in: context, now: clock())
-        if text != nil { saveHandled() }
-        update()
-        return text
+        defer { update() }
+        let now = clock()
+        guard engine.chip(in: context, now: now) == shown else { return nil }
+        switch try? YapMacHandoff.claim(shown.id, known: engine.handled, in: store) {
+        case .won:
+            return engine.insert(shown, in: context, now: now)
+        case .lost:
+            engine.dismiss(shown)
+            return nil
+        case nil:
+            // It could be typed twice then. The chip stays, for another tap.
+            return nil
+        }
     }
 
     /// The chip's own ✕. The same dictation is not offered again.
     public func dismiss(_ shown: YapContinueFromMacChip) {
+        // At once, as for a tap on it: no other keyboard may type it after this.
+        if let store {
+            let known = engine.handled
+            let claim: @Sendable () -> YapMacHandoff.Claim? = {
+                try? YapMacHandoff.claim(shown.id, known: known, in: store)
+            }
+            // Could not be saved just now. Nothing waits for it, so once more in the background.
+            if claim() == nil { work { _ = claim() } }
+        }
         engine.dismiss(shown)
-        saveHandled()
         update()
     }
 
@@ -195,19 +253,6 @@ public final class YapContinueFromMacModel: ObservableObject {
             try? await Task.sleep(for: .seconds(wait))
             guard !Task.isCancelled else { return }
             self?.update()
-        }
-    }
-
-    private func saveHandled() {
-        guard let store else { return }
-        let handled = engine.handled
-        work {
-            _ = try? YapMacHandoff.handledFile(in: store).update(default: YapHandledMacDrafts()) { saved in
-                // What was saved counts as older, so that it is what goes when there are too many.
-                var all = handled
-                all.merge(saved)
-                saved = all
-            }
         }
     }
 }

@@ -741,7 +741,8 @@ public struct YapKeyboardView: View {
 
             if drawers.open != nil {
                 YapKeyboardDrawerPanel(
-                    model: drawers, palette: palette, feedback: typing.feedback, isCompact: isCompact,
+                    model: drawers, thumbnails: typing.stickerThumbnails,
+                    palette: palette, feedback: typing.feedback, isCompact: isCompact,
                     coversLetters: isQwerty,
                     onInsert: { actions.onInsertText($0) },
                     onDelete: actions.onDeleteBackward,

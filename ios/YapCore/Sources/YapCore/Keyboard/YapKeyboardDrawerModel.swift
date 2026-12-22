@@ -39,6 +39,43 @@ public enum YapKeyboardDrawer: String, CaseIterable, Identifiable, Sendable {
     public static func available(isPrivacyLocked: Bool) -> [YapKeyboardDrawer] {
         allCases.filter { !isPrivacyLocked || !$0.isPrivate }
     }
+
+    /// Whether the drawers have a place in a field at all. Not in one for a password, a
+    /// one-time code, a card or a user name, and not on a keypad: the fields the keyboard
+    /// remembers nothing of.
+    public static func isOffered(in field: YapTextFieldTraits) -> Bool { !field.policy.isRestricted }
+}
+
+/// What work that waits its turn off the main thread asks before it does anything: whether
+/// what it was for is still wanted, and whether Privacy Lock went on since.
+private final class YapDrawerTickets: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation = 0
+    private var lockCount = 0
+    private var isLocked = false
+
+    struct Ticket: Sendable {
+        fileprivate let generation: Int
+        fileprivate let lockCount: Int
+    }
+
+    var now: Ticket { lock.withLock { Ticket(generation: generation, lockCount: lockCount) } }
+
+    func letGo() { lock.withLock { generation += 1 } }
+
+    func setLocked(_ isLocked: Bool) {
+        lock.withLock {
+            self.isLocked = isLocked
+            if isLocked { lockCount += 1 }
+        }
+    }
+
+    /// Nothing was let go of since.
+    func isCurrent(_ ticket: Ticket) -> Bool { lock.withLock { generation == ticket.generation } }
+
+    /// Privacy Lock is off, and was all the time since: work from before it stays dropped when
+    /// it is turned off again.
+    func isUnlocked(since ticket: Ticket) -> Bool { lock.withLock { !isLocked && lockCount == ticket.lockCount } }
 }
 
 /// The state of the drawers of one keyboard.
@@ -66,8 +103,9 @@ public final class YapKeyboardDrawerModel: ObservableObject {
 
     private let store: YapSharedStore?
     private let work: Worker
-    /// Goes up whenever what is held is let go, so that an older read is not taken.
-    private var generation = 0
+    /// A new one is given out whenever what is held is let go, so that an older read is not
+    /// made any more, or not taken.
+    private let tickets = YapDrawerTickets()
     private var noteTask: Task<Void, Never>?
     private var lastDrawer = YapKeyboardDrawer.emoji
 
@@ -117,6 +155,8 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// what every drawer had read, the recent emoji among them.
     public func setPrivacyLocked(_ isLocked: Bool) {
         guard isPrivacyLocked != isLocked else { return }
+        // First of all, for work that is about to start.
+        tickets.setLocked(isLocked)
         isPrivacyLocked = isLocked
         if isLocked {
             letGo()
@@ -128,7 +168,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     }
 
     private func letGo() {
-        generation += 1
+        tickets.letGo()
         if !recents.entries.isEmpty { recents = YapEmojiRecents(preferredSkinTone: recents.preferredSkinTone) }
         if !clipboard.isEmpty { clipboard = [] }
         if !stickers.isEmpty { stickers = [] }
@@ -141,30 +181,59 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         guard let store, hasStorage else { return }
         switch drawer {
         case .emoji:
-            run({ YapEmojiRecentsStore(store: store).load() }) { model, recents in model.recents = recents }
+            run(onlyWhileOpen: true, { YapEmojiRecentsStore(store: store).load() }) { model, recents in model.recents = recents }
         case .kaomoji:
             break
         case .clipboard:
-            run({ YapClipboardHistoryStore(store: store).items() }) { model, items in model.clipboard = items }
+            run(onlyWhileOpen: true, { YapClipboardHistoryStore(store: store).items() }) { model, items in model.clipboard = items }
         case .stickers:
-            run({ YapCustomStickerStore(store: store).stickers() }) { model, stickers in model.stickers = stickers }
+            run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).stickers() }) { model, stickers in model.stickers = stickers }
         }
     }
 
     /// Does `job` off the main thread and hands what it returns to `finish`, unless the
     /// drawer it was for has gone or Privacy Lock went on meanwhile.
+    ///
+    /// - Parameter onlyWhileOpen: `job` only reads. It is not even started once the drawer has
+    ///   gone, where a change the user asked for is still made.
     private func run<Value: Sendable>(
-        _ job: @escaping @Sendable () -> Value, finish: @escaping @MainActor (YapKeyboardDrawerModel, Value) -> Void
+        onlyWhileOpen: Bool = false, _ job: @escaping @Sendable () -> Value,
+        finish: @escaping @MainActor (YapKeyboardDrawerModel, Value) -> Void
     ) {
-        let asked = generation
+        let (tickets, asked) = (tickets, tickets.now)
         work { [weak self] in
+            guard !onlyWhileOpen || tickets.isCurrent(asked) else { return }
             let value = job()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.generation == asked else { return }
+                    guard let self, tickets.isCurrent(asked) else { return }
                     finish(self, value)
                 }
             }
+        }
+    }
+
+    /// Takes something from the pasteboard. `job` waits its turn, and Privacy Lock may go on
+    /// while it does: it is not started then, so nothing is read, and what it returns is
+    /// dropped when the lock went on while it ran. The saved settings are asked, and this
+    /// keyboard, whichever hears of it first.
+    ///
+    /// - Parameter job: is given the same question, to ask once it has read and at every step
+    ///   of saving. `nil` from it means that the answer was no.
+    private func runUnlocked<Value: Sendable>(
+        in store: YapSharedStore, _ job: @escaping @Sendable (_ isAllowed: @escaping @Sendable () -> Bool) -> Value?,
+        finish: @escaping @MainActor (YapKeyboardDrawerModel, Value) -> Void
+    ) {
+        let (tickets, asked) = (tickets, tickets.now)
+        let isAllowed: @Sendable () -> Bool = {
+            tickets.isUnlocked(since: asked) && !YapDrawerSharedFiles(store: store).isPrivacyLocked
+        }
+        run({ () -> Value? in
+            guard isAllowed(), let value = job(isAllowed), isAllowed() else { return nil }
+            return value
+        }) { model, value in
+            guard let value else { return model.setPrivacyLocked(true) }
+            finish(model, value)
         }
     }
 
@@ -228,14 +297,18 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             say(Self.explain(.concealed))
             return
         }
-        run({ () -> (String, [YapClipboardItem]) in
-            guard let text = read() else { return ("No text to save", YapClipboardHistoryStore(store: store).items()) }
-            let history = YapClipboardHistoryStore(store: store)
+        runUnlocked(in: store, { isAllowed -> (String, [YapClipboardItem])? in
+            let copied = read()
+            // iOS may have asked the user first, which takes as long as it takes.
+            guard isAllowed() else { return nil }
+            let history = YapClipboardHistoryStore(containerURL: store.containerURL) { !isAllowed() }
+            guard let text = copied else { return ("No text to save", history.items()) }
             let message: String
             switch try? history.capture(text, pasteboardTypes: types) {
             case .saved: message = "Saved"
             case .skipped(let reason): message = Self.explain(reason)
-            case .privacyLocked, nil: message = "Couldn’t save it"
+            case .privacyLocked: return nil
+            case nil: message = "Couldn’t save it"
             }
             return (message, history.items())
         }) { model, result in
@@ -306,11 +379,13 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             say(Self.explain(.concealed))
             return
         }
-        run({ () -> (String, [YapCustomSticker]) in
-            let kept = YapCustomStickerStore(store: store)
+        runUnlocked(in: store, { isAllowed -> (String, [YapCustomSticker])? in
+            let copied = read()
+            guard isAllowed() else { return nil }
+            let kept = YapCustomStickerStore(containerURL: store.containerURL) { !isAllowed() }
             let message: String
             do {
-                switch read() {
+                switch copied {
                 case .image(let data):
                     try kept.addImage(data)
                     message = "Added"
@@ -324,6 +399,8 @@ public final class YapKeyboardDrawerModel: ObservableObject {
                 case .tooLarge: message = "Too large here. Add it in Yap’s Keyboard Sandbox."
                 case nil: message = "Copy a picture or some text first"
                 }
+            } catch YapCustomStickerError.privacyLocked {
+                return nil
             } catch let error as YapCustomStickerError {
                 message = Self.explain(error)
             } catch {
@@ -364,14 +441,16 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     }
 
     /// A sticker's picture, read and decoded off the main thread, one at a time, each time it
-    /// is asked for: how many are kept is the view's to bound. `finish` is not called once the
-    /// drawer has gone.
+    /// is asked for: how many are kept is the view's to bound. Once the drawer has gone, one
+    /// that is still waiting is not read, and `finish` is not called.
     public func loadImage<Value: Sendable>(
         _ sticker: YapCustomSticker, decode: @escaping @Sendable (Data) -> Value?,
         finish: @escaping @MainActor (Value?) -> Void
     ) {
         guard !isPrivacyLocked, let store, hasStorage else { return }
-        run({ YapCustomStickerStore(store: store).imageData(for: sticker).flatMap(decode) }) { _, value in finish(value) }
+        run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).imageData(for: sticker).flatMap(decode) }) { _, value in
+            finish(value)
+        }
     }
 
     // MARK: Notes

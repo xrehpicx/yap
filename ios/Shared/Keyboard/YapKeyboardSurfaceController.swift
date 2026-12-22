@@ -148,6 +148,9 @@ public final class YapKeyboardSurfaceController: UIViewController {
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         deck.purgeCaches()
+        // With its pictures gone an open drawer would show empty places.
+        session.drawers.releaseMemory()
+        session.stickerThumbnails.purge()
     }
 }
 

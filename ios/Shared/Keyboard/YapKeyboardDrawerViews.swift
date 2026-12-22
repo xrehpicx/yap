@@ -14,6 +14,7 @@ import YapCore
 /// What takes the keys' place while a drawer is open.
 struct YapKeyboardDrawerPanel: View {
     @ObservedObject var model: YapKeyboardDrawerModel
+    let thumbnails: YapStickerThumbnails
     let palette: YapKeyboardPalette
     let feedback: YapKeyboardFeedbackController
     /// Landscape on iPhone.
@@ -38,7 +39,9 @@ struct YapKeyboardDrawerPanel: View {
                 case .clipboard:
                     YapClipboardDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
                 case .stickers:
-                    YapStickerDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
+                    YapStickerDrawer(
+                        model: model, thumbnails: thumbnails, palette: palette, feedback: feedback, onInsert: onInsert
+                    )
                 case nil:
                     Color.clear
                 }
@@ -511,12 +514,12 @@ private struct YapClipboardDrawer: View {
 
 private struct YapStickerDrawer: View {
     @ObservedObject var model: YapKeyboardDrawerModel
+    /// The session's, which empties it when the drawer goes.
+    @ObservedObject var thumbnails: YapStickerThumbnails
     let palette: YapKeyboardPalette
     let feedback: YapKeyboardFeedbackController
     let onInsert: (String) -> Void
 
-    /// Goes with the drawer, and every picture in it.
-    @StateObject private var thumbnails = YapStickerThumbnails()
     @State private var isEditing = false
 
     var body: some View {
@@ -619,14 +622,19 @@ private struct YapStickerDrawer: View {
     }
 }
 
-/// The pictures of the stickers on screen, small. `NSCache` lets the oldest go at its limits.
+/// The pictures of the stickers on screen, small. `NSCache` lets the oldest go at its limits,
+/// and `purge` all of them.
 @MainActor
 final class YapStickerThumbnails: ObservableObject {
     static let maximumCount = 24
     static let maximumBytes = 3 * 1_024 * 1_024
-    static let maximumPixels = 160
+    nonisolated static let maximumPixels = 160
 
     private let cache = NSCache<NSUUID, UIImage>()
+    /// Being read and decoded.
+    private(set) var loading: Set<UUID> = []
+    /// Goes up with every purge: a picture that was asked for before it is not kept.
+    private var generation = 0
 
     init() {
         cache.countLimit = Self.maximumCount
@@ -636,13 +644,24 @@ final class YapStickerThumbnails: ObservableObject {
     func image(for id: UUID) -> UIImage? { cache.object(forKey: id as NSUUID) }
 
     func load(_ sticker: YapCustomSticker, from model: YapKeyboardDrawerModel) {
-        guard image(for: sticker.id) == nil else { return }
+        guard image(for: sticker.id) == nil, loading.insert(sticker.id).inserted else { return }
+        let asked = generation
         model.loadImage(sticker, decode: { YapStickerImages.thumbnail(of: $0, maximumPixels: Self.maximumPixels) }) { [weak self] image in
-            guard let self, let image else { return }
+            guard let self, self.generation == asked else { return }
+            self.loading.remove(sticker.id)
+            guard let image else { return }
             self.objectWillChange.send()
             let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
             self.cache.setObject(image, forKey: sticker.id as NSUUID, cost: cost)
         }
+    }
+
+    /// Lets every picture go, and those still on their way. When the drawer closes, when
+    /// Privacy Lock goes on and when memory is short.
+    func purge() {
+        generation += 1
+        loading = []
+        cache.removeAllObjects()
     }
 }
 

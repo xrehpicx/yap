@@ -1938,6 +1938,92 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertNil(session.drawers.open)
     }
 
+    /// A one-time code or a card is typed on the ordinary keyboard too. What the field is
+    /// for says so, and a drawer that was open goes when the cursor gets there.
+    func testNoDrawerInACodeOrCardField() throws {
+        save(.abc)
+        let host = makeHost()
+        host.layOut(width: 402)
+        let session = try XCTUnwrap(host.surface).session
+        session.drawers.hasStorage = true
+        for type in [UITextContentType.oneTimeCode, .creditCardNumber, .username, .password] {
+            let plain = UITextField()
+            session.hostDidChange(field: YapKeyboardFieldContext(inputTraits: plain, needsInputModeSwitchKey: false))
+            XCTAssertTrue(session.field.allowsDrawers)
+            for drawer in YapKeyboardDrawer.allCases {
+                session.drawers.show(drawer)
+                XCTAssertEqual(session.drawers.open, drawer)
+                let field = UITextField()
+                field.textContentType = type
+                session.hostDidChange(field: YapKeyboardFieldContext(inputTraits: field, needsInputModeSwitchKey: false))
+                XCTAssertEqual(session.field.keyboardType, .default)
+                XCTAssertFalse(session.field.allowsDrawers, type.rawValue)
+                XCTAssertNil(session.drawers.open, "\(type.rawValue) \(drawer.rawValue)")
+                session.hostDidChange(field: YapKeyboardFieldContext(inputTraits: plain, needsInputModeSwitchKey: false))
+            }
+        }
+    }
+
+    /// No sticker's picture outlives its drawer, Privacy Lock or a memory warning, and one
+    /// that was still being read is not kept when it arrives.
+    func testTheStickersPicturesAreLetGo() throws {
+        save(.abc)
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).pngData { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+        }
+        try YapCustomStickerStore(store: store).addImage(picture)
+        let host = makeHost()
+        host.layOut(width: 402)
+        let controller = host.controller
+        let session = try XCTUnwrap(host.surface).session
+        let (drawers, thumbnails) = (session.drawers, session.stickerThumbnails)
+        func open() throws -> YapCustomSticker {
+            drawers.hasStorage = true
+            drawers.show(.stickers)
+            wait { !drawers.stickers.isEmpty }
+            let sticker = try XCTUnwrap(drawers.stickers.first)
+            thumbnails.load(sticker, from: drawers)
+            return sticker
+        }
+        let ways: [(String, () -> Void)] = [
+            ("closed", { drawers.close() }),
+            ("another drawer", { drawers.show(.emoji) }),
+            ("the keyboard goes", { session.end() }),
+            ("Privacy Lock", { session.isPrivacyLocked = true }),
+            ("a code field", {
+                session.hostDidChange(field: YapKeyboardFieldContext(traits: YapTextFieldTraits(isCodeOrIdentifierField: true)))
+            }),
+            ("memory warning", { controller.didReceiveMemoryWarning() })
+        ]
+        for (name, letGo) in ways {
+            let sticker = try open()
+            wait { thumbnails.image(for: sticker.id) != nil }
+            XCTAssertNotNil(thumbnails.image(for: sticker.id), name)
+            letGo()
+            XCTAssertNil(thumbnails.image(for: sticker.id), name)
+            session.isPrivacyLocked = false
+            session.hostDidChange(field: YapKeyboardFieldContext())
+            drawers.close()
+
+            // And with the picture still on its way.
+            let again = try open()
+            XCTAssertEqual(thumbnails.loading, [again.id], name)
+            letGo()
+            XCTAssertTrue(thumbnails.loading.isEmpty, name)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            XCTAssertNil(thumbnails.image(for: again.id), name)
+            session.isPrivacyLocked = false
+            session.hostDidChange(field: YapKeyboardFieldContext())
+            drawers.close()
+        }
+        // On its own, with the drawer still up.
+        let sticker = try open()
+        wait { thumbnails.image(for: sticker.id) != nil }
+        thumbnails.purge()
+        XCTAssertNil(thumbnails.image(for: sticker.id))
+    }
+
     /// Pictures become stickers at a size the store takes, and are only shown small.
     func testAPictureIsMadeSmallEnoughToBeASticker() throws {
         let format = UIGraphicsImageRendererFormat()

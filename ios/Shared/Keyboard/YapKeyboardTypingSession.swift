@@ -39,14 +39,8 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     }
 
     /// Whether the drawers have a place here. Not on a keypad, where only digits are asked
-    /// for, and not in a password field.
-    public var allowsDrawers: Bool {
-        guard !traits.isSecureTextEntry else { return false }
-        switch traits.keyboardKind {
-        case .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad: return false
-        default: return true
-        }
-    }
+    /// for, and not in a field for a password, a one-time code or a card.
+    public var allowsDrawers: Bool { YapKeyboardDrawer.isOffered(in: traits) }
 
     /// Reads a field's traits. Works for a `UITextDocumentProxy` and for any text view.
     ///
@@ -146,6 +140,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public let coordinator: YapTypingSessionCoordinator
     /// Emoji, kaomoji, the clipboard and stickers, over the keys.
     public let drawers: YapKeyboardDrawerModel
+    /// The pictures of the sticker drawer. Here and not in its view, so that they can be let
+    /// go of from outside it.
+    let stickerThumbnails = YapStickerThumbnails()
+    private var stickerPurges: Set<AnyCancellable> = []
     /// "Continue from Mac" in the bar.
     public let macDraft: YapContinueFromMacModel
     private let checker: YapUITextCheckerAdapter
@@ -267,6 +265,13 @@ public final class YapKeyboardTypingSession: ObservableObject {
         coordinator.quickTypeMode = .deferred
         coordinator.personalModel = recentWriting
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
+        // However it closes, and at once when Privacy Lock goes on.
+        self.drawers.$open.removeDuplicates().filter { $0 != .stickers }
+            .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
+            .store(in: &stickerPurges)
+        self.drawers.$isPrivacyLocked.filter { $0 }
+            .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
+            .store(in: &stickerPurges)
     }
 
     /// The clock every call here uses: seconds since boot, the same one `UITouch.timestamp`
@@ -595,9 +600,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
     }
 
     /// Memory is short: forget what was typed, and let the spell checker, the glide
-    /// decoder and its word list go. The list is parsed again by the next glide.
+    /// decoder and its word list go, and the stickers' pictures. The list is parsed again by
+    /// the next glide.
     public func handleMemoryWarning() {
         end()
+        stickerThumbnails.purge()
         checker.releaseChecker()
     }
 

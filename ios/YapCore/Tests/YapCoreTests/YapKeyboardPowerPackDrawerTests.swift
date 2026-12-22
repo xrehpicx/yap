@@ -137,6 +137,104 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         XCTAssertEqual(YapClipboardHistoryStore(store: store).items().map(\.text), ["dinner at eight"])
     }
 
+    func testTheDrawersHaveNoPlaceInASensitiveField() {
+        for type in ["one-time-code", "cc-number", "cc-csc", "cc-exp", "password", "new-password", "username"] {
+            let field = YapTextFieldTraits(isCodeOrIdentifierField: YapTextFieldTraits.isIdentifierContentType(type))
+            XCTAssertEqual(field.keyboardKind, .default)
+            XCTAssertFalse(YapKeyboardDrawer.isOffered(in: field), type)
+        }
+        XCTAssertFalse(YapKeyboardDrawer.isOffered(in: YapTextFieldTraits(isSecureTextEntry: true)))
+        for kind in [YapKeyboardKind.numberPad, .phonePad, .namePhonePad, .decimalPad, .asciiCapableNumberPad] {
+            XCTAssertFalse(YapKeyboardDrawer.isOffered(in: YapTextFieldTraits(keyboardKind: kind)), "\(kind)")
+        }
+        for kind in [YapKeyboardKind.default, .asciiCapable, .emailAddress, .url, .webSearch, .twitter] {
+            XCTAssertTrue(YapKeyboardDrawer.isOffered(in: YapTextFieldTraits(keyboardKind: kind)), "\(kind)")
+        }
+    }
+
+    private enum LockChange: CaseIterable {
+        /// Yap saved it, and this keyboard has not heard.
+        case savedOnly
+        /// This keyboard was told, and the file is still to be written.
+        case heardOnly
+        case both
+        /// On and off again: what was asked for before it stays dropped.
+        case onAndOff
+    }
+
+    /// The save waits behind other work, and Privacy Lock goes on before its turn comes. The
+    /// pasteboard is not read then, not even to be turned away by the store.
+    func testACopyThatWaitsIsNeverReadOnceTheLockIsOn() async throws {
+        for change in LockChange.allCases {
+            for drawer in [YapKeyboardDrawer.clipboard, .stickers] {
+                let gate = Gate()
+                let model = YapKeyboardDrawerModel(store: store, worker: { gate.add($0) })
+                model.show(drawer)
+                gate.open()
+                await turn()
+                let wasRead = Flag()
+                if drawer == .clipboard {
+                    model.saveCopied(types: []) { wasRead.set(); return "see you at noon" }
+                } else {
+                    model.addSticker(types: []) { wasRead.set(); return .text("see you at noon") }
+                }
+                XCTAssertEqual(gate.count, 1)
+                if change != .heardOnly { setLock(true) }
+                if change != .savedOnly { model.setPrivacyLocked(true) }
+                if change == .onAndOff {
+                    setLock(false)
+                    model.setPrivacyLocked(false)
+                }
+                gate.open()
+                await turn()
+                XCTAssertFalse(wasRead.isSet, "\(change) \(drawer)")
+                XCTAssertNil(model.open, "\(change) \(drawer)")
+                XCTAssertNil(model.note, "\(change) \(drawer)")
+                XCTAssertEqual(model.isPrivacyLocked, change != .onAndOff, "\(change) \(drawer)")
+                setLock(false)
+                XCTAssertTrue(YapClipboardHistoryStore(store: store).items().isEmpty, "\(change)")
+                XCTAssertTrue(YapCustomStickerStore(store: store).stickers().isEmpty, "\(change)")
+            }
+        }
+    }
+
+    /// iOS asks the user before it hands over what was copied, and the lock goes on meanwhile.
+    func testACopyThatWasBeingReadIsDroppedWhenTheLockGoesOn() async throws {
+        let store = try XCTUnwrap(store)
+        let lockNow: @Sendable () -> Void = {
+            var settings = YapSettings()
+            settings.privacyLockEnabled = true
+            store.saveSettings(settings)
+        }
+        for drawer in [YapKeyboardDrawer.clipboard, .stickers] {
+            let model = YapKeyboardDrawerModel(store: store)
+            model.show(drawer)
+            if drawer == .clipboard {
+                model.saveCopied(types: []) { lockNow(); return "see you at noon" }
+            } else {
+                model.addSticker(types: []) { lockNow(); return .text("see you at noon") }
+            }
+            await settle { model.isPrivacyLocked }
+            XCTAssertNil(model.open)
+            setLock(false)
+            XCTAssertTrue(YapClipboardHistoryStore(store: store).items().isEmpty)
+            XCTAssertTrue(YapCustomStickerStore(store: store).stickers().isEmpty)
+        }
+    }
+
+    /// Closing the drawer is not Privacy Lock: what the user asked to keep is kept.
+    func testACopyIsStillKeptWhenTheDrawerClosesFirst() async throws {
+        let gate = Gate()
+        let model = YapKeyboardDrawerModel(store: store, worker: { gate.add($0) })
+        model.show(.clipboard)
+        model.saveCopied(types: []) { "see you at noon" }
+        model.close()
+        gate.open()
+        await turn()
+        XCTAssertEqual(YapClipboardHistoryStore(store: store).items().map(\.text), ["see you at noon"])
+        XCTAssertTrue(model.clipboard.isEmpty)
+    }
+
     func testNothingIsRecordedUnderTheLock() async throws {
         let model = YapKeyboardDrawerModel(store: store)
         setLock(true)

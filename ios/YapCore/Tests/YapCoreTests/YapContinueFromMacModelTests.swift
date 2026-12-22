@@ -128,6 +128,113 @@ final class YapContinueFromMacModelTests: XCTestCase {
         await assertNoChip(model, "dismissed, and that is remembered")
     }
 
+    func testItGoesWhenTheCursorMovesToACodeOrCardField() async throws {
+        dictate(text)
+        let model = model()
+        await settle { model.chip != nil }
+        let chip = try XCTUnwrap(model.chip)
+        for type in ["one-time-code", "cc-number"] {
+            model.setField(YapTextFieldTraits(isCodeOrIdentifierField: YapTextFieldTraits.isIdentifierContentType(type)))
+            XCTAssertNil(model.chip, type)
+            XCTAssertNil(model.insert(chip), type)
+        }
+        model.setField(YapTextFieldTraits())
+        XCTAssertEqual(model.insert(try XCTUnwrap(model.chip)), text, "and was not used up there")
+    }
+
+    /// Two keyboards show the same chip, and nothing runs between the two taps: the first one
+    /// has saved its claim by the time it gives out the text.
+    func testOnlyOneOfTwoKeyboardsTypesIt() async throws {
+        dictate(text)
+        let (first, second) = (model(), model())
+        await settle { first.chip != nil && second.chip != nil }
+        let (one, two) = (try XCTUnwrap(first.chip), try XCTUnwrap(second.chip))
+        XCTAssertEqual(first.insert(one), text)
+        XCTAssertNil(second.insert(two))
+        XCTAssertNil(second.chip)
+        await assertNoChip(model(), "and no third one")
+    }
+
+    func testOneDismissedOnOneKeyboardIsNotTypedByAnother() async throws {
+        dictate(text)
+        let (first, second) = (model(), model())
+        await settle { first.chip != nil && second.chip != nil }
+        let (one, two) = (try XCTUnwrap(first.chip), try XCTUnwrap(second.chip))
+        first.dismiss(one)
+        XCTAssertNil(second.insert(two))
+        XCTAssertNil(second.chip)
+    }
+
+    func testADismissalThatCouldNotBeSavedIsSavedLater() async throws {
+        dictate(text)
+        let later = Later()
+        let model = YapContinueFromMacModel(store: store, worker: { later.jobs.append($0) })
+        model.setField(YapTextFieldTraits())
+        model.refresh()
+        later.run()
+        await settle { model.chip != nil }
+        let chip = try XCTUnwrap(model.chip)
+        let folder = YapMacHandoff.handledFile(in: store).folder.url
+        try? FileManager.default.removeItem(at: folder)
+        try Data().write(to: folder)
+        model.dismiss(chip)
+        XCTAssertNil(model.chip)
+        try FileManager.default.removeItem(at: folder)
+        later.run()
+        XCTAssertEqual(try YapMacHandoff.handledFile(in: store).load()?.ids, [chip.id])
+    }
+
+    /// Only used on the main thread.
+    private final class Later: @unchecked Sendable {
+        var jobs: [@Sendable () -> Void] = []
+        func run() {
+            defer { jobs = [] }
+            jobs.forEach { $0() }
+        }
+    }
+
+    func testOfManyClaimsAtOnceOneWins() throws {
+        let store = try XCTUnwrap(store)
+        for _ in 0..<10 {
+            let id = UUID()
+            let (lock, wins) = (NSLock(), Counter())
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                let claim = try? YapMacHandoff.claim(id, known: YapHandledMacDrafts(), in: store)
+                if claim == .won { lock.withLock { wins.count += 1 } }
+            }
+            XCTAssertEqual(wins.count, 1)
+        }
+        XCTAssertEqual(try YapMacHandoff.handledFile(in: store).load()?.ids.count, 10)
+    }
+
+    private final class Counter: @unchecked Sendable { var count = 0 }
+
+    /// What cannot be written down could be typed twice, so it is not typed. It is not lost
+    /// either: the chip stays.
+    func testWithoutAClaimNothingIsTyped() async throws {
+        dictate(text)
+        let model = model()
+        await settle { model.chip != nil }
+        let chip = try XCTUnwrap(model.chip)
+        let folder = YapMacHandoff.handledFile(in: store).folder.url
+        try? FileManager.default.removeItem(at: folder)
+        try Data().write(to: folder)
+        XCTAssertNil(model.insert(chip))
+        XCTAssertEqual(model.chip, chip)
+        try FileManager.default.removeItem(at: folder)
+        XCTAssertEqual(model.insert(chip), text)
+    }
+
+    func testAListThatMakesNoSenseIsBegunAnew() throws {
+        let file = YapMacHandoff.handledFile(in: store)
+        let (a, b) = (UUID(), UUID())
+        XCTAssertEqual(try YapMacHandoff.claim(a, known: YapHandledMacDrafts(), in: store), .won)
+        try Data("not a list".utf8).write(to: file.url)
+        XCTAssertEqual(try YapMacHandoff.claim(b, known: YapHandledMacDrafts(), in: store), .won)
+        XCTAssertEqual(try YapMacHandoff.claim(b, known: YapHandledMacDrafts(), in: store), .lost)
+        XCTAssertEqual(try file.load()?.ids, [b])
+    }
+
     func testHandledDraftsOfTwoProcessesAreBothKept() {
         let (a, b, c) = (UUID(), UUID(), UUID())
         var mine = YapHandledMacDrafts(), theirs = YapHandledMacDrafts()
