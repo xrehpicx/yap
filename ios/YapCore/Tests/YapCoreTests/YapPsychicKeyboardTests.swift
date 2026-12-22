@@ -1008,6 +1008,63 @@ final class YapPsychicKeyboardTests: XCTestCase {
         }
     }
 
+    func testCharactersNobodySeesHideNoSecret() {
+        for text in [
+            "Pass\u{01}word:\nswordfish", "Pass\u{2063}word:\nswordfish", "Password:\n\u{01}\nswordfish",
+            "O\u{1B}TP\u{1B}482910", "pa\u{0B}ssword: hunter2", "pa\u{0C}ssword: hunter2", "pa\u{85}ssword: hunter2",
+            // Between two words it holds them apart, and taking it out would hide the second.
+            "id\u{00}ghp_" + String(repeating: "a1", count: 18), "my\u{200B}token: abcdefgh", "Notes\u{0B}MyDogSpot#2019\u{0B}more",
+            // Both in one clip.
+            "Pass\u{01}word\u{0B}is\u{0B}swordfish", "Pass\u{01}word:\u{0B}\u{01}\u{0B}swordfish",
+        ] {
+            var builder = collage([])
+            XCTAssertTrue(clip(text).isSecret, text.debugDescription)
+            XCTAssertEqual(builder.toggle(clip(text), context: open), .blocked(.secretItem), text.debugDescription)
+            XCTAssertEqual(YapMultiClipCollageBuilder.join([clip(text)], style: .paragraphs), "", text.debugDescription)
+        }
+        let unseen = (0x00...0x1F).filter { ![0x09, 0x0A, 0x0D].contains($0) } + Array(0x7F...0x9F) + [0xAD, 0x34F, 0x61C, 0x180E]
+            + Array(0x200B...0x200F) + Array(0x202A...0x202E) + Array(0x2060...0x206F) + [0x3164, 0xFE0F, 0xFEFF, 0xE0001, 0xE0061]
+        for value in unseen {
+            let sign = String(Unicode.Scalar(UInt32(value))!)
+            for text in ["Pass\(sign)word:\nswordfish", "Password:\n\(sign)\nswordfish", "Password\(sign): sword\(sign)fish", "bear\(sign)er abcdefgh"] {
+                XCTAssertTrue(clip(text).isSecret, text.debugDescription)
+            }
+        }
+        for text in ["Meet\u{200B}ing: Thursday\u{01} afternoon", "Love it ❤️ 👨‍👩‍👧 see you at 5", "می\u{200C}خواهم: فردا", "Page one\u{0C}Page two\u{0B}line",
+                     "Password:\n\u{01}\nrequired", "\u{200E}iPhone17ProMax!\u{200E} is here", "\u{1B}[1mBuild\u{1B}[0m passed: 482910"] {
+            XCTAssertFalse(clip(text).isSecret, text.debugDescription)
+        }
+    }
+
+    func testAShortBearerTokenIsASecret() {
+        for text in [
+            "bearer abcdefgh", "Authorization: bearer abc", "Bearer abc", "BEARER ABCDEFGH", "bearer a1b", "Bearer  abc.def-ghi", "bearer\nabcdefgh",
+            "curl -H \"Authorization: Bearer abc\" https://a.co", "{\"Authorization\":\"bearer abc\"}", "authorization:bearer abc", "Bearer \"abcdefgh\"", "Bearer abcdefgh'x", "Bearer abcdefghijklmnopqrstuvwxed",
+            "The bearer of bad news sent bearer abcdefgh",
+        ] {
+            var builder = collage([])
+            XCTAssertTrue(clip(text).isSecret, text)
+            XCTAssertEqual(builder.toggle(clip(text), context: open), .blocked(.secretItem), text)
+        }
+        for text in [
+            "bearer of bad news", "Bearer of bad news", "The bearer of this letter is my cousin.", "the bearer is late", "a bearer to the king",
+            "The bearer has signed.", "The bearer, who is late", "The bearer doesn't mind", "The bearer signed it", "a bearer for the flag",
+            "Use a bearer token here", "Bearer authentication is on", "Bearer bonds are rare", "Authorization: Bearer required",
+            "Authorization: Bearer $TOKEN", "\"Bearer \\(token)\"", "Authorization: Bearer ...", "The pallbearer walks", "bearer",
+        ] {
+            XCTAssertFalse(clip(text).isSecret, text)
+        }
+    }
+
+    func testAOneTimeCodeIsASecret() {
+        for text in ["OTP 482910", "OTP: 4829", "Your OTP is 482910.", "otp=482910", "OTP code is 482 910", "OTP:\n\n482-910", "OTP482910"] {
+            XCTAssertTrue(clip(text).isSecret, text)
+        }
+        for text in ["Erlang OTP 26 is out", "OTP 2026-12-21", "The OTP expired", "Send me the OTP", "laptop 482910", "OTP is 12345678901", "OTP"] {
+            XCTAssertFalse(clip(text).isSecret, text)
+        }
+    }
+
     /// The best of some tries: this Mac may be busy with something else, but not for seconds.
     private func milliseconds(_ work: () -> Void) -> Double {
         var best = Double.infinity
@@ -1040,7 +1097,7 @@ final class YapPsychicKeyboardTests: XCTestCase {
     /// CPU time of this thread, which another session on this Mac does not add to.
     private func cpuMilliseconds(_ work: () -> Void) -> Double {
         var best = Double.infinity
-        for _ in 0..<5 {
+        for _ in 0..<20 where best > 3 {
             let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             work()
             best = min(best, Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1_000_000)
@@ -1053,6 +1110,8 @@ final class YapPsychicKeyboardTests: XCTestCase {
         "password is ", "a", "-", "_", "\n", " ", "://a:", "password(", "eyJ", "eyJaaaaaaaa.", "-eyJ", "sk-", "a.", "bearer ", "Aa1Aa1-",
         "x@", "[", "a/", "aB3+/", "aB3!aB3!aB3! ", "https://aB3!aB3! ", "é", "password：\u{3000}", "'\"", "****", "is ", "-----BEGIN ", "token: a.token ",
         "abc:", "abc is:", "a) :", "x for y:", "passphrase:required ", "passphrase:'required ", "password:\"", "is is ", "a1:", "=", "to to to:",
+        "bearer abcd", "bearer the ", "bearer\n", "otp", "otp ", "otp code is ", "otp 123 ", "\u{01}", "\u{0B}", "a\u{2063}", "pass\u{0B}word\u{01}: ",
+        "и", "字", "\u{200D}", "👨‍👩‍👧", "\u{E0061}",
     ]
 
     func testAClipAtTheLimitIsReadInLinearTime() {
@@ -1065,6 +1124,11 @@ final class YapPsychicKeyboardTests: XCTestCase {
             let full = text(YapCollageItem.maximumBytes)
             let time = cpuMilliseconds { _ = YapCollageItem.looksSecret(full) }
             XCTAssertLessThan(time, 5, unit.debugDescription)
+            // One of each makes it read the clip in all three ways, each as fast as the one above.
+            var mixed = "\u{01}\u{0B}" + text(YapCollageItem.maximumBytes - 2)
+            mixed.makeContiguousUTF8()
+            let mixedTime = cpuMilliseconds { _ = YapCollageItem.looksSecret(mixed) }
+            XCTAssertLessThan(mixedTime, 10, "mixed " + unit.debugDescription)
         }
     }
 

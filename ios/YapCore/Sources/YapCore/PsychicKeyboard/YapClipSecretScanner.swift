@@ -8,18 +8,22 @@ import Foundation
 // rules keep it that way. What is read forward or back from one place ends where the next
 // place begins. And only so many words get the closer look: a clip with more suspicious words
 // than that counts as secret, like one that is too long to read.
+//
+// It is a class over contiguous arrays, and compares bytes with numbers in the busiest places,
+// because a debug build is several times slower with a struct, an `Array` or `UInt8(ascii:)`.
 
-struct YapClipSecretScanner {
+final class YapClipSecretScanner {
     /// - Parameter text: no longer than `YapCollageItem.maximumBytes`. The caller checks.
     static func findsSecret(in text: String) -> Bool {
-        var scanner = YapClipSecretScanner(text)
-        return scanner.run()
+        readings(of: text).contains { YapClipSecretScanner($0).run() }
     }
 
     /// How many suspicious words may turn out harmless before the rest is not worth the time.
     static let maximumCloserLooks = 48
 
-    private let bytes: [UInt8]
+    private let bytes: ContiguousArray<UInt8>
+    private let count: Int
+    private let kinds = YapClipSecretScanner.kinds
     private var closerLooks = 0
     /// Labels are looked for back to here, so no part is read twice.
     private var afterLastSeparator = 0
@@ -28,8 +32,9 @@ struct YapClipSecretScanner {
     private var afterPasswordFor = -1
     private var passwordFor = Label.password
 
-    private init(_ text: String) {
-        bytes = Self.plain(text)
+    private init(_ bytes: ContiguousArray<UInt8>) {
+        self.bytes = bytes
+        count = bytes.count
     }
 
     // MARK: Bytes
@@ -40,7 +45,7 @@ struct YapClipSecretScanner {
     /// Letters, digits, "_" and "-".
     private static let inName = alphanumeric | dashOrLine
 
-    private static let kinds: [UInt8] = (0..<256).map { value in
+    private static let kinds = ContiguousArray((0..<256).map { value -> UInt8 in
         switch UInt8(value) {
         case UInt8(ascii: "a")...UInt8(ascii: "z"): return lower
         case UInt8(ascii: "A")...UInt8(ascii: "Z"): return upper
@@ -55,66 +60,104 @@ struct YapClipSecretScanner {
         case let byte where "!@#$%^&*+?~|<>{}[]".utf8.contains(byte): return symbol
         default: return 0
         }
+    })
+
+    /// Stand-ins for a character nobody can see, and for a line break that is not "\n" or "\r".
+    private static let hidden: UInt8 = 0x00, oddBreak: UInt8 = 0x0B
+
+    /// The ways to read the text: one for nearly every clip, and at most three. A character
+    /// nobody can see may split a label ("Pass·word:") or hold two words apart ("id·ghp_…"),
+    /// so a clip that has any is read without them and with a space for each.
+    private static func readings(of text: String) -> [ContiguousArray<UInt8>] {
+        let (plain, hasHidden, hasOddBreak) = plain(text)
+        guard hasHidden || hasOddBreak else { return [plain] }
+        var without = ContiguousArray<UInt8>(), apart = without, joined = without
+        without.reserveCapacity(plain.count)
+        apart.reserveCapacity(plain.count)
+        if hasOddBreak { joined.reserveCapacity(plain.count) }
+        for byte in plain {
+            if byte == hidden {
+                apart.append(0x20)
+            } else if byte == oddBreak {
+                without.append(0x20)
+                apart.append(0x0A)
+            } else {
+                without.append(byte)
+                apart.append(byte)
+                if hasOddBreak { joined.append(byte) }
+            }
+        }
+        return hasOddBreak ? [without, apart, joined] : [without, apart]
     }
 
+    /// Every byte that is not plain ASCII text: control characters other than a tab and the
+    /// usual line breaks, and the parts of longer characters.
+    private static let isOdd = ContiguousArray((0..<256).map { $0 < 0x20 ? ![0x09, 0x0A, 0x0D].contains($0) : $0 >= 0x7F })
+
     /// The text with every kind of space, quote and full-width sign as its plain one, and
-    /// without the characters nobody can see.
-    private static func plain(_ text: String) -> [UInt8] {
-        let raw = Array(text.utf8)
-        if raw.count == text.utf16.count { return raw }
-        var plain: [UInt8] = []
-        plain.reserveCapacity(raw.count)
+    /// with `hidden` and `oddBreak` for what those stand for.
+    private static func plain(_ text: String) -> (plain: ContiguousArray<UInt8>, hasHidden: Bool, hasOddBreak: Bool) {
+        let raw = ContiguousArray(text.utf8), isOdd = isOdd
         var index = 0
+        while index < raw.count, !isOdd[Int(raw[index])] { index += 1 }
+        if index == raw.count { return (raw, false, false) }
+        var plain = ContiguousArray(raw[..<index]), hasHidden = false, hasOddBreak = false
+        plain.reserveCapacity(raw.count)
+        func mark(_ stand: UInt8) {
+            plain.append(stand)
+            if stand == hidden { hasHidden = true } else { hasOddBreak = true }
+        }
         while index < raw.count {
             let byte = raw[index]
-            if byte < 0xC2 || byte > 0xEF {
-                plain.append(byte)
+            if byte < 0x80 {
+                if !isOdd[Int(byte)] { plain.append(byte) } else { mark(byte == 0x0B || byte == 0x0C ? oddBreak : hidden) }
                 index += 1
                 continue
             }
-            let second = index + 1 < raw.count ? raw[index + 1] : 0
-            if byte < 0xE0 {
-                switch (byte, second) {
-                case (0xC2, 0xA0): plain.append(0x20)
-                case (0xC2, 0x85): plain.append(0x0A)
-                case (0xC2, 0xAD): break
-                case (0xC2, 0xAB), (0xC2, 0xBB): plain.append(UInt8(ascii: "\""))
-                case (0xCA, 0xB9...0xBC): plain.append(UInt8(ascii: "'"))
-                default:
-                    plain.append(byte)
-                    plain.append(second)
-                }
-                index += 2
-                continue
-            }
-            let third = index + 2 < raw.count ? raw[index + 2] : 0
-            switch (byte, second, third) {
-            case (0xE2, 0x80, 0x80...0x8A), (0xE2, 0x80, 0xAF), (0xE2, 0x81, 0x9F), (0xE3, 0x80, 0x80), (0xE1, 0x9A, 0x80):
-                plain.append(0x20)
-            case (0xE2, 0x80, 0xA8), (0xE2, 0x80, 0xA9): plain.append(0x0A)
-            case (0xE2, 0x80, 0x8B...0x8F), (0xE2, 0x81, 0xA0), (0xEF, 0xBB, 0xBF): break
-            case (0xE2, 0x80, 0x98...0x9B), (0xE2, 0x80, 0xB2): plain.append(UInt8(ascii: "'"))
-            case (0xE2, 0x80, 0x9C...0x9F): plain.append(UInt8(ascii: "\""))
+            // A Swift string is always whole UTF-8.
+            let length = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+            let end = min(index + length, raw.count)
+            var value = UInt32(byte) & (0xFF >> UInt32(length + 1))
+            for next in (index + 1)..<end { value = value << 6 | UInt32(raw[next] & 0x3F) }
+            switch value {
+            case 0x85: mark(oddBreak)
+            case 0x80...0x9F, 0xAD: mark(hidden)
+            // The last one is the empty Braille cell.
+            case 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0x2800: plain.append(0x20)
+            case 0x2028, 0x2029: plain.append(0x0A)
+            case 0xAB, 0xBB, 0x201C...0x201F: plain.append(UInt8(ascii: "\""))
+            case 0x2B9...0x2BC, 0x2018...0x201B, 0x2032: plain.append(UInt8(ascii: "'"))
             // "••••••••" hides a password.
-            case (0xE2, 0x80, 0xA2), (0xE2, 0x97, 0x8F): plain.append(UInt8(ascii: "*"))
-            case (0xEF, 0xBC, 0x81...0xBF): plain.append(third - 0x60)
-            case (0xEF, 0xBD, 0x80...0x9E): plain.append(third - 0x20)
+            case 0x2022, 0x25CF: plain.append(UInt8(ascii: "*"))
+            case 0xFF01...0xFF5E: plain.append(UInt8(value - 0xFEE0))
             default:
-                plain.append(byte)
-                plain.append(second)
-                plain.append(third)
+                if isHidden(value) { mark(hidden) } else { plain.append(contentsOf: raw[index..<end]) }
             }
-            index += 3
+            index = end
         }
-        return plain
+        return (plain, hasHidden, hasOddBreak)
+    }
+
+    /// Whether nobody can see this character: joiners, direction marks, variation selectors.
+    private static func isHidden(_ value: UInt32) -> Bool {
+        switch value {
+        // Latin, Greek, Cyrillic, Hebrew, Chinese, Japanese and Korean letters. Asking
+        // Unicode about each of those would take most of the time.
+        case 0..<0x300, 0x370..<0x600, 0x3400..<0xD800: return false
+        default:
+            guard let properties = Unicode.Scalar(value)?.properties else { return false }
+            return properties.isDefaultIgnorableCodePoint || properties.generalCategory == .format
+        }
     }
 
     private func kind(_ index: Int) -> UInt8 {
-        index >= 0 && index < bytes.count ? Self.kinds[Int(bytes[index])] : Self.space
+        if index < 0 || index >= count { return 16 } // Self.space
+        return kinds[Int(bytes[index])]
     }
 
     private func isAt(_ index: Int, _ character: UInt8) -> Bool {
-        index >= 0 && index < bytes.count && bytes[index] == character
+        if index < 0 || index >= count { return false }
+        return bytes[index] == character
     }
 
     /// Whether these letters come right before `end`, in capitals or not.
@@ -134,21 +177,25 @@ struct YapClipSecretScanner {
     private func has(_ start: Int, _ word: StaticString) -> Bool {
         let count = word.utf8CodeUnitCount
         guard start >= 0, start + count <= bytes.count else { return false }
-        for offset in 0..<count where bytes[start + offset] != word.utf8Start[offset] { return false }
+        var offset = 0
+        while offset < count {
+            if bytes[start + offset] != word.utf8Start[offset] { return false }
+            offset += 1
+        }
         return true
     }
 
-    private func isLetter(_ index: Int) -> Bool { index >= 0 && kind(index) & (Self.lower | Self.upper) != 0 }
+    private func isLetter(_ index: Int) -> Bool { kind(index) & 3 != 0 } // Self.lower | Self.upper
 
     private func isQuote(_ index: Int) -> Bool {
-        guard index >= 0, index < bytes.count else { return false }
+        if index < 0 || index >= count { return false }
         let byte = bytes[index]
-        return byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") || byte == UInt8(ascii: "`")
+        return byte == 0x22 || byte == 0x27 || byte == 0x60
     }
 
     private func afterSpace(_ start: Int) -> Int {
         var index = start
-        while index < bytes.count, kind(index) & Self.space != 0 { index += 1 }
+        while index < count, kind(index) & Self.space != 0 { index += 1 }
         return index
     }
 
@@ -167,24 +214,28 @@ struct YapClipSecretScanner {
     private func string(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
 
     /// The end of the word that `start` is in.
-    private mutating func wordEnd(_ start: Int) -> Int {
+    private func wordEnd(_ start: Int) -> Int {
         if lastWord.contains(start) { return lastWord.upperBound }
         var end = start
-        while end < bytes.count, kind(end) & Self.space == 0 { end += 1 }
+        while end < count, kind(end) & Self.space == 0 { end += 1 }
         lastWord = start..<end
         return end
     }
 
     /// At least six characters, not bytes.
     private func isLongEnough(_ range: Range<Int>) -> Bool {
-        if range.count < 6 { return false }
-        return range.prefix(24).lazy.filter { bytes[$0] & 0xC0 != 0x80 }.prefix(6).count == 6
+        var index = range.lowerBound, count = 0
+        while index < range.upperBound, count < 6 {
+            if bytes[index] & 0xC0 != 0x80 { count += 1 }
+            index += 1
+        }
+        return count == 6
     }
 
     // MARK: The walk
 
-    private mutating func run() -> Bool {
-        let kinds = Self.kinds, count = bytes.count
+    private func run() -> Bool {
+        let bytes = bytes, kinds = kinds, count = count
         let space = Self.space, separator = Self.separator, inName = Self.inName
         let all = Self.alphanumeric | Self.symbol
         var word = 0, seen: UInt8 = 0, name = -1, index = 0
@@ -192,6 +243,7 @@ struct YapClipSecretScanner {
             let kind = index < count ? kinds[Int(bytes[index])] : space
             if kind & inName != 0 {
                 if name < 0 { name = index }
+                if bytes[index] | 0x20 == 0x70, ends(index + 1, "otp"), !isLetter(index - 3), isOneTimeCode(index + 1) { return true }
             } else if name >= 0 {
                 if index - name >= 10, isKnownSecret(name..<index) { return true }
                 name = -1
@@ -215,7 +267,7 @@ struct YapClipSecretScanner {
                 if kind & separator != 0 {
                     // The shortest label is "pwd".
                     if index - afterLastSeparator >= 3, isLabelled(index) { return true }
-                    if isLinkWithPassword(index) { return true }
+                    if index + 5 < count, bytes[index + 1] == 0x2F, isLinkWithPassword(index) { return true }
                     afterLastSeparator = index + 1
                 }
             }
@@ -224,14 +276,14 @@ struct YapClipSecretScanner {
         return false
     }
 
-    private mutating func notePassword(before word: Int, joint: Int) {
+    private func notePassword(before word: Int, joint: Int) {
         guard let label = label(word - 1), label == .password || label == .phrase else { return }
         afterPasswordFor = joint
         passwordFor = label
     }
 
     /// Whether there is time for one more word. If not, the clip counts as secret.
-    private mutating func isOutOfTime() -> Bool {
+    private func isOutOfTime() -> Bool {
         closerLooks += 1
         return closerLooks > Self.maximumCloserLooks
     }
@@ -254,7 +306,11 @@ struct YapClipSecretScanner {
 
         func goesOn(_ from: Int, _ count: Int, _ mask: UInt8, orLine: Bool = false) -> Bool {
             guard from + count <= end else { return false }
-            for index in from..<(from + count) where kind(index) & mask == 0 && !(orLine && bytes[index] == 0x5F) { return false }
+            var index = from
+            while index < from + count {
+                if kind(index) & mask == 0, !(orLine && bytes[index] == 0x5F) { return false }
+                index += 1
+            }
             return true
         }
         var hadWebToken = false
@@ -286,7 +342,7 @@ struct YapClipSecretScanner {
                 hadWebToken = true
                 guard isAt(end, 0x2E) else { continue }
                 var second = end + 1
-                while second < bytes.count, kind(second) & Self.inName != 0 { second += 1 }
+                while second < count, kind(second) & Self.inName != 0 { second += 1 }
                 if second - end > 8, isAt(second, 0x2E) { return true }
             default: continue
             }
@@ -297,40 +353,87 @@ struct YapClipSecretScanner {
     /// After "-----BEGIN": capitals and spaces up to "PRIVATE KEY".
     private func isPrivateKey(_ start: Int) -> Bool {
         var end = start
-        while end < bytes.count, bytes[end] == 0x20 || kind(end) & Self.upper != 0 { end += 1 }
-        return end - start >= 11 && (start...(end - 11)).contains { has($0, "PRIVATE KEY") }
+        while end < count, bytes[end] == 0x20 || kind(end) & Self.upper != 0 { end += 1 }
+        var key = start
+        while key + 11 <= end {
+            if bytes[key] == 0x50, has(key, "PRIVATE KEY") { return true }
+            key += 1
+        }
+        return false
     }
 
-    /// The word after "Bearer". A long run of plain letters is a token too; "bearer of
-    /// authentication-related news" has none.
+    /// The word after "Bearer". Any three characters are a token, unless they are a word that
+    /// follows it in a sentence: "the bearer has to sign", "bearer authentication".
     private func isBearerToken(_ start: Int) -> Bool {
-        let first = afterSpace(start)
-        var index = first, letters = 0, allowed = 0, hasDigit = false
-        while index < bytes.count {
-            let kind = kind(index), byte = bytes[index]
-            if kind & Self.space != 0 { break }
-            hasDigit = hasDigit || kind & Self.digit != 0
-            let isWord = kind & Self.alphanumeric != 0 || byte == 0x5F
-            if isWord, letters == index - first { letters += 1 }
-            if isWord || byte == 0x2D || byte == 0x2E || byte == 0x7E || byte == 0x2B || byte == 0x2F, allowed == index - first { allowed += 1 }
-            index += 1
+        var first = afterSpace(start)
+        if isQuote(first) { first += 1 }
+        var end = first
+        while end < count, kind(end) & Self.inName != 0 || isAt(end, 0x2E) || isAt(end, 0x2F) || isAt(end, 0x7E) || isAt(end, 0x2B) || isAt(end, 0x3D) { end += 1 }
+        // "The bearer doesn't"
+        if end - first <= 6, isAt(end, 0x27), isAt(end - 1, 0x6E), isAt(end + 1, 0x74), !isLetter(end + 2) { return false }
+        while end > first, bytes[end - 1] == 0x2E { end -= 1 }
+        guard end - first >= 3 else { return false }
+        if end - first > 24 || isOutOfTime() { return true }
+        let word = string(first..<end), small = word.lowercased()
+        if Self.afterBearer.contains(small) || Self.notValues.contains(small) { return false }
+        // "The bearer signed", "bearer-related"
+        let isPlainWord = word.allSatisfy { $0.isLowercase || $0 == "-" } && (word.count < 22 || word.contains("-"))
+        return !(isPlainWord && (word.hasSuffix("ed") || word.hasSuffix("ing"))) && word.contains { $0.isLetter || $0.isNumber }
+    }
+
+    private static let afterBearer: Set<String> = Set("""
+        the and for with from into onto upon who whom whose which that this these those there then than when where while
+        but not nor yet are was were has had have does did can could may might must shall should will would cannot its
+        his her their our your my any all each only also just here now about after before between under over without
+        within against during until unless because said says see use uses used gets got goes came
+        bearer token tokens auth authentication authorization authorisation scheme schemes header headers format type
+        prefix credential credentials string value key keys access
+        bond bonds share shares cheque cheques check checks stock note notes instrument instruments certificate
+        certificates security securities debenture debentures form party parties
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+
+    /// "OTP 482910", "OTP: 482-910", "OTP code is 4829".
+    private func isOneTimeCode(_ start: Int) -> Bool {
+        func afterMarks(_ start: Int) -> Int {
+            var index = start
+            // Spaces and any punctuation: ":", "=", "-", a quote, "**".
+            while index < count, kind(index) & Self.alphanumeric == 0 { index += 1 }
+            return index
         }
-        return letters >= 22 || allowed >= 16 && hasDigit
+        func digits(_ start: Int) -> Int {
+            var index = start
+            while kind(index) & Self.digit != 0, index - start < 9 { index += 1 }
+            return index - start
+        }
+        var code = afterMarks(start)
+        // "OTPs"
+        if code == start, isLetter(start) { return false }
+        if code > start, ends(code + 4, in: "code") { code = afterMarks(code + 4) }
+        if code > start, ends(code + 2, in: "is") { code = afterMarks(code + 2) }
+        var length = digits(code)
+        // "482 910"
+        if length == 3, isAt(code + 3, 0x20) || isAt(code + 3, 0x2D), digits(code + 4) == 3 { length = 7 }
+        // Not a date, a version or a longer name.
+        return (4...8).contains(length) && kind(code + length) & Self.inName == 0
+    }
+
+    /// Whether this word ends at `end`, which may lie past the text.
+    private func ends(_ end: Int, in word: StaticString) -> Bool {
+        end <= count && ends(end, word) && !isLetter(end)
     }
 
     /// "https://me:…@host"
     private func isLinkWithPassword(_ colon: Int) -> Bool {
         guard isAt(colon, 0x3A), isAt(colon + 1, 0x2F), isAt(colon + 2, 0x2F) else { return false }
-        func part(_ start: Int, stopsAtColon: Bool) -> Int {
-            var index = start
-            while index < bytes.count, kind(index) & Self.space == 0, bytes[index] != 0x2F, bytes[index] != 0x40,
-                  !(stopsAtColon && bytes[index] == 0x3A) { index += 1 }
-            return index
+        var end = colon + 3, password = -1
+        while end < count {
+            let byte = bytes[end]
+            if byte == 0x40 { return password > colon + 4 && end > password }
+            if byte == 0x2F || kinds[Int(byte)] & Self.space != 0 { return false }
+            if byte == 0x3A, password < 0 { password = end + 1 }
+            end += 1
         }
-        let user = part(colon + 3, stopsAtColon: true)
-        guard user > colon + 3, isAt(user, 0x3A) else { return false }
-        let password = part(user + 1, stopsAtColon: false)
-        return password > user + 1 && isAt(password, 0x40)
+        return false
     }
 
     // MARK: Labels
@@ -346,40 +449,41 @@ struct YapClipSecretScanner {
 
     /// The label that ends right before `end`.
     private func label(_ end: Int) -> Label? {
-        guard end > 1 else { return nil }
+        guard end > 2 else { return nil }
+        // As numbers: this is asked at every ":", and a debug build is slow to turn letters into them.
         func starts(_ count: Int) -> Bool { !isLetter(end - count - 1) }
         /// The place before a space, "_" or "-", if there is one.
         func skippingJoint(_ index: Int) -> Int {
             index > 0 && (bytes[index - 1] == 0x20 || kind(index - 1) & Self.dashOrLine != 0) ? index - 1 : index
         }
         switch bytes[end - 1] | 0x20 {
-        case UInt8(ascii: "d"):
+        case 0x64: // d
             if ends(end, "password") || ends(end, "passwd") || ends(end, "pwd") && starts(3) { return .password }
             if ends(end, "id") {
                 let before = skippingJoint(end - 2)
                 if ends(before, "session"), !isLetter(before - 8) { return .other }
             }
-        case UInt8(ascii: "e"):
+        case 0x65: // e
             if ends(end, "passcode") { return .password }
             if ends(end, "phrase") {
                 let before = skippingJoint(end - 6)
                 if ends(before, "pass") || ends(before, "seed") || ends(before, "recovery") || ends(before, "secret") { return .phrase }
             }
             if ends(end, "cookie"), starts(6) { return .other }
-        case UInt8(ascii: "y"):
+        case 0x79: // y
             guard ends(end, "key") else { return nil }
             let before = skippingJoint(end - 3)
             if ends(before, "api") || ends(before, "access") || ends(before, "secret") || ends(before, "private")
                 || ends(before, "signing") || ends(before, "encryption") { return .key }
             if ends(before, "session"), !isLetter(before - 8) { return .other }
-        case UInt8(ascii: "n"):
+        case 0x6E: // n
             if ends(end, "token") {
                 if starts(5) { return .key }
                 if ends(end - 5, "access") || ends(end - 5, "auth") || ends(end - 5, "api") || ends(end - 5, "refresh")
                     || ends(end - 5, "bearer") || ends(end - 5, "session") || ends(end - 5, "id") { return .key }
             }
             if ends(end, "authorization"), starts(13) { return .other }
-        case UInt8(ascii: "t"):
+        case 0x74: // t
             guard ends(end, "secret") else { return nil }
             if ends(skippingJoint(end - 6), "client") { return .key }
             if starts(6) { return .other }
@@ -417,18 +521,18 @@ struct YapClipSecretScanner {
 
     /// Whether a label and its value meet at this ":" or "=". Any six characters are a value:
     /// many passwords are plain words. It may come any number of empty lines later.
-    private mutating func isLabelled(_ position: Int) -> Bool {
+    private func isLabelled(_ position: Int) -> Bool {
         guard let label = label(beforeSeparator: position) else { return false }
         var start = position + 1
         // ":=" and "=>"
         if isAt(position, 0x3A) && isAt(start, 0x3D) || isAt(start, 0x3E) { start += 1 }
         var quote: UInt8?
         // What Markdown, a list or a string puts in front of it.
-        marks: while start < bytes.count {
+        marks: while start < count {
             let byte = bytes[start]
             if kind(start) & Self.space != 0 || byte == 0x3E {
                 start += 1
-            } else if byte == 0x2D || byte == 0x2B, start + 1 < bytes.count, kind(start + 1) & Self.space != 0 {
+            } else if byte == 0x2D || byte == 0x2B, start + 1 < count, kind(start + 1) & Self.space != 0 {
                 start += 1
             } else if byte == 0x2A || byte == 0x5F {
                 let marks = start
@@ -449,16 +553,16 @@ struct YapClipSecretScanner {
                 break marks
             }
         }
-        guard start < bytes.count else { return false }
+        guard start < count else { return false }
         if let next = afterScheme(start) { start = next }
-        guard start < bytes.count, !",=}])".utf8.contains(bytes[start]) else { return false }
+        guard start < count, !",=}])".utf8.contains(bytes[start]) else { return false }
 
         let value = start..<wordEnd(start)
         if label == .phrase || label == .password && quote != nil {
             // Words with spaces between them.
             var end = start
-            while end < bytes.count, end - start < 256, kind(end) & Self.newline == 0, quote == nil || bytes[end] != quote { end += 1 }
-            if quote == nil || end < bytes.count && bytes[end] == quote, isLongEnough(start..<end) {
+            while end < count, end - start < 256, kind(end) & Self.newline == 0, quote == nil || bytes[end] != quote { end += 1 }
+            if quote == nil || end < count && bytes[end] == quote, isLongEnough(start..<end) {
                 if isOutOfTime() || givesAway(value) { return true }
             }
         }
@@ -474,10 +578,10 @@ struct YapClipSecretScanner {
     /// Past the "Bearer" of "Authorization: Bearer …", or the "now" of "Password: now …".
     private func afterScheme(_ start: Int) -> Int? {
         var end = start
-        while end < bytes.count, end - start < 8, isLetter(end) { end += 1 }
+        while end < count, end - start < 8, isLetter(end) { end += 1 }
         guard end > start + 2, kind(end) & Self.space != 0 else { return nil }
         let next = afterSpace(end)
-        guard next < bytes.count else { return nil }
+        guard next < count else { return nil }
         switch string(start..<end).lowercased() {
         case "bearer", "basic", "digest", "token", "now": return next
         case "set", "changed": return ends(next + 2, "to") && kind(next + 2) & Self.space != 0 ? afterSpace(next + 2) : nil
@@ -487,22 +591,16 @@ struct YapClipSecretScanner {
 
     /// "The password is …". A sentence goes on like that too, so the word has to look like a
     /// password or be the last one, and not describe it.
-    private mutating func isStated(_ word: Range<Int>) -> Bool {
+    private func isStated(_ word: Range<Int>) -> Bool {
         var end = word.lowerBound
         while end > 0, kind(end - 1) & Self.space != 0 { end -= 1 }
         guard let label = label(end), label != .other else { return false }
         var start = afterSpace(word.upperBound)
-        for filler in ["now", "still", "currently", "set to", "changed to"] as [StaticString] {
-            let after = start + filler.utf8CodeUnitCount
-            if after < bytes.count, ends(after, filler), kind(after) & Self.space != 0 {
-                start = afterSpace(after)
-                break
-            }
-        }
+        start = afterFiller(start)
         if isQuote(start) { start += 1 }
         end = start
-        while end < bytes.count, kind(end) & Self.space == 0, !isQuote(end), bytes[end] != 0x2C { end += 1 }
-        guard isLongEnough(start..<end) else { return false }
+        while end < count, kind(end) & Self.space == 0, !isQuote(end), bytes[end] != 0x2C { end += 1 }
+        guard end - start >= 6, isLongEnough(start..<end) else { return false }
         if end - start > 200 || isOutOfTime() { return true }
         guard givesAway(start..<end) else { return false }
 
@@ -517,9 +615,24 @@ struct YapClipSecretScanner {
         return !describes && (!goesOn || ".!?;".utf8.contains(bytes[end - 1]))
     }
 
+    /// Past the "now" of "the password is now …".
+    private func afterFiller(_ start: Int) -> Int {
+        // All of them start with an "n", an "s" or a "c", in capitals or not.
+        guard start < count else { return start }
+        let first = bytes[start] | 0x20
+        guard first == 0x6E || first == 0x73 || first == 0x63 else { return start }
+        for filler in Self.fillers {
+            let after = start + filler.utf8CodeUnitCount
+            if after < count, ends(after, filler), kind(after) & Self.space != 0 { return afterSpace(after) }
+        }
+        return start
+    }
+
+    private static let fillers: ContiguousArray<StaticString> = ["now", "still", "currently", "set to", "changed to"]
+
     /// Not "Password: required" or "Password: -----".
     private func givesAway(_ value: Range<Int>) -> Bool {
-        if value.allSatisfy({ "*._-?".utf8.contains(bytes[$0]) }) { return false }
+        if value.allSatisfy({ "*._-?".utf8.contains(self.bytes[$0]) }) { return false }
         guard value.count <= 40 else { return true }
         return !Self.notValues.contains(string(value).trimmingCharacters(in: Self.wrapping).lowercased())
     }
@@ -560,7 +673,7 @@ struct YapClipSecretScanner {
     /// Alone on its line, any word of 12 to 128 characters that mixes capitals, small
     /// letters, digits and symbols counts. Among other words it has to look random too:
     /// "#LaunchDay2026" and "items[0].userName" mix them as well.
-    private mutating func isGenerated(_ range: Range<Int>) -> Bool {
+    private func isGenerated(_ range: Range<Int>) -> Bool {
         // Past that it is data, and looking for links in it would be slow.
         guard range.count <= 2_048 else { return false }
         if isOutOfTime() { return true }
@@ -583,7 +696,7 @@ struct YapClipSecretScanner {
             guard kind(start - 1) & Self.space != 0 else { return false }
             start -= 1
         }
-        while end < bytes.count, kind(end) & Self.newline == 0 {
+        while end < count, kind(end) & Self.newline == 0 {
             guard kind(end) & Self.space != 0 else { return false }
             end += 1
         }
