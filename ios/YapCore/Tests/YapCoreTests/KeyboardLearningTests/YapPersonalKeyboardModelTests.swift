@@ -315,8 +315,9 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         let saved = try Data(contentsOf: url)
         teach("more secrets", to: keyboard)
 
-        for damaged in ["corrupted", "", "-1", "1x", "1\n", "+1", String(repeating: "0", count: 32) + "x",
-                        String(UInt64.max), "99999999999999999999999"] {
+        let valid = UUID().uuidString
+        for damaged in ["corrupted", "", "1", "1:\(valid)", valid + "\n", " " + valid, valid + valid, String(valid.dropLast()),
+                        "{\(valid)}", "abcdef01" + valid.dropFirst(8), "00000000-0000-0000-0000-000000000000"] {
             try Data(damaged.utf8).write(to: stampURL)
             let other = makeModel(stored: true)
             XCTAssertEqual(other.counts.unigrams, 0, "loaded with the stamp \(damaged)")
@@ -342,7 +343,7 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         teach("more secrets", to: keyboard)
 
         try Data("corrupted".utf8).write(to: stampURL)
-        // This one never saw the three resets, so its own count is behind the keyboard's.
+        // This one never saw the three resets.
         let fresh = makeModel(stored: true)
         XCTAssertTrue(fresh.resetAllLearnedData())
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -352,9 +353,63 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         teach("after", to: keyboard)
         XCTAssertTrue(try keyboard.flush())
         XCTAssertEqual(makeModel(stored: true).counts.unigrams, 1)
-        XCTAssertTrue(app.resetAllLearnedData(), "and the next reset counts on from there")
+        XCTAssertTrue(app.resetAllLearnedData(), "and so does the next reset")
         XCTAssertFalse(try keyboard.flush())
         XCTAssertEqual(makeModel(stored: true).counts.unigrams, 0)
+    }
+
+    /// The clock stands still throughout, so nothing here can rest on one reset being later
+    /// than another.
+    func testAResetOverADamagedStampAtTheSameInstantIsNeverUndone() throws {
+        let keyboard = makeModel(stored: true)
+        // Each round, the keyboard already holds a stamp made at this same instant.
+        for round in 0..<5 {
+            teach("secret words", to: keyboard, times: 2)
+            XCTAssertTrue(try keyboard.flush())
+            teach("more secrets", to: keyboard)
+            try Data("corrupted".utf8).write(to: stampURL)
+            // A new instance, which knows nothing of the resets before it.
+            XCTAssertTrue(makeModel(stored: true).resetAllLearnedData())
+
+            if round.isMultiple(of: 2) { keyboard.refresh() }
+            XCTAssertFalse(try keyboard.flush(), "round \(round)")
+            assertEmpty(keyboard, "the keyboard in round \(round)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            assertEmpty(makeModel(stored: true), "read again in round \(round)")
+        }
+        teach("after", to: keyboard)
+        XCTAssertTrue(try keyboard.flush())
+        let app = makeModel(stored: true)
+        XCTAssertEqual(app.frequentWords(limit: 9), keyboard.frequentWords(limit: 9))
+        XCTAssertEqual(app.counts.unigrams, 1)
+    }
+
+    func testEveryResetLeavesADifferentStamp() throws {
+        let models = [makeModel(stored: true), makeModel(stored: true)]
+        var stamps: Set<String> = []
+        for number in 0..<20 {
+            XCTAssertTrue(models[number % 2].resetAllLearnedData())
+            let stamp = try String(contentsOf: stampURL, encoding: .utf8)
+            XCTAssertNotNil(UUID(uuidString: stamp))
+            stamps.insert(stamp)
+        }
+        XCTAssertEqual(stamps.count, 20)
+    }
+
+    func testModelsThatShareAStampAddToEachOther() throws {
+        XCTAssertTrue(makeModel(stored: true).resetAllLearnedData())
+        let app = makeModel(stored: true)
+        let keyboard = makeModel(stored: true)
+        teach("alpha", to: app)
+        teach("bravo", to: keyboard)
+        XCTAssertTrue(try app.flush())
+        XCTAssertTrue(try keyboard.flush())
+        app.refresh()
+        for model in [app, keyboard, makeModel(stored: true)] {
+            XCTAssertEqual(model.counts.unigrams, 2)
+            XCTAssertEqual(model.weight(of: "alpha"), 1, accuracy: 0.01)
+            XCTAssertEqual(model.weight(of: "bravo"), 1, accuracy: 0.01)
+        }
     }
 
     func testAResetThatCannotDeleteTheFileSaysSoAndTheFileCountsForNothing() throws {
@@ -423,7 +478,7 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         let good = try Data(contentsOf: url)
         var damaged: [Data] = [Data(), Data("not a model".utf8), good + [0]]
         for length in stride(from: 0, to: good.count, by: 7) { damaged.append(good.prefix(length)) }
-        for offset in stride(from: 0, to: good.count, by: 5) where !(6..<14).contains(offset) {
+        for offset in stride(from: 0, to: good.count, by: 5) {
             var copy = good
             copy[offset] ^= 0x5A
             damaged.append(copy)

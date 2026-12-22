@@ -515,6 +515,10 @@ struct YapByteWriter {
         write(value.bitPattern)
     }
 
+    mutating func write(_ value: UUID) {
+        withUnsafeBytes(of: value.uuid) { data.append(contentsOf: $0) }
+    }
+
     mutating func write(_ text: String) {
         let bytes = Array(text.utf8.prefix(Int(UInt16.max)))
         write(UInt16(bytes.count))
@@ -553,6 +557,11 @@ struct YapByteReader {
 
     mutating func readFloat() -> Float? {
         read(UInt32.self).map(Float.init(bitPattern:))
+    }
+
+    mutating func readUUID() -> UUID? {
+        guard let slice = take(MemoryLayout<uuid_t>.size) else { return nil }
+        return slice.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
     mutating func readString() -> String? {

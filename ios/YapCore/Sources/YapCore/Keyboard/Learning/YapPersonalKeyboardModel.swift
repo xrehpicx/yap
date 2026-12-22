@@ -121,7 +121,9 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     private var resets = 0
 
     // Guarded by `diskLock`.
-    private var resetStamp: UInt64 = 0
+    /// The reset that `state` comes after. Each reset has an identifier of its own, and they
+    /// are only ever compared for equality: there is no order, count or clock to get wrong.
+    private var resetStamp = YapPersonalKeyboardModel.neverReset
     /// A reset whose stamp could not be written. Until it is, the file is neither read nor
     /// written here: what was to be forgotten may still be in it.
     private var resetIsPending = false
@@ -587,7 +589,10 @@ extension YapPersonalKeyboardModel {
     }
 
     private static let magic: UInt32 = 0x4B_50_59_31
-    private static let formatVersion: UInt16 = 1
+    private static let formatVersion: UInt16 = 2
+    private static let headerBytes = 30
+    /// Stands for "there has been no reset". No reset is given this one.
+    private static let neverReset = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     /// No file this type writes comes near this. A larger one is not read.
     static let maximumFileBytes = 4_000_000
 
@@ -694,13 +699,10 @@ extension YapPersonalKeyboardModel {
     /// Writes the stamp, and only then deletes the file. Call with `diskLock` held.
     private func resetDisk() throws {
         guard let storageURL, let stampURL else { return }
-        // A stamp that cannot be read may be higher than ours: one below it would be ignored.
-        // A damaged one is replaced, or no reset could ever succeed again. What it said is
-        // lost, so the time in milliseconds stands in: far above any count of resets.
-        let last = try storedStamp() ?? UInt64(max(0, now().timeIntervalSince1970 * 1000))
-        let stamp = max(resetStamp, last) + 1
+        // A new one each time, whatever is there now: a damaged stamp is simply replaced.
+        let stamp = UUID()
         try prepareFolder(of: storageURL)
-        try Data(String(stamp).utf8).write(
+        try Data(stamp.uuidString.utf8).write(
             to: stampURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
         // From here the old file counts for nothing, even if it cannot be deleted.
@@ -719,14 +721,11 @@ extension YapPersonalKeyboardModel {
         guard let storageURL else { return }
         if resetIsPending { try resetDisk() }
         let stamp = try readStamp()
-        if stamp > resetStamp {
+        if stamp != resetStamp {
             resetStamp = stamp
             lock.lock()
-            // The first look at the disk finds an old stamp, not a new reset.
-            if knownFile != nil || hasUnsavedChanges {
-                state = State(limits: limits)
-                resets += 1
-            }
+            state = State(limits: limits)
+            resets += 1
             hasUnsavedChanges = false
             lock.unlock()
             knownFile = nil
@@ -735,8 +734,8 @@ extension YapPersonalKeyboardModel {
         guard (identity.size ?? 0) <= Self.maximumFileBytes else { return }
         guard let data = try? Data(contentsOf: storageURL) else { throw StorageError.unreadable }
         knownFile = identity
-        // A damaged file, or one from before a reset, is written over by the next save.
-        guard let (loaded, stampThen) = Self.decode(data, limits: limits), stampThen >= resetStamp else { return }
+        // A damaged file, or one from the other side of a reset, is written over by the next save.
+        guard let (loaded, stampThen) = Self.decode(data, limits: limits), stampThen == resetStamp else { return }
         let today = YapRecencyDecay.day(of: now())
         lock.lock()
         defer { lock.unlock() }
@@ -747,27 +746,22 @@ extension YapPersonalKeyboardModel {
         }
     }
 
-    /// Zero if there has been no reset. Throws if there is a stamp and it cannot be read or
-    /// is damaged: taking that for "no reset" would let old data be loaded and written back.
-    private func readStamp() throws -> UInt64 {
-        guard let stamp = try storedStamp() else { throw StorageError.unreadable }
-        return stamp
-    }
-
-    /// `nil` if the stamp is damaged, which is anything `resetDisk` would not have written.
-    private func storedStamp() throws -> UInt64? {
-        guard let stampURL else { return 0 }
+    /// `neverReset` if there is no stamp. Throws if there is one and it cannot be read, or is
+    /// not exactly what `resetDisk` writes: taking that for "no reset" would let old data be
+    /// loaded and written back.
+    private func readStamp() throws -> UUID {
+        guard let stampURL else { return Self.neverReset }
         let data: Data
         do {
             data = try Data(contentsOf: stampURL)
         } catch CocoaError.fileReadNoSuchFile {
-            return 0
+            return Self.neverReset
         } catch {
             throw StorageError.unreadable
         }
-        guard let stamp = UInt64(String(decoding: data, as: UTF8.self)), stamp < .max,
-              Data(String(stamp).utf8) == data
-        else { return nil }
+        guard let stamp = UUID(uuidString: String(decoding: data, as: UTF8.self)),
+              Data(stamp.uuidString.utf8) == data, stamp != Self.neverReset
+        else { throw StorageError.unreadable }
         return stamp
     }
 
@@ -834,7 +828,7 @@ extension YapPersonalKeyboardModel {
     // MARK: Format
 
     /// A header with a checksum, then the tables. The same state always gives the same bytes.
-    static func encode(_ state: State, resetStamp: UInt64) -> Data {
+    static func encode(_ state: State, resetStamp: UUID) -> Data {
         var body = YapByteWriter()
         body.write(list: state.words.bytes)
         body.write(list: state.words.lengths)
@@ -865,11 +859,11 @@ extension YapPersonalKeyboardModel {
     }
 
     /// `nil` for anything `encode` did not write, whole and unaltered.
-    static func decode(_ data: Data, limits: Limits) -> (state: State, resetStamp: UInt64)? {
+    static func decode(_ data: Data, limits: Limits) -> (state: State, resetStamp: UUID)? {
         var reader = YapByteReader(data)
         guard reader.read(UInt32.self) == magic, reader.read(UInt16.self) == formatVersion,
-              let stamp = reader.read(UInt64.self), let sum = reader.read(UInt64.self),
-              checksum(data.dropFirst(22)) == sum
+              let stamp = reader.readUUID(), let sum = reader.read(UInt64.self),
+              checksum(data.dropFirst(headerBytes)) == sum
         else { return nil }
 
         var state = State(limits: limits)
