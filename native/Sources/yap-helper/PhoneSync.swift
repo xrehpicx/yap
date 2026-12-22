@@ -610,6 +610,28 @@ enum PhoneSyncFiles {
         }
         return true
     }
+
+    /// `url` could not be read, or is not a file of its own. Not the same as there being none.
+    struct Unreadable: Error {}
+
+    /// What `writePrivate` wrote, or nil when there is no such file. Never through a symlink, and
+    /// never from anything but a regular file. One that others may read is made private first.
+    static func readPrivate(_ url: URL, maxBytes: Int) throws -> Data? {
+        // Without waiting: opening a named pipe would, for whoever holds its other end.
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw Unreadable()
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes,
+              info.st_mode & 0o077 == 0 || fchmod(descriptor, 0o600) == 0,
+              let data = try? handle.read(upToCount: maxBytes + 1) ?? Data(), data.count <= maxBytes
+        else { throw Unreadable() }
+        return data
+    }
 }
 
 // MARK: - iPhone diagnostic log
@@ -825,42 +847,68 @@ final class PhoneSyncPairing: @unchecked Sendable {
 struct PhoneSyncDevice: Codable, Equatable, Identifiable, Sendable {
     var deviceId: String
     var deviceName: String
-    /// SHA-256 of the bearer token. The token itself is only ever held by the iPhone.
+    /// SHA-256 of the bearer token. The token itself is only ever held by the iPhone. What
+    /// iPhone Sync is sealed with comes from this, so it is as secret as the token: never logged.
     var tokenHash: String
     var pairedAt: Double
     var lastSyncedAt: Double?
+    /// The version of sealed sync this iPhone has used. From then on its token alone, sent in
+    /// the clear, gets nobody in. Nil for one that never has: Build 12 and before.
+    var e2eeVersion: Int?
 
     var id: String { deviceId }
 }
 
 /// Paired iPhones in `phone-sync-devices.json` (mode 0600).
+///
+/// A change counts once it is on disk, and not before: what this Mac holds an iPhone to must be
+/// the same after it is restarted. A file that is there and cannot be read is an error, never an
+/// empty list, and is not written over.
 final class PhoneSyncDeviceStore: @unchecked Sendable {
     private struct File: Codable {
         var version = 1
         var devices: [PhoneSyncDevice] = []
     }
 
+    enum Failure: Error, Equatable {
+        case unreadable
+        case notSaved
+    }
+
+    private static let maxFileBytes = 1024 * 1024
+
     private let url: URL
     private let lock = NSLock()
     private var loaded: [PhoneSyncDevice]?
+    /// Token hashes of iPhones that sealed a request while that could not be written down. Their
+    /// tokens are not taken in the clear either.
+    private var sealedUnsaved: Set<String> = []
 
     init(url: URL = Paths.support.appendingPathComponent("phone-sync-devices.json")) {
         self.url = url
     }
 
+    /// Empty when they cannot be read. See `isReadable`.
     var devices: [PhoneSyncDevice] {
         lock.lock()
         defer { lock.unlock() }
-        return loadLocked()
+        return (try? loadLocked()) ?? []
+    }
+
+    /// False while the file cannot be read. Nobody can be told that they are not paired then.
+    var isReadable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (try? loadLocked()) != nil
     }
 
     /// Pairs a device and returns its new token. Pairing the same device again replaces its old
-    /// token.
-    func pair(deviceId: String, deviceName: String, now: Date = Date()) -> String {
+    /// token. Throws when that could not be saved, and then nothing has changed.
+    func pair(deviceId: String, deviceName: String, now: Date = Date()) throws -> String {
         let token = PhoneSyncCrypto.makeToken()
         lock.lock()
         defer { lock.unlock() }
-        var all = loadLocked().filter { !PhoneSyncText.sameID($0.deviceId, deviceId) }
+        var all = try loadLocked().filter { !PhoneSyncText.sameID($0.deviceId, deviceId) }
         all.append(PhoneSyncDevice(
             deviceId: deviceId, deviceName: deviceName, tokenHash: PhoneSyncCrypto.sha256Hex(token),
             pairedAt: now.timeIntervalSince1970, lastSyncedAt: nil))
@@ -870,7 +918,7 @@ final class PhoneSyncDeviceStore: @unchecked Sendable {
             all.removeFirst(all.count - PhoneSyncProtocol.maxDevices)
         }
         all.sort { $0.pairedAt < $1.pairedAt }
-        saveLocked(all)
+        try saveLocked(all)
         return token
     }
 
@@ -880,49 +928,84 @@ final class PhoneSyncDeviceStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         var match: PhoneSyncDevice?
-        for device in loadLocked() where PhoneSyncCrypto.constantTimeEquals(device.tokenHash, candidate) {
+        for device in (try? loadLocked()) ?? [] where PhoneSyncCrypto.constantTimeEquals(device.tokenHash, candidate) {
             match = device
         }
+        if let hash = match?.tokenHash, sealedUnsaved.contains(hash) { match?.e2eeVersion = Int(PhoneSyncE2EE.version) }
         return match
     }
 
+    /// Whether it was paired and no longer is. False too when that could not be saved: it is
+    /// still paired then, and still listed.
     @discardableResult
     func unpair(deviceId: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let all = loadLocked()
+        guard let all = try? loadLocked() else { return false }
         let kept = all.filter { !PhoneSyncText.sameID($0.deviceId, deviceId) }
         guard kept.count != all.count else { return false }
-        saveLocked(kept)
-        return true
+        return (try? saveLocked(kept)) != nil
     }
 
     func markSynced(deviceId: String, deviceName: String?, at date: Date) {
         lock.lock()
         defer { lock.unlock() }
-        var all = loadLocked()
-        guard let index = all.firstIndex(where: { PhoneSyncText.sameID($0.deviceId, deviceId) }) else { return }
+        guard var all = try? loadLocked(),
+              let index = all.firstIndex(where: { PhoneSyncText.sameID($0.deviceId, deviceId) })
+        else { return }
         all[index].lastSyncedAt = date.timeIntervalSince1970
         if let deviceName, !deviceName.isEmpty { all[index].deviceName = deviceName }
-        saveLocked(all)
+        // Only what Settings shows. Not saving it is logged, and undoes nothing.
+        try? saveLocked(all)
     }
 
-    private func loadLocked() -> [PhoneSyncDevice] {
+    /// This iPhone seals what it sends now. There is no way back but pairing again. Returns false
+    /// when the pairing `device` was read from is gone. Throws when it could not be saved: the
+    /// request it came with must not be answered as if it had been.
+    func markEncrypted(_ device: PhoneSyncDevice) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var all = try loadLocked()
+        guard let index = all.firstIndex(where: { $0.tokenHash == device.tokenHash }) else { return false }
+        guard all[index].e2eeVersion == nil else { return true }
+        all[index].e2eeVersion = Int(PhoneSyncE2EE.version)
+        sealedUnsaved.insert(device.tokenHash)
+        try saveLocked(all)
+        sealedUnsaved.remove(device.tokenHash)
+        Log.info("phone sync: a paired iPhone now seals what it sends")
+        return true
+    }
+
+    private func loadLocked() throws -> [PhoneSyncDevice] {
         if let loaded { return loaded }
-        let file = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(File.self, from: $0) }
-        let devices = file?.devices ?? []
+        let data: Data?
+        do {
+            data = try PhoneSyncFiles.readPrivate(url, maxBytes: Self.maxFileBytes)
+        } catch {
+            Log.info("phone sync: could not read paired devices")
+            throw Failure.unreadable
+        }
+        var devices: [PhoneSyncDevice] = []
+        if let data {
+            if let file = try? JSONDecoder().decode(File.self, from: data) {
+                devices = file.devices
+            } else {
+                // Nobody is let in by it, and pairing again writes a new one.
+                Log.info("phone sync: the paired devices file is damaged")
+            }
+        }
         loaded = devices
         return devices
     }
 
-    private func saveLocked(_ devices: [PhoneSyncDevice]) {
-        loaded = devices
+    private func saveLocked(_ devices: [PhoneSyncDevice]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(File(devices: devices)) else { return }
-        if !PhoneSyncFiles.writePrivate(data, to: url) {
+        guard let data = try? encoder.encode(File(devices: devices)), PhoneSyncFiles.writePrivate(data, to: url) else {
             Log.info("phone sync: could not save paired devices")
+            throw Failure.notSaved
         }
+        loaded = devices
     }
 }
 
@@ -1604,6 +1687,9 @@ struct PhoneSyncHTTPRequest: Equatable, Sendable {
     var body = Data()
     /// What followed `?` in the request target, as it was sent. Nil when there was none.
     var query: String?
+    /// The paired iPhone whose key opened this request. Set by `respondSealed` once it has, and
+    /// by nothing that reads a socket.
+    var openedFor: PhoneSyncDevice?
 }
 
 struct PhoneSyncHTTPResponse: Equatable, Sendable {
@@ -1891,6 +1977,7 @@ struct PhoneSyncHTTPAccumulator {
             // whoever `bodyLimit` knows as a paired iPhone, and 2 MB for everything else.
             let limit = admitted
                 ? PhoneSyncMedia.bodyLimit(forPath: path, method: method, authorized: true)
+                    + PhoneSyncEngine.sealedAllowance(for: request)
                 : bodyLimit?(request) ?? PhoneSyncProtocol.maxBodyBytes
             // Only a caller `refusal` let through gets this far, so only it is told about size.
             guard length <= limit else { return .tooLarge(request, limit: limit) }
@@ -1951,6 +2038,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// A paired iPhone's resource samples were just kept, so Settings → Resources can
         /// show them.
         var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
+        /// Take nothing in the clear from any paired iPhone, not even one that has never sealed
+        /// anything. Off, since Build 12 cannot.
+        var requireEncryption = false
     }
 
     let pairing: PhoneSyncPairing
@@ -1975,6 +2065,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let computeJobs = PhoneSyncComputeJobs()
     /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
     let streams: PhoneSyncStreamStore
+    /// Which sealed requests have been taken already. See `PhoneSyncE2EEEngine.swift`.
+    let sealedWindow = PhoneSyncE2EE.ReplayWindow()
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
     init(
@@ -2001,6 +2093,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         // Yap on iPhone never sends `Origin`; a web page does. That keeps a page open in some
         // browser on this network from guessing codes or probing the server.
         guard request.headers["origin"] == nil else { return .error(403, "Forbidden") }
+        if Self.needsPairedDevice(request.path) || Self.isSealed(request), !devices.isReadable { return Self.devicesUnreadable }
+        // Opened, answered by this same function, and the answer sealed.
+        if Self.isSealed(request) { return await respondSealed(to: request, connection: connection) }
         switch request.path {
         case "/v1/ping":
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
@@ -2131,11 +2226,19 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// have this Mac hold megabytes for it. Any thread.
     func mediaAdmission(of request: PhoneSyncHTTPRequest) -> PhoneSyncHTTPAccumulator.Refusal? {
         guard request.headers["origin"] == nil else { return .init(status: 403, message: "Forbidden") }
-        guard authenticate(request) != nil else { return .init(status: 401, message: "Unauthorized") }
+        guard authenticateHead(request) != nil else { return .init(status: 401, message: "Unauthorized") }
         return nil
     }
 
+    /// The paired iPhone a whole request is from: the one whose key opened it, or the one whose
+    /// token it carries, unless that iPhone seals what it sends.
     func authenticate(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
+        if let device = request.openedFor { return device }
+        guard !host.requireEncryption, let device = bearerDevice(request), device.e2eeVersion == nil else { return nil }
+        return device
+    }
+
+    private func bearerDevice(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
         guard let header = request.headers["authorization"] else { return nil }
         let parts = header.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else { return nil }
@@ -2156,8 +2259,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return refusal
         }
         let cleaned = PhoneSyncText.clean(body.deviceName, limit: PhoneSyncLimits.deviceName)
-        let token = devices.pair(
+        guard let token = try? devices.pair(
             deviceId: deviceId, deviceName: cleaned.isEmpty ? "iPhone" : cleaned, now: host.now())
+        else {
+            onChange?()
+            return .error(500, "Could not save the pairing")
+        }
         Log.info("phone sync: paired a new device")
         onChange?()
         return .json(200, YapSyncPairResponse(
@@ -2406,6 +2513,11 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// else can make this Mac hold either. A piece of a stream gets no more than anything else
     /// (2 MB), whoever sends it. Called on the server's queue, before any of the body is read.
     func bodyLimit(for head: PhoneSyncHTTPRequest) -> Int {
+        contentsLimit(for: head) + Self.sealedAllowance(for: head)
+    }
+
+    /// The same for what is inside a sealed request, once it is open.
+    func contentsLimit(for head: PhoneSyncHTTPRequest) -> Int {
         let larger: Int
         switch head.path {
         case PhoneSyncComputeRoute.transcribe: larger = PhoneSyncProtocol.maxComputeBodyBytes
@@ -2417,7 +2529,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         default: return PhoneSyncProtocol.maxBodyBytes
         }
-        guard head.method == "POST", head.headers["origin"] == nil, authenticate(head) != nil
+        guard head.method == "POST", head.headers["origin"] == nil, authenticateHead(head) != nil
         else { return PhoneSyncProtocol.maxBodyBytes }
         return larger
     }
@@ -2429,14 +2541,19 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// again, however much it said it would send.
     func refusalBeforeBody(for head: PhoneSyncHTTPRequest) -> PhoneSyncHTTPResponse? {
         guard head.headers["origin"] == nil else { return .error(403, "Forbidden") }
-        guard Self.needsPairedDevice(head.path), authenticate(head) == nil else { return nil }
+        guard Self.needsPairedDevice(head.path) || Self.isSealed(head) else { return nil }
+        guard devices.isReadable else { return Self.devicesUnreadable }
+        guard authenticateHead(head) == nil else { return nil }
         return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
     }
 
-    /// Whether these headers are a paired iPhone's own: its token, and no web page's `Origin`.
+    /// Not a 401: an iPhone told that forgets this Mac, and nobody knows that it should.
+    private static let devicesUnreadable = PhoneSyncHTTPResponse.error(503, "Could not read the paired devices")
+
+    /// Whether these headers are a paired iPhone's own: its token or key, and no web page's `Origin`.
     /// What the server asks before it reads on from a caller it has refused. Any thread.
     func isPairedCaller(_ head: PhoneSyncHTTPRequest) -> Bool {
-        head.headers["origin"] == nil && authenticate(head) != nil
+        head.headers["origin"] == nil && authenticateHead(head) != nil
     }
 
     /// The endpoints `respond` answers only for a paired iPhone.

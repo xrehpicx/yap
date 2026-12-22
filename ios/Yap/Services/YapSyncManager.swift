@@ -120,7 +120,7 @@ final class YapSyncManager: ObservableObject {
         telemetryClient: YapResourceTelemetryClient = YapResourceTelemetryClient(),
         artwork: YapArtworkCache = .shared,
         compute: YapMacComputeClient = YapMacComputeClient(),
-        remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapNetworkTransport())
+        remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapPhoneSyncE2EETransport.standard)
     ) {
         self.store = store
         self.client = client
