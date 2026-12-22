@@ -10,9 +10,11 @@ import YapCore
 ///   Keyboard Mode             Voice-Only, the default, or Native Keyboard (Beta)
 ///   Theme                     what the keys look like, in Light and in Dark, and the
 ///                             color of the trail behind a swipe
+///   Preset                    six of the switches below, set together in one tap
 ///   Typing & Autocorrect      what happens to the letters as they are typed
 ///   Touch, Sound & Feedback   clicks, haptics, and the gestures on the keys
-///   Voice & Layout            the voice bridge and the keyboard's bar
+///   Voice & Layout            the voice bridge
+///   Fine-Tune                 the finer points of all three, closed until asked for
 ///   Reset                     the keyboard's dictionary, and these settings
 ///
 /// The preferences are `YapKeyboardPreferences` in the shared store. Each change is saved
@@ -21,6 +23,7 @@ struct KeyboardSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @YapSettingsMotionReader private var motion
 
     @State private var isConfirmingDictionaryReset = false
     @State private var isConfirmingSettingsReset = false
@@ -35,15 +38,18 @@ struct KeyboardSettingsView: View {
             sandboxSection
             modeSection
             themeSection
+            presetSection
             typingSection
             feedbackSection
             voiceSection
+            fineTuneSection
             resetSection
         }
         .listStyle(.insetGrouped)
+        .yapSettingsPage()
         .navigationTitle("Keyboard")
         .navigationBarTitleDisplayMode(.inline)
-        .animation(.snappy(duration: 0.2), value: prefs.hapticFeedbackEnabled)
+        .animation(motion.curve(for: .haptics).map(Animation.init), value: prefs.hapticFeedbackEnabled)
         .onAppear {
             model.refreshKeyboardSetup()
         }
@@ -176,7 +182,7 @@ struct KeyboardSettingsView: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
-            .accessibilityIdentifier("keyboard_pref_default_mode")
+            .yapSettingRow("keyboard_pref_default_mode")
         } header: {
             Text("Keyboard Mode")
         } footer: {
@@ -218,6 +224,7 @@ struct KeyboardSettingsView: View {
                 ),
                 isGlideOn: prefs.glideTyping
             )
+            .yapSettingRow("keyboard_pref_trail_color")
 
             toggle("Blend with Bottom Dock", \.blendWithBottomDock, id: "blend_dock")
         } footer: {
@@ -233,23 +240,74 @@ struct KeyboardSettingsView: View {
         }
     }
 
+    // MARK: - Preset
+
+    /// The four presets, the one in effect ticked, or "Custom" when the switches are the
+    /// user's own. A tap sets six switches, and nothing else on the page.
+    private var presetSection: some View {
+        let active = YapKeyboardPreset.active(in: prefs)
+        return Section {
+            VStack(alignment: .leading, spacing: 12) {
+                LabeledContent("Preset", value: active?.displayName ?? YapKeyboardPreset.customName)
+                    .accessibilityIdentifier("keyboard_preset_active")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 8)], spacing: 8) {
+                    ForEach(YapKeyboardPreset.allCases) { preset in
+                        presetButton(preset, isActive: preset == active)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .contain)
+            .yapSettingRow("keyboard_pref_presets")
+        } footer: {
+            Text(active?.summary ?? "Your own mix. Choosing a preset sets correction, capitals, punctuation, clicks and haptics, and leaves everything else alone.")
+        }
+    }
+
+    private func presetButton(_ preset: YapKeyboardPreset, isActive: Bool) -> some View {
+        Button {
+            guard !isActive else { return }
+            YapHaptics.light()
+            model.updateKeyboardPreferences { preset.apply(to: &$0) }
+        } label: {
+            HStack(spacing: 6) {
+                Text(preset.displayName)
+                    .foregroundStyle(YapTheme.textPrimary)
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(YapTheme.accent)
+                }
+            }
+            .font(.subheadline.weight(isActive ? .semibold : .regular))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(
+                Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(YapTheme.accent, lineWidth: isActive ? 1.5 : 0)
+            }
+        }
+        // Borderless: in a List a plain row of buttons is all pressed at once.
+        .buttonStyle(.borderless)
+        .accessibilityLabel(preset.displayName)
+        .accessibilityHint(preset.summary)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier("keyboard_preset_\(preset.rawValue)")
+    }
+
     // MARK: - Typing & Autocorrect
 
     private var typingSection: some View {
         Section {
             toggle("Auto-Capitalization", \.autoCapitalization, id: "auto_capitalization")
             toggle("Auto-Correction", \.autoCorrection, id: "auto_correction")
-            toggle("Check Spelling", \.checkSpelling, id: "check_spelling")
             toggle("Predictive Text Bar", \.predictiveTextBar, id: "predictive_bar")
-            toggle("Enable Caps Lock", \.enableCapsLock, id: "caps_lock")
-            toggle("Smart Punctuation", \.smartPunctuation, id: "smart_punctuation")
-            toggle("“.” Shortcut", \.periodShortcut, id: "period_shortcut")
-            toggle("Adaptive Hitboxes", \.adaptiveHitboxes, id: "adaptive_hitboxes")
             toggle("Slide to Type", \.glideTyping, id: "glide_typing")
         } header: {
             Text("Typing & Autocorrect")
         } footer: {
-            Text("Double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next. Slide to Type lets you slide one finger from letter to letter to enter a word; the bar offers the other words it could have been, and Delete takes the whole word back out.")
+            Text("Slide to Type lets you slide one finger from letter to letter to enter a word; the bar offers the other words it could have been, and Delete takes the whole word back out.")
         }
     }
 
@@ -267,12 +325,10 @@ struct KeyboardSettingsView: View {
             toggle("Key Press Popup Callouts", \.keyPressCallouts, id: "callouts")
             toggle("Spacebar Cursor Trackpad", \.spacebarTrackpad, id: "trackpad")
             toggle("Spacebar Slide & Swipe Delete", \.gboardGestures, id: "gboard_gestures")
-            toggle("Long-Press Accents & Alternates", \.longPressAlternates, id: "alternates")
-            toggle("One-Shot 123 & Shift Chords", \.slideChords, id: "slide_chords")
         } header: {
             Text("Touch, Sound & Feedback")
         } footer: {
-            Text("Touch and hold the space bar to slide the cursor. With Spacebar Slide & Swipe Delete on, sliding along the space bar moves the cursor straight away, and sliding left from Delete removes whole words: slide back to restore them, or tap Undo afterwards. Hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back.")
+            Text("Touch and hold the space bar to slide the cursor. With Spacebar Slide & Swipe Delete on, sliding along the space bar moves the cursor straight away, and sliding left from Delete removes whole words: slide back to restore them, or tap Undo afterwards.")
         }
     }
 
@@ -293,9 +349,6 @@ struct KeyboardSettingsView: View {
                 }
             }
             .accessibilityIdentifier("keyboard_pref_keep_warm")
-
-            toggle("Show Catch-Up & Snippets Bar", \.showToolbarExtras, id: "toolbar_extras")
-            toggle("Auto-Return 123 to ABC", \.autoReturnToLetters, id: "auto_return")
         } header: {
             Text("Voice & Layout")
         } footer: {
@@ -305,8 +358,26 @@ struct KeyboardSettingsView: View {
                         .foregroundStyle(YapTheme.danger)
                         .accessibilityIdentifier("voice_bridge_message")
                 }
-                Text("Voice Bridge lets you dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you’re dictating. While Yap is open, the last second stays in memory so your first word isn’t cut off, unless Privacy Lock is on. Auto-Return switches back to letters after a space, Return or an apostrophe.")
+                Text("Voice Bridge lets you dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you’re dictating. While Yap is open, the last second stays in memory so your first word isn’t cut off, unless Privacy Lock is on.")
             }
+        }
+    }
+
+    // MARK: - Fine-Tune
+
+    private var fineTuneSection: some View {
+        YapFineTuneSection(page: .keyboard) {
+            toggle("Check Spelling", \.checkSpelling, id: "check_spelling")
+            toggle("Enable Caps Lock", \.enableCapsLock, id: "caps_lock")
+            toggle("Smart Punctuation", \.smartPunctuation, id: "smart_punctuation")
+            toggle("“.” Shortcut", \.periodShortcut, id: "period_shortcut")
+            toggle("Adaptive Hitboxes", \.adaptiveHitboxes, id: "adaptive_hitboxes")
+            toggle("Long-Press Accents & Alternates", \.longPressAlternates, id: "alternates")
+            toggle("One-Shot 123 & Shift Chords", \.slideChords, id: "slide_chords")
+            toggle("Show Catch-Up & Snippets Bar", \.showToolbarExtras, id: "toolbar_extras")
+            toggle("Auto-Return 123 to ABC", \.autoReturnToLetters, id: "auto_return")
+        } footer: {
+            Text("“.” Shortcut: double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next. With One-Shot Chords, hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back. Auto-Return switches back to letters after a space, Return or an apostrophe.")
         }
     }
 
@@ -317,7 +388,7 @@ struct KeyboardSettingsView: View {
             Button("Reset Keyboard Dictionary", role: .destructive) {
                 isConfirmingDictionaryReset = true
             }
-            .accessibilityIdentifier("keyboard_reset_dictionary")
+            .yapSettingRow("keyboard_reset_dictionary")
             .confirmationDialog(
                 "Reset Keyboard Dictionary?",
                 isPresented: $isConfirmingDictionaryReset,
@@ -335,7 +406,7 @@ struct KeyboardSettingsView: View {
                 isConfirmingSettingsReset = true
             }
             .disabled(prefs.isAtDefaults)
-            .accessibilityIdentifier("keyboard_reset_settings")
+            .yapSettingRow("keyboard_reset_settings")
             .confirmationDialog(
                 "Reset Keyboard Settings?",
                 isPresented: $isConfirmingSettingsReset,
@@ -368,7 +439,7 @@ struct KeyboardSettingsView: View {
     ) -> some View {
         Toggle(title, isOn: model.keyboardBinding(keyPath))
             .padding(.leading, indented ? 18 : 0)
-            .accessibilityIdentifier("keyboard_pref_\(id)")
+            .yapSettingRow("keyboard_pref_\(id)")
     }
 }
 
@@ -414,7 +485,6 @@ struct SwipeTrailColorRow: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("keyboard_pref_trail_color")
     }
 
     private func swatch(_ preset: YapGlideTrailColor) -> some View {
@@ -536,7 +606,7 @@ struct VoiceBridgeToggleRow: View {
                 }
             }
         }
-        .accessibilityIdentifier("voice_bridge_toggle")
+        .yapSettingRow("voice_bridge_toggle")
     }
 
     private var status: String {

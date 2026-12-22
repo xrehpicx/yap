@@ -29,8 +29,6 @@ final class YapScreenAwakeCoordinator {
     }
 
     private var claims: [UUID: Claim] = [:]
-    /// A meeting is being played that goes to the earpiece once the iPhone is at the ear.
-    private var isWatchingForEar = false
     /// Kept by the notifications and not read again: iOS still calls Yap active while it
     /// tells it that it is about to stop being so.
     private var activity: YapAppActivity
@@ -103,10 +101,25 @@ final class YapScreenAwakeCoordinator {
         refresh()
     }
 
-    /// The proximity sensor, on for a meeting that is being played back. What is recorded, and
-    /// whether Yap is active, does not come into it: the player knows when it needs it.
+    // MARK: At the Ear
+
+    /// The meeting being played wants the sensor (`YapMeetingPlayback`).
+    private var isPlaybackAsking = false
+    /// Pages with a quote that is waiting to be held to the ear (`YapEarTape`).
+    private var earWaits: Set<UUID> = []
+
+    var isSensorOn: Bool { UIDevice.current.isProximityMonitoringEnabled }
+
+    func waitForEar(_ id: UUID, _ isWaiting: Bool) {
+        if isWaiting { earWaits.insert(id) } else { earWaits.remove(id) }
+        refresh()
+    }
+
+    /// The player asks for the sensor here (`YapProximitySensor.device`), where everybody
+    /// else's wish for it is known: letting go of it, the player would otherwise switch it off
+    /// under them.
     func watchForEar(_ isWatching: Bool) {
-        isWatchingForEar = isWatching
+        isPlaybackAsking = isWatching
         refresh()
     }
 
@@ -126,7 +139,7 @@ final class YapScreenAwakeCoordinator {
             UIDevice.current.isBatteryMonitoringEnabled = true
         }
         let power = UIDevice.current.batteryState
-        apply(YapScreenAwakePolicy.decide(
+        var decision = YapScreenAwakePolicy.decide(
             isRecordingMeetingOrVideo: isRecording,
             isCharging: power == .charging || power == .full,
             gravityZ: gravityZ,
@@ -134,7 +147,12 @@ final class YapScreenAwakeCoordinator {
             isCameraActive: isCameraActive,
             isFilming: isFilming,
             appActivity: activity
-        ).watchingForEar(isWatchingForEar))
+        )
+        decision.enableProximityDimming = YapScreenAwakePolicy.usesSensor(
+            decision: decision, isPlaybackAsking: isPlaybackAsking, isTapeWaiting: !earWaits.isEmpty,
+            isRecording: isRecording, appActivity: activity
+        )
+        apply(decision)
     }
 
     private func apply(_ decision: YapScreenAwakeDecision) {

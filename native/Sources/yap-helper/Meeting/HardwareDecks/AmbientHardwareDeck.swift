@@ -471,7 +471,7 @@ struct AmbientDeckRail: View {
             DeckExpandButton(deck: deck, action: onExpand)
             DeckTicking(previewNow: content.previewNow, live: content.isLive) { now in
                 VStack(spacing: 4) {
-                    DeckLED(deck: deck, color: content.lamp, on: content.status != .off, size: 5)
+                    DeckStatusLight(deck: deck, input: content.ledInput, size: 5, previewNow: content.previewNow)
                     Text(content.clock(at: now))
                         .font(.deckMono(9))
                         .foregroundStyle(deck.engrave)
@@ -499,11 +499,6 @@ struct AmbientDeckRail: View {
 }
 
 // MARK: - Pieces shared by the decks
-
-extension AmbientDeckContent {
-    /// The one lamp a deck has: orange while it listens, amber while it is held.
-    var lamp: Color { status == .muted || status == .paused ? DeckLamp.amber : DeckLamp.orange }
-}
 
 /// One line on a deck's black glass: who spoke, and what they said. The newest keeps its end in
 /// view, with a caret while more may come.

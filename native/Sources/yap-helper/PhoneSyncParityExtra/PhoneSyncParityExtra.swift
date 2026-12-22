@@ -45,6 +45,13 @@ enum PhoneSyncParityExtraRoute: String, CaseIterable, Sendable {
         }
     }
 
+    /// What `PhoneSyncEngine` answers. Only what an iPhone asks for today, and only work on what
+    /// that iPhone sent: nothing here reads this Mac's archive, voiceprints or hooks. The others
+    /// answer 404 until there is something on the iPhone that uses them.
+    static let served: Set<PhoneSyncParityExtraRoute> = [.isolateVoice, .coverArt]
+
+    static func isServed(_ path: String) -> Bool { PhoneSyncParityExtraRoute(rawValue: path).map(served.contains) ?? false }
+
     /// The name `yap.log` knows it by.
     var logName: String { String(rawValue.split(separator: "/").dropFirst().joined(separator: "/")) }
 }

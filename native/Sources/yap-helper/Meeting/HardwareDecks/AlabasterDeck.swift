@@ -166,7 +166,7 @@ struct AlabasterHaloPlatter: View {
                 }
             }
             VStack(spacing: 9) {
-                DeckLED(deck: deck, color: content.lamp, on: content.status != .off, size: 6)
+                DeckStatusLight(deck: deck, input: content.ledInput, size: 6, previewNow: content.previewNow)
                 DeckLegend(content.statusLabel, size: 13, color: deck.ink)
             }
         }

@@ -68,8 +68,9 @@ final class YapHTTPResponseReaderTests: XCTestCase {
         assertFails(chunked + "5;" + String(repeating: "x", count: 300), .malformed)
         // A size, and more than there may be.
         assertFails(chunked + "FFFFFFFF\r\n", .tooLarge)
-        assertFails(chunked + "2000001\r\n", .tooLarge)
-        assertFails(chunked + "5\r\nhello\r\n1FFFFFC\r\n", .tooLarge)
+        assertFails(chunked + String(Reader.maxBodyBytes + 1, radix: 16) + "\r\n", .tooLarge)
+        // One byte too many with the five before it.
+        assertFails(chunked + "5\r\nhello\r\n" + String(Reader.maxBodyBytes - 4, radix: 16) + "\r\n", .tooLarge)
     }
 
     func testLengthsAndHeadersThatAreNotAreRefused() {

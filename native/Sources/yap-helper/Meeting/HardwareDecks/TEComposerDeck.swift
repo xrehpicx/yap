@@ -45,7 +45,7 @@ struct TEComposerAmbientDeck: View {
                         .minimumScaleFactor(0.6)
                     Spacer(minLength: 12)
                     HStack(spacing: 7) {
-                        DeckLED(deck: .teDark, color: content.lamp, on: content.status != .off, size: 5)
+                        DeckStatusLight(deck: .teDark, input: content.ledInput, size: 5, previewNow: content.previewNow)
                         DeckLegend(content.statusLabel, size: 11, color: DeckLamp.screenInk.opacity(0.72))
                     }
                 }

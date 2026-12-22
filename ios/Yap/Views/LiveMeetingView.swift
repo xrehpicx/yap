@@ -47,8 +47,23 @@ struct LiveMeetingView: View {
     /// The photo opened from the strip.
     @State private var viewingPhoto: YapVisualMoment?
 
+    /// "Knock Twice to Mark", switched on in the page's menu.
+    @AppStorage(YapKnockToKeep.settingKey) private var marksOnKnock = false
+    @State private var knocks = YapKnockToKeep()
+    @Environment(\.scenePhase) private var scenePhase
+
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
+    }
+
+    private var listensForKnocks: Bool {
+        YapKnockListening.isAllowed(
+            isSwitchedOn: marksOnKnock, isRecording: model.activeMeeting != nil, isPaused: model.isMeetingPaused,
+            isPrivacyLocked: isPrivacyLocked, isSceneActive: scenePhase == .active)
+    }
+
+    private func listenForKnocks(_ isWanted: Bool) {
+        knocks.listen(isWanted, isLocked: isPrivacyLocked) { [weak model] in _ = model?.markMoment() }
     }
 
     private static let bottomAnchor = "live-bottom"
@@ -71,6 +86,7 @@ struct LiveMeetingView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             YapDeckMeter.shared.watch()
+            listenForKnocks(listensForKnocks)
             // The lock may have been switched while this tab was not on screen.
             syncPrivacyLock()
             // Once per meeting: coming back from the camera keeps what was typed.
@@ -88,6 +104,7 @@ struct LiveMeetingView: View {
             flushNotes()
             path = [.meeting(YapMeetingLibrary.localID(meetingID))]
         }
+        .onChange(of: listensForKnocks, initial: true) { _, isWanted in listenForKnocks(isWanted) }
         // On a stand or on power the page stays readable, and face-down the screen is dark.
         .yapScreenAwake(.init(isRecording: model.activeMeeting != nil && !model.isMeetingPaused))
         .accessibilityElement(children: .contain)
@@ -177,6 +194,22 @@ struct LiveMeetingView: View {
                     .fontWeight(.semibold)
                     .accessibilityIdentifier("live_meeting_done")
                 }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        // Not a Toggle: Yap's own switch style is not one a menu can use.
+                        Button {
+                            marksOnKnock.toggle()
+                        } label: {
+                            Label("Knock Twice to Mark", systemImage: marksOnKnock ? "checkmark" : "hand.tap")
+                        }
+                        .accessibilityValue(marksOnKnock ? "On" : "Off")
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("live_meeting_menu")
+                }
             }
         }
         .onChange(of: titleFocused) { _, focused in
@@ -195,6 +228,7 @@ struct LiveMeetingView: View {
             notesDraft.adopt(stored: stored, isEditing: notesFocused)
         }
         .onDisappear {
+            listenForKnocks(false)
             // Also when the meeting has just stopped: it is saved by its id, not by being
             // the one that is recorded.
             flushNotes()

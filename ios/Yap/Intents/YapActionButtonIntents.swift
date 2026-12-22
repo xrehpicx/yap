@@ -117,6 +117,31 @@ struct YapQuickCatchUpIntent: AppIntent {
     }
 }
 
+/// "Get Latest Meeting Summary": the last meeting as text, for a shortcut to file away. Refused
+/// unless Privacy Lock is known to be off (`YapGetLatestMeetingSummary.markdown`).
+struct YapLatestMeetingSummaryIntent: AppIntent {
+    static let title: LocalizedStringResource = "Get Latest Meeting Summary"
+    static let description = IntentDescription(
+        "Returns the title, decisions and action items of the last recorded meeting as text.",
+        categoryName: "Meetings"
+    )
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        do {
+            return .result(value: try YapGetLatestMeetingSummary().markdown(from: .shared))
+        } catch {
+            throw YapShortcutsIntentError(reason: error as? YapShortcutsRefusal ?? .failed)
+        }
+    }
+}
+
+/// A refusal in the words Shortcuts shows. They say nothing about what was asked.
+struct YapShortcutsIntentError: Error, CustomLocalizedStringResourceConvertible {
+    var reason: YapShortcutsRefusal
+    var localizedStringResource: LocalizedStringResource { "\(reason.message)" }
+}
+
 /// Makes the intents show up without any setup: in Shortcuts, Spotlight, Siri, and under
 /// Settings → Action Button → Shortcut.
 struct YapAppShortcuts: AppShortcutsProvider {

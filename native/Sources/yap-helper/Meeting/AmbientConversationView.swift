@@ -607,7 +607,7 @@ struct AmbientConversationView: View {
                     AmbientChapterPill(
                         label: "\(AmbientFormat.time.string(from: chapter.wallClockStart)) · \(AmbientFormat.duration(max(1, chapter.durationSeconds)))",
                         selected: chapterIndex == chapter.index,
-                        help: chapter.preview
+                        help: [chapter.preview, chapter.overlapSummary].compactMap { $0 }.joined(separator: "\n")
                     ) { select(chapter: chapter.index) }
                 }
                 AmbientChapterPill(

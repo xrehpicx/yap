@@ -1242,6 +1242,8 @@ struct AmbientConversationChapter: Identifiable, Equatable, Sendable {
     let segments: [MeetingSegment]
     /// The opening words, for a one-line preview.
     let preview: String
+    /// Where people in it talked over each other, in order.
+    var overlaps: [OverlapSpan] = []
 
     var durationSeconds: Double { max(0, endSeconds - startSeconds) }
     var wallClockEnd: Date { wallClockStart.addingTimeInterval(durationSeconds) }
@@ -1285,6 +1287,7 @@ extension AmbientTimelineStore {
             lastEnd = current.count == 1 ? seg.end : max(lastEnd, seg.end)
         }
         if !current.isEmpty { groups.append(current) }
+        let overlaps = doc.overlapSpans
 
         return groups.enumerated().map { index, segs in
             let start = segs.map(\.start).min() ?? 0
@@ -1292,9 +1295,10 @@ extension AmbientTimelineStore {
             var seen = Set<String>()
             var speakers: [String] = []
             for seg in segs {
-                let name = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
-                speakers.append(name)
+                // Somebody who only ever talked over others was part of the conversation too.
+                var ids = [seg.speakerId]
+                if case .overlapped(let voices) = seg.attribution { ids += voices.filter { $0 != seg.speakerId } }
+                for name in doc.overlapNames(ids) where seen.insert(name.lowercased()).inserted { speakers.append(name) }
             }
             let joined = segs.prefix(3).map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .joined(separator: " ")
@@ -1309,7 +1313,8 @@ extension AmbientTimelineStore {
                 wallClockStart: sessionStart.addingTimeInterval(max(0, start - clockBase)),
                 speakers: speakers,
                 segments: segs,
-                preview: preview)
+                preview: preview,
+                overlaps: overlaps.filter { $0.end > start && $0.start < end })
         }
     }
 

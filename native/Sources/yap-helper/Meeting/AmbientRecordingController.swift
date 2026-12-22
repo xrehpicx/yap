@@ -583,6 +583,11 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Mutes asked for that `workQueue` has not got to yet. Guarded by `snapshotLock`.
     private var pendingPrivacyMutes = 0
+    /// Every mute ever asked for, counted at the click. Guarded by `snapshotLock`.
+    private var privacyMutesAsked = 0
+
+    /// Goes up with each Privacy Mute, so that one switched on and off again is not missed.
+    var privacyMuteCount: Int { snapshotLock.withLock { privacyMutesAsked } }
 
     /// Privacy Mute is on, or was just asked for. `snapshot` only says so once the microphone
     /// has been closed, which is too late for anything that must stop at the click.
@@ -592,7 +597,10 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Runs `mute` on `workQueue`, counted as pending from now until its snapshot is out.
     private func enqueuePrivacyMute(_ mute: @escaping () -> Void) {
-        snapshotLock.withLock { pendingPrivacyMutes += 1 }
+        snapshotLock.withLock {
+            pendingPrivacyMutes += 1
+            privacyMutesAsked += 1
+        }
         workQueue.async { [self] in
             mute()
             snapshotLock.withLock { pendingPrivacyMutes -= 1 }

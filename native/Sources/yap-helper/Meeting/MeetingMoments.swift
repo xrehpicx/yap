@@ -532,7 +532,8 @@ enum MeetingMomentSummarizer {
         doc: MeetingTranscriptDocument,
         summarize: (String) async -> String?
     ) async -> [MeetingMoment] {
-        let segments = MeetingStore.momentContextSegments(from: doc)
+        // A quote from cross-talk names everybody in it, not only the diarizer's best guess.
+        let segments = MeetingStore.momentContextSegments(from: doc.namingEveryoneInOverlaps())
         var upgraded: [MeetingMoment] = []
         for var moment in moments {
             let before = max(0, moment.timestampSeconds - moment.windowStart)
@@ -541,7 +542,8 @@ enum MeetingMomentSummarizer {
                 timestamp: moment.timestampSeconds, before: before, after: after, from: segments)
             if !ctx.quote.isEmpty {
                 moment.sourceQuote = ctx.quote
-                moment.speakerNames = ctx.speakers
+                let voices = doc.voices(from: moment.timestampSeconds - before, to: moment.timestampSeconds + after)
+                moment.speakerNames = voices.isEmpty ? ctx.speakers : voices
                 moment.segmentId = ctx.segmentId
                 if moment.isBookmarkOnly {
                     moment.finalSummary = await summarize(ctx.quote) ?? MeetingStore.momentMarkdownText(ctx.quote)

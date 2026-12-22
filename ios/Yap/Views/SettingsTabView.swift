@@ -11,27 +11,51 @@ import YapCore
 ///   System & Privacy        Shortcuts, Controls & Widgets · Privacy & Data
 ///   About & Setup           What's New · Run Setup Guide, and the version
 ///
+/// The bar at the top searches every setting (`YapSettingsCatalog.shown`): a switch can be
+/// flipped in the results, and anything else opens its page at the row.
+///
 /// The pages are routes (`YapSettingsRoute`) on the model's `settingsPath`, so a link or a
 /// button elsewhere can open one (`YapAppModel.openSettings`).
 struct SettingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
+    @YapSettingsMotionReader private var motion
 
     @State private var isShowingSetupGuide = false
     /// Compute, opened from the Compute & Sync widget.
     @State private var isShowingCompute = false
+    @State private var searchText = ""
+    @State private var isSearching = false
+    /// A page search opened that has no route of its own.
+    @State private var openedScreen: YapSettingsScreen?
+    /// The row search led to, lit for a moment.
+    @State private var focusedRow: String?
+
+    private var isShowingResults: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack(path: $model.settingsPath) {
             List {
-                appearanceSection
-                soundSection
-                featuresSection
-                connectedSection
-                systemSection
-                aboutSection
+                if isShowingResults {
+                    resultsSection
+                } else {
+                    appearanceSection
+                    soundSection
+                    featuresSection
+                    connectedSection
+                    systemSection
+                    aboutSection
+                }
             }
             .listStyle(.insetGrouped)
+            .yapSettingsPage()
+            .searchable(
+                text: $searchText, isPresented: $isSearching,
+                placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Settings"
+            )
+            .autocorrectionDisabled()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(for: YapSettingsRoute.self) { route in
@@ -40,8 +64,18 @@ struct SettingsTabView: View {
             .navigationDestination(isPresented: $isShowingCompute) {
                 ComputeSettingsView()
             }
+            .navigationDestination(item: $openedScreen) { screen in
+                destination(screen)
+            }
             .onAppear {
                 model.refreshKeyboardSetup()
+            }
+        }
+        .environment(\.yapFocusedSettingRow, focusedRow)
+        .task(id: focusedRow) {
+            guard focusedRow != nil else { return }
+            try? await YapSettingsLanding.endHighlight(motion: motion, sleep: { try await Task.sleep(for: $0) }) { curve in
+                withSettingsCurve(curve) { focusedRow = nil }
             }
         }
         // `yap://compute`. Asked for again when this tab is first drawn: a link that
@@ -49,6 +83,7 @@ struct SettingsTabView: View {
         .onChange(of: model.widgetDestination, initial: true) { _, destination in
             guard destination == .compute else { return }
             model.widgetDestination = nil
+            openedScreen = nil
             isShowingCompute = true
         }
         // A link to another page of Settings (`yap://settings/keyboard`) is not left
@@ -56,6 +91,7 @@ struct SettingsTabView: View {
         .onChange(of: model.settingsPath) { _, path in
             if !path.isEmpty {
                 isShowingCompute = false
+                openedScreen = nil
             }
         }
         .fullScreenCover(isPresented: $isShowingSetupGuide) {
@@ -95,24 +131,89 @@ struct SettingsTabView: View {
         }
     }
 
+    /// The pages that are only ever pushed from another page, or by search.
+    @ViewBuilder
+    private func destination(_ screen: YapSettingsScreen) -> some View {
+        switch screen {
+        case .alerts:
+            AmbientAlertsView()
+        case .vocabulary:
+            VocabularySettingsView()
+        case .learnedCorrections:
+            LearnedCorrectionsView()
+        case .snippets:
+            SnippetsSettingsView()
+        case .whatsNew:
+            YapChangelogView(
+                runningVersion: YapChangelogView.bundleVersion, runningBuild: YapChangelogView.bundleBuild,
+                tracker: YapChangelogTracker()
+            )
+        default:
+            EmptyView()
+        }
+    }
+
+    // MARK: - Search
+
+    @ViewBuilder
+    private var resultsSection: some View {
+        let matches = YapSettingsCatalog.shown.search(query: searchText)
+        if matches.isEmpty {
+            ContentUnavailableView.search(text: searchText)
+                .listRowBackground(Color.clear)
+        } else {
+            Section {
+                ForEach(matches) { match in
+                    YapSettingsSearchRow(match: match) {
+                        open(match)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens the page a result is on, at its row. The results stay for the way back, unless
+    /// the row is on this page, which they cover.
+    private func open(_ match: YapSettingsMatch) {
+        guard let target = YapSettingsCatalog.target(for: match.id) else { return }
+        // The three finer haptic switches are only there while haptics are on.
+        let isHidden = match.id.hasPrefix("keyboard.haptics.") && !model.keyboardPreferences.hapticFeedbackEnabled
+        focusedRow = isHidden ? YapSettingsCatalog.target(for: "keyboard.haptics")?.row : target.row
+        if let route = YapSettingsRoute(rawValue: target.screen.rawValue) {
+            model.openSettings(route)
+        } else if target.screen == .hub {
+            searchText = ""
+            isSearching = false
+        } else if target.screen == .setupGuide {
+            isShowingSetupGuide = true
+        } else {
+            openedScreen = target.screen
+        }
+    }
+
     // MARK: - Appearance
 
     /// Which hardware the camera, the Ambient tab, a live meeting and a saved conversation
-    /// are drawn as. Chosen here, on three cards, and they follow at once.
+    /// are drawn as. Chosen here, on three cards, and they follow at once, with the sounds
+    /// and the keyboard theme that go with the deck.
     private var appearanceSection: some View {
         Section {
             YapDeckStylePicker()
+                .yapSettingRow("settings_deck_style_picker")
+            YapHardwareSetRow()
+                .yapSettingRow("settings_hardware_set")
         } header: {
             Text("Appearance")
         } footer: {
-            Text("Applies to Camera, Ambient, and Meetings.")
+            Text("Applies to Camera, Ambient, and Meetings. Each deck brings its own sounds and keyboard theme, except one you chose yourself.")
                 .accessibilityIdentifier("settings_deck_style_footer")
         }
     }
 
     // MARK: - Sound Effects
 
-    /// The switch, and the pack: its page lists all seven, and plays them.
+    /// The switch, and the pack studio: always accessible so users can audition all packs
+    /// and toggle live recording sounds from either screen.
     private var soundSection: some View {
         Section("Sound Effects") {
             Toggle(isOn: model.settingBinding(\.soundEffectsEnabled)) {
@@ -122,15 +223,15 @@ struct SettingsTabView: View {
                     YapSettingsBadge(systemImage: "speaker.wave.2")
                 }
             }
-            .accessibilityIdentifier("settings_sound_effects")
-            if model.settings.soundEffectsEnabled {
-                YapSettingsLink(
-                    .sounds, "Sound Pack",
-                    systemImage: "waveform.path",
-                    value: model.settings.soundPack.displayName,
-                    identifier: "settings_sound_pack"
-                )
-            }
+            .yapSettingRow("settings_sound_effects")
+            YapSettingsLink(
+                .sounds, "Sound Pack",
+                systemImage: "waveform.path",
+                value: model.settings.soundEffectsEnabled
+                    ? model.settings.soundPack.displayName
+                    : "\(model.settings.soundPack.displayName) · Off",
+                identifier: "settings_sound_pack"
+            )
         }
     }
 
@@ -290,6 +391,79 @@ struct SettingsTabView: View {
                     .monospacedDigit()
                     .accessibilityIdentifier("settings_version_footer")
             }
+        }
+    }
+}
+
+/// One result: what it is, where it is, and its switch when that is all there is to it.
+private struct YapSettingsSearchRow: View {
+    let match: YapSettingsMatch
+    let open: () -> Void
+
+    @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: open) {
+                HStack(spacing: 12) {
+                    YapSettingsBadge(systemImage: match.page.symbolName)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(match.title)
+                            .foregroundStyle(YapTheme.textPrimary)
+                        Text(match.location)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if flip == nil {
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("settings_result_\(match.id)")
+
+            if let flip {
+                Toggle(match.title, isOn: flip)
+                    .labelsHidden()
+                    .accessibilityIdentifier("settings_result_switch_\(match.id)")
+            }
+        }
+    }
+
+    /// `nil` when the setting is not a switch, or its switch would do nothing just now: the page
+    /// says why.
+    private var flip: Binding<Bool>? {
+        guard let setting = YapSettingsCatalog.shown.setting(id: match.id), setting.isSwitch else { return nil }
+        if match.id == "dictation.autoPaste", !sync.isPaired { return nil }
+        if match.id.hasPrefix("keyboard.haptics."), !model.keyboardPreferences.hapticFeedbackEnabled { return nil }
+        return Binding(
+            get: { setting.isOn(in: model.settingsState) ?? false },
+            set: { isOn in model.changeSettings { setting.setOn(isOn, in: &$0) } }
+        )
+    }
+}
+
+private extension YapSettingsPage {
+    /// The symbol its row has in Settings.
+    var symbolName: String {
+        switch self {
+        case .lookAndFeel: return "paintbrush"
+        case .sound: return "speaker.wave.2"
+        case .keyboard: return "keyboard"
+        case .dictation: return "mic.fill"
+        case .ambientAndMeetings: return "waveform"
+        case .vibes: return "sparkles"
+        case .mac: return "macbook.and.iphone"
+        case .privacyAndStorage: return "lock.shield"
+        case .shortcutsAndWidgets: return "button.horizontal.top.press"
+        case .about: return "info.circle"
         }
     }
 }

@@ -184,6 +184,8 @@ enum DictationRewriter {
     /// Pre-warms the shared local engine (and pins the dictation KV prefix) in the background.
     @discardableResult
     static func warmUp(statusUpdate: (@Sendable (String) -> Void)? = nil) async -> Bool {
+        // The guard's patterns are compiled on first use, which must not be at key-up.
+        _ = protectedTokenRejection(input: "Not v1.2 at 9 am.", output: "Not v1.2, at 9 am.")
         let ready = await SpeechRewriter.shared.ensureReady(statusUpdate: statusUpdate)
         if ready {
             await SpeechRewriter.shared.warmPrefix(messages: warmPrefixMessages)
@@ -281,7 +283,26 @@ enum DictationRewriter {
         if literal, verdict == .accept, let broken = LiteralCodeGuard.violation(input: trimmed, output: cleaned) {
             verdict = .reject(broken)
         }
+        // Last, and for every caller: numbers, links, paths, versions and every "not" stay as said.
+        if verdict == .accept, let broken = protectedTokenRejection(input: trimmed, output: cleaned) {
+            verdict = .reject(broken)
+        }
         return (verdict == .accept ? cleaned : text, verdict)
+    }
+
+    /// Why `ProtectedTokenRewriteGuard` keeps the original, as a code without any of its words.
+    static func protectedTokenRejection(input: String, output: String) -> String? {
+        switch ProtectedTokenRewriteGuard.validateRewrite(original: input, candidate: output).rejection {
+        case nil: return nil
+        case .polarityChanged: return "guard_polarity"
+        case .numberChanged: return "guard_number"
+        case .dayChanged: return "guard_day"
+        case .protectedTokenChanged(let kind): return "guard_token_\(kind.rawValue)"
+        case .linkIntroduced: return "guard_link_introduced"
+        case .unrelatedWords: return "guard_unrelated_words"
+        case .emptied: return "guard_emptied"
+        case .tooLong: return "guard_too_long"
+        }
     }
 
     /// The rule that turned an edit down, without the word it tripped on: `dropped_number:42`

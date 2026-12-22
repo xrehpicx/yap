@@ -27,6 +27,7 @@ struct ComputeSettingsView: View {
             macsSection
             fallbackSection
         }
+        .yapSettingsPage()
         .navigationTitle("Compute & Streaming")
         .navigationBarTitleDisplayMode(.inline)
         .environment(\.editMode, $editMode)
@@ -162,7 +163,7 @@ struct ComputeSettingsView: View {
                 }
             ))
             .disabled(!isAllowed)
-            .accessibilityIdentifier("compute_thin_client_streaming")
+            .yapSettingRow("compute_thin_client_streaming")
 
             Toggle("Skip Eager iPhone Model Load", isOn: Binding(
                 get: { sync.computePreference.skipsEagerLocalModelLoad },
@@ -171,7 +172,7 @@ struct ComputeSettingsView: View {
                 }
             ))
             .disabled(!sync.computePreference.allowsThinClientStreaming)
-            .accessibilityIdentifier("compute_skip_eager_load")
+            .yapSettingRow("compute_skip_eager_load")
         } header: {
             Text("Streaming Offload")
         } footer: {

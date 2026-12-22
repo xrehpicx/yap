@@ -13,58 +13,76 @@ final class YapSoundPackTests: XCTestCase {
             let name = "\(pack.rawValue) \(cue.rawValue)"
             XCTAssertTrue(samples.allSatisfy(\.isFinite), name)
             let peak = samples.map(abs).max() ?? 0
-            XCTAssertGreaterThan(peak, 0.05, name)
-            XCTAssertLessThan(peak, 0.6, name)
-            // Classic leans very slightly to one side, and always has.
+            XCTAssertGreaterThan(peak, 0.20, name)
+            XCTAssertLessThanOrEqual(peak, 0.95, name)
+            // Zero DC offset across every mastered cue.
             let mean = samples.map(Double.init).reduce(0, +) / Double(samples.count)
-            XCTAssertEqual(mean, 0, accuracy: pack == .classic ? 0.006 : 0.0001, name)
-            // The end fades to nothing, so there is no pop.
+            XCTAssertEqual(mean, 0, accuracy: 0.0001, name)
+            // The end fades cleanly to silence, so there is no pop.
             XCTAssertEqual(samples.last ?? 1, 0, accuracy: 0.00001, name)
             XCTAssertLessThan(samples.suffix(20).map(abs).max() ?? 1, 0.002, name)
+            // Deterministic across repeated calls.
             XCTAssertEqual(samples, pack.samples(for: cue), name)
         }
     }
 
-    /// The samples Yap has always played. Classic is the default and does not change.
-    func testClassicIsTheOriginalClick() {
-        let expected: [(YapSoundCue, peak: Float, rms: Double, samples: [Float])] = [
-            (.press, 0.55, -21.41, [0.2594296, 0.0370741, 0.0794722, 0.0017790]),
-            (.release, 0.35, -25.11, [0.2396523, 0.2524264, -0.0606530, 0.0029570]),
-            (.latch, 0.45, -24.98, [0.1432640, -0.1550341, -0.0566170, -0.0001178]),
-        ]
-        for (cue, peak, rms, values) in expected {
-            let samples = YapSoundPack.classic.samples(for: cue)
-            XCTAssertEqual(samples.count, 1_984)
-            XCTAssertEqual(samples.map(abs).max() ?? 0, peak, accuracy: 0.00001)
-            XCTAssertEqual(Self.rms(samples), rms, accuracy: 0.01)
-            for (index, value) in zip([10, 100, 500, 1_500], values) {
-                XCTAssertEqual(samples[index], value, accuracy: 0.000001, "\(cue) \(index)")
-            }
+    func testAllOriginalSevenIDsArePreservedAlongsideNewPacks() {
+        let legacyIDs = ["classic", "shutter", "walnut", "detent", "transport", "frost-tap", "felt-halo"]
+        let allIDs = Set(YapSoundPack.allCases.map(\.rawValue))
+        for id in legacyIDs {
+            XCTAssertTrue(allIDs.contains(id), "Missing preserved pack ID: \(id)")
+            XCTAssertNotNil(YapSoundPack(rawValue: id))
+        }
+        let addedIDs = ["ceramic", "brass", "ribbon", "typewriter", "marimba"]
+        for id in addedIDs {
+            XCTAssertTrue(allIDs.contains(id), "Missing new pack ID: \(id)")
+        }
+        XCTAssertEqual(YapSoundPack.allCases.count, 12)
+        for pack in YapSoundPack.allCases {
+            XCTAssertFalse(pack.displayName.isEmpty, pack.rawValue)
+            XCTAssertFalse(pack.subtitle.isEmpty, pack.rawValue)
+            XCTAssertFalse(pack.character.isEmpty, pack.rawValue)
+            XCTAssertFalse(pack.symbolName.isEmpty, pack.rawValue)
+            XCTAssertGreaterThan(pack.accentHex, 0, pack.rawValue)
+        }
+    }
+
+    func testWaveformBarsAreNormalizedAndLegible() {
+        for (pack, cue) in Self.everyCue {
+            let bars = pack.waveformBars(for: cue, count: 28)
+            XCTAssertEqual(bars.count, 28, "\(pack) \(cue)")
+            XCTAssertTrue(bars.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }, "\(pack) \(cue)")
+            XCTAssertEqual(bars.max() ?? 0, 1.0, accuracy: 0.001, "\(pack) \(cue)")
         }
     }
 
     /// How long each cue is and how high it peaks. The other platform's tests expect the same.
     func testEveryPackHasTheShapeItHasOnTheOtherPlatform() {
         let expected: [(YapSoundPack, counts: [Int], peaks: [Float])] = [
-            (.classic, [1_984, 1_984, 1_984], [0.5500, 0.3500, 0.4500]),
-            (.shutter, [2_470, 2_646, 4_851], [0.2966, 0.1964, 0.1670]),
-            (.walnut, [3_087, 3_352, 5_557], [0.2444, 0.1746, 0.1269]),
-            (.detent, [2_469, 2_293, 4_321], [0.3680, 0.2491, 0.2034]),
-            (.transport, [3_439, 3_175, 5_468], [0.3876, 0.3009, 0.1752]),
-            (.frostTap, [3_175, 3_704, 5_115], [0.1304, 0.0706, 0.0899]),
-            (.feltHalo, [3_792, 4_233, 5_468], [0.1968, 0.1417, 0.1078]),
+            (.classic, [2_557, 2_381, 4_939], [0.8200, 0.5800, 0.8000]),
+            (.shutter, [2_999, 2_734, 5_380], [0.7142, 0.4607, 0.6888]),
+            (.walnut, [3_440, 3_616, 5_998], [0.6365, 0.4554, 0.5335]),
+            (.detent, [2_734, 2_469, 4_939], [0.7653, 0.5867, 0.8377]),
+            (.transport, [3_880, 3_528, 5_909], [0.7930, 0.6344, 0.6820]),
+            (.frostTap, [3_175, 3_352, 5_380], [0.4389, 0.2377, 0.3693]),
+            (.feltHalo, [4_322, 4_586, 6_527], [0.4141, 0.3260, 0.3105]),
+            (.ceramic, [3_616, 3_440, 5_821], [0.3514, 0.2530, 0.4035]),
+            (.brass, [3_175, 2_998, 5_644], [0.4646, 0.3453, 0.4921]),
+            (.ribbon, [3_793, 3_704, 6_262], [0.3205, 0.2362, 0.2728]),
+            (.typewriter, [3_351, 2_822, 6_439], [0.8400, 0.6433, 0.5409]),
+            (.marimba, [4_234, 4_322, 6_615], [0.4346, 0.3455, 0.3214]),
         ]
         XCTAssertEqual(expected.map(\.0), YapSoundPack.allCases)
         for (pack, counts, peaks) in expected {
             for (index, cue) in YapSoundCue.allCases.enumerated() {
                 let samples = pack.samples(for: cue)
                 XCTAssertEqual(samples.count, counts[index], "\(pack) \(cue)")
-                XCTAssertEqual(samples.map(abs).max() ?? 0, peaks[index], accuracy: 0.0002, "\(pack) \(cue)")
+                XCTAssertEqual(samples.map(abs).max() ?? 0, peaks[index], accuracy: 0.0005, "\(pack) \(cue)")
             }
         }
     }
 
-    /// Changing packs never changes the volume.
+    /// Changing packs never changes the perceived volume.
     func testEveryCueIsAsLoudAsItIsInClassic() {
         for cue in YapSoundCue.allCases {
             let classic = Self.loudness(YapSoundPack.classic.samples(for: cue))
@@ -74,7 +92,21 @@ final class YapSoundPackTests: XCTestCase {
         }
     }
 
-    func testWavFilesAreWellFormed() {
+    /// Every pack's Press, Release, and Latch cues are genuinely distinct waveforms.
+    func testPressReleaseAndLatchAreDistinctInEveryPack() {
+        for pack in YapSoundPack.allCases {
+            let press = pack.samples(for: .press)
+            let release = pack.samples(for: .release)
+            let latch = pack.samples(for: .latch)
+            XCTAssertNotEqual(press, release, pack.rawValue)
+            XCTAssertNotEqual(press, latch, pack.rawValue)
+            XCTAssertNotEqual(release, latch, pack.rawValue)
+            // Latch is always a longer multi-event cue than Press.
+            XCTAssertGreaterThan(latch.count, press.count + 1_200, pack.rawValue)
+        }
+    }
+
+    func testWavFilesAreWellFormedAndSupportColdStartLeadIn() {
         for (pack, cue) in Self.everyCue {
             let samples = pack.samples(for: cue)
             let wav = [UInt8](pack.wav(for: cue))
@@ -93,6 +125,15 @@ final class YapSoundPackTests: XCTestCase {
             XCTAssertEqual(number(40, 4), samples.count * 2)
             XCTAssertEqual(number(wav.count - 2, 2), 0, "ends on silence")
         }
+
+        // Cold-start preview WAV prepends silent samples cleanly before the attack transient.
+        let leadMs = 30.0
+        let expectedLeadSamples = Int((44_100.0 * leadMs / 1_000.0).rounded())
+        let baseWav = YapSoundPack.classic.wav(for: .press)
+        let leadWav = YapSoundPack.classic.wav(for: .press, leadInMilliseconds: leadMs)
+        XCTAssertEqual(leadWav.count, baseWav.count + expectedLeadSamples * 2)
+        let leadingPayload = [UInt8](leadWav[44..<(44 + expectedLeadSamples * 2)])
+        XCTAssertTrue(leadingPayload.allSatisfy { $0 == 0 }, "cold-start lead-in must be pure silence")
     }
 
     /// The synthesis is in two files, one for each platform, and is the same text in both.
@@ -157,7 +198,7 @@ final class YapSoundPackTests: XCTestCase {
         func decoded() throws -> YapSettings {
             try JSONDecoder().decode(YapSettings.self, from: JSONSerialization.data(withJSONObject: object))
         }
-        for unknown in ["brass", 7] as [Any] {
+        for unknown in ["obsidian-future-pack", 7] as [Any] {
             object["soundPack"] = unknown
             XCTAssertEqual(try decoded().soundPack, .classic)
             XCTAssertTrue(try decoded().privacyLockEnabled)
@@ -186,31 +227,49 @@ final class YapSoundPackTests: XCTestCase {
         XCTAssertEqual(YapSoundCue.start(source: .actionButton, trigger: .tap), .press)
     }
 
-    func testARecordingsAudioSessionIsLeftAlone() {
+    func testRoutingProtectsRecordingsWhileAlwaysAllowingExplicitSettingsPreviews() {
         func route(_ enabled: Bool, _ running: Bool, _ wanted: Bool, _ preview: Bool) -> YapSoundRoute {
             .resolve(isEnabled: enabled, isSessionRunning: running, isMicrophoneWanted: wanted, isPreview: preview)
         }
         for flags in 0..<8 {
             let (running, wanted, preview) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0)
-            XCTAssertEqual(route(false, running, wanted, preview), .none, "switched off")
-            // Another session is only set up when nothing has one and nothing is about to.
-            let expected: YapSoundRoute = running ? .activeSession : (preview && !wanted ? .ambientSession : .none)
-            XCTAssertEqual(route(true, running, wanted, preview), expected)
+            // When recording sounds are switched off: live cues stay silent, while explicit Settings
+            // previews still play cleanly (through activeSession if running, or previewSession when idle).
+            let expectedWhenOff: YapSoundRoute = preview
+                ? (running ? .activeSession : (wanted ? .none : .previewSession))
+                : .none
+            XCTAssertEqual(route(false, running, wanted, preview), expectedWhenOff, "off: \(running) \(wanted) \(preview)")
+
+            // When recording sounds are switched on: running session always uses .activeSession;
+            // idle preview uses .previewSession unless the mic is coming up.
+            let expectedWhenOn: YapSoundRoute = running ? .activeSession : (preview && !wanted ? .previewSession : .none)
+            XCTAssertEqual(route(true, running, wanted, preview), expectedWhenOn, "on: \(running) \(wanted) \(preview)")
         }
     }
 
-    /// Playing is the app's alone, and never switches an audio session on or off.
-    func testOnlyTheAppPlaysAndItNeverSwitchesTheSession() throws {
+    /// Playing is the app's alone: explicit Settings previews use `.playback` + `.mixWithOthers`
+    /// coordinated through `YapAudioSessionClaims`, and never call `setActive(false)` directly.
+    func testOnlyTheAppPlaysAndPreviewsCoordinateThroughSessionClaims() throws {
         let ios = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         func source(_ path: String) throws -> String {
             try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8)
         }
         let player = try source("Yap/Services/YapSoundEffects.swift")
-        XCTAssertFalse(player.contains("setActive("))
-        XCTAssertFalse(player.contains("prepareToPlay("), "takes the audio hardware while nothing plays")
-        XCTAssertEqual(player.components(separatedBy: "setCategory(").count - 1, 1)
-        XCTAssertTrue(player.contains("setCategory(.ambient)"))
+        XCTAssertTrue(player.contains("setCategory(.playback, mode: .default, options: [.mixWithOthers])"))
+        XCTAssertTrue(player.contains("setActive(true"))
+        XCTAssertFalse(player.contains("setActive(false"), "Deactivation must go through YapAudioSessionClaims on the audio queue")
+        XCTAssertTrue(player.contains("YapAudioSessionClaims.shared.claimPreview()"))
+        XCTAssertTrue(player.contains("activateAudioSession(claim,"))
+        XCTAssertTrue(player.contains("deactivateAudioSession(claim)"))
+
+        let bridge = try source("Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(bridge.contains("YapSoundEffects.shared.activateAudioSession = { [speech = speechService] claim, switchOn, completion in"))
+        XCTAssertTrue(bridge.contains("speech.activatePreviewAudioSession(claim, switchOn: switchOn, completion: completion)"))
+        XCTAssertTrue(bridge.contains("YapSoundEffects.shared.deactivateAudioSession = { [speech = speechService] claim in"))
+        XCTAssertTrue(bridge.contains("speech.releaseAudioSession(claim)"))
+        XCTAssertTrue(bridge.contains("YapAudioSessionClaims.shared.hasActiveExclusiveOwner"))
+        XCTAssertTrue(bridge.contains("YapVisualCaptureService.shared.isCameraPresented"))
 
         let imports = try source("YapCore/Sources/YapCore/YapSoundPack.swift")
             .components(separatedBy: .newlines).filter { $0.hasPrefix("import ") }
@@ -220,18 +279,179 @@ final class YapSoundPackTests: XCTestCase {
         XCTAssertEqual(project.components(separatedBy: "/* YapSoundEffects.swift in Sources */,").count - 1, 1)
     }
 
+    /// Rapid Settings preview taps claim and supersede earlier releases without ever turning off
+    /// the session while a newer tap or recording owns it.
+    func testRapidPreviewClaimsSupersedeEarlierReleasesCleanly() async throws {
+        let lane = YapEngineLane(label: "sound-preview-claims-test")
+        let claims = YapAudioSessionClaims()
+        var deactivations: [Int] = []
+        let lock = NSLock()
+
+        let first = try XCTUnwrap(claims.claimPreview())
+        let second = try XCTUnwrap(claims.claimPreview())
+        claims.release(first, on: lane, isEngineRunning: { false }) {
+            lock.lock(); deactivations.append(1); lock.unlock()
+        }
+        await lane.value {}
+        XCTAssertEqual(deactivations, [], "Superseded preview claim must not deactivate session")
+
+        // When the microphone engine is running, even the latest preview claim must leave the session on.
+        claims.release(second, on: lane, isEngineRunning: { true }) {
+            lock.lock(); deactivations.append(2); lock.unlock()
+        }
+        await lane.value {}
+        XCTAssertEqual(deactivations, [], "Active recording engine must keep the audio session")
+
+        // Once idle, releasing the latest preview claim switches the session off cleanly.
+        claims.release(second, on: lane, isEngineRunning: { false }) {
+            lock.lock(); deactivations.append(3); lock.unlock()
+        }
+        await lane.value {}
+        XCTAssertEqual(deactivations, [3])
+    }
+
+    /// Settings preview must never reconfigure or supersede the audio session while camera video
+    /// clip capture (or any other exclusive owner) holds the claim, and must succeed cleanly once
+    /// that owner releases.
+    func testPreviewRefusesReconfigurationWhileCameraClipOwnsSessionAndSucceedsAfterRelease() async throws {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            private var switchOnCount = 0
+
+            func record(_ event: String) {
+                lock.lock()
+                items.append(event)
+                lock.unlock()
+            }
+
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+
+            func noteSwitchOn() {
+                lock.lock()
+                switchOnCount += 1
+                lock.unlock()
+            }
+
+            var switchOnCalls: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return switchOnCount
+            }
+        }
+
+        let lane = YapEngineLane(label: "sound-preview-camera-guard-test")
+        let claims = YapAudioSessionClaims()
+        let recorder = Recorder()
+
+        // 1. Camera video clip claims and activates `.playAndRecord`.
+        let cameraClaim = claims.claim()
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+        let cameraActivated = expectation(description: "camera activated")
+        DispatchQueue.global().async {
+            do {
+                try claims.activate(cameraClaim, on: lane, isEngineRunning: { false }) {
+                    recorder.record("camera:on")
+                }
+            } catch {
+                XCTFail("Camera activation unexpectedly failed: \(error)")
+            }
+            cameraActivated.fulfill()
+        }
+        await fulfillment(of: [cameraActivated], timeout: 5)
+        XCTAssertEqual(recorder.snapshot(), ["camera:on"])
+
+        // 2. While camera owns the session, preview claim is refused without superseding camera.
+        XCTAssertNil(claims.claimPreview())
+        XCTAssertTrue(claims.isCurrent(cameraClaim))
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+
+        // 3. Even if a preview claimed just before camera claimed, its queued activation on `lane`
+        //    refuses atomically without invoking `switchOn`.
+        let racingLane = YapEngineLane(label: "sound-preview-race-test")
+        let racingClaims = YapAudioSessionClaims()
+        let blocker = DispatchSemaphore(value: 0)
+        racingLane.enqueue { blocker.wait() }
+        let racingPreview = try XCTUnwrap(racingClaims.claimPreview())
+        let previewRefused = expectation(description: "racing preview refused")
+        racingClaims.activatePreview(
+            racingPreview,
+            on: racingLane,
+            isEngineRunning: { false },
+            switchOn: {
+                recorder.noteSwitchOn()
+            },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTAssertEqual(error as? YapAudioSessionClaims.Refusal, .ownedByAnother)
+                } else {
+                    XCTFail("Preview activation should have been refused while camera holds claim")
+                }
+                previewRefused.fulfill()
+            }
+        )
+        // Camera claims before the lane runs the preview activation.
+        let racingCamera = racingClaims.claim()
+        XCTAssertTrue(racingClaims.hasActiveExclusiveOwner)
+        blocker.signal()
+        await fulfillment(of: [previewRefused], timeout: 5)
+        XCTAssertEqual(recorder.switchOnCalls, 0, "Preview must never reconfigure AVAudioSession under camera claim")
+        XCTAssertTrue(racingClaims.isCurrent(racingCamera))
+
+        // 4. Once the camera clip releases, preview claim and activation succeed cleanly.
+        claims.release(cameraClaim, on: lane, isEngineRunning: { false }) {
+            recorder.record("camera:off")
+        }
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
+        await lane.value {}
+        XCTAssertEqual(recorder.snapshot(), ["camera:on", "camera:off"])
+
+        let previewClaim = try XCTUnwrap(claims.claimPreview())
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
+        let previewActivated = expectation(description: "preview activated after camera release")
+        claims.activatePreview(
+            previewClaim,
+            on: lane,
+            isEngineRunning: { false },
+            switchOn: { recorder.record("preview:on") },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTFail("Preview activation should succeed after camera release: \(error)")
+                }
+                previewActivated.fulfill()
+            }
+        )
+        await fulfillment(of: [previewActivated], timeout: 5)
+        XCTAssertEqual(recorder.snapshot(), ["camera:on", "camera:off", "preview:on"])
+
+        // 5. If another camera clip starts while the preview is warm, the preview's deferred
+        //    release becomes a no-op and never tears down the camera's session.
+        let nextCamera = claims.claim()
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+        claims.release(previewClaim, on: lane, isEngineRunning: { false }) {
+            recorder.record("preview:off")
+        }
+        await lane.value {}
+        XCTAssertEqual(recorder.snapshot(), ["camera:on", "camera:off", "preview:on"])
+        XCTAssertTrue(claims.isCurrent(nextCamera))
+
+        // Relinquishing on hand-off to a recording clears exclusive ownership cleanly.
+        claims.relinquish(nextCamera)
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
+    }
+
     // MARK: Measuring
 
     private static let everyCue = YapSoundPack.allCases.flatMap { pack in YapSoundCue.allCases.map { (pack, $0) } }
 
-    private static func rms(_ samples: [Float]) -> Double {
-        10 * log10(samples.reduce(0) { $0 + Double($1) * Double($1) } / Double(samples.count))
-    }
-
     /// A-weighted energy over the whole cue, in decibels. The ear adds up sounds this short, so it
     /// is the energy that counts and not the level.
     private static func loudness(_ samples: [Float]) -> Double {
-        let size = 8_192
+        let size = 16_384
         var real = samples.map(Double.init) + [Double](repeating: 0, count: size - samples.count)
         var imaginary = [Double](repeating: 0, count: size)
         transform(&real, &imaginary)

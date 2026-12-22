@@ -242,13 +242,17 @@ struct YapMeetingsRecorderDeckView: View {
         model.isMeetingPaused ? "Paused" : "Recording"
     }
 
-    /// Red while it records, amber while it is paused.
-    private var lampColor: Color {
-        model.isMeetingPaused ? YapDeckInk.amber : YapDeckInk.red
+    /// The pill draws its own lamp, in the status light's colour.
+    private var lampColor: Color? {
+        light(model.deck).indicator(gate: model.pureYapGate, reducesMotion: true).color?.swiftUI
+    }
+
+    private func light(_ deck: YapDeck) -> YapDeckStatusLight {
+        YapDeckStatusLight(deck: deck, isRecording: isRunning, isHeld: isRunning && model.isMeetingPaused)
     }
 
     private func lamp(_ deck: YapDeck) -> some View {
-        YapDeckLED(deck: deck, color: lampColor)
+        light(deck)
     }
 
     private func titleField(ink: Color, prompt: Color) -> some View {

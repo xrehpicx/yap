@@ -398,6 +398,9 @@ final class YapAppModel: ObservableObject {
     /// Numbers Catch-Up summaries, so one that comes back after Privacy Lock was switched
     /// on, or the window changed, is dropped.
     private var summaryTickets = YapSummaryTickets()
+    /// Privacy Lock with a memory: what a model or a Mac was asked for before the lock came on is
+    /// not used after it went off again. An iPhone has no vault.
+    let privacyShutter = YapPrivacyShutter(isVaultLocked: false)
     /// What the widgets show that the sync manager and the camera keep: the Vibes, where
     /// voice is processed, the paired computers and the photos.
     private var widgetObservations = Set<AnyCancellable>()
@@ -436,6 +439,7 @@ final class YapAppModel: ObservableObject {
             privacyLockEnabled: loadedSettings.privacyLockEnabled
         )
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
+        privacyShutter.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
@@ -463,6 +467,12 @@ final class YapAppModel: ObservableObject {
         }
         speechService.onDictationHoldsMicrophone = { [weak self] holds in
             self?.meetingStem.setDictating(holds)
+        }
+        YapSoundEffects.shared.activateAudioSession = { [speech = speechService] claim, switchOn, completion in
+            speech.activatePreviewAudioSession(claim, switchOn: switchOn, completion: completion)
+        }
+        YapSoundEffects.shared.deactivateAudioSession = { [speech = speechService] claim in
+            speech.releaseAudioSession(claim)
         }
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
@@ -2759,6 +2769,12 @@ final class YapAppModel: ObservableObject {
         YapHaptics.light()
     }
 
+    /// Cover number `variant`, which has just been kept.
+    func useMeetingCover(id: String, variant: Int) {
+        meetingAnnotations = store.setMeetingCover(id: id, YapMeetingCoverChoice(variant: variant))
+        YapHaptics.light()
+    }
+
     /// "Use Photo as Cover": a whiteboard or a slide taken during the meeting.
     func useMeetingPhotoAsCover(id: String, photoID: UUID) {
         var choice = meetingAnnotations.covers[id] ?? YapMeetingCoverChoice()
@@ -3095,10 +3111,12 @@ final class YapAppModel: ObservableObject {
     /// A paired Mac's title, then Apple Intelligence's, then one made of the meeting's own
     /// words. With Privacy Lock on no Mac is asked: nothing that was said leaves this iPhone.
     private func title(for said: [YapTranscriptTurn], meeting id: UUID) async -> (String, YapMeetingTitleSource)? {
+        let ticket = privacyShutter.beginRequest()
         // A long meeting is a lot of words, and not the main thread's to go through.
         let excerpt = await Task.detached(priority: .utility) { YapMeetingTitle.excerpt(said) }.value
         guard !Task.isCancelled else { return nil }
-        if let answer = await macTitle(for: excerpt, meeting: id), let title = await Self.accepted(answer, for: said) {
+        if let answer = await macTitle(for: excerpt, meeting: id),
+           let answer = privacyShutter.acceptResponse(ticket: ticket, value: answer), let title = await Self.accepted(answer, for: said) {
             return (title, .mac)
         }
         guard !Task.isCancelled else { return nil }
@@ -3701,33 +3719,87 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - Sound Effects
 
-    /// Chooses the sounds Yap makes, and plays the first of them.
-    func setSoundPack(_ pack: YapSoundPack) {
+    /// Chooses the sounds Yap makes, and auditions its crisp Press → Release signature cadence
+    /// (cancelling any prior preview sequence immediately on rapid taps).
+    func setSoundPack(
+        _ pack: YapSoundPack,
+        onCue: (@MainActor (YapSoundCue) -> Void)? = nil,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
         if settings.soundPack != pack {
             settings.soundPack = pack
             saveSettings()
             yapLog(.app, "sound.pack", ["pack": pack.rawValue])
         }
-        previewSound(.press)
+        previewSoundSequence(
+            [(.press, .zero), (.release, .milliseconds(185))],
+            in: pack,
+            onCue: onCue,
+            onComplete: onComplete
+        )
     }
 
-    /// Plays a sound of the chosen pack, from Settings.
-    func previewSound(_ cue: YapSoundCue) {
-        playSound(cue, isPreview: true)
+    /// Plays a single cue of the chosen pack, from Sound Pack Settings, with synced haptic feedback.
+    func previewSound(_ cue: YapSoundCue, in pack: YapSoundPack? = nil) {
+        let targetPack = pack ?? settings.soundPack
+        let route = soundRoute(isPreview: true)
+        _ = YapSoundEffects.shared.play(cue, in: targetPack, through: route, playHaptic: true)
+    }
+
+    /// Plays a multi-cue audition sequence (e.g. Press → Latch → Release), cancelling any in-flight
+    /// preview sequence cleanly so rapid taps never overlap.
+    func previewSoundSequence(
+        _ steps: [(cue: YapSoundCue, delayAfterPrevious: Duration)],
+        in pack: YapSoundPack? = nil,
+        onCue: (@MainActor (YapSoundCue) -> Void)? = nil,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        let targetPack = pack ?? settings.soundPack
+        YapSoundEffects.shared.playPreviewSequence(
+            steps,
+            in: targetPack,
+            routeProvider: { [weak self] in
+                self?.soundRoute(isPreview: true) ?? .none
+            },
+            onCue: onCue,
+            onComplete: onComplete
+        )
+    }
+
+    /// Pre-warms the Settings preview session when Sound Pack Studio appears.
+    func warmSoundPreview() {
+        YapSoundEffects.shared.warmPreviewSession(
+            for: settings.soundPack,
+            route: soundRoute(isPreview: true)
+        )
+    }
+
+    /// Releases the Settings preview session cleanly when Sound Pack Studio disappears.
+    func endSoundPreview() {
+        YapSoundEffects.shared.endPreviewSession()
+    }
+
+    /// Resolves how a sound may be played without interrupting recording, camera capture, or playback.
+    private func soundRoute(isPreview: Bool) -> YapSoundRoute {
+        let hasOtherAudioOwner = speechService.isEngineWanted
+            || YapVisualCaptureService.shared.isMicrophoneInUse
+            || YapVisualCaptureService.shared.isCameraPresented
+            || YapAudioSessionClaims.shared.hasActiveExclusiveOwner
+        return YapSoundRoute.resolve(
+            isEnabled: settings.soundEffectsEnabled,
+            isSessionRunning: isMicrophoneRunning || speechService.isSpeakingCatchUp
+                || YapMeetingPlayback.isUsingAudioSession,
+            isMicrophoneWanted: hasOtherAudioOwner,
+            isPreview: isPreview
+        )
     }
 
     /// Plays a sound if they are on and it would not get in the way of a recording. Returns
     /// whether it was played.
     @discardableResult
     private func playSound(_ cue: YapSoundCue, isPreview: Bool = false) -> Bool {
-        let route = YapSoundRoute.resolve(
-            isEnabled: settings.soundEffectsEnabled,
-            isSessionRunning: isMicrophoneRunning || speechService.isSpeakingCatchUp
-                || YapMeetingPlayback.isUsingAudioSession,
-            isMicrophoneWanted: speechService.isEngineWanted || YapVisualCaptureService.shared.isMicrophoneInUse,
-            isPreview: isPreview
-        )
-        return YapSoundEffects.shared.play(cue, in: settings.soundPack, through: route)
+        let route = soundRoute(isPreview: isPreview)
+        return YapSoundEffects.shared.play(cue, in: settings.soundPack, through: route, playHaptic: isPreview)
     }
 
     /// The Simulator has no microphone, and takes a meeting or a dictation as recorded without.
@@ -4485,6 +4557,7 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.

@@ -11,13 +11,13 @@ struct VibesSettingsView: View {
         Form {
             Section {
                 Toggle("Real-Photo Day Covers", isOn: model.settingBinding(\.useRealPhotoDayCovers))
-                    .accessibilityIdentifier("vibes_settings_photo_covers")
+                    .yapSettingRow("vibes_settings_photo_covers")
                 Toggle("Automatic Text Recognition (OCR)", isOn: model.settingBinding(\.visualCaptureAutoOCR))
-                    .accessibilityIdentifier("vibes_settings_auto_ocr")
+                    .yapSettingRow("vibes_settings_auto_ocr")
                 Toggle("Sync Visual Captures to Paired Mac", isOn: model.settingBinding(\.syncVisualMediaToMac))
-                    .accessibilityIdentifier("vibes_settings_sync_media")
+                    .yapSettingRow("vibes_settings_sync_media")
                 Toggle("Save Snaps to Photos", isOn: model.settingBinding(\.saveSnapsToPhotos))
-                    .accessibilityIdentifier("vibes_settings_save_to_photos")
+                    .yapSettingRow("vibes_settings_save_to_photos")
             } header: {
                 Text("Day Covers & Visual Capture")
             } footer: {
@@ -26,15 +26,16 @@ struct VibesSettingsView: View {
 
             Section {
                 Toggle("Sound Tagging", isOn: model.settingBinding(\.soundTaggingEnabled))
-                    .accessibilityIdentifier("vibes_settings_sound_tagging")
+                    .yapSettingRow("vibes_settings_sound_tagging")
                 Toggle("Mood Analysis", isOn: model.settingBinding(\.moodAnalysisEnabled))
-                    .accessibilityIdentifier("vibes_settings_mood_analysis")
+                    .yapSettingRow("vibes_settings_mood_analysis")
             } header: {
                 Text("Audio Intelligence")
             } footer: {
                 Text("Sound Tagging notes sounds like laughter, applause or a doorbell beside what was said. Mood Analysis reads a mood off each turn. Both are worked out on this iPhone, and turning one off only affects what is captured from then on.")
             }
         }
+        .yapSettingsPage()
         .navigationTitle("Vibes & Visual Capture")
         .navigationBarTitleDisplayMode(.inline)
     }

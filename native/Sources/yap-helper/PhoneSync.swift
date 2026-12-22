@@ -49,7 +49,8 @@ enum PhoneSyncProtocol {
     static let computeTitleWait: TimeInterval = 12
     /// How many requests with a body over `maxBodyBytes` the server holds at once, from the
     /// first byte of the body to the end of the answer. With one, everything iPhones have
-    /// sent this Mac is never more than a single `maxComputeBodyBytes` and a few small bodies.
+    /// sent this Mac is never more than a single large body (a Studio Voice Isolation clip is the
+    /// largest, `PhoneSyncParityExtraRoute.maxBodyBytes`) and a few small ones.
     static let maxLargeBodies = 1
     /// The most one piece of a stream may send (`POST /v1/compute/stream/chunk`). No more than
     /// `maxBodyBytes`, so a piece never needs one of `maxLargeBodies` and is never held beside
@@ -706,7 +707,9 @@ final class PhoneSyncDiagnosticLog: @unchecked Sendable {
         var data = Data()
         var count = 0
         for raw in lines.prefix(PhoneSyncProtocol.maxLogLines) {
-            guard let line = sanitized(raw) else { continue }
+            // An iPhone scrubs its own log. One that does not must not leave a secret here either.
+            guard let line = sanitized(raw).map({ PrivacyScrubber.scrubDiagnostic($0) })
+            else { continue }
             let entry = Data((prefixed(line, timestamp: stamp, tag: tag) + "\n").utf8)
             guard data.count + entry.count <= PhoneSyncProtocol.maxLogBatchBytes else { break }
             data.append(entry)
@@ -2038,6 +2041,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var vibesEnvironment: () async -> PhoneSyncVibesEnvironment = { PhoneSyncVibesEnvironment() }
         /// This Mac's speech models and local LLM, for compute offload.
         var compute = PhoneSyncComputeHost()
+        /// What this Mac's other models do for a paired iPhone. Closed until the app says otherwise.
+        var parity = PhoneSyncParityHost()
         /// The meeting or Ambient session on this Mac, for an iPhone to watch and steer.
         var remote = PhoneSyncRemoteHost()
         /// What is selected on this Mac, for Reach. Until the app supplies the real thing there
@@ -2071,6 +2076,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let vibes = PhoneSyncVibesStore()
     /// Transcriptions and polishes in flight for paired iPhones.
     let computeJobs = PhoneSyncComputeJobs()
+    /// Voice isolation and cover art. In the same slot as transcribing, so neither runs beside it.
+    private(set) lazy var parity = PhoneSyncParityHandler(host: host.parity, jobs: computeJobs)
     /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
     let streams: PhoneSyncStreamStore
     /// Which sealed requests have been taken already. See `PhoneSyncE2EEEngine.swift`.
@@ -2151,6 +2158,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(400, "Invalid JSON body")
             }
             return await keepTelemetry(body, device: device)
+        case let path where PhoneSyncParityExtraRoute.isServed(path):
+            return await parity.respond(to: request, device: authenticate(request))
         case PhoneSyncMedia.path:
             return await media.respond(to: request, device: authenticate(request), now: host.now())
         case "/v1/paste":
@@ -2523,7 +2532,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     // MARK: Compute offload
 
     /// The most body bytes a request may announce. Only a paired iPhone gets more than
-    /// `maxBodyBytes`, and only for audio to be transcribed (16 MB) or a photo (10 MB), so nobody
+    /// `maxBodyBytes`, and only for audio to be transcribed (16 MB), a recording to be cleaned up
+    /// (25 MB, as base64) or a photo (10 MB), so nobody
     /// else can make this Mac hold either. A piece of a stream gets no more than anything else
     /// (2 MB), whoever sends it. Called on the server's queue, before any of the body is read.
     func bodyLimit(for head: PhoneSyncHTTPRequest) -> Int {
@@ -2536,6 +2546,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
         switch head.path {
         case PhoneSyncComputeRoute.transcribe: larger = PhoneSyncProtocol.maxComputeBodyBytes
         case PhoneSyncMedia.path: larger = PhoneSyncMedia.maxBodyBytes
+        case let path where PhoneSyncParityExtraRoute.isServed(path):
+            let limit = PhoneSyncParityExtraRoute(rawValue: path)?.maxBodyBytes ?? 0
+            guard limit > PhoneSyncProtocol.maxBodyBytes else { return limit }
+            larger = limit
         case PhoneSyncComputeRoute.streamChunk:
             return min(PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         case PhoneSyncComputeRoute.meetingTitle: return PhoneSyncProtocol.maxMeetingTitleBodyBytes
@@ -2581,6 +2595,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return true
         default:
             return path.hasPrefix(PhoneSyncArtwork.pathPrefix) || PhoneSyncMedia.isItemPath(path)
+                || PhoneSyncParityExtraRoute.isServed(path)
         }
     }
 
