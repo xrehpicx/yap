@@ -210,6 +210,39 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 12,
+            date: "2026-12-21",
+            headline: "Meetings tab first with a tactile Recorder Deck, paired Mac control from the Ambient deck, Glass Blank keyboard with dock blending, 7 synthesized sound packs, and faster dictation over Mac sync.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Meetings First and Hardware Recorder Deck",
+                    "Meetings now opens first in the tab bar alongside a compact hardware Recorder Deck for starting, pausing and tagging live sessions with a single tap.",
+                    category: .meetings
+                ),
+                YapChangelogHighlight(
+                    "Paired Mac Control From Ambient",
+                    "Pick your paired Mac right in the Ambient deck to start or stop Ambient listening remotely, with smooth day scrolling and instant Privacy Lock redaction across devices.",
+                    category: .mac
+                ),
+                YapChangelogHighlight(
+                    "Glass Blank Keyboard and Dock Blending",
+                    "Native Keyboard adds a minimal Blank Glass theme plus Blend with Bottom Dock so keys float cleanly over the system bottom bar.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Seven Synthesized Sound Packs",
+                    "Choose from seven procedural sound packs across dictation, meetings and Ambient, with tactile feedback synthesized on the device.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "Faster, Cleaner Mac-Assisted Dictation",
+                    "Chunk ordering, open-ended phrasing and traffic-noise detection are tightened so dictated sentences finish faster with fewer dropped words.",
+                    category: .compute
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 11,
             date: "2026-12-21",
             headline: "Hardware decks across Camera, Ambient and Meetings, video capture with a rotary lens dial, meeting audio kept by default for platter playback, and a faster, swipeable Yap Keyboard.",

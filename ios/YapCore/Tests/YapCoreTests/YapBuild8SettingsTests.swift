@@ -36,7 +36,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             prefs.keyboardClicks, prefs.hapticFeedbackEnabled, prefs.hapticKeyPress, prefs.hapticModifiers,
             prefs.hapticTrackpad, prefs.keyPressCallouts, prefs.spacebarTrackpad, prefs.longPressAlternates,
             prefs.slideChords, prefs.glideTyping, prefs.gboardGestures, prefs.showToolbarExtras,
-            prefs.autoReturnToLetters
+            prefs.autoReturnToLetters, prefs.blendWithBottomDock
         ] {
             XCTAssertTrue(isOn)
         }
@@ -64,7 +64,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
             "glideTyping", "gboardGestures",
             "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters",
-            "themeID", "themeAppearance"
+            "themeID", "themeAppearance", "blendWithBottomDock"
         ]
         XCTAssertEqual(settings.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(Set(object.keys), settings.union(["dictionaryResetGeneration"]), "a nil date is left out")
@@ -81,7 +81,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
             slideChords: false, glideTyping: false, gboardGestures: false, defaultDeckMode: .abc,
             autoListenOnKeyboardOpen: false, showToolbarExtras: false,
-            autoReturnToLetters: false, themeID: .bramsOrange, themeAppearance: .light,
+            autoReturnToLetters: false, themeID: .bramsOrange, themeAppearance: .light, blendWithBottomDock: false,
             dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)
         )
         XCTAssertFalse(changed.isAtDefaults)

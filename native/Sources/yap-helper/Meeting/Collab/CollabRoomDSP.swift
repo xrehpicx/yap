@@ -12,11 +12,17 @@ final class CollabSourceZeroGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var muted = false
+    /// The recording whose AirPods stem may mute. See `claimMute`.
+    private var muteOwner = 0
+    /// The last mute or unmute of that recording that was made. See `setMuted(_:owner:sequence:)`.
+    private var muteSequence: UInt64 = 0
     private var dictating = false
     private var roomPaused = false
     private var holdUntilUptime: TimeInterval = 0
     private var roomPauseHoldUntilUptime: TimeInterval = 0
-    /// Only rooms zero at the source; solo meetings keep their existing exclude-at-finalize behavior.
+    private var muteHoldUntilUptime: TimeInterval = 0
+    /// Dictation and a room's pause only zero at the source in rooms; solo meetings keep their
+    /// existing exclude-at-finalize behavior. Mute zeroes the mic in both.
     private var armed = false
 
     func setArmed(_ on: Bool) {
@@ -31,9 +37,56 @@ final class CollabSourceZeroGate: @unchecked Sendable {
 
     func setMuted(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
-        if muted && !on { holdUntilUptime = max(holdUntilUptime, now + Self.releaseHoldSeconds) }
-        muted = on
+        changeMuted(on, now: now)
         lock.unlock()
+    }
+
+    /// A recording begins, unmuted. The gate outlives a recording: what the stem of this one says
+    /// comes with the owner returned here, and whatever is still on its way from an earlier one
+    /// is refused from now on.
+    func claimMute(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return changeMuteOwner(now: now)
+    }
+
+    /// The recording of `owner` is over, and nothing of it stays muted. Nothing happens when
+    /// another has begun since.
+    func releaseMute(owner: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == muteOwner else { return }
+        _ = changeMuteOwner(now: now)
+    }
+
+    /// Mutes or unmutes for the recording of `owner`. Whether it is still that recording's gate,
+    /// and whether nothing later than `sequence` has been made, is asked under the lock that the
+    /// change is made under, so nothing can come in between. Returns false, having changed
+    /// nothing, when it is not.
+    @discardableResult
+    func setMuted(
+        _ on: Bool, owner: Int, sequence: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == muteOwner, sequence >= muteSequence else { return false }
+        muteSequence = sequence
+        changeMuted(on, now: now)
+        return true
+    }
+
+    /// Under the lock.
+    private func changeMuteOwner(now: TimeInterval) -> Int {
+        changeMuted(false, now: now)
+        muteSequence = 0
+        muteOwner += 1
+        return muteOwner
+    }
+
+    /// Under the lock.
+    private func changeMuted(_ on: Bool, now: TimeInterval) {
+        if muted && !on { muteHoldUntilUptime = max(muteHoldUntilUptime, now + Self.releaseHoldSeconds) }
+        muted = on
     }
 
     func setDictating(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -57,7 +110,7 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     func shouldZero(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return armed && (muted || dictating || roomPaused || now < holdUntilUptime)
+        return muted || now < muteHoldUntilUptime || (armed && (dictating || roomPaused || now < holdUntilUptime))
     }
 
     func shouldZeroForRoomPause(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {

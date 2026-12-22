@@ -147,7 +147,7 @@ final class AppStore: ObservableObject {
             case "resources", "usage", "performance", "telemetry": return .resources
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "snippets", "learned": return .vocabulary
-            case "updates", "general", "feedback", "app", "home", "homeHeader", "iphone", "phonesync": return .general
+            case "updates", "general", "feedback", "sounds", "app", "home", "homeHeader", "iphone", "phonesync": return .general
             default: return nil
             }
         }
@@ -284,6 +284,8 @@ final class AppStore: ObservableObject {
     // Meeting Notetaker state
     @Published var isRecordingMeeting: Bool = false
     @Published var isMeetingPaused: Bool = false
+    /// The user's own microphone is muted in the meeting being recorded.
+    @Published var isMeetingMicMuted: Bool = false
     @Published var isFinalizingMeeting: Bool = false
     @Published var activeMeetingId: String? = nil
     @Published var finalizingMeetingIds: Set<String> = []
@@ -826,10 +828,14 @@ final class AppStore: ObservableObject {
 
     /// Opens an ambient moment on the Ambient tab, never in MEETINGS: the timeline switches to its
     /// day and expands it, and with `focused` opens the conversation reader scoped to the
-    /// conversation around `timestampSeconds`. Leaves `selectedMeetingId` alone.
-    func openAmbientMoment(id: String, at timestampSeconds: Double? = nil, focused: Bool = false) {
+    /// conversation around `timestampSeconds`, playing from there unless `autoplay` is off.
+    /// Leaves `selectedMeetingId` alone.
+    func openAmbientMoment(
+        id: String, at timestampSeconds: Double? = nil, focused: Bool = false, autoplay: Bool = true
+    ) {
         pendingAmbientJump = AmbientJumpTarget(
-            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused)
+            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused,
+            autoplay: autoplay)
         showingSpeakerProfiles = false
         selectedTab = .ambient
     }
@@ -852,11 +858,14 @@ final class AppStore: ObservableObject {
 
     /// Queues a jump to `seconds` in a saved session: it fires as soon as that session's
     /// transcript is open, and again to start playback once its audio has loaded. Select the
-    /// session after calling this.
-    func prepareMeetingJump(id: String, at seconds: Double) {
-        let jump = MeetingMomentJump(meetingId: id, timestampSeconds: max(0, seconds), segmentId: nil)
+    /// session after calling this. Without `autoplay` the playhead goes there and waits.
+    func prepareMeetingJump(id: String, at seconds: Double, autoplay: Bool = true) {
+        let jump = MeetingMomentJump(
+            meetingId: id, timestampSeconds: max(0, seconds), segmentId: nil, autoplay: autoplay)
         if selectedMeetingDocument?.id == id {
-            pendingMeetingJump = nil
+            // The meeting can be open with its audio let go of (another tab was showing). A jump
+            // that only moves the playhead then waits for the audio: see `handleMomentJump`.
+            pendingMeetingJump = autoplay ? nil : jump
             meetingMomentJump = jump
         } else {
             pendingMeetingJump = jump
@@ -5970,7 +5979,8 @@ private struct SettingsView: View {
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
         SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
         SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
-        SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
+        SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip history privacy", category: .general),
+        SearchEntry(id: "general-sounds", sectionID: "sounds", title: "Sounds & sound pack", keywords: "sounds sound pack clicks audio mute press release latch classic shutter walnut detent transport frost tap felt halo", category: .general),
         SearchEntry(id: "general-iphone", sectionID: "iphone", title: "iPhone Sync", keywords: "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets action button auto-paste autopaste paste", category: .general),
         SearchEntry(id: "general-iphone-compute", sectionID: "iphone", title: "Allow iPhone compute offload", keywords: "compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release notes automatic check install version changelog change log what’s new whats new", category: .general),
@@ -6046,6 +6056,7 @@ private struct SettingsView: View {
                                 if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
                                 if ids.contains("vibesMood") { vibesMoodSection.id("vibesMood") }
                                 if ids.contains("feedback") { feedbackSection.id("feedback") }
+                                if ids.contains("sounds") { soundsSection.id("sounds") }
                                 if ids.contains("iphone") { PhoneSyncSettingsSection(store: store).id("iphone") }
                                 if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
                                 if ids.contains("app") { appSection.id("app") }
@@ -6089,6 +6100,7 @@ private struct SettingsView: View {
                             case .general:
                                 homeSection.id("homeHeader")
                                 feedbackSection.id("feedback")
+                                soundsSection.id("sounds")
                                 PhoneSyncSettingsSection(store: store).id("iphone")
                                 updatesSection.id(Self.updatesAnchor)
                                 appSection.id("app")
@@ -7112,12 +7124,53 @@ private struct SettingsView: View {
                 Text("Show floating indicators")
                 Text("Shows the dictation pill and the draggable meeting recording chip.")
             }
-            Toggle("Play sounds", isOn: binding(\.sounds))
             Toggle(isOn: binding(\.history)) {
                 Text("Keep a history")
                 Text("Saved on this Mac only. The recording of each dictation is kept for a day, except while Ambient is on Privacy Mute or encrypted with Touch ID.")
             }
         }
+    }
+
+    private var soundsSection: some View {
+        Section("Sounds") {
+            Toggle("Play sounds", isOn: binding(\.sounds))
+            if store.config.sounds {
+                Picker("Sound pack", selection: soundPackBinding) {
+                    ForEach(SoundPack.allCases, id: \.self) { pack in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(pack.name)
+                            Text(pack.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                        .tag(pack)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                LabeledContent("Preview") {
+                    HStack(spacing: 6) {
+                        ForEach(SoundCue.allCases, id: \.self) { cue in
+                            Button(cue.name) {
+                                SoundPlayer.shared.play(cue, in: soundPackBinding.wrappedValue)
+                            }
+                            .buttonStyle(MatteButtonStyle())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Choosing a pack saves it and plays its press.
+    private var soundPackBinding: Binding<SoundPack> {
+        Binding(
+            get: { SoundPack.named(store.config.soundPack) },
+            set: { pack in
+                store.updateConfig { $0.soundPack = pack.rawValue }
+                SoundPlayer.shared.play(.press, in: pack)
+            }
+        )
     }
 
     private var voiceCommandsSection: some View {

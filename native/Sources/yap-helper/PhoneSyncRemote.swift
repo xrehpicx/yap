@@ -1,7 +1,8 @@
 import Foundation
 
 // Remote: a paired iPhone watches the meeting or Ambient session on this Mac and steers it. It
-// can start a meeting, stop the session, pause it, mark a moment, and ask what was just said.
+// can start a meeting or turn Always-On Ambient on, stop the session, pause it, mark a moment,
+// and ask what was just said.
 // What was said is the one thing here worth keeping to this Mac: while the Ambient Vault is on,
 // no line and no catch-up leaves it, and nothing that would read one is even asked.
 
@@ -66,6 +67,9 @@ enum PhoneSyncRemoteAction: String, CaseIterable, Sendable {
     /// Starts a meeting, pausing Ambient for it as starting one on this Mac does. Asked again
     /// during a meeting it changes nothing.
     case startMeeting
+    /// Turns Always-On Ambient on, or resumes it when it is paused. Already listening, it changes
+    /// nothing. Declined during a meeting, which it never interrupts.
+    case startAmbient
     /// Stops the meeting, or turns Always-On Ambient off.
     case stopSession
     /// Pauses or resumes the meeting, or mutes and unmutes Ambient.
@@ -142,13 +146,86 @@ enum PhoneSyncRemoteDepth: Equatable, Sendable {
 /// and no action does anything.
 struct PhoneSyncRemoteHost {
     var session: () async -> PhoneSyncRemoteSession = { PhoneSyncRemoteSession() }
-    /// Carries out `startMeeting`, `stopSession`, `togglePause` or `markMoment` on the real
-    /// meeting and Ambient controllers. `catchUp` never reaches it: the engine answers that.
+    /// Carries out every action but `catchUp` on the real meeting and Ambient controllers.
+    /// `catchUp` never reaches it: the engine answers that.
     var perform: @MainActor (PhoneSyncRemoteAction) async -> PhoneSyncRemoteOutcome = { _ in
         PhoneSyncRemoteOutcome(ok: false, message: "Remote control is not available on this Mac.")
     }
     /// What was said in the last `window`. Never asked while `session` says the vault is on.
     var recap: (QuickRecapWindow, PhoneSyncRemoteDepth) async -> PhoneSyncRemoteRecap = { _, _ in .locked }
+}
+
+// MARK: - Turning Ambient on
+
+/// Decides what `startAmbient` does, with the app's side as closures, so a test drives the very
+/// decisions the app makes. It says ok only once Ambient has the microphone (or is on and waiting
+/// for it, as it does on this Mac). When it says no, Ambient is left as it was found: an iPhone
+/// told that nothing started must not have a Mac that starts listening later.
+struct PhoneSyncRemoteAmbientStart {
+    static let meetingIsRecording = "A meeting is already recording."
+    static let yapIsOff = "Yap is switched off on this Mac."
+    static let needsMicrophoneAccess = "Yap needs microphone access on this Mac."
+    static let noMicrophone = "No microphone is available on this Mac."
+    static let changedOnThisMac = "Ambient was paused or turned off on this Mac."
+
+    var isMeetingRecording: @MainActor () -> Bool
+    /// Yap itself is switched off, and Ambient with it, whatever its own switch says.
+    var isYapOff: @MainActor () -> Bool
+    var hasMicrophoneAccess: @MainActor () -> Bool
+    /// What Ambient is doing, once everything asked of it so far has taken effect.
+    var listening: () async -> AmbientRecordingController.Listening
+    /// The Always-On Ambient switch.
+    var setEnabled: @MainActor (Bool) -> Void
+    /// Takes Privacy Mute off, remembering it.
+    var liftMute: @MainActor () -> Void
+    /// Puts that mute back, unless Ambient was muted or unmuted on this Mac since. That is looked
+    /// at as it is put back, never here: what `listening` said may be out of date by then.
+    var restoreMute: @MainActor () -> Void
+
+    @MainActor
+    func run() async -> PhoneSyncRemoteOutcome {
+        func done(_ message: String) -> PhoneSyncRemoteOutcome { PhoneSyncRemoteOutcome(ok: true, message: message) }
+        func declined(_ message: String) -> PhoneSyncRemoteOutcome { PhoneSyncRemoteOutcome(ok: false, message: message) }
+
+        let before = await listening()
+        // Asked after the wait, and nothing is waited for between these and the change below: a
+        // meeting that began meanwhile keeps the microphone.
+        if isMeetingRecording() { return declined(Self.meetingIsRecording) }
+        if isYapOff() { return declined(Self.yapIsOff) }
+        guard hasMicrophoneAccess() else { return declined(Self.needsMicrophoneAccess) }
+
+        if before.isEnabled, !before.isMuted {
+            return done(before.microphone == .open ? "Ambient is already listening." : "Ambient is already on.")
+        }
+        // Unmuted first: a mute left from before Ambient was switched off would otherwise have it
+        // come on deaf, and the microphone is opened once, not twice.
+        if before.isMuted { liftMute() }
+        if !before.isEnabled { setEnabled(true) }
+
+        /// Ambient as it was found: its switch, its mute, and a snooze that still ends when it was to.
+        func putBack() {
+            if !before.isEnabled { setEnabled(false) }
+            if before.isMuted { restoreMute() }
+        }
+
+        let after = await listening()
+        // Asked again, before anything is read into `after`: a meeting may have begun during that
+        // wait too. It keeps the microphone, and Ambient must not come on once it ends.
+        if isMeetingRecording() {
+            putBack()
+            return declined(Self.meetingIsRecording)
+        }
+        guard after.isEnabled, !after.isMuted else { return declined(Self.changedOnThisMac) }
+        switch after.microphone {
+        case .open:
+            return done(before.isEnabled ? "Ambient resumed." : "Ambient started.")
+        case .waiting:
+            return done("Ambient is on and waiting for the microphone.")
+        case .unavailable:
+            putBack()
+            return declined(Self.noMicrophone)
+        }
+    }
 }
 
 // MARK: - What may leave this Mac

@@ -148,7 +148,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         )
     }
 
-    // MARK: - Keyboard: All 25 Settings Reach the Keys
+    // MARK: - Keyboard: All 26 Settings Reach the Keys
 
     /// One row per setting on Settings → Keyboard: how it is changed, and the one field of
     /// the keyboard's runtime settings that has to move with it, and with nothing else.
@@ -184,10 +184,11 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("autoReturnToLetters", { $0.autoReturnToLetters = false }, [\Runtime.autoReturnToLetters]),
         // The theme and whether it follows Light and Dark: two settings, two fields.
         ("themeID", { $0.themeID = .porcelainSculpt }, [\Runtime.themeID]),
-        ("themeAppearance", { $0.themeAppearance = .dark }, [\Runtime.themeAppearance])
+        ("themeAppearance", { $0.themeAppearance = .dark }, [\Runtime.themeAppearance]),
+        ("blendWithBottomDock", { $0.blendWithBottomDock = false }, [\Runtime.blendWithBottomDock])
     ]
 
-    /// Every stored field of the runtime settings, 25 of them, to see which a change moved.
+    /// Every stored field of the runtime settings, 26 of them, to see which a change moved.
     private static let runtimeFields: [PartialKeyPath<YapKeyboardRuntimeSettings>] = [
         \Runtime.autoCapitalization, \Runtime.autoCorrection, \Runtime.checkSpelling, \Runtime.predictiveBar,
         \Runtime.enableCapsLock, \Runtime.smartPunctuation, \Runtime.doubleSpacePeriod, \Runtime.adaptiveHitboxes,
@@ -195,7 +196,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         \Runtime.trackpadHaptics, \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates,
         \Runtime.slideChords, \Runtime.glideTyping, \Runtime.gboardGestures, \Runtime.autoReturnToLetters,
         \Runtime.defaultToABC, \Runtime.autoListenOnOpen, \Runtime.showToolbarExtras,
-        \Runtime.themeID, \Runtime.themeAppearance
+        \Runtime.themeID, \Runtime.themeAppearance, \Runtime.blendWithBottomDock
     ]
 
     /// The names of the fields `YapKeyboardRuntimeSettings` really stores, as the runtime
@@ -205,7 +206,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         "smartPunctuation", "doubleSpacePeriod", "adaptiveHitboxes", "keyboardClicks", "hapticFeedbackEnabled",
         "keyPressHaptics", "modifierHaptics", "trackpadHaptics", "keyCallouts", "spacebarTrackpad",
         "longPressAlternates", "slideChords", "glideTyping", "gboardGestures", "autoReturnToLetters",
-        "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance"
+        "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance",
+        "blendWithBottomDock"
     ]
 
     private func moved(
@@ -225,10 +227,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertFalse(YapKeyboardRuntimeSettings.default.defaultToABC)
     }
 
-    func testEachOfThe25KeyboardSettingsMovesItsOwnRuntimeField() throws {
+    func testEachOfThe26KeyboardSettingsMovesItsOwnRuntimeField() throws {
         XCTAssertEqual(Self.keyboardSettings.count, YapKeyboardPreferences.userConfigurableCount)
-        XCTAssertEqual(Self.keyboardSettings.count, 25)
-        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 25)
+        XCTAssertEqual(Self.keyboardSettings.count, 26)
+        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 26)
 
         // The names are the keys the preferences are saved under: none is missing here.
         let data = try JSONEncoder().encode(YapKeyboardPreferences.default)
@@ -244,25 +246,25 @@ final class YapBuild8IntegrationTests: XCTestCase {
             XCTAssertEqual(moved(from: defaults, to: runtime), Set(setting.moved), setting.name)
         }
 
-        // Between them the 25 settings reach every field the keyboard reads.
+        // Between them the 26 settings reach every field the keyboard reads.
         XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)), Set(Self.runtimeFields))
     }
 
-    func testTheRuntimeSettingsStore25FieldsOneForEachSetting() {
-        // What the struct stores, read off it and not off a list kept here: 25, no more.
+    func testTheRuntimeSettingsStore26FieldsOneForEachSetting() {
+        // What the struct stores, read off it and not off a list kept here: 26, no more.
         let stored = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
-        XCTAssertEqual(stored.count, 25)
+        XCTAssertEqual(stored.count, 26)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
-        XCTAssertEqual(Self.runtimeFields.count, 25)
-        XCTAssertEqual(Set(Self.runtimeFields).count, 25)
+        XCTAssertEqual(Self.runtimeFields.count, 26)
+        XCTAssertEqual(Set(Self.runtimeFields).count, 26)
 
         // One setting, one field: every row names exactly one, and no two the same.
         XCTAssertTrue(Self.keyboardSettings.allSatisfy { $0.moved.count == 1 })
-        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 25)
+        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 26)
 
         // And each on its own, from a start where every other setting is already changed:
-        // putting one back moves its field back and leaves the other twenty-four where they are.
+        // putting one back moves its field back and leaves the other twenty-five where they are.
         var everyChange = YapKeyboardPreferences.default
         for setting in Self.keyboardSettings {
             setting.change(&everyChange)
@@ -293,7 +295,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
                 slideChords: false, glideTyping: false, gboardGestures: false, autoReturnToLetters: false,
                 defaultToABC: true, autoListenOnOpen: false, showToolbarExtras: false,
-                themeID: .porcelainSculpt, themeAppearance: .dark
+                themeID: .porcelainSculpt, themeAppearance: .dark, blendWithBottomDock: false
             )
         )
     }
@@ -994,8 +996,13 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // These two only change what this iPhone shows.
         XCTAssertNil(Button.liveLine.action)
         XCTAssertNil(Button.dismiss.action)
-        // Every action the computer takes has a button.
-        XCTAssertEqual(Set(Button.allCases.compactMap(\.action)), Set(YapRemoteMacActionKind.allCases))
+        // Every action the computer takes has a button, but for the one that starts a session
+        // where there is none: a card and an activity are only there for a session. That
+        // one is the Ambient deck's Listen key.
+        XCTAssertEqual(
+            Set(Button.allCases.compactMap(\.action)), Set(YapRemoteMacActionKind.allCases).subtracting([.startAmbient])
+        )
+        XCTAssertEqual(YapPairedMacState.standby.listenAction, .startAmbient)
 
         XCTAssertEqual(Button.row(for: .ambient, isPaused: false, showingCatchUp: false), [.catchUp, .startMeeting, .markMoment, .stop])
         XCTAssertEqual(Button.row(for: .meeting, isPaused: false, showingCatchUp: false), [.pause, .catchUp, .markMoment, .stop])
@@ -1873,6 +1880,209 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertNil(failure)
     }
 
+    // MARK: - The second read of an Ambient clip the Mac found nothing in
+
+    private let traffic = YapSoundReading(
+        sounds: [YapDetectedSound(tag: .traffic, confidence: 0.7)], mayHoldSpeech: false)
+
+    func testTrafficTheMacFoundNoWordsInIsNotReadAgain() async {
+        let mac = Mac0185(pieces: [:])
+        let (outcome, _, _) = await streamUtterance(to: mac, mode: .ambient, sessionId: "road")
+        XCTAssertEqual(outcome.hearing, .nothing)
+        XCTAssertFalse(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic))
+        // Rain on the same road is still a road with nobody on it.
+        let wet = YapSoundReading(sounds: traffic.sounds + [YapDetectedSound(tag: .weather, confidence: 0.5)], mayHoldSpeech: false)
+        XCTAssertFalse(outcome.hearing.needsLocalRead(isMeeting: false, sounds: wet))
+        // A meeting is always checked: words are why it is recorded.
+        XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: true, sounds: traffic))
+    }
+
+    func testAnEmptyAnswerIsStillCheckedHereWithoutTrafficOrWithAVoiceInIt() {
+        let nothing = YapMacHearing.nothing
+        // No tags at all, whether the tagger ruled speech out or is not in this build.
+        XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: YapSoundReading(sounds: [], mayHoldSpeech: false)))
+        XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: YapSoundReading()))
+        for tag in YapSoundTag.allCases where tag != .traffic {
+            let other = YapSoundReading(sounds: [YapDetectedSound(tag: tag, confidence: 0.9)], mayHoldSpeech: false)
+            XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: other), tag.rawValue)
+        }
+        // Traffic, and somebody may be talking over it.
+        let talking = YapSoundReading(sounds: traffic.sounds, mayHoldSpeech: true)
+        XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: talking))
+        // Traffic, and a sound only a person makes.
+        for tag in [YapSoundTag.laughter, .cough, .crying, .crowd] {
+            let person = YapSoundReading(sounds: traffic.sounds + [YapDetectedSound(tag: tag, confidence: 0.4)], mayHoldSpeech: false)
+            XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: person), tag.rawValue)
+        }
+    }
+
+    func testAMacThatDidNotReadTheClipAlwaysLeavesItToThisIPhoneTrafficOrNot() async {
+        for step in [Mac0185.Step.chunk(0), .chunk(1), .finish] {
+            let mac = Mac0185(pieces: [:], busyAt: step)
+            let (outcome, _, _) = await streamUtterance(to: mac, mode: .ambient, sessionId: "busy-road")
+            XCTAssertEqual(outcome.hearing, .unread, "\(step)")
+            XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic), "\(step)")
+        }
+        for failure in [YapComputeFailure.busy, .timeout, .badResponse] {
+            let outcome = YapThinClientStream.Outcome.fallBack(samples: [], failure: failure)
+            XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic), "\(failure)")
+        }
+        XCTAssertEqual(YapThinClientStream.Outcome.cancelled.hearing, .unread)
+        // Words are words, whatever drove past.
+        XCTAssertFalse(YapMacHearing.words("hello").needsLocalRead(isMeeting: false, sounds: traffic))
+    }
+
+    func testTheTaggerRulesSpeechOutOnlyWhenEverySpeechClassIsUnlikely() {
+        let labels = ["Speech", "Male speech", "Whispering", "Car", "Silence"]
+        XCTAssertFalse(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.02, 0.01, 0.8, 0.1], labels: labels))
+        XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.25, 0.02, 0.01, 0.8, 0.1], labels: labels))
+        XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.3, 0.01, 0.8, 0.1], labels: labels))
+        XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.02, 0.4, 0.8, 0.1], labels: labels))
+    }
+
+    /// Only the two strongest tags of a window are kept, so loud traffic and rain push a third
+    /// off the list. A person there still has to be heard.
+    func testAPersonBehindLouderTrafficAndRainIsNeverTrafficAlone() {
+        func reading(_ windows: [(third: String, prob: Float)]) -> YapSoundReading {
+            let read = windows.map { window -> (sounds: [YapDetectedSound], mayHoldSpeech: Bool) in
+                let labels = ["Speech", "Car", "Rain", window.third]
+                let probs: [Float] = [0.02, 0.90, 0.80, window.prob]
+                return (YapSoundEventRules.sounds(probs: probs, labels: labels),
+                        YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels))
+            }
+            return YapSoundReading(
+                sounds: YapSoundEventRules.merge(read.map(\.sounds)), mayHoldSpeech: read.contains(where: \.mayHoldSpeech))
+        }
+        let crowd = reading([("Crowd", 0.50)])
+        XCTAssertEqual(crowd.sounds.map(\.tag), [.traffic, .weather], "the crowd is not among the tags shown")
+        XCTAssertFalse(crowd.isTrafficAlone)
+        XCTAssertTrue(YapMacHearing.nothing.needsLocalRead(isMeeting: false, sounds: crowd))
+
+        for person in ["Male speech", "Conversation", "Shout", "Chatter", "Hubbub", "Children playing", "Laughter",
+                       "Giggle", "Cheering", "Applause", "Cough", "Crying", "Sigh", "Singing", "Female singing",
+                       "Rapping", "Humming", "Breathing"] {
+            XCTAssertFalse(reading([(person, 0.35)]).isTrafficAlone, person)
+        }
+        // One window with somebody in it is enough, wherever it falls in the clip.
+        XCTAssertFalse(reading([("Crowd", 0.01), ("Crowd", 0.50), ("Crowd", 0.01)]).isTrafficAlone)
+
+        // Nobody there: still a road, and not read twice.
+        XCTAssertTrue(reading([("Crowd", 0.05)]).isTrafficAlone)
+        XCTAssertTrue(reading([("Truck", 0.50)]).isTrafficAlone)
+    }
+
+    /// Only traffic, weather and plain noise are known to say nothing about a person. Every
+    /// other class counts as one, including those nobody listed.
+    func testAnythingButTrafficAndWeatherIsNeverTrafficAlone() {
+        func reading(_ heard: [(label: String, prob: Float)]) -> YapSoundReading {
+            let labels = ["Speech"] + heard.map(\.label)
+            let probs = [0.02] + heard.map(\.prob)
+            return YapSoundReading(
+                sounds: YapSoundEventRules.sounds(probs: probs, labels: labels),
+                mayHoldSpeech: YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels))
+        }
+        let road: [(label: String, prob: Float)] = [("Traffic noise", 0.90)]
+        let wetRoad = road + [("Rain", 0.80)]
+        XCTAssertTrue(reading(road).isTrafficAlone)
+        XCTAssertTrue(reading(wetRoad).isTrafficAlone)
+        for harmless in ["Vehicle", "Motor vehicle (road)", "Engine", "Siren", "Vehicle horn", "Train", "Aircraft",
+                         "Wind", "Thunder", "Water", "Silence", "White noise", "Static"] {
+            XCTAssertTrue(reading(wetRoad + [(harmless, 0.35)]).isTrafficAlone, harmless)
+        }
+
+        for other in ["Hiccup", "Gargling", "Chewing", "Biting", "Burping", "Snoring", "Throat clearing", "Hands",
+                      "Finger snapping", "Walk", "Beatboxing", "Vocal music", "Music", "Radio", "Television", "Dog",
+                      "Door", "Bicycle", "Ice cream truck", "Smoke detector", "Inside", "Noise",
+                      "A class no tagger has yet", ""] {
+            XCTAssertFalse(reading(wetRoad + [(other, 0.35)]).isTrafficAlone, other)
+            XCTAssertFalse(reading(wetRoad + [(other, 0.20)]).isTrafficAlone, "\(other), only just")
+            XCTAssertTrue(reading(wetRoad + [(other, 0.19)]).isTrafficAlone, "\(other), too unlikely to count")
+        }
+    }
+
+    func testProbabilitiesThatCannotBeTrustedNeverRuleSpeechOut() {
+        let labels = ["Speech", "Male speech", "Car"]
+        func skips(_ probs: [Float], _ labels: [String]) -> Bool {
+            let reading = YapSoundReading(
+                sounds: traffic.sounds, mayHoldSpeech: YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels))
+            return !YapMacHearing.nothing.needsLocalRead(isMeeting: false, sounds: reading)
+        }
+        XCTAssertTrue(skips([0.05, 0, 1], labels), "a good answer still rules speech out")
+        for bad in [Float.nan, .infinity, -.infinity, -0.1, 1.1] {
+            XCTAssertFalse(skips([bad, 0.02, 0.8], labels), "\(bad) for speech")
+            XCTAssertFalse(skips([0.05, bad, 0.8], labels), "\(bad) for a later speech class")
+            XCTAssertFalse(skips([0.05, 0.02, bad], labels), "\(bad) for another class")
+        }
+        // Missing, too few, too many, and no speech class to look at.
+        XCTAssertFalse(skips([], labels))
+        XCTAssertFalse(skips([], []))
+        XCTAssertFalse(skips([0.05, 0.02], labels))
+        XCTAssertFalse(skips([0.05, 0.02, 0.8, 0.1], labels))
+        XCTAssertFalse(skips([0.8], ["Car"]))
+    }
+
+    /// A Mac whose answer to a piece is the JSON `piece` makes of it, and whose `finish` is empty.
+    private struct RawAnswers: YapSyncTransport {
+        let piece: @Sendable (YapComputeStreamChunkRequest) -> String
+        var finish: @Sendable (_ sessionId: String) -> String = { #"{"sessionId":"\#($0)","rawText":"","polishedText":null}"# }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            switch request.path {
+            case YapRemoteMacAPI.streamChunkPath:
+                let chunk = try JSONDecoder().decode(YapComputeStreamChunkRequest.self, from: request.body)
+                return YapHTTPResponse(status: 200, body: Data(piece(chunk).utf8))
+            case YapRemoteMacAPI.streamFinishPath:
+                let body = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
+                return YapHTTPResponse(status: 200, body: Data(finish(body.sessionId).utf8))
+            default:
+                return YapHTTPResponse(status: 200, body: Data("{}".utf8))
+            }
+        }
+    }
+
+    func testAMalformedAnswerNeverPassesForAMacThatHeardNothing() async {
+        func hear(_ mac: RawAnswers) async -> (outcome: YapThinClientStream.Outcome, utterance: [Float]) {
+            let stream = YapThinClientStream(
+                macID: studioID, mode: .ambient, sessionId: "malformed",
+                transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: mac)))
+            let utterance = audio(seconds: 3.2)
+            await stream.append(utterance)
+            return (await stream.finish(applyPolish: false), utterance)
+        }
+        let quiet: @Sendable (YapComputeStreamChunkRequest) -> String = {
+            #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq),"text":""}"#
+        }
+        let good = await hear(RawAnswers(piece: quiet))
+        XCTAssertEqual(good.outcome.hearing, .nothing, "both pieces answered, and nobody spoke")
+        XCTAssertFalse(good.outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic))
+
+        // The second of the two pieces is the one answered badly; `finish` is empty and fine.
+        let bad: [(String, @Sendable (YapComputeStreamChunkRequest) -> String)] = [
+            ("text is a number", { #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq),"text":42}"# }),
+            ("text is null", { #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq),"text":null}"# }),
+            ("no text", { #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq)}"# }),
+            ("another piece", { #"{"sessionId":"\#($0.sessionId)","seq":0,"text":""}"# }),
+            ("another stream", { #"{"sessionId":"other","seq":\#($0.seq),"text":""}"# }),
+            ("seq is text", { #"{"sessionId":"\#($0.sessionId)","seq":"1","text":""}"# }),
+        ]
+        var macs = bad.map { name, answer in
+            (name, RawAnswers(piece: { $0.seq == 0 ? quiet($0) : answer($0) }))
+        }
+        // Words in the first piece do not make up for the ones missing from the second.
+        macs.append(("words, then no text", RawAnswers(piece: {
+            $0.seq == 0
+                ? #"{"sessionId":"\#($0.sessionId)","seq":0,"text":"hello"}"#
+                : #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq)}"#
+        })))
+        macs.append(("finish for another stream", RawAnswers(piece: quiet, finish: { _ in #"{"sessionId":"other","rawText":""}"# })))
+        macs.append(("finish with unreadable text", RawAnswers(piece: quiet, finish: { #"{"sessionId":"\#($0)","rawText":42}"# })))
+        for (name, mac) in macs {
+            let (outcome, utterance) = await hear(mac)
+            XCTAssertEqual(outcome, .fallBack(samples: utterance, failure: .badResponse), name)
+            XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic), name)
+        }
+    }
+
     func testABusyMac0185StillCancelsAndFallsBackWhateverItHadAlreadySaid() async {
         // The Mac's owner starts dictating there after the first piece was answered.
         for mode in [YapComputeStreamMode.ambient, .meeting] {
@@ -1970,100 +2180,45 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(outcome.heardByMac, "first part third part")
     }
 
-    func testWordsAreCountedByThePieceTheAnswerNamesNotThePieceThatWasSent() async {
-        // Two pieces go out, `seq` 0 and 1, and the Mac answers both as piece 0, "hello": the
-        // second answer is the first one again. Those words were said once.
-        for mode in [YapComputeStreamMode.ambient, .meeting] {
-            let sent = SentPieces()
-            let replaying = YapThinClientStream.Transport(
-                sendChunk: {
-                    await sent.note($0.seq)
-                    return YapComputeStreamChunkResponse(sessionId: $0.sessionId, seq: 0, text: "hello")
-                },
-                finish: { YapComputeStreamFinishResponse(sessionId: $0.sessionId, rawText: "") },
-                cancel: { _ in }
-            )
-            let stream = YapThinClientStream(macID: studioID, mode: mode, sessionId: "replayed", transport: replaying)
-            await stream.append(audio(seconds: 3.2))
-            let outcome = await stream.finish(applyPolish: false)
-            let seqs = await sent.seqs
-            XCTAssertEqual(seqs, [0, 1], "\(mode): two pieces went out")
-            let accepted = await stream.acceptedChunkCount
-            XCTAssertEqual(accepted, 2, "\(mode): and the Mac took both")
-            let kept = await stream.pieceTranscript
-            XCTAssertEqual(kept, "hello", "\(mode): not \"hello hello\"")
-            let live = await stream.liveText
-            XCTAssertEqual(live, "hello", "\(mode)")
-            guard case .text(let answer) = outcome else {
-                return XCTFail("\(mode): \(outcome)")
-            }
-            XCTAssertEqual(answer.rawText, "hello", "\(mode)")
-            XCTAssertEqual(outcome.heardByMac, "hello", "\(mode): what the timeline gets")
+    func testWordsUnderAnotherPiecesNumberAreNeverTakenForThisPiece() async {
+        func hear(
+            _ answers: [Int: (seq: Int, text: String)], mode: YapComputeStreamMode, seconds: Double = 3.2, finish: String = ""
+        ) async -> (outcome: YapThinClientStream.Outcome, stream: YapThinClientStream, utterance: [Float]) {
+            let stream = YapThinClientStream(
+                macID: studioID, mode: mode, sessionId: "misnumbered",
+                transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: answers, finish: finish))))
+            let utterance = audio(seconds: seconds)
+            await stream.append(utterance)
+            return (await stream.finish(applyPolish: false), stream, utterance)
         }
+        for mode in [YapComputeStreamMode.ambient, .meeting] {
+            // Piece 1 is answered as piece 0, with words that are not its own.
+            let foreign = await hear([0: (0, ""), 1: (0, "foreign")], mode: mode)
+            XCTAssertEqual(foreign.outcome, .fallBack(samples: foreign.utterance, failure: .badResponse), "\(mode)")
+            XCTAssertNil(foreign.outcome.heardByMac, "\(mode)")
+            XCTAssertTrue(foreign.outcome.hearing.needsLocalRead(isMeeting: mode == .meeting, sounds: traffic), "\(mode)")
+            let live = await foreign.stream.liveText
+            XCTAssertEqual(live, "", "\(mode): not shown either")
 
-        // The same over the real requests, as JSON: both `200` bodies say `"seq":0`.
-        let overHTTP = YapThinClientStream(
-            macID: studioID,
-            mode: .ambient,
-            sessionId: "replayed-http",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (0, "hello"), 1: (0, "hello"),
-            ])))
-        )
-        await overHTTP.append(audio(seconds: 3.2))
-        let replayed = await overHTTP.finish(applyPolish: false)
-        XCTAssertEqual(replayed.heardByMac, "hello")
+            // Piece 0 was read, and piece 1 got piece 0's answer again, or nothing under its
+            // number: what was said in piece 1 is not known, so half a transcript is not kept.
+            for replay in ["hello", ""] {
+                let replayed = await hear([0: (0, "hello"), 1: (0, replay)], mode: mode)
+                XCTAssertEqual(replayed.outcome, .fallBack(samples: replayed.utterance, failure: .badResponse), "\(mode)")
+                let kept = await replayed.stream.pieceTranscript
+                XCTAssertEqual(kept, "hello", "\(mode)")
+            }
 
-        // Answers whose `seq` is not the piece just sent, and not in order: the words are put
-        // together in the order the answers name, each once.
-        let shuffled = YapThinClientStream(
-            macID: studioID,
-            mode: .meeting,
-            sessionId: "shuffled",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (2, "third part"), 1: (0, "first part"), 2: (1, "second part"),
-            ])))
-        )
-        await shuffled.append(audio(seconds: 5.5))
-        let outOfOrder = await shuffled.finish(applyPolish: false)
-        XCTAssertEqual(outOfOrder.heardByMac, "first part second part third part")
-        let taken = await shuffled.acceptedChunkCount
-        XCTAssertEqual(taken, 3)
+            // Every piece answered under another one's number.
+            let shuffled = await hear(
+                [0: (2, "third part"), 1: (0, "first part"), 2: (1, "second part")], mode: mode, seconds: 5.5)
+            XCTAssertEqual(shuffled.outcome, .fallBack(samples: shuffled.utterance, failure: .badResponse), "\(mode)")
+            let nothing = await shuffled.stream.pieceTranscript
+            XCTAssertEqual(nothing, "", "\(mode)")
 
-        // One piece answered again after the others, in between two that are new: once, and
-        // where it belongs.
-        let again = YapThinClientStream(
-            macID: studioID,
-            mode: .ambient,
-            sessionId: "again",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (1, "second part"), 1: (0, "first part"), 2: (1, "second part"),
-            ])))
-        )
-        await again.append(audio(seconds: 5.5))
-        let once = await again.finish(applyPolish: false)
-        XCTAssertEqual(once.heardByMac, "first part second part")
-
-        // A replay that comes back empty takes nothing away.
-        let emptied = YapThinClientStream(
-            macID: studioID,
-            mode: .ambient,
-            sessionId: "emptied",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (0, "hello"), 1: (0, ""),
-            ])))
-        )
-        await emptied.append(audio(seconds: 3.2))
-        let stillThere = await emptied.finish(applyPolish: false)
-        XCTAssertEqual(stillThere.heardByMac, "hello")
-    }
-
-    /// The `seq` of every piece a stream sent, in the order it sent them.
-    private actor SentPieces {
-        private(set) var seqs: [Int] = []
-
-        func note(_ seq: Int) {
-            seqs.append(seq)
+            // Words of the whole stream in `finish` still have the last word.
+            let whole = await hear([0: (0, ""), 1: (0, "foreign")], mode: mode, finish: "the whole of it")
+            XCTAssertEqual(whole.outcome.heardByMac, "the whole of it", "\(mode)")
         }
     }
 
@@ -2071,6 +2226,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
     private struct AnswersAs: YapSyncTransport {
         /// By the `seq` of the piece that was sent: the `seq` and `text` of the answer.
         let answers: [Int: (seq: Int, text: String)]
+        var finish = ""
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
             switch request.path {
@@ -2081,9 +2237,9 @@ final class YapBuild8IntegrationTests: XCTestCase {
                     #"{"sessionId":"\#(chunk.sessionId)","seq":\#(answer.seq),"text":"\#(answer.text)","durationSeconds":2,"elapsedMs":41}"#.utf8
                 ))
             case YapRemoteMacAPI.streamFinishPath:
-                let finish = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
+                let body = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
                 return YapHTTPResponse(status: 200, body: Data(
-                    #"{"sessionId":"\#(finish.sessionId)","rawText":"","polishedText":null,"modelUsed":null,"elapsedMs":2,"audioSeconds":0,"polishApplied":false}"#.utf8
+                    #"{"sessionId":"\#(body.sessionId)","rawText":"\#(finish)","polishedText":null,"modelUsed":null,"elapsedMs":2,"audioSeconds":0,"polishApplied":false}"#.utf8
                 ))
             default:
                 let cancel = try JSONDecoder().decode(YapComputeStreamCancelRequest.self, from: request.body)
@@ -2147,23 +2303,27 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
         // Ambient and meetings: each finished utterance is offered to the Mac first, and
         // the same utterance is read here when the Mac does not answer with text.
-        let transcribe = block(in: speech, from: "private func transcribe(_ utterance: YapUtterance, preferred: YapSpeechEngine, isMeeting: Bool) async -> String? {")
+        let transcribe = block(in: speech, from: "private func transcribe(\n        _ utterance: YapUtterance,")
         let macFirst = try XCTUnwrap(transcribe.range(of: "await transcribeOnPairedMac(utterance, isMeeting: isMeeting)"))
         let local = try XCTUnwrap(transcribe.range(of: "await transcribeWithParakeet(utterance.samples"))
         XCTAssertLessThan(macFirst.lowerBound, local.lowerBound)
         XCTAssertTrue(transcribe.contains("return await YapUtteranceRecognizer.transcribe(utterance)"))
-        let onMac = block(in: speech, from: "private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> String? {")
+        let onMac = block(in: speech, from: "private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> YapMacHearing {")
         XCTAssertTrue(onMac.contains("compute.openStream(isMeeting ? .meeting : .ambient)"))
         XCTAssertTrue(onMac.contains("return await stream.finish(applyPolish: false)"))
         XCTAssertTrue(onMac.contains("compute.streamEnded(handle.macID, failure)"))
-        XCTAssertTrue(onMac.contains("return nil"))
-        // What the Mac heard is what its pieces said (`heardByMac`), not `finish`'s
-        // `rawText`, which macOS 0.1.85 leaves empty for Ambient and meetings. With no word
-        // from the Mac at all the answer is `nil`, and the same utterance is read here.
-        XCTAssertTrue(onMac.contains("let heard = outcome?.heardByMac"))
+        XCTAssertTrue(onMac.contains("return .unread"))
+        // What the Mac heard is what its pieces said (`hearing`), not `finish`'s `rawText`,
+        // which macOS 0.1.85 leaves empty for Ambient and meetings. With no word from the Mac
+        // at all the same utterance is read here, unless it was traffic and nobody.
+        XCTAssertTrue(onMac.contains("let heard = YapThinClientStream.Outcome.text(answer).hearing"))
         XCTAssertTrue(onMac.contains("return heard"))
         XCTAssertFalse(onMac.contains("answer.rawText"), "the Mac's words were thrown away here")
-        XCTAssertTrue(transcribe.contains("if let heardByMac = await transcribeOnPairedMac(utterance, isMeeting: isMeeting) {\n            return heardByMac\n        }"))
+        XCTAssertTrue(transcribe.contains("if case .words(let heardByMac) = onMac {\n            return heardByMac\n        }"))
+        let skip = try XCTUnwrap(transcribe.range(of: "guard onMac.needsLocalRead(isMeeting: isMeeting, sounds: sounds) else {"))
+        XCTAssertLessThan(skip.lowerBound, local.lowerBound)
+        // The sound tagger is waited for only when the Mac read the utterance and found nothing.
+        XCTAssertTrue(transcribe.contains("if onMac == .nothing {\n            let sounds = await listening.value"))
 
         // The Ambient tab says where the audio goes from the moment listening starts, and
         // makes no claim about the connection that is not true of it: Yap Sync is not
@@ -2196,7 +2356,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
     // MARK: - The Build
 
-    func testEveryTargetIsVersion0187Build11() throws {
+    func testEveryTargetIsVersion0187Build12() throws {
         let project = try source("Yap.xcodeproj/project.pbxproj")
         func values(of key: String) -> [String] {
             project.components(separatedBy: .newlines)
@@ -2207,8 +2367,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // Yap, Yap Keyboard, the widget extension, the tests and, since Build 9, the locked
         // camera extension, Debug and Release.
         XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 10))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "11", count: 10))
-        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (11)")
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "12", count: 10))
+        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (12)")
 
         // Each target by its name, Debug and Release: none is left a build behind.
         for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "YapCoreTests"] {
@@ -2229,12 +2389,13 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 let settings = String(project[start.upperBound..<close.lowerBound])
                 XCTAssertTrue(settings.contains("isa = XCBuildConfiguration;"), "\(target) \(id)")
                 XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), "\(target) \(id)")
-                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 11;"), "\(target) \(id)")
+                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 12;"), "\(target) \(id)")
             }
         }
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 8;"))
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 9;"))
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 10;"))
+        XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 11;"))
     }
 
     func testEveryNewFileIsInTheTargetItBelongsTo() throws {
@@ -2329,10 +2490,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(link.contains("showUnreadDot: hasUnread"))
         XCTAssertTrue(link.contains("hasUnread = tracker.hasUnread(runningVersion: runningVersion, build: runningBuild)"))
 
-        // Ambient first, then Meetings, and the keyboard is a page of Settings, not a tab.
+        // Meetings first, then Ambient, and the keyboard is a page of Settings, not a tab.
         // Dictation is the second half of the Meetings tab.
         let root = code(try source("Yap/Views/YapRootView.swift"))
-        let tags = [".tag(YapTab.ambient)", ".tag(YapTab.meetings)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
+        let tags = [".tag(YapTab.meetings)", ".tag(YapTab.ambient)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
         let positions = try tags.map { try XCTUnwrap(root.range(of: $0)).lowerBound }
         XCTAssertEqual(positions, positions.sorted())
         XCTAssertFalse(root.contains("YapTab.keyboard"))

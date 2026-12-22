@@ -557,6 +557,42 @@ extension DictationRewriterTests {
             .accept)
     }
 
+    func testThePolishDoesNotCloseAnUnfinishedPhrase() {
+        func polished(_ input: String, _ response: String) -> String {
+            let outcome = DictationRewriter.guarded(response: response, for: input)
+            XCTAssertEqual(outcome.verdict, .accept, input)
+            return outcome.text
+        }
+        XCTAssertEqual(polished("I can just talk and then", "I can just talk and then."), "I can just talk and then")
+        XCTAssertEqual(
+            polished("We try dictation, it will like", "We try dictation, it will like."), "We try dictation, it will like")
+        XCTAssertEqual(polished("we should ship it because", "We should ship it because..."), "We should ship it because")
+        // The rest of the edit is kept, and so is a closing mark that was earned.
+        XCTAssertEqual(polished("This is insane", "This is insane."), "This is insane.")
+        XCTAssertEqual(polished("what is this one for", "What is this one for?"), "What is this one for?")
+        XCTAssertEqual(polished("please turn the lights on.", "Please turn the lights on."), "Please turn the lights on.")
+        XCTAssertEqual(polished("we need pens, paper, etc.", "We need pens, paper, etc."), "We need pens, paper, etc.")
+    }
+
+    func testShouldPolishCountsTheWordsPolishCounts() {
+        XCTAssertFalse(DictationRewriter.shouldPolish(""))
+        XCTAssertFalse(DictationRewriter.shouldPolish("It just works."))
+        XCTAssertFalse(DictationRewriter.shouldPolish("one two three four"))
+        XCTAssertTrue(DictationRewriter.shouldPolish("one two three four five"))
+        XCTAssertTrue(DictationRewriter.shouldPolish("It just works.", formattingRaw: true))
+        XCTAssertTrue(DictationRewriter.shouldPolish(Array(repeating: "word", count: 450).joined(separator: " ")))
+        XCTAssertFalse(DictationRewriter.shouldPolish(Array(repeating: "word", count: 451).joined(separator: " ")))
+    }
+
+    func testWordsAreCountedWhateverTheirApostropheOrScript() {
+        for short in ["I’m on my way", "I'm on my way", "Iʼm on my way", "'", "’ ' ‘ ʼ '", "we ' ' ' go", "don’t"] {
+            XCTAssertFalse(DictationRewriter.shouldPolish(short), short)
+        }
+        for long in ["I’m on my way home", "I'm on my way home", "où est passé l’été dernier", "мы сегодня идём домой пешком"] {
+            XCTAssertTrue(DictationRewriter.shouldPolish(long), long)
+        }
+    }
+
     func testAcceptsALearnedHintAlongsideOtherCleanup() {
         XCTAssertEqual(
             DictationRewriter.validate(

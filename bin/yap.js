@@ -34,6 +34,7 @@ const DEFAULTS = {
   restoreClipboard: true,
   trailingSpace: true,
   sounds: true,
+  soundPack: 'classic',
   hud: true,
   history: true,
   sendApps: [],
@@ -75,6 +76,7 @@ const DEFAULTS = {
 const CHOICES = {
   mode: ['hold', 'toggle'],
   paste: ['auto', 'always', 'clipboard'],
+  soundPack: ['classic', 'shutter', 'walnut', 'detent', 'transport', 'frost-tap', 'felt-halo'],
   meetingCaptureMode: ['dual-channel', 'single-mic'],
   meetingLanguage: ['auto', 'en', 'multilingual'],
   meetingASRModel: ['fluid-speech-pro', 'parakeet-v2', 'parakeet-v3', 'parakeet-ultra', 'nemotron-lite', 'mlx-qwen3-asr'],

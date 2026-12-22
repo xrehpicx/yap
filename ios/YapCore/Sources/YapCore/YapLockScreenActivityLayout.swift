@@ -377,7 +377,7 @@ public enum YapLockScreenLayout {
         computerName: String = "",
         textSize: YapActivityTextSize
     ) -> YapCatchUpLabelForm {
-        let inner = bannerWidth - 2 * horizontalPadding
+        let inner: Double = bannerWidth - 2 * horizontalPadding
         // What stands in the row and does not give way, the name, and the style the
         // label is set in.
         let fixed: Double
@@ -386,34 +386,55 @@ public enum YapLockScreenLayout {
         if owner == .pairedComputer {
             // The badge: its symbol (as wide as 21 and 25 points), 5, the name, and 8 of
             // padding at each end. Then the label and the clock, 8 between each.
-            let badge = badgeTextSize(textSize)
-            fixed = (badge == .regular ? 21 : 25) + 5 + 16 + 3 * 8 + remoteTrailingWidth(textSize)
+            let badge: YapActivityTextSize = badgeTextSize(textSize)
+            let badgeSymbol: Double = badge == .regular ? 21 : 25
+            let badgeChrome: Double = 5 + 16
+            let badgeGaps: Double = 3 * 8
+            let clock: Double = remoteTrailingWidth(textSize)
+            fixed = badgeSymbol + badgeChrome + badgeGaps + clock
             name = badge.estimatedWidth(of: computerName, style: .caption)
             labelStyle = .caption
         } else {
             // The session's symbol (as wide as 28, 32 and 36 points), its name, the
             // recording dot (6), the label, 8 at least, and the clock: 7 between each.
-            let symbol: Double = textSize == .regular ? 28 : (textSize == .xLarge ? 32 : 36)
-            fixed = symbol + 6 + 8 + 5 * 7 + trailingWidth(textSize)
+            let symbol: Double = pointWidth(textSize, 28, 32, 36)
+            let dotAndGap: Double = 6 + 8
+            let gaps: Double = 5 * 7
+            let clock: Double = trailingWidth(textSize)
+            fixed = symbol + dotAndGap + gaps + clock
             name = textSize.estimatedWidth(of: content.titleText, style: .subheadline)
             labelStyle = .footnote
         }
-        let room = inner - fixed
+        let room: Double = inner - fixed
         // The estimate runs short for a few wide letters ("Meeting Paused" is a twelfth
         // wider than its length says), so the name is counted a tenth wider than
         // estimated. The label is Yap's own words and was measured: "Catch-Up · 15m" is
         // 91 points of caption and 97 of footnote, just under what its length says.
-        let widest = name * estimateMargin
-        let written = textSize.estimatedWidth(of: catchUpLabel(for: content), style: labelStyle)
+        let widest: Double = name * estimateMargin
+        let written: Double = textSize.estimatedWidth(of: catchUpLabel(for: content), style: labelStyle)
         if widest + written <= room {
             return .writtenOut
         }
         // Catch-Up's symbol at its small scale (12, 14 and 16 points), 3, and "5m":
         // figures and an m, which are wider than the average letter by two fifths.
-        let symbol: Double = textSize == .regular ? 12 : (textSize == .xLarge ? 14 : 16)
-        let short = symbol + 3
-            + textSize.estimatedWidth(of: shortCatchUpLabel(for: content), style: labelStyle) * 1.4
-        return widest * smallestNameScaleBesideLabel + short <= room ? .short : .hidden
+        let symbol: Double = pointWidth(textSize, 12, 14, 16)
+        let shortLabel: Double = textSize.estimatedWidth(of: shortCatchUpLabel(for: content), style: labelStyle)
+        let short: Double = symbol + 3 + shortLabel * 1.4
+        let smallestName: Double = widest * smallestNameScaleBesideLabel
+        return smallestName + short <= room ? .short : .hidden
+    }
+
+    /// The one of three widths that goes with `textSize`. A function of its own, with its
+    /// types spelled out: nested conditionals of literals inside a sum are what Xcode 26.3's
+    /// type checker gives up on in a Release build.
+    private static func pointWidth(
+        _ textSize: YapActivityTextSize, _ regular: Double, _ xLarge: Double, _ xxLarge: Double
+    ) -> Double {
+        switch textSize {
+        case .regular: return regular
+        case .xLarge: return xLarge
+        case .xxLarge: return xxLarge
+        }
     }
 
     /// How much wider than estimated a name is counted, when the question is whether

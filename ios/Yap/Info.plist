@@ -53,6 +53,10 @@
 	<string>Yap can optionally use Apple's built-in on-device speech recognition as a local fallback.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Protect your Ambient transcripts and Quick Catch-Up summaries with Privacy Lock.</string>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.yap-dictate.activity.meeting-playback</string>
+	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>

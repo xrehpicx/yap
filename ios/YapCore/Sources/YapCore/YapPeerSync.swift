@@ -842,17 +842,23 @@ public enum YapSyncMerger {
     }
 
     /// Folds a Mac response into local data. Applying the same response twice gives the same result.
+    ///
+    /// - Parameter macClockOffset: the Mac's clock minus this iPhone's, in seconds, from
+    ///   `YapPeerClockSkewEstimator`.
     public static func merge(
         local: YapSyncSnapshot,
         remote: YapSyncResponse,
         deletedDictationIds: Set<UUID> = [],
-        deletedTurnIds: Set<UUID> = []
+        deletedTurnIds: Set<UUID> = [],
+        macClockOffset: TimeInterval = 0
     ) -> YapSyncSnapshot {
         YapSyncSnapshot(
             history: mergeHistory(local.history, remote.dictations, deleted: deletedDictationIds),
             vocabulary: mergeVocabulary(local.vocabulary, remote.vocabulary),
             snippets: mergeSnippets(local.snippets, remote.snippets),
-            turns: mergeTurns(local.turns, remote.ambientTurns, deleted: deletedTurnIds),
+            turns: mergeTurns(
+                local.turns, remote.ambientTurns, deleted: deletedTurnIds, macClockOffset: macClockOffset
+            ),
             // A Mac that does not sync corrections yet leaves the local list as it is.
             learned: remote.learnedCorrections.map { YapLearnedCorrections.merge(local: local.learned, remote: $0) }
                 ?? local.learned
@@ -883,11 +889,13 @@ public enum YapSyncMerger {
     }
 
     /// Union by id, oldest first, matching how `YapSharedStore` keeps turns. A turn deleted
-    /// on this iPhone is not taken back from the Mac.
+    /// on this iPhone is not taken back from the Mac. A sentence both devices heard stays in
+    /// the list twice, the less clear version linked to the other (`YapOneRoomDeduplicator`).
     public static func mergeTurns(
         _ local: [YapTranscriptTurn],
         _ remote: [YapSyncAmbientTurn],
-        deleted: Set<UUID> = []
+        deleted: Set<UUID> = [],
+        macClockOffset: TimeInterval = 0
     ) -> [YapTranscriptTurn] {
         var byId: [UUID: YapTranscriptTurn] = [:]
         for turn in local {
@@ -902,7 +910,7 @@ public enum YapSyncMerger {
             if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
             return $0.id.uuidString < $1.id.uuidString
         }
-        return Array(sorted.suffix(turnLimit))
+        return YapOneRoomDeduplicator.linking(Array(sorted.suffix(turnLimit)), macClockOffset: macClockOffset)
     }
 
     /// Last write wins by `updatedAt`. On a tie the tombstone wins, so a deletion is never undone

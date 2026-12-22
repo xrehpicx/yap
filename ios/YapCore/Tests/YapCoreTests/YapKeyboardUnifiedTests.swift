@@ -241,7 +241,7 @@ final class YapKeyboardUnifiedTests: XCTestCase {
     // MARK: - Settings
 
     func testTheFourNewSettingsSitSideBySide() throws {
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 25, "21, and two from each of two branches")
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 26, "21, two from each of two branches, and the dock switch")
         let defaults = YapKeyboardPreferences.default
         XCTAssertTrue(defaults.glideTyping)
         XCTAssertTrue(defaults.gboardGestures)
@@ -360,7 +360,7 @@ final class YapKeyboardUnifiedTests: XCTestCase {
         // accent is close to their letter caps, Analog Orange's vermilion on cream first.
         XCTAssertTrue(deepened.contains("bramsOrange light"), "\(deepened)")
         XCTAssertLessThanOrEqual(deepened.count, 10, "\(deepened)")
-        print(String(format: "Glide trail: 13 themes in Light and Dark, lowest contrast on the letter cap %.2f to 1; ", lowest)
+        print(String(format: "Glide trail: 15 themes in Light and Dark, lowest contrast on the letter cap %.2f to 1; ", lowest)
             + "accent moved toward black or white on \(deepened.count): \(deepened.joined(separator: ", "))")
 
         // System Glass keeps Yap's orange as it was measured over the system's own keys.
@@ -390,7 +390,7 @@ final class YapKeyboardUnifiedTests: XCTestCase {
         XCTAssertEqual(YapKeyboardTheme.variant(.systemGlass, isDark: true).trayBackdrop, YapThemeColor(0x202020))
         XCTAssertEqual(32 + 0.16 * (255 - 32), 68, accuracy: 0.5)
         // Thirteen themes of Yap's own beside it, every one with a tray and sculpted caps.
-        let own = YapKeyboardThemeID.allCases.filter { $0 != .systemGlass }
+        let own = YapKeyboardThemeID.allCases.filter { !$0.isGlass }
         XCTAssertEqual(own.count, 13)
         for theme in own {
             for isDark in [false, true] {

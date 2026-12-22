@@ -236,11 +236,66 @@ enum Formatter {
             let line = text[..<range.lowerBound].split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
             var ending = ""
             if let last = line.last, last.isLetter || last.isNumber {
-                ending = line.split(separator: " ").count <= 3 ? "," : "."
+                let words = line.split(separator: " ")
+                let hadPeriod = text[range.lowerBound..<kind.lowerBound].contains(".")
+                if hadPeriod, let word = words.last, protectedTrailingAbbreviations.contains(word.lowercased() + ".") {
+                    // "Dear Dr. new line": the period belongs to the word.
+                    ending = "."
+                } else if words.count <= 3 {
+                    ending = ","
+                } else if hadPeriod || !endsOpen(String(line)) {
+                    // A period that was there before the command stays, whatever word it follows.
+                    ending = "."
+                }
             }
             text.replaceSubrange(range, with: ending + breakText)
         }
         return text
+    }
+
+    // MARK: - Unfinished phrases
+
+    /// Words that leave a phrase hanging when it stops on them: "It was built by". Only words
+    /// that rarely end a sentence: "over", "on", "out", "before" or "her" finish too many of
+    /// them ("The meeting is over"). Kept in step with `YapMacFormatter.openEndWords` on the iPhone.
+    private static let openEndWords: Set<String> = [
+        "and", "or", "but", "nor", "because", "like", "if", "when", "where", "while", "which", "as", "than",
+        "whether", "although", "though", "unless", "until", "since",
+        "with", "without", "within", "to", "for", "of", "at", "from", "into", "onto", "upon", "by", "about",
+        "between", "among", "amongst", "against", "during", "toward", "towards", "beside", "beneath",
+        "underneath", "per", "via", "except", "despite",
+        "the", "a", "an", "my", "your", "its", "our", "their",
+    ]
+
+    /// Words that end a sentence on their own ("See you then", "I think so", "I know that") and
+    /// leave it hanging only after one of these: "I can just talk and then".
+    private static let openEndPairs: [String: Set<String>] = [
+        "then": ["and", "but", "so", "or"], "so": ["and", "but", "or"], "that": ["so", "and", "but"],
+    ]
+
+    /// The speaker stopped mid-thought: the last word is one of `openEndWords` or ends one of
+    /// `openEndPairs`, and nothing after it ends the sentence. A comma or a dash does not; a
+    /// period, a question mark or a closing quote does, and so does the period of an
+    /// abbreviation ("etc.").
+    static func endsOpen(_ text: String) -> Bool {
+        var rest = text[...]
+        while let last = rest.last, last.isWhitespace || ",;-–—".contains(last) { rest.removeLast() }
+        let words = rest.split(whereSeparator: \.isWhitespace).suffix(2).map { $0.drop { "\"'“‘([".contains($0) } }
+        // A capital "A" is a name: "We chose plan A".
+        guard let last = words.last, last != "A" else { return false }
+        let word = last.lowercased()
+        if openEndWords.contains(word) { return true }
+        guard words.count == 2, let before = openEndPairs[word] else { return false }
+        return before.contains(words[0].trimmingCharacters(in: .punctuationCharacters).lowercased())
+    }
+
+    /// `edited` without a closing period the speaker never said: when `original` stops
+    /// mid-thought and the edit stops on such a word too, the phrase stays open.
+    static func keepingOpenEnd(_ edited: String, of original: String) -> String {
+        guard endsOpen(original) else { return edited }
+        var open = edited[...]
+        while let last = open.last, last.isWhitespace || last == "." || last == "…" { open.removeLast() }
+        return endsOpen(String(open)) ? String(open) : edited
     }
 
     // MARK: - Disfluencies

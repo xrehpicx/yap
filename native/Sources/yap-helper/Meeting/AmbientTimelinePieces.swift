@@ -53,6 +53,8 @@ struct AmbientJumpTarget: Equatable {
     let sessionId: String
     let timestampSeconds: Double?
     let openFocusedView: Bool
+    /// Whether it plays from that time. When not, the playhead goes there and waits.
+    var autoplay = true
 }
 
 /// Owns the timeline's audio player without republishing its 30 Hz clock to the whole page:
@@ -768,10 +770,11 @@ struct AmbientSpeakerRenamePopover: View {
             return
         }
         let dir = directory
+        let ticket = clips.takeTicket()
         Task.detached(priority: .userInitiated) {
             let wav = AmbientVoiceSamples.extractLiveSpoolClipWAV(in: dir, start: sample.audioStart, end: sample.audioEnd)
             await MainActor.run {
-                guard let wav, !wav.isEmpty else { return }
+                guard clips.honours(ticket), let wav, !wav.isEmpty else { return }
                 liveClipCache[sample.id] = wav
                 clips.toggleClip(sample, wavData: wav)
             }

@@ -3,8 +3,9 @@ import Foundation
 
 // Decides which key a finger that lands near a boundary meant. Geometry comes first and
 // almost always decides alone; only a touch in the sliver between two letters can be tipped
-// toward the letter English makes likelier. It is all arithmetic on a table of 728 bytes:
-// no model, no file, nothing learned from what is typed.
+// toward the letter English makes likelier, or toward the key this user's thumb tends to
+// miss that way. It is all arithmetic on a table of 728 bytes and the 52 small numbers of a
+// `YapThumbDriftProfile`: nothing is learned or stored here.
 
 /// How likely each letter is in English, alone and after another letter.
 public enum YapEnglishLetterModel {
@@ -116,6 +117,8 @@ public struct YapAdaptiveHitboxContext: Equatable, Sendable {
     /// The character just before the cursor. Nil at the start of the field.
     public var previousCharacter: Character?
     public var wordState: YapHitboxWordState
+    /// Where this user's thumbs land on each letter.
+    public var thumbDrift: YapThumbDriftProfile
 
     public init(
         keyboardType: YapKeyboardType = .default,
@@ -123,7 +126,8 @@ public struct YapAdaptiveHitboxContext: Equatable, Sendable {
         isStrictASCII: Bool = false,
         autocorrectionEnabled: Bool = true,
         previousCharacter: Character? = nil,
-        wordState: YapHitboxWordState = .unknown
+        wordState: YapHitboxWordState = .unknown,
+        thumbDrift: YapThumbDriftProfile = .neutral
     ) {
         self.keyboardType = keyboardType
         self.isSecure = isSecure
@@ -131,6 +135,7 @@ public struct YapAdaptiveHitboxContext: Equatable, Sendable {
         self.autocorrectionEnabled = autocorrectionEnabled
         self.previousCharacter = previousCharacter
         self.wordState = wordState
+        self.thumbDrift = thumbDrift
     }
 
     /// Geometry only, whatever the layout.
@@ -205,6 +210,14 @@ public enum YapAdaptiveHitboxEngine {
         return -0.5 * (dx * dx + dy * dy) + languageWeight * clamped
     }
 
+    /// The same score, measured from where this user's thumb lands on the key. `offset` is
+    /// in points.
+    static func score(point: CGPoint, key: YapKeySpec, offset: CGPoint, logProbability: Double) -> Double {
+        score(
+            point: CGPoint(x: point.x - offset.x, y: point.y - offset.y), key: key, logProbability: logProbability
+        )
+    }
+
     /// The middle half of a keycap.
     public static func core(of key: YapKeySpec) -> CGRect {
         let cap = key.visualFrame
@@ -255,8 +268,18 @@ public enum YapAdaptiveHitboxEngine {
             guard let letter = key.output?.first else { return YapEnglishLetterModel.floor }
             return YapEnglishLetterModel.logProbability(of: letter, after: context.previousCharacter)
         }
+        // The middle of a key has already won above, whatever the drift: it only moves the
+        // line between two neighbours.
+        let pitch = context.thumbDrift.isNeutral ? 0 : snapshot.letterPitch ?? 0
+        func offset(_ key: YapKeySpec) -> CGPoint {
+            guard pitch > 0, let letter = key.output?.first else { return .zero }
+            let drift = context.thumbDrift.drift(for: letter)
+            return CGPoint(x: CGFloat(drift.dx) * pitch, y: CGFloat(drift.dy) * pitch)
+        }
         var best = base
-        var bestScore = score(point: location, key: base, logProbability: logProbability(base))
+        var bestScore = score(
+            point: location, key: base, offset: offset(base), logProbability: logProbability(base)
+        )
         let maxDist = min(neighborRadius, neighborWinDistance)
         let maxDistSq = maxDist * maxDist
         let keys = snapshot.keys
@@ -266,7 +289,9 @@ public enum YapAdaptiveHitboxEngine {
             let distSq = YapKeyLayoutSnapshot.distanceSquared(from: location, to: candidate.visualFrame)
             // Looked at within 14 pt, but only allowed to win from within 4.5 pt.
             guard distSq <= maxDistSq else { continue }
-            let candidateScore = score(point: location, key: candidate, logProbability: logProbability(candidate))
+            let candidateScore = score(
+                point: location, key: candidate, offset: offset(candidate), logProbability: logProbability(candidate)
+            )
             if candidateScore > bestScore {
                 best = candidate
                 bestScore = candidateScore

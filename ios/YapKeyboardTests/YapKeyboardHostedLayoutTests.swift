@@ -659,13 +659,16 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(deck.palette.theme, variant)
         XCTAssertEqual(deck.palette.surfaceStyle, .pbtDish)
         XCTAssertTrue(deck.palette.isDark)
-        // The tray: the theme's own, over the system's keyboard material.
-        let tray = YapThemeColor(try XCTUnwrap(surface.view.backgroundColor))
+        // The tray: the theme's own color, a tint of the system's glass or, on glass of the
+        // other kind, all of it, and none of it at the bottom edge.
+        let shades = try XCTUnwrap(trayGradient(of: surface).colors as? [CGColor])
+        let tray = YapThemeColor(UIColor(cgColor: try XCTUnwrap(shades.max { $0.alpha < $1.alpha })))
         let wanted = try XCTUnwrap(variant.tray)
+        XCTAssertEqual(shades.last?.alpha, 0)
         XCTAssertEqual(tray.red, wanted.red, accuracy: 0.004)
         XCTAssertEqual(tray.green, wanted.green, accuracy: 0.004)
         XCTAssertEqual(tray.blue, wanted.blue, accuracy: 0.004)
-        XCTAssertGreaterThanOrEqual(tray.alpha, 0.93)
+        XCTAssertEqual(tray.alpha, try XCTUnwrap(deck.palette.tray.color).alpha, accuracy: 0.004)
 
         // One layer a key, showing an image stretched by its middle: no fill, border,
         // shadow or mask of its own for the compositor to work out.
@@ -714,14 +717,15 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let deck = surface.deck
         XCTAssertEqual(deck.palette.theme, YapKeyboardTheme.variant(.porcelainSculpt, isDark: false))
         XCTAssertEqual(deck.palette.surfaceStyle, .sculptedBevel)
-        XCTAssertNotNil(surface.view.backgroundColor)
+        XCTAssertNotNil(try trayGradient(of: surface).colors)
         let height = host.askedHeight
 
         // Held to Dark in Yap while this keyboard is up.
         save(theme: .porcelainSculpt, appearance: .dark)
         wait { deck.palette.isDark }
         XCTAssertEqual(deck.palette.theme, YapKeyboardTheme.variant(.porcelainSculpt, isDark: true))
-        XCTAssertLessThan(YapThemeColor(try XCTUnwrap(surface.view.backgroundColor)).luminance, 0.02)
+        XCTAssertLessThan(try XCTUnwrap(deck.palette.tray.color).luminance, 0.02)
+        XCTAssertNotNil(try trayGradient(of: surface).colors)
 
         // Blank: the letters lose their legends, and nothing about the layout moves.
         save(theme: .blank, appearance: .dark)
@@ -741,7 +745,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         save(theme: .systemGlass, appearance: .automatic)
         wait { deck.palette.theme.themeID == .systemGlass }
         XCTAssertEqual(deck.palette.surfaceStyle, .flatGlass)
-        XCTAssertEqual(surface.view.backgroundColor, .clear)
+        XCTAssertNil(try trayGradient(of: surface).colors)
+        XCTAssertNil(surface.view.backgroundColor)
         for cap in keycaps(of: deck) {
             XCTAssertNil(cap.contents)
             XCTAssertNotNil(cap.backgroundColor)
@@ -830,7 +835,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let sculptor = YapKeycapSculptor.shared
         let layouts = layouts()
         let letters = layouts[0]
-        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+        for theme in YapKeyboardThemeID.allCases where !theme.isGlass {
             for isDark in [false, true] {
                 for increaseContrast in [false, true] {
                     let name = "\(theme.rawValue) \(isDark ? "dark" : "light")\(increaseContrast ? " increased" : "")"
@@ -1588,7 +1593,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
     /// backdrop of its own and solid keys: white let through at 16% is no dark key on a
     /// light sheet. Everywhere else it is the measured glass, with thirteen themes of
     /// Yap's own beside it that are never let through.
-    func testSystemGlassIsLetThroughOnlyOverGlassOfItsOwnAppearance() {
+    func testSystemGlassIsLetThroughOnlyOverGlassOfItsOwnAppearance() throws {
         func resolve(
             _ theme: YapKeyboardThemeID, field: YapKeyboardAppearanceMode, held: YapKeyboardThemeAppearance
         ) -> YapKeyboardSurfacePalette {
@@ -1601,13 +1606,13 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let dark = resolve(.systemGlass, field: .dark, held: .automatic)
         XCTAssertEqual(alpha(dark.keyFill), 0.16, accuracy: 0.001)
         XCTAssertEqual(alpha(dark.keyPressedFill), 0.30, accuracy: 0.001)
-        XCTAssertNil(dark.trayFill)
+        XCTAssertEqual(dark.tray, .none)
         XCTAssertEqual(dark.cornerRadius, 8.5)
         XCTAssertEqual(dark.surfaceStyle, .flatGlass)
         XCTAssertTrue(dark.usesGlassPlates)
         let light = resolve(.systemGlass, field: .light, held: .automatic)
         XCTAssertEqual(alpha(light.keyFill), 0.78, accuracy: 0.001)
-        XCTAssertNil(light.trayFill)
+        XCTAssertEqual(light.tray, .none)
         XCTAssertEqual(resolve(.systemGlass, field: .dark, held: .dark), dark, "held where the glass already is")
         XCTAssertEqual(resolve(.systemGlass, field: .light, held: .light), light)
 
@@ -1617,17 +1622,17 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             XCTAssertEqual(against.isDark, held == .dark)
             XCTAssertEqual(alpha(against.keyFill), 1)
             XCTAssertEqual(alpha(against.keyPressedFill), 1)
-            XCTAssertEqual(against.trayFill, against.sandboxBackdrop)
+            assertSameColor(against.sandboxBackdrop, try XCTUnwrap(against.tray.color), "held against the glass")
             XCTAssertFalse(against.usesGlassPlates)
             XCTAssertEqual(against.cornerRadius, 8.5)
         }
 
         // A theme of Yap's own is its own caps on its own tray, whatever the glass.
-        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+        for theme in YapKeyboardThemeID.allCases where !theme.isGlass {
             for field in [YapKeyboardAppearanceMode.light, .dark] {
                 let themed = resolve(theme, field: field, held: .automatic)
                 XCTAssertEqual(alpha(themed.keyFill), 1, theme.rawValue)
-                XCTAssertNotNil(themed.trayFill, theme.rawValue)
+                XCTAssertNotEqual(themed.tray, .none, theme.rawValue)
                 XCTAssertTrue(themed.surfaceStyle.isSculpted, theme.rawValue)
                 XCTAssertEqual(themed.cornerRadius, CGFloat(themed.theme.cornerRadius), theme.rawValue)
                 XCTAssertFalse(themed.usesGlassPlates, theme.rawValue)
@@ -1658,6 +1663,122 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             }
         }
         XCTAssertGreaterThanOrEqual(glass, caps.count - 1, file: file, line: line)
+    }
+
+    private func trayGradient(of surface: YapKeyboardSurfaceController) throws -> CAGradientLayer {
+        let tray = try XCTUnwrap(surface.view.subviews.compactMap { $0 as? YapKeyboardTrayView }.first)
+        XCTAssertEqual(tray.bounds.size, surface.view.bounds.size)
+        XCTAssertFalse(tray.isUserInteractionEnabled)
+        return try XCTUnwrap(tray.layer as? CAGradientLayer)
+    }
+
+    /// Phantom in the real keyboard: no key is drawn but the one under a finger, every key
+    /// still takes its touch, and Space is a line.
+    func testPhantomDrawsNoKeysUntilOneIsPressed() throws {
+        save(theme: .phantomGlass, appearance: .automatic)
+        let host = makeHost()
+        host.layOut(width: 402)
+        let surface = try XCTUnwrap(host.surface)
+        let deck = surface.deck
+        XCTAssertEqual(deck.palette.theme.themeID, .phantomGlass)
+        XCTAssertTrue(deck.palette.hidesKeycaps)
+        XCTAssertNil(try trayGradient(of: surface).colors)
+        let caps = keycaps(of: deck)
+        XCTAssertEqual(caps.count, deck.snapshot.keys.filter { $0.role != .blank }.count)
+        for cap in caps {
+            XCTAssertNil(cap.contents)
+            XCTAssertEqual(cap.backgroundColor?.alpha ?? 0, 0)
+        }
+        XCTAssertEqual(caps.filter { $0.borderWidth > 0 }.count, 1, "Space, and nothing else, has a line")
+        for key in deck.snapshot.keys where key.role != .blank {
+            XCTAssertTrue(deck.point(inside: CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY), with: nil))
+        }
+
+        // A press lights the glass at once; the release lets it go in one animation.
+        let renderer = YapKeycapRenderer()
+        renderer.render(deck.snapshot, state: YapKeycapRenderState(
+            palette: deck.palette, shiftState: .off, isShiftHeld: false, isUppercase: false, pressed: [], displayScale: 3
+        ))
+        let index = try XCTUnwrap(deck.snapshot.keys.filter { $0.role != .blank }.firstIndex { $0.output == "t" })
+        let cap = try XCTUnwrap(renderer.capsContainer.sublayers?[index])
+        renderer.setPressed(true, keyID: .character("t"))
+        XCTAssertGreaterThan(cap.backgroundColor?.alpha ?? 0, 0.3)
+        XCTAssertNil(cap.animationKeys(), "nothing to wait for as the finger lands")
+        renderer.setPressed(false, keyID: .character("t"))
+        XCTAssertEqual(cap.backgroundColor?.alpha, 0)
+        XCTAssertEqual(cap.animationKeys()?.count, 1)
+        renderer.setPressed(true, keyID: .character("t"))
+        XCTAssertNil(cap.animationKeys(), "pressed again before it had gone out")
+    }
+
+    /// The trail is one solid shape from tail to finger, whichever way the finger goes.
+    func testTheTrailHasNoHoleUnderTheFinger() throws {
+        for degrees in stride(from: 0.0, to: 360, by: 30) {
+            let (dx, dy) = (cos(degrees * .pi / 180), sin(degrees * .pi / 180))
+            let points = (0...8).map { CGPoint(x: 100 + dx * Double($0) * 8, y: 100 + dy * Double($0) * 8) }
+            let ages = (0...8).map { Double(8 - $0) * 0.015 }
+            let path = try XCTUnwrap(YapGlideTrailLayer.ribbon(through: points, ages: ages))
+            for back in stride(from: 0.0, through: 24, by: 1) {
+                let point = CGPoint(x: points[8].x - dx * back, y: points[8].y - dy * back)
+                XCTAssertTrue(path.contains(point, using: .winding), "\(degrees)°, \(back) pt behind the finger")
+            }
+        }
+    }
+
+    /// "Blend with Bottom Dock", switched while the keyboard is up: the tray's last row of
+    /// pixels goes from nothing to the theme's whole color, and back.
+    func testBlendWithBottomDockChangesTheTraysBottomEdgeWhileUp() throws {
+        save(theme: .nordicSlate, appearance: .automatic)
+        let host = makeHost()
+        host.layOut(width: 402)
+        let surface = try XCTUnwrap(host.surface)
+        let tray = try XCTUnwrap(surface.view.subviews.compactMap { $0 as? YapKeyboardTrayView }.first)
+        func bottomAlpha() throws -> CGFloat {
+            let gradient = try XCTUnwrap(tray.layer as? CAGradientLayer)
+            let last = try XCTUnwrap(gradient.colors?.last)
+            XCTAssertEqual(gradient.locations?.last?.doubleValue, 1)
+            return (last as! CGColor).alpha
+        }
+        XCTAssertEqual(try bottomAlpha(), 0, accuracy: 0.001)
+        var settings = surface.session.settings
+        settings.blendWithBottomDock = false
+        surface.session.settings = settings
+        XCTAssertEqual(try bottomAlpha(), 1, accuracy: 0.001)
+        settings.blendWithBottomDock = true
+        surface.session.settings = settings
+        XCTAssertEqual(try bottomAlpha(), 0, accuracy: 0.001)
+    }
+
+    /// Increase Contrast gives both blank glass themes an outline round every key, in Light
+    /// and in Dark, and Reduce Motion takes the fade away.
+    func testTheBlankGlassThemesKeepToAccessibility() throws {
+        func resolve(
+            _ theme: YapKeyboardThemeID, _ field: YapKeyboardAppearanceMode, _ accessibility: YapKeyboardAccessibility
+        ) -> YapKeyboardSurfacePalette {
+            YapKeyboardSurfacePalette.resolve(
+                appearance: field, fallbackIsDark: false, overSystemBackdrop: true,
+                accessibility: accessibility, isGlassEra: true, theme: theme
+            )
+        }
+        for theme in [YapKeyboardThemeID.glassBlank, .phantomGlass] {
+            for field in [YapKeyboardAppearanceMode.light, .dark] {
+                let usual = resolve(theme, field, YapKeyboardAccessibility())
+                XCTAssertEqual(usual.isDark, field == .dark)
+                XCTAssertEqual(usual.tray, .none)
+                XCTAssertGreaterThan(usual.releaseFade, 0)
+                XCTAssertEqual(usual.keyStroke == nil, theme == .phantomGlass)
+                let contrast = resolve(theme, field, YapKeyboardAccessibility(increaseContrast: true))
+                let system = resolve(.systemGlass, field, YapKeyboardAccessibility(increaseContrast: true))
+                XCTAssertEqual(contrast.keyStroke, try XCTUnwrap(system.keyStroke))
+                XCTAssertEqual(contrast.keyStrokeWidth, 1)
+                XCTAssertEqual(contrast.functionLegendOpacity, 1)
+                XCTAssertEqual(resolve(theme, field, YapKeyboardAccessibility(reduceMotion: true)).releaseFade, 0)
+                if theme == .glassBlank {
+                    XCTAssertLessThan(alpha(usual.keyFill), 0.6)
+                    XCTAssertEqual(alpha(resolve(theme, field, YapKeyboardAccessibility(reduceTransparency: true)).keyFill), 1)
+                }
+            }
+        }
     }
 
     /// The real controller with all three branches in it: System Glass as it was
@@ -1697,19 +1818,24 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(alpha(deck.palette.keyFill), deck.palette.isDark ? 0.16 : 0.78, accuracy: 0.001)
         XCTAssertEqual(deck.palette.cornerRadius, 8.5)
         XCTAssertEqual(surface.view.backgroundColor?.cgColor.alpha ?? 0, 0)
+        XCTAssertNil(try trayGradient(of: surface).colors)
         XCTAssertEqual(deck.palette.glideTrailFill, YapKeyboardSurfacePalette.systemGlideTrail)
         try assertIsMeasuredGlass(deck)
 
         // Every theme of Yap's own, put on in Yap while this keyboard is up.
-        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+        for theme in YapKeyboardThemeID.allCases where !theme.isGlass {
             save(theme: theme, appearance: .dark)
             wait { deck.palette.theme.themeID == theme }
             let variant = YapKeyboardTheme.variant(theme, isDark: true)
             XCTAssertEqual(deck.palette.theme, variant, theme.rawValue)
             try assertIsTheKeyboard(theme.rawValue)
             assertShowsEveryKey(deck, width: width)
-            XCTAssertNotNil(surface.view.backgroundColor, theme.rawValue)
-            XCTAssertGreaterThan(surface.view.backgroundColor?.cgColor.alpha ?? 0, 0.9, theme.rawValue)
+            // The tray is there, and there is nothing of it at the bottom edge, where the
+            // system's strip begins.
+            let shades = try XCTUnwrap(trayGradient(of: surface).colors as? [CGColor], theme.rawValue)
+            XCTAssertGreaterThan(shades.map(\.alpha).max() ?? 0, 0.3, theme.rawValue)
+            XCTAssertEqual(shades.last?.alpha, 0, theme.rawValue)
+            XCTAssertNil(surface.view.backgroundColor, theme.rawValue)
             assertSameColor(deck.palette.glideTrailFill, variant.glideTrail(increaseContrast: false), theme.rawValue)
             for cap in keycaps(of: deck) {
                 XCTAssertNotNil(cap.contents, theme.rawValue)

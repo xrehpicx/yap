@@ -58,7 +58,7 @@ struct MeetingsTabView: View {
 
 // MARK: - Meetings
 
-/// The meetings half: a paired Mac's session, the record composer, and the library.
+/// The meetings half: the recorder deck, a paired Mac's session, and the library.
 private struct MeetingsLibraryView: View {
     @Binding var path: [YapMeetingsRoute]
 
@@ -72,6 +72,10 @@ private struct MeetingsLibraryView: View {
     @State private var titleDraft = ""
     @State private var deleting: YapMeetingLibraryEntry?
     @FocusState private var searchFocused: Bool
+    /// Some of the recorder deck is still below the navigation bar.
+    @State private var isDeckUnderBar = true
+
+    private static let page = "meetings-page"
 
     /// Meetings only: an Ambient moment is on the Ambient tab and in Vibes.
     private var meetings: [YapMeetingLibraryEntry] {
@@ -81,54 +85,70 @@ private struct MeetingsLibraryView: View {
     var body: some View {
         let all = meetings
         let shown = YapMeetingLibrary.filtered(all, filter: filter, query: query)
+        let deck = model.deck
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if let remote = model.remoteMacSession {
-                    YapRemoteMacSessionCard(session: remote)
-                        .padding(.bottom, 12)
-                }
+            VStack(spacing: 0) {
+                // Not in the lazy stack: taken out of it by a quick scroll, the deck could not
+                // say that it had left, and the bar would stay the housing's over the list.
+                YapMeetingsRecorderDeckView(path: $path, isOnScreen: isDeckUnderBar)
+                    .yapDeckPullDown(deck)
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        proxy.frame(in: .named(Self.page)).maxY > 1
+                    } action: { isUnder in
+                        withAnimation(.easeInOut(duration: 0.18)) { isDeckUnderBar = isUnder }
+                    }
 
-                MeetingRecordComposerCard(path: $path)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if let message = model.ambientStatusMessage {
+                        Label(message, systemImage: "exclamationmark.triangle")
+                            .font(.yap(13, relativeTo: .footnote))
+                            .foregroundStyle(YapTheme.danger)
+                            .padding(.top, 14)
+                            .accessibilityIdentifier("meetings_status_message")
+                    }
 
-                if let message = model.ambientStatusMessage {
-                    Label(message, systemImage: "exclamationmark.triangle")
-                        .font(.yap(13, relativeTo: .footnote))
-                        .foregroundStyle(YapTheme.danger)
-                        .padding(.top, 8)
-                        .accessibilityIdentifier("meetings_status_message")
-                }
+                    if let remote = model.remoteMacSession {
+                        YapRemoteMacSessionCard(session: remote)
+                            .padding(.top, 14)
+                    }
 
-                header(count: all.count)
-                    .padding(.top, 26)
+                    header(count: all.count)
+                        .padding(.top, 22)
 
-                if all.isEmpty {
-                    emptyLibrary
-                } else if shown.isEmpty {
-                    noMatches
-                } else {
-                    ForEach(YapMeetingLibrary.days(shown)) { day in
-                        dayHeader(day)
-                        ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
-                            if index > 0 {
-                                YapHairline(faint: true)
-                                    // Past the sleeve, so the covers stand in one column.
-                                    .padding(.leading, 68)
+                    if all.isEmpty {
+                        emptyLibrary
+                    } else if shown.isEmpty {
+                        noMatches
+                    } else {
+                        ForEach(YapMeetingLibrary.days(shown)) { day in
+                            dayHeader(day)
+                            ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
+                                if index > 0 {
+                                    YapHairline(faint: true)
+                                        // Past the sleeve, so the covers stand in one column.
+                                        .padding(.leading, 68)
+                                }
+                                row(entry)
                             }
-                            row(entry)
                         }
                     }
                 }
+                .padding(.horizontal, YapEditorialPalette.margin)
+                .padding(.bottom, 32)
             }
-            .padding(.horizontal, YapEditorialPalette.margin)
-            .padding(.top, 10)
-            .padding(.bottom, 32)
         }
+        .coordinateSpace(.named(Self.page))
         .scrollDismissesKeyboard(.interactively)
         .yapEditorialCanvas()
+        .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
         .toolbar {
             #if DEBUG
-            ToolbarItem(placement: .topBarTrailing) {
-                debugMenu
+            // Two items, for the bar to make a new button when it goes from the housing's to
+            // the page's: the one it has keeps the colour it was first drawn in.
+            if isDeckUnderBar {
+                ToolbarItem(placement: .topBarTrailing) { debugMenu }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) { debugMenu }
             }
             #endif
         }
@@ -482,199 +502,5 @@ struct MeetingLibraryRow: View {
             if isPrivacyLocked { parts.append("What was said is hidden by Privacy Lock") }
         }
         return parts.joined(separator: ", ")
-    }
-}
-
-// MARK: - Record Composer
-
-/// Where a meeting is started, and where the one being recorded lives while it runs.
-///
-///   Idle        a title, if you want one, and Record. Under it: where the audio goes.
-///   Recording   the clock and the microphone's level; a tap opens the live workspace.
-///               Under it: Pause, Bookmark, Stop.
-struct MeetingRecordComposerCard: View {
-    @Binding var path: [YapMeetingsRoute]
-
-    @EnvironmentObject private var model: YapAppModel
-    @ObservedObject private var visual = YapVisualCaptureService.shared
-    @State private var title = ""
-    @FocusState private var titleFocused: Bool
-
-    var body: some View {
-        Group {
-            if model.activeMeeting != nil {
-                recording
-            } else {
-                idle
-            }
-        }
-        .animation(.snappy(duration: 0.22), value: model.activeMeeting?.id)
-        .animation(.snappy(duration: 0.2), value: model.isMeetingPaused)
-    }
-
-    // MARK: Idle
-
-    private var idle: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "note.text")
-                    .font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.2))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField("Meeting title (optional)", text: $title)
-                    .font(.yap(16, relativeTo: .body))
-                    .submitLabel(.go)
-                    .focused($titleFocused)
-                    .onSubmit(start)
-                    .accessibilityIdentifier("meetings_title_field")
-                Button(action: start) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(YapEditorialPalette.accentInk)
-                            .frame(width: 7, height: 7)
-                        Text("Record")
-                    }
-                }
-                .buttonStyle(YapRecordButtonStyle())
-                .accessibilityLabel("Record Meeting")
-                .accessibilityIdentifier("meeting_toggle_button")
-            }
-            .padding(.leading, 14)
-            .padding(.trailing, 10)
-            .padding(.vertical, 10)
-
-            YapHairline(faint: true)
-
-            HStack(spacing: 8) {
-                Text(routeCaption)
-                    .font(.yap(12, relativeTo: .caption1))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .accessibilityIdentifier("meetings_route_caption")
-                Spacer(minLength: 6)
-                Button {
-                    visual.openCamera(from: .meetingsTab)
-                } label: {
-                    Label("Snap Whiteboard", systemImage: "camera.viewfinder")
-                }
-                .buttonStyle(YapQuietActionStyle(emphasized: true))
-                .accessibilityIdentifier("meetings_snap_button")
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 3)
-        }
-        .yapEditorialCard()
-    }
-
-    private func start() {
-        titleFocused = false
-        YapHaptics.medium()
-        if model.startMeeting(titled: title) {
-            title = ""
-        }
-    }
-
-    /// "On device · Parakeet", the Mac the audio is streamed to, or that Ambient Listening
-    /// carries on underneath.
-    private var routeCaption: String {
-        let engine: String
-        if let mac = model.ambientStreamingMacName {
-            engine = "Streaming · \(mac)"
-        } else {
-            switch model.effectiveSpeechEngine {
-            case .parakeetLocal: engine = "On device · Parakeet"
-            case .appleOnDevice: engine = "On device · Apple Speech"
-            }
-        }
-        return model.isAmbientListening ? "\(engine) · Ambient stays on" : engine
-    }
-
-    // MARK: Recording
-
-    private var recording: some View {
-        VStack(spacing: 0) {
-            Button {
-                path.append(.live)
-            } label: {
-                HStack(spacing: 9) {
-                    YapPulsingDot(isActive: !model.isMeetingPaused)
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("\(model.isMeetingPaused ? "Paused" : "Recording") \(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))")
-                            .font(.yap(15, .semibold, mono: true, relativeTo: .subheadline, limit: 1.2))
-                            .foregroundStyle(YapEditorialPalette.ink)
-                    }
-                    YapLiveLevelBar(level: model.audioLevel, isActive: !model.isMeetingPaused, segments: 10)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 3) {
-                        Text("Open Live Workspace")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Image(systemName: "chevron.right")
-                            .imageScale(.small)
-                    }
-                    .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.2))
-                    .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 13)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(MeetingRowButtonStyle())
-            .accessibilityLabel(model.isMeetingPaused ? "Meeting paused. Open live workspace" : "Recording meeting. Open live workspace")
-            .accessibilityIdentifier("meetings_open_live_button")
-
-            YapHairline(faint: true)
-
-            HStack(spacing: 8) {
-                Button {
-                    YapHaptics.light()
-                    model.setMeetingPaused(!model.isMeetingPaused)
-                } label: {
-                    Label(
-                        model.isMeetingPaused ? "Resume" : "Pause",
-                        systemImage: model.isMeetingPaused ? "play.fill" : "pause.fill"
-                    )
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(YapMatteButtonStyle())
-                .accessibilityIdentifier("meeting_pause_button")
-
-                Button {
-                    model.markMoment()
-                } label: {
-                    Label("Bookmark", systemImage: "bookmark")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(YapMatteButtonStyle())
-                .accessibilityIdentifier("ambient_mark_moment_button")
-
-                Button {
-                    YapHaptics.medium()
-                    stop()
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(YapMatteButtonStyle(tint: YapEditorialPalette.stop))
-                .accessibilityLabel("End and Save Meeting")
-                .accessibilityIdentifier("meeting_toggle_button")
-            }
-            .padding(10)
-        }
-        .yapEditorialCard(wash: YapEditorialPalette.accent)
-        .overlay {
-            RoundedRectangle(cornerRadius: YapEditorialPalette.cardRadius, style: .continuous)
-                .strokeBorder(YapEditorialPalette.accent.opacity(0.32), lineWidth: 0.6)
-        }
-    }
-
-    /// Stops the meeting and opens the one that was just saved.
-    private func stop() {
-        let id = model.activeMeeting.map { YapMeetingLibrary.localID($0.id) }
-        model.toggleMeetingRecording()
-        if model.activeMeeting == nil, let id {
-            path = [.meeting(id)]
-        }
     }
 }

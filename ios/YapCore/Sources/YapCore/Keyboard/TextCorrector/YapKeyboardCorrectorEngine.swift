@@ -441,6 +441,14 @@ public struct YapKeyboardCorrectorEngine {
     public var spellChecker: any YapSpellChecking
     public var language: String
 
+    /// What the keyboard has learned from this user: their own next words and completions,
+    /// and the words they stopped Yap correcting. Safe to read from the QuickType queue.
+    public var personalModel: YapPersonalKeyboardModel?
+    /// Offers an emoji for the word in the last slot of the bar. `nil` offers none.
+    public var emojiPredictor: YapEmojiPredictionEngine?
+    /// Offers the answer after a sum that ends in `=`.
+    public var offersInlineMath = false
+
     private var lexiconBox: YapCorrectorLexiconBox = .empty
     private var sessionBox: YapCorrectorSessionBox = .empty
 
@@ -586,7 +594,7 @@ public struct YapKeyboardCorrectorEngine {
         let key = Self.normalized(word)
         guard !key.isEmpty else { return false }
         if sessionSuppressed.contains(key) || lexiconTerms[key] != nil || learnedTerms[key] != nil
-            || textReplacements[key] != nil {
+            || textReplacements[key] != nil || personalModel?.isAllowlisted(key) == true {
             return true
         }
         return !spellChecker.isMisspelled(word, language: language)
@@ -609,14 +617,20 @@ public struct YapKeyboardCorrectorEngine {
 
         if let token = Self.trailingToken(in: context.contextBefore) {
             let evaluation = evaluate(token, in: context, includingCandidates: true)
+            let emoji = Self.isCorrectable(token) ? emojiCandidate(for: token.text, in: context) : nil
             let verbatim = YapQuickTypeCandidate(
                 text: token.text, displayText: "“\(token.text)”", kind: .verbatim
             )
             return YapQuickTypeBarState(
                 verbatim: verbatim,
                 primary: evaluation.candidates.first,
-                secondary: evaluation.candidates.dropFirst().first
+                secondary: emoji ?? evaluation.candidates.dropFirst().first
             )
+        }
+
+        // "245*18=": the answer goes in after the sum, which is left as it was typed.
+        if offersInlineMath, let answer = YapInlineMathEngine.result(forTextBeforeCursor: context.contextBefore) {
+            return YapQuickTypeBarState(primary: YapQuickTypeCandidate(text: answer, kind: .nextWord))
         }
 
         var undo: YapQuickTypeCandidate?
@@ -627,8 +641,19 @@ public struct YapKeyboardCorrectorEngine {
         return YapQuickTypeBarState(
             verbatim: undo ?? predictions.dropFirst(2).first,
             primary: predictions.first,
-            secondary: predictions.dropFirst().first
+            secondary: emojiCandidate(for: nil, in: context) ?? predictions.dropFirst().first
         )
+    }
+
+    /// An emoji for the word at the cursor, which it takes the place of when tapped, or,
+    /// with no word there, for the finished word or phrase before it, which it follows.
+    private func emojiCandidate(for word: String?, in context: YapCorrectorContext) -> YapQuickTypeCandidate? {
+        guard let emojiPredictor,
+              !YapSmartPunctuationEngine.isCodeLike(contextBefore: context.contextBefore, traits: context.traits)
+        else { return nil }
+        let found = word.map { emojiPredictor.predictions(for: $0, model: personalModel, limit: 1) }
+            ?? emojiPredictor.predictions(forTextBeforeCursor: context.contextBefore, model: personalModel, limit: 1)
+        return found.first.map { YapQuickTypeCandidate(text: $0, kind: word == nil ? .nextWord : .completion) }
     }
 
     /// Next-word candidates after a space, from the static table. Empty in a field where
@@ -645,9 +670,15 @@ public struct YapKeyboardCorrectorEngine {
             words = YapNextWordTable.sentenceStarters
         } else {
             let trimmed = String(text.reversed().drop(while: YapTextClass.isInlineSpace).reversed())
-            let previous = Self.trailingToken(in: trimmed)?.text ?? ""
+            let token = Self.trailingToken(in: trimmed)
+            let previous = token?.text ?? ""
             let known = previous.isEmpty ? [] : YapNextWordTable.predictions(after: previous)
-            words = known.isEmpty ? YapNextWordTable.fallback : known
+            let general = known.isEmpty ? YapNextWordTable.fallback : known
+            // What this user usually writes next, then what people in general do.
+            let own = previous.isEmpty ? [] : personalModel?.nextWords(
+                after: previous, beforePrevious: token.flatMap { Self.wordBefore($0) }
+            ) ?? []
+            words = own + general.filter { word in !own.contains { $0.lowercased() == word.lowercased() } }
         }
         return words.prefix(3).map { word in
             var shaped = context.isCapsLockActive ? word.uppercased() : word
@@ -717,6 +748,8 @@ public struct YapKeyboardCorrectorEngine {
             if let expansion = textReplacements[key] {
                 return make(expansion, .textReplacement)
             }
+            // The user has taken this correction back before, and more than once.
+            if personalModel?.isAllowlisted(key) == true { return nil }
             // Mixed case is deliberate ("iPhone"), and capitals outside Caps Lock are an acronym.
             if pattern == .mixed { return nil }
             if pattern == .upper, !isCapsContext { return nil }
@@ -795,7 +828,8 @@ public struct YapKeyboardCorrectorEngine {
             }
         }
         if evaluation.candidates.count < 2 {
-            var completions = spellChecker.completions(forPartialWord: text, language: language)
+            let own = text.count >= 2 ? personalModel?.completions(for: text) ?? [] : []
+            var completions = (own + spellChecker.completions(forPartialWord: text, language: language))
                 .filter { $0.count > text.count }
             let recent = recentlyAccepted
             // Recently accepted words first; the checker's order otherwise.
@@ -847,6 +881,13 @@ public struct YapKeyboardCorrectorEngine {
         }
         guard start < text.endIndex else { return nil }
         return YapTypedToken(text: String(text[start...]), prefix: String(text[..<start]))
+    }
+
+    /// The word before a token, with nothing but spaces between the two.
+    static func wordBefore(_ token: YapTypedToken) -> String? {
+        guard token.prefix.last.map(YapTextClass.isInlineSpace) == true else { return nil }
+        let trimmed = String(token.prefix.reversed().drop(while: YapTextClass.isInlineSpace).reversed())
+        return trailingToken(in: trimmed)?.text
     }
 
     /// Characters a token may not follow and still be corrected: it is then part of a handle,

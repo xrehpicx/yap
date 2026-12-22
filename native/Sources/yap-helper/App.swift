@@ -163,6 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var signalSources: [DispatchSourceSignal] = []
     private var store: AppStore!
     private var windowController: SettingsWindowController!
+    /// A meeting handed over while Yap was still launching.
+    private var handoffAtLaunch: PlaybackHandoff?
     private var changelogWindow: NSWindowController?
     private var hotkeySuspended = false
 
@@ -177,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
                 // A paired iPhone borrowing the recognizer or the LLM gives them back at once.
                 phoneSync?.engine.interactiveDictationBegan()
+                Task(priority: .userInitiated) { await SpeechRewriter.shared.cancelPrewarm() }
             }
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
@@ -306,10 +309,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return try await activeTranscriber.transcribe(samples)
         }
         speakImageController.playStartSound = { [weak self] in
-            self?.playSound(Click.press)
+            self?.playSound(.press)
         }
         speakImageController.playStopSound = { [weak self] in
-            self?.playSound(Click.release)
+            self?.playSound(.release)
         }
         speakImageController.openModelsSettings = { [weak self] in
             guard let self else { return }
@@ -619,6 +622,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.openSettings(tab: .home)
             }
         }
+        // After the window's own opening, which goes to Home.
+        if let handoff = handoffAtLaunch {
+            handoffAtLaunch = nil
+            continueHandoff(handoff)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -648,6 +656,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
         speaker.shutdown()
         onUpdater { $0.installOnQuitIfReady() }
+    }
+
+    // MARK: Same Place (Handoff from the iPhone)
+
+    /// A meeting that was open on the iPhone is picked up here (`PlaybackHandoff`).
+    func application(
+        _ application: NSApplication, continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard userActivity.activityType == PlaybackHandoff.activityType else { return false }
+        guard let handoff = PlaybackHandoff(
+            activityType: userActivity.activityType, userInfo: userActivity.userInfo)
+        else {
+            Log.info("handoff: unreadable meeting place ignored")
+            return false
+        }
+        // Handoff can launch Yap, and may then arrive before there is a window to open.
+        if windowController == nil {
+            handoffAtLaunch = handoff
+        } else {
+            continueHandoff(handoff)
+        }
+        return true
+    }
+
+    func application(
+        _ application: NSApplication, didFailToContinueUserActivityWithType userActivityType: String, error: Error
+    ) {
+        guard userActivityType == PlaybackHandoff.activityType else { return }
+        Log.info("handoff: failed (\((error as NSError).domain) \((error as NSError).code))")
+    }
+
+    private func continueHandoff(_ handoff: PlaybackHandoff) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let session = handoff.findSession()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The vault is asked last, as it is when something opens.
+                let vaultLocked = self.config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable
+                self.openHandoff(handoff.destination(for: session, ambientVaultLocked: vaultLocked))
+            }
+        }
+    }
+
+    @MainActor
+    private func openHandoff(_ destination: PlaybackHandoff.Destination) {
+        store?.openHandoff(destination)
+        switch destination {
+        case .meeting:
+            openSettings(tab: .home)
+        case .ambient:
+            openSettings(tab: .ambient)
+        case .lockedAmbient:
+            openSettings(tab: .ambient)
+            flashHandoffNotice(symbol: "lock.fill", "Locked on this Mac", detail: "Unlock it in Ambient to open it.")
+        case .unavailable:
+            openSettings()
+            flashHandoffNotice(
+                symbol: "iphone", "Not on this Mac", detail: "That meeting isn’t saved here.")
+        }
+    }
+
+    /// Never over a dictation: its own HUD stays up.
+    private func flashHandoffNotice(symbol: String, _ title: String, detail: String) {
+        guard case .idle = phase else { return }
+        hud.flash(symbol: symbol, title, detail: detail, for: 3)
     }
 
     @objc private func handleReopenNotification() {
@@ -894,7 +968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onToggleCollabMute = { [weak self] in
             guard let self else { return }
             self.meetingController.setCollabMuted(!self.meetingController.isCollabMuted)
-            self.playSound(self.meetingController.isCollabMuted ? Click.release : Click.press)
+            self.playSound(self.meetingController.isCollabMuted ? .release : .press)
         }
         store.onRespondToRoomMerge = { [weak self] accept in self?.collab.roomManager?.respondToMerge(accept: accept) }
         store.onSaveRoomVoiceIDs = { [weak self] meetingId in self?.saveRoomVoiceIDs(meetingId: meetingId) }
@@ -1496,6 +1570,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if !previous.localPolish && normalized.localPolish {
             warmLocalPolish()
+        } else if previous.localPolish && !normalized.localPolish {
+            Task { await SpeechRewriter.shared.cancelPrewarm() }
         }
         if !normalized.learnFromEdits {
             editObserver.cancel()
@@ -1897,7 +1973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             beginRecording(click: !isDoubleTap)
             if isDoubleTap {
                 lockHandsFree()
-                playSound(Click.latch)
+                playSound(.latch)
             }
         case .toggle:
             if !spec.isModifierOnly { toggleRecording() }
@@ -2012,7 +2088,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         let result = startMeetingRecording(title: nil, initialMicSamples: initialSamples)
         if case .success = result {
-            playSound(Click.latch)
+            playSound(.latch)
             let preRollSec = Double(initialSamples.count) / MeetingRecorder.targetSampleRate
             Log.info(String(format: "meeting: continued hands-free take as meeting (%.1f s pre-roll)", preRollSec))
         }
@@ -2181,6 +2257,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return PhoneSyncPolishOutput(text: job.text) }
                 let localPolish = await MainActor.run { self.config.localPolish }
                 return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            },
+            prewarmPolish: { [weak self] in
+                // A dictation begun here since the iPhone's first piece has this Mac to itself.
+                await PhoneSyncComputePipeline.prewarmEngine { [weak self] in
+                    guard let self else { return false }
+                    return self.config.localPolish && self.phase.isIdle
+                }
             }
         )
     }
@@ -2353,14 +2436,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // does. The same sound as the hotkey: this Mac's microphone was just opened.
             switch startMeetingRecording(title: nil) {
             case .success:
-                playSound(Click.press)
+                playSound(.press)
                 return done("Meeting started.")
             case .failure(let error):
                 return declined(error.localizedDescription)
             }
+        case .startAmbient:
+            return await startAmbientFromRemote()
         case .stopSession:
             if meetingController.isRecording {
-                playSound(Click.release)
+                playSound(.release)
                 stopMeetingRecording()
                 return done("Meeting stopped.")
             }
@@ -2394,6 +2479,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // Answered by iPhone Sync itself, through `phoneSyncRemoteRecap`.
             return declined("Not an action.")
         }
+    }
+
+    /// Turns Always-On Ambient on, or unmutes it, through the same switch and the same Privacy
+    /// Mute as the window and the menu bar. Never asks for microphone access: whoever could
+    /// answer may not be at this Mac.
+    @MainActor
+    private func startAmbientFromRemote() async -> PhoneSyncRemoteOutcome {
+        let ambient = ambientController
+        let wasEnabled = ambient.snapshot.isEnabled
+        let outcome = await PhoneSyncRemoteAmbientStart(
+            isMeetingRecording: { self.meetingController.isRecording },
+            isYapOff: { self.config.paused },
+            hasMicrophoneAccess: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
+            listening: { await Task.detached(priority: .userInitiated) { ambient.listeningNow() }.value },
+            setEnabled: { enabled in
+                var next = self.config
+                next.ambientEnabled = enabled
+                self.applyConfig(next, persist: true)
+                self.ambientMarkCount = 0
+            },
+            liftMute: { ambient.liftPrivacyMute() },
+            restoreMute: { ambient.restoreLiftedPrivacyMute() }
+        ).run()
+        // The same sound as a meeting an iPhone starts: this Mac's microphone was just opened.
+        if outcome.ok, !wasEnabled { playSound(.press) }
+        return outcome
     }
 
     /// Pins what Ambient just heard, for the button on this Mac and for iPhone Remote alike.
@@ -2539,7 +2650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         pendingHandsFreeStop = false
         phase = .recording(since: Date(), handsFree: handsFree)
         if handsFree { scheduleHandsFreeLimit() }
-        if click { playSound(Click.press) }
+        if click { playSound(.press) }
         if config.hud {
             hud.updateLiveTypingState(.listening)
             hud.show(.listening(handsFree: handsFree, canSwitchToMeeting: handsFree && !meetingController.isRecording))
@@ -3114,7 +3225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.stopLiveStreaming(cancel: false)
 
                 let rawSegments = recorder.stopRaw()
-                playSound(Click.release)
+                playSound(.release)
                 if !usedStreaming, loadTask == nil { loadModel() }
                 let loadTask = usedStreaming ? nil : self.loadTask
                 // Whatever vocabulary is ready now; a take never waits for the screen to be read.
@@ -3444,7 +3555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             await feedTask?.value
             await streamTranscriber?.cancelStreaming(generation: takeID)
         }
-        playSound(Click.release)
+        playSound(.release)
         phase = .idle
         refresh()
         DispatchQueue.main.async { [weak self] in self?.recorder.prepare() }
@@ -3890,9 +4001,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return cachedReplacements.apply(to: text)
     }
 
-    private func playSound(_ sound: NSSound?) {
+    private func playSound(_ cue: SoundCue) {
         guard config.sounds else { return }
-        Click.play(sound)
+        SoundPlayer.shared.play(cue, in: SoundPack.named(config.soundPack))
     }
 
     private static func milliseconds(since date: Date) -> Int {
@@ -3967,6 +4078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.isTranscribing, transcribing)
             publish(\.isRecordingMeeting, meetingController.isRecording)
             publish(\.isMeetingPaused, meetingController.isPaused)
+            publish(\.isMeetingMicMuted, meetingController.isCollabMuted)
             publish(\.isFinalizingMeeting, meetingController.isFinalizing)
             publish(\.activeMeetingId, meetingController.activeSessionID)
             publish(\.finalizingMeetingIds, meetingController.pendingFinalizingSessionIds)
@@ -4511,6 +4623,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Config.persist("localPolish", config.localPolish)
         if config.localPolish {
             warmLocalPolish()
+        } else {
+            Task { await SpeechRewriter.shared.cancelPrewarm() }
         }
         refresh()
     }
@@ -4932,7 +5046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.hud.flash(symbol: event.symbol, event.title, detail: event.detail, for: 5.0)
                 }
                 if self.config.sounds {
-                    self.playSound(Click.press)
+                    self.playSound(.press)
                 }
             }
         }
@@ -5313,10 +5427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func toggleMeetingRecording() {
         if meetingController.isRecording {
-            playSound(Click.release)
+            playSound(.release)
             stopMeetingRecording()
         } else {
-            playSound(Click.press)
+            playSound(.press)
             _ = startMeetingRecording(title: nil)
         }
     }
@@ -5345,7 +5459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func togglePauseMeetingRecording() {
         guard meetingController.isRecording else { return }
         meetingController.togglePause()
-        playSound(meetingController.isPaused ? Click.release : Click.press)
+        playSound(meetingController.isPaused ? .release : .press)
     }
 
     @discardableResult

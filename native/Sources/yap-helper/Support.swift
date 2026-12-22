@@ -247,6 +247,8 @@ struct Config: Codable, Equatable {
     /// never draws a synthetic caret). Disabled by default so live typing stays zero-overhead.
     var typingShimmerAnimation = false
     var sounds = true
+    /// Which sounds Yap plays: a `SoundPack` id. One this build does not know plays as Classic.
+    var soundPack = SoundPack.classic.rawValue
     var hud = true
     var history = true
     /// Bundle identifiers of apps where Yap presses Return after pasting; "*" means every app.
@@ -463,6 +465,7 @@ struct Config: Codable, Equatable {
         liveTypeAsYouSpeak = decode(Bool.self, forKey: .liveTypeAsYouSpeak, default: liveTypeAsYouSpeak)
         typingShimmerAnimation = decode(Bool.self, forKey: .typingShimmerAnimation, default: typingShimmerAnimation)
         sounds = decode(Bool.self, forKey: .sounds, default: sounds)
+        soundPack = decode(String.self, forKey: .soundPack, default: soundPack)
         hud = decode(Bool.self, forKey: .hud, default: hud)
         history = decode(Bool.self, forKey: .history, default: history)
         sendApps = decode([String].self, forKey: .sendApps, default: sendApps)

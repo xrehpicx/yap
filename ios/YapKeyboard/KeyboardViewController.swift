@@ -1337,7 +1337,27 @@ final class KeyboardViewController: UIInputViewController {
         height.priority = UILayoutPriority(999)
         height.isActive = true
         heightConstraint = height
+
+        // The system went Light or Dark with the keyboard up, and the glass behind the keys
+        // with it. The proxy does not follow: it says what the field asked for when the
+        // keyboard came up, for as long as it is up (seen on iOS 27.3).
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (keyboard: Self, _: UITraitCollection) in
+            keyboard.glassDidChangeAppearance()
+        }
     }
+
+    private func glassDidChangeAppearance() {
+        // Not up yet, or gone again: the field may not be asked, and is when it appears.
+        guard viewModel.isVisible else { return }
+        let glassIsDark = traitCollection.userInterfaceStyle == .dark
+        let asked = textDocumentProxy.keyboardAppearance ?? .default
+        outdatedAppearance = asked == (glassIsDark ? .light : .dark) ? asked : nil
+        typing?.hostDidChange(field: currentField())
+    }
+
+    /// What the proxy says of the field's appearance and is no longer so. As long as it goes
+    /// on saying it, the keyboard goes by its own traits, which follow the glass.
+    private var outdatedAppearance: UIKeyboardAppearance?
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -1421,10 +1441,18 @@ final class KeyboardViewController: UIInputViewController {
 
     /// What the focused field asks of the keyboard, read fresh from the proxy.
     private func currentField() -> YapKeyboardFieldContext {
-        YapKeyboardFieldContext(
+        var field = YapKeyboardFieldContext(
             inputTraits: textDocumentProxy,
             needsInputModeSwitchKey: needsInputModeSwitchKey
         )
+        if let outdatedAppearance {
+            if textDocumentProxy.keyboardAppearance == outdatedAppearance {
+                field.appearance = .default
+            } else {
+                self.outdatedAppearance = nil
+            }
+        }
+        return field
     }
 
     /// Contact names and text replacements from the system, and the corrections Yap has

@@ -6,13 +6,13 @@ import WidgetKit
 import YapCore
 import YapTelemetry
 
-/// The four tabs, in tab bar order: Ambient, Meetings, Vibes, Settings. Yap opens on
-/// Ambient. Dictation, which used to be a tab of its own (raw value `0`), is the second
+/// The four tabs, in tab bar order: Meetings, Ambient, Vibes, Settings. Yap opens on
+/// Meetings. Dictation, which used to be a tab of its own (raw value `0`), is the second
 /// half of the Meetings tab (`YapMeetingsSegment.dictation`). The keyboard's page, which
 /// used to be a tab too (raw value `2`), is in Settings (`YapSettingsRoute.keyboard`).
 enum YapTab: Int, Hashable, CaseIterable {
-    case ambient = 1
     case meetings = 0
+    case ambient = 1
     case vibes = 4
     case settings = 3
 }
@@ -47,6 +47,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case models
     case shortcuts
     case privacy
+    case sounds
 
     /// The pages on the way to this one, ending with it.
     var path: [YapSettingsRoute] {
@@ -66,6 +67,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         case "sync", "macsync", "mac_sync": self = .macSync
         case "speech-models", "storage": self = .models
         case "widgets", "controls", "action-button": self = .shortcuts
+        case "sound-effects", "sound-pack": self = .sounds
         default:
             guard let route = YapSettingsRoute(rawValue: linkName.lowercased()) else { return nil }
             self = route
@@ -99,7 +101,7 @@ final class YapAppModel: ObservableObject {
     /// Intent that starts Yap in the background, with no window, finds it ready.
     static let shared = YapAppModel()
 
-    @Published var selectedTab: YapTab = .ambient
+    @Published var selectedTab: YapTab = .meetings
     /// Which half of the Meetings tab is showing.
     @Published var meetingsSegment: YapMeetingsSegment = .meetings
     /// What is pushed in the Meetings tab. Kept here, like `settingsPath`, so a link can
@@ -191,6 +193,12 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var remoteMacMirrorState: YapRemoteMacMirrorState? = nil
     /// The button of the Mac's card that is on its way to the Mac, so it is not sent twice.
     @Published private(set) var remoteMacPendingButton: YapRemoteMacActivityButton? = nil
+    /// How every paired Mac stands: listening, recording, in standby or out of reach.
+    @Published private(set) var pairedMacStatuses: [YapPairedMacLiveStatus] = []
+    /// The device the Ambient deck shows and controls. Yap opens on this iPhone.
+    @Published private(set) var ambientDeckDevice: YapAmbientDeckDevice = .thisDevice
+    /// The deck's control that is on its way to a Mac, so it is not sent twice.
+    @Published private(set) var pendingDeckAction: YapRemoteMacActionKind? = nil
     /// The Mac whose Catch-Up the sheet was opened for, from that Mac's card.
     private var catchUpMacOverride: UUID?
     /// Whose conversation `catchUpSummary` is of.
@@ -222,6 +230,7 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var finishCountdown: Int? = nil
     /// Pause was pressed on the meeting recording.
     @Published private(set) var isMeetingPaused: Bool = false
+    private let meetingStem = YapMeetingStem()
     /// The meeting that was just stopped, while its speakers are gone over once more: its
     /// page says "Identifying speakers…" until this is `nil` again.
     @Published private(set) var identifyingSpeakersMeetingID: UUID? = nil
@@ -257,6 +266,10 @@ final class YapAppModel: ObservableObject {
     private let moodAnalyzer = YapMoodAnalyzer()
     /// Remembers when each Ambient Alert rule last fired.
     private var alertEngine = YapAmbientAlertEngine()
+
+    /// The dictation, or the meeting, being recorded began with a sound, so it ends with one.
+    private var dictationStartWasHeard = false
+    private var meetingStartWasHeard = false
 
     private struct DictationContext {
         var source: YapDictationSource
@@ -420,6 +433,14 @@ final class YapAppModel: ObservableObject {
         }
         speechService.onEngineLost = { [weak self] in
             self?.bridgeDidCool()
+        }
+        // A squeeze of an AirPods stem is a meeting's Pause button. A dictation during a
+        // paused meeting is heard all the same.
+        meetingStem.onPauseChange = { [weak self] paused in
+            self?.setMeetingPaused(paused)
+        }
+        speechService.onDictationHoldsMicrophone = { [weak self] holds in
+            self?.meetingStem.setDictating(holds)
         }
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
@@ -1128,6 +1149,7 @@ final class YapAppModel: ObservableObject {
             isIsland: isIsland
         )
         finishCountdown = nil
+        dictationStartWasHeard = false
         isDictating = true
         activeDictationSource = source
         activeTrigger = trigger
@@ -1198,9 +1220,13 @@ final class YapAppModel: ObservableObject {
                 if source == .actionButton {
                     YapHaptics.medium()
                 }
+                self.dictationStartWasHeard = self.playSound(.start(source: source, trigger: trigger))
             },
             onFinishing: { [weak self] in
                 self?.islandDictationIsFinishing()
+            },
+            onCaptureStopped: { [weak self] in
+                self?.playDictationStopSound()
             },
             onCountdown: { [weak self] seconds in
                 guard let self, self.context?.source == .actionButton || seconds == nil else { return }
@@ -1261,6 +1287,7 @@ final class YapAppModel: ObservableObject {
     /// Stops listening and discards the audio.
     func cancelDictation() {
         guard isDictating else { return }
+        playDictationStopSound()
         speechService.cancelDictation()
         YapOnDeviceRewriter.discardPrewarmedSession()
         let requestId = context?.requestId
@@ -2452,6 +2479,7 @@ final class YapAppModel: ObservableObject {
             YapMeetingAudioRecorder.shared.begin(meeting: meeting.id)
         }
         speechService.setCaptureMeeting(meeting.id)
+        meetingStem.begin()
         // Its speakers are told apart from the first sentence on. The speaker model, if
         // this iPhone has it, is loaded now, off the main thread, so it is there before
         // that sentence ends.
@@ -2464,6 +2492,8 @@ final class YapAppModel: ObservableObject {
         publishMeetingActivity(true)
         // Ambient Listening, if on, carries on underneath: its control stays lit.
         renewAmbientActivity(force: true)
+        // Heard at once when the microphone is already on. Otherwise once it is.
+        meetingStartWasHeard = playSound(.press)
         return true
     }
 
@@ -2502,6 +2532,7 @@ final class YapAppModel: ObservableObject {
             // Ambient Listening underneath, if it is on, hears again.
             speechService.setAmbientCaptureHeld(false)
         }
+        meetingStem.end()
         activeMeeting = nil
         isMeetingPaused = false
         meetingClock = nil
@@ -2516,6 +2547,11 @@ final class YapAppModel: ObservableObject {
         // And its audio ends here with it.
         YapMeetingAudioRecorder.shared.end(meeting: meeting.id)
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
+        // Not in the recording, and before the microphone and its audio session go.
+        if meetingStartWasHeard {
+            meetingStartWasHeard = false
+            playSound(.release)
+        }
         stopConversationCaptureIfIdle()
 
         finishingMeeting = FinishingMeeting(meeting: meeting, clock: stoppedClock, waveform: meetingWaveform.bars)
@@ -2711,6 +2747,8 @@ final class YapAppModel: ObservableObject {
         }
         // Before the microphone is up this is remembered, and the capture begins paused.
         speechService.setAmbientCaptureHeld(paused)
+        // And AirPods say the same as the Pause button.
+        meetingStem.setPaused(paused)
         // Still being recorded, paused or not: the control is told again. So is Yap
         // Ambient: Ambient Listening underneath is held with the meeting, and still on.
         publishMeetingActivity(true)
@@ -2962,6 +3000,7 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.unloadAll()
         deleteTurns(turns.filter { $0.sessionId == uuid })
         YapMeetingAudioRecorder.shared.remove(meeting: uuid)
+        store.forgetPlaybackPlace(of: uuid)
         // And the cover composed for it, last and at once: by now nothing lists the
         // meeting, so no cover is asked for after this, and one asked for before it
         // (while the lines above were taking the meeting apart, or still being drawn)
@@ -3089,6 +3128,9 @@ final class YapAppModel: ObservableObject {
             // Turned off again while the microphone was coming up. The stop that did it
             // has already called the start off; this makes sure of it.
             speechService.stopAmbientCapture()
+        }
+        if failure == nil, activeMeeting != nil, !meetingStartWasHeard {
+            meetingStartWasHeard = playSound(.press)
         }
         return failure
     }
@@ -3308,6 +3350,7 @@ final class YapAppModel: ObservableObject {
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
+        store.forgetPlaybackPlaces()
         turns = []
         bookmarks = []
         sampleMacMeetings = []
@@ -3418,6 +3461,53 @@ final class YapAppModel: ObservableObject {
         yapLog(.app, "deck.style", ["style": style.rawValue])
     }
 
+    // MARK: - Sound Effects
+
+    /// Chooses the sounds Yap makes, and plays the first of them.
+    func setSoundPack(_ pack: YapSoundPack) {
+        if settings.soundPack != pack {
+            settings.soundPack = pack
+            saveSettings()
+            yapLog(.app, "sound.pack", ["pack": pack.rawValue])
+        }
+        previewSound(.press)
+    }
+
+    /// Plays a sound of the chosen pack, from Settings.
+    func previewSound(_ cue: YapSoundCue) {
+        playSound(cue, isPreview: true)
+    }
+
+    /// Plays a sound if they are on and it would not get in the way of a recording. Returns
+    /// whether it was played.
+    @discardableResult
+    private func playSound(_ cue: YapSoundCue, isPreview: Bool = false) -> Bool {
+        let route = YapSoundRoute.resolve(
+            isEnabled: settings.soundEffectsEnabled,
+            isSessionRunning: isMicrophoneRunning || speechService.isSpeakingCatchUp
+                || YapMeetingPlayback.isUsingAudioSession,
+            isMicrophoneWanted: speechService.isEngineWanted || YapVisualCaptureService.shared.isMicrophoneInUse,
+            isPreview: isPreview
+        )
+        return YapSoundEffects.shared.play(cue, in: settings.soundPack, through: route)
+    }
+
+    /// The Simulator has no microphone, and takes a meeting or a dictation as recorded without.
+    private var isMicrophoneRunning: Bool {
+        #if targetEnvironment(simulator)
+        return isDictating || activeMeeting != nil || speechService.isEngineHot
+        #else
+        return speechService.isEngineHot
+        #endif
+    }
+
+    /// The sound a dictation ends with. Only for one that was heard to start.
+    private func playDictationStopSound() {
+        guard dictationStartWasHeard else { return }
+        dictationStartWasHeard = false
+        playSound(.release)
+    }
+
     /// The housing every deck is drawn as right now.
     var deck: YapDeck {
         YapDeck(settings.hardwareDeckStyle)
@@ -3513,6 +3603,12 @@ final class YapAppModel: ObservableObject {
     }
 
     private func remoteMacSessionsChanged() {
+        let statuses = remoteMac.macStatuses
+        if statuses != pairedMacStatuses {
+            pairedMacStatuses = statuses
+            // A Mac that was unpaired takes the deck back to this iPhone.
+            showOnAmbientDeck(ambientDeckDevice)
+        }
         #if DEBUG
         guard !isShowingSampleMacSession else { return }
         #endif
@@ -3587,6 +3683,47 @@ final class YapAppModel: ObservableObject {
         Task { @MainActor [weak self] in
             await self?.remoteMac.perform(button, macID: session.macID, sessionID: session.id)
             self?.remoteMacPendingButton = nil
+        }
+    }
+
+    // MARK: - The Ambient Deck's Device
+
+    /// The paired Mac the Ambient deck is showing. `nil` while it shows this iPhone.
+    var ambientDeckMac: YapPairedMacLiveStatus? {
+        ambientDeckDevice.macID.flatMap { id in pairedMacStatuses.first { $0.macID == id } }
+    }
+
+    /// Turns the Ambient deck to `device`, or to this iPhone when that Mac is not paired.
+    func showOnAmbientDeck(_ device: YapAmbientDeckDevice) {
+        let next = device.resolved(among: pairedMacStatuses.map(\.macID))
+        guard next != ambientDeckDevice else { return }
+        ambientDeckDevice = next
+        if next.macID != nil {
+            // Asked now, however long the Macs have been left alone for not answering.
+            remoteMac.start()
+        }
+    }
+
+    /// A key of the Ambient deck, while it shows a paired Mac. Catch-Up opens the sheet this
+    /// iPhone's own Catch-Up uses, filled by that Mac, and is not asked for at all while its
+    /// words are hidden.
+    ///
+    /// - Parameter onToast: what became of it, where the deck itself does not show it.
+    func sendDeckAction(_ action: YapRemoteMacActionKind, onToast: @escaping (String) -> Void) {
+        guard let mac = ambientDeckMac, pendingDeckAction == nil else { return }
+        if action == .catchUp {
+            guard mac.state.canCatchUp, !mac.hidesWords, !settings.privacyLockEnabled else { return }
+            showCatchUp(fromMac: mac.macID)
+            return
+        }
+        pendingDeckAction = action
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.remoteMac.control(action, macID: mac.macID, drawnFor: mac.state)
+            self.pendingDeckAction = nil
+            if let message = outcome.toast(for: action, macName: mac.shortName) {
+                onToast(message)
+            }
         }
     }
 

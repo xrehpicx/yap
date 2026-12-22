@@ -143,6 +143,21 @@ final class AmbientRecordingController: @unchecked Sendable {
         var isRunningOrFinalizing: Bool { isEnabled || isFinalizing }
     }
 
+    /// Whether Ambient is on, muted, and has the microphone, for iPhone Remote to answer from.
+    struct Listening: Equatable, Sendable {
+        enum Microphone: Equatable, Sendable {
+            case open
+            /// Given up for now and taken back by itself: a meeting, sleep, or Bluetooth protection.
+            case waiting
+            /// There is none, or it would not open.
+            case unavailable
+        }
+
+        var isEnabled = false
+        var isMuted = false
+        var microphone = Microphone.unavailable
+    }
+
     /// Where an ambient controller keeps its files (injectable so tests never touch real data).
     struct Storage: Sendable {
         var meetingsRoot: URL
@@ -217,6 +232,12 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var config = Config()
     private var isEnabled = false
     private var privacyMuted = false
+    /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
+    private var liftedPrivacyMute: LiftedPrivacyMute?
+    private struct LiftedPrivacyMute {
+        /// When it was to end by itself (nil is until it is unmuted).
+        var until: Date?
+    }
     private var privacyMuteUntil: Date?
     private var pausedForManualMeeting = false
     private var isSleeping = false
@@ -531,6 +552,24 @@ final class AmbientRecordingController: @unchecked Sendable {
         snapshotLock.lock()
         defer { snapshotLock.unlock() }
         return currentSnapshot
+    }
+
+    /// Read on `workQueue`, so a switch or a mute asked for before this has taken effect, and a
+    /// microphone it opens has opened or failed to. Opening one takes a moment: not for the main thread.
+    func listeningNow() -> Listening {
+        workQueue.sync { [self] in
+            let microphone: Listening.Microphone
+            if pausedForManualMeeting || isSleeping {
+                microphone = .waiting
+            } else if halCapture != nil || micCapture != nil || (!hardwareEnabled && isEnabled && !privacyMuted) {
+                microphone = .open
+            } else if case .pauseToProtectBluetooth = currentRoute {
+                microphone = .waiting
+            } else {
+                microphone = .unavailable
+            }
+            return Listening(isEnabled: isEnabled, isMuted: privacyMuted, microphone: microphone)
+        }
     }
 
     var allowsAutoUpdateNow: Bool {
@@ -1103,36 +1142,61 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// 1-click Privacy Mute (with optional snooze duration in seconds, nil = indefinite).
     /// Immediately stops all audio units so macOS's orange mic dot disappears.
     func setPrivacyMuted(_ muted: Bool, durationSeconds: TimeInterval? = nil) {
+        workQueue.async { [self] in setPrivacyMutedLocked(muted, durationSeconds: durationSeconds) }
+    }
+
+    /// Unmutes for something that may not work out, and remembers the mute for
+    /// `restoreLiftedPrivacyMute`.
+    func liftPrivacyMute() {
         workQueue.async { [self] in
-            privacyMuted = muted
-            snoozeTimer?.cancel()
-            snoozeTimer = nil
-            if muted {
-                if let durationSeconds, durationSeconds > 0 {
-                    let until = Date().addingTimeInterval(durationSeconds)
-                    privacyMuteUntil = until
-                    let timer = DispatchSource.makeTimerSource(queue: workQueue)
-                    timer.schedule(deadline: .now() + durationSeconds)
-                    timer.setEventHandler { [weak self] in
-                        self?.setPrivacyMuted(false)
-                    }
-                    snoozeTimer = timer
-                    timer.resume()
-                } else {
-                    privacyMuteUntil = nil
+            guard privacyMuted else { return }
+            let lifted = LiftedPrivacyMute(until: privacyMuteUntil)
+            setPrivacyMutedLocked(false, durationSeconds: nil)
+            liftedPrivacyMute = lifted
+        }
+    }
+
+    /// Puts back the mute `liftPrivacyMute` took off, a snooze ending when it was to. Does nothing
+    /// if Ambient was muted or unmuted since: looked at and put back in one turn of `workQueue`,
+    /// so whatever was chosen on this Mac meanwhile stays.
+    func restoreLiftedPrivacyMute() {
+        workQueue.async { [self] in
+            guard let lifted = liftedPrivacyMute else { return }
+            setPrivacyMutedLocked(true, durationSeconds: lifted.until.map { max(1, $0.timeIntervalSinceNow) })
+        }
+    }
+
+    private func setPrivacyMutedLocked(_ muted: Bool, durationSeconds: TimeInterval?) {
+        liftedPrivacyMute = nil
+        privacyMuted = muted
+        snoozeTimer?.cancel()
+        snoozeTimer = nil
+        if muted {
+            if let durationSeconds, durationSeconds > 0 {
+                let until = Date().addingTimeInterval(durationSeconds)
+                privacyMuteUntil = until
+                let timer = DispatchSource.makeTimerSource(queue: workQueue)
+                timer.schedule(deadline: .now() + durationSeconds)
+                timer.setEventHandler { [weak self] in
+                    // Already on `workQueue`: queued again, it could undo a mute made in between.
+                    self?.setPrivacyMutedLocked(false, durationSeconds: nil)
                 }
-                teardownCaptureLocked(flushOpenSlice: true)
-                roomAwareness.reset()
-                screenCollector.clear()
-                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
+                snoozeTimer = timer
+                timer.resume()
             } else {
                 privacyMuteUntil = nil
-                if isEnabled && !pausedForManualMeeting && !isSleeping {
-                    applyCurrentRouteLocked()
-                }
             }
-            publishSnapshotLocked()
+            teardownCaptureLocked(flushOpenSlice: true)
+            roomAwareness.reset()
+            screenCollector.clear()
+            AmbientAgentContextBridge.clear(at: storage.agentContextURL)
+        } else {
+            privacyMuteUntil = nil
+            if isEnabled && !pausedForManualMeeting && !isSleeping {
+                applyCurrentRouteLocked()
+            }
         }
+        publishSnapshotLocked()
     }
 
     /// Pauses Ambient cleanly while a manual meeting or Nearby Room is active.
@@ -1732,8 +1796,12 @@ final class AmbientRecordingController: @unchecked Sendable {
     ///   transcribing. The worker is terminated by `finishDrainIfStoppedLocked()` once drained.
     /// - `terminateWorkerImmediately: true` (app quit / deinit): kills the worker now.
     private func stopLocked(flushOpenEpisode: Bool, terminateWorkerImmediately: Bool) {
-        snoozeTimer?.cancel()
-        snoozeTimer = nil
+        // Switched off, a mute stays, so its snooze must still end it: without the timer Ambient would
+        // be muted for good. Ending one while off opens no microphone.
+        if terminateWorkerImmediately {
+            snoozeTimer?.cancel()
+            snoozeTimer = nil
+        }
         if hardwareEnabled { router.stopMonitoring() }
         teardownCaptureLocked(flushOpenSlice: flushOpenEpisode)
         if terminateWorkerImmediately {

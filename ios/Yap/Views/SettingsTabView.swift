@@ -1,10 +1,11 @@
 import SwiftUI
 import YapCore
 
-/// The Settings tab: how Yap looks, and then a list of pages, one for each part of Yap. No
-/// switch is on this page itself; each row says in a word or two how its page is set.
+/// The Settings tab: how Yap looks and sounds, and then a list of pages, one for each part of
+/// Yap. Each row says in a word or two how its page is set.
 ///
 ///   Appearance              Hardware Deck Style: Monolith Disc · TE Composer · Alabaster
+///   Sound Effects           On or off · Sound Pack
 ///   Features                Ambient & Meetings · Dictation & Correction · Keyboard · Vibes & Visual Capture
 ///   Connected & Compute     Paired Computers & Sync · Compute & Streaming · On-Device Models & Storage
 ///   System & Privacy        Shortcuts, Controls & Widgets · Privacy & Data
@@ -24,6 +25,7 @@ struct SettingsTabView: View {
         NavigationStack(path: $model.settingsPath) {
             List {
                 appearanceSection
+                soundSection
                 featuresSection
                 connectedSection
                 systemSection
@@ -88,6 +90,8 @@ struct SettingsTabView: View {
             ShortcutsWidgetsGuideView()
         case .privacy:
             PrivacySettingsView()
+        case .sounds:
+            SoundPackSettingsView()
         }
     }
 
@@ -103,6 +107,30 @@ struct SettingsTabView: View {
         } footer: {
             Text("Applies to Camera, Ambient, and Meetings.")
                 .accessibilityIdentifier("settings_deck_style_footer")
+        }
+    }
+
+    // MARK: - Sound Effects
+
+    /// The switch, and the pack: its page lists all seven, and plays them.
+    private var soundSection: some View {
+        Section("Sound Effects") {
+            Toggle(isOn: model.settingBinding(\.soundEffectsEnabled)) {
+                Label {
+                    Text("Play Sounds")
+                } icon: {
+                    YapSettingsBadge(systemImage: "speaker.wave.2")
+                }
+            }
+            .accessibilityIdentifier("settings_sound_effects")
+            if model.settings.soundEffectsEnabled {
+                YapSettingsLink(
+                    .sounds, "Sound Pack",
+                    systemImage: "waveform.path",
+                    value: model.settings.soundPack.displayName,
+                    identifier: "settings_sound_pack"
+                )
+            }
         }
     }
 

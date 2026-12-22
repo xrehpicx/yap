@@ -5,18 +5,10 @@ struct YapRootView: View {
     @State private var isShowingOnboarding = false
 
     var body: some View {
-        // Four tabs, Ambient first: it is where Yap opens. Dictation is the second half of
-        // the Meetings tab, and the keyboard's page is in Settings, where its sandbox can
+        // Four tabs, Meetings first: it is where Yap opens. Dictation is the second half of
+        // that tab, and the keyboard's page is in Settings, where its sandbox can
         // take the whole screen.
         TabView(selection: $model.selectedTab) {
-            AmbientTabView()
-                .tint(YapTheme.control)
-                .environment(\.yapIsTabShown, model.selectedTab == .ambient)
-                .tabItem {
-                    Label("Ambient", systemImage: "waveform")
-                }
-                .tag(YapTab.ambient)
-
             MeetingsTabView()
                 .tint(YapTheme.control)
                 .environment(\.yapIsTabShown, model.selectedTab == .meetings)
@@ -24,6 +16,14 @@ struct YapRootView: View {
                     Label("Meetings", systemImage: "person.2.wave.2")
                 }
                 .tag(YapTab.meetings)
+
+            AmbientTabView()
+                .tint(YapTheme.control)
+                .environment(\.yapIsTabShown, model.selectedTab == .ambient)
+                .tabItem {
+                    Label("Ambient", systemImage: "waveform")
+                }
+                .tag(YapTab.ambient)
 
             VibesTabView()
                 .tint(YapTheme.control)
