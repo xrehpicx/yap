@@ -364,17 +364,8 @@ public final class YapSharedStore: @unchecked Sendable {
     }
 
     private func settingsFile() -> SettingsFile {
-        // Opened first, and looked at and read by what was opened: nothing can be put in its
-        // place in between. Neither Yap's folder nor the file may be a link.
-        let folder = open(containerURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard folder >= 0 else { return errno == ENOENT ? .missing : .unreadable }
-        defer { close(folder) }
         do {
-            // As the drawers read it, but of any size: a plain file, or an error. `nil` when
-            // there is none. One less than the largest number, as the reader adds one to it.
-            let data = try YapDrawerDirectory(descriptor: folder, protector: .disk)
-                .data(of: fileURL(for: .settings).lastPathComponent, maximumBytes: .max - 1)
-            return data.map(SettingsFile.data) ?? .missing
+            return try readFile(named: fileURL(for: .settings).lastPathComponent).map(SettingsFile.data) ?? .missing
         } catch {
             return .unreadable
         }
@@ -1093,6 +1084,50 @@ public final class YapSharedStore: @unchecked Sendable {
         containerURL.appendingPathComponent("\(key.rawValue).json")
     }
 
+    /// Yap's folder, opened, and never one that a link in its place leads to: that throws
+    /// `unreadable`. `nil` when there is none and `creating` is off. The caller closes it.
+    private func openFolder(creating: Bool) throws -> Int32? {
+        func opened() -> Int32 { open(containerURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        var folder = opened()
+        // Only where the name is free: a link to nowhere is not ENOENT.
+        if folder < 0, errno == ENOENT, creating {
+            do {
+                try fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
+            } catch {
+                throw YapDrawerStorageError.notSaved
+            }
+            // A link may have been put there since, so this one does not follow it either.
+            folder = opened()
+        }
+        if folder >= 0 { return folder }
+        guard errno == ENOENT else { throw YapDrawerStorageError.unreadable }
+        return nil
+    }
+
+    /// A file in Yap's folder, and `nil` when there is none. Anything else in its place is an
+    /// error, a link too, wherever it leads.
+    ///
+    /// Opened first, and looked at and read by what was opened: nothing can be put in its place
+    /// in between.
+    func readFile(named name: String) throws -> Data? {
+        guard let folder = try openFolder(creating: false) else { return nil }
+        defer { close(folder) }
+        // As the drawers read theirs, but of any size. One less than the largest number, as
+        // the reader adds one to it.
+        return try YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
+            .data(of: name, maximumBytes: .max - 1)
+    }
+
+    /// Replaces a file in Yap's folder in one step, and makes the folder where there is none.
+    /// A link in place of the file is replaced, and one in place of the folder is an error:
+    /// nothing is written to where either leads.
+    func writeFile(_ data: Data, named name: String) throws {
+        guard let folder = try openFolder(creating: true) else { throw YapDrawerStorageError.notSaved }
+        defer { close(folder) }
+        try YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
+            .save(data, as: name, replacingLinks: true)
+    }
+
     /// Returns whether the value can be read back: its file was written, or, where it is
     /// mirrored, the defaults have it.
     @discardableResult
@@ -1105,17 +1140,24 @@ public final class YapSharedStore: @unchecked Sendable {
     @discardableResult
     private func saveUnlocked<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool) -> Bool {
         guard let data = try? encoder.encode(value) else { return false }
-        try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
         var isWritten = true
+        var isMirrored = mirrorToDefaults
         do {
-            try data.write(to: fileURL(for: key), options: .atomic)
+            try writeFile(data, named: fileURL(for: key).lastPathComponent)
         } catch {
             isWritten = false
+            // Yap's folder is not one it can trust. Settings with Privacy Lock off are not left
+            // in the defaults then: they would turn it off once the folder is gone. Settings
+            // with it on are, for the same reason.
+            if error as? YapDrawerStorageError == .unreadable,
+               let settings = value as? YapSettings, !settings.privacyLockEnabled {
+                isMirrored = false
+            }
         }
-        if mirrorToDefaults {
+        if isMirrored {
             defaults.set(data, forKey: key.rawValue)
         }
-        return isWritten || mirrorToDefaults
+        return isWritten || isMirrored
     }
 
     private func load<T: Decodable>(_ type: T.Type, for key: Key) -> T? {
@@ -1125,8 +1167,7 @@ public final class YapSharedStore: @unchecked Sendable {
     }
 
     private func loadUnlocked<T: Decodable>(_ type: T.Type, for key: Key) -> T? {
-        let url = fileURL(for: key)
-        if let data = try? Data(contentsOf: url),
+        if let data = try? readFile(named: fileURL(for: key).lastPathComponent),
            let decoded = try? decoder.decode(type, from: data) {
             return decoded
         }
@@ -1138,7 +1179,11 @@ public final class YapSharedStore: @unchecked Sendable {
     }
 
     private func removeUnlocked(for key: Key) {
-        try? fileManager.removeItem(at: fileURL(for: key))
+        if let folder = try? openFolder(creating: false) {
+            defer { close(folder) }
+            try? YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
+                .remove(fileURL(for: key).lastPathComponent)
+        }
         defaults.removeObject(forKey: key.rawValue)
     }
 }

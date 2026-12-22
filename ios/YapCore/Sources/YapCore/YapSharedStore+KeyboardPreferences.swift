@@ -37,7 +37,7 @@ public extension YapSharedStore {
 
     private func loadKeyboardPreferencesUnlocked() -> YapKeyboardPreferences? {
         let decoder = Self.makeKeyboardPreferencesDecoder()
-        if let data = try? Data(contentsOf: keyboardPreferencesFileURL),
+        if let data = try? readFile(named: keyboardPreferencesFileURL.lastPathComponent),
            let decoded = try? decoder.decode(YapKeyboardPreferences.self, from: data) {
             return decoded
         }
@@ -51,10 +51,9 @@ public extension YapSharedStore {
     @discardableResult
     private func saveKeyboardPreferencesUnlocked(_ preferences: YapKeyboardPreferences) -> Bool {
         guard let data = try? Self.makeKeyboardPreferencesEncoder().encode(preferences) else { return false }
-        try? FileManager.default.createDirectory(at: containerURL, withIntermediateDirectories: true)
         var isWritten = true
         do {
-            try data.write(to: keyboardPreferencesFileURL, options: .atomic)
+            try writeFile(data, named: keyboardPreferencesFileURL.lastPathComponent)
         } catch {
             isWritten = false
         }

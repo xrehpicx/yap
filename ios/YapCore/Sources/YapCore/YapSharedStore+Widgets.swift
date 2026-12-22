@@ -71,7 +71,7 @@ public extension YapSharedStore {
     func loadWidgetInteractionState() -> YapWidgetInteractionState {
         widgetInteractionLock.lock()
         defer { widgetInteractionLock.unlock() }
-        guard let data = try? Data(contentsOf: widgetInteractionURL),
+        guard let data = try? readFile(named: widgetInteractionURL.lastPathComponent),
               let state = try? JSONDecoder().decode(YapWidgetInteractionState.self, from: data) else {
             return YapWidgetInteractionState()
         }
@@ -88,8 +88,7 @@ public extension YapSharedStore {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(state) else { return false }
         do {
-            try FileManager.default.createDirectory(at: containerURL, withIntermediateDirectories: true)
-            try data.write(to: widgetInteractionURL, options: .atomic)
+            try writeFile(data, named: widgetInteractionURL.lastPathComponent)
             return true
         } catch {
             return false

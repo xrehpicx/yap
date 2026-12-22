@@ -155,6 +155,88 @@ final class YapSettingsFailClosedTests: XCTestCase {
         }
     }
 
+    /// Nothing is written, replaced or deleted in a folder that a link leads to.
+    func testNothingIsSavedThroughALinkInPlaceOfTheFolder() throws {
+        let files = FileManager.default
+        let good = try saved(locked: false)
+        store.postKeyboardCommand(YapKeyboardCommand(action: .startDictation))
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        let gone = folder.appendingPathExtension("gone")
+        try files.moveItem(at: folder, to: elsewhere)
+        defer { try? files.removeItem(at: elsewhere) }
+        try Data("sentinel".utf8).write(to: elsewhere.appendingPathComponent("sentinel"))
+        func contents() throws -> [String: Data] {
+            try files.contentsOfDirectory(at: elsewhere, includingPropertiesForKeys: nil)
+                .reduce(into: [:]) { $0[$1.lastPathComponent] = try Data(contentsOf: $1) }
+        }
+        func link(to target: URL) throws {
+            try? files.removeItem(at: folder)
+            try files.createSymbolicLink(at: folder, withDestinationURL: target)
+        }
+        func saveEverything(locked: Bool) {
+            store.saveSettings(YapSettings(privacyLockEnabled: locked))
+            store.saveHistory([])
+            var preferences = store.loadKeyboardPreferences()
+            preferences.autoListenOnKeyboardOpen.toggle()
+            XCTAssertFalse(store.saveKeyboardPreferences(preferences))
+            XCTAssertFalse(store.saveWidgetInteractionState(YapWidgetInteractionState()))
+            store.clearPendingKeyboardCommand()
+        }
+
+        // With settings of its own in it, and with none.
+        for hasSettings in [true, false] {
+            if !hasSettings { try files.removeItem(at: elsewhere.appendingPathComponent(file.lastPathComponent)) }
+            let before = try contents()
+            XCTAssertEqual(before[file.lastPathComponent], hasSettings ? good : nil)
+            for locked in [false, true] {
+                try link(to: elsewhere)
+                defaults.removeObject(forKey: Self.key)
+                saveEverything(locked: locked)
+                XCTAssertEqual(try contents(), before)
+                XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: folder.path), elsewhere.path)
+                assertLocked("saved with a link in place of the folder")
+            }
+        }
+
+        // One to nowhere: the folder it names is not made, by a new store either.
+        try link(to: gone)
+        saveEverything(locked: false)
+        _ = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        XCTAssertFalse(files.fileExists(atPath: gone.path))
+        assertLocked("saved with a link to nowhere in place of the folder")
+    }
+
+    /// The copy in the defaults is what counts once the link is gone and there is no file.
+    func testUnlockedSettingsThatWereRefusedAreNotLeftInTheDefaults() throws {
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try FileManager.default.moveItem(at: folder, to: elsewhere)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: elsewhere)
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        XCTAssertNil(defaults.object(forKey: Self.key))
+        store.saveSettings(YapSettings(privacyLockEnabled: true))
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        try FileManager.default.removeItem(at: folder)
+        assertLocked("locked while the link was there")
+        // With a folder of its own again, the user can turn it off.
+        _ = try saved(locked: false)
+        XCTAssertFalse(store.loadPrivacyLockEnabled())
+    }
+
+    /// A new install: the folder, and those above it, are made by the first save.
+    func testTheFirstSaveMakesTheFolder() throws {
+        try FileManager.default.removeItem(at: folder)
+        let deep = folder.appendingPathComponent("a/b", isDirectory: true)
+        let store = YapSharedStore(customContainerURL: deep, customDefaults: defaults, enableDarwinNotifications: false)
+        try FileManager.default.removeItem(at: folder)
+        XCTAssertFalse(store.loadPrivacyLockEnabled())
+        store.saveSettings(YapSettings(privacyLockEnabled: false, autoCopyDictations: true))
+        defaults.removeObject(forKey: Self.key)
+        XCTAssertTrue(store.loadSettings().autoCopyDictations, "read from its file")
+        XCTAssertTrue(store.isPrivacyLockConfirmedOff())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: deep.path), [file.lastPathComponent])
+    }
+
     /// Every other setting is saved by reading them all, changing one and saving them again.
     func testSavingAnotherSettingKeepsTheLockOn() throws {
         let good = try saved(locked: false)

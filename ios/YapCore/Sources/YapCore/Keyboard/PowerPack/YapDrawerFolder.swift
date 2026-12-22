@@ -58,6 +58,10 @@ struct YapDrawerProtector: Sendable {
         )
     }
 
+    /// Leaves a new file in the class its folder gives it. For the shared store's own files,
+    /// which Yap reads and writes in the background while the iPhone is locked.
+    static let sameAsFolder = YapDrawerProtector { _ in true }
+
     /// Sets the class where it is another, and then asks for it: that the system took it is
     /// not enough.
     static func isProtected(current: () -> Answer, set: () -> Answer, allowsDisksWithoutClasses: Bool) -> Bool {
@@ -300,10 +304,11 @@ struct YapDrawerDirectory {
 
     /// Replaces the file `name` in one step with one that was protected before its first
     /// byte. Throws `notSaved`, with what was there still there, and `unreadable` when what
-    /// is there is not a file.
-    func save(_ data: Data, as name: String) throws {
+    /// is there is not a file. With `replacingLinks` a link is replaced as a file is, and
+    /// what it leads to is left alone.
+    func save(_ data: Data, as name: String, replacingLinks: Bool = false) throws {
         var info = stat()
-        if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+        if !replacingLinks, fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
             guard info.st_mode & S_IFMT == S_IFREG else { throw YapDrawerStorageError.unreadable }
         }
         let unfinished = Self.unfinishedPrefix + UUID().uuidString
