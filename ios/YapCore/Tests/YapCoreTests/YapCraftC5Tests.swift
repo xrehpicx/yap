@@ -700,17 +700,120 @@ final class YapCraftC5Tests: XCTestCase {
     func testPrivacyLockLetsGoOfAPickedDayThatHadOnlyGaps() {
         let today = "2027-01-16"
         var snapshot = snapshot()
-        XCTAssertEqual(snapshot.selection(gapOnlyDay), gapOnlyDay)
+        snapshot.select(gapOnlyDay)
+        XCTAssertEqual(snapshot.selectedDay, gapOnlyDay)
         XCTAssertEqual(snapshot.day(before: spokenDay, today: today), gapOnlyDay)
 
         snapshot.update(gaps: snapshotGaps(isPrivacyLocked: true))
-        XCTAssertNil(snapshot.selection(gapOnlyDay), "back to today")
+        XCTAssertNil(snapshot.selectedDay, "back to today")
         XCTAssertTrue(snapshot.rows(on: gapOnlyDay).isEmpty)
         XCTAssertFalse(snapshot.dayKeys.contains(gapOnlyDay))
         XCTAssertNil(snapshot.day(before: spokenDay, today: today), "and no stepping back to it")
-        XCTAssertEqual(snapshot.selection(spokenDay), spokenDay, "a day with something in it stays")
-        XCTAssertNil(snapshot.selection(nil))
-        XCTAssertNil(self.snapshot(isPrivacyLocked: true).selection(gapOnlyDay))
+        snapshot.select(gapOnlyDay)
+        XCTAssertNil(snapshot.selectedDay, "and it cannot be picked")
+    }
+
+    /// Lock and unlock, one straight after the other, with nothing drawn in between: nobody
+    /// reads the snapshot until both are done, and what they read is all there is to go by.
+    func testALockAndUnlockInOneGoStillLetsGoOfThePickedDay() {
+        var snapshot = snapshot()
+        let before = snapshot
+        snapshot.select(gapOnlyDay)
+        snapshot.update(gaps: snapshotGaps(isPrivacyLocked: true))
+        snapshot.update(gaps: snapshotGaps(isPrivacyLocked: false))
+        XCTAssertEqual(snapshot.dayKeys, before.dayKeys, "nothing a redraw could tell apart")
+        XCTAssertNil(snapshot.selectedDay)
+        XCTAssertEqual(snapshot, before)
+
+        // It is a day like any other again, and can be picked again.
+        snapshot.select(gapOnlyDay)
+        XCTAssertEqual(snapshot.selectedDay, gapOnlyDay)
+
+        // A day with something else in it was never away.
+        snapshot.select(spokenDay)
+        snapshot.update(gaps: snapshotGaps(isPrivacyLocked: true))
+        XCTAssertEqual(snapshot.selectedDay, spokenDay)
+        snapshot.update(gaps: snapshotGaps(isPrivacyLocked: false))
+        XCTAssertEqual(snapshot.selectedDay, spokenDay)
+
+        // The same for a timeline that is cleared and filled again.
+        let days = snapshot.days
+        snapshot.update(gaps: [:])
+        snapshot.update(days: [])
+        snapshot.update(days: days)
+        XCTAssertNil(snapshot.selectedDay)
+    }
+
+    /// 5,000 days, and a thousand of each question from the end that is furthest from where a
+    /// scan would begin. In processor time, so a busy Mac does not make it slow.
+    func testFindingADayDoesNotTakeLongerWithMoreDays() {
+        let dates = (0..<5_000).map { start.addingTimeInterval(Double($0 - 4_999) * 86_400) }
+        let keys = dates.map { YapVibesDates.dayKey(for: $0, calendar: utc) }
+        var snapshot = YapAmbientTimelineSnapshot()
+        snapshot.update(days: zip(keys, dates).reversed().map { key, date in
+            YapAmbientDay(key: key, items: [.bookmark(YapMomentBookmark(timestamp: date))])
+        })
+        XCTAssertEqual(snapshot.dayKeys, keys)
+        let newest = keys[4_999]
+
+        var wrong = 0
+        let began = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        for step in 0..<1_000 {
+            let late = 4_998 - step
+            if snapshot.day(after: keys[late], today: newest) != keys[late + 1] { wrong += 1 }
+            if snapshot.day(before: keys[step + 1], today: newest) != keys[step] { wrong += 1 }
+            if snapshot.day(keys[step]).isEmpty { wrong += 1 }
+            snapshot.select(keys[late])
+            if snapshot.selectedDay != keys[late] { wrong += 1 }
+        }
+        let milliseconds = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - began) / 1_000_000
+        XCTAssertEqual(wrong, 0)
+        XCTAssertLessThan(milliseconds, 100, "a scan of the days takes over a second")
+    }
+
+    /// Every key next to, between and beyond the days, against a plain scan.
+    func testSteppingMatchesAPlainScan() {
+        let days = ["2027-01-03", "2027-01-04", "2027-01-08", "2027-01-15"]
+        var snapshot = YapAmbientTimelineSnapshot()
+        snapshot.update(gaps: Dictionary(uniqueKeysWithValues: days.map { ($0, [gap(0, 720)]) }))
+        let all = (1...17).map { String(format: "2027-01-%02d", $0) }
+        for today in all {
+            let stops = Set(days + [today]).sorted()
+            for key in all {
+                XCTAssertEqual(snapshot.day(before: key, today: today), stops.last { $0 < key }, "\(key), today \(today)")
+                XCTAssertEqual(snapshot.day(after: key, today: today), stops.first { $0 > key }, "\(key), today \(today)")
+            }
+        }
+    }
+
+    func testTheSearchIsKeptAndFollowsTheTimeline() throws {
+        var snapshot = snapshot()
+        XCTAssertNil(snapshot.found, "nothing to search for")
+        snapshot.search(for: "  ")
+        XCTAssertNil(snapshot.found)
+        XCTAssertEqual(snapshot.query, "  ", "the field keeps what was typed")
+
+        snapshot.search(for: "friday ")
+        let found = try XCTUnwrap(snapshot.found)
+        XCTAssertEqual(found.map(\.key), [spokenDay])
+        XCTAssertEqual(lines(found[0].rows), ["moment", "moment"], "no quiet rows and no gaps")
+        snapshot.search(for: "nowhere")
+        XCTAssertEqual(snapshot.found, [], "searched, and nothing found")
+
+        // Something new is said while the search is open, on a new day and on one there was.
+        snapshot.search(for: "friday")
+        snapshot.update(days: YapAmbientTimeline.days(turns: [turn(0), turn(3600), turn(7200), turn(86_400)], calendar: utc))
+        XCTAssertEqual(snapshot.found?.map(\.key), ["2027-01-16", spokenDay])
+        XCTAssertEqual(snapshot.found?.map(\.rows.count), [1, 3])
+        var fresh = YapAmbientTimelineSnapshot()
+        fresh.update(days: snapshot.days)
+        fresh.search(for: "friday")
+        XCTAssertEqual(snapshot.found, fresh.found, "as if it was searched for now")
+
+        snapshot.update(days: [])
+        XCTAssertEqual(snapshot.found, [])
+        snapshot.search(for: "")
+        XCTAssertNil(snapshot.found)
     }
 
     func testTodayCanAlwaysBeSteppedTo() {
@@ -727,7 +830,10 @@ final class YapCraftC5Tests: XCTestCase {
 
     func testTheAmbientTabOnlyReadsItsRows() throws {
         let tab = try source("Yap/Views/AmbientTabView.swift")
-        for work in ["YapAmbientTimeline.rows(", "YapAmbientTimeline.gapsByDay(", ".sorted", "Dictionary(grouping"] {
+        for work in [
+            "YapAmbientTimeline.rows(", "YapAmbientTimeline.gapsByDay(", "YapAmbientTimeline.search(",
+            "library.ambient.days", ".sorted", "Dictionary(grouping",
+        ] {
             XCTAssertFalse(tab.contains(work), "\(work) while the page is being drawn")
         }
         let library = try source("Yap/Services/YapEditorialLibraryModel.swift")
@@ -737,11 +843,14 @@ final class YapCraftC5Tests: XCTestCase {
 
     func testTheAmbientTabShowsOnlyDaysTheTimelineHas() throws {
         let tab = try source("Yap/Views/AmbientTabView.swift")
-        XCTAssertFalse(tab.contains("selectedDay ?? "), "a picked day is checked before it is shown")
-        XCTAssertTrue(tab.contains("library.ambient.selection(selectedDay) ?? todayKey"))
-        XCTAssertTrue(tab.contains(
-            ".onChange(of: library.ambient.dayKeys) {\n                selectedDay = library.ambient.selection(selectedDay)"
-        ), "and forgotten once it is gone")
+        XCTAssertTrue(tab.contains("library.ambient.selectedDay ?? todayKey"))
+        XCTAssertFalse(tab.contains("var selectedDay"), "the timeline has the only copy of what was picked")
+        XCTAssertFalse(tab.contains("library.ambient.dayKeys"), "and does not wait for a redraw to let go of it")
+        // Privacy Lock gets to the timeline as it is switched, not some time after.
+        let library = try source("Yap/Services/YapEditorialLibraryModel.swift")
+        for wait in [".receive(on:", ".debounce(", ".throttle("] {
+            XCTAssertFalse(library.contains(wait), wait)
+        }
     }
 
     func testGapsSurviveCoding() throws {

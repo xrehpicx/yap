@@ -92,6 +92,18 @@ final class YapEditorialLibraryModel: ObservableObject {
         }
     }
 
+    /// Picks the day the Ambient tab shows. `nil` is today.
+    func selectAmbientDay(_ key: String?) {
+        guard key != ambient.selectedDay else { return }
+        ambient.select(key)
+    }
+
+    /// Searches the timeline once for each change of the words, not once for each redraw.
+    func searchAmbient(for query: String) {
+        guard query != ambient.query else { return }
+        ambient.search(for: query)
+    }
+
     // MARK: - Covers
 
     /// Works out which cover every entry shows, and has the ones that are not on this
