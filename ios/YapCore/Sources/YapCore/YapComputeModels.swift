@@ -491,6 +491,7 @@ public extension YapSyncState {
             }
         }
         pairedMacs = list.isEmpty ? nil : list
+        if list.isEmpty { owesAwayHostToSettings = nil }
         return self != before
     }
 
@@ -588,6 +589,7 @@ public extension YapSyncState {
     }
 
     private mutating func clearPrimaryFields() {
+        owesAwayHostToSettings = nil
         endpoint = nil
         fallbackEndpoint = nil
         lastWorkingEndpoint = nil
@@ -596,6 +598,63 @@ public extension YapSyncState {
         lastSyncedAt = nil
         lastServerTime = 0
         lastPushedAt = nil
+    }
+
+    /// Settings with the "Away From This Wi-Fi" host they should have.
+    func correctingAwayHost(in settings: YapSettings) -> YapSettings {
+        guard owesAwayHostToSettings == true, let primaryMac else { return settings }
+        var settings = settings
+        settings.setAwayHost(primaryMac.awayEndpoint)
+        return settings
+    }
+}
+
+private extension YapSettings {
+    mutating func setAwayHost(_ endpoint: YapSyncEndpoint?) {
+        macCompanionHost = endpoint?.name ?? ""
+        macCompanionPort = endpoint?.port ?? YapPeerSyncConstants.defaultPort
+    }
+}
+
+public extension YapSharedStore {
+    /// Makes `endpoint` the primary's "Away From This Wi-Fi" host, in Settings and in its
+    /// record in `state`; `nil` clears it. Returns whether Settings changed, in which case the
+    /// app has to reload them.
+    ///
+    /// When Settings cannot be saved, `state` says so (`owesAwayHostToSettings`), and is saved
+    /// with it: `saveOwedAwayHost` tries again, after Yap was closed as well.
+    @discardableResult
+    func saveAwayHost(_ endpoint: YapSyncEndpoint?, in state: inout YapSyncState) -> Bool {
+        let saved = loadSettings()
+        var settings = saved
+        settings.setAwayHost(endpoint)
+        let isSaved = settings == saved || saveSettings(settings)
+        state.setPrimaryAwayHost(endpoint)
+        state.owesAwayHostToSettings = isSaved ? nil : true
+        return isSaved && settings != saved
+    }
+
+    /// Saves the host Settings are owed, if they are owed one. Returns whether they changed.
+    @discardableResult
+    func saveOwedAwayHost(in state: inout YapSyncState) -> Bool {
+        guard state.owesAwayHostToSettings == true else { return false }
+        return saveAwayHost(state.primaryMac?.awayEndpoint, in: &state)
+    }
+
+    /// Fills in the primary's host from the Tailscale address it reported, unless the person
+    /// typed their own (`YapTailscaleAutoFill`). Returns whether Settings changed.
+    func autoFillAwayHost(from reported: String?, port: Int, in state: inout YapSyncState) -> Bool {
+        var settings = state.correctingAwayHost(in: loadSettings())
+        var filled = state
+        if YapTailscaleAutoFill.apply(reported: reported, port: port, settings: &settings, state: &filled) {
+            // Not noted as filled in when it could not be: the next sync does it then.
+            guard saveSettings(settings) else { return false }
+            filled.owesAwayHostToSettings = nil
+            state = filled
+            return true
+        }
+        state = filled
+        return false
     }
 }
 

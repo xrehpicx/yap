@@ -346,6 +346,9 @@ final class YapAppModel: ObservableObject {
     private var islandEndTask: Task<Void, Never>?
     /// Settings that could not be saved yet: see `retrySettingsSave`.
     private var settingsSaveRetry: Task<Void, Never>?
+    /// The settings as they were last read or saved: what is different in `settings` was
+    /// changed here since.
+    private var storedSettings: YapSettings
     private var islandCaptureStarted = false
     /// The microphone could not be started for the Dynamic Island dictation in progress.
     private var islandStartFailed = false
@@ -423,6 +426,7 @@ final class YapAppModel: ObservableObject {
         let loadedSettings = store.loadSettings()
         let loadedTurns = store.loadTurns()
         self.settings = loadedSettings
+        self.storedSettings = loadedSettings
         self.history = store.loadHistory()
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
@@ -483,8 +487,11 @@ final class YapAppModel: ObservableObject {
             self?.settings.autoSyncEnabled ?? true
         }
         sync.extraHost = { [weak self] in
-            guard let self, !self.settings.macCompanionHost.isEmpty else { return "" }
-            return "\(self.settings.macCompanionHost):\(self.settings.macCompanionPort)"
+            guard let self else { return "" }
+            // The new primary's, even while Settings could not be saved with it.
+            let settings = self.sync.state.correctingAwayHost(in: self.settings)
+            guard !settings.macCompanionHost.isEmpty else { return "" }
+            return "\(settings.macCompanionHost):\(settings.macCompanionPort)"
         }
         sync.onDataMerged = { [weak self] in
             self?.reloadFromStore()
@@ -828,22 +835,15 @@ final class YapAppModel: ObservableObject {
     }
 
     /// Takes over settings another process saved: Yap Keyboard changes the Catch-Up window.
+    ///
+    /// While what was chosen here is not saved yet, every setting changed here stays as it
+    /// is, and only the others are taken over. Saving it would otherwise undo them.
     private func adoptStoredSettings() {
-        guard settingsSaveRetry == nil else {
-            // What was chosen here is not saved yet and stays. What a sync has brought
-            // meanwhile is added to it, or saving it would undo that.
-            let stored = store.loadSettings()
-            settings.vocabulary = YapSyncMerger.mergeVocabulary(
-                settings.vocabulary, stored.vocabulary.map(YapSyncVocabularyEntry.init)
-            )
-            settings.snippets = YapSyncMerger.mergeSnippets(
-                settings.snippets, stored.snippets.map(YapSyncSnippet.init)
-            )
-            settings.macCompanionHost = stored.macCompanionHost
-            settings.macCompanionPort = stored.macCompanionPort
-            return
-        }
-        let loaded = store.loadSettings()
+        let stored = store.loadSettings()
+        let loaded = settingsSaveRetry == nil
+            ? stored
+            : settings.keepingChanges(since: storedSettings, over: stored)
+        storedSettings = stored
         guard loaded != settings else { return }
         let wasLocked = settings.privacyLockEnabled
         settings = loaded
@@ -4543,17 +4543,21 @@ final class YapAppModel: ObservableObject {
     private func retrySettingsSave(unless isSaved: Bool) {
         settingsSaveRetry?.cancel()
         settingsSaveRetry = nil
-        guard !isSaved else { return }
+        guard !isSaved else {
+            storedSettings = settings
+            return
+        }
         yapLog(.app, "settings.save_retry")
         settingsSaveRetry = Task { @MainActor [weak self] in
-            var wait = 0.5
-            while true {
-                try? await Task.sleep(for: .seconds(wait))
-                guard !Task.isCancelled, let self else { return }
-                if self.store.saveSettings(self.settings) { break }
-                wait = min(wait * 2, 30)
+            await YapSaveRetry.run {
+                guard let self else { return true }
+                // First what was saved meanwhile, or this would undo it.
+                self.adoptStoredSettings()
+                guard self.store.saveSettings(self.settings) else { return false }
+                self.storedSettings = self.settings
+                self.settingsSaveRetry = nil
+                return true
             }
-            self?.settingsSaveRetry = nil
         }
     }
 
@@ -4582,11 +4586,15 @@ final class YapAppModel: ObservableObject {
     private func adoptKeyboardPreferences(_ next: YapKeyboardPreferences) {
         guard next != keyboardPreferences else { return }
         keyboardPreferences = next
-        if settings.autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
+        let changesAutoListen = settings.autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen
+        if changesAutoListen {
             settings.autoListenOnKeyboardAppear = next.autoListenOnKeyboardOpen
         }
         // Writes the auto-listen setting through to the stored settings as well.
         store.saveKeyboardPreferences(next)
+        if changesAutoListen, store.loadSettings().autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
+            retrySettingsSave(unless: false)
+        }
     }
 
     /// Switches model tier, and with it the speech engine dictation uses.

@@ -1129,6 +1129,10 @@ public struct YapSyncState: Codable, Equatable, Sendable {
     /// describe that primary. `nil` in a state saved by a build that knew one Mac: read
     /// `macs`, which shows that Mac too. See `YapComputeModels.swift`.
     public var pairedMacs: [YapPairedMac]?
+    /// Settings could not be saved when the primary's "Away From This Wi-Fi" host changed, and
+    /// still hold the old one. Until they are, the primary's own record is what counts. See
+    /// `YapSharedStore.saveAwayHost`.
+    public internal(set) var owesAwayHostToSettings: Bool?
 
     public static let deletedLimit = 400
     /// The timeline holds up to 500 turns, and Clear Timeline deletes them all at once.
@@ -1192,6 +1196,7 @@ public struct YapSyncState: Codable, Equatable, Sendable {
     /// Forgets every paired Mac.
     public mutating func resetPairing() {
         pairedMacs = nil
+        owesAwayHostToSettings = nil
         endpoint = nil
         fallbackEndpoint = nil
         lastWorkingEndpoint = nil
