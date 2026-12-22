@@ -221,6 +221,46 @@ final class YapLivingMemoryTests: XCTestCase {
         }
     }
 
+    func testSignedAndFractionalPairsAreRefused() {
+        let pairs = [
+            "+37.7, -122", "-37½, +122½", "37.7, -122", "+37, -122", "-37.0, 122.0", "37.7, -122.4", "37.7, 122", "37, 122.4",
+            "37, -122", "-37, 122", "+37, 122", "37, +122", "-37,-122", "+37.7,-122", "+37.7 , -122", "- 37, 122", "37.7; -122", "+37;-122",
+            // The other way round, and the edges
+            "-122, +37.7", "122.4, 37", "-90, 180", "+0, -0", "51.5, -.1",
+            // Other minus signs, and full-width and Arabic characters
+            "−37, 122", "37, −122", "–37, –122", "‑37, ‑122", "＋37.7， －122", "+٣٧, -١٢٢",
+            // Fractions
+            "37½, 122½", "37½, 122", "37, 122¼", "-37¾, 122", "37⅓, -122⅔", "37⅛, 122⅞", "37⅐, 122⅑", "37 ½, 122 ½", "51½, -½",
+            "-37 1/2, +122 1/2", "-37 1⁄2, 122", "37, 122 1/2", "122; 37 1/2", "37½ N, 122½ W", "37½°, 122½°", "37½ 122½", "37½°",
+            // A side on one of them
+            "37 N, 122", "37, 122 W", "N 37, 122", "37, W122", "37S, 122",
+            // Without a comma
+            "+37.7 -122", "+37 -122", "-37 -122", "-37 122", "37 +122", "+37-122", "+37+122", "37.7 -122", "+37.7/-122", "+37.7 | -122",
+            "(+37.7) (-122)", "+37.7), (-122",
+        ]
+        for pair in pairs {
+            for text in [pair, "Home (\(pair))", "Home \(pair)", "\(pair), Home", "Home [\(pair)] Valencia St"] {
+                for known in [true, false] {
+                    XCTAssertEqual(YapPlaceVisit(label: text, enteredAt: at(8), isKnownPlace: known).label, "", "\(text), known: \(known)")
+                }
+                XCTAssertTrue(chapters([(text, at(8), true)]).isEmpty, text)
+            }
+        }
+    }
+
+    func testAddressesThatLookLikePairsKeepTheirStreet() {
+        let labels = [
+            "Floor 3, 45 W Elm St": "Floor", "45 W 42 St": "W 42 St", "12, 14 Elm": "Elm", "12-14, Elm St": "Elm St",
+            "12 -14 Elm": "Elm", "Home - 12/14 Elm": "Home - Elm", "9½-11½ Elm": "Elm", "9½ - 11 Elm": "Elm", "9½/11 Elm": "Elm",
+            "9½, Elm St": "Elm St", "742⅓ Valencia": "Valencia", "7⅔-9⅞ Elm": "Elm", "Joe's 12, 14 Elm": "Joe's",
+            "742½, 744 Valencia": "Valencia", "Home (742, Valencia)": "Home", "I-80, 12 Elm": "I-80",
+        ]
+        for (raw, expected) in labels {
+            XCTAssertEqual(YapNeighborhoodChapterEngine.coarseLabel(raw), expected, raw)
+            XCTAssertEqual(YapNeighborhoodChapterEngine.coarseLabel(expected), expected, raw)
+        }
+    }
+
     func testHouseNumbersAreAlwaysStripped() throws {
         let labels = [
             "742 Valencia": "Valencia", "742 Valencia St": "Valencia St", "Valencia 742": "Valencia",
