@@ -571,9 +571,11 @@ public enum YapVoiceInPlaceEditPlanner {
         wordPattern.all(in: text).map { text[$0.range].lowercased().replacingOccurrences(of: "’", with: "'") }
     }
 
-    private static func problem(with output: String, input: String, change: YapVoiceRewriteRequest.Change) -> String? {
-        guard !output.isEmpty else { return "empty" }
-        guard output != input else { return "unchanged" }
+    private static func problem(with answer: String, input draft: String, change: YapVoiceRewriteRequest.Change) -> String? {
+        guard !answer.isEmpty else { return "empty" }
+        guard answer != draft else { return "unchanged" }
+        // "canʼt" and "can't" are the same word to everything below.
+        let output = YapRewritePolarity.plain(answer), input = YapRewritePolarity.plain(draft)
         if output.contains("\"\"\"") || output.contains("```") && !input.contains("```") { return "prompt_echo" }
         if assistantTalk.matches(output), !assistantTalk.matches(input) { return "assistant_talk" }
 
@@ -588,7 +590,7 @@ public enum YapVoiceInPlaceEditPlanner {
         case .tone: limits = (before * 0.5)...(before * 1.6 + 8)
         case .custom(let said):
             limits = (before * 0.3)...(before * 2 + 10)
-            instruction = said
+            instruction = YapRewritePolarity.plain(said)
         }
         // "…, please make it warmer and friendlier": the request itself, typed into the message.
         let request: String
@@ -622,15 +624,17 @@ public enum YapVoiceInPlaceEditPlanner {
         let dictated = dictatedText.first(in: instruction)?[1] ?? ""
 
         let negates = YapRewritePolarity.negates(output)
-        let asksToFlip = YapRewritePolarity.asksForOpposite(words(instruction))
-            || !dictated.isEmpty && YapRewritePolarity.negates(dictated) == negates
+        // "Rewrite it as a pirate" dictates nothing, so the words have to be there too.
+        let toSay = Set(words(dictated))
+        let asksToFlip = YapRewritePolarity.asksForOpposite(instruction)
+            || toSay.intersection(outWords).count * 2 > toSay.count && YapRewritePolarity.negates(dictated) == negates
             || YapRewritePolarity.asksToNegate(instruction, output: output)
         if !asksToFlip {
             guard YapRewritePolarity.negates(input) == negates, !YapRewritePolarity.movesNegation(from: input, to: output) else {
                 return "negation"
             }
         }
-        if YapRewritePolarity.swapsOpposites(from: inWords, to: outWords, instruction: words(instruction)) { return "opposite" }
+        if YapRewritePolarity.swapsOpposites(from: inWords, to: outWords, instruction: instruction) { return "opposite" }
 
         let known = Set(inWords).union(words(instruction))
         let inNames = names(in: input), outNames = names(in: output)

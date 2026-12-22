@@ -9,12 +9,19 @@ import Foundation
 enum YapRewritePolarity {
     // MARK: Not
 
-    private static let negation = YapPsychicPattern(
-        #"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot|unable|nope)\b|n['’]t\b|\b(?:do|does|did|ca|wo|is|are|was|were|would|could|should|have|has|had)nt\b"#
+    /// "Not" in all its forms, for the words from it to the end of its clause.
+    private static let forward = #"\b(?:not|never|cannot|unable|without|unless)\b|n't\b|\b(?:do|does|did|ca|wo|is|are|was|were|would|could|should|have|has|had)nt\b"#
+    /// These turn the whole clause around, wherever they stand: "send no files".
+    private static let whole = #"\b(?:no|none|nothing|nobody|neither|nor|nope)\b"#
+    private static let forwardNegation = YapPsychicPattern(forward)
+    private static let wholeNegation = YapPsychicPattern(whole)
+    private static let negation = YapPsychicPattern(forward + "|" + whole)
+    /// "If not, call me." But "approve it if not signed" is a real one.
+    private static let softNegation = YapPsychicPattern(#"\bno (?:worries|problem|rush|pressure)\b|\bif not\b(?=\s*(?:[,.;:!?]|$))"#)
+    private static let clauseEnd = YapPsychicPattern(
+        #"[.,;:!?()\n–—]+|\b(?:but|because|so|and|or|nor|then|although|though|while|since)\b"#
     )
-    private static let softNegation = YapPsychicPattern(#"\bno (?:worries|problem|rush|pressure)\b|\bif not\b"#)
-    private static let clauseEnd = YapPsychicPattern(#"[.,;:!?()\n–—]+|\b(?:but|because|so|and|then|although|though|while|since)\b"#)
-    private static let word = YapPsychicPattern(#"[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
+    private static let word = YapPsychicPattern(#"[\p{L}\p{N}]+(?:'[\p{L}]+)*"#)
     /// "Stop sending", "refuse to pay": a "not" in other words.
     private static let refusals: Set<String> = [
         "stop", "stops", "stopped", "avoid", "avoids", "avoided", "refuse", "refuses", "refused", "refrain", "quit",
@@ -22,12 +29,42 @@ enum YapRewritePolarity {
     /// What may stand between "not" and the word it is about: "don't think we should approve".
     private static let betweenNotAndVerb: Set<String> = [
         "yet", "really", "actually", "ever", "even", "still", "going", "gonna", "able", "want", "think", "believe",
-        "being", "quite", "very",
+        "being", "quite", "very", "longer",
     ]
+    /// After one of these comes a thing, not what is done with it.
+    private static let beforeNoun: Set<String> = [
+        "the", "a", "an", "my", "our", "your", "his", "her", "their", "its", "this", "that", "these", "those", "any",
+        "some", "at", "with", "for", "of", "in", "on", "by", "from", "into", "about",
+    ]
+    /// "Don't move or I'll be late": the part after "or" is a new sentence.
+    private static let subjects: Set<String> = [
+        "i", "you", "he", "she", "it", "we", "they", "there", "this", "that", "else",
+    ]
+
+    private static let apostrophes = Set("’‘‛ʼʻʽʹʾʿˈ′‵＇´՚ꞌ".unicodeScalars)
+    private static let hidden = Set("\u{AD}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{2060}\u{FEFF}".unicodeScalars)
+    /// "can`t" and any other sign somebody's keyboard has for it.
+    private static let oddContraction = YapPsychicPattern(
+        #"\b(?:do|does|did|ca|wo|is|are|was|were|would|could|should|have|has|had|must|might|need|ai|sha)n([^\p{L}\p{N}\s']{1,2})t\b"#
+    )
+
+    /// The text with every sign that serves as an apostrophe as "'", and without characters
+    /// nobody can see. "canʼt" has to read as "can't". Only for comparing: never typed.
+    static func plain(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars where !hidden.contains(scalar) {
+            scalars.append(apostrophes.contains(scalar) ? "'" : scalar)
+        }
+        var plain = String(scalars)
+        for match in oddContraction.all(in: plain).reversed() {
+            if let sign = match.groups[1] { plain.replaceSubrange(sign, with: "'") }
+        }
+        return plain
+    }
 
     /// Whether the text says "not" anywhere. "No worries" does not count.
     static func negates(_ text: String) -> Bool {
-        negation.matches(withoutSoftNegation(text))
+        negation.matches(withoutSoftNegation(plain(text)))
     }
 
     /// Whether the "not" now belongs to something else, or "stop doing it" came or went.
@@ -35,17 +72,30 @@ enum YapRewritePolarity {
         let before = clauses(source), after = clauses(output)
         if refuses(before) && !mayRefuse(after) || refuses(after) && !mayRefuse(before) { return true }
         return isLifted(from: before, in: after) || isLifted(from: after, in: before)
+            || tradesPlaces(from: before, in: after) || tradesPlaces(from: after, in: before)
     }
 
     /// "Rewrite it so it doesn't approve it": the "not" in the answer was asked for.
     static func asksToNegate(_ instruction: String, output: String) -> Bool {
-        let asked = negatedWords(clauses(instruction)), said = negatedWords(clauses(output))
-        return !said.isEmpty && said.allSatisfy { word in asked.contains { YapRewriteMeaningCheck.isForm($0, word) } }
+        let asked = heads(of: clauses(instruction)), said = heads(of: clauses(output))
+        return !said.isEmpty && said.allSatisfy { head in asked.contains { YapRewriteMeaningCheck.isForm($0.word, head.word) } }
     }
 
-    /// "Rewrite it to say the opposite."
-    static func asksForOpposite(_ instruction: [String]) -> Bool {
-        !Set(["opposite", "reverse", "negate", "invert"]).isDisjoint(with: instruction)
+    private static let opposite = YapPsychicPattern(#"\b(?:opposite|reverse|negate|invert)\b"#)
+    private static let sameMeaning = YapPsychicPattern(
+        #"\b(?:same|original) (?:\w+ )?(?:meaning|sense|message|point|intent)\b|\b(?:keep|keeping|preserve|preserving) (?:\w+ ){0,3}meaning\b"#
+    )
+    private static let notThat = YapPsychicPattern(
+        #"\b(?:avoid|avoiding|refrain|stop|prevent|instead of|rather than|other than|except|far from|anything but)\b[^.,;:!?\n]*\b(?:opposite|reverse|negate|invert|reversing|negating|inverting)\b"#
+    )
+
+    /// "Rewrite it to say the opposite." Not "without changing it to the opposite".
+    static func asksForOpposite(_ instruction: String) -> Bool {
+        let instruction = plain(instruction)
+        guard opposite.matches(instruction), !sameMeaning.matches(instruction), !notThat.matches(instruction) else { return false }
+        return clauses(instruction).contains { clause in
+            !clause.negates && clause.words.contains(where: opposite.matches)
+        }
     }
 
     private static func withoutSoftNegation(_ text: String) -> String {
@@ -54,53 +104,144 @@ enum YapRewritePolarity {
         return text
     }
 
-    private static func clauses(_ text: String) -> [[String]] {
-        let text = withoutSoftNegation(text)
-        var clauses: [[String]] = []
-        var start = text.startIndex
-        func add(upTo end: String.Index) {
-            let part = String(text[start..<end])
-            let words = word.all(in: part).map { part[$0.range].lowercased().replacingOccurrences(of: "’", with: "'") }
-            if !words.isEmpty { clauses.append(words) }
+    private struct Clause {
+        let words: [String]
+        /// "Don't approve the transfer or send the invoice" is about both.
+        let isCarried: Bool
+        let isWhole: Bool
+        /// Where each "not" stands that reaches forward.
+        let forward: [Int]
+
+        init(_ words: [String], isCarried: Bool = false) {
+            self.words = words
+            self.isCarried = isCarried
+            isWhole = words.contains(where: wholeNegation.matches)
+            forward = words.indices.filter { forwardNegation.matches(words[$0]) }
         }
-        for match in clauseEnd.all(in: text) {
-            add(upTo: match.range.lowerBound)
+
+        var negates: Bool { isCarried || isWhole || !forward.isEmpty }
+
+        func negates(_ index: Int) -> Bool {
+            isCarried || isWhole || forward.first.map { $0 < index } == true
+        }
+    }
+
+    private static func clauses(_ text: String) -> [Clause] {
+        let text = withoutSoftNegation(plain(text))
+        let ends = clauseEnd.all(in: text)
+        var clauses: [Clause] = []
+        var start = text.startIndex
+        // What stood between the last clause and this one.
+        var link = ""
+        func add(upTo end: String.Index, before next: String) {
+            let part = String(text[start..<end])
+            let words = word.all(in: part).map { part[$0.range].lowercased() }
+            guard !words.isEmpty else { return }
+            let isNewSentence = subjects.contains(words[0].components(separatedBy: "'")[0])
+            // "Don't call, text or email": the middle one has only a comma.
+            let goesOn = link == "or" || link == "," && next == "or" && words.count <= 3
+            let isCarried = link == "nor" || goesOn && !isNewSentence && clauses.last?.negates == true
+            clauses.append(Clause(words, isCarried: isCarried))
+            link = ""
+        }
+        for (index, match) in ends.enumerated() {
+            let sign = text[match.range].lowercased()
+            var next = sign
+            if sign == ",", index + 1 < ends.count,
+               text[match.range.upperBound..<ends[index + 1].range.lowerBound].allSatisfy(\.isWhitespace) {
+                next = text[ends[index + 1].range].lowercased()
+            }
+            add(upTo: match.range.lowerBound, before: next)
+            // ", or" is "or"; ". Or" begins a sentence.
+            link = link.isEmpty || link == "," ? sign : link
             start = match.range.upperBound
         }
-        add(upTo: text.endIndex)
+        add(upTo: text.endIndex, before: "")
         return clauses
     }
 
-    /// The word each "not" is about, unless that is one any message may have.
-    private static func negatedWords(_ clauses: [[String]]) -> [String] {
-        clauses.flatMap { clause in
-            clause.indices.filter { negation.matches(clause[$0]) }.compactMap { index in
-                let next = clause[(index + 1)...].first {
-                    !YapLearnedCorrections.stopWords.contains($0) && !betweenNotAndVerb.contains($0)
+    /// What a "not" is about.
+    private struct Head {
+        let word: String
+        /// What is not done, if that is said: the word itself, or an everyday one before it, as
+        /// in "don't come to the meeting".
+        let verb: String?
+        /// What is done, so the "not" has to come before it. A thing may also come first:
+        /// "no report", "the report is not there".
+        let isAction: Bool
+    }
+
+    private static func heads(of clauses: [Clause]) -> [Head] {
+        clauses.flatMap { clause -> [Head] in
+            var starts = clause.words.indices.filter { negation.matches(clause.words[$0]) }.map { ($0 + 1, clause.forward.contains($0)) }
+            if clause.isCarried { starts.insert((0, true), at: 0) }
+            return starts.compactMap { start, reachesForward in
+                var isAction = reachesForward
+                var verb: String?
+                var previous = ""
+                for word in clause.words[start...] {
+                    defer { previous = word }
+                    if negation.matches(word) { return nil }
+                    if beforeNoun.contains(word) { isAction = false }
+                    if YapLearnedCorrections.stopWords.contains(word) || betweenNotAndVerb.contains(word) { continue }
+                    if YapRewriteMeaningCheck.isOrdinary(word) {
+                        if isAction { verb = verb ?? word }
+                        continue
+                    }
+                    // "Don't need to send", but "can't make lunch".
+                    if verb != nil, previous != "to" { isAction = false }
+                    return Head(word: word, verb: verb ?? (isAction ? word : nil), isAction: isAction)
                 }
-                return next.flatMap { YapRewriteMeaningCheck.isOrdinary($0) ? nil : $0 }
+                return nil
             }
         }
     }
 
     /// Whether a word with a "not" in one text stands in the other only without one.
-    private static func isLifted(from first: [[String]], in second: [[String]]) -> Bool {
-        negatedWords(first).contains { word in
-            let places = second.filter { $0.contains { YapRewriteMeaningCheck.isForm($0, word) } }
-            return !places.isEmpty && !places.contains { $0.contains(where: negation.matches) }
+    private static func isLifted(from first: [Clause], in second: [Clause]) -> Bool {
+        heads(of: first).contains { head in
+            var isThere = false
+            for clause in second {
+                for index in clause.words.indices where YapRewriteMeaningCheck.isForm(clause.words[index], head.word) {
+                    if head.isAction ? clause.negates(index) : clause.negates { return false }
+                    isThere = true
+                }
+            }
+            return isThere
         }
     }
 
-    private static func refuses(_ clauses: [[String]]) -> Bool {
+    /// "Don't send the invoice, send the report" says "don't send" either way round. So this
+    /// looks at what stands next to the verb: whether something that had a "not" lost it.
+    private static func tradesPlaces(from first: [Clause], in second: [Clause]) -> Bool {
+        func company(of verb: String, in clauses: [Clause], negated: Bool) -> Set<String> {
+            var words: Set<String> = []
+            for clause in clauses {
+                for index in clause.words.indices where clause.negates(index) == negated && YapRewriteMeaningCheck.isSame(clause.words[index], verb) {
+                    words.formUnion(clause.words.enumerated().filter { $0.offset != index && !YapRewriteMeaningCheck.isOrdinary($0.element) && !negation.matches($0.element) }.map(\.element))
+                }
+            }
+            return words
+        }
+        func has(_ words: Set<String>, _ word: String) -> Bool { words.contains { YapRewriteMeaningCheck.isForm($0, word) } }
+        return Set(heads(of: first).flatMap { [$0.verb, $0.isAction ? $0.word : nil] }.compactMap { $0 }).contains { verb in
+            let now = company(of: verb, in: second, negated: false)
+            guard !now.isEmpty else { return false }
+            let stillNot = company(of: verb, in: second, negated: true), wasFree = company(of: verb, in: first, negated: false)
+            return company(of: verb, in: first, negated: true).contains { has(now, $0) && !has(stillNot, $0) && !has(wasFree, $0) }
+        }
+    }
+
+    private static func refuses(_ clauses: [Clause]) -> Bool {
         clauses.contains { clause in
-            zip(clause, clause.dropFirst()).contains { word, next in
+            zip(clause.words, clause.words.dropFirst()).contains { word, next in
                 refusals.contains(word) && (["to", "from"].contains(next) || next.count > 4 && next.hasSuffix("ing"))
             }
         }
     }
 
-    private static func mayRefuse(_ clauses: [[String]]) -> Bool {
-        clauses.contains { $0.contains { refusals.contains($0) || negation.matches($0) } }
+    private static func mayRefuse(_ clauses: [Clause]) -> Bool {
+        clauses.contains { $0.negates || $0.words.contains(where: refusals.contains) }
     }
 
     // MARK: Opposites
@@ -108,11 +249,13 @@ enum YapRewritePolarity {
     /// Whether a word was traded for its opposite: "approve" for "reject".
     ///
     /// - Parameter instruction: a side named here was asked for.
-    static func swapsOpposites(from source: [String], to output: [String], instruction: [String] = []) -> Bool {
+    static func swapsOpposites(from source: [String], to output: [String], instruction: String = "") -> Bool {
         if asksForOpposite(instruction) { return false }
         let before = switches(in: source), after = switches(in: output)
-        let unwanted = negatedWords([instruction])
-        let asked = instruction.filter { !unwanted.contains($0) }
+        // "Without rejecting it" does not ask for a rejection.
+        let asked = clauses(instruction).flatMap { clause in
+            clause.words.indices.filter { !clause.negates($0) }.map { clause.words[$0] }
+        }
 
         for (index, pair) in pairs.enumerated() {
             for (old, new) in [(pair.first, pair.second), (pair.second, pair.first)] {

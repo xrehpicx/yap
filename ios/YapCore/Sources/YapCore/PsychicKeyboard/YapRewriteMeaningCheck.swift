@@ -128,7 +128,7 @@ enum YapRewriteMeaningCheck {
     }
 
     /// The same word, another form of it, or one that means the same.
-    private static func isSame(_ a: String, _ b: String) -> Bool {
+    static func isSame(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
         if let first = meaning(of: a), let second = meaning(of: b), !first.isDisjoint(with: second) { return true }
         return isForm(a, b)

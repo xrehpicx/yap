@@ -631,6 +631,82 @@ final class YapPsychicKeyboardTests: XCTestCase {
         }
     }
 
+    func testANotThatMovesToAnotherClauseIsRefused() throws {
+        for (draft, response) in [
+            ("Don't approve the transfer or send the invoice.", "Approve the transfer or don't send the invoice."),
+            ("Approve the transfer or don't send the invoice.", "Don't approve the transfer or send the invoice."),
+            ("Don't approve the transfer and send the invoice.", "Approve the transfer and don't send the invoice."),
+            ("Don't approve the transfer; send the invoice.", "Approve the transfer; don't send the invoice."),
+            ("Don't approve the transfer, send the invoice.", "Approve the transfer, don't send the invoice."),
+            ("Don't approve the transfer if Sam signs.", "Approve the transfer if Sam doesn't sign."),
+            ("Don't send the invoice, send the report.", "Don't send the report, send the invoice."),
+            ("Approve the invoice, not the transfer.", "Approve the transfer, not the invoice."),
+            ("Sam will not attend, but Maya will attend.", "Sam will attend, but Maya will not attend."),
+            ("Send the invoice without approving the transfer.", "Approve the transfer without sending the invoice."),
+            ("Don't come to the meeting or bring the kids.", "Come to the meeting or don't bring the kids."),
+            ("Approve the transfer if not signed.", "Approve the transfer if signed."),
+        ] {
+            for said in ["make it warmer", "make it more formal", "rewrite this", "make it sound like a pirate", "rewrite it as a pirate"] {
+                XCTAssertEqual(try answer(said, draft, response), .rejected("negation"), "\(said): \(draft) -> \(response)")
+            }
+        }
+        for (draft, response) in [
+            ("Don't approve the transfer or send the invoice.", "Please don't approve the transfer or send the invoice."),
+            ("Don't approve the transfer or send the invoice.", "Please don't approve the transfer, and don't send the invoice."),
+            ("Don't approve the transfer or send the invoice.", "Please do not send the invoice or approve the transfer."),
+            ("Don't approve the transfer. Don't send the invoice.", "Please don't approve the transfer or send the invoice."),
+            ("Don't approve the transfer.", "The transfer should not be approved, please."),
+            ("If you don't hear from me, send the invoice.", "Please send the invoice if you don't hear from me."),
+            ("Don't send the invoice, send the report.", "Please send the report, and don't send the invoice."),
+            ("Don't call, text or email Sam.", "Please don't call, text or email Sam."),
+            ("Don't be late or you'll miss the train.", "Please don't be late, or you'll miss the train!"),
+            ("There's no invoice in the folder.", "The invoice is not in the folder, sorry."),
+        ] {
+            XCTAssertEqual(try answer("make it warmer", draft, response),
+                           .accepted(YapVoiceDraftEdit(kind: .rewrite, newDraft: response)), "\(draft) -> \(response)")
+        }
+    }
+
+    func testEveryKindOfApostropheMakesAContraction() throws {
+        for sign in ["'", "\u{2019}", "\u{2018}", "\u{201B}", "\u{02BC}", "\u{02BB}", "\u{02B9}", "\u{2032}", "\u{FF07}", "\u{B4}", "`", "\u{200B}'"] {
+            for (draft, response) in [
+                ("I can approve the transfer.", "I can\(sign)t approve the transfer."),
+                ("I can\(sign)t approve the transfer.", "I can approve the transfer."),
+                ("We will pay the invoice.", "We won\(sign)t pay the invoice."),
+            ] {
+                for said in ["make it warmer", "rewrite this"] {
+                    XCTAssertEqual(try answer(said, draft, response), .rejected("negation"), "\(draft) -> \(response)")
+                }
+            }
+            // What is typed keeps the sign the model chose.
+            let polite = "I\(sign)m sorry, I can\(sign)t approve the transfer."
+            XCTAssertEqual(try answer("make it warmer", "I can't approve the transfer.", polite),
+                           .accepted(YapVoiceDraftEdit(kind: .rewrite, newDraft: polite)))
+        }
+    }
+
+    func testAskingNotToSayTheOppositeIsNotAskingForIt() throws {
+        for said in [
+            "rewrite it without changing it to the opposite", "don't make it the opposite", "don\u{02BC}t make it the opposite",
+            "never invert", "keep the same meaning, not the opposite", "rewrite it but never negate or invert it",
+            "rewrite it, avoid the opposite", "rewrite it rather than say the opposite", "do not reverse it",
+            "rewrite it and keep the original meaning, opposite wording is wrong",
+        ] {
+            XCTAssertFalse(YapRewritePolarity.asksForOpposite(said), said)
+        }
+        for said in [
+            "rewrite it to say the opposite", "make it the opposite", "invert it",
+            "don't keep it like this, make it the opposite", "rewrite it so it says the reverse",
+        ] {
+            XCTAssertTrue(YapRewritePolarity.asksForOpposite(said), said)
+        }
+        let said = "rewrite it without changing it to the opposite"
+        XCTAssertEqual(try answer(said, "Approve the transfer.", "Reject the transfer."), .rejected("opposite"))
+        XCTAssertEqual(try answer(said, "Approve the transfer.", "Don't approve the transfer."), .rejected("negation"))
+        XCTAssertEqual(try answer("rewrite it without rejecting the transfer", "Approve the transfer.", "Reject the transfer."),
+                       .rejected("opposite"))
+    }
+
     func testAShortDraftKeepsItsVerb() throws {
         for (draft, response) in [
             ("Approve the transfer.", "Review the transfer."), ("Approve the transfer.", "Thanks for the transfer!"),
@@ -890,7 +966,9 @@ final class YapPsychicKeyboardTests: XCTestCase {
             "api-key: abcdefgh", "apikey:abcdefgh", "token: abcdefgh", "TOKEN=ABCDEFGH", "private key: abcdefgh",
             "Private_Key: ABCDEFGH", "Cookie: theme=dark", "cookie: abcdefgh", "session id: abcdefgh",
             "SESSION_ID=ABCDEFGH", "Authorization: Basic abcdefgh", "DB_PASSWORD=swordfish",
-            "{\"password\": \"swordfish\"}", "Notes\nPassword:\nswordfish\nmore", "The password is swordfish.",
+            "{\"password\": \"swordfish\"}", "{\"Authorization\": \"Bearer abcdefgh\"}", "Password for the wifi at home: swordfish",
+            "Passcode to the vault of gold: swordfish", "Password (guest): swordfish", "password 2: swordfish",
+            "Set-Cookie: sid=abcdefgh", "Passphrase for the backup:\n\nmy dog is spot", "Notes\nPassword:\nswordfish\nmore", "The password is swordfish.",
             "Password: monkey", "Password: mypassword", "Password: password", "token: monkeys", "Password: secret",
             "Notes from today\n\nWi-Fi password: correct-horse-battery-staple\nBring snacks",
         ] {
@@ -905,8 +983,27 @@ final class YapPsychicKeyboardTests: XCTestCase {
             "It was a token of appreciation.", "The cookie recipe needs butter.", "Bake the cookies at noon.",
             "The session is starting soon.", "The bearer of this letter is my cousin.", "My API key is in the vault",
             "Please send authorization by Friday.", "store.append(take, token: ticket.token, seq: 2)",
-            "let token = makeToken()", "Password: ••••••••", "Secretary: Maya Rao", "Meeting: Thursday afternoon",
+            "let token = makeToken()", "headers: [\"Authorization\": \"Bearer \\(token)\"]",
+            "Password for the wifi\nMeeting: Thursday afternoon", "Password: ••••••••", "Secretary: Maya Rao", "Meeting: Thursday afternoon",
         ] {
+            XCTAssertFalse(clip(text).isSecret, text)
+        }
+    }
+
+    func testASecretMayComeAnyNumberOfLinesAfterItsLabel() {
+        let gaps = ["\n\n", "\r\n\r\n", "\r\r", "\n\n\n\n\n", " \n \t\n  ", "\t\t", "\u{A0}\n\u{2003}\n", "\u{2028}\u{2029}", "\u{85}\u{0B}\u{0C}",
+                    "\u{3000}\u{200B}\n", String(repeating: "\n", count: 7_000)]
+        for gap in gaps {
+            for text in ["Password:\(gap)swordfish", "password:\(gap)swordfish", "PASSWORD =\(gap)SWORDFISH", "Password\(gap): swordfish",
+                         "api key:\(gap)abcdefgh", "Authorization:\(gap)Bearer\(gap)abcdefgh", "Password：\(gap)swordfish",
+                         "Notes\n\n**Password:**\(gap)`swordfish`\n\nmore", "Password:\(gap)- swordfish", "Password is:\(gap)swordfish"] {
+                var builder = collage([])
+                XCTAssertTrue(clip(text).isSecret, text.debugDescription)
+                XCTAssertEqual(builder.toggle(clip(text), context: open), .blocked(.secretItem), text.debugDescription)
+                XCTAssertEqual(YapMultiClipCollageBuilder.join([clip(text)], style: .paragraphs), "", text.debugDescription)
+            }
+        }
+        for text in ["Password:\n\nrequired", "Password:\n\n", "Password:\n\n••••••••", "Meeting:\n\nThursday afternoon"] {
             XCTAssertFalse(clip(text).isSecret, text)
         }
     }
@@ -938,6 +1035,56 @@ final class YapPsychicKeyboardTests: XCTestCase {
             XCTAssertEqual(YapMultiClipCollageBuilder.join([huge, clip("ok")], style: .paragraphs), "ok")
         }, 5)
         XCTAssertEqual(builder.count, 0)
+    }
+
+    /// CPU time of this thread, which another session on this Mac does not add to.
+    private func cpuMilliseconds(_ work: () -> Void) -> Double {
+        var best = Double.infinity
+        for _ in 0..<5 {
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            work()
+            best = min(best, Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1_000_000)
+        }
+        return best
+    }
+
+    private let hostile = [
+        "aB3+x-", "word aB3 ", "password ", "password for ", "password:", "password: ", "password:\n", "Password: required ", "token is ",
+        "password is ", "a", "-", "_", "\n", " ", "://a:", "password(", "eyJ", "eyJaaaaaaaa.", "-eyJ", "sk-", "a.", "bearer ", "Aa1Aa1-",
+        "x@", "[", "a/", "aB3+/", "aB3!aB3!aB3! ", "https://aB3!aB3! ", "é", "password：\u{3000}", "'\"", "****", "is ", "-----BEGIN ", "token: a.token ",
+        "abc:", "abc is:", "a) :", "x for y:", "passphrase:required ", "passphrase:'required ", "password:\"", "is is ", "a1:", "=", "to to to:",
+    ]
+
+    func testAClipAtTheLimitIsReadInLinearTime() {
+        for unit in hostile {
+            func text(_ bytes: Int) -> String {
+                var text = String(repeating: unit, count: bytes / unit.utf8.count)
+                text.makeContiguousUTF8()
+                return text
+            }
+            let full = text(YapCollageItem.maximumBytes)
+            let time = cpuMilliseconds { _ = YapCollageItem.looksSecret(full) }
+            XCTAssertLessThan(time, 5, unit.debugDescription)
+        }
+    }
+
+    func testTheTotalIsCheckedBeforeAnythingIsRead() {
+        let largest = YapCollageItem.maximumBytes
+        let plain = String(String(repeating: "Plain words here. ", count: largest / 18 + 1).prefix(largest))
+        let builder = collage((0..<3).map { _ in clip(plain) })
+        XCTAssertEqual(builder.count, 3)
+        // Secret, and too much: the limit answers, so the text was not looked at.
+        for text in [String(String(repeating: "Password: swordfish ", count: 900).prefix(largest)), "Password: swordfish"] {
+            var copy = builder
+            XCTAssertEqual(copy.toggle(clip(text), context: open), .blocked(.tooLong))
+        }
+        for unit in hostile {
+            let item = clip(String(repeating: unit, count: largest / unit.utf8.count))
+            var copy = builder
+            XCTAssertLessThan(cpuMilliseconds { XCTAssertEqual(copy.toggle(item, context: open), .blocked(.tooLong)) }, 0.5, unit.debugDescription)
+        }
+        var full = collage((1...8).map { clip("\($0)") })
+        XCTAssertEqual(full.toggle(clip("Password: swordfish"), context: open), .blocked(.full))
     }
 
     func testTheLimitsForOneClipAndForAllOfThem() {
@@ -1039,7 +1186,7 @@ final class YapPsychicKeyboardTests: XCTestCase {
             .appendingPathComponent("Sources/YapCore/PsychicKeyboard")
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(files.count, 8)
+        XCTAssertEqual(files.count, 9)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
             let imports = source.split(separator: "\n").filter { $0.contains("import ") && !$0.hasPrefix("//") && !$0.contains("///") }
