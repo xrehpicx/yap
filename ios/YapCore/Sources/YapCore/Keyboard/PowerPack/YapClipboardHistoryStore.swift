@@ -21,7 +21,7 @@ public struct YapClipboardItem: Codable, Equatable, Identifiable, Sendable {
     /// For a link that carries tracking parameters, the link without them. `text` stays as
     /// it was copied.
     public var cleanedURL: URL? {
-        YapLinkCleaner.cleaned(text).flatMap(URL.init(string:))
+        YapPowerPackLinkCleaner.cleaned(text).flatMap(URL.init(string:))
     }
 
     /// The item on one line, cut to what a row shows.

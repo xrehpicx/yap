@@ -5,7 +5,7 @@ import Foundation
 /// cannot be read, is its default without costing the others.
 public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
     public var glideTrail: YapGlideTrailStyle
-    public var hapticProfile: YapKeyboardHapticProfile
+    public var hapticProfile: YapPowerPackHapticProfile
     public var ergonomics: YapKeyboardErgonomics
     /// The address offered in email fields. `nil` until the user gives one.
     public var savedEmail: String?
@@ -14,7 +14,7 @@ public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
 
     public init(
         glideTrail: YapGlideTrailStyle = .default,
-        hapticProfile: YapKeyboardHapticProfile = .defaultProfile,
+        hapticProfile: YapPowerPackHapticProfile = .defaultProfile,
         ergonomics: YapKeyboardErgonomics = .default,
         savedEmail: String? = nil
     ) {
@@ -27,7 +27,7 @@ public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         glideTrail = (try? c.decodeIfPresent(YapGlideTrailStyle.self, forKey: .glideTrail)) ?? .default
-        hapticProfile = (try? c.decodeIfPresent(YapKeyboardHapticProfile.self, forKey: .hapticProfile)) ?? .defaultProfile
+        hapticProfile = (try? c.decodeIfPresent(YapPowerPackHapticProfile.self, forKey: .hapticProfile)) ?? .defaultProfile
         ergonomics = (try? c.decodeIfPresent(YapKeyboardErgonomics.self, forKey: .ergonomics)) ?? .default
         savedEmail = (try? c.decodeIfPresent(String.self, forKey: .savedEmail)) ?? nil
     }

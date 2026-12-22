@@ -284,7 +284,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
             ("https://example.com/?site=1&q=utm_source", nil), ("https://example.com/", nil),
             ("look: https://example.com/?fbclid=1", nil), ("ftp://example.com/?fbclid=1", nil), ("fbclid", nil)
         ]
-        for (link, cleaned) in cases { XCTAssertEqual(YapLinkCleaner.cleaned(link), cleaned, link) }
+        for (link, cleaned) in cases { XCTAssertEqual(YapPowerPackLinkCleaner.cleaned(link), cleaned, link) }
         let item = YapClipboardItem(text: "https://example.com/a?utm_source=x")
         XCTAssertEqual(item.cleanedURL, URL(string: "https://example.com/a"))
         XCTAssertEqual(item.text, "https://example.com/a?utm_source=x")
@@ -668,12 +668,12 @@ final class YapKeyboardPowerPackTests: XCTestCase {
     // MARK: - Haptics
 
     func testHapticProfiles() {
-        XCTAssertEqual(YapKeyboardHapticProfile.defaultProfile, .crisp)
+        XCTAssertEqual(YapPowerPackHapticProfile.defaultProfile, .crisp)
         let roles: [YapKeyRole] = [.character, .shift, .delete, .layerToggle(target: .numbers), .globe, .mic, .space, .return]
         for event in YapKeyboardHapticEvent.allCases {
             for role in roles + [.blank] {
-                XCTAssertNil(YapKeyboardHapticProfile.off.haptic(for: role, event: event))
-                for profile in YapKeyboardHapticProfile.allCases {
+                XCTAssertNil(YapPowerPackHapticProfile.off.haptic(for: role, event: event))
+                for profile in YapPowerPackHapticProfile.allCases {
                     let haptic = profile.haptic(for: role, event: event)
                     XCTAssertEqual(haptic, profile.haptic(for: role, event: event))
                     if role == .blank { XCTAssertNil(haptic) }
@@ -681,7 +681,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
                 }
             }
         }
-        for profile in [YapKeyboardHapticProfile.whisper, .crisp, .mechanical] {
+        for profile in [YapPowerPackHapticProfile.whisper, .crisp, .mechanical] {
             for role in roles { XCTAssertNotNil(profile.haptic(for: role, event: .keyDown)) }
             XCTAssertNotEqual(
                 profile.haptic(for: .space, event: .trackpadWordBoundary), profile.haptic(for: .space, event: .trackpadCharacter)

@@ -73,7 +73,7 @@ public enum YapClipboardSafety {
 }
 
 /// Takes what follows people around out of a link.
-public enum YapLinkCleaner {
+public enum YapPowerPackLinkCleaner {
     /// Parameters that only say where a link was clicked or shared. All of `utm_` too.
     public static let trackingParameters: Set<String> = [
         "fbclid", "gclid", "igsh", "igshid", "si", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid",

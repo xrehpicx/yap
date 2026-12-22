@@ -49,13 +49,13 @@ public enum YapKeyboardHapticEvent: String, CaseIterable, Codable, Sendable {
 }
 
 /// How the keyboard feels. What is felt for a key and an event is always the same.
-public enum YapKeyboardHapticProfile: String, CaseIterable, Codable, Identifiable, Sendable {
+public enum YapPowerPackHapticProfile: String, CaseIterable, Codable, Identifiable, Sendable {
     case off
     case whisper
     case crisp
     case mechanical
 
-    public static let defaultProfile: YapKeyboardHapticProfile = .crisp
+    public static let defaultProfile: YapPowerPackHapticProfile = .crisp
 
     public var id: String { rawValue }
 
