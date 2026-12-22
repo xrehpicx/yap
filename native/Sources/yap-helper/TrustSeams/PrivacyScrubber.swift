@@ -62,13 +62,15 @@ public enum PrivacyScrubber {
             return [Finding(kind: .uncheckedText, range: NSRange(location: 0, length: source.length))]
         }
         let readings = [false, true].compactMap { plainly in ReadText(text, plainly: plainly).map { (text: $0, plainly: plainly) } }
+        lazy var edges = characterEdges(of: text)
         var claimed: [NSRange] = []
         var found: [Finding] = []
         // In the order of `Kind`. A stretch that is two things at once goes to the first, and
         // what it leaves over still goes to the second.
         for kind in Kind.allCases where kinds.contains(kind) {
             let again = readings.flatMap { reading in reading.text.ranges { ranges(of: kind, in: $0, plainly: reading.plainly) } }
-            for range in TextSpans.merged(ranges(of: kind, in: source) + again) {
+            // Whole characters before anything is compared, so what is left over is whole as well.
+            for range in TextSpans.merged((ranges(of: kind, in: source) + again).map { wholeCharacters($0, edges: edges) }) {
                 var left = remainder(of: range, without: claimed)
                 // What is left of `api_key=…` without the key is not a password.
                 if kind == .password, left != [range] { left.removeAll { !looksGenerated(PlainLetters.text(source.substring(with: $0))) } }
@@ -90,6 +92,31 @@ public enum PrivacyScrubber {
         let result = NSMutableString(string: text)
         for finding in found.reversed() { result.replaceCharacters(in: finding.range, with: finding.kind.placeholder) }
         return result as String
+    }
+
+    /// Where each character starts, as somebody reading sees characters, and where the last ends.
+    private static func characterEdges(of text: String) -> [Int] {
+        var edges = [0]
+        for character in text { edges.append(edges[edges.count - 1] + character.utf16.count) }
+        return edges
+    }
+
+    /// `range` with all of the characters it starts and ends in. An accent or a joiner never
+    /// stays behind without the letter it was on.
+    private static func wholeCharacters(_ range: NSRange, edges: [Int]) -> NSRange {
+        /// The first edge that is at `place` or after it.
+        func index(_ place: Int) -> Int {
+            var low = 0
+            var high = edges.count - 1
+            while low < high {
+                let middle = (low + high) / 2
+                if edges[middle] < place { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+        let first = index(range.location)
+        let start = edges[first] > range.location ? edges[first - 1] : edges[first]
+        return NSRange(location: start, length: edges[index(NSMaxRange(range))] - start)
     }
 
     /// The text as it reads, for finding what was written to be overlooked: without what nobody
@@ -243,7 +270,7 @@ public enum PrivacyScrubber {
         case .privateKey: return keyBlocks(in: text)
         case .credential: return credentials.flatMap { $0.ranges(in: text) } + namedCredentials.flatMap { $0.ranges(in: text, group: 1) }
         case .paymentCard: return cards(in: text)
-        case .oneTimeCode: return codeAfterCue.ranges(in: text, group: 1) + codeBeforeCue.ranges(in: text, group: 1)
+        case .oneTimeCode: return [codeAfterCue, codeRightAfterCue, codeBeforeCue].flatMap { wholeCodes($0, in: text) }
         case .governmentNumber: return governmentNumber.ranges(in: text)
         case .password: return passwords(in: text, plainly: plainly)
         case .coordinates: return coordinates(in: text)
@@ -393,22 +420,83 @@ public enum PrivacyScrubber {
     }
 
     private static let spacer = #"[\s\p{Pd}"# + unseen + "]*+"
-    /// What makes the digits next to it a code. Not a zip code, an area code or an error code.
-    private static let codeCue: String = {
+    /// What can only be about a code.
+    private static let clearCodeCue: String = {
         let first = label("verification|security|confirmation|login|access|auth|authentication|authorization|2fa|mfa|sms|bank")
         let other = #"log[\s\-]?in|sign[\s\-]?in|one[\s\-]?time|two[\s\-]?factor"#
-        let notOther = #"(?<!zip[ \-])(?<!area[ \-])(?<!error[ \-])(?<!status[ \-])(?<!exit[ \-])(?<!postal[ \-])(?<!country[ \-])(?<!dress[ \-])"#
-        return #"\b(?:(?:"# + first + "|" + other + ")" + blank + "++" + label("code|pin|password|passcode|number") + "|"
-            + label("otp|passcode|2fa") + "|" + label("pin") + "(?:" + blank + "++" + label("code|number") + ")?|"
-            + notOther + label("code") + #")\b"#
+        return "(?:" + first + "|" + other + ")" + blank + "++" + label("code|pin|password|passcode|number") + "|"
+            + label("otp|passcode|2fa") + "|" + label("pin") + blank + "++" + label("code|number")
     }()
+    /// What makes the digits next to it a code. Not a zip code, an area code or an error code.
+    private static let codeCue = clearCodeCue + "|" + label("pin") + "|"
+        + #"(?<!zip[ \-])(?<!area[ \-])(?<!error[ \-])(?<!status[ \-])(?<!exit[ \-])(?<!postal[ \-])(?<!country[ \-])(?<!dress[ \-])"#
+        + label("code")
+    private static let codeDigits = #"\d(?:"# + spacer + #"\d){3,7}"#
+    /// What can hold two parts of a code together: `_`, `-` and the dashes as short as that.
+    private static let joiners = #"_\-\x{2010}-\x{2013}"#
+    /// `least` or more of `letters` and digits, some of each, also with hyphens in between.
+    private static func mixedCode(_ letters: String, least: Int) -> String {
+        "(?=[" + letters + joiners + #"]{0,40}\d)(?=[\d"# + joiners + "]{0,40}[" + letters + "])["
+            + letters + "0-9](?:[" + joiners + "]?[" + letters + "0-9]){\(least - 1),39}+"
+    }
+    /// A code with letters in it is in capitals, unless it comes right after what it is.
+    private static let codeInCapitals = "(?<![A-Z0-9])" + mixedCode("A-Z", least: 5) + "(?![A-Za-z0-9])"
+    /// `COVID-19`, `SHA-256` and `6-DIGIT` are how other things are written.
+    private static let notAWordAndNumber = "(?!(?:[A-Z][A-Z" + joiners + "]{1,40}[" + joiners + #"]\d{1,3}|\d{1,3}["# + joiners + "][A-Z" + joiners
+        + "]{2,40})(?![A-Za-z0-9" + joiners + "]))"
+    /// Nor are `10am`, `30min` and `6-digit` codes.
+    private static let notAnAmount = #"(?!(?i:\d{1,4}-?(?:am|pm|st|nd|rd|th|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|times?|digits?|chars?|characters?|letters?|factor|step))(?![A-Za-z0-9]))"#
+
+    // Group 1 is the label when that comes first, and group 2 as much of the code as shows that
+    // it is one. `wholeCodes` finds the rest of it.
     private static let codeAfterCue = TrustPattern(
-        "(?i:" + codeCue + ")" + #"[^\d]{0,60}?(\d(?:"# + spacer + #"\d){3,7}(?!\d)|(?<![A-Z0-9])(?=[A-Z]{0,7}\d)(?=\d{0,7}[A-Z])[A-Z0-9]{5,8}(?![A-Za-z0-9]))"#,
-        ignoringCase: false) // A code with letters in it is in capitals.
+        #"(?i:\b("# + codeCue + #")\b)[^\d]{0,60}?("# + codeDigits + #"(?!\d)|"# + notAWordAndNumber + codeInCapitals + ")")
+    private static let codeRightAfterCue: TrustPattern = {
+        let between = #"[\s:=：＝#"'“‘(\[>–—\-"# + unseen + "]"
+        let says = "(?i:" + label("is") + ")"
+        return TrustPattern(
+            #"(?i:\b("# + clearCodeCue + #")\b)"# + between + "++(?:" + says + between + "++)?+(" + notAnAmount + mixedCode("A-Za-z", least: 4) + ")"
+                + #"|(?i:\b(?:"# + codeCue + #")\b)"# + blank + "*+(?:[:=：＝]|" + says + ")" + between + "*+()(" + notAnAmount + mixedCode("A-Z", least: 4) + ")")
+    }()
     private static let codeBeforeCue = TrustPattern(
-        #"(?<!\d)(\d(?:"# + spacer + #"\d){3,7})"# + blank + "++" + label("is|as") + blank + "++(?:" + label("your|the|my") + blank
-            + #"++)?(?:[\p{L}\-]{1,20}"# + blank + "++){0,3}" + label("code|otp|pin|passcode") + #"\b"#,
-        ignoringCase: true)
+        #"()((?:(?<!\d)"# + codeDigits + "|" + codeInCapitals + ")(?:[" + joiners + "]?[A-Za-z0-9]){0,40}+)(?i:" + blank + "++" + label("is|as") + blank
+            + "++(?:" + label("your|the|my") + blank + #"++)?(?:[\p{L}\-]{1,20}"# + blank + "++){0,3}" + label("code|otp|pin|passcode") + #"\b)"#)
+
+    /// What `pattern` finds, to both ends of the word it is in: all of `1234AB`, `AB-1234` and
+    /// `G-482913`, and not only the digits.
+    private static func wholeCodes(_ pattern: TrustPattern, in text: NSString) -> [NSRange] {
+        var found: [NSRange] = []
+        var done = 0
+        for match in pattern.matches(in: text) {
+            // Either way of writing it has a label and a code of its own.
+            let isSecond = match.numberOfRanges > 3 && match.range(at: 4).location != NSNotFound
+            let label = match.range(at: isSecond ? 3 : 1), code = match.range(at: isSecond ? 4 : 2)
+            var start = code.location, end = NSMaxRange(code)
+            // Nothing is gone over twice, however many labels there are in one long word.
+            guard end > done else { continue }
+            // A one-time password goes on to the next space, whatever is in it.
+            let isPassword = text.substring(with: label).lowercased().hasSuffix("password")
+            func isPart(_ place: Int) -> Bool {
+                guard place >= 0, place < text.length else { return false }
+                let unit = text.character(at: place)
+                guard let scalar = Unicode.Scalar(unit) else { return isPassword }
+                if isPassword { return !scalar.properties.isWhitespace && !"\"'“”‘’:=：＝".unicodeScalars.contains(scalar) }
+                // Not every script has spaces between words.
+                return unit < 0x590 && (scalar.properties.isAlphabetic || scalar.properties.numericType == .decimal)
+            }
+            func joins(_ place: Int) -> Bool {
+                guard place > 0, place < text.length else { return false }
+                let unit = text.character(at: place)
+                return (unit == 0x2D || unit == 0x5F || (0x2010...0x2013).contains(unit)) && isPart(place - 1) && isPart(place + 1)
+            }
+            let first = max(done, label.length > 0 ? NSMaxRange(label) : 0)
+            while start > first, isPart(start - 1) || start - 1 > first && joins(start - 1) { start -= 1 }
+            while isPart(end) || joins(end) { end += 1 }
+            found.append(NSRange(location: start, length: end - start))
+            done = end
+        }
+        return found
+    }
     private static let governmentNumber = TrustPattern(#"(?<![\d\-])\d{3}([ \-])\d{2}\1\d{4}(?![\d\-])"#)
     private static let phone = TrustPattern(
         #"(?<![\d.\-])(?:\+\d{1,3}[ .\-]?)?(?:\(\d{3}\)[ ]?|\d{3}[ .\-])\d{3}[ .\-]\d{4}(?![\d\-])|(?<!\d)\+\d(?:[ \-]?\d){7,13}(?!\d)"#)

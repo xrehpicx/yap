@@ -689,6 +689,61 @@ final class YapTrustSeamsTests: XCTestCase {
         }
     }
 
+    func testACodeIsHiddenToBothEndsOfItsWord() {
+        for (text, scrubbed) in [
+            ("OTP 1234AB", "OTP [code]"), ("OTP AB1234", "OTP [code]"), ("OTP 123-4AB", "OTP [code]"), ("OTP 1234-AB", "OTP [code]"),
+            ("code: A1B2C3", "code: [code]"), ("code: A1B-2C3 ok", "code: [code] ok"), ("OTP 12AB-34CD.", "OTP [code]."),
+            ("OTP 1234ab, thanks", "OTP [code], thanks"), ("OTP ab1234cd ok", "OTP [code] ok"), ("OTP: a1b2c3", "OTP: [code]"),
+            ("OTP is 12AB", "OTP is [code]"), ("pin: AB-123", "pin: [code]"), ("your verification code is A1B2C3D4E5F6 ok", "your verification code is [code] ok"),
+            ("Your code is G-482913.", "Your code is [code]."), ("OTP 123\n456AB ok", "OTP [code] ok"), ("OTP AB_1234_CD ok", "OTP [code] ok"),
+            ("1234AB is your Yap code", "[code] is your Yap code"), ("ab1234 is your code", "[code] is your code"),
+            ("A1B-2C3 is your Yap code", "[code] is your Yap code"), ("482 913 is your Yap code", "[code] is your Yap code"),
+            ("OTP 1234A\u{301}B ok", "OTP [code] ok"), ("OTP 1234\u{1}AB ok", "OTP [code] ok"), ("OTP 1234\u{2011}AB ok", "OTP [code] ok"), ("OTP 1234\u{2013}AB ok", "OTP [code] ok"),
+            ("OTP 1234\u{416}\u{416} ok", "OTP [code] ok"), ("one-time password: 1234!x#y ok", "one-time password: [code] ok"),
+            ("OTP " + String(repeating: "Z1", count: 300) + " ok", "OTP [code] ok")
+        ] {
+            XCTAssertEqual(YapPrivacyScrubber.scrub(text), scrubbed)
+            XCTAssertTrue(YapPrivacyScrubber.containsSecret(text), text)
+            XCTAssertFalse(YapPrivacyScrubber.containsSecret(scrubbed), scrubbed)
+        }
+        for text in [
+            "OTP is ready", "OTP is READY", "the OTP expires in 10min", "enter the 6-digit OTP", "OTP 6-DIGIT ONLY", "OTP at 10am", "login code for COVID-19 tests", "login code for COVID\u{2013}19 tests",
+            "the code uses SHA-256", "the code is in python3", "sign-in code sent, see you at 3:30", "code-review and pass-code", "OTP or no OTP"
+        ] {
+            XCTAssertEqual(kinds(text), [], text)
+        }
+    }
+
+    func testAFindingNeverEndsInTheMiddleOfACharacter() {
+        let text = "pa\u{DF}word: demo\u{200D}\u{301}"
+        XCTAssertEqual(YapPrivacyScrubber.scrub(text), "pa\u{DF}word: [password]")
+        XCTAssertEqual(YapPrivacyScrubber.findings(in: text).map(\.range), [NSRange(location: 9, length: 6)])
+        for (text, scrubbed) in [
+            ("password: demo\u{301}\u{200D} ok", "password: [password] ok"), ("OTP 1234AB\u{200D}\u{301} ok", "OTP [code] ok"),
+            ("OTP 1234\u{FE0F}\u{20E3} ok", "OTP [code] ok"), ("api_key=demo\u{200D}\u{301}", "api_key=[key]"),
+            ("pay 4111 1111 1111 1111\u{200D}\u{301} now", "pay [card] now"), ("mail a@example.com\u{200D}\u{301} now", "mail [email] now"),
+            ("at 37.8, -122.4\u{200D}\u{301} now", "at [location] now"), ("password: abc\r\nok", "password: [password]\r\nok")
+        ] {
+            XCTAssertEqual(YapPrivacyScrubber.scrub(text), scrubbed)
+        }
+        // Wherever these go, no finding starts or ends inside a character.
+        for text in ["password: demo ok", "OTP 1234AB ok", "AB1234 is your code", "api_key=demo", "4111 1111 1111 1111", "a@example.com", "742 Valencia St", "37.8, -122.4", "xK9#mQ2$vL7!pR ok"] {
+            for extra in ["\u{200D}\u{301}", "\u{301}", "\u{FE0F}", "\u{200D}", "\u{1F3FD}", "\u{93F}"] {
+                for place in 0...text.unicodeScalars.count {
+                    var scalars = Array(text.unicodeScalars)
+                    scalars.insert(contentsOf: extra.unicodeScalars, at: place)
+                    let changed = String(String.UnicodeScalarView(scalars))
+                    var edges: Set<Int> = [0]
+                    var end = 0
+                    for character in changed { end += character.utf16.count; edges.insert(end) }
+                    for finding in YapPrivacyScrubber.findings(in: changed) {
+                        XCTAssertTrue(edges.contains(finding.range.location) && edges.contains(NSMaxRange(finding.range)), changed.debugDescription)
+                    }
+                }
+            }
+        }
+    }
+
     func testAnIndentedCardIsFound() {
         for text in [
             "4111 1111\n    1111 1111", "4111111111111111", "card 4111-1111-1111-1111 ok", "4111 1111\u{3000}1111\t\t1111",
@@ -865,7 +920,7 @@ final class YapTrustSeamsTests: XCTestCase {
     func testLongRunsOfOneCharacterTakeNoTime() {
         let start = secondsOfWork()
         for unit in ["-", "-----BEGIN ", "1 ", "1", " ", "a.", "a@", "code ", "N 1 ", "\n", "eyJ", "key ", "1 a ", "½ ", "-½", "1/1 ",
-                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}", "\u{301}", "é", "p\u{301}", "pásswórd:", "pásswórd ", "а"] {
+                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}", "\u{301}", "é", "p\u{301}", "pásswórd:", "pásswórd ", "а", "OTP ", "OTP A1B2", "OTP 1234", "A1", "1-", "A-", "OTP-", "code:"] {
             _ = YapPrivacyScrubber.findings(in: String(repeating: unit, count: 2_500))
         }
         for blank in [" \n", "\u{1}", "\u{1}\n", "\u{301}"].map({ String(repeating: $0, count: 20_000) }) {
