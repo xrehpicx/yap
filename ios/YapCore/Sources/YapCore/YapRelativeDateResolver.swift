@@ -13,8 +13,9 @@ import Foundation
 /// - "next Friday", "this weekend", "last night", "in two days";
 /// - anything said between midnight and four, when "tomorrow" is as often the day that has
 ///   already begun, and "tonight" the night that is ending;
-/// - names ("USA Today", "The Day After Tomorrow") and a day that is spelled out right
-///   after ("tomorrow, Tuesday");
+/// - names and set phrases, in capitals or not ("USA Today", "TOMORROW NEVER DIES", "no
+///   tomorrow"), and a day that is spelled out right after ("tomorrow, Tuesday");
+/// - links, addresses and code: "https://example.org/?when=tomorrow";
 /// - any language but English, whose words these are.
 ///
 /// Not built on `NSDataDetector`: it reads "tomorrow" from the current date and cannot be
@@ -41,23 +42,52 @@ public enum YapRelativeDateResolver {
         guard saidOn < calendar.startOfDay(for: now) else { return text }
 
         let source = text as NSString
-        let matches = expression.matches(in: text, range: NSRange(location: 0, length: source.length))
+        let whole = NSRange(location: 0, length: source.length)
+        let matches = expression.matches(in: text, range: whole)
+        guard !matches.isEmpty else { return text }
+        let fixed = fixedExpressions.matches(in: text, range: whole).map(\.range)
         let result = NSMutableString(string: text)
         // From the end, so that the ranges before it stay right.
         for match in matches.reversed() {
             let words = source.substring(with: match.range)
             let before = source.substring(to: match.range.location)
             let after = source.substring(from: NSMaxRange(match.range))
-            guard let letterCase = LetterCase(of: words),
+            guard !fixed.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
+                  !isInAddressOrCode(words, between: before, and: after),
+                  let letterCase = LetterCase(of: words),
                   letterCase != .capitalized || startsSentence(after: before),
-                  !isFixedExpression(words, between: before, and: after),
-                  let meaning = Meaning(words),
+                  // In capitals it is the film as often as the day.
+                  let meaning = Meaning(words), letterCase != .upper || abs(meaning.dayOffset) < 2,
                   let day = calendar.date(byAdding: .day, value: meaning.dayOffset, to: saidOn),
                   let resolved = phrase(for: day, part: meaning.part, now: now, calendar: calendar, locale: locale)
             else { continue }
             result.replaceCharacters(in: match.range, with: letterCase.apply(to: resolved, locale: locale))
         }
         return result as String
+    }
+
+    /// A dictation's text as it is handed over: typed, copied or sent. Not what is stored.
+    ///
+    /// It is handed over a moment after it was said, so this only ever does something when
+    /// that moment had a midnight in it, or when iOS suspended Yap during the clean-up and
+    /// the text goes out the next day.
+    ///
+    /// - Parameters:
+    ///   - startedAt: when the recording began.
+    ///   - endedAt: when it was stopped. `nil` is not known. Nothing is rewritten then, nor
+    ///     when it was still going after midnight: there is no telling which day "tomorrow"
+    ///     was said on.
+    public static func textForDelivery(
+        _ text: String,
+        startedAt: Date,
+        endedAt: Date?,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        locale: Locale = .current
+    ) -> String {
+        guard let endedAt, isUsable(startedAt), isUsable(endedAt), startedAt <= endedAt,
+              calendar.isDate(startedAt, inSameDayAs: endedAt) else { return text }
+        return resolve(text: text, recordedAt: startedAt, now: now, calendar: calendar, locale: locale)
     }
 
     // MARK: - Reading
@@ -120,18 +150,43 @@ public enum YapRelativeDateResolver {
         return true
     }
 
-    /// "Like there's no tomorrow", "here today, gone tomorrow", "USA TODAY".
-    private static func isFixedExpression(_ words: String, between before: String, and after: String) -> Bool {
-        let previous = before.suffix(24).lowercased().split(whereSeparator: \.isWhitespace)
-        switch words.lowercased() {
-        case "tomorrow":
-            return previous.last == "no" || previous.suffix(3) == ["here", "today,", "gone"]
-        case "today":
-            return previous.last == "usa"
-                || (previous.last == "here" && after.lowercased().hasPrefix(", gone tomorrow"))
-        default:
-            return false
+    /// Names and sayings with one of the words in them, however they are capitalized.
+    private static let fixedExpressions: NSRegularExpression = {
+        let phrases = [
+            "usa today", "the today show", "the tonight show",
+            "here today,? gone tomorrow", "no tomorrow",
+            "(?:edge|world|city|house) of tomorrow", "the tomorrow (?:war|people)",
+            "tomorrow never (?:dies|knows|comes)", "tomorrow is another day",
+            "yesterday once more", "yesterday['’]s news", "not born yesterday", "\\p{L}+n['’]t born yesterday",
+            "like (?:it was |it were )?(?:only )?yesterday"
+        ].joined(separator: "|").replacingOccurrences(of: " ", with: "\\s+")
+        // As above: a constant that the tests run.
+        return try! NSRegularExpression(
+            pattern: "(?<![\\p{L}\\p{N}])(?:\(phrases))(?![\\p{L}\\p{N}])",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    /// Whether the words are a piece of a link, an address, a file name or code: anything
+    /// up to the nearest spaces that no sentence has in it. Changing that breaks it.
+    private static func isInAddressOrCode(_ words: String, between before: String, and after: String) -> Bool {
+        // Between backticks, spaces and all.
+        if before.filter({ $0 == "`" }).count % 2 == 1, after.contains("`") { return true }
+
+        let head = String(before.reversed().prefix { !$0.isWhitespace }.reversed())
+        let tail = String(after.prefix { !$0.isWhitespace })
+        // Punctuation a sentence puts around a word says nothing about the word.
+        let opening = CharacterSet(charactersIn: "\"'“”‘’«»([<*_~…—–-¿¡")
+        let closing = CharacterSet(charactersIn: "\"'“”‘’«»)]>*_~…—–-.,;:!?")
+        var token = Substring(head + words + tail)
+        while let character = token.unicodeScalars.first, opening.contains(character) {
+            token = token.dropFirst()
         }
+        while let character = token.unicodeScalars.last, closing.contains(character) {
+            token = token.dropLast()
+        }
+        if token.contains(where: { "/\\?&=#@%:;|<>{}[($_~^+".contains($0) }) { return true }
+        return token.lowercased().hasPrefix("www.")
     }
 
     // MARK: - Writing

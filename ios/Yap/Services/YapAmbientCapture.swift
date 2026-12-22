@@ -4,8 +4,213 @@ import Speech
 import YapCore
 
 // The audio-thread half of Ambient Listening and meeting recording on a real microphone.
-// Nothing here is tied to the main actor: the tap calls in from the audio thread and the
-// speech recognizer answers on its own queue.
+// Nothing here is tied to the main actor: the tap calls in from the audio thread, the audio
+// is worked on on a queue of its own, and the speech recognizer answers on another.
+
+/// The way from the microphone tap to whoever keeps the audio.
+///
+/// The thread a tap is called on must not wait and must not allocate, so `write` copies the
+/// samples into a `YapAudioTapQueue` and is done. They are resampled to 16 kHz and handed
+/// over on `queue`, or on the thread of whoever wants to be up to date (`drain`).
+///
+/// The owner has a lock, and holds it for everything here but `write`.
+final class YapMicrophoneFeed: @unchecked Sendable {
+    /// 16 kHz mono, whatever the microphone delivers.
+    struct Audio {
+        /// Only there during the call.
+        var samples: UnsafeBufferPointer<Float>
+        /// The level of what the microphone delivered.
+        var rms: Double
+        /// When the first sample was said, by the clock of `ProcessInfo.systemUptime`;
+        /// `nil` when the microphone gave no time.
+        var startUptime: TimeInterval?
+    }
+
+    static let sampleRate = 16_000.0
+    /// Longest stretch handed over in one go.
+    private static let stretchDuration = 0.5
+    /// The converter is given this much at a time. Given a tenth of a second at once, it
+    /// keeps up to 74 ms of it for later, and a dictation that ends there loses the end of
+    /// its last word. Of a piece this size it keeps half a millisecond.
+    private static let pieceFrames = 1_024
+
+    /// Where the owner is asked to `drain`.
+    let queue: DispatchQueue
+    private let audio = YapAudioTapQueue()
+    private let signal: DispatchSourceUserDataAdd
+
+    private var input: AVAudioPCMBuffer?
+    private var output: AVAudioPCMBuffer?
+    private var converter: AVAudioConverter?
+    /// Where the pieces of a stretch are put back together.
+    private let resampled = UnsafeMutableBufferPointer<Float>.allocate(
+        capacity: Int(sampleRate * stretchDuration) + 64
+    )
+    private var inputSampleRate: Double = 48_000
+    /// Goes up with every change of microphone. Audio of an earlier one that is late has
+    /// another format, and is not taken.
+    private var source = 0
+    /// How far behind the audio's time stamps the microphone is: a moment, or a tenth of a
+    /// second and more over Bluetooth.
+    private var inputLatency: TimeInterval = 0
+    /// Audio the converter has taken in and not given out yet: a fraction of a millisecond.
+    private var withheld: TimeInterval = 0
+    /// Audio has been dropped since the converter last ran. What it withholds is old.
+    private var converterIsStale = false
+
+    init(label: String) {
+        resampled.initialize(repeating: 0)
+        queue = DispatchQueue(label: label, qos: .userInteractive)
+        signal = DispatchSource.makeUserDataAddSource(queue: queue)
+    }
+
+    deinit {
+        signal.cancel()
+        resampled.deallocate()
+    }
+
+    /// `drain` is called on `queue` each time audio has come in. Once, before anything else.
+    func start(_ drain: @escaping @Sendable () -> Void) {
+        signal.setEventHandler(handler: drain)
+        signal.activate()
+    }
+
+    /// Runs on the audio thread. Never waits and never allocates.
+    func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
+        guard let channel = buffer.floatChannelData?[0] else { return }
+        let uptime = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime) : nil
+        if audio.write(channel, count: Int(buffer.frameLength), stride: buffer.stride, uptime: uptime, source: source) {
+            signal.add(data: 1)
+        }
+    }
+
+    // MARK: Under The Owner's Lock
+
+    /// Gets ready for a microphone. Returns its number, which `write` is given with its
+    /// audio, or `nil` when its format is not one to work with. What came in from the
+    /// microphone before has to be drained first.
+    ///
+    /// - Parameter latency: `inputLatency` of the audio session. Asked for before the lock
+    ///   is taken: the session may take its time to answer.
+    func configure(inputFormat: AVAudioFormat, latency: TimeInterval) -> Int? {
+        // The first channel is the one that is used: all there is on an iPhone's
+        // microphone, and what `AVAudioConverter` picks out of two.
+        guard inputFormat.commonFormat == .pcmFormatFloat32, inputFormat.sampleRate > 0,
+              let mono = AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 1),
+              let target = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1),
+              let converter = AVAudioConverter(from: mono, to: target),
+              let input = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(Self.pieceFrames)),
+              let output = AVAudioPCMBuffer(
+                  pcmFormat: target,
+                  frameCapacity: AVAudioFrameCount(Double(Self.pieceFrames) * Self.sampleRate / mono.sampleRate) + 64
+              ) else { return nil }
+        self.converter = converter
+        self.input = input
+        self.output = output
+        inputSampleRate = mono.sampleRate
+        inputLatency = latency.isFinite ? max(0, latency) : 0
+        withheld = 0
+        converterIsStale = false
+        source += 1
+        return source
+    }
+
+    /// Takes audio in.
+    ///
+    /// - Parameters:
+    ///   - duration: how much may be waiting at once; `nil` for as much as fits.
+    ///   - closesAt: nothing that arrives at this time or later is taken in.
+    func open(waitingAtMost duration: TimeInterval? = nil, closesAt: TimeInterval = .infinity) {
+        audio.open(
+            limit: duration.map { Int($0 * inputSampleRate) } ?? YapAudioTapQueue.maximumSampleCount,
+            closesAt: closesAt
+        )
+    }
+
+    /// Takes nothing in from here on: the tap then does not even copy it. What was waiting
+    /// is overwritten with zeros before this returns.
+    func closeAndDiscard() {
+        audio.closeAndDiscard()
+        converterIsStale = true
+    }
+
+    /// Hands over everything that has come in, in order.
+    func drain(_ body: (Audio) -> Void) {
+        audio.take { samples, packet in
+            guard packet.source == source else { return }
+            let longest = max(1, Int(inputSampleRate * Self.stretchDuration))
+            var offset = 0
+            while offset < samples.count {
+                let count = min(samples.count - offset, longest)
+                let stretch = UnsafeBufferPointer(rebasing: samples[offset..<(offset + count)])
+                let uptime = packet.uptime.map { $0 + Double(offset) / inputSampleRate }
+                resample(stretch, uptime: uptime, body)
+                offset += count
+            }
+        }
+        if audio.refusedPacketCount > 0 {
+            yapLog(.audio, "tap.overflow", ["buffers": audio.refusedPacketCount])
+            audio.resetRefusedPacketCount()
+        }
+    }
+
+    private func resample(_ samples: UnsafeBufferPointer<Float>, uptime: TimeInterval?, _ body: (Audio) -> Void) {
+        guard let converter, let input, let output, let base = samples.baseAddress,
+              let taken = input.floatChannelData?[0], let given = output.floatChannelData?[0] else { return }
+        if converterIsStale {
+            converter.reset()
+            withheld = 0
+            converterIsStale = false
+        }
+        var sum: Double = 0
+        for value in samples {
+            sum += Double(value) * Double(value)
+        }
+        let startUptime = uptime.map { $0 - inputLatency - withheld }
+
+        var offset = 0
+        var count = 0
+        while offset < samples.count {
+            let frames = min(samples.count - offset, Self.pieceFrames)
+            taken.update(from: base + offset, count: frames)
+            input.frameLength = AVAudioFrameCount(frames)
+            var error: NSError?
+            var consumed = false
+            converter.convert(to: output, error: &error) { _, status in
+                if consumed {
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                status.pointee = .haveData
+                return input
+            }
+            let converted = min(Int(output.frameLength), resampled.count - count)
+            if converted > 0, let target = resampled.baseAddress {
+                (target + count).update(from: given, count: converted)
+                count += converted
+            }
+            offset += frames
+        }
+        withheld = max(0, withheld + Double(samples.count) / inputSampleRate - Double(count) / Self.sampleRate)
+        body(Audio(
+            samples: UnsafeBufferPointer(rebasing: resampled[0..<count]),
+            rms: (sum / Double(samples.count)).squareRoot(),
+            startUptime: startUptime
+        ))
+        // Nothing of it stays behind here either.
+        Self.wipe(taken, Int(input.frameCapacity))
+        Self.wipe(given, Int(output.frameCapacity))
+        if let target = resampled.baseAddress {
+            Self.wipe(target, count)
+        }
+    }
+
+    private static func wipe(_ samples: UnsafeMutablePointer<Float>, _ count: Int) {
+        let bytes = count * MemoryLayout<Float>.stride
+        memset_s(samples, bytes, 0, bytes)
+    }
+}
 
 /// One utterance cut out of the microphone stream.
 struct YapCapturedUtterance: Sendable {
@@ -31,43 +236,39 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     let drains = YapDrainTracker<UUID?>()
 
     private let config: YapUtteranceSegmenterConfig
+    /// Never taken on the audio thread, which only ever writes to `feed`.
     private let lock = NSLock()
+    private let feed = YapMicrophoneFeed(label: "com.yap-dictate.ios.ambient-feed")
     private var core: YapAmbientCaptureCore
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
-    private var inputSampleRate: Double = 48_000
     private var continuation: AsyncStream<YapCapturedUtterance>.Continuation?
 
     init(config: YapUtteranceSegmenterConfig = YapUtteranceSegmenterConfig()) {
         self.config = config
         self.core = YapAmbientCaptureCore(config: config)
+        feed.start { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.drain()
+        }
     }
 
     /// Called before the tap is installed, so the converter matches the hardware format.
-    @discardableResult
-    func configure(inputFormat: AVAudioFormat) -> Bool {
-        guard let target = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: false
-        ), let converter = AVAudioConverter(from: inputFormat, to: target) else {
-            return false
-        }
+    /// Returns the number the tap hands its audio in with.
+    func configure(inputFormat: AVAudioFormat) -> Int? {
+        let latency = AVAudioSession.sharedInstance().inputLatency
         lock.lock()
-        self.converter = converter
-        self.targetFormat = target
-        self.inputSampleRate = max(1, inputFormat.sampleRate)
-        lock.unlock()
-        return true
+        defer { lock.unlock() }
+        drain()
+        return feed.configure(inputFormat: inputFormat, latency: latency)
     }
 
     /// Starts segmenting. The stream ends when `end()` is called.
     ///
     /// - Parameter reasons: the pauses that already hold: a meeting that was paused
     ///   before the microphone was up, a dictation that has the microphone right now.
-    ///   They take effect in the same step that turns the capture on, under the lock the
-    ///   audio thread takes, so not one buffer is taken in between the two.
+    ///   They take effect in the same step that turns the capture on, so not one buffer is
+    ///   taken in between the two.
     func begin(pausedFor reasons: Set<YapRecordingPauseReason>) -> AsyncStream<YapCapturedUtterance> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: YapCapturedUtterance.self,
@@ -77,6 +278,7 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         let previous = self.continuation
         self.continuation = continuation
         core.begin(pausedFor: reasons)
+        updateFeed()
         lock.unlock()
         previous?.finish()
         return stream
@@ -85,7 +287,9 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// Stops segmenting and hands over whatever was being said.
     func end() {
         lock.lock()
+        drain()
         let last = core.end()
+        updateFeed()
         let continuation = self.continuation
         self.continuation = nil
         lock.unlock()
@@ -97,6 +301,7 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// and start clean when audio comes back.
     func flush() {
         lock.lock()
+        drain()
         let last = core.flush()
         let continuation = self.continuation
         lock.unlock()
@@ -111,7 +316,9 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// Does nothing before `begin`: what the capture starts as is given to `begin`.
     func setPaused(_ paused: Bool, reason: YapRecordingPauseReason) {
         lock.lock()
+        drain()
         let last = core.setPaused(paused, reason: reason)
+        updateFeed()
         let continuation = self.continuation
         lock.unlock()
         deliver(last, to: continuation)
@@ -121,6 +328,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// here and handed over under the meeting it was said in.
     func setMeeting(_ id: UUID?) {
         lock.lock()
+        // What came in before this is still the conversation it was said in.
+        drain()
         let last = core.setMeeting(id)
         let continuation = self.continuation
         lock.unlock()
@@ -135,55 +344,38 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         return core.takeLevel()
     }
 
-    /// Runs on the audio thread.
-    func process(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        let wanted = core.admitsAudio
-        let converter = self.converter
-        let targetFormat = self.targetFormat
-        let ratio = 16_000.0 / inputSampleRate
-        lock.unlock()
+    /// Runs on the audio thread. Never waits and never allocates.
+    func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
+        feed.write(buffer, at: time, source: source)
+    }
 
-        guard wanted, let converter, let targetFormat else { return }
+    /// Whether the tap copies anything at all. Under the lock.
+    private func updateFeed() {
+        if core.admitsAudio {
+            feed.open()
+        } else {
+            feed.closeAndDiscard()
+        }
+    }
 
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-        var error: NSError?
-        var consumed = false
-        converter.convert(to: output, error: &error) { _, status in
-            if consumed {
-                status.pointee = .noDataNow
-                return nil
+    /// Takes in what the microphone has delivered. Under the lock.
+    private func drain() {
+        feed.drain { audio in
+            guard core.admitsAudio, !audio.samples.isEmpty else { return }
+            var sum: Double = 0
+            for value in audio.samples {
+                sum += Double(value) * Double(value)
             }
-            consumed = true
-            status.pointee = .haveData
-            return buffer
-        }
-        guard let data = output.floatChannelData?[0], output.frameLength > 0 else { return }
-        let samples = UnsafeBufferPointer(start: data, count: Int(output.frameLength))
-
-        var sum: Double = 0
-        for value in samples {
-            sum += Double(value) * Double(value)
-        }
-        let level = min(1.0, max(0.05, (sum / Double(samples.count)).squareRoot() * 6.0))
-
-        lock.lock()
-        // Capture may have stopped, or been paused, while this buffer was being
-        // converted: the core looks again and takes nothing in if so.
-        let keptFor = core.admitsAudio ? core.meetingId : nil
-        let finished = core.append(samples, level: level)
-        let continuation = self.continuation
-        lock.unlock()
-
-        // What the capture took in for a meeting is that meeting's audio, when its audio
-        // is being kept (`YapMeetingAudioRecorder`). Only copied here, never written.
-        if let keptFor {
-            YapMeetingAudioRecorder.shared.append(samples, meeting: keptFor)
-        }
-
-        for captured in finished {
-            deliver(captured, to: continuation)
+            let level = min(1.0, max(0.05, (sum / Double(audio.samples.count)).squareRoot() * 6.0))
+            let finished = core.append(audio.samples, level: level)
+            // What the capture took in for a meeting is that meeting's audio, when its audio
+            // is being kept (`YapMeetingAudioRecorder`). Only copied here, never written.
+            if let meeting = core.meetingId {
+                YapMeetingAudioRecorder.shared.append(audio.samples, meeting: meeting)
+            }
+            for captured in finished {
+                deliver(captured, to: continuation)
+            }
         }
     }
 

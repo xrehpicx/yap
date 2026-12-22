@@ -39,9 +39,11 @@ public enum YapPreRollPolicy {
 /// - Nothing is taken in unless it is armed (`YapPreRollPolicy`).
 /// - Whatever leaves it, by being too old or by `clear()` or `disarm()`, is overwritten
 ///   with zeros there and then.
-/// - Its storage is allocated once and never grows, is copied or is written anywhere.
+/// - All its memory is allocated in `init`. Adding to it allocates nothing, and none of it
+///   is written anywhere.
 ///
-/// Safe to use from any thread. The lock is only ever held for a copy of this size.
+/// Safe to use from any thread. Adding to it never waits: a buffer that arrives while
+/// somebody else has it is dropped.
 ///
 /// Times are `ProcessInfo.systemUptime`, the clock of touches and of audio host time.
 public final class YapAudioPreRollRingBuffer: @unchecked Sendable {
@@ -65,122 +67,127 @@ public final class YapAudioPreRollRingBuffer: @unchecked Sendable {
     }
 
     public let capacity: Int
-    private let lock = NSLock()
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
     private let storage: UnsafeMutablePointer<Float>
     /// Where the oldest sample is.
     private var head = 0
     private var count = 0
-    private var chunks: [Chunk] = []
+    /// What is known about the samples, in a ring as well: `chunkCount` from `chunkHead` on.
+    private let chunks: UnsafeMutablePointer<Chunk>
+    private var chunkHead = 0
+    private var chunkCount = 0
     private var armed = false
-    /// Goes up each time the buffer is wiped. See `ticket`.
-    private var epoch = 0
 
     /// - Parameter capacity: in samples; never more than `maximumSampleCount`.
     public init(capacity: Int = YapAudioPreRollRingBuffer.maximumSampleCount) {
         self.capacity = min(Self.maximumSampleCount, max(1, capacity))
         storage = .allocate(capacity: self.capacity)
         storage.initialize(repeating: 0, count: self.capacity)
-        chunks.reserveCapacity(64)
+        chunks = .allocate(capacity: Self.maximumChunkCount)
+        chunks.initialize(repeating: Chunk(startUptime: 0, count: 0), count: Self.maximumChunkCount)
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
     }
 
     deinit {
         wipe()
         storage.deinitialize(count: capacity)
         storage.deallocate()
+        chunks.deinitialize(count: Self.maximumChunkCount)
+        chunks.deallocate()
+        lock.deinitialize(count: 1)
+        lock.deallocate()
     }
 
     // MARK: Arming
 
     public var isArmed: Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         return armed
     }
 
     /// Starts taking audio in. What is there stays if it was armed already.
     public func arm() {
-        lock.lock()
+        os_unfair_lock_lock(lock)
         armed = true
-        lock.unlock()
+        os_unfair_lock_unlock(lock)
     }
 
     /// Takes nothing in from here on, and wipes what is there before it returns.
     public func disarm() {
-        lock.lock()
+        os_unfair_lock_lock(lock)
         armed = false
         wipe()
-        lock.unlock()
+        os_unfair_lock_unlock(lock)
     }
 
     /// Wipes what is there before it returns. It stays armed if it was.
     public func clear() {
-        lock.lock()
+        os_unfair_lock_lock(lock)
         wipe()
-        lock.unlock()
-    }
-
-    /// Names the stretch between two wipes; `nil` while disarmed. The audio thread takes it
-    /// as a buffer arrives and hands it back with the converted samples, so audio that came
-    /// in before a wipe can never be added after it.
-    public var ticket: Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        return armed ? epoch : nil
+        os_unfair_lock_unlock(lock)
     }
 
     // MARK: Samples
 
     public var sampleCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         return count
     }
 
-    /// Adds one buffer. Returns whether it was kept.
+    /// Adds one buffer. Never waits and never allocates. Returns whether it was kept.
     ///
-    /// - Parameters:
-    ///   - startUptime: when its first sample was taken.
-    ///   - ticket: the buffer's `ticket` when this audio arrived.
+    /// - Parameter startUptime: when its first sample was taken.
     @discardableResult
-    public func append(_ samples: [Float], startUptime: TimeInterval, ticket: Int?) -> Bool {
-        guard !samples.isEmpty, startUptime.isFinite, startUptime >= 0 else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        guard armed, ticket == epoch else { return false }
+    public func append(_ samples: UnsafeBufferPointer<Float>, startUptime: TimeInterval) -> Bool {
+        guard let base = samples.baseAddress, !samples.isEmpty,
+              startUptime.isFinite, startUptime >= 0,
+              os_unfair_lock_trylock(lock) else { return false }
+        defer { os_unfair_lock_unlock(lock) }
+        guard armed else { return false }
 
-        if let last = chunks.last, abs(startUptime - last.endUptime) > Self.maximumGap {
+        if chunkCount > 0, abs(startUptime - chunk(chunkCount - 1).endUptime) > Self.maximumGap {
             dropOldest(count)
         }
         // More than fits: only the newest of it.
         let skipped = max(0, samples.count - capacity)
         let incoming = samples.count - skipped
         dropOldest(max(0, count + incoming - capacity))
-        if chunks.count == Self.maximumChunkCount {
-            dropOldest(chunks[0].count)
+        if chunkCount == Self.maximumChunkCount {
+            dropOldest(chunk(0).count)
         }
 
-        samples.withUnsafeBufferPointer { source in
-            guard let base = source.baseAddress else { return }
-            let tail = (head + count) % capacity
-            let first = min(incoming, capacity - tail)
-            (storage + tail).update(from: base + skipped, count: first)
-            storage.update(from: base + skipped + first, count: incoming - first)
-        }
+        let tail = (head + count) % capacity
+        let first = min(incoming, capacity - tail)
+        (storage + tail).update(from: base + skipped, count: first)
+        storage.update(from: base + skipped + first, count: incoming - first)
         count += incoming
-        chunks.append(Chunk(startUptime: startUptime + Double(skipped) / Self.sampleRate, count: incoming))
+        chunks[(chunkHead + chunkCount) % Self.maximumChunkCount] = Chunk(
+            startUptime: startUptime + Double(skipped) / Self.sampleRate,
+            count: incoming
+        )
+        chunkCount += 1
         return true
+    }
+
+    @discardableResult
+    public func append(_ samples: [Float], startUptime: TimeInterval) -> Bool {
+        samples.withUnsafeBufferPointer { append($0, startUptime: startUptime) }
     }
 
     /// What was taken in at `uptime` or later, oldest first, and never a sample from before
     /// it. Empty for a time that cannot be one.
     public func extractSamples(sinceUptime uptime: TimeInterval) -> [Float] {
         guard uptime.isFinite, uptime > 0 else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
         var result: [Float] = []
-        result.reserveCapacity(count)
+        result.reserveCapacity(capacity)
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         var offset = 0
-        for chunk in chunks {
+        for position in 0..<chunkCount {
+            let chunk = chunk(position)
             let skipped = Self.samplesBefore(uptime, startUptime: chunk.startUptime, count: chunk.count)
             for index in (offset + skipped)..<(offset + chunk.count) {
                 result.append(storage[(head + index) % capacity])
@@ -214,8 +221,8 @@ public final class YapAudioPreRollRingBuffer: @unchecked Sendable {
 
     /// Whether every sample of the storage is zero, in use or not. For the tests.
     var isStorageZeroed: Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         return (0..<capacity).allSatisfy { storage[$0] == 0 }
     }
 
@@ -225,8 +232,13 @@ public final class YapAudioPreRollRingBuffer: @unchecked Sendable {
         memset_s(storage, bytes, 0, bytes)
         head = 0
         count = 0
-        chunks.removeAll(keepingCapacity: true)
-        epoch += 1
+        chunkHead = 0
+        chunkCount = 0
+    }
+
+    /// The buffer at `position`, counted from the oldest.
+    private func chunk(_ position: Int) -> Chunk {
+        chunks[(chunkHead + position) % Self.maximumChunkCount]
     }
 
     /// Lets go of the `dropped` oldest samples and zeroes where they were.
@@ -239,17 +251,16 @@ public final class YapAudioPreRollRingBuffer: @unchecked Sendable {
         head = (head + left) % capacity
         count -= left
 
-        var emptied = 0
-        while left > 0, emptied < chunks.count {
-            let taken = min(left, chunks[emptied].count)
-            chunks[emptied].count -= taken
-            chunks[emptied].startUptime += Double(taken) / Self.sampleRate
+        while left > 0, chunkCount > 0 {
+            let taken = min(left, chunks[chunkHead].count)
+            chunks[chunkHead].count -= taken
+            chunks[chunkHead].startUptime += Double(taken) / Self.sampleRate
             left -= taken
-            if chunks[emptied].count == 0 {
-                emptied += 1
+            if chunks[chunkHead].count == 0 {
+                chunkHead = (chunkHead + 1) % Self.maximumChunkCount
+                chunkCount -= 1
             }
         }
-        chunks.removeFirst(emptied)
     }
 }
 
@@ -274,6 +285,45 @@ public enum YapReleaseTailPolicy {
         let quietLeft = quiet - max(0, silenceSeconds)
         let holdLeft = maximumHold - max(0, heldSeconds)
         return max(0, min(quietLeft, holdLeft))
+    }
+}
+
+/// A dictation the user has ended that is held open for its last word.
+///
+/// The cap does not depend on anything running on time: whatever arrives, and however late
+/// anybody looks at it, no more than 300 ms of audio is added after the release.
+public struct YapReleaseTail: Equatable, Sendable {
+    public static let maximumSampleCount = Int(
+        YapReleaseTailPolicy.maximumHold * YapAudioPreRollRingBuffer.sampleRate
+    )
+
+    /// By the clock of `YapAudioTapQueue.now()`.
+    public let releasedAt: TimeInterval
+    /// Samples added to the recording since.
+    public private(set) var keptSampleCount = 0
+
+    public init(releasedAt: TimeInterval) {
+        self.releasedAt = releasedAt
+    }
+
+    /// When the microphone is shut whatever is still being said.
+    public var closesAt: TimeInterval {
+        releasedAt + YapReleaseTailPolicy.maximumHold
+    }
+
+    /// How many of the next `count` samples may still be added. They count as added.
+    public mutating func admit(_ count: Int) -> Int {
+        let admitted = max(0, min(count, Self.maximumSampleCount - keptSampleCount))
+        keptSampleCount += admitted
+        return admitted
+    }
+
+    /// Whether the last word is in, going by what was recorded. `closesAt` comes on top.
+    public func isOver(silenceSeconds: TimeInterval?) -> Bool {
+        YapReleaseTailPolicy.remainingHold(
+            silenceSeconds: silenceSeconds,
+            heldSeconds: Double(keptSampleCount) / YapAudioPreRollRingBuffer.sampleRate
+        ) <= 0
     }
 }
 

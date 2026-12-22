@@ -25,7 +25,7 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
 
         let ring = armed()
         for index in 0..<100 {
-            ring.append([Float](repeating: 1, count: 1_024), startUptime: 100 + Double(index) * 0.064, ticket: ring.ticket)
+            ring.append([Float](repeating: 1, count: 1_024), startUptime: 100 + Double(index) * 0.064)
             XCTAssertLessThanOrEqual(ring.sampleCount, 13_600)
         }
         XCTAssertEqual(ring.sampleCount, 13_600)
@@ -35,14 +35,14 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
     func testItWrapsAroundAndKeepsTheNewestInOrder() {
         let ring = armed(capacity: 10)
         for start in stride(from: 1, to: 28, by: 3) {
-            XCTAssertTrue(ring.append(ramp(start..<(start + 3)), startUptime: 64 + Double(start) / rate, ticket: ring.ticket))
+            XCTAssertTrue(ring.append(ramp(start..<(start + 3)), startUptime: 64 + Double(start) / rate))
         }
         XCTAssertEqual(ring.extractSamples(sinceUptime: 1), ramp(18..<28))
     }
 
     func testABufferLargerThanTheRingLeavesItsNewestPartWithTheRightTime() {
         let ring = armed(capacity: 8)
-        ring.append(ramp(0..<24), startUptime: 64, ticket: ring.ticket)
+        ring.append(ramp(0..<24), startUptime: 64)
         XCTAssertEqual(ring.extractSamples(sinceUptime: 1), ramp(16..<24))
         XCTAssertEqual(ring.extractSamples(sinceUptime: 64 + 20 / rate), ramp(20..<24))
     }
@@ -50,8 +50,8 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
     func testNothingFromBeforeTheTouchIsEverReturned() {
         let ring = armed()
         // Two buffers of an eighth of a second, 2,000 samples each.
-        ring.append(ramp(0..<2_000), startUptime: 512, ticket: ring.ticket)
-        ring.append(ramp(2_000..<4_000), startUptime: 512.125, ticket: ring.ticket)
+        ring.append(ramp(0..<2_000), startUptime: 512)
+        ring.append(ramp(2_000..<4_000), startUptime: 512.125)
 
         XCTAssertEqual(ring.extractSamples(sinceUptime: 512.0625), ramp(1_000..<4_000))
         XCTAssertEqual(ring.extractSamples(sinceUptime: 512.125), ramp(2_000..<4_000), "on the border between two")
@@ -66,7 +66,7 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
         let ring = armed(capacity: 1_000)
         for index in 0..<40 {
             let first = index * 77
-            ring.append(ramp(first..<(first + 77)), startUptime: 4_096 + Double(first) / rate, ticket: ring.ticket)
+            ring.append(ramp(first..<(first + 77)), startUptime: 4_096 + Double(first) / rate)
         }
         let end = 40 * 77
         for touched in stride(from: 0, to: end + 50, by: 13) {
@@ -82,7 +82,7 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
     func testClearingAndDisarmingOverwriteTheAudioWithZeros() {
         for wipe in [{ $0.clear() }, { $0.disarm() }] as [(YapAudioPreRollRingBuffer) -> Void] {
             let ring = armed()
-            ring.append([Float](repeating: 0.5, count: 20_000), startUptime: 64, ticket: ring.ticket)
+            ring.append([Float](repeating: 0.5, count: 20_000), startUptime: 64)
             XCTAssertFalse(ring.isStorageZeroed)
             wipe(ring)
             XCTAssertTrue(ring.isStorageZeroed)
@@ -94,30 +94,17 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
     func testNothingIsTakenInUnlessItIsArmed() {
         let ring = YapAudioPreRollRingBuffer()
         XCTAssertFalse(ring.isArmed)
-        XCTAssertNil(ring.ticket)
-        XCTAssertFalse(ring.append([1, 2], startUptime: 64, ticket: ring.ticket))
-        XCTAssertFalse(ring.append([1, 2], startUptime: 64, ticket: 0))
+        XCTAssertFalse(ring.append([1, 2], startUptime: 64))
         XCTAssertTrue(ring.isStorageZeroed)
-    }
-
-    func testAudioFromBeforeAWipeCannotBeAddedAfterIt() {
-        let ring = armed()
-        let ticket = ring.ticket
-        // Privacy Lock on and off again while a buffer was being converted.
-        ring.disarm()
-        ring.arm()
-        XCTAssertFalse(ring.append([1, 2], startUptime: 64, ticket: ticket))
-        XCTAssertTrue(ring.isStorageZeroed)
-        XCTAssertTrue(ring.append([1, 2], startUptime: 64, ticket: ring.ticket))
     }
 
     func testTimesThatMakeNoSenseGiveNothing() {
         let ring = armed()
         for uptime in [Double.nan, .infinity, -.infinity, -1] {
-            XCTAssertFalse(ring.append([1, 2], startUptime: uptime, ticket: ring.ticket), "\(uptime)")
+            XCTAssertFalse(ring.append([1, 2], startUptime: uptime), "\(uptime)")
         }
-        XCTAssertFalse(ring.append([], startUptime: 64, ticket: ring.ticket))
-        ring.append([1, 2], startUptime: 64, ticket: ring.ticket)
+        XCTAssertFalse(ring.append([], startUptime: 64))
+        ring.append([1, 2], startUptime: 64)
         for uptime in [Double.nan, .infinity, -.infinity, -1, 0, .greatestFiniteMagnitude] {
             XCTAssertEqual(ring.extractSamples(sinceUptime: uptime), [], "\(uptime)")
         }
@@ -126,20 +113,39 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
 
     func testAudioAfterAGapReplacesWhatWasThere() {
         let ring = armed()
-        ring.append([1, 2], startUptime: 64, ticket: ring.ticket)
-        ring.append([3, 4], startUptime: 65, ticket: ring.ticket)
+        ring.append([1, 2], startUptime: 64)
+        ring.append([3, 4], startUptime: 65)
         XCTAssertEqual(ring.extractSamples(sinceUptime: 1), [3, 4])
-        ring.append([5, 6], startUptime: 32, ticket: ring.ticket)
+        ring.append([5, 6], startUptime: 32)
         XCTAssertEqual(ring.extractSamples(sinceUptime: 1), [5, 6], "the clock went back")
     }
 
     func testWhatIsKeptAboutBuffersIsBoundedToo() {
         let ring = armed()
         for index in 0..<2_000 {
-            ring.append([Float(index)], startUptime: 64 + Double(index) / rate, ticket: ring.ticket)
+            ring.append([Float(index)], startUptime: 64 + Double(index) / rate)
         }
         XCTAssertEqual(ring.sampleCount, YapAudioPreRollRingBuffer.maximumChunkCount)
         XCTAssertEqual(ring.extractSamples(sinceUptime: 1).last, 1_999)
+        XCTAssertEqual(ring.extractSamples(sinceUptime: 64 + 1_990 / rate), ramp(1_990..<2_000))
+    }
+
+    func testAddingToItAllocatesNothing() throws {
+        let ring = armed()
+        let samples = [Float](repeating: 0.5, count: 1_600)
+        ring.append(samples, startUptime: 63.9)
+        let count = try YapAllocationCounter.count {
+            samples.withUnsafeBufferPointer { source in
+                // Not `for`: without optimization its iterator allocates.
+                var index = 0
+                while index < 200 {
+                    ring.append(source, startUptime: 64 + Double(index) * 0.1)
+                    index += 1
+                }
+            }
+        }
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(ring.sampleCount, 13_600)
     }
 
     func testItCanBeWipedWhileTheAudioThreadIsWriting() {
@@ -148,7 +154,7 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
             switch index % 4 {
             case 0: ring.clear()
             case 1: _ = ring.extractSamples(sinceUptime: 64)
-            default: ring.append([Float](repeating: 1, count: 700), startUptime: 64 + Double(index) / 64, ticket: ring.ticket)
+            default: ring.append([Float](repeating: 1, count: 700), startUptime: 64 + Double(index) / 64)
             }
         }
         XCTAssertLessThanOrEqual(ring.sampleCount, 13_600)
@@ -196,6 +202,182 @@ final class YapAudioPreRollRingBufferTests: XCTestCase {
         XCTAssertNil(YapKeyboardCommand(action: .startDictation).touchDownUptime)
         let older = #"{"id":"6F1C2C0E-4D5B-4E0B-9B0B-0F2E3C4D5E6F","action":"startDictation","timestamp":0}"#
         XCTAssertNil(try JSONDecoder().decode(YapKeyboardCommand.self, from: Data(older.utf8)).touchDownUptime)
+    }
+}
+
+// MARK: - Whole Words: Off The Audio Thread
+
+/// Counts what the calling thread allocates, with the hook the allocation tools use.
+private enum YapAllocationCounter {
+    private typealias Logger = @convention(c) (UInt32, UInt, UInt, UInt, UInt, UInt32) -> Void
+    nonisolated(unsafe) private static var thread: pthread_t?
+    nonisolated(unsafe) private static var counted = 0
+
+    static func count(_ body: () -> Void) throws -> Int {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "malloc_logger") else {
+            throw XCTSkip("this system has no malloc_logger")
+        }
+        let hook = symbol.assumingMemoryBound(to: Logger?.self)
+        let previous = hook.pointee
+        defer { hook.pointee = previous }
+        thread = pthread_self()
+        func measure(_ body: () -> Void) -> Int {
+            counted = 0
+            hook.pointee = { type, _, _, _, _, _ in
+                // 2 is an allocation.
+                if type & 2 != 0, pthread_equal(pthread_self(), YapAllocationCounter.thread) != 0 {
+                    YapAllocationCounter.counted += 1
+                }
+            }
+            body()
+            hook.pointee = previous
+            return counted
+        }
+        // It has to be able to see one, or a count of none says nothing.
+        guard measure({ free(malloc(64)) }) > 0 else { throw XCTSkip("malloc_logger is not called") }
+        return measure(body)
+    }
+}
+
+final class YapAudioTapQueueTests: XCTestCase {
+    private func write(
+        _ queue: YapAudioTapQueue, _ samples: [Float], uptime: TimeInterval? = 1, at arrivedAt: TimeInterval = 1
+    ) -> Bool {
+        samples.withUnsafeBufferPointer {
+            queue.write($0.baseAddress!, count: $0.count, uptime: uptime, arrivedAt: arrivedAt)
+        }
+    }
+
+    private func taken(_ queue: YapAudioTapQueue) -> [Float] {
+        var result: [Float] = []
+        queue.take { samples, _ in result += samples }
+        return result
+    }
+
+    func testClosedItCopiesNothingAndOpenItHandsOverInOrderAndWipes() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        XCTAssertFalse(write(queue, [1, 2]), "closed until it is opened")
+        XCTAssertTrue(queue.isStorageZeroed)
+        queue.open()
+        XCTAssertTrue(write(queue, [1, 2], uptime: 5))
+        XCTAssertTrue(write(queue, [3], uptime: nil))
+        XCTAssertFalse(queue.isStorageZeroed)
+        var uptimes: [TimeInterval?] = []
+        queue.take { _, packet in uptimes.append(packet.uptime) }
+        XCTAssertEqual(uptimes, [5, nil])
+        XCTAssertTrue(queue.isStorageZeroed)
+        XCTAssertEqual(taken(queue), [])
+    }
+
+    func testClosingWipesWhatIsWaiting() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        queue.open()
+        XCTAssertTrue(write(queue, [1, 2]))
+        queue.closeAndDiscard()
+        XCTAssertTrue(queue.isStorageZeroed)
+        XCTAssertFalse(write(queue, [3]))
+        queue.open()
+        XCTAssertEqual(taken(queue), [])
+    }
+
+    func testNothingThatArrivesAtTheClosingTimeOrLaterIsTaken() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        queue.open(closesAt: 10.3)
+        XCTAssertTrue(write(queue, [1], at: 10.29))
+        XCTAssertFalse(write(queue, [2], at: 10.3))
+        XCTAssertFalse(write(queue, [3], at: 11))
+        XCTAssertEqual(taken(queue), [1])
+        queue.open()
+        XCTAssertTrue(write(queue, [4], at: 12), "opened again")
+    }
+
+    func testWhatMayWaitIsBounded() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        queue.open(limit: 10)
+        XCTAssertTrue(write(queue, [Float](repeating: 1, count: 40)), "one buffer always fits")
+        XCTAssertFalse(write(queue, [2]))
+        XCTAssertEqual(taken(queue).count, 40)
+        XCTAssertEqual(queue.refusedPacketCount, 1)
+        XCTAssertFalse(write(queue, [Float](repeating: 1, count: 101)))
+    }
+
+    func testAReaderInTheWayCostsTheWriterNothing() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        queue.open()
+        XCTAssertTrue(write(queue, [1], at: 1))
+        queue.whileHoldingFirstLane {
+            XCTAssertTrue(write(queue, [2], at: 2), "neither waits nor is lost")
+        }
+        XCTAssertTrue(write(queue, [3], at: 3))
+        XCTAssertEqual(taken(queue), [1, 2, 3])
+    }
+
+    func testEverySecondSampleOfInterleavedAudio() {
+        let queue = YapAudioTapQueue(capacity: 100)
+        queue.open()
+        [Float]([1, 9, 2, 9, 3, 9]).withUnsafeBufferPointer {
+            XCTAssertTrue(queue.write($0.baseAddress!, count: 3, stride: 2, uptime: nil))
+        }
+        XCTAssertEqual(taken(queue), [1, 2, 3])
+    }
+
+    func testWritingAllocatesNothing() throws {
+        let queue = YapAudioTapQueue()
+        queue.open()
+        let samples = [Float](repeating: 0.5, count: 1_024)
+        _ = write(queue, samples)
+        var written = 0
+        let count = try YapAllocationCounter.count {
+            samples.withUnsafeBufferPointer { source in
+                while written < 150, queue.write(source.baseAddress!, count: 1_024, uptime: 1) {
+                    written += 1
+                }
+            }
+        }
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(written, 150)
+    }
+
+    func testNothingIsLostOrReorderedBetweenTwoThreads() {
+        let queue = YapAudioTapQueue()
+        queue.open()
+        let total = 20_000
+        // Fewer may be waiting than there is room for. What is lost then was lost to the
+        // reader being in the way, and not to a full queue while this Mac was busy.
+        let room = DispatchSemaphore(value: YapAudioTapQueue.maximumPacketCount - 100)
+        let finished = expectation(description: "written")
+        // Written by one thread, and read once that is done.
+        nonisolated(unsafe) var lost = 0
+        let writer = Thread {
+            for index in 0..<total {
+                room.wait()
+                var value = Float(index)
+                if !queue.write(&value, count: 1, uptime: nil) {
+                    lost += 1
+                    room.signal()
+                }
+            }
+            finished.fulfill()
+        }
+        writer.start()
+        var received: [Float] = []
+        while !writer.isFinished {
+            queue.take { samples, _ in
+                received += samples
+                room.signal()
+            }
+        }
+        wait(for: [finished], timeout: 30)
+        queue.take { samples, _ in
+            received += samples
+            // A semaphore that is let go of below its first value is a crash.
+            room.signal()
+        }
+        XCTAssertEqual(queue.refusedPacketCount, 0)
+        XCTAssertEqual(received, received.sorted())
+        XCTAssertEqual(received.count + lost, total)
+        // Against a reader that never rests, which the app has none of.
+        XCTAssertLessThanOrEqual(lost, total / 1_000)
     }
 }
 
@@ -257,6 +439,22 @@ final class YapReleaseTailTests: XCTestCase {
         XCTAssertEqual(YapReleaseTailPolicy.remainingHold(silenceSeconds: .infinity, heldSeconds: 0), 0)
         XCTAssertEqual(YapReleaseTailPolicy.remainingHold(silenceSeconds: 0, heldSeconds: .nan), 0)
         XCTAssertEqual(YapReleaseTailPolicy.remainingHold(silenceSeconds: -3, heldSeconds: -3), 0.12, accuracy: 1e-9)
+    }
+
+    func testNoMoreThanThreeHundredMillisecondsOfAudioIsEverAdded() {
+        XCTAssertEqual(YapReleaseTail.maximumSampleCount, 4_800)
+        var tail = YapReleaseTail(releasedAt: 100)
+        XCTAssertEqual(tail.closesAt, 100.3, accuracy: 1e-9)
+        XCTAssertFalse(tail.isOver(silenceSeconds: 0))
+        // Somebody who never stops talking, and nobody looking until it is far too late.
+        XCTAssertEqual(tail.admit(1_600), 1_600)
+        XCTAssertEqual(tail.admit(1_600), 1_600)
+        XCTAssertFalse(tail.isOver(silenceSeconds: 0))
+        XCTAssertEqual(tail.admit(160_000), 1_600)
+        XCTAssertEqual(tail.admit(1), 0)
+        XCTAssertTrue(tail.isOver(silenceSeconds: 0))
+        XCTAssertTrue(YapReleaseTail(releasedAt: 1).isOver(silenceSeconds: 0.12))
+        XCTAssertTrue(YapReleaseTail(releasedAt: 1).isOver(silenceSeconds: nil))
     }
 
     func testTheMeterReadsTheSameHoweverTheAudioArrives() throws {
@@ -321,7 +519,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
     func testOnlyTheUserEndingADictationHoldsItOpen() throws {
         let speech = try source("Yap/Services/YapSpeechService.swift")
         let stop = try slice(speech, from: "func stopDictation(reason:", to: "private func finishOnDevice(")
-        XCTAssertTrue(stop.contains("let hold = reason == .user\n"))
+        XCTAssertTrue(stop.contains("guard reason == .user, box.holdOpenForLastWord("))
         // Cancelled while it is held open: nothing is read.
         XCTAssertTrue(stop.contains("guard self.active?.id == id else { return }"))
         // The stop sound comes after the microphone has closed, so it is never recorded.
@@ -329,12 +527,76 @@ final class YapWholeWordsWiringTests: XCTestCase {
         XCTAssertNotNil(stop.range(of: "dictation.onCaptureStopped?()", range: closed.upperBound..<stop.endIndex))
     }
 
+    func testTheTapOnlyCopies() throws {
+        let speech = try source("Yap/Services/YapSpeechService.swift")
+        let ambient = try source("Yap/Services/YapAmbientCapture.swift")
+        let tap = try slice(speech, from: "private static func makeTap(", to: "private enum SessionRelease")
+        XCTAssertTrue(tap.contains("box.write(buffer, at: time, source: source)"))
+        XCTAssertTrue(tap.contains("ambient.write(buffer, at: time, source: ambientSource)"))
+        // Both boxes pass it straight on, and the feed copies it into memory it has.
+        for box in [speech, ambient] {
+            XCTAssertTrue(box.contains("""
+                func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime, source: Int) {
+                    feed.write(buffer, at: time, source: source)
+                }
+            """))
+        }
+        let write = try slice(ambient, from: "    func write(_ buffer", to: "// MARK: Under The Owner's Lock")
+        let queue = try source("YapCore/Sources/YapCore/YapAudioTapQueue.swift")
+        let copying = try slice(queue, from: "// MARK: The Audio Thread", to: "// MARK: The Reading Side")
+        for part in [tap, write, copying] {
+            for call in ["lock()", "unfair_lock_lock", "AVAudioPCMBuffer(", "Array(", "[Float]", ".async", ".sync", "yapLog("] {
+                XCTAssertFalse(part.contains(call), call)
+            }
+        }
+    }
+
+    func testTheConverterIsFedInPiecesItDoesNotHoldBack() throws {
+        let feed = try source("Yap/Services/YapAmbientCapture.swift")
+        XCTAssertTrue(feed.contains("private static let pieceFrames = 1_024\n"))
+        XCTAssertTrue(feed.contains("let frames = min(samples.count - offset, Self.pieceFrames)"))
+    }
+
+    func testTheLastWordIsShutWithoutTheMainThread() throws {
+        let speech = try source("Yap/Services/YapSpeechService.swift")
+        let hold = try slice(speech, from: "func holdOpenForLastWord(", to: "/// Forgets the tail of the capture that was.")
+        XCTAssertTrue(hold.contains("DispatchSource.makeTimerSource(flags: .strict, queue: feed.queue)"))
+        XCTAssertFalse(hold.contains("MainActor"))
+        XCTAssertFalse(hold.contains(".main"))
+        XCTAssertTrue(speech.contains("feed.open(closesAt: tail?.closesAt ?? .infinity)"))
+        XCTAssertTrue(speech.contains("tail?.admit(samples.count)"))
+    }
+
+    func testDeliveredTextIsResolvedAndStoredTextIsNot() throws {
+        let model = try source("Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(model.contains("YapRelativeDateResolver.textForDelivery(text, startedAt: startedAt, endedAt: endedAt)"))
+        XCTAssertTrue(model.contains("self?.context?.endedAt = Date()"))
+
+        let deliver = try slice(model, from: "private func deliverDictation(", to: "private func failDictation(")
+        let stored = try XCTUnwrap(deliver.range(of: "store.appendDictation(item)"))
+        let resolved = try XCTUnwrap(deliver.range(of: "let delivered = context.textForDelivery(formatted)"))
+        XCTAssertLessThan(stored.lowerBound, resolved.lowerBound)
+        XCTAssertTrue(deliver[..<stored.lowerBound].contains("formattedText: formatted,"))
+        // Every way out: the keyboard, the clipboard, the island, the Mac and the sandbox.
+        let out = deliver[resolved.upperBound...]
+        for way in ["finalText: delivered,", "UIPasteboard.general.string = delivered", "deliverIslandDictation(outgoing,",
+                    "deliverToMac(outgoing)", "quickDictate = .copied(delivered)", "context.onSandboxResult?(delivered)"] {
+            XCTAssertTrue(out.contains(way), way)
+        }
+        XCTAssertFalse(out.contains("= formatted\n"))
+        XCTAssertFalse(out.contains("(formatted)"))
+
+        let unpolished = try slice(model, from: "private func keepUnpolishedDictation(", to: "private var isIslandDeliveryPending")
+        XCTAssertTrue(unpolished.contains("formattedText: text,"))
+        XCTAssertTrue(unpolished.contains("UIPasteboard.general.string = delivered"))
+    }
+
     func testNothingOfItIsWrittenOrLoggedAndYapCoreStaysOnFoundation() throws {
-        for file in ["YapAudioPreRollRingBuffer", "YapRelativeDateResolver"] {
+        for file in ["YapAudioPreRollRingBuffer", "YapAudioTapQueue", "YapRelativeDateResolver"] {
             let text = try source("YapCore/Sources/YapCore/\(file).swift")
             let imports = text.components(separatedBy: "\n").filter { $0.hasPrefix("import ") }
             XCTAssertEqual(imports, ["import Foundation"], file)
-            for call in ["yapLog(", "print(", "write(", "FileManager", "UserDefaults", "NSDataDetector("] {
+            for call in ["yapLog(", "print(", "write(to", "FileManager", "UserDefaults", "NSDataDetector("] {
                 XCTAssertFalse(text.contains(call), "\(file): \(call)")
             }
         }
@@ -432,6 +694,66 @@ final class YapRelativeDateResolverTests: XCTestCase {
         // Only the part that is certain.
         XCTAssertEqual(try resolve("Not next Friday but tomorrow"), "Not next Friday but Tuesday")
         XCTAssertEqual(try resolve("I'm gone tomorrow"), "I'm gone Tuesday")
+    }
+
+    func testLinksAddressesAndCodeAreNeverChanged() throws {
+        try assertUntouched([
+            "https://example.org/?when=tomorrow", "https://example.org/path?day=today&next=tomorrow",
+            "HTTPS://EXAMPLE.ORG/?WHEN=TOMORROW", "<https://example.org/?when=tomorrow>",
+            "(https://example.org/?when=tomorrow).", "https://example.org/?q=a+tomorrow", "https://example.org/#today",
+            "https://example.org/?q=due%20tomorrow", "https://example.org/a,tomorrow,b", "https://example.org/(tomorrow)",
+            "[the plan](https://example.org/?when=tomorrow)", "example.org?tomorrow", "example.org:tomorrow",
+            "www.tomorrow-news.com", "yap://open?day=today", "mailto:me@yap.app?subject=today", "C:\\tomorrow",
+            "when=tomorrow", "{tomorrow}", "$tomorrow", "days[today]", "due(tomorrow)", "is:due-today", "run `due tomorrow` now"
+        ])
+        // Only the link stays as it is.
+        XCTAssertEqual(
+            try resolve("Tomorrow, see https://example.org/?when=tomorrow today."),
+            "Tuesday, see https://example.org/?when=tomorrow Monday."
+        )
+        XCTAssertEqual(try resolve("Ready today? Yes: tomorrow; \"tomorrow\"."), "Ready Monday? Yes: Tuesday; \"Tuesday\".")
+    }
+
+    func testNamesAndSayingsStayInAnyCapitals() throws {
+        let phrases = [
+            "The Day After Tomorrow", "Day After Tomorrow", "Tomorrow Never Dies", "Tomorrow Never Knows",
+            "USA Today", "The Today Show", "The Tonight Show", "Edge of Tomorrow", "The Tomorrow War",
+            "No Tomorrow", "Here Today, Gone Tomorrow", "Tomorrow Is Another Day", "Yesterday Once More"
+        ]
+        try assertUntouched(phrases)
+        try assertUntouched(phrases.map { $0.uppercased() })
+        try assertUntouched(phrases.map { "WATCH " + $0.uppercased() + "!" })
+        // In small letters "the day after tomorrow" is a day like any other.
+        try assertUntouched(phrases.dropFirst(2).map { $0.lowercased() })
+        try assertUntouched(["THE Day after TOMORROW", "tomorrow NEVER dies", "tomorrow\nnever dies", "I WASN'T BORN YESTERDAY"])
+        XCTAssertEqual(try resolve("The day after tomorrow works"), "Wednesday works")
+        XCTAssertEqual(try resolve("I never said tomorrow"), "I never said Tuesday")
+    }
+
+    /// What `YapAppModel` hands over, by way of the same call.
+    private func deliver(_ text: String, started: String, ended: String?, now: String) throws -> String {
+        let calendar = try calendar()
+        return YapRelativeDateResolver.textForDelivery(
+            text, startedAt: try date(started, calendar), endedAt: try ended.map { try date($0, calendar) },
+            now: try date(now, calendar), calendar: calendar, locale: english
+        )
+    }
+
+    func testADictationIsHandedOverAsItWasSaidUnlessTheDayHasChanged() throws {
+        let text = "I'll send it tomorrow"
+        XCTAssertEqual(try deliver(text, started: "2026-12-14 10:00", ended: "2026-12-14 10:01", now: "2026-12-14 10:01"), text)
+        // Said just before midnight and handed over just after it.
+        XCTAssertEqual(
+            try deliver(text, started: "2026-12-14 23:58", ended: "2026-12-14 23:59", now: "2026-12-15 00:00"), "I'll send it today"
+        )
+        // iOS suspended Yap in the middle of the clean-up.
+        XCTAssertEqual(
+            try deliver(text, started: "2026-12-14 23:00", ended: "2026-12-14 23:01", now: "2026-12-17 08:00"), "I'll send it Tuesday"
+        )
+        // Still talking at midnight: on which side "tomorrow" was said, nobody knows.
+        XCTAssertEqual(try deliver(text, started: "2026-12-14 23:58", ended: "2026-12-15 00:02", now: "2026-12-15 00:03"), text)
+        XCTAssertEqual(try deliver(text, started: "2026-12-14 23:58", ended: nil, now: "2026-12-15 00:03"), text)
+        XCTAssertEqual(try deliver("No days in it.", started: "2026-12-14 23:58", ended: "2026-12-14 23:59", now: "2026-12-15 00:00"), "No days in it.")
     }
 
     func testAfterMidnightTomorrowIsAnyonesGuess() throws {
