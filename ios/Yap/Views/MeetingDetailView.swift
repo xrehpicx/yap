@@ -67,6 +67,8 @@ struct MeetingDetailView: View {
     /// Plays the conversation and keeps the playhead. Held, not observed: only the deck
     /// is redrawn as the playhead moves, not the whole page.
     @State private var playback = YapMeetingPlayback()
+    /// Offers this meeting, at the playhead, to the user's Mac (Handoff).
+    @State private var handoff = YapPlaybackHandoffPublisher()
     /// The conversation has audio on this iPhone. Looked up when the page appears.
     @State private var hasAudio = false
 
@@ -100,6 +102,18 @@ struct MeetingDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("meeting_detail")
+    }
+
+    // MARK: - Handoff
+
+    /// The meeting another device may pick up, or `nil`: Privacy Lock is on, a paired Mac
+    /// keeps the moment locked, or it is still being recorded.
+    private func handoffID(_ entry: YapMeetingLibraryEntry) -> String? {
+        isPrivacyLocked || entry.isLocked || entry.isRecording ? nil : entry.id
+    }
+
+    private func offerHandoff(_ entryID: String?) {
+        handoff.offer(entryID: entryID, positions: playback.$position, playing: playback.$isPlaying)
     }
 
     // MARK: - Page
@@ -252,6 +266,15 @@ struct MeetingDetailView: View {
             hasAudio = entry.session.map { YapMeetingAudioRecorder.stored(for: $0.id) != nil } ?? false
             // It plays through whatever audio session is there while Yap is listening.
             playback.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
+            offerHandoff(handoffID(entry))
+        }
+        .onChange(of: handoffID(entry)) { _, id in
+            offerHandoff(id)
+        }
+        // Another iPhone's meeting was picked up here. Yap for iPhone opens no meeting for it,
+        // and starts nothing: what is playing on this page stops, as it does on the Mac.
+        .onContinueUserActivity(YapPlaybackHandoff.activityType) { _ in
+            playback.pause()
         }
         .onChange(of: entry.title) { _, title in
             if !titleFocused { titleDraft = title }
@@ -262,8 +285,9 @@ struct MeetingDetailView: View {
         .onChange(of: isPrivacyLocked) { _, locked in
             // The lock takes the notes off the screen; unlocked, they are read again.
             if locked {
-                // Nothing that was said is played while the lock is on.
+                // Nothing that was said is played while the lock is on, nor handed over.
                 playback.unload()
+                handoff.withdraw()
                 // What was typed a moment ago is saved before it is taken off the screen.
                 saveNotesTask?.cancel()
                 if notesLoaded {
@@ -292,6 +316,7 @@ struct MeetingDetailView: View {
         .onDisappear {
             saveNotesTask?.cancel()
             saveNotes(entry.id)
+            handoff.withdraw()
             playback.stop()
         }
     }

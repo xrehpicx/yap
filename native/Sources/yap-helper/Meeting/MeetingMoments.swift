@@ -107,7 +107,10 @@ struct MeetingMomentJump: Equatable {
     var meetingId: String
     var timestampSeconds: Double
     var segmentId: String?
+    /// Whether it plays from there. When not, the playhead goes there and waits.
+    var autoplay = true
     var nonce = UUID()
+    var epoch = PlaybackHandoff.epoch
 }
 
 extension MeetingStore {

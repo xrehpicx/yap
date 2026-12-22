@@ -8,7 +8,13 @@ import SwiftUI
 struct AmbientConversationFocus: Equatable {
     let sessionId: String
     let timestampSeconds: Double?
+    /// Whether it plays from that time. When not, the playhead goes there and waits.
+    var autoplay = true
     var nonce = UUID()
+    var epoch = PlaybackHandoff.epoch
+
+    /// Not once a meeting was picked up from another device since: it opens paused after all.
+    var plays: Bool { autoplay && epoch == PlaybackHandoff.epoch }
 }
 
 /// One ambient moment read on its own, inside the Ambient tab: a calm editorial page instead of
@@ -62,6 +68,8 @@ struct AmbientConversationView: View {
     @State private var hoveringTitle = false
     @State private var copied = false
     @State private var pendingAudioTime: Double?
+    /// Whether it plays from `pendingAudioTime` once the audio is there.
+    @State private var pendingAutoplay = true
     @State private var triedLoading = false
     @State private var cache: Derived?
     @State private var searchResult: (key: SearchKey, rows: [Row])?
@@ -386,12 +394,13 @@ struct AmbientConversationView: View {
         .onChange(of: player.isAvailable) { _, available in
             if available, isThis, let start = pendingAudioTime {
                 pendingAudioTime = nil
-                player.play(from: start)
+                player.go(to: start, autoplay: pendingAutoplay)
             }
         }
         .onChange(of: player.isLoading) { _, isLoading in
             if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .yapHandoffWillOpen)) { _ in pendingAutoplay = false }
         .onChange(of: self.playhead.currentTime) { _, _ in stopAtScopeEnd() }
     }
 
@@ -1007,7 +1016,8 @@ struct AmbientConversationView: View {
     // MARK: Focus
 
     /// Scopes to the conversation holding the clicked time, marks the turn it points at, scrolls
-    /// there and starts playing (once per focus).
+    /// there and starts playing (once per focus). A focus that does not play lands on the very
+    /// second instead of the start of the turn, and waits there.
     private func applyFocus(proxy: ScrollViewProxy) {
         guard doc != nil, !derived.key.isEmpty, appliedFocus != focus.nonce else { return }
         appliedFocus = focus.nonce
@@ -1016,8 +1026,9 @@ struct AmbientConversationView: View {
             chapterIndex = nil
             return
         }
-        chapterIndex = derived.chapters.count >= 2
+        let chapter = derived.chapters.count >= 2
             ? AmbientTimelineStore.chapterIndex(containing: t, in: derived.chapters) : nil
+        chapterIndex = chapter
         let segId = derived.focusSegment?.id
         highlightedId = segId
         if let segId {
@@ -1027,8 +1038,12 @@ struct AmbientConversationView: View {
         }
         // Previews never touch audio on disk.
         guard store.ambientPreview == nil else { return }
-        let start = derived.focusSegment?.start ?? t
-        play(fromTranscript: max(start, derived.clock.base + derived.clock.audioOffset), clock: derived.clock)
+        let autoplay = focus.plays
+        let start = max(
+            autoplay ? derived.focusSegment?.start ?? t : t, derived.clock.base + derived.clock.audioOffset)
+        // Waiting in the quiet between two conversations, Play has to go on from there.
+        if !autoplay, !Self.scope(derived, chapterIndex: chapter).contains(start) { chapterIndex = nil }
+        play(fromTranscript: start, clock: derived.clock, autoplay: autoplay)
     }
 
     // MARK: Playback
@@ -1046,17 +1061,20 @@ struct AmbientConversationView: View {
         }
     }
 
-    private func play(fromTranscript t: Double, clock: AmbientMomentClock) {
+    /// Goes to a transcript time, loading the audio first when needed, and plays from there unless
+    /// `autoplay` is off.
+    private func play(fromTranscript t: Double, clock: AmbientMomentClock, autoplay: Bool = true) {
         guard let audio = clock.audioTime(for: t) else { return }
         if let doc {
             player.updatePeerMutedSpans(segments: doc.segments, transcriptBase: clock.base, audioOffset: clock.audioOffset)
         }
         if isThis && player.isAvailable {
-            player.play(from: audio)
+            player.go(to: audio, autoplay: autoplay)
             return
         }
         triedLoading = true
         pendingAudioTime = audio
+        pendingAutoplay = autoplay
         if let unlockedSession {
             player.loadDecrypted(
                 sessionId: moment.id,
@@ -1078,7 +1096,7 @@ struct AmbientConversationView: View {
         }
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
             pendingAudioTime = nil
-            player.play(from: audio)
+            player.go(to: audio, autoplay: autoplay)
         }
     }
 
