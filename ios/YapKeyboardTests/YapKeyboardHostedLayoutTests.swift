@@ -1795,6 +1795,67 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         assertShowsEveryKey(surface.deck, width: 402)
     }
 
+    // MARK: - Fields That Do Not Say What They Are
+
+    /// A dictation is timed only in a field that says it is not a private one. A field that
+    /// leaves out a trait that would tell counts as private, whatever a plain field has there.
+    func testAFieldThatDoesNotSayWhatItIsCountsAsPrivate() throws {
+        let controller = makeHost().controller
+        let viewModel = try XCTUnwrap(
+            Mirror(reflecting: controller).children.first { $0.label == "viewModel" }?.value as? KeyboardExtensionViewModel
+        )
+        let isPrivate = try XCTUnwrap(viewModel.isSensitiveField)
+        // The system's own proxy says all of it. If it did not, nothing would ever be timed.
+        XCTAssertFalse(isPrivate())
+
+        let getter = try XCTUnwrap(
+            class_getInstanceMethod(UIInputViewController.self, #selector(getter: UIInputViewController.textDocumentProxy))
+        )
+        var proxy: SilentProxy = SilentProxy()
+        let answer: @convention(block) (AnyObject) -> AnyObject = { _ in proxy }
+        let original = method_setImplementation(getter, imp_implementationWithBlock(answer))
+        defer { method_setImplementation(getter, original) }
+
+        XCTAssertTrue(isPrivate(), "Says nothing")
+        for left in SilentProxy.telling {
+            proxy = SilentProxy(leavingOut: left)
+            XCTAssertTrue(isPrivate(), "Leaves out \(left)")
+        }
+        proxy = SilentProxy(leavingOut: nil)
+        XCTAssertFalse(isPrivate(), "Says it is a plain field")
+        proxy.isSecureTextEntry = true
+        XCTAssertTrue(isPrivate(), "Says it is a password")
+    }
+
+    /// A field whose app leaves out some of the optional traits, or all of them.
+    private final class SilentProxy: NSObject, UITextDocumentProxy {
+        static let telling = ["isSecureTextEntry", "keyboardType", "textContentType"]
+        private let silent: Set<String>
+
+        override init() { silent = Set(Self.telling) }
+        init(leavingOut name: String?) { silent = name.map { [$0] } ?? [] }
+
+        override func responds(to selector: Selector!) -> Bool {
+            !silent.contains(NSStringFromSelector(selector)) && super.responds(to: selector)
+        }
+
+        @objc var isSecureTextEntry = false
+        @objc var keyboardType = UIKeyboardType.default
+        @objc var textContentType: UITextContentType!
+
+        var documentContextBeforeInput: String? { nil }
+        var documentContextAfterInput: String? { nil }
+        var selectedText: String? { nil }
+        var documentInputMode: UITextInputMode? { nil }
+        let documentIdentifier = UUID()
+        var hasText: Bool { false }
+        func adjustTextPosition(byCharacterOffset offset: Int) {}
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+        func unmarkText() {}
+        func insertText(_ text: String) {}
+        func deleteBackward() {}
+    }
+
     // MARK: - Control
 
     /// Build 9's one line, put back on a keyboard that is otherwise today's: the root is

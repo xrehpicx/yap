@@ -1362,8 +1362,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.isSensitiveField = { [weak self] in
             guard let self else { return true }
+            let field = self.currentField()
             return YapDictationSendSessionTracker.isSensitive(
-                self.currentField().traits,
+                field.hasTraits ? field.traits : nil,
                 contentType: self.textDocumentProxy.textContentType.flatMap { $0 }?.rawValue
             )
         }

@@ -222,7 +222,7 @@ final class YapDictationSendLatencyTests: XCTestCase {
     }
 
     func testFieldsThatHoldSecretsOrIdentifiersAreSensitive() {
-        func isSensitive(_ traits: YapTextFieldTraits, _ contentType: String? = nil) -> Bool {
+        func isSensitive(_ traits: YapTextFieldTraits?, _ contentType: String? = nil) -> Bool {
             YapDictationSendSessionTracker.isSensitive(traits, contentType: contentType)
         }
         XCTAssertTrue(isSensitive(YapTextFieldTraits(isSecureTextEntry: true)))
@@ -237,6 +237,9 @@ final class YapDictationSendLatencyTests: XCTestCase {
             XCTAssertEqual(isSensitive(YapTextFieldTraits(keyboardKind: kind)), !open.contains(kind), "\(kind)")
         }
         XCTAssertFalse(isSensitive(YapTextFieldTraits(), ""))
+        // A field that did not say what it is may be any of the above.
+        XCTAssertTrue(isSensitive(nil))
+        XCTAssertTrue(isSensitive(nil, ""))
         // A chat that turns autocorrection off is still a chat.
         XCTAssertFalse(isSensitive(YapTextFieldTraits(autocorrectionEnabled: false)))
     }
@@ -284,6 +287,7 @@ final class YapDictationSendLatencyTests: XCTestCase {
         }
         XCTAssertTrue(source.contains("isInSensitiveField = isSensitiveField?() ?? true"))
         XCTAssertTrue(source.contains("viewModel.isSensitiveField = {"))
+        XCTAssertTrue(source.contains("field.hasTraits ? field.traits : nil"))
     }
 
     func testAClockThatCannotBeRightDropsTheDraft() {
@@ -508,6 +512,46 @@ final class YapDictationSendLatencyTests: XCTestCase {
         try manager.createSymbolicLink(at: link, withDestinationURL: real)
         XCTAssertEqual(there(real).load(now: now).count, 1)
         XCTAssertEqual(there(link).load(now: now), [])
+    }
+
+    func testAPathThatGoesBackUpIsRefused() throws {
+        let manager = FileManager.default
+        let there = { (path: String) in
+            YapDictationSendLatencyStore(containerURL: URL(fileURLWithPath: path, isDirectory: true), lockTimeout: 2)
+        }
+        let inside = container.appendingPathComponent("inside", isDirectory: true)
+        try manager.createDirectory(at: inside, withIntermediateDirectories: true)
+        // Samples that a path going back up would reach.
+        let real = container.appendingPathComponent("real", isDirectory: true)
+        try there(real.path).append(try sample(), now: now)
+        let file = there(real.path).fileURL
+        let original = try Data(contentsOf: file)
+        let before = try manager.subpathsOfDirectory(atPath: container.path).sorted()
+
+        let name = container.lastPathComponent
+        for path in [
+            inside.path + "/../real", inside.path + "/../new", inside.path + "/missing/../../new",
+            inside.path + "/..", container.path + "/../\(name)/real",
+            "/tmp/../tmp/\(name)", "/var/../var/tmp/\(name)"
+        ] {
+            let store = there(path)
+            XCTAssertTrue(store.directoryURL.path.contains("/.."), "Still there to be refused: \(path)")
+            XCTAssertThrowsError(try store.append(try sample(), now: now), path) {
+                XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation, path)
+            }
+            XCTAssertThrowsError(try store.reset(now: now), path) {
+                XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation, path)
+            }
+            XCTAssertEqual(store.load(now: now), [], path)
+        }
+        XCTAssertEqual(try manager.subpathsOfDirectory(atPath: container.path).sorted(), before)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        for root in ["/tmp", "/var/tmp"] {
+            XCTAssertFalse(manager.fileExists(atPath: "\(root)/\(name)"))
+        }
+
+        // Only a component that is exactly that. Dots in a name are a name.
+        XCTAssertEqual(try there(container.path + "/..a/b..").append(try sample(), now: now).sampleCount, 1)
     }
 
     func testMissingFoldersAreMadeForThisUserOnly() throws {

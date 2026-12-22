@@ -607,6 +607,46 @@ final class DictationSendLatencyTests: XCTestCase {
         XCTAssertEqual(there(link).load(now: now), [])
     }
 
+    func testAPathThatGoesBackUpIsRefused() throws {
+        let manager = FileManager.default
+        let there = { (path: String) in
+            DictationSendLatencyStore(directoryURL: URL(fileURLWithPath: path, isDirectory: true), lockTimeout: 2)
+        }
+        let inside = container.appendingPathComponent("inside", isDirectory: true)
+        try manager.createDirectory(at: inside, withIntermediateDirectories: true)
+        // Samples that a path going back up would reach.
+        let real = container.appendingPathComponent("real", isDirectory: true)
+        try there(real.path).append(try sample(), now: now)
+        let file = there(real.path).fileURL
+        let original = try Data(contentsOf: file)
+        let before = try manager.subpathsOfDirectory(atPath: container.path).sorted()
+
+        let name = container.lastPathComponent
+        for path in [
+            inside.path + "/../real", inside.path + "/../new", inside.path + "/missing/../../new",
+            inside.path + "/..", container.path + "/../\(name)/real",
+            "/tmp/../tmp/\(name)", "/var/../var/tmp/\(name)"
+        ] {
+            let store = there(path)
+            XCTAssertTrue(store.directoryURL.path.contains("/.."), "Still there to be refused: \(path)")
+            XCTAssertThrowsError(try store.append(try sample(), now: now), path) {
+                XCTAssertEqual($0 as? DictationSendLatencyStore.StoreError, .unsafeLocation, path)
+            }
+            XCTAssertThrowsError(try store.reset(now: now), path) {
+                XCTAssertEqual($0 as? DictationSendLatencyStore.StoreError, .unsafeLocation, path)
+            }
+            XCTAssertEqual(store.load(now: now), [], path)
+        }
+        XCTAssertEqual(try manager.subpathsOfDirectory(atPath: container.path).sorted(), before)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        for root in ["/tmp", "/var/tmp"] {
+            XCTAssertFalse(manager.fileExists(atPath: "\(root)/\(name)"))
+        }
+
+        // Only a component that is exactly that. Dots in a name are a name.
+        XCTAssertEqual(try there(container.path + "/..a/b..").append(try sample(), now: now).sampleCount, 1)
+    }
+
     func testMissingFoldersAreMadeForThisUserOnly() throws {
         let parent = container.appendingPathComponent("a/b", isDirectory: true)
         let deep = DictationSendLatencyStore(directoryURL: parent.appendingPathComponent("send-times", isDirectory: true), lockTimeout: 2)

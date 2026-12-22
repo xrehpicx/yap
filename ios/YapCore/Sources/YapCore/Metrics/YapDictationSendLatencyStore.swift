@@ -200,7 +200,11 @@ public struct YapDictationSendLatencyStore: Sendable {
 
     /// No link is followed anywhere on the way to the folder, not only at its end. Everything
     /// after this goes through the descriptor, so the folder cannot be swapped for another.
+    ///
+    /// A path with `..` in it is refused before anything is opened or made. It leaves the
+    /// folder it names, and past `/var` or `/tmp` where it ends up depends on their links.
     private func openDirectory(create: Bool) throws -> Int32 {
+        guard !directoryURL.path.split(separator: "/").contains("..") else { throw StoreError.unsafeLocation }
         let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
         var existing = Self.withoutSystemLinks(directoryURL.path) as NSString
         var missing: [String] = []

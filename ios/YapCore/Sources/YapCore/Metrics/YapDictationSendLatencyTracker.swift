@@ -203,10 +203,14 @@ public struct YapDictationSendSessionTracker: Sendable {
     /// address, a number. The typing policy decides, as it does for everything else that is
     /// written to disk.
     ///
-    /// - Parameter contentType: the raw value of the field's `UITextContentType`. All of them
-    ///   name something in a form, and none a message, so a field that has one is left alone.
-    public static func isSensitive(_ traits: YapTextFieldTraits, contentType: String?) -> Bool {
-        !traits.policy.allowsLearning || contentType?.isEmpty == false
+    /// - Parameters:
+    ///   - traits: `nil` when the field did not say. It may be a password then, so it is
+    ///     treated as one.
+    ///   - contentType: the raw value of the field's `UITextContentType`. All of them name
+    ///     something in a form, and none a message, so a field that has one is left alone.
+    public static func isSensitive(_ traits: YapTextFieldTraits?, contentType: String?) -> Bool {
+        guard let traits else { return true }
+        return !traits.policy.allowsLearning || contentType?.isEmpty == false
     }
 
     /// The text is in the field and may still be sent.
