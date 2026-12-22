@@ -32,7 +32,7 @@ public enum YapExpenseParseError: Error, Equatable, Sendable {
     case tooManyDecimals
     /// "Alex and I paid".
     case multiplePayers
-    /// "He paid", or a repayment that does not say to whom.
+    /// "He paid", a repayment that does not say to whom, or one to the person it is from.
     case unclearPerson
     /// Shares that cannot be matched to people.
     case unclearShares

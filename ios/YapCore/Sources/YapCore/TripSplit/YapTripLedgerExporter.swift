@@ -72,7 +72,7 @@ public enum YapTripLedgerExporter {
         }
         sections.append(overview.transfers.isEmpty
             ? ["✅ All settled up, nobody owes anything."]
-            : ["To settle up:"] + overview.transfers.map {
+            : ["To settle up:"] + merged(overview.transfers).map {
                 "• \(voice.subject($0.from)) \(voice.verb("pay", $0.from)) \(voice.object($0.to)) \(currency.format($0.amountMinor))"
             })
         if includesItems, !overview.expenses.isEmpty {
@@ -98,6 +98,17 @@ public enum YapTripLedgerExporter {
     }
 
     // MARK: Lines
+
+    /// One payment for each pair: only recording it has a limit, not saying it.
+    private static func merged(_ transfers: [YapTripTransfer]) -> [YapTripTransfer] {
+        transfers.reduce(into: []) { merged, transfer in
+            if let last = merged.last, last.from == transfer.from, last.to == transfer.to {
+                merged[merged.count - 1].amountMinor += transfer.amountMinor
+            } else {
+                merged.append(transfer)
+            }
+        }
+    }
 
     private static func line(for balance: YapTripBalance, in currency: YapCurrency, voice: Voice) -> String {
         let name = balance.participant

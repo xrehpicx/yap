@@ -11,6 +11,9 @@ import Foundation
 public enum YapMoneyLimits {
     /// The largest amount one expense or repayment may have, in minor units.
     public static let maximumMinorUnits: Int64 = 100_000_000_00
+    /// The most that may be owed on a trip, everybody's debts together. Keeps the payments
+    /// it takes to settle, each of at most `maximumMinorUnits`, to a number there is room for.
+    public static let maximumOwedMinorUnits: Int64 = maximumMinorUnits * 10_000
 }
 
 /// Why an amount, a rate or a conversion was refused. Carries no names and no amounts, so
@@ -43,7 +46,7 @@ public struct YapCurrency: Equatable, Hashable, Sendable, Identifiable {
 
     /// Minor units in one major unit: 1, 100 or 1000.
     public var minorUnitsPerMajor: Int64 {
-        YapMoneyMath.powerOfTen(minorUnitExponent)
+        [1, 10, 100, 1_000][minorUnitExponent]
     }
 
     /// `1234567` as `$12,345.67`. The same on every iPhone, whatever its region, so that
@@ -97,9 +100,10 @@ public struct YapCurrency: Equatable, Hashable, Sendable, Identifiable {
 // MARK: - Exact Arithmetic
 
 enum YapMoneyMath {
-    static func powerOfTen(_ exponent: Int) -> Int64 {
+    /// Throws when it does not fit, from 10^19 on.
+    static func powerOfTen(_ exponent: Int) throws -> Int64 {
         var result: Int64 = 1
-        for _ in 0..<max(0, exponent) { result *= 10 }
+        for _ in 0..<max(0, exponent) { result = try multiply(result, 10) }
         return result
     }
 

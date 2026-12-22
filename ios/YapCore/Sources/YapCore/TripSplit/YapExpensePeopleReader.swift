@@ -43,6 +43,10 @@ struct YapExpensePeopleReader {
         "paid", "pays", "covered", "spent", "bought", "got", "owes", "owe", "gave", "sent", "had", "has",
         "have", "i've", "am", "pm", "o'clock", "gets", "did", "do", "does", "total's", "comes", "came", "cost", "costs"
     ]
+    private static let pronouns: Set<String> = [
+        "him", "her", "them", "he", "she", "they", "himself", "herself", "themself", "themselves", "itself",
+        "yourself", "ourselves"
+    ]
     private static let paymentWords: Set<String> = [
         "card", "visa", "amex", "mastercard", "credit", "debit", "phone", "cash", "money", "wallet", "own", "bank"
     ]
@@ -51,7 +55,8 @@ struct YapExpensePeopleReader {
     func person(at start: Int, allowsLowercase: Bool = true) -> (person: YapExpensePerson, end: Int)? {
         guard let word = word(start) else { return nil }
         if ["me", "i", "myself", "mine", "i'm"].contains(word) { return (.speaker, start + 1) }
-        if ["him", "her", "them", "he", "she", "they"].contains(word) { return (.unclear, start + 1) }
+        if word == "my", self.word(start + 1) == "self" { return (.speaker, start + 2) }
+        if Self.pronouns.contains(word) { return (.unclear, start + 1) }
         if let end = everyone(at: start) {
             guard let except = self.word(end), ["except", "but", "excluding", "without"].contains(except) else {
                 return (.everyone(except: []), end)

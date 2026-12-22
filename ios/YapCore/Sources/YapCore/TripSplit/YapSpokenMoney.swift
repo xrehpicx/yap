@@ -13,6 +13,7 @@ struct YapSpokenToken: Equatable {
         /// `$`, `€`, `CA$`.
         case currencySymbol
         case percent
+        /// A dash in front of an amount. Any other dash is a pause or left out.
         case minus
         /// A comma, semicolon, colon or the end of a sentence.
         case pause
@@ -29,10 +30,16 @@ struct YapSpokenToken: Equatable {
 }
 
 enum YapSpokenLexer {
+    /// Everything that may be typed or dictated for a minus: hyphens, the minus sign, en and
+    /// em dashes, and their small, wide and emoji forms.
+    private static let dashes: Set<Character> = [
+        "-", "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2015}", "\u{207B}", "\u{2212}",
+        "\u{2796}", "\u{FE58}", "\u{FE63}", "\u{FF0D}"
+    ]
+    private static let longDashes: Set<String> = ["\u{2013}", "\u{2014}", "\u{2015}"]
+
     static func tokens(_ sentence: String) -> [YapSpokenToken] {
-        let characters = Array(
-            sentence.replacingOccurrences(of: "\u{2019}", with: "'").replacingOccurrences(of: "\u{2212}", with: "-")
-        )
+        let characters = Array(sentence.replacingOccurrences(of: "\u{2019}", with: "'"))
         var tokens: [YapSpokenToken] = []
         var index = 0
         var isAttached = false
@@ -40,6 +47,12 @@ enum YapSpokenLexer {
         func add(_ kind: YapSpokenToken.Kind, _ text: String) {
             tokens.append(YapSpokenToken(kind: kind, text: text, lower: text.lowercased(), isAttached: isAttached))
             isAttached = true
+        }
+        /// Whether ".50" is a decimal here, and not the end of a sentence with "50" behind it.
+        func mayStartWithPoint() -> Bool {
+            guard isAttached, let last = tokens.last else { return true }
+            return last.kind == .currencySymbol || last.kind == .minus || last.text == "("
+                || YapCurrencyCatalog.resolve(spoken: last.text) != nil
         }
         func isDigit(_ position: Int) -> Bool {
             characters.indices.contains(position) && characters[position].isASCII && characters[position].isNumber
@@ -50,8 +63,7 @@ enum YapSpokenLexer {
             if character.isWhitespace {
                 isAttached = false
                 index += 1
-            } else if isDigit(index) || (character == "." && isDigit(index + 1)
-                && (!isAttached || tokens.last?.kind == .currencySymbol)) {
+            } else if isDigit(index) || (character == "." && isDigit(index + 1) && mayStartWithPoint()) {
                 var end = index + 1
                 while isDigit(end) || (end < characters.count && ".,".contains(characters[end]) && isDigit(end + 1)) {
                     end += 1
@@ -76,21 +88,14 @@ enum YapSpokenLexer {
                     add(.word, word)
                     index = end
                 }
+            } else if dashes.contains(character) {
+                add(.minus, String(character))
+                index += 1
             } else {
                 switch character {
                 case "%": add(.percent, "%")
                 case "&", "+": add(.word, "and")
-                case ",", ";", ":", ".", "!", "?", "(", ")", "—", "–": add(.pause, String(character))
-                case "-":
-                    // A hyphen inside "eighty-four" is a space. In front of an amount it is
-                    // a minus: "-50", "-$50".
-                    let next = index + 1 < characters.count ? characters[index + 1] : " "
-                    let isLeading = !isAttached || tokens.last?.kind == .currencySymbol
-                    if isLeading, next.isNumber || next == "$" || next == "€" || next == "£" || next == "₹" || next == "¥" {
-                        add(.minus, "-")
-                    } else if !isAttached {
-                        add(.pause, "-")
-                    }
+                case ",", ";", ":", ".", "!", "?", "(", ")": add(.pause, String(character))
                 default:
                     if YapCurrencyCatalog.resolve(spoken: String(character)) != nil {
                         add(.currencySymbol, String(character))
@@ -101,7 +106,51 @@ enum YapSpokenLexer {
                 index += 1
             }
         }
-        return tokens
+        return settlingDashes(in: tokens)
+    }
+
+    /// Decides what each dash is.
+    ///
+    /// In front of an amount it is a minus, whatever kind of dash it is and with or without
+    /// a space or a currency in between: "-50", "- 50 dollars", "-KWD 50", "$-50". "Dinner -
+    /// 50 dollars" may not have meant one, but refusing it is safer than guessing. There are
+    /// two exceptions. Inside "eighty-four" or "10-20" it is a space, and what then stands
+    /// next to each other is one number or an unclear one. And a long dash between two
+    /// thoughts, "groceries — 40 for Alex", is a pause.
+    private static func settlingDashes(in tokens: [YapSpokenToken]) -> [YapSpokenToken] {
+        var settled: [YapSpokenToken] = []
+        for (index, token) in tokens.enumerated() {
+            guard token.kind == .minus else {
+                settled.append(token)
+                continue
+            }
+            if YapSpokenMoneyReader.startsAmount(at: index + 1, in: tokens) {
+                if index > 0, token.isAttached, isNumeric(tokens[index - 1]), isNumeric(tokens[index + 1]) { continue }
+                var dash = token
+                if longDashes.contains(token.text), isBetweenThoughts(index, in: tokens) { dash.kind = .pause }
+                settled.append(dash)
+            } else if !token.isAttached || longDashes.contains(token.text) {
+                var pause = token
+                pause.kind = .pause
+                settled.append(pause)
+            }
+        }
+        return settled
+    }
+
+    private static func isNumeric(_ token: YapSpokenToken) -> Bool {
+        token.kind == .number || YapSpokenNumberReader.isNumberWord(token.lower)
+    }
+
+    /// Whether the dash has a space on both sides or on neither, and something in front that
+    /// an amount does not belong to. "Paid – 50" and "€ – 50" are amounts.
+    private static func isBetweenThoughts(_ index: Int, in tokens: [YapSpokenToken]) -> Bool {
+        guard index > 0, tokens[index].isAttached == tokens[index + 1].isAttached else { return false }
+        let before = tokens[index - 1]
+        if before.kind == .minus || YapExpenseReading.verbs[before.lower] != nil { return false }
+        // The "euros" of "84 euros — 40 for Alex" have their amount already.
+        let isCurrency = YapCurrencyCatalog.resolve(spoken: before.text) != nil
+        return !isCurrency || (index > 1 && isNumeric(tokens[index - 2]))
     }
 }
 
@@ -121,20 +170,26 @@ struct YapSpokenNumber: Equatable {
     /// It cannot be told what number was meant: "five six seven".
     var isUnclear = false
     var isTooLarge = false
+    /// More decimals than are kept, and than any currency has.
+    var isTooPrecise = false
 
-    /// In minor units with `exponent` decimals. Throws when it has more decimals than that.
+    /// In minor units with `exponent` decimals. Throws when it has more decimals than that,
+    /// however many those are: "0.000000000000000000001".
     func minorUnits(exponent: Int) throws -> Int64 {
         guard !isTooLarge else { throw YapMoneyError.amountTooLarge }
-        if decimals <= exponent {
-            let (scaled, overflow) = digits.multipliedReportingOverflow(
-                by: YapMoneyMath.powerOfTen(exponent - decimals)
-            )
-            guard !overflow else { throw YapMoneyError.amountTooLarge }
-            return try YapMoneyMath.validated(scaled)
+        guard !isTooPrecise else { throw YapMoneyError.tooManyDecimals }
+        guard digits != 0 else { throw YapMoneyError.zeroAmount }
+        // Zeros at the end say nothing: 12.500 dollars are 12.50. Taken off one by one, as
+        // the power of ten for any number of decimals would not fit.
+        var (amount, left) = (digits, decimals)
+        while left > exponent {
+            guard amount % 10 == 0 else { throw YapMoneyError.tooManyDecimals }
+            amount /= 10
+            left -= 1
         }
-        let divisor = YapMoneyMath.powerOfTen(decimals - exponent)
-        guard digits % divisor == 0 else { throw YapMoneyError.tooManyDecimals }
-        return try YapMoneyMath.validated(digits / divisor)
+        return try YapMoneyMath.validated(
+            YapMoneyMath.multiply(amount, YapMoneyMath.powerOfTen(exponent - left))
+        )
     }
 }
 
@@ -188,7 +243,9 @@ enum YapSpokenNumberReader {
         number.decimals = decimals
         number.mayBeThousands = mayBeThousands
         guard digits.count <= 15, let value = Int64(digits) else {
-            number.isTooLarge = true
+            // Too long: by the part before the decimals, or by those alone.
+            number.isTooLarge = digits.count - decimals > 15
+            number.isTooPrecise = !number.isTooLarge
             return number
         }
         number.digits = value
@@ -242,6 +299,8 @@ enum YapSpokenNumberReader {
             guard (1...3).contains(groups[0].count), groups.last?.count == 3,
                   middle.allSatisfy({ $0.count == 3 }) || middle.allSatisfy({ $0.count == 2 }) else { return nil }
         }
+        // More than three decimals can only end in zeros: "1.0000000000000000" is 1.
+        while fraction.count > 3, fraction.last == "0" { fraction.removeLast() }
         let digits = groups.joined() + fraction
         // Leading zeros do not make a number large.
         let significant = digits.drop { $0 == "0" }
@@ -269,11 +328,14 @@ enum YapSpokenNumberReader {
                 fraction = String(pair.value)
                 end = pair.end
             }
-            guard !fraction.isEmpty, fraction.count <= 6, first.value < 1_000_000_000 else {
+            guard !fraction.isEmpty, fraction.count <= 6, first.value < 1_000_000_000,
+                  let decimals = Int64(fraction), let scale = try? YapMoneyMath.powerOfTen(fraction.count) else {
                 number.isUnclear = true
                 return number
             }
-            number.digits = first.value * YapMoneyMath.powerOfTen(fraction.count) + (Int64(fraction) ?? 0)
+            // "One point five million" is not 1.5.
+            number.isUnclear = word(end).map { scales[$0] != nil } ?? false
+            number.digits = first.value * scale + decimals
             number.decimals = fraction.count
             number.range = start..<end
             return number
@@ -399,11 +461,29 @@ enum YapSpokenMoneyReader {
         "cent": nil, "cents": nil, "pence": "GBP", "penny": "GBP", "pennies": nil, "paise": "INR"
     ]
 
+    /// Whether an amount starts here, with or without its currency first.
+    static func startsAmount(at start: Int, in tokens: [YapSpokenToken]) -> Bool {
+        var index = start
+        func skipDashes() {
+            while index < tokens.count, tokens[index].kind == .minus || tokens[index].text == "(" { index += 1 }
+        }
+        skipDashes()
+        if let (_, end) = leadingCurrency(at: index, in: tokens) { index = end }
+        skipDashes()
+        return YapSpokenNumberReader.number(at: index, in: tokens) != nil
+    }
+
+    /// A currency in front of its amount, along with the dot of "Rs. 50".
+    private static func leadingCurrency(at start: Int, in tokens: [YapSpokenToken]) -> (String, Int)? {
+        guard let (name, end) = currencyName(at: start, in: tokens) else { return nil }
+        return (name, end < tokens.count && tokens[end].text == "." ? end + 1 : end)
+    }
+
     private static func money(at start: Int, in tokens: [YapSpokenToken]) -> YapSpokenMoney? {
         var numberStart = start
         var isNegative = false
         var names: [String] = []
-        // "-$50", "$-50", "minus 50", "€ 84", "EUR 84".
+        // "-$50", "$-50", "minus 50", "- KWD 50", "€ 84", "EUR 84".
         while numberStart < tokens.count {
             let token = tokens[numberStart]
             if token.kind == .minus || ["minus", "negative"].contains(token.lower) {
@@ -413,6 +493,13 @@ enum YapSpokenMoneyReader {
             } else if token.kind == .word, token.text.count == 3, names.isEmpty,
                       YapCurrencyCatalog.currency(token.text) != nil, token.text == token.text.uppercased() {
                 names.append(token.text)
+            } else if isNegative, token.text == "(" {
+                // "-(50 dollars)".
+            } else if isNegative, names.isEmpty, let (name, end) = leadingCurrency(at: numberStart, in: tokens) {
+                // Behind a minus in any spelling, "-kwd 50": the sign must not get lost.
+                names.append(name)
+                numberStart = end
+                continue
             } else {
                 break
             }

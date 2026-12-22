@@ -191,7 +191,7 @@ public enum YapMoneySplitter {
 public struct YapTripTransfer: Codable, Equatable, Hashable, Sendable {
     public var from: String
     public var to: String
-    /// In the trip's base currency. Always more than zero.
+    /// In the trip's base currency. More than zero, and never more than one repayment may be.
     public var amountMinor: Int64
 
     public init(from: String, to: String, amountMinor: Int64) {
@@ -209,6 +209,9 @@ public struct YapTripTransfer: Codable, Equatable, Hashable, Sendable {
 /// result is the true minimum. Beyond that pairs that cancel out are taken first and the
 /// rest is settled largest against largest: at most one payment fewer than there are
 /// people, though not always the fewest possible.
+///
+/// A payment above `YapMoneyLimits.maximumMinorUnits` could not be recorded, so it is cut
+/// into as many as it takes. Only then are there more than the above.
 public enum YapTripSettler {
     public static let exactLimit = 12
 
@@ -218,10 +221,17 @@ public enum YapTripSettler {
     }
 
     /// - Parameter balances: positive is owed money, negative owes. Must add up to zero.
+    ///   Spellings of one person are added up, so nobody is ever told to pay themselves.
     public static func minimumTransfers(balances: [String: Int64]) throws -> [YapTripTransfer] {
-        var entries = balances.filter { $0.value != 0 }
-            .map { Entry(name: $0.key, amount: $0.value) }
-            .sorted { $0.name < $1.name }
+        var byKey: [String: Entry] = [:]
+        for (name, amount) in balances.sorted(by: { $0.key < $1.key }) {
+            let key = YapTripName.key(name)
+            guard !key.isEmpty else { throw YapTripLedgerError.emptyName }
+            var entry = byKey[key] ?? Entry(name: YapTripName.display(name), amount: 0)
+            entry.amount = try YapMoneyMath.add(entry.amount, amount)
+            byKey[key] = entry
+        }
+        var entries = byKey.values.filter { $0.amount != 0 }.sorted { $0.name < $1.name }
         // Each side added up on its own: no sum of some of the balances can be larger.
         var owed: Int64 = 0
         var owing: Int64 = 0
@@ -233,6 +243,7 @@ public enum YapTripSettler {
             }
         }
         guard try YapMoneyMath.add(owed, owing) == 0 else { throw YapTripLedgerError.unbalanced }
+        guard owed <= YapMoneyLimits.maximumOwedMinorUnits else { throw YapMoneyError.amountTooLarge }
 
         var transfers: [YapTripTransfer] = []
         if entries.count > exactLimit {
@@ -240,7 +251,15 @@ public enum YapTripSettler {
         }
         let groups = entries.count <= exactLimit ? zeroSumGroups(entries) : [entries]
         for group in groups { transfers += settleLargestFirst(group) }
-        return transfers.sorted { ($0.from, $0.to) < ($1.from, $1.to) }
+        return transfers.sorted { ($0.from, $0.to) < ($1.from, $1.to) }.flatMap(recordable)
+    }
+
+    /// The payment, or the payments it takes when it is more than one may be.
+    private static func recordable(_ transfer: YapTripTransfer) -> [YapTripTransfer] {
+        let limit = YapMoneyLimits.maximumMinorUnits
+        return stride(from: Int64(0), to: transfer.amountMinor, by: Int64.Stride(limit)).map { paid in
+            YapTripTransfer(from: transfer.from, to: transfer.to, amountMinor: min(limit, transfer.amountMinor - paid))
+        }
     }
 
     private static func takeCancellingPairs(from entries: inout [Entry]) -> [YapTripTransfer] {

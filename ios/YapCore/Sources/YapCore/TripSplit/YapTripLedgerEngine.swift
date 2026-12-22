@@ -411,8 +411,12 @@ public struct YapTripLedger: Codable, Identifiable, Sendable {
             }
         }
         // Splits every expense and converts every amount, so each problem shows here.
-        let sum = try balances().reduce(Int64(0)) { try YapMoneyMath.add($0, $1.netMinor) }
+        let rows = try balances()
+        let sum = try rows.reduce(Int64(0)) { try YapMoneyMath.add($0, $1.netMinor) }
         guard sum == 0 else { throw YapTripLedgerError.unbalanced }
+        // More than this could not be settled again (`YapTripSettler`).
+        let owed = try rows.reduce(Int64(0)) { try YapMoneyMath.add($0, max(0, $1.netMinor)) }
+        guard owed <= YapMoneyLimits.maximumOwedMinorUnits else { throw YapMoneyError.amountTooLarge }
         _ = try totalSpentMinor()
     }
 
@@ -426,7 +430,7 @@ public struct YapTripLedger: Codable, Identifiable, Sendable {
     /// Refuses a file whose contents do not hold together rather than showing wrong debts.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        guard try container.decode(Int.self, forKey: .version) <= Self.currentVersion else {
+        guard try container.decode(Int.self, forKey: .version) == Self.currentVersion else {
             throw YapTripLedgerError.unsupportedVersion
         }
         id = try container.decode(UUID.self, forKey: .id)
@@ -467,79 +471,5 @@ extension YapTripLedger: Equatable {
             && a.participants == b.participants && a.expenses == b.expenses
             && a.settlements == b.settlements && a.fxSnapshot == b.fxSnapshot
             && a.createdAt == b.createdAt && a.ambientTimelineID == b.ambientTimelineID
-    }
-}
-
-// MARK: - Store
-
-/// Trips on disk, one JSON file each, replaced in one step so that a crash leaves either
-/// the old trip or the new one.
-public final class YapTripLedgerStore: @unchecked Sendable {
-    public let directory: URL
-    private let lock = NSRecursiveLock()
-
-    public init(directory: URL) {
-        self.directory = directory
-    }
-
-    public func save(_ ledger: YapTripLedger) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        var options: Data.WritingOptions = .atomic
-        #if os(iOS)
-        // Readable from the Lock Screen after the first unlock, for adding by voice.
-        options.insert(.completeFileProtectionUntilFirstUserAuthentication)
-        #endif
-        try encoder.encode(ledger).write(to: url(for: ledger.id), options: options)
-    }
-
-    /// `nil` when there is no such trip. Throws when there is one that cannot be read.
-    public func load(id: UUID) throws -> YapTripLedger? {
-        lock.lock()
-        defer { lock.unlock() }
-        let url = url(for: id)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return try JSONDecoder().decode(YapTripLedger.self, from: Data(contentsOf: url))
-    }
-
-    /// Every trip, newest first, and how many files could not be read. Those are left where
-    /// they are.
-    public func loadAll() throws -> (ledgers: [YapTripLedger], unreadable: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard FileManager.default.fileExists(atPath: directory.path) else { return ([], 0) }
-        let ids = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }
-            .compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }
-        let ledgers = ids.compactMap { try? load(id: $0) }
-            .sorted { ($0.createdAt, $0.id.uuidString) > ($1.createdAt, $1.id.uuidString) }
-        return (ledgers, ids.count - ledgers.count)
-    }
-
-    /// Reads a trip, changes it and saves it, with no other change through this store in
-    /// between. Nothing is saved when `change` throws. `nil` when there is no such trip.
-    @discardableResult
-    public func update(id: UUID, _ change: (inout YapTripLedger) throws -> Void) throws -> YapTripLedger? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var ledger = try load(id: id) else { return nil }
-        try change(&ledger)
-        try save(ledger)
-        return ledger
-    }
-
-    public func delete(id: UUID) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let url = url(for: id)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.removeItem(at: url)
-    }
-
-    private func url(for id: UUID) -> URL {
-        directory.appendingPathComponent(id.uuidString).appendingPathExtension("json")
     }
 }

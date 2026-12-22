@@ -57,7 +57,7 @@ struct YapExpenseReading {
     mutating func draft() throws -> YapParsedExpenseDraft {
         guard tokens.contains(where: { $0.kind != .pause }) else { throw YapExpenseParseError.emptyUtterance }
         let headcount = takeHeadcount()
-        var amounts = YapSpokenMoneyReader.amounts(in: tokens).filter { !used[$0.range.lowerBound] }
+        var amounts = YapSpokenMoneyReader.amounts(in: tokens).filter { !used[$0.range].contains(true) }
         amounts.removeAll { isAside($0) }
         let verb = tokens.indices.first { Self.verbs[tokens[$0].lower] != nil && !used[$0] }
         try refuseWhatWasNotPaid()
@@ -67,6 +67,7 @@ struct YapExpenseReading {
             ?? amounts.firstIndex { !$0.isPercent }
         guard let mainIndex else { throw YapExpenseParseError.missingAmount }
         let main = amounts.remove(at: mainIndex)
+        guard !main.isNegative else { throw YapExpenseParseError.negativeAmount }
         let currency = try currency(of: main)
         let total = try amount(of: main, in: currency, isTotal: true)
         try refusePerPerson(after: main)
@@ -80,7 +81,7 @@ struct YapExpenseReading {
         }
         let payer = try takePayer(verb: verb)
         if let verb, let settlement = try settlement(verb: verb, payer: payer) {
-            guard amounts.allSatisfy({ $0.currencyNames.isEmpty && !$0.isPercent }) else {
+            guard amounts.allSatisfy({ $0.currencyNames.isEmpty && !$0.isPercent && !$0.isNegative }) else {
                 throw YapExpenseParseError.multipleAmounts
             }
             return try repayment(from: settlement.from, to: settlement.to, total: total, currency: currency)
@@ -100,8 +101,9 @@ struct YapExpenseReading {
         if let verb, Self.verbs[tokens[verb].lower] == .owes {
             // "Alex owes me 20 for lunch": the other one paid, and it is all Alex's.
             guard case .some(let creditor) = objectNamed else { throw YapExpenseParseError.unclearPerson }
+            let (creditorName, debtorName) = try twoPeople(creditor, payer)
             return try finish(
-                payer: name(creditor), participants: [name(payer)], split: .equal,
+                payer: creditorName, participants: [debtorName], split: .equal,
                 total: total, currency: currency, description: description
             )
         }
@@ -387,9 +389,6 @@ struct YapExpenseReading {
         // "Alex paid back 30 dollars": to whoever is telling it.
         let to = try certain(recipient ?? .speaker)
         if case .everyone = to { throw YapExpenseParseError.unclearPerson }
-        guard try YapTripName.key(name(to)) != YapTripName.key(name(payer)) else {
-            throw YapExpenseParseError.unclearPerson
-        }
         if !hasBack, !["repaid", "reimbursed", "returned", "refunded"].contains(tokens[verb].lower) {
             warnings.append(.repaymentAssumed)
         }
@@ -400,12 +399,22 @@ struct YapExpenseReading {
         from: YapExpensePerson, to: YapExpensePerson, total: Int64, currency: YapCurrency
     ) throws -> YapParsedExpenseDraft {
         let description = takeDescription()
-        let (payer, recipient) = (try name(from), try name(to))
+        let (payer, recipient) = try twoPeople(from, to)
         warnAboutNewPeople([payer, recipient])
         return YapParsedExpenseDraft(
             kind: .settlement, payer: payer, recipient: recipient, amountMinor: total, currencyCode: currency.code,
             description: description, participants: [recipient], split: .equal, warnings: warnings
         )
+    }
+
+    /// The names of two people money goes between. Refuses one person in two spellings, or
+    /// as "me" and by name.
+    private mutating func twoPeople(
+        _ one: YapExpensePerson, _ other: YapExpensePerson
+    ) throws -> (String, String) {
+        let names = (try name(one), try name(other))
+        guard YapTripName.key(names.0) != YapTripName.key(names.1) else { throw YapExpenseParseError.unclearPerson }
+        return names
     }
 
     // MARK: Shares
@@ -430,7 +439,9 @@ struct YapExpenseReading {
         case (false, false):
             if amounts.contains(where: \.isPercent) { throw YapExpenseParseError.unclearShares }
             // "Tip 10", "plus 10": belongs to the total, and was not added up.
+            // So does "minus 10". The dash in "COVID-19" takes nothing off.
             let hasExtra = tokens.contains { Self.extras.contains($0.lower) || $0.lower == "plus" }
+                || amounts.contains { $0.isNegative && !isInsideWord($0.range.lowerBound) }
             if hasExtra || !isClearTotal || amounts.contains(where: { !$0.currencyNames.isEmpty }) { throw YapExpenseParseError.multipleAmounts }
             // "2 beers", "room 12": numbers in passing, unless one was given to somebody.
             guard zip(after, before).allSatisfy({ $0 == nil && $1 == nil }) else {
@@ -454,6 +465,12 @@ struct YapExpenseReading {
             shares.append(Share(money: nil, person: try certain(match.person)))
         }
         return shares
+    }
+
+    /// The dash in "COVID-19", but not the one in "84 euros-10".
+    private func isInsideWord(_ dash: Int) -> Bool {
+        tokens[dash].isAttached && !word(dash - 1).isEmpty
+            && YapCurrencyCatalog.resolve(spoken: word(dash - 1)) == nil
     }
 
     /// "40 for Alex", "40% Alex".
@@ -678,6 +695,12 @@ struct YapExpenseReading {
                 guard token.text == ",", index + 1 < tokens.count, !used[index + 1], isContent(index + 1),
                       !words.isEmpty else { break }
                 words[words.count - 1] += ","
+            } else if token.kind == .minus {
+                // Part of a name, as in "COVID-19", or the end of it.
+                guard token.isAttached, let last = words.last, index + 1 < tokens.count, !used[index + 1],
+                      tokens[index + 1].isAttached else { break }
+                index += 1
+                words[words.count - 1] = last + token.text + tokens[index].text
             } else {
                 if Self.descriptionEnds.contains(token.lower) { break }
                 if ["last", "this"].contains(token.lower),

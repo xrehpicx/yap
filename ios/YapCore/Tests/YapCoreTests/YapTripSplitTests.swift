@@ -616,7 +616,10 @@ final class YapTripSplitTests: XCTestCase {
         var random = SeededRandom(seed: 2_026)
         let codes = ["USD", "EUR", "GBP", "JPY", "KRW", "KWD", "BHD", "INR", "THB", "CHF", "MXN"]
         var kinds: Set<Int> = []
+        var cutPayments = 0
         for scenario in 0..<500 {
+            // Some trips are of amounts up to the limit, whose debts are above it.
+            let most = scenario % 20 == 0 ? YapMoneyLimits.maximumMinorUnits : 2_000_000
             let people = (0..<Int.random(in: 2...14, using: &random)).map { "P\($0)" }
             var trip = try makeTrip(people, currency: codes.randomElement(using: &random)!)
             for _ in 0..<Int.random(in: 1...18, using: &random) {
@@ -632,13 +635,13 @@ final class YapTripSplitTests: XCTestCase {
                 case 1 where !trip.expenses.isEmpty:
                     try trip.deleteExpense(id: trip.expenses.randomElement(using: &random)!.id)
                 case 2 where !trip.expenses.isEmpty:
-                    var edited = randomExpense(people, codes, &random)
+                    var edited = randomExpense(people, codes, upTo: most, &random)
                     edited.id = trip.expenses.randomElement(using: &random)!.id
                     try trip.updateExpense(edited)
                 case 3 where trip.canUndo:
                     try trip.undo()
                 default:
-                    try trip.addExpense(randomExpense(people, codes, &random))
+                    try trip.addExpense(randomExpense(people, codes, upTo: most, &random))
                 }
                 XCTAssertEqual(try trip.netBalances().values.reduce(0, +), 0, "Trip \(scenario)")
             }
@@ -650,9 +653,11 @@ final class YapTripSplitTests: XCTestCase {
             }
 
             let transfers = try trip.simplifiedSettlements()
-            XCTAssertLessThanOrEqual(transfers.count, people.count - 1, "Trip \(scenario)")
+            let pairs = Set(transfers.map { [$0.from, $0.to] }).count
+            XCTAssertLessThanOrEqual(pairs, people.count - 1, "Trip \(scenario)")
+            cutPayments += transfers.count - pairs
             assertSettles(transfers, try trip.netBalances())
-            for transfer in transfers where transfer.amountMinor <= YapMoneyLimits.maximumMinorUnits {
+            for transfer in transfers {
                 try trip.addSettlement(YapTripSettlement(
                     from: transfer.from, to: transfer.to, amountMinor: transfer.amountMinor,
                     currencyCode: trip.baseCurrency
@@ -662,6 +667,7 @@ final class YapTripSplitTests: XCTestCase {
             XCTAssertEqual(try trip.simplifiedSettlements(), [], "Trip \(scenario)")
         }
         XCTAssertEqual(kinds.count, 10)
+        XCTAssertGreaterThan(cutPayments, 0)
     }
 
     func testTripsOfTheLargestAmountsStillAddUp() throws {
@@ -671,6 +677,58 @@ final class YapTripSplitTests: XCTestCase {
         }
         XCTAssertEqual(try trip.netBalances().values.reduce(0, +), 0)
         assertSettles(try trip.simplifiedSettlements(), try trip.netBalances())
+    }
+
+    func testADebtAboveTheLimitIsSuggestedInPaymentsThatCanBeRecorded() throws {
+        let limit = YapMoneyLimits.maximumMinorUnits
+        var trip = try makeTrip(["You", "Alex"])
+        try trip.addExpense(expense(limit, "You", ["Alex"]))
+        try trip.addExpense(expense(1, "You", ["Alex"]))
+        let transfers = try trip.simplifiedSettlements()
+        XCTAssertEqual(transfers.map(\.amountMinor), [limit, 1])
+        // Said as one, recorded as two.
+        XCTAssertTrue(try YapTripLedgerExporter.message(for: trip, isPrivacyLocked: false)
+            .hasSuffix("To settle up:\n• Alex pays me $100,000,000.01"))
+        for transfer in transfers {
+            try trip.addSettlement(YapTripSettlement(
+                from: transfer.from, to: transfer.to, amountMinor: transfer.amountMinor, currencyCode: "USD"
+            ))
+        }
+        XCTAssertEqual(try trip.netBalances(), ["You": 0, "Alex": 0])
+
+        for (owed, parts) in [(limit, [limit]), (limit * 2, [limit, limit]), (limit * 2 + 7, [limit, limit, 7])] {
+            let balances = ["A": owed, "B": -owed]
+            let transfers = try YapTripSettler.minimumTransfers(balances: balances)
+            XCTAssertEqual(transfers.map(\.amountMinor), parts)
+            assertSettles(transfers, balances)
+        }
+    }
+
+    func testDebtsTooLargeToEverSettleAreRefused() throws {
+        let most = YapMoneyLimits.maximumOwedMinorUnits
+        XCTAssertEqual(try YapTripSettler.minimumTransfers(balances: ["A": most, "B": -most]).count, 10_000)
+        for owed in [most + 1, .max] {
+            assertThrows(YapMoneyError.amountTooLarge) {
+                try YapTripSettler.minimumTransfers(balances: ["A": owed, "B": -owed])
+            }
+        }
+    }
+
+    func testNobodyIsToldToPayThemselves() throws {
+        XCTAssertEqual(try YapTripSettler.minimumTransfers(balances: ["Alex": 10, " alex ": -10]), [])
+        XCTAssertEqual(try YapTripSettler.minimumTransfers(balances: ["Alex": 10, "ALEX\u{200B}": 5, "Maya": -15]), [
+            YapTripTransfer(from: "Maya", to: "ALEX", amountMinor: 15)
+        ])
+        // Alex is owed 4 in all, whatever the spellings say one by one.
+        XCTAssertEqual(try YapTripSettler.minimumTransfers(balances: ["Alex": 10, "alex": -6, "Maya": -4]), [
+            YapTripTransfer(from: "Maya", to: "Alex", amountMinor: 4)
+        ])
+        assertThrows(YapTripLedgerError.emptyName) {
+            try YapTripSettler.minimumTransfers(balances: [" ": 10, "Alex": -10])
+        }
+        assertThrows(YapMoneyError.overflow) {
+            try YapTripSettler.minimumTransfers(balances: ["Alex": .max, "alex": 1])
+        }
     }
 
     // MARK: On Disk
@@ -692,8 +750,11 @@ final class YapTripSplitTests: XCTestCase {
         // What could be undone still can be.
         try loaded.undo()
         XCTAssertTrue(loaded.settlements.isEmpty)
-        // One file, and no half-written one next to it.
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.directory.path).count, 1)
+        // One file and the lock, and no half-written one next to them.
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: store.directory.path)),
+            ["\(trip.id.uuidString).json", YapTripLedgerStore.lockName]
+        )
     }
 
     func testTheStoreListsNewestFirstAndDeletes() throws {
@@ -761,6 +822,212 @@ final class YapTripSplitTests: XCTestCase {
             _ = try? store.update(id: trip.id) { try $0.addExpense(self.expense(101, "You", ["You", "Alex"])) }
         }
         XCTAssertEqual(try store.load(id: trip.id)?.expenses.count, 40)
+    }
+
+    func testOnlyTheVersionThatIsKnownIsRead() throws {
+        let json = String(decoding: try JSONEncoder().encode(makeTrip(["A"])), as: UTF8.self)
+        for version in ["-1", "0", "2", "\(Int.min)", "\(Int.max)"] {
+            let changed = json.replacingOccurrences(of: "\"version\":1", with: "\"version\":\(version)")
+            XCTAssertNotEqual(changed, json)
+            assertThrows(YapTripLedgerError.unsupportedVersion, version) {
+                try JSONDecoder().decode(YapTripLedger.self, from: Data(changed.utf8))
+            }
+        }
+    }
+
+    #if os(macOS)
+    /// Several processes change one trip at the same time and no change is lost. The others
+    /// run this same test, and know by the environment that they are to help.
+    func testUpdatesFromSeveralProcessesAreAllKept() throws {
+        func addTwenty(to id: UUID, in directory: URL) throws {
+            let store = YapTripLedgerStore(directory: directory, lockTimeout: 300)
+            for _ in 0..<20 {
+                try store.update(id: id) { try $0.addExpense(self.expense(101, "You", ["You", "Alex"])) }
+            }
+        }
+        let environment = ProcessInfo.processInfo.environment
+        if let path = environment["YAP_TRIP_STORE"], let id = environment["YAP_TRIP_ID"].flatMap(UUID.init) {
+            return try addTwenty(to: id, in: URL(fileURLWithPath: path))
+        }
+        let store = try makeStore()
+        let trip = try makeTrip(["You", "Alex"])
+        try store.save(trip)
+        let helpers = try (0..<3).map { _ in
+            let helper = Process()
+            helper.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0])
+            helper.arguments = [
+                "-XCTest", "YapCoreTests.YapTripSplitTests/testUpdatesFromSeveralProcessesAreAllKept",
+                Bundle(for: Self.self).bundlePath
+            ]
+            helper.environment = environment.merging(
+                ["YAP_TRIP_STORE": store.directory.path, "YAP_TRIP_ID": trip.id.uuidString]
+            ) { $1 }
+            helper.standardOutput = FileHandle.nullDevice
+            helper.standardError = FileHandle.nullDevice
+            try helper.run()
+            return helper
+        }
+        let own = Result { try addTwenty(to: trip.id, in: store.directory) }
+        for helper in helpers {
+            helper.waitUntilExit()
+            XCTAssertEqual(helper.terminationStatus, 0)
+        }
+        XCTAssertNoThrow(try own.get())
+        XCTAssertEqual(try store.load(id: trip.id)?.expenses.count, 80)
+    }
+    #endif
+
+    func testEveryStepWaitsForTheLockAndGivesUpInTheEnd() throws {
+        let store = YapTripLedgerStore(directory: try makeStore().directory, lockTimeout: 0.05)
+        let trip = try makeTrip(["You"])
+        try store.save(trip)
+        let path = store.directory.appendingPathComponent(YapTripLedgerStore.lockName).path
+        let other = open(path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(other, 0)
+        XCTAssertEqual(flock(other, LOCK_EX), 0)
+        assertThrows(YapTripLedgerStoreError.busy) { try store.save(trip) }
+        assertThrows(YapTripLedgerStoreError.busy) { try store.load(id: trip.id) }
+        assertThrows(YapTripLedgerStoreError.busy) { try store.loadAll() }
+        assertThrows(YapTripLedgerStoreError.busy) { try store.update(id: trip.id) { _ in } }
+        assertThrows(YapTripLedgerStoreError.busy) { try store.delete(id: trip.id) }
+        close(other)
+        XCTAssertNotNil(try store.load(id: trip.id))
+    }
+
+    /// The folder itself or one above it, leading somewhere or nowhere.
+    func testAFolderBehindALinkIsRefused() throws {
+        let files = FileManager.default
+        let base = try makeStore().directory
+        let outside = base.appendingPathComponent("outside")
+        try files.createDirectory(at: outside, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: base.appendingPathComponent("live"), withDestinationURL: outside)
+        let nowhere = base.appendingPathComponent("nowhere")
+        try files.createSymbolicLink(at: base.appendingPathComponent("dangling"), withDestinationURL: nowhere)
+        let trip = try makeTrip(["You"])
+        for path in ["live", "live/trips", "live/a/b", "dangling", "dangling/trips"] {
+            let store = YapTripLedgerStore(directory: base.appendingPathComponent(path))
+            assertThrows(YapTripLedgerStoreError.unsafeLocation, path) { try store.save(trip) }
+            assertThrows(YapTripLedgerStoreError.unsafeLocation, path) { try store.load(id: trip.id) }
+            assertThrows(YapTripLedgerStoreError.unsafeLocation, path) { try store.loadAll() }
+            assertThrows(YapTripLedgerStoreError.unsafeLocation, path) { try store.delete(id: trip.id) }
+        }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path), [])
+        XCTAssertFalse(files.fileExists(atPath: nowhere.path))
+    }
+
+    func testAFileThatIsALinkIsNeitherReadNorReplacedNorDeleted() throws {
+        let files = FileManager.default
+        let store = try makeStore()
+        let trip = try makeTrip(["You"])
+        try store.save(trip)
+        let file = store.directory.appendingPathComponent("\(trip.id.uuidString).json")
+        let outside = store.directory.appendingPathComponent("outside")
+        try files.moveItem(at: file, to: outside)
+        let content = try Data(contentsOf: outside)
+        for target in [outside, store.directory.appendingPathComponent("nowhere")] {
+            try files.createSymbolicLink(at: file, withDestinationURL: target)
+            assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.load(id: trip.id) }
+            assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.save(trip) }
+            assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.update(id: trip.id) { _ in } }
+            assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.delete(id: trip.id) }
+            XCTAssertEqual(try store.loadAll().unreadable, 1)
+            XCTAssertNoThrow(try files.destinationOfSymbolicLink(atPath: file.path))
+            try files.removeItem(at: file)
+        }
+        XCTAssertEqual(try Data(contentsOf: outside), content)
+        XCTAssertFalse(files.fileExists(atPath: store.directory.appendingPathComponent("nowhere").path))
+    }
+
+    func testALockThatIsALinkIsRefused() throws {
+        let files = FileManager.default
+        let store = try makeStore()
+        let trip = try makeTrip(["You"])
+        try files.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        let outside = store.directory.appendingPathComponent("outside")
+        let lock = store.directory.appendingPathComponent(YapTripLedgerStore.lockName)
+        try files.createSymbolicLink(at: lock, withDestinationURL: outside)
+        assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.save(trip) }
+        XCTAssertFalse(files.fileExists(atPath: outside.path))
+        try Data().write(to: outside)
+        assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.save(trip) }
+    }
+
+    func testWhatIsNotAPlainFileIsRefusedWithoutWaiting() throws {
+        let store = try makeStore()
+        let trip = try makeTrip(["You"])
+        try store.save(trip)
+        let file = store.directory.appendingPathComponent("\(trip.id.uuidString).json")
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(mkfifo(file.path, 0o600), 0)
+        assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.load(id: trip.id) }
+        assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.save(trip) }
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.load(id: trip.id) }
+        assertThrows(YapTripLedgerStoreError.unsafeLocation) { try store.delete(id: trip.id) }
+    }
+
+    func testATripUnderAnotherTripsNameIsRefused() throws {
+        let store = try makeStore()
+        let (one, other) = (try makeTrip(["You"]), try makeTrip(["You"]))
+        try store.save(one)
+        try FileManager.default.moveItem(
+            at: store.directory.appendingPathComponent("\(one.id.uuidString).json"),
+            to: store.directory.appendingPathComponent("\(other.id.uuidString).json")
+        )
+        assertThrows(YapTripLedgerStoreError.identifierMismatch) { try store.load(id: other.id) }
+        assertThrows(YapTripLedgerStoreError.identifierMismatch) { try store.update(id: other.id) { _ in } }
+        XCTAssertNil(try store.load(id: one.id))
+        let all = try store.loadAll()
+        XCTAssertEqual(all.ledgers.count, 0)
+        XCTAssertEqual(all.unreadable, 1)
+        // Nor can an update turn one trip into another.
+        try store.save(one)
+        assertThrows(YapTripLedgerStoreError.identifierMismatch) { try store.update(id: one.id) { $0 = other } }
+    }
+
+    func testAFileThatIsTooLargeIsNotRead() throws {
+        let store = try makeStore()
+        let trip = try makeTrip(["You"])
+        try store.save(trip)
+        let file = store.directory.appendingPathComponent("\(trip.id.uuidString).json")
+        // A trip that is fine but for the spaces behind it.
+        var data = try Data(contentsOf: file)
+        data.append(Data(repeating: 0x20, count: YapTripLedgerStore.maximumFileBytes - data.count))
+        try data.write(to: file)
+        XCTAssertNotNil(try store.load(id: trip.id))
+        data.append(0x20)
+        try data.write(to: file)
+        assertThrows(YapTripLedgerStoreError.fileTooLarge) { try store.load(id: trip.id) }
+        XCTAssertEqual(try store.loadAll().unreadable, 1)
+    }
+
+    func testATripTooLargeToReadAgainIsNotSaved() throws {
+        let store = try makeStore()
+        let trip = try makeTrip(["You"])
+        try store.save(trip)
+        assertThrows(YapTripLedgerStoreError.fileTooLarge) {
+            try store.update(id: trip.id) {
+                $0.rename(to: String(repeating: "x", count: YapTripLedgerStore.maximumFileBytes))
+            }
+        }
+        XCTAssertEqual(try store.load(id: trip.id)?.name, "")
+    }
+
+    func testEveryFileIsProtectedUnlessOpen() throws {
+        XCTAssertEqual(YapTripLedgerStore.protection, .completeUnlessOpen)
+        let store = try makeStore()
+        let trip = try makeTrip(["You", "Alex"])
+        try store.save(trip)
+        for _ in 0..<2 {
+            for name in ["\(trip.id.uuidString).json", YapTripLedgerStore.lockName] {
+                let path = store.directory.appendingPathComponent(name).path
+                let type = try FileManager.default.attributesOfItem(atPath: path)[.protectionKey] as? FileProtectionType
+                XCTAssertEqual(type, .completeUnlessOpen, name)
+            }
+            // The file that replaces it is too.
+            try store.update(id: trip.id) { try $0.addExpense(self.expense(100, "You", ["Alex"])) }
+        }
     }
 
     // MARK: Spoken Expenses
@@ -1030,12 +1297,105 @@ final class YapTripSplitTests: XCTestCase {
         }
     }
 
+    func testAnyNumberOfDecimalsIsReadOrRefusedAndNeverCrashes() throws {
+        for zeros in [3, 9, 14, 17, 18, 19, 20, 40, 400] {
+            let tiny = "0." + String(repeating: "0", count: zeros) + "1"
+            for amount in ["$\(tiny)", "\(tiny) KWD", "\(tiny) yen", "$5\(tiny.dropFirst())", "$123456789012345\(tiny.dropFirst())"] {
+                assertThrows(YapExpenseParseError.tooManyDecimals, amount) {
+                    try YapVoiceExpenseParser().parse("paid \(amount) for dinner with Alex")
+                }
+            }
+            // Zeros at the end say nothing, however many.
+            let long = "12.5" + String(repeating: "0", count: zeros)
+            XCTAssertEqual(try YapVoiceExpenseParser().parse("paid $\(long) for dinner with Alex").amountMinor, 1_250)
+            assertThrows(YapExpenseParseError.zeroAmount) {
+                try YapVoiceExpenseParser().parse("paid $0.\(String(repeating: "0", count: zeros)) for dinner")
+            }
+        }
+        assertThrows(YapExpenseParseError.percentagesDoNotAddUp) {
+            try YapVoiceExpenseParser().parse("paid $10 for gas, 60.0000000000000000000000% me, 30% Alex")
+        }
+        assertThrows(YapExpenseParseError.tooManyDecimals) {
+            try YapVoiceExpenseParser().parse("paid $10 for gas, 60.0000000000000000000001% me, 40% Alex")
+        }
+        assertThrows(YapMoneyError.overflow) { try YapMoneyMath.powerOfTen(19) }
+        XCTAssertEqual(try YapMoneyMath.powerOfTen(18), 1_000_000_000_000_000_000)
+    }
+
+    /// Every kind of dash, with and without spaces, in front of and behind every way to say
+    /// a currency.
+    func testNoNegativeAmountBecomesPositive() {
+        let parser = YapVoiceExpenseParser(knownParticipants: ["You", "Alex"], defaultCurrency: "USD")
+        for sign in ["-", "\u{2212}", "–", "—", "\u{2011}", "\u{FE63}", "\u{FF0D}", "minus "] {
+            for amount in [
+                "\(sign)50", "\(sign) 50", "\(sign)50 dollars", "\(sign) 50 dollars", "\(sign).50 dollars",
+                "\(sign) .50 dollars", "\(sign)₩5000", "\(sign) ₩5000", "₩\(sign)5000", "₩ \(sign) 5000",
+                "\(sign)$50", "$\(sign)50", "$\(sign).50", "\(sign)$.50", "\(sign)CA$50", "\(sign)฿50", "\(sign)KWD 50",
+                "\(sign) KWD 50", "\(sign)kwd 50", "KWD \(sign)50", "KWD \(sign) 50", "\(sign)KWD50", "\(sign)Rs. 50",
+                "\(sign)fifty dollars", "\(sign) fifty dollars", "\(sign)a hundred dollars", "\(sign)\(sign)50 dollars",
+                "\(sign)(50 dollars)"
+            ] {
+                assertThrows(YapExpenseParseError.negativeAmount, amount) {
+                    try parser.parse("paid \(amount) for dinner with Alex")
+                }
+            }
+        }
+        assertThrows(YapExpenseParseError.negativeAmount) { try parser.parse("Alex paid me back - 50 dollars") }
+        assertThrows(YapExpenseParseError.negativeAmount) {
+            try parser.parse("paid 60 bucks for groceries, - 40 for Alex and 100 for me")
+        }
+        for say in ["paid 84 euros for dinner minus 10", "paid 84 euros-10", "paid 84 euros - 10"] {
+            assertThrows(YapExpenseParseError.multipleAmounts, say) { try parser.parse(say) }
+            assertThrows(YapExpenseParseError.negativeAmount, say) { try parser.parse(say + " for Alex") }
+        }
+    }
+
+    func testDashesThatAreNoMinus() throws {
+        check([
+            Heard(say: "paid eighty-four euros for sushi with Alex", amount: 8_400, currency: "EUR",
+                  purpose: "sushi", people: ["You", "Alex"]),
+            Heard(say: "paid 84 euros for dinner - with Alex", amount: 8_400, currency: "EUR",
+                  purpose: "dinner", people: ["You", "Alex"]),
+            Heard(say: "paid 40 euros for a covid-19 test with Alex", amount: 4_000, currency: "EUR",
+                  purpose: "covid-19 test", people: ["You", "Alex"]),
+            Heard(say: "Dinner with Alex — I paid 84 euros", amount: 8_400, currency: "EUR",
+                  purpose: "Dinner", people: ["You", "Alex"])
+        ])
+        for dash in ["—", " — ", " – "] {
+            let draft = try YapVoiceExpenseParser().parse("paid 60 bucks for groceries\(dash)40 for Alex and 20 for Maya")
+            XCTAssertTrue(draft.split == .exactMinorUnits(["Alex": 4_000, "Maya": 2_000]), dash)
+        }
+        // A range is not an amount.
+        for range in ["10-20 dollars", "$10-20", "$40-$50", "10–20 dollars"] {
+            XCTAssertThrowsError(try YapVoiceExpenseParser().parse("paid \(range) for gum with Alex"), range)
+        }
+    }
+
+    func testNobodyPaysThemselvesBack() throws {
+        let named = YapVoiceExpenseParser(speaker: "Priya", knownParticipants: ["priya ", "Maya"], defaultCurrency: "USD")
+        for say in [
+            "I received $50 from me", "I got $50 back from me", "I got $50 back from myself", "received $50 from myself",
+            "Maya got $50 back from Maya", "Maya got $50 back from maya", "Maya received $50 from MAYA",
+            "I paid myself back 50 dollars", "I sent me 50 dollars", "Maya paid Maya back 50 dollars",
+            "Maya paid back 50 dollars to maya", "Maya sent maya 50 dollars", "I owe me 50 dollars",
+            "Maya owes Maya 50 dollars"
+        ] {
+            assertThrows(YapExpenseParseError.unclearPerson, say) { try YapVoiceExpenseParser().parse(say) }
+            assertThrows(YapExpenseParseError.unclearPerson, say) { try named.parse(say) }
+        }
+        // "Me" and the speaker's own name are one person.
+        for say in ["Priya paid me back 50 dollars", "I got $50 back from priya", "I sent Priya 50 dollars"] {
+            assertThrows(YapExpenseParseError.unclearPerson, say) { try named.parse(say) }
+        }
+        XCTAssertEqual(try named.parse("I got $50 back from maya").payer, "Maya")
+    }
+
     func testAnyJumbleOfWordsIsReadOrRefusedAndNeverCrashes() {
         var random = SeededRandom(seed: 77)
         let words = [
             "paid", "Alex", "Maya", "me", "for", "with", "and", ",", ".", "$", "€", "84", "1,2", "-", "%", "fifty",
             "hundred", "point", "a", "the", "rest", "back", "to", "by", "owes", "everyone", "except", "split", "ways",
-            "3", "percent", "bucks", "dinner", "from", "got", "million", "👩‍👩‍👧", "9999999999999999", "half", "in", "50", "50"
+            "3", "percent", "bucks", "dinner", "from", "got", "million", "👩‍👩‍👧", "9999999999999999", "0.0000000000000000000001", "—", "KWD", "half", "in", "50", "50"
         ]
         var read = 0
         let parser = YapVoiceExpenseParser(knownParticipants: ["You", "Alex", "Maya"], defaultCurrency: "USD")
@@ -1226,9 +1586,11 @@ final class YapTripSplitTests: XCTestCase {
         YapTripExpense(title: "Dinner", amountMinor: amount, currencyCode: currency, payer: payer, participants: people)
     }
 
-    private func randomExpense(_ people: [String], _ codes: [String], _ random: inout SeededRandom) -> YapTripExpense {
+    private func randomExpense(
+        _ people: [String], _ codes: [String], upTo most: Int64, _ random: inout SeededRandom
+    ) -> YapTripExpense {
         let sharing = Array(people.shuffled(using: &random).prefix(Int.random(in: 1...people.count, using: &random)))
-        let amount = Int64.random(in: 1...2_000_000, using: &random)
+        let amount = Int64.random(in: 1...most, using: &random)
         /// `total` cut at random into one part each.
         func cut(_ total: Int64) -> [Int64] {
             let marks = ((1..<sharing.count).map { _ in Int64.random(in: 0...total, using: &random) } + [0, total]).sorted()
