@@ -56,6 +56,8 @@ final class MeetingStemMute: @unchecked Sendable {
         /// Sets who is told, on any thread, that the input is to be muted or unmuted.
         var setHandler: ((@Sendable (Bool) -> Bool)?) throws -> Void
         var setMuted: (Bool) throws -> Void
+        /// Whether the input is muted as far as macOS knows.
+        var isMuted: () -> Bool
 
         static let audioApplication = System(
             setHandler: { handler in
@@ -65,6 +67,10 @@ final class MeetingStemMute: @unchecked Sendable {
             setMuted: { muted in
                 guard #available(macOS 14.0, *) else { return }
                 try AVAudioApplication.shared.setInputMuted(muted)
+            },
+            isMuted: {
+                guard #available(macOS 14.0, *) else { return false }
+                return AVAudioApplication.shared.isInputMuted
             }
         )
     }
@@ -79,18 +85,28 @@ final class MeetingStemMute: @unchecked Sendable {
     private var sequence: UInt64 = 0
     /// The last that Yap itself asked of macOS. An earlier one that has not gone out is dropped.
     private var lastRequest: UInt64 = 0
-    /// What macOS is being told right now. It calls the handler for that as for a squeeze: the
-    /// call is not newer than the request it comes from, and does not undo a later one.
-    private var telling: (muted: Bool, stamp: MeetingMuteStamp)?
+    /// The last request that macOS has carried out: it said so itself once it had been told.
+    private var lastTaken: UInt64 = 0
+    /// What macOS has been told and has not answered yet, oldest first. It calls the handler for
+    /// that as for a squeeze, and nothing says when: while it is being told, or long after. The
+    /// answer is not newer than the request it belongs to, and does not undo a later one.
+    private var unanswered: [(muted: Bool, stamp: MeetingMuteStamp)] = []
     private var isActive = false
     /// The gate of the recording that is on, and what it knows that recording by.
     private var claim: (gate: CollabSourceZeroGate, owner: Int)?
     private let willSilence: @Sendable (Bool) -> Void
+    private let checkDelay: TimeInterval
 
-    /// - Parameter willSilence: runs on macOS's thread just before the mic is silenced or heard
-    ///   again. A test holds a squeeze up there.
-    init(system: System = .audioApplication, willSilence: @escaping @Sendable (Bool) -> Void = { _ in }) {
+    /// - Parameters:
+    ///   - checkDelay: how long after a call that was refused macOS is asked how things are.
+    ///   - willSilence: runs on macOS's thread just before the mic is silenced or heard again. A
+    ///     test holds a squeeze up there.
+    init(
+        system: System = .audioApplication, checkDelay: TimeInterval = 0.3,
+        willSilence: @escaping @Sendable (Bool) -> Void = { _ in }
+    ) {
         self.system = system
+        self.checkDelay = checkDelay
         self.willSilence = willSilence
     }
 
@@ -110,12 +126,13 @@ final class MeetingStemMute: @unchecked Sendable {
         queue.async { [self] in
             do {
                 try system.setHandler { [weak self] muted in
-                    guard let self, let stamp = self.stamp(muted, in: begun.generation) else { return true }
+                    guard let self, let call = self.receive(muted, in: begun.generation) else { return true }
                     self.willSilence(muted)
-                    guard gate.setMuted(muted, owner: owner, sequence: stamp.sequence) else { return true }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.isCurrent(stamp.generation) else { return }
-                        onChange(muted, stamp)
+                    if call.stamp.generation == begun.generation,
+                       gate.setMuted(muted, owner: owner, sequence: call.stamp.sequence) {
+                        self.report(muted, at: call.stamp, to: onChange)
+                    } else {
+                        self.check(after: call.sequence, gate: gate, owner: owner, onChange: onChange)
                     }
                     return true
                 }
@@ -152,12 +169,13 @@ final class MeetingStemMute: @unchecked Sendable {
         let claim = claim
         lock.unlock()
         guard active else { return }
-        advance(active: false, claim: nil)
+        let ended = advance(active: false, claim: nil)
         if let claim {
             claim.gate.releaseMute(owner: claim.owner)
         }
         queue.async { [self] in
-            try? system.setMuted(false)
+            // Left to the next recording when that has begun by now: it begins with the same.
+            try? tell(false, request: ended)
             try? system.setHandler(nil)
         }
     }
@@ -176,20 +194,60 @@ final class MeetingStemMute: @unchecked Sendable {
         lastRequest = sequence
         isActive = active
         self.claim = claim
+        // An answer to the recording before may still come. One from further back will not.
+        unanswered.removeAll { $0.stamp.generation < generation - 2 }
         return MeetingMuteStamp(generation: generation, sequence: sequence)
     }
 
-    /// For what macOS says to the recording `other`. `nil` when that one is over.
-    private func stamp(_ muted: Bool, in other: Int) -> MeetingMuteStamp? {
+    /// macOS has called the handler of the recording `other`. `nil` when that one is over.
+    ///
+    /// `stamp` is that of the request it answers, of this recording or the one before, and a new
+    /// one for a squeeze. `sequence` is the number of the call itself.
+    private func receive(_ muted: Bool, in other: Int) -> (stamp: MeetingMuteStamp, sequence: UInt64)? {
         lock.lock()
         defer { lock.unlock() }
+        var answered: MeetingMuteStamp?
+        if let index = unanswered.firstIndex(where: { $0.muted == muted }) {
+            answered = unanswered.remove(at: index).stamp
+        }
         guard isActive, generation == other else { return nil }
-        // Only the first call can be the answer: whatever comes after it is a squeeze.
-        let answered = telling
-        telling = nil
-        if let answered, answered.muted == muted { return answered.stamp }
+        sequence += 1
+        return (answered ?? MeetingMuteStamp(generation: generation, sequence: sequence), sequence)
+    }
+
+    /// A call that was refused as an old answer looks the same as a squeeze whose turn it was,
+    /// if macOS never gave that answer. Which of the two it was shows a moment later: macOS then
+    /// is as Yap has it, or as the squeeze left it. Whatever has been made since `sequence`
+    /// settles it as well, and nothing is asked.
+    private func check(
+        after sequence: UInt64, gate: CollabSourceZeroGate, owner: Int,
+        onChange: @escaping (Bool, MeetingMuteStamp) -> Void
+    ) {
+        queue.asyncAfter(deadline: .now() + checkDelay) { [weak self] in
+            guard let self, let stamp = self.stampForCheck(after: sequence) else { return }
+            let muted = self.system.isMuted()
+            guard gate.setMuted(muted, owner: owner, sequence: stamp.sequence) else { return }
+            self.report(muted, at: stamp, to: onChange)
+        }
+    }
+
+    /// `nil` when there is nothing to check, or when macOS has not carried out the last request:
+    /// what it has then is older than what the user asked for.
+    private func stampForCheck(after other: UInt64) -> MeetingMuteStamp? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isActive, sequence == other, lastTaken == lastRequest else { return nil }
         sequence += 1
         return MeetingMuteStamp(generation: generation, sequence: sequence)
+    }
+
+    private func report(
+        _ muted: Bool, at stamp: MeetingMuteStamp, to onChange: @escaping (Bool, MeetingMuteStamp) -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(stamp.generation) else { return }
+            onChange(muted, stamp)
+        }
     }
 
     /// On the queue. Tells macOS what `request` asked for, unless there is a later request. It
@@ -201,14 +259,18 @@ final class MeetingStemMute: @unchecked Sendable {
             return
         }
         sequence += 1
-        telling = (muted, MeetingMuteStamp(generation: generation, sequence: sequence))
+        let stamp = MeetingMuteStamp(generation: request.generation, sequence: sequence)
+        unanswered.append((muted, stamp))
         lock.unlock()
-        defer {
-            lock.lock()
-            telling = nil
-            lock.unlock()
+        do {
+            try system.setMuted(muted)
+        } catch {
+            // Not done, so there is no answer to come.
+            lock.withLock { unanswered.removeAll { $0.stamp == stamp } }
+            throw error
         }
-        try system.setMuted(muted)
+        guard system.isMuted() == muted else { return }
+        lock.withLock { lastTaken = request.sequence }
     }
 
     private func isCurrent(_ other: Int) -> Bool {

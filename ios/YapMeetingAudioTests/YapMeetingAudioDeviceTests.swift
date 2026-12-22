@@ -35,6 +35,7 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
 
     override func tearDown() async throws {
         YapMeetingPlayback.sensor = .device
+        YapMeetingPlayback.outputs = YapMeetingPlayback.deviceOutputs
         recorder.removeAll()
         recorder.waitForFiles()
     }
@@ -269,6 +270,91 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
         player.stop()
         XCTAssertFalse(sensor.isEnabled)
+    }
+
+    /// Playing at the ear, then locked.
+    private func lockedAtEar() throws -> YapMeetingPlayback {
+        let player = try playing()
+        sensor.isNear = true
+        post(UIDevice.proximityStateDidChangeNotification)
+        post(UIApplication.didEnterBackgroundNotification)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(player.isAtEar)
+        return player
+    }
+
+    /// The recorder's session prefers the speaker, and is not the player's to change.
+    func testAMeetingAtTheEarIsNotResumedOutLoudWhileTheMicrophoneIsInUse() throws {
+        let session = AVAudioSession.sharedInstance()
+        let player = try lockedAtEar()
+        player.pause()
+        let place = player.position
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        player.isMicrophoneInUse = { true }
+
+        for outputs in [["Speaker"], ["Receiver", "Speaker"], ["AirPlay"], []] {
+            YapMeetingPlayback.outputs = { outputs }
+            player.play()
+            XCTAssertFalse(player.isPlaying, "\(outputs)")
+            XCTAssertTrue(player.isAtEar, "it still belongs there")
+            XCTAssertEqual(player.position, place)
+            XCTAssertTrue(session.categoryOptions.contains(.defaultToSpeaker), "the recorder's session is left alone")
+        }
+        for outputs in [["Receiver"], ["Headphones"], ["BluetoothHFP"]] {
+            YapMeetingPlayback.outputs = { outputs }
+            player.play()
+            XCTAssertTrue(player.isPlaying, "\(outputs)")
+            XCTAssertTrue(session.categoryOptions.contains(.defaultToSpeaker))
+            player.pause()
+        }
+
+        // The microphone is off again: the earpiece can be had.
+        YapMeetingPlayback.outputs = { ["Speaker"] }
+        player.isMicrophoneInUse = { false }
+        player.play()
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertFalse(session.categoryOptions.contains(.defaultToSpeaker))
+        player.stop()
+    }
+
+    /// The microphone comes on while a meeting is playing at the ear, locked or not.
+    func testAMeetingAtTheEarIsPausedWhenTheMicrophoneTakesItToTheSpeaker() throws {
+        for isLocked in [true, false] {
+            let player = try lockedAtEar()
+            if !isLocked { post(UIApplication.didBecomeActiveNotification) }
+            XCTAssertTrue(player.isAtEar)
+            YapMeetingPlayback.outputs = { ["Receiver"] }
+            player.isMicrophoneInUse = { true }
+            post(AVAudioSession.routeChangeNotification)
+            XCTAssertTrue(player.isPlaying, "nobody else hears it")
+            XCTAssertTrue(player.isAtEar)
+            XCTAssertFalse(sensor.isEnabled)
+
+            YapMeetingPlayback.outputs = { ["Speaker"] }
+            post(AVAudioSession.routeChangeNotification)
+            XCTAssertFalse(player.isPlaying)
+            player.stop()
+            YapMeetingPlayback.outputs = YapMeetingPlayback.deviceOutputs
+            post(UIApplication.didBecomeActiveNotification)
+        }
+    }
+
+    /// The microphone comes and goes without the sound leaving the ear: the session it leaves
+    /// behind is set up for the ear again.
+    func testTheEarpieceIsTakenBackOnceTheMicrophoneIsOff() async throws {
+        let session = AVAudioSession.sharedInstance()
+        let player = try lockedAtEar()
+        YapMeetingPlayback.outputs = { ["Receiver"] }
+        player.isMicrophoneInUse = { true }
+        try await waitUntil { player.hasLostSession }
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        player.isMicrophoneInUse = { false }
+        try await waitUntil { !session.categoryOptions.contains(.defaultToSpeaker) }
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(player.isAtEar)
+        player.stop()
     }
 
     func testAMeetingAtTheEarIsResumedAtTheEarFromTheLockScreen() throws {

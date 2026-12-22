@@ -4,11 +4,21 @@ import XCTest
 /// A squeeze of an AirPods stem mutes the user's own mic track, and nothing else.
 final class MeetingStemMuteTests: XCTestCase {
     /// macOS as `AVAudioApplication` is: it refuses to mute before there is a handler, and
-    /// calls the handler for its own changes as for a squeeze.
+    /// calls the handler for what it is told as for a squeeze, also when that changes nothing.
     private final class FakeSystem: @unchecked Sendable {
         private let lock = NSLock()
         private var handler: (@Sendable (Bool) -> Bool)?
         private var muted = false
+        private let answers: Answers
+        private var held: [Bool] = []
+
+        /// When the handler is called for what `setMuted` was told. macOS 27 does it before
+        /// `setMuted` returns, and promises nothing.
+        enum Answers { case atOnce, whenLetGo, never }
+
+        init(answers: Answers = .atOnce) {
+            self.answers = answers
+        }
 
         var isMuted: Bool { lock.withLock { muted } }
         var hasHandler: Bool { lock.withLock { handler != nil } }
@@ -16,14 +26,37 @@ final class MeetingStemMuteTests: XCTestCase {
         var system: MeetingStemMute.System {
             .init(
                 setHandler: { new in self.lock.withLock { self.handler = new } },
-                setMuted: { try self.set($0) }
+                setMuted: { try self.tell($0) },
+                isMuted: { self.isMuted }
             )
         }
 
+        private func tell(_ on: Bool) throws {
+            guard answers != .atOnce else { return try set(on) }
+            try lock.withLock {
+                guard handler != nil else { throw NSError(domain: NSOSStatusErrorDomain, code: -50) }
+                muted = on
+                if answers == .whenLetGo { held.append(on) }
+            }
+        }
+
+        /// Gives one of the answers held back, on a thread of macOS's own.
+        func letGo(_ index: Int = 0) {
+            let (handler, answer) = lock.withLock { (self.handler, held.remove(at: index)) }
+            let done = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                _ = handler?(answer)
+                done.signal()
+            }
+            done.wait()
+        }
+
+        var heldAnswers: Int { lock.withLock { held.count } }
+
         func set(_ on: Bool) throws {
-            let (handler, changed) = lock.withLock { (self.handler, muted != on) }
-            guard let handler else { throw NSError(domain: NSOSStatusErrorDomain, code: -50) }
-            guard changed else { return }
+            guard let handler = lock.withLock({ self.handler }) else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: -50)
+            }
             lock.withLock { muted = on }
             XCTAssertTrue(handler(on))
         }
@@ -56,6 +89,8 @@ final class MeetingStemMuteTests: XCTestCase {
         var shown: [Bool] = []
         stem.begin(gate: gate, onChange: { muted, _ in shown.append(muted) })
         stem.waitForSystem()
+        settleMain()
+        shown = [] // It began unmuted.
 
         try fake.set(true)
         var mic: [Float] = [0.3, -0.2]
@@ -82,6 +117,9 @@ final class MeetingStemMuteTests: XCTestCase {
         XCTAssertFalse(fake.isMuted, "nothing is being recorded")
 
         stem.begin(gate: CollabSourceZeroGate(), onChange: { muted, _ in shown.append(muted) })
+        stem.waitForSystem()
+        settleMain()
+        shown = []
         stem.setMuted(true)
         stem.waitForSystem()
         XCTAssertTrue(fake.isMuted)
@@ -98,6 +136,8 @@ final class MeetingStemMuteTests: XCTestCase {
         var next: [Bool] = []
         stem.begin(gate: CollabSourceZeroGate(), onChange: { muted, _ in next.append(muted) })
         stem.waitForSystem()
+        settleMain()
+        next = []
         try fake.set(true)
         settleMain()
         XCTAssertEqual(next, [true])
@@ -277,6 +317,110 @@ final class MeetingStemMuteTests: XCTestCase {
             stem.end()
             stem.waitForSystem()
         }
+    }
+
+    private func wait(_ seconds: TimeInterval) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    private func isSilenced(_ gate: CollabSourceZeroGate) -> Bool {
+        gate.shouldZero(now: ProcessInfo.processInfo.systemUptime + 1)
+    }
+
+    /// The same when macOS answers long after `setMuted` has returned: the chip is pressed twice
+    /// before the answer to the first press comes.
+    func testAnAnswerThatComesAfterTheNextPressDoesNotUndoIt() throws {
+        for first in [true, false] {
+            for order in [[0, 0], [1, 0]] {
+                let fake = FakeSystem(answers: .whenLetGo)
+                let gate = CollabSourceZeroGate()
+                let stem = MeetingStemMute(system: fake.system, checkDelay: 0.02)
+                var state = MeetingMuteState()
+                state.begin(at: stem.begin(gate: gate, onChange: { _ = state.apply($0, at: $1) }))
+                stem.waitForSystem()
+                if !first {
+                    _ = state.apply(true, at: try XCTUnwrap(stem.setMuted(true)))
+                    stem.waitForSystem()
+                }
+                while fake.heldAnswers > 0 { fake.letGo() }
+                settleMain()
+
+                for press in [first, !first] {
+                    XCTAssertTrue(state.apply(press, at: try XCTUnwrap(stem.setMuted(press))))
+                    stem.waitForSystem()
+                }
+                XCTAssertEqual(fake.heldAnswers, 2, "macOS was told both, and has answered neither")
+                for index in order {
+                    fake.letGo(index)
+                    XCTAssertEqual(isSilenced(gate), !first, "the mic is as the second press left it")
+                    settleMain()
+                    XCTAssertEqual(state.isMuted, !first)
+                    wait(0.2)
+                    XCTAssertEqual(isSilenced(gate), !first, "and stays so")
+                    XCTAssertEqual(state.isMuted, !first)
+                }
+                XCTAssertEqual(fake.isMuted, !first)
+
+                // A squeeze is still a squeeze.
+                try fake.set(first)
+                settleMain()
+                XCTAssertEqual(isSilenced(gate), first)
+                XCTAssertEqual(state.isMuted, first)
+                stem.end()
+                stem.waitForSystem()
+            }
+        }
+    }
+
+    /// The end of a recording unmutes as well. The answer to that comes when the next one is on,
+    /// and its user has pressed Mute.
+    func testAnAnswerToTheRecordingBeforeDoesNotUndoAPressInThisOne() throws {
+        let fake = FakeSystem(answers: .whenLetGo)
+        let gate = CollabSourceZeroGate()
+        let stem = MeetingStemMute(system: fake.system, checkDelay: 0.02)
+        stem.begin(gate: gate, onChange: { _, _ in })
+        stem.waitForSystem()
+        stem.end()
+        stem.waitForSystem()
+        var state = MeetingMuteState()
+        state.begin(at: stem.begin(gate: gate, onChange: { _ = state.apply($0, at: $1) }))
+        stem.waitForSystem()
+        _ = state.apply(true, at: try XCTUnwrap(stem.setMuted(true)))
+        stem.waitForSystem()
+        XCTAssertEqual(fake.heldAnswers, 4)
+        while fake.heldAnswers > 0 {
+            fake.letGo()
+            XCTAssertTrue(isSilenced(gate))
+            wait(0.2)
+            XCTAssertTrue(isSilenced(gate))
+            XCTAssertTrue(state.isMuted)
+        }
+        stem.end()
+        stem.waitForSystem()
+    }
+
+    /// macOS never answers what it is told. A squeeze that looks like such an answer still
+    /// counts, as soon as macOS has been asked.
+    func testASqueezeThatLooksLikeAnAnswerIsNotLost() throws {
+        let fake = FakeSystem(answers: .never)
+        let gate = CollabSourceZeroGate()
+        let stem = MeetingStemMute(system: fake.system, checkDelay: 0.02)
+        var state = MeetingMuteState()
+        state.begin(at: stem.begin(gate: gate, onChange: { _ = state.apply($0, at: $1) }))
+        stem.waitForSystem()
+        for press in [true, false] {
+            _ = state.apply(press, at: try XCTUnwrap(stem.setMuted(press)))
+            stem.waitForSystem()
+        }
+        for squeeze in [true, false, true, false] {
+            try fake.set(squeeze)
+            let deadline = Date().addingTimeInterval(20)
+            while state.isMuted != squeeze, Date() < deadline { wait(0.01) }
+            XCTAssertEqual(state.isMuted, squeeze)
+            XCTAssertEqual(isSilenced(gate), squeeze)
+        }
+        stem.end()
+        stem.waitForSystem()
     }
 
     /// `MeetingController`'s own check: two squeezes passed the gate in order, and the news of

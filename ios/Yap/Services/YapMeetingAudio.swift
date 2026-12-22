@@ -352,11 +352,19 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
     private static weak var proximityOwner: YapMeetingPlayback?
     static var sensor = YapProximitySensor.device
+    /// Where the sound goes, as `AVAudioSession.Port` spells it. A test brings its own.
+    static var outputs: @MainActor () -> [String] = deviceOutputs
+    static let deviceOutputs: @MainActor () -> [String] = {
+        AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
+    }
     /// Yap is in the background, where the sensor is always off.
     private var isInBackground = false
     /// The sound goes to the earpiece, or went there when it was paused with the iPhone locked:
     /// played again on the Lock Screen, it goes there again.
     private(set) var isAtEar = false
+    /// The microphone came on while this played at the ear: the session is set up for the ear
+    /// again once it is off.
+    private(set) var hasLostSession = false
     /// What the Lock Screen knows this player by, also once it is gone.
     fileprivate let nowPlayingID = UUID()
     private var observers: [NSObjectProtocol] = []
@@ -614,9 +622,11 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     private func tick() {
         guard isPlaying else { return }
         let now = Date()
-        if watchesProximity, isMicrophoneInUse() {
-            // Something started recording: the audio session is no longer this player's.
+        if hasLostSession || ((watchesProximity || isAtEar) && isMicrophoneInUse()) {
+            // Something started recording: the audio session is no longer this player's. Or it
+            // has stopped, and it is again.
             settleOutput()
+            guard isPlaying else { return }
         }
         if let player {
             guard player.isPlaying else {
@@ -713,6 +723,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         watchesProximity = false
+        hasLostSession = false
         isAtEar = isInBackground && isAtEar
     }
 
@@ -732,20 +743,35 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// In the background the sensor is off, and the sound stays where it is: a meeting held to
     /// the ear as the iPhone is locked does not go on out loud. It is settled again once Yap is
     /// back.
+    ///
+    /// When the session is the recorder's, which prefers the speaker, a meeting at the ear only
+    /// goes on for as long as nobody else hears it. Otherwise it is paused.
     private func settleOutput() {
-        guard !isInBackground else {
+        if isPlaying, isAtEar, player != nil, !ownsSession || isMicrophoneInUse() {
             watchesProximity = false
+            hasLostSession = ownsSession
+            if !YapPlaybackEar.isPrivate(outputs: Self.outputs()) {
+                pause()
+            }
             return
         }
-        watchesProximity = YapPlaybackEar.watchesProximity(
-            isPlaying: isPlaying,
-            hasAudio: player != nil,
-            ownsSession: ownsSession,
-            isMicrophoneInUse: isMicrophoneInUse(),
-            outputs: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
-        )
-        let atEar = watchesProximity && Self.sensor.isNear()
-        guard atEar != isAtEar else { return }
+        let atEar: Bool
+        if isInBackground {
+            watchesProximity = false
+            atEar = isAtEar
+        } else {
+            watchesProximity = YapPlaybackEar.watchesProximity(
+                isPlaying: isPlaying,
+                hasAudio: player != nil,
+                ownsSession: ownsSession,
+                isMicrophoneInUse: isMicrophoneInUse(),
+                outputs: Self.outputs()
+            )
+            atEar = watchesProximity && Self.sensor.isNear()
+        }
+        let hadLostSession = hasLostSession
+        hasLostSession = false
+        guard atEar != isAtEar || hadLostSession else { return }
         isAtEar = atEar
         // Never while Yap is recording: the session is the recorder's.
         guard ownsSession, !isMicrophoneInUse() else { return }
@@ -753,6 +779,11 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             try configureSession(atEar: atEar)
         } catch {
             yapLog(.audio, "playback.route_refused", ["ear": atEar, "code": YapDiagnosticLog.code(for: error)])
+            if atEar, hadLostSession {
+                // What is left is the recorder's session, which prefers the speaker.
+                pause()
+                return
+            }
         }
         // A change of route can stop a player.
         if isPlaying, let player, !player.isPlaying {
@@ -776,9 +807,15 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// back when playing stops.
     ///
     /// Returns false when a meeting that belongs at the ear cannot be played there: it is then
-    /// not played at all, rather than out loud.
+    /// not played at all, rather than out loud. The recorder's session prefers the speaker, and
+    /// is not changed under it: that one will do only when the sound goes to headphones or the
+    /// earpiece as it is.
     private func activateSession(atEar: Bool) -> Bool {
-        guard !isMicrophoneInUse() else { return true }
+        guard !isMicrophoneInUse() else {
+            guard atEar, !YapPlaybackEar.isPrivate(outputs: Self.outputs()) else { return true }
+            yapLog(.audio, "playback.ear_refused_while_recording")
+            return false
+        }
         let session = AVAudioSession.sharedInstance()
         do {
             try configureSession(atEar: atEar)
@@ -903,8 +940,9 @@ final class YapMeetingNowPlaying {
             return true
         }
         on(center.togglePlayPauseCommand) { player, _ in
+            let wasPlaying = player.isPlaying
             player.toggle()
-            return true
+            return player.isPlaying != wasPlaying
         }
         on(center.skipBackwardCommand) { player, _ in
             player.skip(-skip)

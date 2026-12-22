@@ -201,6 +201,12 @@ final class YapPlaybackThreadTests: XCTestCase {
         XCTAssertFalse(watches(["Speaker"], hasAudio: false))
         XCTAssertFalse(watches(["Speaker"], owns: false))
         XCTAssertFalse(watches(["Speaker"], mic: true), "Yap is recording")
+        for outputs in [["Receiver"], ["Headphones"], ["BluetoothA2DPOutput"], ["BluetoothHFP"], ["BluetoothLE"]] {
+            XCTAssertTrue(YapPlaybackEar.isPrivate(outputs: outputs), "\(outputs)")
+        }
+        for outputs in [["Speaker"], ["Receiver", "Speaker"], ["AirPlay"], ["CarAudio"], []] {
+            XCTAssertFalse(YapPlaybackEar.isPrivate(outputs: outputs), "\(outputs)")
+        }
     }
 
     // MARK: Now Playing

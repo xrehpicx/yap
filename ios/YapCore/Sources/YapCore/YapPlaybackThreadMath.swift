@@ -199,6 +199,17 @@ public enum YapPlaybackEar {
     /// The iPhone's own speaker and earpiece, as `AVAudioSession.Port` spells them.
     public static let ownOutputs: Set<String> = ["Speaker", "Receiver"]
 
+    /// Where nobody else hears it: the earpiece, and what is worn.
+    public static let privateOutputs: Set<String> = [
+        "Receiver", "Headphones", "BluetoothA2DPOutput", "BluetoothHFP", "BluetoothLE"
+    ]
+
+    /// Whether a meeting that belongs at the ear may be heard through `outputs`. Not when it is
+    /// not known where the sound goes.
+    public static func isPrivate(outputs: [String]) -> Bool {
+        !outputs.isEmpty && outputs.allSatisfy(privateOutputs.contains)
+    }
+
     /// Whether the proximity sensor is on. Only while a meeting's audio is playing out of the
     /// iPhone itself, through a session that is the player's: with headphones, a car or a
     /// speaker connected there is nothing to be private about, and while Yap has the
