@@ -177,7 +177,7 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         now: Date = Date()
     ) -> [YapTranscriptTurn] {
         let cutoff = now.addingTimeInterval(-window.seconds)
-        let inWindow = turns
+        let inWindow = turns.withoutOneRoomDuplicates
             .filter { $0.timestamp >= cutoff && $0.timestamp <= now.addingTimeInterval(2) }
             .sorted { $0.timestamp < $1.timestamp }
 

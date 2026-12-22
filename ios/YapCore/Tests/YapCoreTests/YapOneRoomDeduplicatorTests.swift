@@ -1,0 +1,421 @@
+import XCTest
+@testable import YapCore
+
+final class YapOneRoomDeduplicatorTests: XCTestCase {
+    private let base: TimeInterval = 1_800_000_000
+
+    private func turn(
+        _ text: String,
+        at offset: TimeInterval,
+        mac: Bool = false,
+        speaker: String = "Speaker",
+        source: YapTurnSource = .ambient,
+        session: UUID? = nil,
+        copyOf original: UUID? = nil
+    ) -> YapTranscriptTurn {
+        YapTranscriptTurn(
+            speaker: speaker, text: text, timestamp: Date(timeIntervalSince1970: base + offset),
+            source: source, sessionId: session, origin: mac ? .mac : nil, duplicateOfTurnID: original
+        )
+    }
+
+    private func shown(_ turns: [YapTranscriptTurn], skew: TimeInterval = 0) -> [String] {
+        YapOneRoomDeduplicator.linking(turns, macClockOffset: skew).withoutOneRoomDuplicates.map(\.text)
+    }
+
+    private func estimate(_ trips: [(offset: Double, roundTrip: Double)]) -> Double {
+        var estimator = YapPeerClockSkewEstimator()
+        for (index, trip) in trips.enumerated() {
+            let t0 = base + Double(index) * 10
+            estimator.record(t0: t0, tServer: t0 + trip.roundTrip / 2 + trip.offset, t1: t0 + trip.roundTrip)
+        }
+        return estimator.offset
+    }
+
+    // MARK: - Clock skew
+
+    func testSkewIsZeroWithNothingToGoBy() {
+        XCTAssertEqual(YapPeerClockSkewEstimator().offset, 0)
+        XCTAssertEqual(YapPeerClockSkewEstimator.offset(of: []), 0)
+    }
+
+    func testSkewHasTheSignOfAMacThatIsAhead() {
+        XCTAssertEqual(estimate([(2, 0.1)]), 2, accuracy: 1e-5)
+        XCTAssertEqual(estimate([(-2, 0.1)]), -2, accuracy: 1e-5)
+    }
+
+    func testSkewSurvivesJitterAndRejectsSlowRoundTrips() {
+        let jitter: [(offset: Double, roundTrip: Double)] = [
+            (2.01, 0.04), (1.98, 0.06), (2.02, 0.05), (1.99, 0.08), (2.00, 0.05)
+        ]
+        XCTAssertEqual(estimate(jitter), 2, accuracy: 0.03)
+        // More slow answers than quick ones, and all of them wrong the same way.
+        let slow = Array(repeating: (offset: 4.0, roundTrip: 4.5), count: 8)
+        XCTAssertEqual(estimate(jitter + slow), 2, accuracy: 0.03)
+        XCTAssertEqual(estimate(slow + jitter), 2, accuracy: 0.03)
+    }
+
+    func testAQuickRoundTripWeighsMoreThanASlowerOne() {
+        XCTAssertEqual(estimate([(1, 0.02), (3, 0.26), (3, 0.26)]), 1, accuracy: 1e-5)
+    }
+
+    func testTheMedianOfTwoEqualSamplesIsBetweenThem() {
+        XCTAssertEqual(estimate([(1, 0.125), (2, 0.125)]), 1.5, accuracy: 1e-5)
+    }
+
+    func testSkewLeavesOutWhatIsNotARoundTrip() {
+        var estimator = YapPeerClockSkewEstimator()
+        let bad: [Double] = [.nan, .infinity, -.infinity]
+        for value in bad {
+            XCTAssertFalse(estimator.record(t0: value, tServer: base, t1: base))
+            XCTAssertFalse(estimator.record(t0: base, tServer: value, t1: base))
+            XCTAssertFalse(estimator.record(t0: base, tServer: base, t1: value))
+        }
+        XCTAssertFalse(estimator.record(t0: -.greatestFiniteMagnitude, tServer: base, t1: .greatestFiniteMagnitude))
+        XCTAssertFalse(estimator.record(t0: base + 1, tServer: base, t1: base), "answered before it was asked")
+        XCTAssertFalse(estimator.record(t0: base, tServer: 0, t1: base + 0.1), "a Mac that sends no time")
+        XCTAssertFalse(estimator.record(t0: base, tServer: base, t1: base + 30), "too slow to say anything")
+        XCTAssertEqual(estimator.offset, 0)
+        XCTAssertTrue(estimator.record(t0: base, tServer: base + 3, t1: base))
+        XCTAssertEqual(estimator.offset, 3, accuracy: 1e-5)
+    }
+
+    func testSkewIsClamped() {
+        let limit = YapPeerClockSkewEstimator.maxOffset
+        XCTAssertEqual(estimate([(90_000, 0.1)]), limit)
+        XCTAssertEqual(estimate([(-90_000, 0.1)]), -limit)
+        XCTAssertEqual(YapPeerClockSkewEstimator.clamped(.nan), 0)
+        XCTAssertEqual(YapPeerClockSkewEstimator.clamped(.infinity), 0)
+    }
+
+    func testOldSamplesStopCounting() {
+        var estimator = YapPeerClockSkewEstimator()
+        estimator.record(t0: base, tServer: base + 5, t1: base)
+        let later = base + YapPeerClockSkewEstimator.maxSampleAge + 1
+        estimator.record(t0: later, tServer: later + 1, t1: later + 0.2)
+        XCTAssertEqual(estimator.samples.count, 1)
+        for step in 0..<40 { estimator.record(t0: later + Double(step), tServer: later, t1: later + Double(step)) }
+        XCTAssertEqual(estimator.samples.count, YapPeerClockSkewEstimator.sampleLimit)
+    }
+
+    // MARK: - One sentence, two devices
+
+    func testOneSentenceHeardTwiceIsShownOnceAndKeptTwice() throws {
+        let phone = turn("um we should ship the new keyboard on friday", at: 0)
+        let mac = turn("We should ship the new keyboard on Friday.", at: 2, mac: true, speaker: "Maya")
+        let linked = YapOneRoomDeduplicator.linking([phone, mac], macClockOffset: 2)
+
+        XCTAssertEqual(linked.count, 2)
+        XCTAssertEqual(linked.withoutOneRoomDuplicates.map(\.id), [mac.id])
+        var kept = try XCTUnwrap(linked.first { $0.id == phone.id })
+        XCTAssertEqual(kept.duplicateOfTurnID, mac.id)
+        kept.duplicateOfTurnID = nil
+        XCTAssertEqual(kept, phone, "nothing about it changed but the link")
+        XCTAssertEqual(linked.last, mac)
+    }
+
+    func testTheClockOffsetIsWhatLinesTheTwoUp() {
+        let turns = [
+            turn("We should ship the new keyboard on Friday.", at: 0),
+            turn("We should ship the new keyboard on Friday.", at: 60, mac: true)
+        ]
+        XCTAssertEqual(shown(turns).count, 2)
+        XCTAssertEqual(shown(turns, skew: 60).count, 1)
+        XCTAssertEqual(shown(turns, skew: -60).count, 2)
+        XCTAssertEqual(shown(turns, skew: .nan).count, 2)
+    }
+
+    func testTheClearerVersionIsShown() {
+        let named = turn("Send the draft to the design team tonight.", at: 0, speaker: "Maya")
+        let numbered = turn("Send the draft to the design team tonight.", at: 0, mac: true, speaker: "Speaker 2")
+        XCTAssertEqual(shownIDs([named, numbered]), [named.id], "a name")
+
+        let punctuated = turn("Send the draft to the design team tonight.", at: 0)
+        let plain = turn("send the draft to the design team tonight", at: 0, mac: true, speaker: "Maya")
+        XCTAssertEqual(shownIDs([punctuated, plain]), [punctuated.id], "punctuation")
+
+        let whole = turn("send the draft to the design team tonight before we all leave", at: 0)
+        let cut = turn("Send the draft to the design team tonight.", at: 0, mac: true, speaker: "Maya")
+        XCTAssertEqual(shownIDs([whole, cut]), [whole.id], "more of what was said")
+
+        let tie = turn("Send the draft to the design team tonight.", at: 0)
+        let macTie = turn("Send the draft to the design team tonight.", at: 0, mac: true)
+        XCTAssertEqual(shownIDs([tie, macTie]), [macTie.id], "the Mac when nothing else decides")
+    }
+
+    private func shownIDs(_ turns: [YapTranscriptTurn]) -> [UUID] {
+        YapOneRoomDeduplicator.linking(turns).withoutOneRoomDuplicates.map(\.id)
+    }
+
+    func testCasingPunctuationAccentsAndFillersDoNotMatter() {
+        XCTAssertEqual(shown([
+            turn("so uh lets meet at the the cafe tomorrow morning", at: 0),
+            turn("So, let’s meet at the café tomorrow morning!", at: 1, mac: true)
+        ]), ["So, let’s meet at the café tomorrow morning!"])
+    }
+
+    func testALongTurnCoversTheShorterOnesItWasCutInto() {
+        let whole = turn(
+            "The budget review moved to Tuesday afternoon, and after that Priya will present the hiring plan to everyone.",
+            at: 0, mac: true
+        )
+        let first = turn("The budget review moved to Tuesday afternoon.", at: 0)
+        let second = turn("After that Priya will present the hiring plan to everyone.", at: 4)
+        let linked = YapOneRoomDeduplicator.linking([whole, first, second])
+        XCTAssertEqual(linked.map(\.duplicateOfTurnID), [nil, whole.id, whole.id])
+    }
+
+    func testASentenceSaidTwiceStaysTwice() {
+        let text = "Please send me the quarterly report."
+        XCTAssertEqual(shown([
+            turn(text, at: 0), turn(text, at: 3), turn(text, at: 0.2, mac: true), turn(text, at: 3.2, mac: true)
+        ]).count, 2)
+        // The Mac missed one of them: the other is not hidden behind the same turn.
+        XCTAssertEqual(shown([turn(text, at: 0), turn(text, at: 3), turn(text, at: 0.2, mac: true)]).count, 2)
+    }
+
+    // MARK: - What is never a copy
+
+    func testTurnsOfOneDeviceAreNeverCollapsed() {
+        for mac in [false, true] {
+            let turns = [
+                turn("We should ship the new keyboard on Friday.", at: 0, mac: mac),
+                turn("We should ship the new keyboard on Friday.", at: 1, mac: mac)
+            ]
+            XCTAssertEqual(YapOneRoomDeduplicator.linking(turns), turns)
+        }
+    }
+
+    func testShortRepliesAreNeverCollapsed() {
+        let replies = [
+            "yeah", "Okay.", "sounds good", "right", "Got it!", "um, yeah", "yeah yeah yeah yeah",
+            "Yeah, that makes sense.", "Okay, sounds good to me.", "ship it now", "", "?!", "👍"
+        ]
+        for reply in replies {
+            let turns = [turn(reply, at: 0), turn(reply, at: 0.5, mac: true)]
+            XCTAssertEqual(YapOneRoomDeduplicator.linking(turns), turns, reply)
+        }
+    }
+
+    func testAShortReplyIsNotHiddenInsideALongerTurn() {
+        let turns = [turn("sounds good", at: 1), turn("That sounds good, let us book the room for Monday.", at: 0, mac: true)]
+        XCTAssertEqual(YapOneRoomDeduplicator.linking(turns), turns)
+    }
+
+    func testDifferentSentencesAreNotCollapsed() {
+        let pairs = [
+            ("I think we should go home now", "I think we should do lunch now"),
+            ("The budget review is on Tuesday", "Who is bringing snacks to the party"),
+            // Its words are all there, but not in one place.
+            ("send Maya the final numbers", "Send the invite to Raj, then book the room, ask Maya about lunch, print the badges, " +
+                "and once that is done we can look at final seating and the parking numbers")
+        ]
+        for (phone, mac) in pairs {
+            let turns = [turn(phone, at: 0), turn(mac, at: 0, mac: true)]
+            XCTAssertEqual(YapOneRoomDeduplicator.linking(turns), turns, phone)
+        }
+    }
+
+    func testTheSameSentenceMuchLaterIsNotACopy() {
+        let text = "Please send me the quarterly report."
+        // Six words take 2.4 seconds to say, and 3.5 more are tolerated.
+        XCTAssertEqual(shown([turn(text, at: 0), turn(text, at: 5.5, mac: true)]).count, 1)
+        XCTAssertEqual(shown([turn(text, at: 0), turn(text, at: 6.5, mac: true)]).count, 2)
+    }
+
+    // MARK: - Links
+
+    func testALinkStandsWhateverTheClockSaysLater() {
+        let turns = [
+            turn("We should ship the new keyboard on Friday.", at: 0),
+            turn("We should ship the new keyboard on Friday.", at: 2, mac: true)
+        ]
+        let once = YapOneRoomDeduplicator.linking(turns, macClockOffset: 2)
+        XCTAssertEqual(YapOneRoomDeduplicator.linking(once, macClockOffset: 2), once)
+        XCTAssertEqual(YapOneRoomDeduplicator.linking(once, macClockOffset: -300), once)
+    }
+
+    func testABrokenLinkHidesNothingAndIsTakenOff() {
+        let orphan = turn("We should ship the new keyboard on Friday.", at: 0, copyOf: UUID())
+        XCTAssertEqual([orphan].withoutOneRoomDuplicates, [orphan])
+        XCTAssertNil(YapOneRoomDeduplicator.linking([orphan])[0].duplicateOfTurnID)
+
+        var a = turn("One two three four five.", at: 0)
+        let b = turn("Six seven eight nine ten.", at: 0, mac: true, copyOf: a.id)
+        a.duplicateOfTurnID = b.id
+        XCTAssertEqual([a, b].withoutOneRoomDuplicates.count, 2, "a circle")
+        XCTAssertTrue(YapOneRoomDeduplicator.linking([a, b]).allSatisfy { $0.duplicateOfTurnID == nil })
+    }
+
+    func testTurnsWithoutAUsableTimeAreLeftAlone() {
+        let odd = [Double.nan, .infinity].map {
+            YapTranscriptTurn(speaker: "A", text: "We should ship the keyboard on Friday.", timestamp: Date(timeIntervalSince1970: $0))
+        }
+        let linked = YapOneRoomDeduplicator.linking(odd + [turn("We should ship the keyboard on Friday.", at: 0, mac: true)])
+        XCTAssertTrue(linked.allSatisfy { $0.duplicateOfTurnID == nil })
+    }
+
+    /// Whatever is put in, nothing is lost or changed, and what is hidden has a shown
+    /// version from the other device.
+    func testInvariantsHoldForRandomRooms() {
+        var random = SplitMix(state: 42)
+        let vocabulary = ["ship", "keyboard", "friday", "budget", "maya", "review", "the", "we", "should", "yeah", "okay", "plan"]
+        for _ in 0..<150 {
+            let turns = (0..<Int.random(in: 0...24, using: &random)).map { _ in
+                turn(
+                    (0..<Int.random(in: 0...9, using: &random)).map { _ in vocabulary.randomElement(using: &random)! }.joined(separator: " "),
+                    at: Double.random(in: 0...25, using: &random), mac: Bool.random(using: &random)
+                )
+            }
+            let skew = Double.random(in: -4...4, using: &random)
+            let linked = YapOneRoomDeduplicator.linking(turns, macClockOffset: skew)
+            XCTAssertEqual(linked.map { var bare = $0; bare.duplicateOfTurnID = nil; return bare }, turns)
+            XCTAssertEqual(YapOneRoomDeduplicator.linking(linked, macClockOffset: skew), linked, "idempotent")
+
+            let byID = Dictionary(uniqueKeysWithValues: linked.map { ($0.id, $0) })
+            let visible = Set(linked.withoutOneRoomDuplicates.map(\.id))
+            for copy in linked where copy.duplicateOfTurnID != nil {
+                let original = copy.duplicateOfTurnID.flatMap { byID[$0] }
+                XCTAssertNotNil(original)
+                XCTAssertNotEqual(original?.origin, copy.origin)
+                XCTAssertTrue(original.map { visible.contains($0.id) } ?? false)
+                XCTAssertFalse(visible.contains(copy.id))
+                XCTAssertGreaterThan(copy.text.split(separator: " ").count, YapOneRoomDeduplicator.shortReplyWordLimit)
+            }
+        }
+    }
+
+    private struct SplitMix: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    // MARK: - Stored turns
+
+    func testATurnStoredByAnOlderBuildStillDecodes() throws {
+        let id = UUID()
+        let old = #"{"id":"\#(id.uuidString)","speaker":"Maya","text":"Hi there.","timestamp":100,"source":"meeting","soundTags":[]}"#
+        let decoded = try JSONDecoder().decode(YapTranscriptTurn.self, from: Data(old.utf8))
+        XCTAssertEqual(decoded.id, id)
+        XCTAssertEqual(decoded.text, "Hi there.")
+        XCTAssertNil(decoded.duplicateOfTurnID)
+        // And a turn that is no copy is written as it always was.
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self).contains("duplicateOfTurnID"))
+
+        let odd = #"{"id":"\#(id.uuidString)","timestamp":100,"duplicateOfTurnID":"not an id"}"#
+        XCTAssertNil(try JSONDecoder().decode(YapTranscriptTurn.self, from: Data(odd.utf8)).duplicateOfTurnID)
+    }
+
+    func testALinkIsStored() throws {
+        let copy = turn("Hi there.", at: 0, copyOf: UUID())
+        XCTAssertEqual(try JSONDecoder().decode(YapTranscriptTurn.self, from: JSONEncoder().encode(copy)), copy)
+    }
+
+    // MARK: - Through a sync
+
+    private func response(_ turns: [YapSyncAmbientTurn]) -> YapSyncResponse {
+        YapSyncResponse(ambientTurns: turns, serverTime: base, macName: "Mac Studio")
+    }
+
+    func testASyncCollapsesWhatBothDevicesHeard() throws {
+        let sentence = turn("we should ship the new keyboard on friday", at: 0)
+        let yeah = turn("Yeah.", at: 4)
+        let macID = UUID()
+        let remote = response([
+            YapSyncAmbientTurn(id: macID.uuidString, speaker: "Maya", text: "We should ship the new keyboard on Friday.", timestamp: base + 42, source: "ambient"),
+            YapSyncAmbientTurn(id: UUID().uuidString, speaker: "Alex", text: "Yeah.", timestamp: base + 46, source: "ambient")
+        ])
+        var skew = YapPeerClockSkewEstimator()
+        skew.record(t0: base, tServer: base + 42.05, t1: base + 0.1)
+
+        let local = YapSyncSnapshot(turns: [sentence, yeah])
+        let once = YapSyncMerger.merge(local: local, remote: remote, macClockOffset: skew.offset)
+        XCTAssertEqual(once.turns.count, 4, "nothing is lost")
+        XCTAssertEqual(once.turns.first { $0.id == sentence.id }?.duplicateOfTurnID, macID)
+        XCTAssertEqual(once.turns.withoutOneRoomDuplicates.filter { $0.text == "Yeah." }.count, 2)
+        XCTAssertEqual(once.turns.withoutOneRoomDuplicates.count, 3)
+        XCTAssertEqual(YapSyncMerger.merge(local: once, remote: remote, macClockOffset: 0), once, "again changes nothing")
+    }
+
+    func testTheTimelineAndCatchUpShowASentenceOnce() {
+        let phone = turn("we should ship the new keyboard on friday", at: 0)
+        let mac = turn("We should ship the new keyboard this Friday.", at: 0.5, mac: true, speaker: "Maya")
+        let linked = YapOneRoomDeduplicator.linking([phone, mac])
+        let episodes = YapAmbientTimeline.days(turns: linked).flatMap(\.items).compactMap { item -> YapAmbientEpisode? in
+            if case .episode(let episode) = item { return episode }
+            return nil
+        }
+        XCTAssertEqual(episodes.flatMap(\.turns).map(\.id), [mac.id])
+        let recap = YapQuickRecapEngine().filterAndDeduplicate(
+            turns: linked, window: .fiveMinutes, now: Date(timeIntervalSince1970: base + 10)
+        )
+        XCTAssertEqual(recap.map(\.id), [mac.id])
+    }
+
+    func testTheMacsVersionIsShownWithTheMoodAndSoundsMeasuredHere() {
+        var phone = turn("we should ship the new keyboard on friday", at: 0)
+        phone.moodTag = .upbeat
+        phone.moodConfidence = 0.8
+        phone.soundTags = [.decision]
+        let mac = turn("We should ship the new keyboard on Friday.", at: 0, mac: true)
+        let linked = YapOneRoomDeduplicator.linking([phone, mac])
+        XCTAssertNil(linked[1].moodTag, "what is stored stays as it is")
+        let shown = linked.withoutOneRoomDuplicates
+        XCTAssertEqual(shown.map(\.id), [mac.id])
+        XCTAssertEqual(shown.first?.moodTag, .upbeat)
+        XCTAssertEqual(shown.first?.moodConfidence, 0.8)
+        XCTAssertEqual(shown.first?.soundTags, [.decision])
+        XCTAssertEqual(shown.first?.text, mac.text)
+    }
+
+    func testAMeetingRecordedHereKeepsItsWholeTranscript() {
+        let session = UUID()
+        let phone = turn("we should ship the new keyboard on friday", at: 0, source: .meeting, session: session)
+        let mac = turn("We should ship the new keyboard on Friday.", at: 0, mac: true, speaker: "Maya")
+        let linked = YapOneRoomDeduplicator.linking([phone, mac])
+        XCTAssertEqual(linked[0].duplicateOfTurnID, mac.id)
+
+        let meeting = YapMeetingSession(id: session, title: "Planning", startedAt: phone.timestamp, isActive: false)
+        let entries = YapMeetingLibrary.entries(sessions: [meeting], vibes: [], turns: linked)
+        XCTAssertEqual(entries.first?.turns.map(\.id), [phone.id])
+        let markers = YapAmbientTimeline.days(turns: linked, sessions: [meeting]).flatMap(\.items).filter {
+            if case .meeting = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(markers.count, 1)
+    }
+
+    // MARK: - Deleting
+
+    func testDeletingASentenceDeletesTheOtherVersionToo() throws {
+        let suite = "yap.one-room.\(UUID().uuidString)"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = YapSharedStore(customContainerURL: directory, customDefaults: defaults, enableDarwinNotifications: false)
+
+        let phone = turn("we should ship the new keyboard on friday", at: 0)
+        let recorded = turn("send the draft to the design team tonight", at: 20, source: .meeting, session: UUID())
+        let mac = turn("We should ship the new keyboard on Friday.", at: 0, mac: true)
+        let macMeeting = turn("Send the draft to the design team tonight.", at: 20, mac: true)
+        store.saveTurns(YapOneRoomDeduplicator.linking([phone, mac, recorded, macMeeting]))
+
+        store.deleteTurn(id: mac.id)
+        XCTAssertEqual(Set(store.loadTurns().map(\.id)), [recorded.id, macMeeting.id])
+        XCTAssertEqual(Set(store.loadSyncState().deletedTurnIds ?? []), [phone.id, mac.id])
+
+        // A meeting's own transcript does not lose a line with the Mac's version of it.
+        store.deleteTurns(ids: [macMeeting.id])
+        XCTAssertEqual(store.loadTurns().map(\.id), [recorded.id])
+        XCTAssertEqual(store.loadTurns().withoutOneRoomDuplicates.map(\.id), [recorded.id])
+    }
+}
