@@ -90,10 +90,9 @@ public extension YapSharedStore {
         var sessions = loadMeetings()
         if let uuid = YapMeetingLibrary.sessionID(fromLocalID: id),
            let index = sessions.firstIndex(where: { $0.id == uuid }) {
-            // The same words count when they were Yap's until now: somebody chose them.
-            guard !name.isEmpty, sessions[index].title != name || sessions[index].titleOrigin != .user else {
-                return annotations
-            }
+            // The same words count too: somebody chose them, and a title that is being worked
+            // out for this meeting must not replace them.
+            guard !name.isEmpty else { return annotations }
             sessions[index].rename(to: name)
             saveMeetings(sessions)
             return annotations
@@ -182,6 +181,16 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
     /// The cover it shows. Worked out by whoever keeps the library: it depends on the
     /// photos on this iPhone and on which covers have been made.
     public var cover = YapMeetingCover()
+
+    /// Whether `typed`, submitted where this meeting's title is changed, is to be saved.
+    ///
+    /// The title it already has counts: somebody wants to keep it. Not for a meeting from the
+    /// Mac, which keeps its own title there, and not for a title Yap made. That one is not
+    /// replaced anyway, and with Privacy Lock on, what is shown for it is only the time.
+    public func takesTitle(_ typed: String) -> Bool {
+        guard typed.trimmingCharacters(in: .whitespacesAndNewlines) == title else { return true }
+        return session.map { $0.titleOrigin != .generated } ?? false
+    }
 
     /// Where the cover composed on this iPhone is, once it has been made.
     public var localCoverURL: URL? {

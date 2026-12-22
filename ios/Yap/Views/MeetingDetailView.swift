@@ -73,6 +73,10 @@ struct MeetingDetailView: View {
     @State private var hasAudio = false
     /// The title as it was when somebody began to edit it.
     @State private var titleBeforeEditing: String?
+    /// Something was typed in it since then.
+    @State private var titleTyped = false
+    /// Return was pressed in it.
+    @State private var titleSubmitted = false
 
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
@@ -287,6 +291,8 @@ struct MeetingDetailView: View {
                 titleBeforeEditing = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
                 commitTitle(entry)
+                titleTyped = false
+                titleSubmitted = false
             }
         }
         .onChange(of: isPrivacyLocked) { _, locked in
@@ -485,9 +491,12 @@ struct MeetingDetailView: View {
         TextField("Title", text: $titleDraft, axis: .vertical)
             .submitLabel(.done)
             .focused($titleFocused)
-            .onChange(of: titleDraft) { _, text in
+            .onChange(of: titleDraft) { before, text in
+                let isTyped = text.trimmingCharacters(in: .whitespacesAndNewlines) != before.trimmingCharacters(in: .whitespacesAndNewlines)
+                if titleFocused, isTyped { titleTyped = true }
                 // Return on a title that can wrap is Done, not a new line.
                 if text.contains("\n") {
+                    titleSubmitted = true
                     titleDraft = text.replacingOccurrences(of: "\n", with: " ")
                     titleFocused = false
                 }
@@ -659,12 +668,15 @@ struct MeetingDetailView: View {
 
     private func commitTitle(_ entry: YapMeetingLibraryEntry) {
         let name = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Left as it was, it does not go back over a title Yap found in the meantime.
-        guard !name.isEmpty, name != titleBeforeEditing else {
+        // Only tapped and left, it stays Yap's to replace. Nor does it go back over a title Yap
+        // found in the meantime, unless it was typed.
+        let isTheirs = titleTyped || name != titleBeforeEditing || (titleSubmitted && entry.title == titleBeforeEditing)
+        guard !name.isEmpty, isTheirs else {
             titleDraft = entry.title
             return
         }
-        if name != entry.title {
+        // The same title typed again is theirs now, and no longer Yap's to replace.
+        if entry.takesTitle(name) {
             model.renameMeeting(id: entry.id, to: name)
         }
     }

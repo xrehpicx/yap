@@ -376,6 +376,8 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var namingMeetingIDs: Set<UUID> = []
     /// Meetings Yap has tried to name by itself since it was opened. Once each.
     private var nameAttempts: Set<UUID> = []
+    /// The work on those titles, to be called off when somebody types one.
+    private var namingTasks: [UUID: Task<Bool, Never>] = [:]
     /// The requests to a paired Mac for a title, to be called off when Privacy Lock comes on.
     private var macTitleRequests: [UUID: Task<String?, Never>] = [:]
     #if targetEnvironment(simulator)
@@ -2857,11 +2859,13 @@ final class YapAppModel: ObservableObject {
         #endif
     }
 
-    /// Gives the meeting being recorded another title, here and on its Live Activity.
+    /// Gives the meeting being recorded the title somebody typed, here and on its Live
+    /// Activity. The one it already has counts too: from then on it is theirs.
     func renameActiveMeeting(_ title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var meeting = activeMeeting, meeting.title != trimmed else { return }
+        guard !trimmed.isEmpty, var meeting = activeMeeting else { return }
         meeting.rename(to: trimmed)
+        stopNamingMeeting(meeting.id)
         activeMeeting = meeting
         if let index = meetings.firstIndex(where: { $0.id == meeting.id }) {
             meetings[index] = meeting
@@ -2937,9 +2941,20 @@ final class YapAppModel: ObservableObject {
         }
         meetingAnnotations = store.renameMeeting(id: id, to: title)
         meetings = store.loadMeetings()
+        if let uuid = YapMeetingLibrary.sessionID(fromLocalID: id),
+           !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            stopNamingMeeting(uuid)
+        }
     }
 
     // MARK: - Naming a Meeting
+
+    /// Somebody typed a title: the one being worked out is not wanted any more. Should it be
+    /// ready all the same, the rename has made it one for an older version of the meeting.
+    private func stopNamingMeeting(_ id: UUID) {
+        namingTasks[id]?.cancel()
+        macTitleRequests[id]?.cancel()
+    }
 
     /// Whether a meeting still has the title Yap gave it when it started, and enough was said
     /// in it for a better one. Never one that is being recorded.
@@ -3003,17 +3018,19 @@ final class YapAppModel: ObservableObject {
         nameAttempts.insert(id)
         namingMeetingIDs.insert(id)
         let background = YapBackgroundHold(name: "Yap meeting title")
-        return Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             defer {
                 self?.namingMeetingIDs.remove(id)
+                self?.namingTasks[id] = nil
                 background.end()
             }
-            guard let self, let (title, source) = await self.title(for: said, meeting: id) else { return false }
+            guard let self else { return false }
+            let found = await self.title(for: said, meeting: id)
             // Renamed or deleted meanwhile: it stays as it is now. One that was renamed has a
             // title, so nobody is told that none was found.
             var all = self.meetings
             if let now = all.first(where: { $0.id == id }), now.titleVersion != version { return true }
-            guard self.activeMeeting?.id != id,
+            guard let (title, source) = found, self.activeMeeting?.id != id,
                   YapMeetingTitle.apply(title, to: id, in: &all, replacing: version, isAsked: isAsked) else { return false }
             self.meetings = all
             self.store.saveMeetings(all)
@@ -3022,6 +3039,8 @@ final class YapAppModel: ObservableObject {
             yapLog(.app, "meeting.auto_title", ["source": source.rawValue, "chars": title.count])
             return true
         }
+        namingTasks[id] = task
+        return task
     }
 
     /// A paired Mac's title, then Apple Intelligence's, then one made of the meeting's own
@@ -3029,14 +3048,17 @@ final class YapAppModel: ObservableObject {
     private func title(for said: [YapTranscriptTurn], meeting id: UUID) async -> (String, YapMeetingTitleSource)? {
         // A long meeting is a lot of words, and not the main thread's to go through.
         let excerpt = await Task.detached(priority: .utility) { YapMeetingTitle.excerpt(said) }.value
+        guard !Task.isCancelled else { return nil }
         if let answer = await macTitle(for: excerpt, meeting: id), let title = await Self.accepted(answer, for: said) {
             return (title, .mac)
         }
+        guard !Task.isCancelled else { return nil }
         if settings.smartRewriteEnabled,
            let answer = await YapOnDeviceRewriter.title(for: YapMeetingTitle.modelRequest(excerpt: excerpt)),
            let title = await Self.accepted(answer, for: said) {
             return (title, .onDevice)
         }
+        guard !Task.isCancelled else { return nil }
         let own = await Task.detached(priority: .utility) { YapMeetingTitle.extractive(from: said) }.value
         return own.map { ($0, .extractive) }
     }

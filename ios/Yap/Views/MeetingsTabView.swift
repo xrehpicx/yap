@@ -160,8 +160,8 @@ private struct MeetingsLibraryView: View {
             TextField("Title", text: $titleDraft)
             Button("Cancel", role: .cancel) {}
             Button("Save") {
-                // Left as it was, it does not go over a title Yap found in the meantime.
-                if let renaming, titleDraft != renaming.title {
+                // Saved as it was, it is theirs now, and no longer Yap's to replace.
+                if let renaming, renaming.takesTitle(titleDraft) {
                     model.renameMeeting(id: renaming.id, to: titleDraft)
                 }
             }

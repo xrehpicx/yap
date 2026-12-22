@@ -91,8 +91,6 @@ final class YapMeetingTitleTests: XCTestCase {
                     let version = try XCTUnwrap(store.loadMeetings().first).titleVersion
                     for name in typed { store.renameMeeting(id: id, to: name) }
                     var meetings = store.loadMeetings()
-                    // Typing the very title they had given it before changes nothing.
-                    if before.titleOrigin == .user, typed == [before.title] { continue }
                     XCTAssertFalse(
                         YapMeetingTitle.apply("Bleed Gate Fix", to: meetingID, in: &meetings, replacing: version, isAsked: isAsked),
                         "\(before.title) → \(typed), asked \(isAsked)"
@@ -125,6 +123,44 @@ final class YapMeetingTitleTests: XCTestCase {
         let given = try XCTUnwrap(naming.range(of: "replacing: version"))
         XCTAssertTrue(version.lowerBound < work.lowerBound && work.lowerBound < given.lowerBound)
         XCTAssertFalse(bridge.contains(".titleOrigin = .user"), "a rename goes through rename(to:), which counts it")
+
+        // The title it already has, typed again, is a rename like any other, and stops the work.
+        func body(_ name: String) throws -> Substring {
+            let start = try XCTUnwrap(bridge.range(of: name), name)
+            let end = try XCTUnwrap(bridge.range(of: "\n    }\n", range: start.upperBound..<bridge.endIndex))
+            return bridge[start.lowerBound..<end.lowerBound]
+        }
+        let active = try body("func renameActiveMeeting(")
+        XCTAssertTrue(active.contains("guard !trimmed.isEmpty, var meeting = activeMeeting else { return }"))
+        XCTAssertTrue(active.contains("meeting.rename(to: trimmed)") && active.contains("stopNamingMeeting("))
+        XCTAssertTrue(try body("func renameMeeting(id: String").contains("stopNamingMeeting(uuid)"))
+        let stop = try body("private func stopNamingMeeting(")
+        XCTAssertTrue(stop.contains("namingTasks[id]?.cancel()") && stop.contains("macTitleRequests[id]?.cancel()"))
+        for view in ["MeetingDetailView", "MeetingsTabView"] {
+            let source = try String(contentsOf: root.appendingPathComponent("Yap/Views/\(view).swift"), encoding: .utf8)
+            XCTAssertTrue(source.contains(".takesTitle("), view)
+        }
+    }
+
+    func testTheTitleAMeetingAlreadyHasIsSavedWhenItIsSubmitted() throws {
+        func entry(_ session: YapMeetingSession, isLocked: Bool = false) throws -> YapMeetingLibraryEntry {
+            try XCTUnwrap(YapMeetingLibrary.entries(sessions: [session], vibes: [], turns: [], privacyLockEnabled: isLocked).first)
+        }
+        for title in ["Meeting", "Meeting · 6:35 AM"] {
+            for origin in [YapMeetingTitleOrigin.user, nil] {
+                XCTAssertTrue(try entry(meeting(title, origin: origin)).takesTitle(" \(title) "), title)
+            }
+        }
+        // What Privacy Lock shows in place of a title Yap made does not replace that title.
+        let hidden = try entry(meeting("Bleed Gate Fix", origin: .generated), isLocked: true)
+        XCTAssertTrue(YapMeetingTitle.isPlaceholder(hidden.title))
+        XCTAssertFalse(hidden.takesTitle(hidden.title))
+        XCTAssertTrue(hidden.takesTitle("Budget Review"))
+        // A meeting from the Mac keeps following its title there.
+        let mac = YapVibesMeeting(id: "mac-1", title: "Northwind", createdAt: YapVibesDates.iso(Date()))
+        let fromMac = try XCTUnwrap(YapMeetingLibrary.entries(sessions: [], vibes: [mac], turns: [], privacyLockEnabled: false).first)
+        XCTAssertFalse(fromMac.takesTitle("Northwind"))
+        XCTAssertTrue(fromMac.takesTitle("Northwind Kickoff"))
     }
 
     func testRenamingRecordsWhoseTitleItIsAndOldMeetingsStillLoad() throws {
@@ -245,11 +281,29 @@ final class YapMeetingTitleTests: XCTestCase {
             ("Rename user_id Column", "Rename user_id Column"),
             ("Fix C# Issue #42", "Fix C# Issue #42"),
             ("Budget [Draft] Review (Q4)", "Budget [Draft] Review (Q4)"),
+            ("Q4 [outer [inner [deep]]](https://x) Review", "Q4 outer [inner [deep]] Review"),
+            ("Q4 [a [b](https://x/(1)) c](https://y/((2))) Review", "Q4 a b c Review"),
+            ("Q4 ![Roadmap [v2]](https://x [y) Review", "Q4 Roadmap [v2] Review"),
+            ("Q4 Roadmap \\", "Q4 Roadmap"),
+            (#"\"Q4\" \*Roadmap\* \[Review\](https://x)"#, "Q4 Roadmap Review"),
+            (#"Fix AC\DC \ Playback"#, "Fix AC DC Playback"),
+            ("\u{1B}Q4\u{200B} Road\u{200D}map\u{FEFF} \u{202E}Review\u{2066}\u{07}", "Q4 Road map Review"),
+            ("> – Release Planning_", "Release Planning"),
         ] {
             XCTAssertEqual(YapMeetingTitle.sanitized(raw), title, raw)
             XCTAssertEqual(YapMeetingTitle.sanitized(title), title, "cleaning it again changes nothing")
         }
+        // Any depth, and in no time: a pattern would go over these again and again.
+        let depth = 20_000
+        let deep = String(repeating: "[", count: depth) + "Roadmap" + String(repeating: "](x)", count: depth)
+        XCTAssertEqual(YapMeetingTitle.sanitized("Q4 " + deep + " Review"), "Q4 Roadmap Review")
+        let started = Date()
+        for hostile in ["[", "[a](", "[](", "](", "\\", "![", "[a](b", "(", "[a]"] {
+            _ = YapMeetingTitle.sanitized("Q4 " + String(repeating: hostile, count: depth) + " Review")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 20)
         XCTAssertNil(YapMeetingTitle.sanitized("Meeting **Summary**"))
+        XCTAssertNil(YapMeetingTitle.sanitized("Meeting\u{200B}\u{1B}"))
         XCTAssertNil(YapMeetingTitle.sanitized("[](https://example.com) \"\""))
         for raw in [
             "", "  \n ", "\"\"", "Meeting", "Transcript", "Summary", "Meeting Summary", "Team Discussion", "OneWord", "Untitled Meeting",
@@ -259,6 +313,23 @@ final class YapMeetingTitleTests: XCTestCase {
         ] {
             XCTAssertNil(YapMeetingTitle.sanitized(raw), raw)
         }
+    }
+
+    /// Yap for iPhone and Yap for Mac clean a title by the same code, which neither can import
+    /// from the other.
+    func testAMeetingTitleIsCleanedByTheSameRulesOnIPhoneAndMac() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let rules = try [
+            "ios/YapCore/Sources/YapCore/YapMeetingTitle.swift", "native/Sources/yap-helper/Meeting/MeetingTitleGenerator.swift",
+        ].map { path -> Substring in
+            let source = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            let start = try XCTUnwrap(source.range(of: "// MARK: - Characters and Markdown (the same"), path)
+            let end = try XCTUnwrap(source.range(of: "// MARK: End of what is the same"), path)
+            return source[start.lowerBound..<end.lowerBound]
+        }
+        XCTAssertTrue(rules[0].contains("func withoutLinks") && rules[0].contains("func oneLine"))
+        XCTAssertTrue(rules[0] == rules[1], "change both, or neither")
     }
 
     func testATitleThatHasNothingToDoWithWhatWasSaidIsRefused() {
