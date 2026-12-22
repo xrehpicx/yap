@@ -189,10 +189,6 @@ struct MeetingHardwareDeck<Visuals: View>: View {
     }
 }
 
-extension MeetingDeckContent {
-    var lamp: Color { isPaused ? DeckLamp.amber : DeckLamp.red }
-}
-
 /// The Monolith's platter for a meeting: the sweep is the meeting's clock on a sixty-minute
 /// turn, the outer ring is the microphone's level written round and round, and the inner ring
 /// is the call's. The white hub holds the clock, with a lamp for recording or paused.

@@ -16,13 +16,17 @@ struct YapDeckStatusLight: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        let light = YapHardwareStatusLEDEngine.indicator(YapHardwareLEDInput(
+    func indicator(gate: YapPY2Gate, reducesMotion: Bool) -> YapHardwareLEDIndicator {
+        YapHardwareStatusLEDEngine.indicator(YapHardwareLEDInput(
             isRecording: isRecording, isAmbientListening: isListening, isMicrophoneMuted: isHeld,
-            gate: model.pureYapGate, isPairedMacActive: isOnMac,
+            gate: gate, isPairedMacActive: isOnMac,
             thermal: YapHardwareLEDInput.Thermal(rawValue: ProcessInfo.processInfo.thermalState.rawValue) ?? .nominal,
-            reducesMotion: reduceMotion
+            reducesMotion: reducesMotion
         ))
+    }
+
+    var body: some View {
+        let light = indicator(gate: model.pureYapGate, reducesMotion: reduceMotion)
         Group {
             if case .breathing = light.pattern {
                 // Ten steps a second is smooth over two seconds and more, and costs little.

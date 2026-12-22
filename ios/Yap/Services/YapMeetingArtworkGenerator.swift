@@ -208,6 +208,8 @@ final class YapMeetingArtworkGenerator: Sendable {
                 "bytes": data.count,
                 "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000),
             ])
+            // One a Mac had painted under this number is gone.
+            YapMacStudio.forgetPainted(meetingID, variant: variant)
             return data
         }
         if made != nil {

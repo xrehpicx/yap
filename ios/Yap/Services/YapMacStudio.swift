@@ -39,7 +39,13 @@ final class YapMacStudio: ObservableObject {
         entry.cover.source == .generated && painted.contains("\(entry.id)-v\(entry.cover.variant)")
     }
 
-    private static let paintedKey = "yap.painted-covers"
+    nonisolated static func forgetPainted(_ meetingID: String, variant: Int) {
+        guard var painted = UserDefaults.standard.stringArray(forKey: paintedKey) else { return }
+        painted.removeAll { $0 == "\(meetingID)-v\(variant)" }
+        UserDefaults.standard.set(painted, forKey: paintedKey)
+    }
+
+    private nonisolated static let paintedKey = "yap.painted-covers"
     /// Which covers a Mac painted, the latest last. The pictures are with the other covers.
     private static var painted: [String] { UserDefaults.standard.stringArray(forKey: paintedKey) ?? [] }
 

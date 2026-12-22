@@ -123,7 +123,8 @@ final class YapWhisperBriefModel: ObservableObject {
         return YapWhisperBriefContext(
             route: YapAudioOutputRoute(ports: outputs.map(\.portType.rawValue), names: outputs.map(\.portName)),
             gate: app.pureYapGate, isCallActive: calls.calls.contains { !$0.hasEnded },
-            isDictationActive: app.isDictating || app.activeMeeting != nil, focusAllowsBrief: true
+            // Ambient as well: to be heard, the brief would have to take the audio session from it.
+            isDictationActive: YapVisualCaptureService.shared.isMicrophoneInUse, focusAllowsBrief: true
         )
     }
 

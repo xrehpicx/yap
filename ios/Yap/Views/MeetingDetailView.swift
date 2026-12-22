@@ -69,6 +69,7 @@ struct MeetingDetailView: View {
     @State private var playback = YapMeetingPlayback()
     /// The five seconds of a picked turn, at the ear.
     @StateObject private var earTape = YapEarTape()
+    @State private var openedAt = Date()
     /// What a paired Mac does for this meeting.
     @StateObject private var studio = YapMacStudio()
     /// Offers this meeting, at the playhead, to the user's Mac (Handoff).
@@ -294,8 +295,11 @@ struct MeetingDetailView: View {
             playback.pause()
         }
         // A turn picked while nothing plays can be heard by lifting the iPhone.
-        .onChange(of: focusedTurn) { _, turn in
-            guard let turn, !playback.isPlaying, let meeting = entry.session?.id else { return }
+        // Not the one the page opens at, and not each one a finger on the platter goes past.
+        .task(id: focusedTurn) {
+            guard let turn = focusedTurn, Date().timeIntervalSince(openedAt) > 1 else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, !playback.isPlaying, let meeting = entry.session?.id else { return }
             earTape.pick(turn: turn, of: entry.turns, meeting: meeting)
         }
         .onReceive(playback.$isPlaying) { if $0 { earTape.letGo() } }

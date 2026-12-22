@@ -195,7 +195,13 @@ struct LiveMeetingView: View {
             } else {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Toggle("Knock Twice to Mark", systemImage: "hand.tap", isOn: $marksOnKnock)
+                        // Not a Toggle: Yap's own switch style is not one a menu can use.
+                        Button {
+                            marksOnKnock.toggle()
+                        } label: {
+                            Label("Knock Twice to Mark", systemImage: marksOnKnock ? "checkmark" : "hand.tap")
+                        }
+                        .accessibilityValue(marksOnKnock ? "On" : "Off")
                     } label: {
                         Image(systemName: "ellipsis")
                     }
