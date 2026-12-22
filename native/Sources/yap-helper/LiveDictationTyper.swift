@@ -2269,6 +2269,9 @@ final class LiveDictationTyper: @unchecked Sendable {
     /// Character offset in `alreadyTypedText` where previously pause-snapped sentences end (frozen).
     private var frozenTypedOffset = 0
     private var didPauseSnapCurrentPause = false
+    private var firstWord = FirstWordGate()
+    /// Silence after which the open sentence settles for good.
+    private var settleSilenceClosure: (@Sendable () -> Double)?
     /// Bounded text immediately before the caret captured when entering `.live` so consecutive takes
     /// (e.g. `"actual typing."` → `"Especially..."`) auto-insert a separating `" "` before word 1.
     private var initialTextBeforeCaret: String?
@@ -2381,6 +2384,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         config: Config,
         shimmer: Bool,
         trailingSilenceProvider: (@Sendable () -> Double)? = nil,
+        settleSilenceProvider: (@Sendable () -> Double)? = nil,
         fetchPartialHypothesis: @escaping @Sendable () async -> String?
     ) {
         cancel()
@@ -2422,6 +2426,8 @@ final class LiveDictationTyper: @unchecked Sendable {
         cadence.reset()
         fetchPartialClosure = fetchPartialHypothesis
         trailingSilenceClosure = trailingSilenceProvider
+        settleSilenceClosure = settleSilenceProvider
+        firstWord = FirstWordGate()
 
         let initialState = stateMachine.begin(proof: proof)
         notifyStateChange()
@@ -2574,6 +2580,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     @MainActor
     private func processLiveHypothesis(_ hypothesis: String, trailingSilence: Double, session: UInt64) async {
+        guard firstWord.admit(hypothesis) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         // A standalone "send message" must not type its own trigger into the field.
         if !didEmitText, let config = activeConfig, config.voiceCommandsEnabled,
@@ -2635,7 +2642,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
 
         // Pause Snap (`>= 0.45 s` trailing silence): once per open sentence, then freeze!
-        let isPaused = trailingSilence >= PauseSnapEngine.silenceThresholdSeconds
+        let isPaused = trailingSilence >= (settleSilenceClosure?() ?? PauseSnapEngine.silenceThresholdSeconds)
         if !isPaused {
             didPauseSnapCurrentPause = false
         } else if !appendOnly, !didPauseSnapCurrentPause,
@@ -2652,6 +2659,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     @MainActor
     private func bufferHeldHypothesis(_ hypothesis: String, trailingSilence: Double) {
+        guard firstWord.admit(hypothesis) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let update = consensus.ingestUpdate(
             hypothesis: hypothesis,
@@ -3119,10 +3127,14 @@ final class LiveDictationTyper: @unchecked Sendable {
             transitionToHeld(reason: "key_up_focus_lost")
         }
 
-        let effectiveFinalPasteText = LiveTypingBoundarySpacing.reconcileTargetText(
+        let spacedFinalText = LiveTypingBoundarySpacing.reconcileTargetText(
             finalPasteText: finalPasteText,
             didInsertLeadingSpace: didInsertLeadingSpace
         )
+        // Sentences that settled during a pause stay as they are on screen unless their words changed.
+        let settled = userTouched || LiveDraftEdit.requiresVerifiedTail(targetBundleID) ? nil : SettledPrefix.reconcile(
+            typed: alreadyTypedText, lockedCount: frozenTypedOffset, final: spacedFinalText)
+        let effectiveFinalPasteText = settled ?? spacedFinalText
 
         let patch = KeyUpSuffixDiff.compute(
             alreadyTyped: alreadyTypedText,

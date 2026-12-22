@@ -734,7 +734,12 @@ enum Formatter {
             let afterKeeper = likeKeepers.contains(previousWord) && !(previousDropped && previousWord == "like")
             let isName = nextWord.first?.isUppercase == true && nextWord != "I" && !nextWord.hasPrefix("I'")
                 && !nextWord.hasPrefix("I’")
-            let keep = endsSentence || afterKeeper || nextWord.lowercased() == "to"
+            // "a hook like useEffect", "files like main.swift": what follows is an example, not a filler.
+            // An amount ("like $20", "like 5pm") is not.
+            let nextToken = String(rest.prefix(while: { !$0.isWhitespace }))
+            let isCode = nextToken.first?.isNumber == false && nextToken.contains(where: \.isLetter)
+                && !LiteralCodeGuard.exactTokens(in: nextToken).isEmpty
+            let keep = endsSentence || afterKeeper || isCode || nextWord.lowercased() == "to"
                 || (!opensSentence && (likePointers.contains(nextWord.lowercased()) || isName))
             previousDropped = !keep
             guard !keep else { continue }

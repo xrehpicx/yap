@@ -1228,6 +1228,9 @@ enum Dictation {
     ) -> (text: String, learned: LearnedOutcome) {
         var text = transcript
         if format {
+            // 0) Trailed-off hums and words started twice, by rule, so they are gone even when the
+            //    polish model never gets its turn.
+            if options.removeFillers { text = HesitationCleaner.clean(text) }
             // 1) Deterministic restarts/stutters/commands/lists first so exact phrase repeats
             //    ("The web UI, the web UI", "what files the what files") collapse cleanly.
             text = Formatter.format(text, options: options)
@@ -1325,7 +1328,8 @@ enum Dictation {
             let hints = processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) }
             let polished = await DictationRewriter.polish(
                 text, style: style, formattingRaw: !format, hints: hints,
-                priority: llmPriority, requestGroup: llmGroup, requestSeq: llmSeq, draftHint: llmDraftHint)
+                priority: llmPriority, requestGroup: llmGroup, requestSeq: llmSeq, draftHint: llmDraftHint,
+                logsRejectedWords: false)
             if polished != text {
                 trace.polishChanged = true
                 text = wantsInlineCode
