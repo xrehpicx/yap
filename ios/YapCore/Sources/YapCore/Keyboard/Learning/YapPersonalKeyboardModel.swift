@@ -575,7 +575,8 @@ extension YapPersonalKeyboardModel: YapGlidePersonalizing {
 extension YapPersonalKeyboardModel {
     public enum StorageError: Error {
         /// The model or its reset stamp is there and cannot be read: the device has not been
-        /// unlocked since it started. Nothing is written over it.
+        /// unlocked since it started, or the stamp is damaged. Nothing is loaded or saved. A
+        /// damaged stamp stays that way until `resetAllLearnedData` replaces it.
         case unreadable
     }
 
@@ -694,7 +695,10 @@ extension YapPersonalKeyboardModel {
     private func resetDisk() throws {
         guard let storageURL, let stampURL else { return }
         // A stamp that cannot be read may be higher than ours: one below it would be ignored.
-        let stamp = max(resetStamp, try readStamp()) &+ 1
+        // A damaged one is replaced, or no reset could ever succeed again. What it said is
+        // lost, so the time in milliseconds stands in: far above any count of resets.
+        let last = try storedStamp() ?? UInt64(max(0, now().timeIntervalSince1970 * 1000))
+        let stamp = max(resetStamp, last) + 1
         try prepareFolder(of: storageURL)
         try Data(String(stamp).utf8).write(
             to: stampURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
@@ -743,18 +747,28 @@ extension YapPersonalKeyboardModel {
         }
     }
 
-    /// Zero if there has been no reset. Throws if there is a stamp and it cannot be read:
-    /// taking that for "no reset" would let old data be written back.
+    /// Zero if there has been no reset. Throws if there is a stamp and it cannot be read or
+    /// is damaged: taking that for "no reset" would let old data be loaded and written back.
     private func readStamp() throws -> UInt64 {
+        guard let stamp = try storedStamp() else { throw StorageError.unreadable }
+        return stamp
+    }
+
+    /// `nil` if the stamp is damaged, which is anything `resetDisk` would not have written.
+    private func storedStamp() throws -> UInt64? {
         guard let stampURL else { return 0 }
+        let data: Data
         do {
-            let data = try Data(contentsOf: stampURL)
-            return UInt64(String(decoding: data.prefix(32), as: UTF8.self)) ?? 0
+            data = try Data(contentsOf: stampURL)
         } catch CocoaError.fileReadNoSuchFile {
             return 0
         } catch {
             throw StorageError.unreadable
         }
+        guard let stamp = UInt64(String(decoding: data, as: UTF8.self)), stamp < .max,
+              Data(String(stamp).utf8) == data
+        else { return nil }
+        return stamp
     }
 
     private func prepareFolder(of url: URL) throws {

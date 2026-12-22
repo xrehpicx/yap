@@ -308,6 +308,55 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         XCTAssertThrowsError(try other.flush()) { XCTAssertTrue($0 is YapPersonalKeyboardModel.StorageError) }
     }
 
+    func testADamagedStampLoadsAndSavesNothing() throws {
+        let keyboard = makeModel(stored: true)
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        let saved = try Data(contentsOf: url)
+        teach("more secrets", to: keyboard)
+
+        for damaged in ["corrupted", "", "-1", "1x", "1\n", "+1", String(repeating: "0", count: 32) + "x",
+                        String(UInt64.max), "99999999999999999999999"] {
+            try Data(damaged.utf8).write(to: stampURL)
+            let other = makeModel(stored: true)
+            XCTAssertEqual(other.counts.unigrams, 0, "loaded with the stamp \(damaged)")
+            other.refresh()
+            XCTAssertEqual(other.counts.unigrams, 0, "refreshed with the stamp \(damaged)")
+            teach("word", to: other)
+            for model in [other, keyboard] {
+                XCTAssertThrowsError(try model.flush(), "saved with the stamp \(damaged)") {
+                    XCTAssertTrue($0 is YapPersonalKeyboardModel.StorageError)
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: url), saved)
+            XCTAssertEqual(try Data(contentsOf: stampURL), Data(damaged.utf8))
+        }
+    }
+
+    func testAResetReplacesADamagedStampAndHoldsEverywhere() throws {
+        let app = makeModel(stored: true)
+        for _ in 0..<3 { XCTAssertTrue(app.resetAllLearnedData()) }
+        let keyboard = makeModel(stored: true)
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        teach("more secrets", to: keyboard)
+
+        try Data("corrupted".utf8).write(to: stampURL)
+        // This one never saw the three resets, so its own count is behind the keyboard's.
+        let fresh = makeModel(stored: true)
+        XCTAssertTrue(fresh.resetAllLearnedData())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(try keyboard.flush(), "what it knew from before the reset is not written back")
+        XCTAssertEqual(keyboard.counts.unigrams, 0)
+
+        teach("after", to: keyboard)
+        XCTAssertTrue(try keyboard.flush())
+        XCTAssertEqual(makeModel(stored: true).counts.unigrams, 1)
+        XCTAssertTrue(app.resetAllLearnedData(), "and the next reset counts on from there")
+        XCTAssertFalse(try keyboard.flush())
+        XCTAssertEqual(makeModel(stored: true).counts.unigrams, 0)
+    }
+
     func testAResetThatCannotDeleteTheFileSaysSoAndTheFileCountsForNothing() throws {
         let app = makeModel(stored: true)
         let keyboard = makeModel(stored: true)
