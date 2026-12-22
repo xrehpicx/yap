@@ -320,9 +320,9 @@ struct MeetingDetailView: View {
             if locked {
                 // Nothing that was said is played while the lock is on, nor handed over.
                 playback.unload()
+                handoff.withdraw()
                 earTape.letGo()
                 studio.cancel()
-                handoff.withdraw()
                 // What was typed a moment ago is saved before it is taken off the screen.
                 saveNotesTask?.cancel()
                 if notesLoaded {
@@ -351,9 +351,9 @@ struct MeetingDetailView: View {
         .onDisappear {
             saveNotesTask?.cancel()
             saveNotes(entry.id)
-            handoff.withdraw()
             earTape.letGo()
             studio.cancel()
+            handoff.withdraw()
             playback.stop()
         }
     }

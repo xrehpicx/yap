@@ -83,6 +83,7 @@ struct LiveMeetingView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             YapDeckMeter.shared.watch()
+            listenForKnocks(listensForKnocks)
             // The lock may have been switched while this tab was not on screen.
             syncPrivacyLock()
             // Once per meeting: coming back from the camera keeps what was typed.
@@ -101,8 +102,6 @@ struct LiveMeetingView: View {
             path = [.meeting(YapMeetingLibrary.localID(meetingID))]
         }
         .onChange(of: listensForKnocks, initial: true) { _, isWanted in listenForKnocks(isWanted) }
-        .onAppear { listenForKnocks(listensForKnocks) }
-        .onDisappear { listenForKnocks(false) }
         // On a stand or on power the page stays readable, and face-down the screen is dark.
         .yapScreenAwake(.init(isRecording: model.activeMeeting != nil && !model.isMeetingPaused))
         .accessibilityElement(children: .contain)
@@ -226,6 +225,7 @@ struct LiveMeetingView: View {
             notesDraft.adopt(stored: stored, isEditing: notesFocused)
         }
         .onDisappear {
+            listenForKnocks(false)
             // Also when the meeting has just stopped: it is saved by its id, not by being
             // the one that is recorded.
             flushNotes()

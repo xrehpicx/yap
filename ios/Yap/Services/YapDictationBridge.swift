@@ -4492,12 +4492,12 @@ final class YapAppModel: ObservableObject {
 
     private func applyPrivacyLockEffects(_ effects: YapPrivacyLockEffects) {
         guard effects.changed else { return }
-        privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // First, and without the wait other changes are gathered up in: the setting is
         // already saved, and no widget is left showing what the lock now hides.
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
