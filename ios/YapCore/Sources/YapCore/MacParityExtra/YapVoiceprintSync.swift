@@ -106,12 +106,17 @@ public enum YapVoiceprintMerge {
             merged.sampleCount = max(newer.sampleCount, older.sampleCount)
             return merged
         }
-        let cosine = zip(newer.embedding, older.embedding).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
+        var cosine = 0.0
+        for (newValue, oldValue) in zip(newer.embedding, older.embedding) {
+            cosine += Double(newValue) * Double(oldValue)
+        }
         guard cosine >= sameVoiceCosine else { return merged }
-        let mixed = zip(newer.embedding, older.embedding).map { new, old in
-            Float(
-                (Double(new) * Double(newer.sampleCount) + Double(old) * Double(older.sampleCount))
-                    / Double(newer.sampleCount + older.sampleCount))
+        let newWeight = Double(newer.sampleCount)
+        let oldWeight = Double(older.sampleCount)
+        let totalWeight = Double(newer.sampleCount + older.sampleCount)
+        let mixed: [Float] = zip(newer.embedding, older.embedding).map { (newValue: Float, oldValue: Float) -> Float in
+            let weightedSum = Double(newValue) * newWeight + Double(oldValue) * oldWeight
+            return Float(weightedSum / totalWeight)
         }
         guard let unit = YapVoiceprintSyncRecord.unit(mixed) else { return merged }
         merged.embedding = unit
