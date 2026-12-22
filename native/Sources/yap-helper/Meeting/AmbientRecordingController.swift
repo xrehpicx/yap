@@ -1644,8 +1644,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     guard io.materialized, FileManager.default.fileExists(atPath: upd.plan.dir.path) else { continue }
                     let (doc, _, _) = persistMergedIO(upd.plan, io: io)
                     if !upd.spans.isEmpty {
-                        io.spool?.scrubSpans(upd.spans)
-                        if let spool = io.spool {
+                        if let spool = io.spool, spool.scrubSpans(upd.spans) {
                             if let wf = spool.waveformCache() { WaveformCache.save(wf, in: upd.plan.dir) }
                             _ = MeetingStorageTier.writeCompactAAC(
                                 streamingFromWAVChunksIn: spool.micDirectory,
@@ -1654,6 +1653,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                                 gain: io.gain
                             )
                         } else {
+                            // Also when a chunk still has the sound: `audio.m4a` is not made from it then,
+                            // but erased by itself.
                             AmbientEpisodeArchiver.scrubArchivedAudio(in: upd.plan.dir, spans: upd.spans)
                         }
                     }

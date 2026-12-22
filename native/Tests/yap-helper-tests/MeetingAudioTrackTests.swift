@@ -373,6 +373,94 @@ final class MeetingAudioTrackTests: XCTestCase {
         (x.reduce(0) { $0 + $1 * $1 } / Float(max(1, x.count))).squareRoot()
     }
 
+    // MARK: Erasing
+
+    private func peak(_ x: ArraySlice<Float>) -> Float { x.map(abs).max() ?? 0 }
+
+    func testErasingFailsWhenAChunkCannotBeRead() throws {
+        for locked in 0..<2 {
+            let session = try temporaryFolder()
+            let mic = session.appendingPathComponent("mic")
+            try write(noise(32_000, peak: 0.5), to: mic, lengths: [16_000])
+            let chunks = (0..<2).map { mic.appendingPathComponent(String(format: "%06d.wav", $0)) }
+            let before = try Data(contentsOf: chunks[locked])
+            XCTAssertEqual(chmod(chunks[locked].path, 0), 0)
+            func erase() -> Bool {
+                AmbientEpisodeArchiver.scrubArchivedAudio(in: session, spans: [(start: 0.5, end: 1.5)])
+            }
+
+            XCTAssertFalse(erase(), "chunk \(locked) still has its sound")
+            // The other one was erased all the same, and in the right place.
+            let other = try PCM16WAVFile.readFloats(from: chunks[1 - locked])
+            XCTAssertEqual(other.count, 16_000)
+            XCTAssertEqual(peak(locked == 1 ? other[8_000...] : other[..<8_000]), 0)
+            XCTAssertGreaterThan(peak(locked == 1 ? other[..<7_000] : other[9_000...]), 0.4)
+            XCTAssertEqual(chmod(chunks[locked].path, 0o600), 0)
+            XCTAssertEqual(try Data(contentsOf: chunks[locked]), before, "left as it was")
+
+            XCTAssertTrue(erase())
+            let all = try PCM16WAVFile.loadChunksDirectly(in: mic)
+            XCTAssertEqual(all.count, 32_000)
+            XCTAssertEqual(peak(all[8_000..<24_000]), 0)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: mic.path).count, 2, "no draft left")
+        }
+    }
+
+    func testErasingFailsForAnythingThatStaysAsItWas() throws {
+        let fm = FileManager.default
+        let spans = [(start: 0.5, end: 1.5)]
+        let sound = noise(32_000, peak: 0.5)
+
+        // Nothing in the way, and a chunk that cannot be read but has none of the audio in question.
+        for lastIsLocked in [false, true] {
+            let session = try temporaryFolder()
+            try write(sound, to: session.appendingPathComponent("mic"), lengths: [24_000])
+            XCTAssertTrue(MeetingStorageTier.writeCompactAAC(samples16k: sound, to: session.appendingPathComponent("audio.m4a")))
+            if lastIsLocked { XCTAssertEqual(chmod(session.appendingPathComponent("mic/000001.wav").path, 0), 0) }
+            XCTAssertTrue(AmbientEpisodeArchiver.scrubArchivedAudio(in: session, spans: spans))
+            let playback = try MeetingStorageTier.decodeAudioFileTo16kMono(at: session.appendingPathComponent("audio.m4a"))
+            XCTAssertLessThan(peak(playback[12_000..<20_000]), 0.01)
+        }
+
+        for kind in ["mic folder", "mic/000000.wav", "sys/000000.wav", "audio.m4a", "audio.wav", "mic.m4a", "sys.m4a",
+                     "a link", "a second name", "a folder that cannot be written"] {
+            let session = try temporaryFolder()
+            let mic = session.appendingPathComponent("mic"), sys = session.appendingPathComponent("sys")
+            try write(sound, to: mic, lengths: [])
+            try write(sound, to: sys, lengths: [])
+            for name in ["audio.m4a", "mic.m4a", "sys.m4a"] {
+                XCTAssertTrue(MeetingStorageTier.writeCompactAAC(samples16k: sound, to: session.appendingPathComponent(name)))
+            }
+            let chunk = mic.appendingPathComponent("000000.wav")
+            try fm.copyItem(at: chunk, to: session.appendingPathComponent("audio.wav"))
+            let elsewhere = session.appendingPathComponent("elsewhere")
+            var locked: URL?
+            switch kind {
+            case "a link":
+                try fm.moveItem(at: chunk, to: elsewhere)
+                try fm.createSymbolicLink(at: chunk, withDestinationURL: elsewhere)
+            case "a second name": XCTAssertEqual(link(chunk.path, elsewhere.path), 0)
+            case "mic folder": locked = mic
+            case "a folder that cannot be written": locked = mic
+            // Compressed ones are replaced whole, so they are damaged here.
+            case let name where name.hasSuffix(".m4a"): try Data("no sound".utf8).write(to: session.appendingPathComponent(name))
+            default: locked = session.appendingPathComponent(kind)
+            }
+            if let locked { XCTAssertEqual(chmod(locked.path, kind == "a folder that cannot be written" ? 0o500 : 0), 0) }
+            // A damaged `audio.m4a` is made anew from the chunks, unless there are none.
+            if kind == "audio.m4a" { try fm.removeItem(at: mic) }
+            XCTAssertFalse(AmbientEpisodeArchiver.scrubArchivedAudio(in: session, spans: spans), kind)
+            if let locked { XCTAssertEqual(chmod(locked.path, 0o700), 0) }
+
+            // What could be erased was, and never made anew from a chunk that still has the sound.
+            if kind != "audio.m4a" {
+                let playback = try MeetingStorageTier.decodeAudioFileTo16kMono(at: session.appendingPathComponent("audio.m4a"))
+                XCTAssertLessThan(peak(playback[12_000..<20_000]), 0.01, kind)
+                XCTAssertGreaterThan(peak(playback[..<6_000]), 0.1, kind)
+            }
+        }
+    }
+
     func testALongSessionIsNeverHeldInMemory() async throws {
         let session = try temporaryFolder().appendingPathComponent("session", isDirectory: true)
         let minutes = 60

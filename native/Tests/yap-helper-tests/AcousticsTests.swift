@@ -909,6 +909,58 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         }
     }
 
+    func testALockFileThatChangesWhileWaitingLetsNobodyIn() throws {
+        for change in ["none", "a byte in it", "a second name"] {
+            let place = try temporaryFolder()
+            let folder = try XCTUnwrap(PrivateFolder.open(place, creating: false))
+            let holder = heldLock(in: place)
+            defer { close(holder) }
+            // The clock is asked once for the end, and then each time the lock was not free.
+            var asked = 0
+            func clock() -> TimeInterval {
+                asked += 1
+                if asked == 2 {
+                    switch change {
+                    case "a byte in it": XCTAssertEqual(Darwin.write(holder, "x", 1), 1)
+                    case "a second name":
+                        XCTAssertEqual(
+                            link(place.appendingPathComponent(".lock").path, place.appendingPathComponent("other").path), 0)
+                    default: break
+                    }
+                    flock(holder, LOCK_UN)
+                }
+                return 0
+            }
+            var isIn = false
+            func enter() throws { try folder.withLock(waiting: 1, clock: clock) { isIn = true } }
+            if change == "none" {
+                try enter()
+            } else {
+                XCTAssertThrowsError(try enter(), change) { XCTAssertEqual($0 as? PrivateFolder.Problem, .notPlain, change) }
+            }
+            XCTAssertGreaterThanOrEqual(asked, 2, "it had to wait")
+            XCTAssertEqual(isIn, change == "none", change)
+            XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0, "nobody kept it")
+        }
+    }
+
+    /// Reading takes no lock, so the file may be replaced between opening it and looking at it.
+    func testReadingWhileItIsReplacedAlwaysGivesAWholeFile() throws {
+        let place = try temporaryFolder()
+        let folder = try XCTUnwrap(PrivateFolder.open(place, creating: false))
+        try folder.write(Data(repeating: 0, count: 64), to: "levels")
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            for i in 1...300 { _ = try? folder.write(Data(repeating: UInt8(i % 256), count: 64), to: "levels") }
+            done.signal()
+        }
+        while done.wait(timeout: .now()) == .timedOut {
+            let data = try XCTUnwrap(folder.read("levels", maxBytes: 64))
+            XCTAssertEqual(data.count, 64)
+            XCTAssertEqual(Set(data).count, 1)
+        }
+    }
+
     func testALockThatComesTooLateIsGivenBack() throws {
         let place = try temporaryFolder()
         let folder = try XCTUnwrap(PrivateFolder.open(place, creating: false))

@@ -163,16 +163,21 @@ final class PrivateFolder {
     /// What is in a file, nil when there is none.
     func read(_ name: String, maxBytes: Int) throws -> Data? {
         let name = try Self.checked(name)
-        // Non-blocking: a pipe in its place would be waited for.
-        guard let file = try Self.call(orNil: ENOENT, {
-            openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        }) else { return nil }
-        defer { close(file) }
-        guard try Self.plainInfo(file).st_size <= maxBytes else { throw Problem.tooLarge }
-        // It may have grown since.
-        let data = try FileHandle(fileDescriptor: file, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
-        guard data.count <= maxBytes else { throw Problem.tooLarge }
-        return data
+        for _ in 0..<10 {
+            // Non-blocking: a pipe in its place would be waited for.
+            guard let file = try Self.call(orNil: ENOENT, {
+                openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            }) else { return nil }
+            defer { close(file) }
+            // `write` gave the name to a new file in between: read that one.
+            guard let info = try Self.plainInfo(file) else { continue }
+            guard info.st_size <= maxBytes else { throw Problem.tooLarge }
+            // It may have grown since.
+            let data = try FileHandle(fileDescriptor: file, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
+            guard data.count <= maxBytes else { throw Problem.tooLarge }
+            return data
+        }
+        throw Problem.busy
     }
 
     /// Writes a file in one piece: the new one takes the old one's place when it is complete. Call under
@@ -208,13 +213,14 @@ final class PrivateFolder {
         }
     }
 
-    /// About an open file, which has to be a plain one of this user's that has no second name. It has
-    /// none at all when it was replaced after it was opened.
-    private static func plainInfo(_ file: Int32) throws -> stat {
+    /// About an open file, which has to be a plain one of this user's with exactly one name. Nil when it
+    /// has none any more, because it was replaced or deleted after it was opened.
+    private static func plainInfo(_ file: Int32) throws -> stat? {
         var info = stat()
         try call { fstat(file, &info) }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink <= 1
-        else { throw Problem.notPlain }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { throw Problem.notPlain }
+        guard info.st_nlink != 0 else { return nil }
+        guard info.st_nlink == 1 else { throw Problem.notPlain }
         return info
     }
 
@@ -238,7 +244,10 @@ final class PrivateFolder {
             let file = try openLock(name)
             var isLocked = false
             defer { if !isLocked { close(file) } }
-            let opened = try Self.plainInfo(file)
+            guard let opened = try Self.plainInfo(file) else {
+                guard clock() <= end else { throw Problem.busy }
+                continue
+            }
             // Nothing is ever written to it, so one that holds something is another kind of file.
             guard opened.st_size == 0 else { throw Problem.notPlain }
             while flock(file, LOCK_EX | LOCK_NB) != 0 {
@@ -253,7 +262,9 @@ final class PrivateFolder {
             let isThere = try Self.call(orNil: ENOENT) { fstatat(descriptor, name, &current, AT_SYMLINK_NOFOLLOW) } != nil
             guard clock() <= end else { throw Problem.busy }
             if isThere, current.st_dev == opened.st_dev, current.st_ino == opened.st_ino {
-                guard current.st_nlink == 1 else { throw Problem.notPlain }
+                // Whoever had the lock may have written to the file or given it a second name, so what
+                // was true before the wait is looked at again.
+                guard let now = try Self.plainInfo(file), now.st_size == 0 else { throw Problem.notPlain }
                 isLocked = true
                 return file
             }
