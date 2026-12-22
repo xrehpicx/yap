@@ -4,6 +4,10 @@ import Foundation
 enum YapLivingMemoryText {
     private static let posix = Locale(identifier: "en_US_POSIX")
 
+    /// One character can carry millions of accents, so text is limited in bytes as well. This
+    /// is plenty for every script, and makes 480 bytes of a 40 character label.
+    static let bytesPerCharacter = 12
+
     /// One trimmed line, cut at a word when it is longer than `limit`. `nil` when nothing
     /// is left of it.
     static func line(_ text: String?, limit: Int) -> String? {
@@ -13,7 +17,11 @@ enum YapLivingMemoryText {
             .joined(separator: " ")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
-        return flat.isEmpty ? nil : YapVisualOCRText.shortened(flat, limit: limit)
+        var short = YapVisualOCRText.shortened(flat, limit: limit)
+        // Whole characters, so an accent is never left without its letter.
+        while short.utf8.count > limit * bytesPerCharacter { short.removeLast() }
+        while short.last?.isWhitespace == true { short.removeLast() }
+        return short.isEmpty ? nil : short
     }
 
     /// What two spellings of the same words have in common: no case, no accents, single spaces.

@@ -237,6 +237,12 @@ final class YapLivingMemoryTests: XCTestCase {
             // Without a comma
             "+37.7 -122", "+37 -122", "-37 -122", "-37 122", "37 +122", "+37-122", "+37+122", "37.7 -122", "+37.7/-122", "+37.7 | -122",
             "(+37.7) (-122)", "+37.7), (-122",
+            // Without a comma, and the sign on the second number, the first, or both
+            "½ -½", "51½ -⅛", "37 −122", "-½ ½", "-51½ ⅛", "−37 122", "-½ -½", "−37 −122", "½ +½", "⅛ -51½", "122 -37", "37 -122", "37 –122",
+            "37 ‑122", "37 −122½", "37½ −122", "51 1/2 -1/8", "½ −½", "37 -.5", "37−122", "37 − 122", "− 37 − 122", "-37/122", "37/-122",
+            "37 / -122", "-37-122", "37--122", "37 (-122)", "(37) -122", "37 N -122", "٣٧ -١٢٢", "12 -14",
+            // A fraction or a side on either number
+            "51½ 122", "51 122½", "½ 122", "37 1/2 122", "N 37 122", "37 N 122", "37 122 W",
         ]
         for pair in pairs {
             for text in [pair, "Home (\(pair))", "Home \(pair)", "\(pair), Home", "Home [\(pair)] Valencia St"] {
@@ -248,10 +254,55 @@ final class YapLivingMemoryTests: XCTestCase {
         }
     }
 
+    func testLabelsAreBoundedInBytes() throws {
+        let accents = String(repeating: "\u{301}", count: 2_000_000)
+        let huge = [
+            "accent on a letter": "e" + accents, "after a name": "Valencia St" + accents, "before a name": accents + "Valencia St",
+            "accents alone": accents, "on a number": "742" + accents + " Valencia", "on a coordinate": "37" + accents + ".7, -122",
+            "in every word": String(repeating: "Vale\u{301}ncia ", count: 300_000), "digits": String(repeating: "7", count: 4_000_000),
+        ]
+        for (name, raw) in huge {
+            XCTAssertGreaterThan(raw.utf8.count, 3_000_000, name)
+            let json = try JSONEncoder().encode(["label": raw])
+            let read = try JSONDecoder().decode([String: String].self, from: json)["label"] ?? ""
+            for text in [raw, read] {
+                let visit = YapPlaceVisit(label: text, enteredAt: at(8), isKnownPlace: true)
+                XCTAssertEqual(visit.label.utf8.count, 0, name)
+                XCTAssertTrue(chapters([(text, at(8), true)]).isEmpty, name)
+            }
+            XCTAssertLessThan(milliseconds { _ = YapPlaceVisit(label: raw, enteredAt: at(8), isKnownPlace: true) }, 50, name)
+        }
+
+        // Around both limits: a few whole characters are kept, and reading them back changes nothing.
+        for marks in [0, 1, 5, 6, 7, 12, 13, 30, 100, 238, 239, 240, 241, 509, 510, 511, 512] {
+            for letters in [1, 2, 4, 10, 39, 40, 41, 200] {
+                for space in ["", " "] {
+                    let raw = String(repeating: "e" + String(repeating: "\u{301}", count: marks) + space, count: letters)
+                    guard let label = YapNeighborhoodChapterEngine.coarseLabel(raw) else {
+                        // Too long to begin with, or one letter that is over the limit by itself.
+                        XCTAssertTrue(raw.utf8.count > 1_024 || 1 + 2 * marks > 480, "\(marks) \(letters)")
+                        continue
+                    }
+                    XCTAssertLessThanOrEqual(raw.utf8.count, 1_024)
+                    XCTAssertLessThanOrEqual(label.utf8.count, 480)
+                    XCTAssertLessThanOrEqual(label.count, 40)
+                    XCTAssertTrue(YapNeighborhoodChapterEngine.coarseLabel(label)?.utf8.elementsEqual(label.utf8) == true, "\(marks) \(letters)")
+                }
+            }
+        }
+        XCTAssertEqual(YapNeighborhoodChapterEngine.coarseLabel("Cafe\u{301} Trieste"), "Cafe\u{301} Trieste")
+
+        // The same goes for the titles of the other cards.
+        let item = YapDossierSavedItem(kind: .link, title: "Offsite plan e" + accents, mentionedAt: at(9), people: ["Ravi"])
+        XCTAssertEqual(dossier("Ravi", items: [item])?.recentMentions.map(\.title), ["Offsite plan"])
+    }
+
     func testAddressesThatLookLikePairsKeepTheirStreet() {
         let labels = [
             "Floor 3, 45 W Elm St": "Floor", "45 W 42 St": "W 42 St", "12, 14 Elm": "Elm", "12-14, Elm St": "Elm St",
-            "12 -14 Elm": "Elm", "Home - 12/14 Elm": "Home - Elm", "9½-11½ Elm": "Elm", "9½ - 11 Elm": "Elm", "9½/11 Elm": "Elm",
+            "2-4 Elm": "Elm", "12 - 14 Elm": "Elm", "Valencia-12-14": "Valencia", "45 W 42 Street": "W 42 Street", "9½ 42 St": "42 St",
+            "742 -744 Valencia": "Valencia", "742 −744 Valencia": "Valencia", "Home (742−744)": "Home",
+            "Home - 12/14 Elm": "Home - Elm", "9½-11½ Elm": "Elm", "9½ - 11 Elm": "Elm", "9½/11 Elm": "Elm",
             "9½, Elm St": "Elm St", "742⅓ Valencia": "Valencia", "7⅔-9⅞ Elm": "Elm", "Joe's 12, 14 Elm": "Joe's",
             "742½, 744 Valencia": "Valencia", "Home (742, Valencia)": "Home", "I-80, 12 Elm": "I-80",
         ]

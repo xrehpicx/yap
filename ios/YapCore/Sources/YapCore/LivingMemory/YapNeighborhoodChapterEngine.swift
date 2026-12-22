@@ -48,6 +48,9 @@ public enum YapNeighborhoodChapterEngine {
     /// A morning stop somewhere unnamed that is no longer than this is called "Coffee".
     static let coffeeStopSeconds = 2.0 * 3600
     static let labelLimit = 40
+    /// Longer than any name of a place. Refused rather than cut, which could leave half of a
+    /// coordinate.
+    static let rawLabelByteLimit = 1_024
 
     /// The chapters of `visits`, oldest first. None at all unless the user turned them on,
     /// and none while Privacy Lock is on.
@@ -119,8 +122,10 @@ public enum YapNeighborhoodChapterEngine {
     /// typed in, and nothing tells it from "99 Ranch", so that loses its number as well.
     ///
     /// Repeated until nothing changes, so a stored label is never coarsened further when it
-    /// is read back. Every pass that changes a label takes something out of it.
+    /// is read back. Every pass that changes a label takes something out of it, or makes a
+    /// dash plain.
     static func coarseLabel(_ raw: String) -> String? {
+        guard raw.utf8.count <= rawLabelByteLimit else { return nil }
         var label = raw
         while let coarser = coarsenedOnce(label) {
             if coarser == label { return label }
@@ -142,6 +147,8 @@ public enum YapNeighborhoodChapterEngine {
 
     private static func withoutHouseNumbers(_ text: String) -> String {
         text
+            // The less common hyphens, and the minus sign, join a range like any other.
+            .replacingOccurrences(of: #"[\u2010-\u2012\u2015\u2212\uFE63\uFF0D]"#, with: "-", options: .regularExpression)
             .replacingOccurrences(of: houseNumber, with: " ", options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: #"\(\s*\)"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\(\s+"#, with: "(", options: .regularExpression)
@@ -249,8 +256,8 @@ public enum YapNeighborhoodChapterEngine {
     /// side again.
     private static let axis = try? NSRegularExpression(pattern:
         #"(?<![\p{L}\p{N}])(?:(?<!['’])([nsewo])\s?)?"#
-            // The dash of "12 -14" makes a range, not a negative number.
-            + #"((?<!\p{N}\s)[+\u2010-\u2015\u2212-]\s?)?"#
+            // A dash after another number is left to `hasSignedPair`: it can make a range.
+            + #"((?<!\p{N})(?<!\p{N}\s)[+\p{Pd}\u2212]\s?)?"#
             + #"(?:(\d*)([.]\d+)|(\d+)(\s?\#(fraction)|\s\d[/\u2044]\d)?|(\#(fraction)))"#
             // The "W" of "Floor 3, 45 W 25th St" belongs to the street.
             + #"(?:\s?([nsewo])(?!\s?[\p{L}\p{N}]))?(?![\p{L}\p{N}])"#
@@ -258,7 +265,7 @@ public enum YapNeighborhoodChapterEngine {
 
     /// Whether `text`, already folded, has two numbers side by side that could be a latitude
     /// and a longitude, in either order, and that are not written like house numbers:
-    /// "+37.7, -122", "-37½, +122½" or "37, 122 W".
+    /// "+37.7, -122", "-37½, +122½", "37 -122" or "37, 122 W".
     private static func hasSignedPair(_ text: String) -> Bool {
         // Without the pattern nothing can be ruled out.
         guard let axis else { return true }
@@ -283,17 +290,23 @@ public enum YapNeighborhoodChapterEngine {
 
             let pair = [first, second]
             let signs = pair.map { group($0, 2) }
-            let areFractions = pair.map { !(group($0, 6) + group($0, 7)).isEmpty }
-            // No house has a plus or a decimal point.
-            if gap.contains("+") || signs.contains(where: { $0.contains("+") }) { return true }
+            let hasFraction = pair.contains { !(group($0, 6) + group($0, 7)).isEmpty }
+            let hasSide = pair.contains { !(group($0, 1) + group($0, 8)).isEmpty }
+            // No house has a plus, a minus sign or a decimal point.
+            if (signs + [gap]).contains(where: { $0.contains("+") || $0.contains("\u{2212}") }) { return true }
             if pair.contains(where: { !group($0, 4).isEmpty }) { return true }
             if gap.contains(where: { ",;|،、".contains($0) }) {
-                if signs.contains(where: { !$0.isEmpty }) || areFractions.contains(true) { return true }
-                if pair.contains(where: { !(group($0, 1) + group($0, 8)).isEmpty }) { return true }
-            } else if gap.first?.isWhitespace == true, gap.last?.isWhitespace == false || gap.count == 1 {
-                // "-37 -122" and "37½ 122½", but not the "12 - 14" of a range.
-                if !signs[0].isEmpty, signs[0].last?.isWhitespace == false { return true }
-                if areFractions == [true, true], gap.count == 1 { return true }
+                if signs.contains(where: { !$0.isEmpty }) || hasFraction || hasSide { return true }
+                continue
+            }
+            // A dash up against either number is its sign: "-37 122", "37 -122", "37/-122".
+            // The dash of "12-14" or "12 - 14" belongs to both, and makes a range.
+            if signs.contains(where: { $0.last?.isWhitespace == false }) { return true }
+            if gap.range(of: #"\s\p{Pd}$"#, options: .regularExpression) != nil { return true }
+            // "37½ 122" and "37 N 122", but not "45 W 42 St".
+            if gap.count == 1, gap.first?.isWhitespace == true, hasFraction || hasSide {
+                let rest = whole.substring(from: second.range.location + second.range.length)
+                if rest.range(of: #"^\s(?:st|street|ave|avenue)\b"#, options: .regularExpression) == nil { return true }
             }
         }
         return false
