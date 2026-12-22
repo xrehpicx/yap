@@ -4999,7 +4999,10 @@ struct HomeNotetakerView: View {
 
     /// A moment's `[14:22]` was clicked: play from there, show the transcript and highlight the turn.
     private func handleMomentJump(_ jump: MeetingMomentJump?) {
-        guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId else { return }
+        guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId,
+              // Not one from before a meeting was picked up from another device.
+              jump.epoch == PlaybackHandoff.epoch
+        else { return }
         if !sideBySideNotesActive { detailPane = .transcript }
         if audioPlayer.isAvailable {
             if !jump.autoplay { store.pendingMeetingJump = nil }

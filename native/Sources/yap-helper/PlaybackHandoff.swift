@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // Same Place: a meeting open on the iPhone is picked up here, at the same second, with Apple's
 // Handoff. The iPhone's half is `ios/YapCore/Sources/YapCore/YapPlaybackHandoff.swift`. The two are
@@ -63,6 +64,16 @@ struct PlaybackHandoff: Equatable, Sendable {
         return number.doubleValue
     }
 
+    // MARK: What was asked for before it
+
+    private static let handoffs = OSAllocatedUnfairLock(initialState: 0)
+
+    /// Counts the handoffs opened on this Mac. Whatever will play later keeps the count from when
+    /// it was asked for, and plays only while that still holds: Touch ID can take a minute.
+    static var epoch: Int { handoffs.withLock { $0 } }
+
+    fileprivate static func beginEpoch() { handoffs.withLock { $0 &+= 1 } }
+
     // MARK: Where it leads on this Mac
 
     /// What opens on this Mac for a place that was handed over.
@@ -125,6 +136,7 @@ extension AppStore {
     /// pauses, in every case, and nothing that was still to be played is.
     @MainActor
     func openHandoff(_ destination: PlaybackHandoff.Destination) {
+        PlaybackHandoff.beginEpoch()
         pendingMeetingJump = nil
         pendingAmbientJump = nil
         DictationAudioPlayer.shared.stop()

@@ -253,6 +253,7 @@ final class AmbientClipPlayer: ObservableObject {
     private var clipIdForPlayer: String?
     private var timer: Timer?
     private var stopAt: Double = 0
+    private var ticket = 0
     private var handoffObservation: AnyCancellable?
 
     init() {
@@ -295,6 +296,15 @@ final class AmbientClipPlayer: ObservableObject {
         startPlayback(sample, start: sample.audioStart, end: sample.audioEnd)
     }
 
+    /// Taken before a clip's audio is read, and shown again before it plays. Whatever stops the
+    /// player in between, or asks it for another clip, voids it: a handoff, or a closed popover.
+    func takeTicket() -> Int {
+        ticket &+= 1
+        return ticket
+    }
+
+    func honours(_ ticket: Int) -> Bool { ticket == self.ticket }
+
     /// Plays a pre-sliced single-clip audio buffer (e.g. extracted read-only from a live spool)
     /// from `0` to the end of the buffer.
     func toggleClip(_ sample: AmbientVoiceSample, wavData: Data) {
@@ -330,6 +340,12 @@ final class AmbientClipPlayer: ObservableObject {
     }
 
     func stop() {
+        ticket &+= 1
+        halt()
+    }
+
+    /// The clip is over. One that is still being read plays after it.
+    private func halt() {
         timer?.invalidate()
         timer = nil
         player?.pause()
@@ -346,8 +362,8 @@ final class AmbientClipPlayer: ObservableObject {
     }
 
     private func tick() {
-        guard let player else { return stop() }
-        if !player.isPlaying || player.currentTime >= stopAt { stop() }
+        guard let player else { return halt() }
+        if !player.isPlaying || player.currentTime >= stopAt { halt() }
     }
 
     deinit { timer?.invalidate() }

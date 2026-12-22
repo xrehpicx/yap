@@ -340,6 +340,15 @@ final class PlaybackHandoffTests: XCTestCase {
     private func openReader(
         player: MeetingAudioPlayer, directory: URL, autoplay: Bool, at seconds: Double
     ) throws -> NSWindow {
+        try openReader(
+            player: player, directory: directory,
+            focus: AmbientConversationFocus(sessionId: "amb", timestampSeconds: seconds, autoplay: autoplay))
+    }
+
+    @MainActor
+    private func openReader(
+        player: MeetingAudioPlayer, directory: URL, focus: AmbientConversationFocus
+    ) throws -> NSWindow {
         var session = record("amb")
         session.directoryPath = directory.path
         session.isAmbient = true
@@ -357,8 +366,7 @@ final class PlaybackHandoffTests: XCTestCase {
             moment: try XCTUnwrap(AmbientTimelineStore.moments(from: [session]).first), doc: doc, isMissing: false,
             revision: 1, quotes: [], cues: [], allCues: [], profiles: [], store: store, player: player,
             playhead: player.clock,
-            focus: AmbientConversationFocus(sessionId: "amb", timestampSeconds: seconds, autoplay: autoplay),
-            previewPlayback: nil, unlockedSession: nil, onBack: {}, onForget: {})
+            focus: focus, previewPlayback: nil, unlockedSession: nil, onBack: {}, onForget: {})
         let window = NSWindow(
             contentRect: NSRect(x: -4000, y: -4000, width: 760, height: 560), styleMask: [.borderless],
             backing: .buffered, defer: false)
@@ -394,5 +402,189 @@ final class PlaybackHandoffTests: XCTestCase {
         defer { player.stop() }
         try XCTSkipUnless(started, "no audio output on this Mac")
         XCTAssertEqual(player.currentTime, 8, accuracy: 3)
+    }
+
+    // MARK: Asked for before the handoff, ready after it
+
+    private func ambientDocument(_ id: String) -> MeetingTranscriptDocument {
+        var doc = MeetingTranscriptDocument(
+            id: id, title: "t", createdAt: "2026-12-09T12:00:00Z", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S1", displayName: "Ana")],
+            segments: [
+                MeetingSegment(id: "s1", speakerId: "S1", start: 1, end: 6, text: "The first thing Ana said here"),
+                MeetingSegment(id: "s2", speakerId: "S1", start: 8, end: 20, text: "The second thing Ana said here"),
+            ], soundEvents: [], isAmbient: true)
+        doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        return doc
+    }
+
+    @MainActor
+    private func show(_ view: some View, width: CGFloat, height: CGFloat) -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: width, height: height), styleMask: [.borderless],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: view.frame(width: width, height: height, alignment: .topLeading))
+        window.orderBack(nil)
+        return window
+    }
+
+    @MainActor
+    private func click(_ window: NSWindow, x: CGFloat, fromTop y: CGFloat) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: x, y: window.frame.height - y), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+            else { return XCTFail("no event") }
+            window.sendEvent(event)
+        }
+    }
+
+    /// "Hear this voice" in a moment that is still being recorded: the clip is cut from the spool
+    /// off the main thread. The handoff arrives before it is ready.
+    @MainActor
+    func testAVoiceClipStillBeingCutDoesNotPlayAfterAHandoff() throws {
+        let directory = root.appendingPathComponent("live", isDirectory: true)
+        let mic = directory.appendingPathComponent("mic", isDirectory: true)
+        try FileManager.default.createDirectory(at: mic, withIntermediateDirectories: true)
+        try AmbientVoiceSamples.encodePCM16WAV(samples: [Float](repeating: 0, count: 16_000 * 30), sampleRate: 16_000)
+            .write(to: mic.appendingPathComponent("chunk_0000.wav"))
+        // Being recorded: no playback file is made from the spool.
+        let lock = MeetingStore.acquireSessionLock(in: directory)
+        XCTAssertGreaterThanOrEqual(lock, 0)
+        defer { MeetingStore.releaseSessionLock(fd: lock, in: directory) }
+
+        var started = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: .yapVoiceSampleWillPlay, object: nil, queue: nil) { _ in started += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        func popover() -> NSWindow {
+            let window = show(
+                AmbientSpeakerRenamePopover(
+                    speaker: AmbientSpeakerInfo(
+                        id: "S1", name: "Speaker 1", isUnnamed: true, isYou: false, seconds: 17, index: 0,
+                        hasEmbedding: false),
+                    directory: directory, profiles: [], voiceprintOverride: false, onCommit: { _, _, _ in },
+                    onCancel: {}, unlockedDoc: ambientDocument("live")),
+                width: 294, height: 420)
+            _ = wait(1.5) { false }
+            return window
+        }
+
+        // Where the first clip's row is: the first place down the popover that plays one.
+        let first = popover()
+        var row: CGFloat?
+        for y in stride(from: CGFloat(30), to: 130, by: 8) where row == nil {
+            click(first, x: 120, fromTop: y)
+            if wait(1, until: { started > 0 }) { row = y }
+        }
+        first.close()
+        let y = try XCTUnwrap(row, "no clip played without a handoff")
+
+        // Cutting it ends on the main thread, which this test holds until the handoff is over.
+        let second = popover()
+        started = 0
+        click(second, x: 120, fromTop: y)
+        store().openHandoff(.unavailable)
+        XCTAssertFalse(wait(2) { started > 0 }, "the clip played over the handoff")
+
+        // Asked for again, it plays.
+        click(second, x: 120, fromTop: y)
+        XCTAssertTrue(wait { started > 0 })
+        second.close()
+    }
+
+    /// The ticket behind it: only the clip asked for last plays, and only while its popover is open.
+    @MainActor
+    func testAClipTicketIsVoidOnceThePlayerIsStopped() {
+        let clips = AmbientClipPlayer()
+        let ticket = clips.takeTicket()
+        XCTAssertTrue(clips.honours(ticket))
+        store().openHandoff(.unavailable)
+        XCTAssertFalse(clips.honours(ticket))
+
+        let closed = clips.takeTicket()
+        clips.reset()
+        XCTAssertFalse(clips.honours(closed))
+
+        let earlier = clips.takeTicket(), later = clips.takeTicket()
+        XCTAssertFalse(clips.honours(earlier))
+        XCTAssertTrue(clips.honours(later))
+    }
+
+    /// Opens a sealed moment to play from 13.5 s, and holds its Touch ID prompt open for `during`.
+    @MainActor
+    private func unlockSealedMoment(during: (AppStore) -> Void) throws -> (AmbientPlayback, NSWindow) {
+        let id = "sealed-\(UUID().uuidString)"
+        let directory = try silentMeeting(id)
+        let doc = ambientDocument(id)
+        let asked = DispatchSemaphore(value: 0), answered = DispatchSemaphore(value: 0)
+        let backend = SoftwareVaultBackend(onAuthorize: { _, _ in
+            asked.signal()
+            answered.wait()
+        })
+        try AmbientVault.sealSession(in: directory, doc: doc, backend: backend)
+        var session = record(id)
+        session.directoryPath = directory.path
+        session.isAmbient = true
+        session.isEncrypted = true
+        session.durationSeconds = 30
+
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.setPreviewAmbient(sessions: [session], cues: [], loops: [], snapshot: .init())
+        store.openAmbientMoment(id: id, at: 13.5, focused: true)
+        let playback = AmbientPlayback()
+        let window = show(
+            AmbientTimelineView(store: store, playback: playback, vaultBackend: backend), width: 760, height: 560)
+        var prompted = false
+        XCTAssertTrue(wait {
+            prompted = prompted || asked.wait(timeout: .now()) == .success
+            return prompted
+        }, "never asked to unlock")
+        during(store)
+        answered.signal()
+        return (playback, window)
+    }
+
+    @MainActor
+    func testAMomentUnlockedAfterAHandoffDoesNotPlay() throws {
+        // Without a handoff it opens and plays, so what follows is not silent for another reason.
+        let (heard, first) = try unlockSealedMoment { _ in }
+        let played = wait { heard.player.isPlaying }
+        let loaded = heard.player.isAvailable
+        first.close()
+        heard.player.stop()
+        XCTAssertTrue(loaded, "the unlocked moment never loaded its audio")
+        try XCTSkipUnless(played, "no audio output on this Mac")
+
+        for destination in [.unavailable, .lockedAmbient] as [PlaybackHandoff.Destination] {
+            let (playback, window) = try unlockSealedMoment { $0.openHandoff(destination) }
+            XCTAssertFalse(wait(3) { playback.player.isPlaying }, "\(destination)")
+            XCTAssertNil(playback.player.sessionId, "it stays locked, and nothing of it is loaded")
+            window.close()
+            playback.player.stop()
+        }
+    }
+
+    /// A reader that opens only after the handoff was never there to hear of it.
+    @MainActor
+    func testAReaderAskedForBeforeAHandoffOpensPaused() throws {
+        let directory = try silentMeeting("amb")
+        let player = MeetingAudioPlayer()
+        let focus = AmbientConversationFocus(sessionId: "amb", timestampSeconds: 13.5)
+        XCTAssertTrue(focus.plays)
+        store().openHandoff(.unavailable)
+        XCTAssertFalse(focus.plays)
+        let window = try openReader(player: player, directory: directory, focus: focus)
+        var played = false
+        XCTAssertTrue(wait {
+            played = played || player.isPlaying
+            return player.isAvailable && abs(player.currentTime - 13.5) < 0.001
+        }, "at \(player.currentTime)")
+        _ = wait(0.3) { played = played || player.isPlaying; return false }
+        XCTAssertFalse(played)
+        window.close()
+        XCTAssertTrue(AmbientConversationFocus(sessionId: "amb", timestampSeconds: 1).plays, "asked for since")
     }
 }

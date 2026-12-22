@@ -11,6 +11,10 @@ struct AmbientConversationFocus: Equatable {
     /// Whether it plays from that time. When not, the playhead goes there and waits.
     var autoplay = true
     var nonce = UUID()
+    var epoch = PlaybackHandoff.epoch
+
+    /// Not once a meeting was picked up from another device since: it opens paused after all.
+    var plays: Bool { autoplay && epoch == PlaybackHandoff.epoch }
 }
 
 /// One ambient moment read on its own, inside the Ambient tab: a calm editorial page instead of
@@ -55,9 +59,6 @@ struct AmbientConversationView: View {
     /// The conversation being read; nil reads the whole episode.
     @State private var chapterIndex: Int?
     @State private var appliedFocus: UUID?
-    /// A focus that was still to play when a meeting was picked up from another device: it opens
-    /// paused after all.
-    @State private var hushedFocus: UUID?
     @State private var highlightedId: String?
     @State private var query = ""
     @FocusState private var searchFocused: Bool
@@ -399,10 +400,7 @@ struct AmbientConversationView: View {
         .onChange(of: player.isLoading) { _, isLoading in
             if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .yapHandoffWillOpen)) { _ in
-            pendingAutoplay = false
-            hushedFocus = focus.nonce
-        }
+        .onReceive(NotificationCenter.default.publisher(for: .yapHandoffWillOpen)) { _ in pendingAutoplay = false }
         .onChange(of: self.playhead.currentTime) { _, _ in stopAtScopeEnd() }
     }
 
@@ -1040,7 +1038,7 @@ struct AmbientConversationView: View {
         }
         // Previews never touch audio on disk.
         guard store.ambientPreview == nil else { return }
-        let autoplay = focus.autoplay && hushedFocus != focus.nonce
+        let autoplay = focus.plays
         let start = max(
             autoplay ? derived.focusSegment?.start ?? t : t, derived.clock.base + derived.clock.audioOffset)
         // Waiting in the quiet between two conversations, Play has to go on from there.
