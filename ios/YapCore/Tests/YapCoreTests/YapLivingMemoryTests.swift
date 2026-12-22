@@ -209,7 +209,7 @@ final class YapLivingMemoryTests: XCTestCase {
             "37 45 35, 122 24 53", "37 45 35", "-37 45 35, +122 24 53", "37 45 35 N", "W 122 24 53",
             // Degrees and minutes, or degrees alone
             "37 45 N, 122 24 W", "N 37 45 W 122 24", "37 45.58 N", "37 45 N", "37 45, 122 24", "37.7 N, 122.4 W",
-            "37 N 122 W", "Lat 37 Long 122", "37 45 N, 122 24 O",
+            "37 N 122 W", "37 45 1/2 N, 122 24 1/2 W", "N 37 1/2, W 122 1/2", "37 45 35 1/2", "Lat 37 Long 122", "37 45 N, 122 24 O",
             // Among words
             "Home 37 45 35 N, 122 24 53 W", "Home (37 45 35 N, 122 24 53 W)", "37 45 35 N, 122 24 53 W Home",
         ]
@@ -231,6 +231,13 @@ final class YapLivingMemoryTests: XCTestCase {
             "Hauptstraße12": "Hauptstraße", "12-14 N Main St": "N Main St", "450 W 42nd St": "W 42nd St",
             "742Thornton": "Thornton", "741Stevenson": "Stevenson", "742AB Valencia": "AB Valencia", "742A1 Valencia": "Valencia",
             "742": "", "742B": "", "#742": "",
+            // Ranges, with a letter on either end or both.
+            "742A-744B Valencia": "Valencia", "100-104B Market": "Market", "12/14A Elm": "Elm", "742A-744 Valencia": "Valencia",
+            "742A – 744B Valencia St": "Valencia St", "742A—744B Valencia": "Valencia", "742-A/744-B Valencia": "Valencia",
+            "2A-4B-6C Elm": "Elm", "742A-744B": "", "Valencia 742A-744B": "Valencia", "Home (742A-744B Valencia)": "Home (Valencia)",
+            "No. 742A-744B Valencia": "Valencia", "#742A-#744B Valencia": "Valencia", "742A-744B-Valencia": "Valencia",
+            "742 1/2-744B Valencia": "Valencia", "742A-744B, Valencia St": "Valencia St", "742--Valencia": "Valencia",
+            "740-24th St": "24th St", "740A-742B 24th St": "24th St",
             // Numbers that are the name.
             "24th St": "24th St", "742 24th St": "24th St", "Pier 39": "Pier 39", "Highway 101": "Highway 101", "I-80": "I-80",
             "1st Ave": "1st Ave", "22nd St": "22nd St", "3rd St": "3rd St",
@@ -241,11 +248,45 @@ final class YapLivingMemoryTests: XCTestCase {
             for known in [true, false] {
                 let visit = YapPlaceVisit(label: raw, enteredAt: at(8), isKnownPlace: known)
                 XCTAssertEqual(visit.label, expected, "\(raw), known: \(known)")
-                // Reading it back changes nothing more.
+                // Doing it again, or reading it back, changes nothing more.
+                XCTAssertEqual(YapNeighborhoodChapterEngine.coarseLabel(raw) ?? "", expected, raw)
+                XCTAssertEqual(YapNeighborhoodChapterEngine.coarseLabel(expected) ?? "", expected, raw)
                 XCTAssertEqual(try JSONDecoder().decode(YapPlaceVisit.self, from: JSONEncoder().encode(visit)), visit)
             }
         }
         XCTAssertEqual(chapters([("742 Valencia", at(8), true)]).map(\.title), ["Morning at Valencia"])
+    }
+
+    func testEveryShapeOfHouseRangeIsStrippedInOneGo() {
+        let numbers = ["7", "742", "742A", "742b", "742-A", "742A1", "742 1/2", "742½"]
+        for first in numbers {
+            for separator in ["-", "–", "—", "/", " - ", " / "] {
+                for second in numbers {
+                    let range = first + separator + second
+                    for (raw, expected) in [
+                        ("\(range) Valencia", "Valencia"), ("Valencia \(range)", "Valencia"), ("Home (\(range) Elm St)", "Home (Elm St)"),
+                    ] {
+                        let once = YapNeighborhoodChapterEngine.coarseLabel(raw)
+                        XCTAssertEqual(once, expected, raw)
+                        XCTAssertEqual(once.flatMap(YapNeighborhoodChapterEngine.coarseLabel), once, raw)
+                    }
+                }
+            }
+        }
+    }
+
+    func testCoarseningTwiceIsTheSameAsOnce() {
+        // Pieces put together every which way, sensible or not.
+        let pieces = ["742", "742A", "-", "/", "24th", "No.", "(", ",", "Pier", "1/2"]
+        for a in pieces { for b in pieces { for c in pieces { for glue in ["", " "] {
+            let raw = [a, b, c, "Elm"].joined(separator: glue)
+            guard let once = YapNeighborhoodChapterEngine.coarseLabel(raw) else { continue }
+            XCTAssertEqual(YapNeighborhoodChapterEngine.coarseLabel(once), once, raw)
+        } } } }
+        let long = String(repeating: "Valencia 742A-744B ", count: 40)
+        let once = YapNeighborhoodChapterEngine.coarseLabel(long)
+        XCTAssertNotNil(once)
+        XCTAssertEqual(once.flatMap(YapNeighborhoodChapterEngine.coarseLabel), once)
     }
 
     // MARK: - Dossier

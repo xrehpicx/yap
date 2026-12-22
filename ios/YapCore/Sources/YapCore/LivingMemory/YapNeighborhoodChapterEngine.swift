@@ -117,7 +117,19 @@ public enum YapNeighborhoodChapterEngine {
     ///
     /// Places the user named get no exception. "742 Valencia" is just as exact when it was
     /// typed in, and nothing tells it from "99 Ranch", so that loses its number as well.
+    ///
+    /// Repeated until nothing changes, so a stored label is never coarsened further when it
+    /// is read back. Every pass that changes a label takes something out of it.
     static func coarseLabel(_ raw: String) -> String? {
+        var label = raw
+        while let coarser = coarsenedOnce(label) {
+            if coarser == label { return label }
+            label = coarser
+        }
+        return nil
+    }
+
+    private static func coarsenedOnce(_ raw: String) -> String? {
         guard let label = YapLivingMemoryText.line(raw, limit: 200) else { return nil }
         guard !isExactPosition(YapLivingMemoryText.key(label)) else { return nil }
         // The first part that is a name: "12, Rue Oberkampf" starts with one that is not.
@@ -137,16 +149,22 @@ public enum YapNeighborhoodChapterEngine {
             .trimmingCharacters(in: CharacterSet(charactersIn: " .-–—:;|/#_"))
     }
 
-    /// "742", "12-14", "221B", "#5", "No. 7" or "9 1/2", wherever it stands in the label.
+    /// "742", "221B", "742-A" or "9 1/2".
+    private static let oneHouse = #"\d+(?:\s\d/\d|\s?[½¼¾])?(?:-?\p{L}\d*(?!\p{L}))?"#
+
+    /// One house or a range of them, "12-14" or "742A-744B", also as "#5" or "No. 7",
+    /// wherever it stands in the label.
     /// Not the "24th" of 24th St, the "24" of 24 St or of 24 Hour Fitness, Pier 39 or I-80.
     private static let houseNumber =
         // Not in the middle of a word or a number, but "Hauptstraße12" is a number too.
         #"(?:(?<![\p{L}\p{N}])|(?<=\p{L}{5})(?=\d))"#
             + #"(?<!\b(?:pier|highway|hwy|route|terminal|sector|district|zone|phase|block)\s#?|\b(?:i|us)[\s-])"#
             + #"(?!24[\s-]?(?:hours?|hrs?)\b)(?!7[\s-]?eleven\b)(?!\d+\s(?:st|street|ave|avenue)\.?$)"#
-            + #"(?:(?:no|nr)\.?\s?|№\s?)?#?\d+(?:\s*[-–/]\s*\d+)*(?:\s\d/\d|\s?[½¼¾])?(?:-?\p{L}\d*(?!\p{L}))?"#
+            + #"(?:(?:no|nr)\.?\s?|№\s?)?#?\#(oneHouse)(?:\s*[-–—/]\s*\#(oneHouse))*"#
             // "742-Valencia" and "742Valencia" as well.
-            + #"(?:-?(?![\p{L}\p{N}-])|(?!(?:(?<=1)st|(?<=2)nd|(?<=3)rd|th)\b)-?(?=\p{L}{2}))"#
+            + #"(?:[-–—]*(?![\p{L}\p{N}–—-])|(?!(?:(?<=1)st|(?<=2)nd|(?<=3)rd|th)\b)[-–—]*(?=\p{L}{2})"#
+            // The "740" of "740-24th St", and any other number that stands alone.
+            + #"|\s*[-–—/]\s*(?=\d)|(?![\p{L}\p{N}]))"#
 
     // MARK: - Coordinates
 
@@ -179,9 +197,10 @@ public enum YapNeighborhoodChapterEngine {
         if exactPatterns.contains(where: { text.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil }) {
             return true
         }
-        // The half of "9 1/2 Main St" is not minutes and seconds.
+        // The half of "9 1/2 Main St", "9 1/2-11 Main St" or "Main St 9 1/2" is not minutes
+        // and seconds.
         let plain = text.replacingOccurrences(
-            of: #"(?<=\d)\s[13]/[2348](?=\s\p{L}{2})"#, with: "", options: .regularExpression
+            of: #"(?<=\d)\s[13]/[2348](?=\s\p{L}{2}|\s*[-–—/]\s*\d|\s*\)|\s*$)"#, with: "", options: .regularExpression
         )
 
         var numbers = 0, decimals = 0, hasLatitude = false, hasLongitude = false, isPacked = false
