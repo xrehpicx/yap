@@ -1167,6 +1167,32 @@ final class YapPY2Tests: XCTestCase {
         XCTAssertEqual(YapReceiptLineReader.amount("¥300A", exponent: 0), 300)
     }
 
+    func testTaxLettersAreReadInAnyCase() throws {
+        // Astra's repro, and the same line in every way the letter can be written.
+        for flag in ["a", " a", "A", " A", "tx", " tx", "Tx", " Tx", "nt", " nt", "NT", " NT", "g", "h", "ft", " ft", "€a"] {
+            let sign = flag.hasPrefix("€") ? "" : "$"
+            let receipt = try XCTUnwrap(read(["Tea \(sign)3.00\(flag)", "Total \(sign)3.00\(flag)"]), flag)
+            XCTAssertEqual(receipt.items.map(\.name), ["Tea"], flag)
+            XCTAssertEqual(receipt.items.map(\.amountMinor), [300], flag)
+            XCTAssertEqual(receipt.totalMinor, 300, flag)
+            XCTAssertEqual(receipt.currencyCode, sign.isEmpty ? "EUR" : "USD", flag)
+        }
+        XCTAssertEqual(read(["Tea 3.00a", "Total 3.00a"])?.totalMinor, 300)
+        // Units, times and words behind a number are still not tax letters.
+        for word in ["19.30h", "1.50g", "3.00ft", "1.50kg", "1.50lbs", "0.75cl", "1.50oz", "7.30pm", "5.00off", "3.00tea", "3.00axe"] {
+            XCTAssertNil(YapReceiptLineReader.amount(word, exponent: 2), word)
+        }
+        for line in ["Tea $3.00 tea", "Tea $3.00 axe", "Tea $3.00 next", "Seat 12a"] {
+            XCTAssertEqual(read([line, "Total $3.00a"])?.items.count, 0, line)
+        }
+        // And a small one does not end a secret header.
+        for amount in ["$0.00a", "0.00 tx", "USD 0.00nt"] {
+            let receipt = try XCTUnwrap(read(["Wi-Fi password:", amount, "sunflower $3.00a", "Tea $1.00a", "Total $4.00a"]), amount)
+            XCTAssertEqual(receipt.items.map(\.name), ["", "Tea"], amount)
+            XCTAssertEqual(receipt.totalMinor, 400, amount)
+        }
+    }
+
     func testACurrencyCodeInFrontOfAnAmountIsNotAName() {
         let bill = read(["Noodle House", "Tea USD 3.00", "Cake US$ 2.00", "Pie 1.00 USD", "Crown 4.00", "Coupon -USD 1.00", "Total USD 9.00"])
         XCTAssertEqual(bill?.items.map(\.name), ["Tea", "Cake", "Pie", "Crown"])

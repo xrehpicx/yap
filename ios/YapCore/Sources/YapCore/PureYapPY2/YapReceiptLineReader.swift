@@ -139,7 +139,7 @@ public enum YapReceiptLineReader {
         // "12.50 A", "12.50 EUR", "12.50 € TX": a tax letter or the currency.
         for _ in 0..<2 {
             guard words.count > 1, let last = words.last, !last.contains(where: \.isNumber),
-                  last.count == 1 || YapPY2SecretScrubber.taxFlags.contains(last) || YapCurrencyCatalog.resolve(spoken: last) != nil else { break }
+                  last.count == 1 || YapPY2SecretScrubber.isTaxFlag(last) || YapCurrencyCatalog.resolve(spoken: last) != nil else { break }
             words.removeLast()
         }
         guard let last = words.popLast(), let amount = amount(last, exponent: exponent) else { return nil }
@@ -202,13 +202,18 @@ public enum YapReceiptLineReader {
         return isNegative ? -amount : amount
     }
 
+    /// Tax letters that are units when they are small.
+    private static let units: Set<String> = ["g", "h", "ft"]
+
     /// The currency in what is around the digits of an amount, empty when there is none, and
     /// whether a tax letter is behind them. `nil` when there is something else.
     private static func sign(before: ArraySlice<Character>, after: ArraySlice<Character>) -> (currency: String, hasFlag: Bool)? {
         let front = before.filter { !"-()*".contains($0) }
         let back = after.filter { !"-()*#".contains($0) }
-        for length in 0...min(3, back.count) where length == 0 || YapPY2SecretScrubber.taxFlags.contains(String(back.suffix(length))) {
+        for length in 0...min(3, back.count) where length == 0 || YapPY2SecretScrubber.isTaxFlag(String(back.suffix(length))) {
             let currency = String(front + back.dropLast(length))
+            // "19.30h" is a time and "1.50g" a weight, but "$1.50g" is a price.
+            if currency.isEmpty, units.contains(String(back)) { return nil }
             if currency.isEmpty || (currency.count <= 3 && YapCurrencyCatalog.resolve(spoken: currency) != nil) { return (currency, length > 0) }
         }
         return nil

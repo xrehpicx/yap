@@ -202,9 +202,12 @@ enum YapPY2SecretScrubber {
     }
 
     /// What a receipt puts behind an amount to say how it is taxed.
-    static let taxFlags: Set<String> = [
+    private static let taxFlags: Set<String> = [
         "A", "B", "E", "F", "G", "H", "N", "O", "S", "T", "X", "Z", "TX", "NT", "NF", "TF", "FT", "FS"
     ]
+    /// Text recognition does not always get the case right.
+    static func isTaxFlag(_ text: some StringProtocol) -> Bool { taxFlags.contains(text.uppercased()) }
+
     /// The same, but in the line of an item they say that it is something else.
     private static let amountNotes: Set<String> = taxFlags.union(["TAX", "VAT", "INCL", "EA", "EACH", "CR", "DR"])
 
@@ -411,7 +414,7 @@ enum YapPY2SecretScrubber {
     private static func currencyWithFlag(_ signs: [String]) -> (count: Int, flag: String)? {
         for count in (1...signs.count).reversed() {
             let last = signs[count - 1]
-            for length in 1...2 where last.count > length + 1 && taxFlags.contains(last.suffix(length).uppercased()) {
+            for length in 1...2 where last.count > length + 1 && isTaxFlag(last.suffix(length)) {
                 if isCurrency(signs.prefix(count - 1) + [String(last.dropLast(length))]) { return (count, String(last.suffix(length))) }
             }
         }
