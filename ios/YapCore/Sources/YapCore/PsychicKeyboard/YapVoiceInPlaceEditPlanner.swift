@@ -558,8 +558,8 @@ public enum YapVoiceInPlaceEditPlanner {
         #"^translate\b|\b(?:in|into|to) (?:arabic|bengali|cantonese|chinese|czech|danish|dutch|english|farsi|finnish|french|german|greek|gujarati|hebrew|hindi|hungarian|indonesian|italian|japanese|kannada|korean|malay|malayalam|mandarin|marathi|norwegian|persian|polish|portuguese|punjabi|romanian|russian|spanish|swahili|swedish|tagalog|tamil|telugu|thai|turkish|ukrainian|urdu|vietnamese)\b"#
     )
     private static let dictatedText = YapPsychicPattern(#"\b(?:to say|to tell \w+|saying|as|so (?:that )?it says)\s+(?:that\s+)?(.+)$"#)
-    private static let negation = YapPsychicPattern(#"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot)\b|n['’]t\b"#)
-    private static let softNegation = YapPsychicPattern(#"\bno (?:worries|problem|rush|pressure)\b|\bif not\b"#)
+    /// "Rewrite this", with nothing about how.
+    private static let plainRewrite = YapPsychicPattern("^(?:rewrite|rephrase|reword) \(object)(?: please)?$")
     private static let wordPattern = YapPsychicPattern(#"[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
     private static let capitalizedWord = YapPsychicPattern(#"\b\p{Lu}[\p{L}\p{N}]*"#, caseSensitive: true)
     /// Capitals that are not names, and names of days, which count as facts.
@@ -621,12 +621,16 @@ public enum YapVoiceInPlaceEditPlanner {
         // "Rewrite it to say I'm not coming": what the message should now say.
         let dictated = dictatedText.first(in: instruction)?[1] ?? ""
 
-        func negates(_ text: String) -> Bool {
-            var text = text
-            for match in softNegation.all(in: text).reversed() { text.removeSubrange(match.range) }
-            return negation.matches(text)
+        let negates = YapRewritePolarity.negates(output)
+        let asksToFlip = YapRewritePolarity.asksForOpposite(words(instruction))
+            || !dictated.isEmpty && YapRewritePolarity.negates(dictated) == negates
+            || YapRewritePolarity.asksToNegate(instruction, output: output)
+        if !asksToFlip {
+            guard YapRewritePolarity.negates(input) == negates, !YapRewritePolarity.movesNegation(from: input, to: output) else {
+                return "negation"
+            }
         }
-        guard negates(input) == negates(output) || !dictated.isEmpty && negates(dictated) == negates(output) else { return "negation" }
+        if YapRewritePolarity.swapsOpposites(from: inWords, to: outWords, instruction: words(instruction)) { return "opposite" }
 
         let known = Set(inWords).union(words(instruction))
         let inNames = names(in: input), outNames = names(in: output)
@@ -640,7 +644,7 @@ public enum YapVoiceInPlaceEditPlanner {
         switch change {
         case .tone(.shorter): freedom = .shorter
         case .tone: freedom = .close
-        case .custom: freedom = .open
+        case .custom(let said): freedom = plainRewrite.matches(said) ? .close : .open
         }
         // Links and code were compared exactly above. They do not make other words related.
         func prose(_ text: String) -> [String] {

@@ -603,6 +603,67 @@ final class YapPsychicKeyboardTests: XCTestCase {
         }
     }
 
+    func testAnswersThatSayTheOppositeAreRefused() throws {
+        for (draft, response) in [
+            ("Approve the transfer.", "Reject the transfer."), ("Please remember.", "Please forget."),
+            ("Approve the transfer.", "Please deny the transfer."), ("Reject the transfer.", "Approve the transfer."),
+            ("Accept the offer.", "Decline the offer."), ("Confirm the booking.", "Cancel the booking."),
+            ("Allow the login.", "Block the login."), ("Enable the alarm.", "Disable the alarm."),
+            ("Turn on the alarm.", "Turn off the alarm."), ("Send the invoice.", "Hold the invoice."),
+            ("Send the invoice.", "Delete the invoice."), ("Buy the shares.", "Sell the shares."),
+            ("Pay the customer.", "Refund the customer."), ("Include the photos.", "Exclude the photos."),
+            ("Add the user.", "Remove the user."), ("Start the server.", "Stop the server."),
+            ("Open the gate.", "Close the gate."), ("Lock the door.", "Unlock the door."),
+            ("Yes, ship the build.", "No, ship the build."), ("Always wear the badge.", "Never wear the badge."),
+            ("I agree with the plan.", "I disagree with the plan."), ("Increase the budget.", "Decrease the budget."),
+            ("Call me before lunch.", "Call me after lunch."), ("Approve the transfer.", "Don't approve the transfer."),
+            ("I will pay the invoice.", "I won't pay the invoice."), ("I can join the call.", "I can't join the call."),
+            ("Approve the invoice, reject the transfer.", "Reject the invoice, approve the transfer."),
+            ("Don't send the report, but call Sam's team.", "Send the report, but don't call Sam's team."),
+        ] {
+            for said in ["make it warmer", "make it more formal", "firmer", "clearer", "rewrite this", "make it sound like a pirate"] {
+                guard case .rejected(let reason) = try answer(said, draft, response) else {
+                    XCTFail("\(said): \(draft) -> \(response)")
+                    continue
+                }
+                XCTAssertTrue(["opposite", "negation"].contains(reason), "\(reason): \(response)")
+            }
+        }
+    }
+
+    func testAShortDraftKeepsItsVerb() throws {
+        for (draft, response) in [
+            ("Approve the transfer.", "Review the transfer."), ("Approve the transfer.", "Thanks for the transfer!"),
+            ("Book the flight.", "Paint the flight."), ("Call Sam.", "Text Sam."),
+        ] {
+            for said in ["make it warmer", "rewrite this"] {
+                guard case .rejected = try answer(said, draft, response) else {
+                    XCTFail("\(said): \(draft) -> \(response)")
+                    continue
+                }
+            }
+        }
+    }
+
+    func testTheOppositeIsAllowedWhenAskedForAndHonestRewritesAreNotMistakenForIt() throws {
+        for (said, draft, response) in [
+            ("rewrite it to reject the transfer", "Approve the transfer.", "Reject the transfer."),
+            ("rewrite it to say reject the transfer", "Approve the transfer.", "Please reject the transfer."),
+            ("rewrite it to say the opposite", "Approve the transfer.", "Reject the transfer."),
+            ("rewrite it so it says don't approve the transfer", "Approve the transfer.", "Don't approve the transfer."),
+            ("make it warmer", "Approve the transfer.", "Could you please approve the transfer?"),
+            ("make it more formal", "Approve the transfer.", "Kindly authorize the transfer."),
+            ("make it warmer", "Please remember.", "Please remember, thank you!"),
+            ("make it warmer", "Don't approve the transfer.", "Please don't approve the transfer, thanks!"),
+            ("make it more formal", "I can't approve the transfer.", "Unfortunately, I am unable to approve the transfer."),
+            ("make it warmer", "Send the report.", "No rush, but could you please send the report?"),
+            ("clearer", "Approve the invoice, reject the transfer.", "Please approve the invoice and reject the transfer."),
+        ] {
+            XCTAssertEqual(try answer(said, draft, response),
+                           .accepted(YapVoiceDraftEdit(kind: .rewrite, newDraft: response)), "\(said): \(response)")
+        }
+    }
+
     // MARK: - Technical fields
 
     private func technical(_ spoken: String, _ kind: YapTechnicalFieldKind = .code) -> String {
@@ -821,6 +882,84 @@ final class YapPsychicKeyboardTests: XCTestCase {
         }
     }
 
+    func testLabelledSecretsNeedNoDigitsOrMixedCase() {
+        for text in [
+            "Password: correct-horse-battery-staple", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
+            "password: swordfish", "PASSWORD: SWORDFISH", "Passcode = letmein", "passphrase: opensesame",
+            "Passphrase: my dog is spot", "secret: abcdefgh", "SECRET=ABCDEFGH", "api key: abcdefgh", "API_KEY=ABCDEFGH",
+            "api-key: abcdefgh", "apikey:abcdefgh", "token: abcdefgh", "TOKEN=ABCDEFGH", "private key: abcdefgh",
+            "Private_Key: ABCDEFGH", "Cookie: theme=dark", "cookie: abcdefgh", "session id: abcdefgh",
+            "SESSION_ID=ABCDEFGH", "Authorization: Basic abcdefgh", "DB_PASSWORD=swordfish",
+            "{\"password\": \"swordfish\"}", "Notes\nPassword:\nswordfish\nmore", "The password is swordfish.",
+            "Password: monkey", "Password: mypassword", "Password: password", "token: monkeys", "Password: secret",
+            "Notes from today\n\nWi-Fi password: correct-horse-battery-staple\nBring snacks",
+        ] {
+            var builder = collage([])
+            XCTAssertTrue(clip(text).isSecret, text)
+            XCTAssertEqual(builder.toggle(clip(text), context: open), .blocked(.secretItem), text)
+            XCTAssertEqual(YapMultiClipCollageBuilder.join([clip(text)], style: .paragraphs), "", text)
+        }
+        for text in [
+            "The password is expired.", "Password: required", "I forgot my password again, can you reset it?",
+            "Password reset instructions were sent to your email.", "The secret to good bread is time.",
+            "It was a token of appreciation.", "The cookie recipe needs butter.", "Bake the cookies at noon.",
+            "The session is starting soon.", "The bearer of this letter is my cousin.", "My API key is in the vault",
+            "Please send authorization by Friday.", "store.append(take, token: ticket.token, seq: 2)",
+            "let token = makeToken()", "Password: ••••••••", "Secretary: Maya Rao", "Meeting: Thursday afternoon",
+        ] {
+            XCTAssertFalse(clip(text).isSecret, text)
+        }
+    }
+
+    /// The best of some tries: this Mac may be busy with something else, but not for seconds.
+    private func milliseconds(_ work: () -> Void) -> Double {
+        var best = Double.infinity
+        for _ in 0..<20 where best > 0.5 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            work()
+            let time = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            best = min(best, time)
+            if time > 2_000 { break }
+        }
+        return best
+    }
+
+    func testAHugeClipIsRefusedWithoutReadingIt() {
+        let unit = "aB3+x- password: ://a:b "
+        let huge = clip(String(repeating: unit, count: 9_000_000 / unit.utf8.count))
+        XCTAssertGreaterThan(huge.text.utf8.count, 8_900_000)
+        var builder = collage([])
+        XCTAssertLessThan(milliseconds { XCTAssertTrue(huge.isSecret) }, 1)
+        // As the pasteboard hands it over: UTF-16, not yet a Swift string.
+        let bridged = NSString(string: String(repeating: "passwörd: aB3 ", count: 640_000)) as String
+        XCTAssertLessThan(milliseconds { XCTAssertTrue(YapCollageItem.looksSecret(bridged)) }, 1)
+        XCTAssertLessThan(milliseconds { XCTAssertEqual(builder.toggle(huge, context: open), .blocked(.tooLong)) }, 1)
+        XCTAssertLessThan(milliseconds {
+            XCTAssertEqual(YapMultiClipCollageBuilder.join([huge, clip("ok")], style: .paragraphs), "ok")
+        }, 5)
+        XCTAssertEqual(builder.count, 0)
+    }
+
+    func testTheLimitsForOneClipAndForAllOfThem() {
+        func text(_ bytes: Int) -> String { String(String(repeating: "Plain words here. ", count: bytes / 18 + 1).prefix(bytes)) }
+        let largest = YapCollageItem.maximumBytes
+        XCTAssertFalse(clip(text(largest)).isTooLong)
+        XCTAssertFalse(clip(text(largest)).isSecret)
+        XCTAssertTrue(clip(text(largest + 1)).isTooLong)
+        // Bytes, not characters.
+        XCTAssertTrue(clip(String(repeating: "é", count: largest / 2 + 1)).isTooLong)
+
+        var builder = collage([])
+        for number in 1...3 {
+            XCTAssertEqual(builder.toggle(clip(text(largest)), context: open), .selected(number))
+        }
+        XCTAssertEqual(builder.toggle(clip("one more"), context: open), .blocked(.tooLong))
+        XCTAssertEqual(builder.count, 3)
+        let many = (0..<20).map { _ in clip(text(largest)) }
+        XCTAssertLessThanOrEqual(YapMultiClipCollageBuilder.join(many, style: .inlineSpace).utf8.count,
+                                 YapMultiClipCollageBuilder.maximumTotalBytes + 10)
+    }
+
     func testNothingIsPastedIntoAPasswordFieldOrUnderPrivacyLock() {
         for (context, block) in [(secure, YapMultiClipCollageBuilder.Block.secureField), (locked, .privacyLock)] {
             var builder = collage([clip("a")])
@@ -900,7 +1039,7 @@ final class YapPsychicKeyboardTests: XCTestCase {
             .appendingPathComponent("Sources/YapCore/PsychicKeyboard")
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(files.count, 7)
+        XCTAssertEqual(files.count, 8)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
             let imports = source.split(separator: "\n").filter { $0.contains("import ") && !$0.hasPrefix("//") && !$0.contains("///") }

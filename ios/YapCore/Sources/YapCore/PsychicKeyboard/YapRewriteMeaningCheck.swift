@@ -4,8 +4,9 @@ import Foundation
 // that break no other rule: right length, no new numbers or names, and nothing to do with
 // the draft. This compares what the two texts are about.
 //
-// There is no dictionary here, so one unknown word may pass as a paraphrase. Refusing is
-// the safe mistake: the draft stays as it was.
+// There is no dictionary here, so in a longer draft one unknown word may pass as a
+// paraphrase. Refusing is the safe mistake: the draft stays as it was. Opposites are the job
+// of `YapRewritePolarity`.
 
 enum YapRewriteMeaningCheck {
     /// How far a rewrite may go from the draft's own words.
@@ -37,7 +38,7 @@ enum YapRewriteMeaningCheck {
             let said = Set(dictated)
             saysWhatWasAsked = !said.isEmpty && said.intersection(output).count * 2 >= said.count
         } else {
-            saysWhatWasAsked = kept(wanted, in: result) * 2 >= wanted.count
+            saysWhatWasAsked = kept(wanted, in: result).count * 2 >= wanted.count
         }
         if !saysWhatWasAsked, !source.isEmpty {
             let share: Double
@@ -46,7 +47,8 @@ enum YapRewriteMeaningCheck {
             case .shorter: share = 0.2
             case .open: share = 0.25
             }
-            guard kept(source, in: result) >= max(1, Int((Double(source.count) * share).rounded(.up))) else { return "unrelated" }
+            let kept = kept(source, in: result, orOpposite: !instruction.isEmpty).count
+            guard kept >= max(1, Int((Double(source.count) * share).rounded(.up))) else { return "unrelated" }
         }
 
         let known = source.union(asked)
@@ -64,11 +66,27 @@ enum YapRewriteMeaningCheck {
             // The lists below are English. Elsewhere "please" and "thank you" look new.
             allowed = base + 4
         }
-        return new.count <= allowed ? nil : "new_words"
+        if new.count > allowed { return "new_words" }
+
+        // "Approve the transfer" has two words that matter. Trading one for "review", or for
+        // a "thanks", leaves a different message.
+        if !saysWhatWasAsked, source.count <= 2 || input.count <= 4, !source.contains(where: { $0.count == 1 }) {
+            let lost = source.subtracting(kept(source, in: result.union(output), orOpposite: !instruction.isEmpty))
+            if isEnglish(input) {
+                if !lost.isEmpty, !new.isEmpty || freedom != .shorter { return new.isEmpty ? "dropped_word" : "new_words" }
+            } else if lost.contains(where: { $0.count > 3 }), new.contains(where: { $0.count > 3 }) {
+                return "new_words"
+            }
+        }
+        return nil
     }
 
-    private static func kept(_ words: Set<String>, in result: Set<String>) -> Int {
-        words.filter { word in result.contains { isSame(word, $0) } }.count
+    /// - Parameter orOpposite: the opposite counts too. Only when the person asked for a
+    ///   change in their own words, and it was checked that they asked for this one.
+    private static func kept(_ words: Set<String>, in result: Set<String>, orOpposite: Bool = false) -> Set<String> {
+        words.filter { word in
+            result.contains { isSame(word, $0) || orOpposite && YapRewritePolarity.areOpposite(word, $0) }
+        }
     }
 
     // MARK: Words
@@ -100,7 +118,7 @@ enum YapRewriteMeaningCheck {
         }
     }
 
-    private static func isOrdinary(_ word: String) -> Bool {
+    static func isOrdinary(_ word: String) -> Bool {
         YapLearnedCorrections.stopWords.contains(word) || ordinary.contains(word)
     }
 
@@ -112,7 +130,23 @@ enum YapRewriteMeaningCheck {
     /// The same word, another form of it, or one that means the same.
     private static func isSame(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
-        if let first = meanings[a], let second = meanings[b], !first.isDisjoint(with: second) { return true }
+        if let first = meaning(of: a), let second = meaning(of: b), !first.isDisjoint(with: second) { return true }
+        return isForm(a, b)
+    }
+
+    /// "Sharing" means what "share" does.
+    private static func meaning(of word: String) -> Set<Int>? {
+        if let known = meanings[word] { return known }
+        for ending in ["ing", "ed", "es", "s"] where word.hasSuffix(ending) && word.count >= ending.count + 3 {
+            let stem = String(word.dropLast(ending.count))
+            if let known = meanings[stem] ?? meanings[stem + "e"] { return known }
+        }
+        return nil
+    }
+
+    /// The same word, or another form of it.
+    static func isForm(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
         let (short, long) = a.count <= b.count ? (a, b) : (b, a)
         guard short.count >= 3, long.count - short.count <= 5 else { return false }
         // "fix", "fixed"
@@ -145,7 +179,7 @@ enum YapRewriteMeaningCheck {
     /// Words a rewrite commonly trades for each other, and forms that do not look alike.
     private static let meanings: [String: Set<Int>] = {
         let groups = """
-            send sent share shared forward forwarded pass submit submitted deliver email mail provide return
+            send sent share shared forward forwarded pass submit submitted deliver email mail provide
             report document file summary paperwork writeup
             deck slides presentation slideshow
             doc document file draft
@@ -165,7 +199,7 @@ enum YapRewriteMeaningCheck {
             change changed update updated adjust modify revise revised edit
             move moved shift reschedule rescheduled postpone postponed push delay delayed
             late delay delayed delays behind overdue tardy
-            cancel cancelled canceled call scrap drop
+            cancel cancelled canceled scrap drop abort
             join joined attend attended participate come make
             leave left depart head exit
             arrive arrived arrival reach show get
@@ -205,7 +239,11 @@ enum YapRewriteMeaningCheck {
             free available availability open
             wait waiting hold await awaiting
             find found locate
-            forget forgot forgotten remember reminder remind
+            forget forgot forgotten
+            remember reminder remind
+            approve approved approval authorize authorized authorise authorised greenlight
+            reject rejected decline declined deny denied refuse refused
+            delete deleted remove removed erase erased
             show showed demonstrate present
             write wrote written
             try tried attempt
