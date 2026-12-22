@@ -772,7 +772,7 @@ struct HomeNotetakerView: View {
                 store.pendingMeetingJump = nil
                 store.meetingMomentJump = MeetingMomentJump(
                     meetingId: pending.meetingId, timestampSeconds: pending.timestampSeconds,
-                    segmentId: pending.segmentId)
+                    segmentId: pending.segmentId, autoplay: pending.autoplay)
             }
             .onChange(of: store.selectedMeetingDocument?.endedAt) { _, _ in
                 guard !libraryOnly else { return }
@@ -5001,8 +5001,14 @@ struct HomeNotetakerView: View {
     private func handleMomentJump(_ jump: MeetingMomentJump?) {
         guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId else { return }
         if !sideBySideNotesActive { detailPane = .transcript }
-        if audioPlayer.isAvailable {
-            audioPlayer.play(from: jump.timestampSeconds)
+        if jump.autoplay {
+            if audioPlayer.isAvailable { audioPlayer.play(from: jump.timestampSeconds) }
+        } else if audioPlayer.isAvailable {
+            store.pendingMeetingJump = nil
+            audioPlayer.seek(to: jump.timestampSeconds)
+        } else {
+            // The jump is still pending, and is made again once the audio is there.
+            syncAudioPlayerToSelectedMeeting()
         }
         let target = jump.segmentId.flatMap { id in doc.segments.first { $0.id == id }?.id }
             ?? MeetingStore.extractContextWindow(

@@ -163,6 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var signalSources: [DispatchSourceSignal] = []
     private var store: AppStore!
     private var windowController: SettingsWindowController!
+    /// A meeting handed over while Yap was still launching.
+    private var handoffAtLaunch: PlaybackHandoff?
     private var changelogWindow: NSWindowController?
     private var hotkeySuspended = false
 
@@ -619,6 +621,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.openSettings(tab: .home)
             }
         }
+        // After the window's own opening, which goes to Home.
+        if let handoff = handoffAtLaunch {
+            handoffAtLaunch = nil
+            continueHandoff(handoff)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -648,6 +655,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
         speaker.shutdown()
         onUpdater { $0.installOnQuitIfReady() }
+    }
+
+    // MARK: Same Place (Handoff from the iPhone)
+
+    /// A meeting that was open on the iPhone is picked up here (`PlaybackHandoff`).
+    func application(
+        _ application: NSApplication, continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard userActivity.activityType == PlaybackHandoff.activityType else { return false }
+        guard let handoff = PlaybackHandoff(
+            activityType: userActivity.activityType, userInfo: userActivity.userInfo)
+        else {
+            Log.info("handoff: unreadable meeting place ignored")
+            return false
+        }
+        // Handoff can launch Yap, and may then arrive before there is a window to open.
+        if windowController == nil {
+            handoffAtLaunch = handoff
+        } else {
+            continueHandoff(handoff)
+        }
+        return true
+    }
+
+    func application(
+        _ application: NSApplication, didFailToContinueUserActivityWithType userActivityType: String, error: Error
+    ) {
+        guard userActivityType == PlaybackHandoff.activityType else { return }
+        Log.info("handoff: failed (\((error as NSError).domain) \((error as NSError).code))")
+    }
+
+    private func continueHandoff(_ handoff: PlaybackHandoff) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let session = handoff.findSession()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The vault is asked last, as it is when something opens.
+                let vaultLocked = self.config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable
+                self.openHandoff(handoff.destination(for: session, ambientVaultLocked: vaultLocked))
+            }
+        }
+    }
+
+    private func openHandoff(_ destination: PlaybackHandoff.Destination) {
+        switch destination {
+        case .meeting(let id, let seconds):
+            store?.openHandedOverMeeting(id: id, at: seconds)
+            openSettings(tab: .home)
+        case .ambient(let id, let seconds):
+            // Without a time the reader opens on the whole moment, and nothing plays.
+            store?.openAmbientMoment(id: id, at: seconds > 0 ? seconds : nil, focused: true)
+            openSettings(tab: .ambient)
+        case .lockedAmbient:
+            openSettings(tab: .ambient)
+            flashHandoffNotice(symbol: "lock.fill", "Locked on this Mac", detail: "Unlock it in Ambient to open it.")
+        case .unavailable:
+            openSettings()
+            flashHandoffNotice(
+                symbol: "iphone", "Not on this Mac", detail: "That meeting isn’t saved here.")
+        }
+    }
+
+    /// Never over a dictation: its own HUD stays up.
+    private func flashHandoffNotice(symbol: String, _ title: String, detail: String) {
+        guard case .idle = phase else { return }
+        hud.flash(symbol: symbol, title, detail: detail, for: 3)
     }
 
     @objc private func handleReopenNotification() {
