@@ -2113,100 +2113,45 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(outcome.heardByMac, "first part third part")
     }
 
-    func testWordsAreCountedByThePieceTheAnswerNamesNotThePieceThatWasSent() async {
-        // Two pieces go out, `seq` 0 and 1, and the Mac answers both as piece 0, "hello": the
-        // second answer is the first one again. Those words were said once.
-        for mode in [YapComputeStreamMode.ambient, .meeting] {
-            let sent = SentPieces()
-            let replaying = YapThinClientStream.Transport(
-                sendChunk: {
-                    await sent.note($0.seq)
-                    return YapComputeStreamChunkResponse(sessionId: $0.sessionId, seq: 0, text: "hello")
-                },
-                finish: { YapComputeStreamFinishResponse(sessionId: $0.sessionId, rawText: "") },
-                cancel: { _ in }
-            )
-            let stream = YapThinClientStream(macID: studioID, mode: mode, sessionId: "replayed", transport: replaying)
-            await stream.append(audio(seconds: 3.2))
-            let outcome = await stream.finish(applyPolish: false)
-            let seqs = await sent.seqs
-            XCTAssertEqual(seqs, [0, 1], "\(mode): two pieces went out")
-            let accepted = await stream.acceptedChunkCount
-            XCTAssertEqual(accepted, 2, "\(mode): and the Mac took both")
-            let kept = await stream.pieceTranscript
-            XCTAssertEqual(kept, "hello", "\(mode): not \"hello hello\"")
-            let live = await stream.liveText
-            XCTAssertEqual(live, "hello", "\(mode)")
-            guard case .text(let answer) = outcome else {
-                return XCTFail("\(mode): \(outcome)")
-            }
-            XCTAssertEqual(answer.rawText, "hello", "\(mode)")
-            XCTAssertEqual(outcome.heardByMac, "hello", "\(mode): what the timeline gets")
+    func testWordsUnderAnotherPiecesNumberAreNeverTakenForThisPiece() async {
+        func hear(
+            _ answers: [Int: (seq: Int, text: String)], mode: YapComputeStreamMode, seconds: Double = 3.2, finish: String = ""
+        ) async -> (outcome: YapThinClientStream.Outcome, stream: YapThinClientStream, utterance: [Float]) {
+            let stream = YapThinClientStream(
+                macID: studioID, mode: mode, sessionId: "misnumbered",
+                transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: answers, finish: finish))))
+            let utterance = audio(seconds: seconds)
+            await stream.append(utterance)
+            return (await stream.finish(applyPolish: false), stream, utterance)
         }
+        for mode in [YapComputeStreamMode.ambient, .meeting] {
+            // Piece 1 is answered as piece 0, with words that are not its own.
+            let foreign = await hear([0: (0, ""), 1: (0, "foreign")], mode: mode)
+            XCTAssertEqual(foreign.outcome, .fallBack(samples: foreign.utterance, failure: .badResponse), "\(mode)")
+            XCTAssertNil(foreign.outcome.heardByMac, "\(mode)")
+            XCTAssertTrue(foreign.outcome.hearing.needsLocalRead(isMeeting: mode == .meeting, sounds: traffic), "\(mode)")
+            let live = await foreign.stream.liveText
+            XCTAssertEqual(live, "", "\(mode): not shown either")
 
-        // The same over the real requests, as JSON: both `200` bodies say `"seq":0`.
-        let overHTTP = YapThinClientStream(
-            macID: studioID,
-            mode: .ambient,
-            sessionId: "replayed-http",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (0, "hello"), 1: (0, "hello"),
-            ])))
-        )
-        await overHTTP.append(audio(seconds: 3.2))
-        let replayed = await overHTTP.finish(applyPolish: false)
-        XCTAssertEqual(replayed.heardByMac, "hello")
+            // Piece 0 was read, and piece 1 got piece 0's answer again, or nothing under its
+            // number: what was said in piece 1 is not known, so half a transcript is not kept.
+            for replay in ["hello", ""] {
+                let replayed = await hear([0: (0, "hello"), 1: (0, replay)], mode: mode)
+                XCTAssertEqual(replayed.outcome, .fallBack(samples: replayed.utterance, failure: .badResponse), "\(mode)")
+                let kept = await replayed.stream.pieceTranscript
+                XCTAssertEqual(kept, "hello", "\(mode)")
+            }
 
-        // Answers whose `seq` is not the piece just sent, and not in order: the words are put
-        // together in the order the answers name, each once.
-        let shuffled = YapThinClientStream(
-            macID: studioID,
-            mode: .meeting,
-            sessionId: "shuffled",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (2, "third part"), 1: (0, "first part"), 2: (1, "second part"),
-            ])))
-        )
-        await shuffled.append(audio(seconds: 5.5))
-        let outOfOrder = await shuffled.finish(applyPolish: false)
-        XCTAssertEqual(outOfOrder.heardByMac, "first part second part third part")
-        let taken = await shuffled.acceptedChunkCount
-        XCTAssertEqual(taken, 3)
+            // Every piece answered under another one's number.
+            let shuffled = await hear(
+                [0: (2, "third part"), 1: (0, "first part"), 2: (1, "second part")], mode: mode, seconds: 5.5)
+            XCTAssertEqual(shuffled.outcome, .fallBack(samples: shuffled.utterance, failure: .badResponse), "\(mode)")
+            let nothing = await shuffled.stream.pieceTranscript
+            XCTAssertEqual(nothing, "", "\(mode)")
 
-        // One piece answered again after the others, in between two that are new: once, and
-        // where it belongs.
-        let again = YapThinClientStream(
-            macID: studioID,
-            mode: .ambient,
-            sessionId: "again",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (1, "second part"), 1: (0, "first part"), 2: (1, "second part"),
-            ])))
-        )
-        await again.append(audio(seconds: 5.5))
-        let once = await again.finish(applyPolish: false)
-        XCTAssertEqual(once.heardByMac, "first part second part")
-
-        // A replay that comes back empty takes nothing away.
-        let emptied = YapThinClientStream(
-            macID: studioID,
-            mode: .ambient,
-            sessionId: "emptied",
-            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: AnswersAs(answers: [
-                0: (0, "hello"), 1: (0, ""),
-            ])))
-        )
-        await emptied.append(audio(seconds: 3.2))
-        let stillThere = await emptied.finish(applyPolish: false)
-        XCTAssertEqual(stillThere.heardByMac, "hello")
-    }
-
-    /// The `seq` of every piece a stream sent, in the order it sent them.
-    private actor SentPieces {
-        private(set) var seqs: [Int] = []
-
-        func note(_ seq: Int) {
-            seqs.append(seq)
+            // Words of the whole stream in `finish` still have the last word.
+            let whole = await hear([0: (0, ""), 1: (0, "foreign")], mode: mode, finish: "the whole of it")
+            XCTAssertEqual(whole.outcome.heardByMac, "the whole of it", "\(mode)")
         }
     }
 
@@ -2214,6 +2159,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
     private struct AnswersAs: YapSyncTransport {
         /// By the `seq` of the piece that was sent: the `seq` and `text` of the answer.
         let answers: [Int: (seq: Int, text: String)]
+        var finish = ""
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
             switch request.path {
@@ -2224,9 +2170,9 @@ final class YapBuild8IntegrationTests: XCTestCase {
                     #"{"sessionId":"\#(chunk.sessionId)","seq":\#(answer.seq),"text":"\#(answer.text)","durationSeconds":2,"elapsedMs":41}"#.utf8
                 ))
             case YapRemoteMacAPI.streamFinishPath:
-                let finish = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
+                let body = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
                 return YapHTTPResponse(status: 200, body: Data(
-                    #"{"sessionId":"\#(finish.sessionId)","rawText":"","polishedText":null,"modelUsed":null,"elapsedMs":2,"audioSeconds":0,"polishApplied":false}"#.utf8
+                    #"{"sessionId":"\#(body.sessionId)","rawText":"\#(finish)","polishedText":null,"modelUsed":null,"elapsedMs":2,"audioSeconds":0,"polishApplied":false}"#.utf8
                 ))
             default:
                 let cancel = try JSONDecoder().decode(YapComputeStreamCancelRequest.self, from: request.body)

@@ -191,19 +191,15 @@ public actor YapThinClientStream {
     public private(set) var state: State = .streaming
     /// The words the Mac has so far.
     public private(set) var liveText = ""
-    /// What each piece of an Ambient or meeting stream said, by the number the Mac's answer
-    /// names (`answer.seq`), not the number of the piece that was just sent: the answer says
-    /// whose words they are. A piece answered twice, also in reply to a later piece, counts
-    /// once.
+    /// What each piece of an Ambient or meeting stream said, by its number. Only from an answer
+    /// that names the piece it was sent for: see `everyPieceAnswered`.
     private var pieceTexts: [Int: String] = [:]
     /// Pieces the Mac took.
     public private(set) var acceptedChunkCount = 0
-    /// Every Ambient or meeting piece so far was answered as itself: `answer.seq` is the piece
-    /// that was sent. Otherwise "not a word in any answer" is not "the Mac heard nothing".
+    /// Every Ambient or meeting piece so far was answered as itself (`answer.seq` is the piece that
+    /// was sent) and with a `text`, which is `""` when nobody spoke in it. Otherwise what was in
+    /// some piece is not known, unless `finish` says it.
     private var everyPieceAnswered = true
-    /// An Ambient or meeting piece was answered with no `text` at all. A piece nobody spoke in is
-    /// answered `""`, so what was in this one is not known unless `finish` says it.
-    private var pieceWithoutText = false
 
     public init(
         macID: UUID,
@@ -288,12 +284,11 @@ public actor YapThinClientStream {
                 guard state == .streaming || state == .finishing else { break }
                 // Another stream's words are not this one's.
                 guard answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
-                if !mode.gathers {
-                    if answer.text == nil { pieceWithoutText = true }
-                    if answer.seq != chunk.seq { everyPieceAnswered = false }
-                }
                 acceptedChunkCount += 1
-                note(answer)
+                // Nor are another piece's words this one's: they are not kept or shown.
+                let isItsOwn = answer.seq == chunk.seq
+                if !mode.gathers, !isItsOwn || answer.text == nil { everyPieceAnswered = false }
+                if isItsOwn { note(answer) }
             } catch {
                 await fail(YapMacComputeAPI.failure(for: error))
                 break
@@ -302,7 +297,7 @@ public actor YapThinClientStream {
         sender = nil
     }
 
-    /// Keeps what the Mac said, under the piece its answer names.
+    /// Keeps what the Mac said about the piece it was sent.
     private func note(_ answer: YapComputeStreamChunkResponse) {
         guard !mode.gathers else {
             // A dictation: the take so far, read again. The newest reading stands.
@@ -313,12 +308,9 @@ public actor YapThinClientStream {
             return
         }
         // Ambient or a meeting: `text` is this piece's words and nobody else's. Empty is a
-        // piece nobody spoke in, or one the Mac had already answered: neither takes back
-        // words that are here.
+        // piece nobody spoke in.
         let said = (answer.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !said.isEmpty else { return }
-        // Under the answer's own `seq`: a Mac that answers a later piece with an earlier
-        // piece's answer again has said those words once, not twice.
         pieceTexts[answer.seq] = said
         liveText = pieceTranscript
     }
@@ -383,17 +375,13 @@ public actor YapThinClientStream {
             )
             guard state == .finishing else { return .cancelled }
             guard answer.sessionId.isEmpty || answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
-            func hasWords(_ answer: YapComputeStreamFinishResponse) -> Bool {
-                answer.finalText.contains { !$0.isWhitespace }
-            }
-            let settled = self.settled(answer)
-            // A piece whose words are missing, and nothing in `finish` to make up for it; or no
-            // words at all, and a piece the Mac never answered for. Neither is "heard nothing".
-            guard !pieceWithoutText || hasWords(answer), everyPieceAnswered || hasWords(settled) else {
+            // A piece whose words are missing or under another number, and nothing in `finish` to
+            // make up for it: that is not "heard nothing", and the other pieces are not the whole.
+            guard everyPieceAnswered || answer.finalText.contains(where: { !$0.isWhitespace }) else {
                 throw YapComputeFailure.badResponse
             }
             state = .finished
-            return .text(settled)
+            return .text(settled(answer))
         } catch {
             let failure = YapMacComputeAPI.failure(for: error)
             await fail(failure)

@@ -255,25 +255,38 @@ enum Formatter {
 
     // MARK: - Unfinished phrases
 
-    /// Words that leave a phrase hanging when it stops on them: "I can just talk and then".
-    /// Kept in step with `YapMacFormatter.openEndWords` on the iPhone.
+    /// Words that leave a phrase hanging when it stops on them: "It was built by". Only words
+    /// that rarely end a sentence: "over", "on", "out", "before" or "her" finish too many of
+    /// them ("The meeting is over"). Kept in step with `YapMacFormatter.openEndWords` on the iPhone.
     private static let openEndWords: Set<String> = [
-        "and", "or", "but", "so", "then", "because", "like", "if", "when", "while", "that", "which",
-        "with", "to", "for", "of", "at", "in", "on", "about", "as", "than", "whether", "although",
-        "though", "unless", "until", "since", "before", "after", "from", "into", "onto", "by",
-        "without", "within", "around", "through", "throughout", "between", "among", "amongst", "against",
-        "during", "under", "over", "toward", "towards", "across", "behind", "beyond", "beside", "near",
-        "upon", "per", "via", "except", "despite", "nor",
+        "and", "or", "but", "nor", "because", "like", "if", "when", "where", "while", "which", "as", "than",
+        "whether", "although", "though", "unless", "until", "since",
+        "with", "without", "within", "to", "for", "of", "at", "from", "into", "onto", "upon", "by", "about",
+        "between", "among", "amongst", "against", "during", "toward", "towards", "beside", "beneath",
+        "underneath", "per", "via", "except", "despite",
+        "the", "a", "an", "my", "your", "its", "our", "their",
     ]
 
-    /// The speaker stopped mid-thought: the last word is one of `openEndWords`, and nothing
-    /// after it ends the sentence. A comma or a dash does not; a period, a question mark or a
-    /// closing quote does, and so does the period of an abbreviation ("etc.").
+    /// Words that end a sentence on their own ("See you then", "I think so", "I know that") and
+    /// leave it hanging only after one of these: "I can just talk and then".
+    private static let openEndPairs: [String: Set<String>] = [
+        "then": ["and", "but", "so", "or"], "so": ["and", "but", "or"], "that": ["so", "and", "but"],
+    ]
+
+    /// The speaker stopped mid-thought: the last word is one of `openEndWords` or ends one of
+    /// `openEndPairs`, and nothing after it ends the sentence. A comma or a dash does not; a
+    /// period, a question mark or a closing quote does, and so does the period of an
+    /// abbreviation ("etc.").
     static func endsOpen(_ text: String) -> Bool {
         var rest = text[...]
         while let last = rest.last, last.isWhitespace || ",;-–—".contains(last) { rest.removeLast() }
-        guard let word = rest.split(whereSeparator: \.isWhitespace).last else { return false }
-        return openEndWords.contains(word.drop { "\"'“‘([".contains($0) }.lowercased())
+        let words = rest.split(whereSeparator: \.isWhitespace).suffix(2).map { $0.drop { "\"'“‘([".contains($0) } }
+        // A capital "A" is a name: "We chose plan A".
+        guard let last = words.last, last != "A" else { return false }
+        let word = last.lowercased()
+        if openEndWords.contains(word) { return true }
+        guard words.count == 2, let before = openEndPairs[word] else { return false }
+        return before.contains(words[0].trimmingCharacters(in: .punctuationCharacters).lowercased())
     }
 
     /// `edited` without a closing period the speaker never said: when `original` stops

@@ -511,7 +511,7 @@ final class YapBuild5Tests: XCTestCase {
         XCTAssertEqual(formatter.format("I can just talk and then"), "I can just talk and then")
         XCTAssertEqual(formatter.format("We try dictation, it will like"), "We try dictation, it will like")
         XCTAssertEqual(formatter.format("we should ship it BECAUSE"), "We should ship it BECAUSE")
-        for word in ["by", "without", "through", "between", "against", "during", "towards", "via", "per", "despite"] {
+        for word in ["by", "without", "between", "against", "during", "towards", "via", "per", "despite"] {
             XCTAssertEqual(formatter.format("It was built \(word)"), "It was built \(word)")
         }
         XCTAssertEqual(formatter.format("We need to do this without"), "We need to do this without")
@@ -522,6 +522,37 @@ final class YapBuild5Tests: XCTestCase {
         // What the speaker or the recognizer closed stays closed.
         XCTAssertEqual(formatter.format("Turn the lights on."), "Turn the lights on.")
         XCTAssertEqual(formatter.format("we need pens, paper, etc."), "We need pens, paper, etc.")
+    }
+
+    /// The same phrases as `FormatterTests` on the Mac.
+    func testAFinishedSentenceThatEndsInAParticleIsClosed() {
+        let formatter = YapTextFormatter()
+        XCTAssertEqual(formatter.format("The meeting is over"), "The meeting is over.")
+        XCTAssertEqual(formatter.format("I'll be right over"), "I'll be right over.")
+        XCTAssertEqual(formatter.format("Let's head out"), "Let's head out.")
+        XCTAssertEqual(formatter.format("Come on."), "Come on.")
+        XCTAssertEqual(formatter.format("I went to the"), "I went to the")
+        for closed in [
+            "The meeting is over", "I'll be right over", "Come on", "Let's head out", "Turn it on", "Count me in", "He walked in",
+            "The site is down", "The time is up", "The deal is off", "We made it through", "She turned around", "The end is near",
+            "We are falling behind", "The company went under", "I have seen this before", "I think so", "I know that",
+            "See you then", "The day after", "I will call her", "The book is his", "We chose plan A",
+        ] {
+            XCTAssertFalse(YapMacFormatter.endsOpen(closed), closed)
+            XCTAssertEqual(YapMacFormatter.keepingOpenEnd(closed + ".", of: closed), closed + ".")
+            XCTAssertEqual(formatter.format(closed + "."), closed + ".")
+        }
+        for open in [
+            "I can just talk and then", "We try dictation, it will like", "It was built by", "We need to do this without",
+            "I went to the", "Send it from", "Talked about", "Between", "During", "Into", "Without", "With", "Because", "And",
+            "It is going to be a", "this is for my", "we put it underneath", "and so", "we moved it so that",
+        ] {
+            XCTAssertTrue(YapMacFormatter.endsOpen(open), open)
+            XCTAssertEqual(YapMacFormatter.keepingOpenEnd(open + ".", of: open), open)
+            XCTAssertFalse(formatter.format(open).hasSuffix("."), open)
+        }
+        XCTAssertEqual(
+            YapMacFormatter.format("The meeting is over new line we ship it"), "The meeting is over.\nWe ship it")
     }
 
     func testAnUnfinishedLineBeforeASpokenLineBreakStaysOpen() {
