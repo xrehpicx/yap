@@ -244,7 +244,34 @@ public enum YapProtectedTokenRewriteGuard {
             || old.subtracting(new).contains(where: { isOpposite($0, of: new, unlessIn: old) }) {
             return .polarityChanged
         }
-        return nil
+        return keepsSides(before, after) ? nil : .polarityChanged
+    }
+
+    /// `enabled` may not become `disabled`, nor `before` become `after`. In a text that has both,
+    /// what each of them is about has to stay in its place, and neither may go. Only words such
+    /// as `on` may, which mostly come and go without being the opposite of anything.
+    private static func keepsSides(_ before: Reading, _ after: Reading) -> Bool {
+        let old = before.sides, new = after.sides
+        var hasBoth = false
+        for (pair, was) in old {
+            let now = new[pair] ?? (0, 0)
+            if was.first > 0, was.second > 0 {
+                hasBoth = true
+                if now != was, !particlePairs.contains(pair) { return false }
+            }
+            if now.first < was.first && now.second > was.second || now.first > was.first && now.second < was.second { return false }
+        }
+        let content = Set(before.content)
+        // `not the budget but the hiring` sets two things against each other as well.
+        hasBoth = hasBoth || !before.negations.isEmpty && before.words.contains(where: contrasts.contains)
+        if !hasBoth {
+            hasBoth = content.contains { word in
+                opposingPrefixes.contains { word.count >= $0.count + 3 && word.hasPrefix($0) && content.contains(String(word.dropFirst($0.count))) }
+            }
+        }
+        guard hasBoth else { return true }
+        let kept = Set(after.content)
+        return before.content.filter(kept.contains) == after.content.filter(content.contains)
     }
 
     private static func changedToken(
@@ -455,6 +482,27 @@ public enum YapProtectedTokenRewriteGuard {
             return reading.negations.map { sharedBefore[$0] }
         }
         return places(before, leavingOut: removed) == places(after, leavingOut: inserted)
+            && negationsStayAmongSmallWords(before, after)
+    }
+
+    /// The same over every word, for what the check above cannot see: `not 5 but 3` for
+    /// `5 but not 3`, or `he can, she can not` for `he can not, she can`.
+    private static func negationsStayAmongSmallWords(_ before: Reading, _ after: Reading) -> Bool {
+        func others(_ words: [String]) -> [String] { words.filter { !negators.contains($0) } }
+        func places(_ words: [String]) -> [Int] {
+            var place = 0
+            var result: [Int] = []
+            for word in words { if negators.contains(word) { result.append(place) } else { place += 1 } }
+            return result
+        }
+        if others(before.words) == others(after.words) { return places(before.words) == places(after.words) }
+        // Lined up with as little change as possible, no negation is among what changed place.
+        func marked(_ words: [String]) -> [String] { words.map { negators.contains($0) ? "not" : $0 } }
+        return !marked(after.words).difference(from: marked(before.words)).contains { change in
+            switch change {
+            case .insert(_, let word, _), .remove(_, let word, _): return word == "not"
+            }
+        }
     }
 
     // MARK: Reading a text
@@ -472,6 +520,8 @@ public enum YapProtectedTokenRewriteGuard {
         let refusals: [String]
         let days: [String]
         let numbers: [String]
+        /// For each pair in `opposites`, how many words of either side there are.
+        let sides: [Int: (first: Int, second: Int)]
 
         var isBlank: Bool { words.isEmpty && numbers.isEmpty && tokens.isEmpty }
 
@@ -483,7 +533,13 @@ public enum YapProtectedTokenRewriteGuard {
             var negations: [Int] = []
             var refusals: [String] = []
             var days: [String] = []
+            var sides: [Int: (first: Int, second: Int)] = [:]
             for word in words {
+                for side in YapProtectedTokenRewriteGuard.sidesOfWords[Self.stem(word)] ?? [] {
+                    var count = sides[side.pair] ?? (0, 0)
+                    if side.isFirst { count.first += 1 } else { count.second += 1 }
+                    sides[side.pair] = count
+                }
                 if YapProtectedTokenRewriteGuard.negators.contains(word) { negations.append(content.count); continue }
                 if YapProtectedTokenRewriteGuard.dayWords.contains(word) { days.append(word) }
                 if let refusal = YapProtectedTokenRewriteGuard.refusals[word] {
@@ -497,6 +553,7 @@ public enum YapProtectedTokenRewriteGuard {
             self.negations = negations
             self.refusals = refusals
             self.days = days
+            self.sides = sides
             numbers = YapNumberReader.facts(in: text, skipping: Self.verbatimRanges(tokens))
         }
 
@@ -574,11 +631,13 @@ public enum YapProtectedTokenRewriteGuard {
 
     // MARK: Word lists
 
-    fileprivate static let wordPattern = YapTrustPattern(#"[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’ʼ][\p{L}\p{M}]+)*"#)
+    fileprivate static let wordPattern = YapTrustPattern(#"[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’‘‛ʼʹ′´`＇][\p{L}\p{M}]+)*"#)
+    /// Everything that keyboards and other apps put where an apostrophe belongs.
+    private static let apostrophes: Set<Character> = ["’", "‘", "‛", "ʼ", "ʹ", "′", "´", "`", "＇"]
     fileprivate static let listMarkers = YapTrustPattern(#"(?:^|(?<=\n))[ \t]{0,8}(\d{1,3})[.)][ \t]"#)
 
     fileprivate static func normalized(_ word: String) -> String {
-        word.lowercased().replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "ʼ", with: "'")
+        String(word.lowercased().map { apostrophes.contains($0) ? "'" : $0 })
     }
 
     private static func isNegationAnchor(_ word: String) -> Bool {
@@ -618,7 +677,46 @@ public enum YapProtectedTokenRewriteGuard {
         }
         return result
     }()
-    private static let opposingPrefixes = ["un", "dis", "in", "im", "ir", "il", "non", "mis"]
+    private static let opposingPrefixes = ["un", "dis", "de", "in", "im", "ir", "il", "non", "mis"]
+
+    /// Words that turn a sentence around when one takes the place of the other. Any form of a
+    /// word will do: they are compared without their endings.
+    private static let opposites: [(String, String)] = [
+        ("on", "off"), ("in", "out"), ("up", "down"), ("over", "under"),
+        ("true truly truth correct right", "false falsely untrue incorrect wrong"),
+        ("yes yeah yep yup", "no nope nah"), ("left", "right"), ("above", "below"),
+        ("before", "after"), ("earlier early", "later late"), ("previous", "next"), ("first", "last"),
+        ("enable enablement", "disable"), ("open opening", "close closed closure shut"),
+        ("allow permit approve approval accept acceptance grant agree authorize confirm",
+         "deny denial forbid forbidden forbade prohibit block reject rejection decline refuse refusal disallow disapprove disapproval"),
+        ("public publicly", "private privately"),
+        ("start begin began begun resume", "stop halt end pause quit"),
+        ("include inclusion inclusive", "exclude exclusion exclusive omit"),
+        ("add addition insert", "remove removal delete deletion subtract"), ("keep kept", "delete remove discard"),
+        ("pass succeed success successful", "fail failure failed"),
+        ("show shown visible", "hide hid hidden invisible"), ("online", "offline"),
+        ("win won", "lose lost"), ("buy bought", "sell sold"), ("push", "pull"), ("send", "receive"),
+        ("increase raise rise rose", "decrease reduce lower fall fell"), ("more", "less fewer"), ("most", "least"),
+        ("high higher highest", "low lower lowest"), ("maximum max", "minimum min"),
+        ("good better best", "bad worse worst"), ("always", "never"), ("all", "none"), ("same", "different"),
+        ("import", "export"), ("encrypt", "decrypt"), ("attach", "detach"), ("love", "hate"), ("safe", "unsafe dangerous")
+    ]
+    private static let contrasts: Set<String> = [
+        "but", "and", "or", "yet", "only", "just", "while", "whereas", "though", "although", "instead", "rather", "because", "unless", "until"
+    ]
+    /// The first four of them.
+    private static let particlePairs = 0..<4
+    fileprivate static let sidesOfWords: [String: [(pair: Int, isFirst: Bool)]] = {
+        var result: [String: [(pair: Int, isFirst: Bool)]] = [:]
+        for (pair, words) in opposites.enumerated() {
+            for (side, isFirst) in [(words.0, true), (words.1, false)] {
+                for stem in Set(side.split(separator: " ").map { Reading.stem(String($0)) }) {
+                    result[stem, default: []].append((pair, isFirst))
+                }
+            }
+        }
+        return result
+    }()
 
     fileprivate static let dayWords: Set<String> = [
         "today", "tomorrow", "yesterday", "tonight", "midnight", "noon",

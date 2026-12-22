@@ -6,8 +6,15 @@ import Foundation
 
 /// What another device was last seen doing, and how long ago.
 ///
-/// Times are seconds on any one clock: always the same one, and this device's own. Pass the
-/// time something arrived here, not a time the other device sent.
+/// Times are seconds on any one clock: always the same one, this device's own, and best one
+/// that is never set back, such as `ProcessInfo.systemUptime`. Pass the time something arrived
+/// here, read as it arrives and not when it is handed on. Do not pass a time the other device
+/// sent.
+///
+/// Time only moves forward here: an answer older than the last thing taken in, be that an
+/// answer or a timeout, came too late and changes nothing. That goes by arrival. If requests
+/// can overtake each other, drop the answer to one that was sent before the last one answered.
+/// To begin again on another clock, begin with `unobserved`.
 public enum ObservedState<Value: Equatable & Sendable>: Equatable, Sendable {
     /// Nothing has been heard yet.
     case unobserved
@@ -42,15 +49,23 @@ public enum ObservedState<Value: Equatable & Sendable>: Equatable, Sendable {
 
     // MARK: Hearing from the other device
 
-    /// A poll was answered. Returns false, and changes nothing, for a time that is not one.
-    ///
-    /// The newest answer to arrive counts, even if the clock has been set back since the one
-    /// before: holding on to the old time would call every later answer out of date.
+    /// A poll was answered. Returns false, and changes nothing, for a time that is not one and
+    /// for an answer older than the last answer or timeout.
     @discardableResult
     public mutating func adoptPoll(_ value: Value, at now: TimeInterval) -> Bool {
-        guard Self.isTime(now) else { return false }
+        guard Self.isTime(now), !isOutOfDate(now) else { return false }
         self = .fresh(value, observedAt: now)
         return true
+    }
+
+    private func isOutOfDate(_ time: TimeInterval) -> Bool {
+        switch self {
+        case .unobserved: return false
+        case .fresh(_, let last): return time < last
+        // The age was worked out at the last timeout, so this is that timeout's time. Compared
+        // as a difference, which is how the age was made, so that nothing is lost to rounding.
+        case .stale(_, let last, let age): return time < last || time - last < age
+        }
     }
 
     /// The answer to an action ("recording started") says as much as a poll does. Taking it in
@@ -62,7 +77,8 @@ public enum ObservedState<Value: Equatable & Sendable>: Equatable, Sendable {
 
     // MARK: Not hearing from it
 
-    /// A poll went unanswered. What was last seen is kept, with its age.
+    /// A poll went unanswered. What was last seen is kept, with its age. This never counts as
+    /// too late: at worst something is called old that is not.
     public mutating func pollTimedOut(at now: TimeInterval) {
         guard let value = lastObservedValue, let time = observedAt else { return }
         self = .stale(lastObserved: value, observedAt: time, ageSeconds: age(at: now))
@@ -79,12 +95,13 @@ public enum ObservedState<Value: Equatable & Sendable>: Equatable, Sendable {
     }
 
     /// Never negative, and always a number. If the clock was set back there is no telling how
-    /// much time went by, so the age stays at what was already known.
+    /// much time went by, so the age stays at what was already known. It never gets smaller: it is
+    /// also what tells a late answer from a new one.
     private func age(at now: TimeInterval) -> TimeInterval {
         var known: TimeInterval = 0
         if case .stale(_, _, let age) = self, Self.isTime(age) { known = age }
         guard let time = observedAt, Self.isTime(time), Self.isTime(now), now >= time else { return known }
-        return now - time
+        return max(known, now - time)
     }
 
     private static func isTime(_ time: TimeInterval) -> Bool { time.isFinite && time >= 0 }

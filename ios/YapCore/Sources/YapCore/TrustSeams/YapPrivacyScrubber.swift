@@ -94,7 +94,7 @@ public enum YapPrivacyScrubber {
         guard YapTextSpans.overlaps(range, anyOf: claimed) else { return [range] }
         var left: [NSRange] = []
         var start = range.location
-        for other in claimed where NSIntersectionRange(other, range).length > 0 {
+        for other in YapTextSpans.touching(range, in: claimed) {
             if other.location > start { left.append(NSRange(location: start, length: other.location - start)) }
             start = max(start, NSMaxRange(other))
         }
@@ -105,7 +105,7 @@ public enum YapPrivacyScrubber {
     private static func ranges(of kind: Kind, in text: NSString) -> [NSRange] {
         switch kind {
         case .privateKey: return keyBlocks(in: text)
-        case .credential: return credentials.flatMap { $0.ranges(in: text) } + namedCredential.ranges(in: text, group: 1)
+        case .credential: return credentials.flatMap { $0.ranges(in: text) } + namedCredentials.flatMap { $0.ranges(in: text, group: 1) }
         case .paymentCard: return cards(in: text)
         case .oneTimeCode: return codeAfterCue.ranges(in: text, group: 1) + codeBeforeCue.ranges(in: text, group: 1)
         case .governmentNumber: return governmentNumber.ranges(in: text)
@@ -145,15 +145,33 @@ public enum YapPrivacyScrubber {
     }
 
     private static let credentials = [
-        YapTrustPattern(#"\bbearer[\s\p{Cf}]{1,40}(?=[^\s]{0,400}\d)[A-Za-z0-9._~+/=\-]{8,}"#, ignoringCase: true),
+        // However short it is. Only what the word is followed by in ordinary writing is let go.
+        YapTrustPattern(#"(?<![\p{L}\p{N}])bearer[\s\p{Cf}]++(?!(?:of|bonds?|shares?|certificates?|instruments?|cheques?|checks?|tokens?|auth|authentication|authorization|scheme|is|was|has|had|and|or|who|that|which|may|must|can|will|in|on|to|for|with)(?![\p{L}\p{N}_\-]))[A-Za-z0-9._~+/=\-]+"#, ignoringCase: true),
         YapTrustPattern(#"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}(?:\.[A-Za-z0-9_\-]*)?"#),
         YapTrustPattern(#"(?<![A-Za-z0-9_\-])(?:sk-|sk_|pk_|rk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abeoprs]-|hf_|npm_|AIza|ya29\.|whsec_)[A-Za-z0-9_\-]{12,}"#),
         YapTrustPattern(#"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"#),
         YapTrustPattern(#"(?<![A-Za-z0-9\-])[A-Fa-f0-9]{32,}(?![A-Za-z0-9\-])"#)
     ]
-    private static let namedCredential = YapTrustPattern(
-        #"\b(?:api|access|secret|private|auth|client)?[ _\-]?(?:key|token|secret)["']?(?:[ \t]*[:=][\s]{0,40}|[ \t]+is[\s:]{1,40})["']?((?=[^\s]{0,200}\d)[^\s"',;]{8,})"#,
-        ignoringCase: true)
+    /// Between a label and what it labels: any amount of space or empty lines. Everything here
+    /// takes what it can and gives nothing back, so the time taken stays in step with the text.
+    private static let separator = #"["'”’]?[\s\p{Cf}]*+(?>:=|=>|[=:：＝])[\s\p{Cf}]*+"#
+    /// What `scrub` itself has put there is not a secret any more.
+    private static let labelled = #"["'“‘]?+[\s\p{Cf}]*+(?!\[(?:key|password|code|private)\])"#
+    /// Group 1 is the secret. With a label like `api_key=` whatever follows is one.
+    private static let namedCredentials = [
+        YapTrustPattern(
+            #"(?:api|access|secret|private|auth|client|refresh|signing|encryption|consumer|webhook|bearer)[ _\-]?(?:key|token|secret)[_\-]?\d{0,3}"#
+                + separator + labelled + #"([^\s"',;]+)"#, ignoringCase: true),
+        YapTrustPattern(
+            #"(?<![\p{L}\p{N}])(?:proxy-)?authorization"# + separator
+                + #"["'“‘]?(?:(?:bearer|basic|digest|token|negotiate|apikey)[\s\p{Cf}]++)?+"# + labelled + #"([^\s"',;]+)"#,
+            ignoringCase: true),
+        YapTrustPattern(#"(?:token|secret)"# + separator + labelled + #"([^\s"',;]{4,})"#, ignoringCase: true),
+        YapTrustPattern(#"(?<=[A-Za-z0-9]_)key"# + separator + labelled + #"([^\s"',;]{8,})"#, ignoringCase: true),
+        YapTrustPattern(
+            #"(?:key|token|secret)(?:"# + separator + #"|[\s\p{Cf}]++is[\s\p{Cf}:]++)"# + labelled
+                + #"((?=[^\s]{0,200}\d)[^\s"',;]{8,})"#, ignoringCase: true)
+    ]
 
     // MARK: Numbers
 
@@ -236,19 +254,32 @@ public enum YapPrivacyScrubber {
     // MARK: Passwords
 
     private static let token = YapTrustPattern(#"\S+"#)
-    private static let namedPassword = YapTrustPattern(
-        #"\b(?:password|passwd|pwd|passphrase)["']?(?:[ \t]*[:=][\s]{0,40}["']?([^\s"']{4,})|[ \t]+is[\s:]{1,40}["']?((?=[^\s]{0,100}[\d!@#$%^&*])[^\s"']{4,}))"#,
-        ignoringCase: true)
+    private static let placeholders = YapTrustPattern(#"\[(?:key|card|code|number|password|private)\]"#)
+    /// Group 1 is the password. `DB_PASSWORD=` and `password_2:` are labels as well.
+    private static let namedPasswords: [YapTrustPattern] = {
+        let label = #"(?:password|passwd|pwd|passphrase|(?<=[_\-])pass)(?:[_\-][A-Za-z0-9]{1,20}|\d{1,4})?"#
+        return [
+            YapTrustPattern(#"passphrase"# + separator + labelled + #"([^\r\n"']+)"#, ignoringCase: true),
+            YapTrustPattern(label + separator + #""(?!\[(?:key|password)\]")([^"\r\n]{1,200})""#, ignoringCase: true),
+            YapTrustPattern(label + separator + labelled + #"([^\s"']+)"#, ignoringCase: true),
+            // `the password is wrong` says nothing about it.
+            YapTrustPattern(
+                label + #"["']?[\s\p{Cf}]++is[\s\p{Cf}:]++["'“‘]?((?=[^\s]{0,100}[\d!@#$%^&*])[^\s"']{4,})"#,
+                ignoringCase: true)
+        ]
+    }()
 
     /// `$24.99/Mo` has a digit, a capital and a symbol as well.
     private static let price = YapTrustPattern(#"^[$€£¥₹]\d{1,12}(?:[.,]\d{1,3}){0,4}(?:[/\-+][A-Za-z]{1,12})?$"#)
 
     private static func passwords(in text: NSString) -> [NSRange] {
-        var found = namedPassword.ranges(in: text, group: 1) + namedPassword.ranges(in: text, group: 2)
+        var found = namedPasswords.flatMap { $0.ranges(in: text, group: 1) }
         // Links have letters, digits and symbols too. They are found as links.
         let links = YapLinkDetector.ranges(in: text)
+        // Nor does a label count together with what it labels, or with what stands in for that.
+        let known = YapTextSpans.merged(found + placeholders.ranges(in: text))
         for range in token.ranges(in: text) where range.length >= 8 && !YapTextSpans.overlaps(range, anyOf: links) {
-            if looksGenerated(text.substring(with: range)) { found.append(range) }
+            found += remainder(of: range, without: known).filter { looksGenerated(text.substring(with: $0)) }
         }
         return found
     }
@@ -282,29 +313,112 @@ public enum YapPrivacyScrubber {
 
     // MARK: Where somebody is
 
-    private static let decimalPair = YapTrustPattern(
-        #"(?<![\d.])([+\-−]?\d{1,2}\.\d{3,15})°?(?:\s{0,40}[,;/]\s{0,40}|\s{1,40})([+\-−]?\d{1,3}\.\d{3,15})(?![\d.])"#)
-    private static let angle =
-        #"\d{1,3}(?:\.\d{1,15})?[\s°º˚]{0,40}(?:\d{1,2}(?:\.\d{1,15})?[\s'′’]{1,40}(?:\d{1,2}(?:\.\d{1,15})?[\s"″”'′’]{0,40})?)?"#
-    private static let compassPair = YapTrustPattern(
-        #"(?<![\d.])(?:"# + angle + #"(?:north|south|[NS])\b[\s,;/]{0,40}(?:and\s{1,10})?"# + angle + #"(?:east|west|[EW])\b"#
-            + #"|(?<![\p{L}])[NS][\s]{0,10}"# + angle + #"[\s,;/]{0,40}[EW][\s]{0,10}"# + angle + ")",
-        ignoringCase: true)
+    private static let fraction = #"(?:[¼½¾⅐-⅞↉]|\d{1,3}[⁄/]\d{1,3}(?!\d))"#
+    /// `37.8`, `37½`, `37 1/2`, `⅛`, with or without a sign.
+    private static let signedNumber = #"((?:[+\-−–]|(?:minus|negative)\s{1,3})?(?:\d{1,3}(?!\d)(?:\.\d{1,15})?(?:\s{0,2}"#
+        + fraction + #")?|"# + fraction + #"))"#
+    private static let degree = #"[°º˚]"#
+    /// Groups 1 and 3 are the numbers, 2 and 4 their degree signs.
+    private static let numberPair = YapTrustPattern(
+        #"(?<![\p{L}\p{N}.$€£¥₹/\-−–¼½¾⅐-⅞])(?<!\d:)"# + signedNumber + "(" + degree + #")?(?:\s*+[,;/|]\s*+|\s++)"#
+            + signedNumber + "(" + degree + #")?(?!\d|\.\d|[%:]|[¼½¾⅐-⅞])"#, ignoringCase: true)
+    private static let labelledPair = YapTrustPattern(
+        #"(?<!\p{L})lat(?:itude)?["']?\s*+[=:]?\s*+"# + signedNumber + degree
+            + #"?[\s,;]*+["']?(?:lon|lng|long|longitude)["']?\s*+[=:]?\s*+"# + signedNumber, ignoringCase: true)
+    private static let angle = #"\d{1,3}(?!\d)(?:\.\d{1,15})?(?:\s{0,2}"# + fraction + #")?[\s°º˚]*+(?:\d{1,2}(?:\.\d{1,15})?"#
+        + #"(?:\s{0,2}"# + fraction + #")?[\s'′’]++(?:\d{1,2}(?:\.\d{1,15})?[\s"″”'′’]*+)?)?"#
+    private static let northSouth = #"(?:north|south|[NS])"#
+    private static let eastWest = #"(?:east|west|[EW])"#
+    /// Either way round, with the letters before or after the numbers.
+    private static let compassPair: YapTrustPattern = {
+        let gap = #"[\s,;/]*+(?:and\s++)?"#
+        func after(_ first: String, _ second: String) -> String {
+            #"(?<![\d.])"# + angle + first + #"\b"# + gap + angle + second + #"\b"#
+        }
+        func before(_ first: String, _ second: String) -> String {
+            #"(?<!\p{L})"# + first + #"\s*+"# + angle + gap + second + #"\s*+"# + angle
+        }
+        return YapTrustPattern(
+            [after(northSouth, eastWest), after(eastWest, northSouth), before(northSouth, eastWest), before(eastWest, northSouth)]
+                .joined(separator: "|"), ignoringCase: true)
+    }()
     private static let digitGroup = YapTrustPattern(#"\d+"#)
+    private static let anotherSignedNumber = YapTrustPattern(#"^\s{0,2}[\-−–]\d"#)
 
     private static func coordinates(in text: NSString) -> [NSRange] {
-        let decimal = decimalPair.matches(in: text).filter { match in
-            func value(_ group: Int) -> Double {
-                Double(text.substring(with: match.range(at: group)).replacingOccurrences(of: "−", with: "-")) ?? .infinity
+        let pairs = numberPair.matches(in: text).filter { match in
+            let numbers = [1, 3].map { Coordinate(text.substring(with: match.range(at: $0))) }
+            let hasDegrees = [2, 4].contains { match.range(at: $0).location != NSNotFound }
+            guard Coordinate.fit(numbers[0], numbers[1]) else { return false }
+            if numbers.allSatisfy({ $0.decimals >= 3 }) { return true }
+            let largest = max(numbers[0].size, numbers[1].size)
+            if numbers.contains(where: \.isWhole) {
+                // `37 −122`. Not `+44 20`, and not `12 -21` out of a longer row of numbers.
+                guard numbers.contains(where: \.isNegative) else { return false }
+                if numbers.contains(where: { !$0.isWhole }) { return true }
+                let end = NSMaxRange(match.range)
+                let next = text.substring(with: NSRange(location: end, length: min(5, text.length - end)))
+                return largest >= 10 && !anotherSignedNumber.isFound(in: next)
             }
-            return abs(value(1)) <= 90 && abs(value(2)) <= 180
+            return numbers.contains(where: \.isSigned) || hasDegrees || largest > 90
+        }.map(\.range)
+        let labelled = labelledPair.matches(in: text).filter { match in
+            Coordinate.fit(
+                Coordinate(text.substring(with: match.range(at: 1))), Coordinate(text.substring(with: match.range(at: 2))))
         }.map(\.range)
         let compass = compassPair.ranges(in: text).filter { range in
-            // `5 north 3 west` are directions. A place has degrees, a fraction or minutes.
+            // `5 north 3 west` are directions. A place has degrees, a fraction, minutes or more
+            // than anybody walks.
             let pair = text.substring(with: range)
-            return pair.contains { "°º˚.".contains($0) } || digitGroup.ranges(in: pair as NSString).count >= 4
+            let groups = digitGroup.ranges(in: pair as NSString)
+            return groups.count >= 4 || pair.unicodeScalars.contains { "°º˚.⁄/".unicodeScalars.contains($0) || Coordinate.fractions[$0] != nil }
+                || groups.contains { (Int((pair as NSString).substring(with: $0)) ?? 0) >= 20 }
+        }.map { trimmed($0, in: text) }
+        return pairs + labelled + compass
+    }
+
+    /// Without the space at its end.
+    private static func trimmed(_ range: NSRange, in text: NSString) -> NSRange {
+        var length = range.length
+        while length > 0, let scalar = Unicode.Scalar(text.character(at: range.location + length - 1)),
+              scalar.properties.isWhitespace { length -= 1 }
+        return NSRange(location: range.location, length: length)
+    }
+
+    /// One number of a pair, read as `signedNumber` found it.
+    private struct Coordinate {
+        let size: Double
+        let decimals: Int
+        let isWhole: Bool
+        let isNegative: Bool
+        let isSigned: Bool
+
+        static let fractions: [Unicode.Scalar: Double] = [
+            "¼": 0.25, "½": 0.5, "¾": 0.75, "⅐": 1 / 7, "⅑": 1 / 9, "⅒": 0.1, "⅓": 1 / 3, "⅔": 2 / 3, "⅕": 0.2, "⅖": 0.4,
+            "⅗": 0.6, "⅘": 0.8, "⅙": 1 / 6, "⅚": 5 / 6, "⅛": 0.125, "⅜": 0.375, "⅝": 0.625, "⅞": 0.875, "↉": 0
+        ]
+
+        init(_ text: String) {
+            isNegative = "-−–mMnN".contains(text.first ?? " ")
+            isSigned = isNegative || text.hasPrefix("+")
+            // The whole part, and after it perhaps `1/2` as two more.
+            let digits = text.split { !$0.isASCII || !($0.isNumber || $0 == ".") }.map(String.init)
+            let symbol = text.unicodeScalars.lazy.compactMap { Self.fractions[$0] }.first
+            let isWritten = text.contains { $0 == "/" || $0 == "⁄" }
+            let hasWholePart = digits.count == 3 || !isWritten && !digits.isEmpty
+            var part = symbol ?? 0
+            if isWritten, let top = digits.dropLast().last.flatMap(Double.init), let bottom = digits.last.flatMap(Double.init), bottom > 0 {
+                part = top / bottom
+            }
+            size = (hasWholePart ? Double(digits[0]) ?? .infinity : 0) + part
+            decimals = hasWholePart ? digits[0].split(separator: ".").dropFirst().first?.count ?? 0 : 0
+            isWhole = decimals == 0 && symbol == nil && !isWritten
         }
-        return decimal + compass
+
+        /// One of them can be how far north a place is and the other how far east.
+        static func fit(_ first: Coordinate, _ second: Coordinate) -> Bool {
+            min(first.size, second.size) <= 90 && max(first.size, second.size) <= 180
+        }
     }
 
     // MARK: Pictures

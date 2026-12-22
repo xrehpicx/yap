@@ -17,7 +17,9 @@ final class TrustSeamsTests: XCTestCase {
                 .components(separatedBy: "\n")
                 .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
         }
-        for name in ["TrustSeamsText", "ProtectedTokenRewriteGuard", "BoundaryShutter", "ObservedState"] {
+        for name in [
+            "TrustSeamsText", "ProtectedTokenRewriteGuard", "BoundaryShutter", "ObservedState", "AtomicProtectedStore", "PrivacyScrubber"
+        ] {
             let theirs = try code(phone.appendingPathComponent("Yap\(name).swift"))
             XCTAssertTrue(try code(mac.appendingPathComponent("\(name).swift")) == theirs, "\(name) differs from its twin")
         }
@@ -104,6 +106,64 @@ final class TrustSeamsTests: XCTestCase {
 
     func testTwoNegationsMayNotBecomeOne() {
         assertKept("it is not that we did not approve it", "It is not that we approve it.", .polarityChanged)
+    }
+
+    func testAWordMayNotBecomeItsOpposite() {
+        for (one, other) in [
+            ("the answer is true", "The answer is false."), ("the feature is enabled", "The feature is disabled."),
+            ("enable the camera now", "Disable the camera now."), ("the door is open", "The door is closed."),
+            ("please open the garage", "Please close the garage."), ("allow access for guests", "Deny access for guests."),
+            ("allows guests inside", "Denies guests inside."), ("approve the budget today", "Reject the budget today."),
+            ("they approved the budget", "They rejected the budget."), ("turn the lights on", "Turn the lights off."),
+            ("yes we are going there", "No we are going there."), ("yes we are not going", "No, we are going."),
+            ("make the room public", "Make the room private."), ("start the recording now", "Stop the recording now."),
+            ("we started the recording", "We stopped the recording."), ("include the logo please", "Exclude the logo please."),
+            ("including the logo", "Excluding the logo."), ("add maya to the list", "Remove Maya to the list."),
+            ("we added maya yesterday", "We removed Maya yesterday."), ("the tests pass today", "The tests fail today."),
+            ("the tests passed", "The tests failed."), ("call me before lunch", "Call me after lunch."),
+            ("accept the offer today", "Decline the offer today."), ("activate the account", "Deactivate the account."),
+            ("sales went up again", "Sales went down again.")
+        ] {
+            assertKept(one, other, .polarityChanged)
+            assertKept(other, one, .polarityChanged)
+        }
+        assertKept("enable wifi and disable bluetooth", "Enable Bluetooth and disable wifi.", .polarityChanged)
+        assertKept("turn wifi on and bluetooth off", "Turn Bluetooth on and wifi off.", .polarityChanged)
+        assertKept("enable wifi and disable bluetooth", "Enable wifi and Bluetooth.", .polarityChanged)
+        assertKept("we approved wifi and disapproved bluetooth", "We approved Bluetooth and disapproved wifi.", .polarityChanged)
+        for (one, other) in [
+            ("turn wifi on and bluetooth off", "Turn wifi on and Bluetooth off."), ("the door is closed", "The door is closed."),
+            ("yes um we should start before lunch and stop after dinner", "Yes, we should start before lunch and stop after dinner."),
+            ("he enable the camera", "He enabled the camera."), ("she is off monday on account of rain", "She is off on Monday on account of rain."),
+            ("the right answer is on the left", "The right answer is on the left."), ("lets go out after we are done", "Let's go out after we're done.")
+        ] {
+            assertAccepted(one, other)
+        }
+    }
+
+    func testAnyApostropheMakesAContraction() {
+        for mark in ["\u{2BC}", "\u{2019}", "\u{2018}", "\u{2032}", "\u{FF07}", "`", "\u{B4}"] {
+            XCTAssertEqual(tokens("we can\(mark)t go", .negation), ["can\(mark)t"])
+            assertKept("we can\(mark)t go there", "We can go there.", .polarityChanged)
+            assertKept("we can go there", "We can\(mark)t go there.", .polarityChanged)
+            assertAccepted("we can\(mark)t go there", "We can't go there.")
+        }
+    }
+
+    func testANegationMayNotMoveToAnotherClause() {
+        for (one, other) in [
+            ("I need not 5 but 3", "I need 5 but not 3."), ("he can but she can not", "He can not but she can."),
+            ("it is on him and not on her", "It is not on him and on her."),
+            ("I did not say that he left", "I said that he did not leave."),
+            ("we did not approve the budget but approved the hiring", "We did not approve the hiring but approved the budget."),
+            ("not all of the tests passed", "All of the tests not passed."),
+            ("if it rains we are not going", "If it does not rain we are going.")
+        ] {
+            assertKept(one, other, .polarityChanged)
+            assertKept(other, one, .polarityChanged)
+        }
+        assertAccepted("the deck is uh is not in the the folder", "The deck is not in the folder.")
+        assertAccepted("he can but she can not", "He can, but she cannot.")
     }
 
     // MARK: Numbers, times and names with numbers
@@ -240,18 +300,22 @@ final class TrustSeamsTests: XCTestCase {
         }
     }
 
+    /// Time this thread spent working. Unlike the time on the wall, it does not grow when the
+    /// Mac is busy with something else.
+    private func secondsOfWork() -> Double { Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1_000_000_000 }
+
     func testHugeAndHostileTextIsHandledQuickly() {
         let long = String(repeating: "word ", count: 20_000)
         assertKept(long, long + "x", .tooLong)
-        let start = ProcessInfo.processInfo.systemUptime
+        let start = secondsOfWork()
         for text in [
             String(repeating: "-", count: 2_500), String(repeating: "a.", count: 2_500), String(repeating: "1:", count: 2_500),
             String(repeating: "a/", count: 2_500), String(repeating: "1 ", count: 2_500), String(repeating: "Dr", count: 2_500)
         ] {
             _ = Guard.validateRewrite(original: text, candidate: text + " x")
         }
-        // Milliseconds on a quiet Mac. Anything that backtracks takes far longer than this.
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 20)
+        // About a second at most. Anything that backtracks takes far longer than this.
+        XCTAssertLessThan(secondsOfWork() - start, 12)
     }
 
     func testTokensAreInOrderAndPointAtTheirText() {
@@ -316,7 +380,7 @@ final class TrustSeamsTests: XCTestCase {
     // MARK: - The shutter
 
     func testALockWhileAResponseIsOnItsWayDropsIt() {
-        let shutter = PrivacyShutter(isPrivacyLocked: false)
+        let shutter = PrivacyShutter(isPrivacyLocked: false, isVaultLocked: false)
         let ticket = shutter.beginRequest()
         XCTAssertEqual(shutter.acceptResponse(ticket: ticket, value: "words"), "words")
         shutter.setPrivacyLocked(true)
@@ -330,7 +394,7 @@ final class TrustSeamsTests: XCTestCase {
     }
 
     func testARequestMadeUnderTheLockStaysPrivate() {
-        let shutter = PrivacyShutter()
+        let shutter = PrivacyShutter(isVaultLocked: false)
         XCTAssertTrue(shutter.isPrivacyLocked, "starts closed")
         let ticket = shutter.beginRequest()
         shutter.setPrivacyLocked(false)
@@ -338,7 +402,7 @@ final class TrustSeamsTests: XCTestCase {
     }
 
     func testTheEpochAdvancesOnEveryLockAndReset() {
-        let shutter = PrivacyShutter(isPrivacyLocked: false)
+        let shutter = PrivacyShutter(isPrivacyLocked: false, isVaultLocked: false)
         var seen: Set<UUID> = [shutter.shutterEpoch]
         shutter.setPrivacyLocked(false)
         XCTAssertTrue(seen.contains(shutter.shutterEpoch), "unlocking is no new epoch")
@@ -356,7 +420,7 @@ final class TrustSeamsTests: XCTestCase {
 
     func testNothingIsShownOnceTheLockIsOnFromAnotherThread() {
         for _ in 0..<200 {
-            let shutter = PrivacyShutter(isPrivacyLocked: false)
+            let shutter = PrivacyShutter(isPrivacyLocked: false, isVaultLocked: false)
             let ticket = shutter.beginRequest()
             let group = DispatchGroup()
             DispatchQueue.global().async(group: group) { shutter.setPrivacyLocked(true) }
@@ -369,7 +433,7 @@ final class TrustSeamsTests: XCTestCase {
     }
 
     func testTheKeysGoBlankUnderTheLock() {
-        let shutter = PrivacyShutter(isPrivacyLocked: false)
+        let shutter = PrivacyShutter(isPrivacyLocked: false, isVaultLocked: false)
         XCTAssertFalse(shutter.shouldBlankKeyboardKeys)
         shutter.setPrivacyLocked(true)
         XCTAssertTrue(shutter.shouldBlankKeyboardKeys)
@@ -409,7 +473,7 @@ final class TrustSeamsTests: XCTestCase {
             for locked in [false, true] {
                 for car in [false, true] {
                     func decide(handoff: Bool) -> PrivateAudioDecision {
-                        BoundaryShutter.audioRouteDecision(route: route, isPrivacyLocked: locked, isHandoff: handoff, allowCarSpeaker: car)
+                        BoundaryShutter.audioRouteDecision(route: route, isPrivacyLocked: locked, isVaultLocked: false, isHandoff: handoff, allowCarSpeaker: car)
                     }
                     XCTAssertEqual(decide(handoff: true), .paused)
                     if locked { XCTAssertFalse(decide(handoff: false).playsNow) }
@@ -424,6 +488,38 @@ final class TrustSeamsTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testALockNobodyCouldReadCountsAsOn() {
+        let states: [Bool?] = [nil, true, false]
+        for privacy in states {
+            for vault in states {
+                let isOpen = privacy == false && vault == false
+                XCTAssertEqual(BoundaryShutter.isClosed(isPrivacyLocked: privacy, isVaultLocked: vault), !isOpen)
+                let shutter = PrivacyShutter(isPrivacyLocked: privacy, isVaultLocked: vault)
+                XCTAssertEqual(shutter.isClosed, !isOpen)
+                XCTAssertEqual(shutter.shouldBlankKeyboardKeys, privacy != false)
+                XCTAssertEqual(shutter.acceptResponse(ticket: shutter.beginRequest(), value: 1), isOpen ? 1 : nil)
+                for route in PrivateAudioRoute.allCases where !isOpen {
+                    XCTAssertFalse(shutter.audioRouteDecision(route: route, isHandoff: false, allowCarSpeaker: true).playsNow)
+                }
+                // Each lock by itself drops what was on its way, and going off again does not bring it back.
+                let live = PrivacyShutter(isPrivacyLocked: false, isVaultLocked: false)
+                let ticket = live.beginRequest()
+                live.setPrivacyLocked(privacy)
+                live.setVaultLocked(vault)
+                XCTAssertEqual(live.acceptResponse(ticket: ticket, value: 1), isOpen ? 1 : nil)
+                live.setPrivacyLocked(false)
+                live.setVaultLocked(false)
+                XCTAssertEqual(live.acceptResponse(ticket: ticket, value: 1), isOpen ? 1 : nil)
+                XCTAssertEqual(live.acceptResponse(ticket: live.beginRequest(), value: 1), 1)
+            }
+        }
+        XCTAssertTrue(PrivacyShutter().isClosed)
+        var word = PrivateWordGuard()
+        word.note(textBeforeCursor: "Ma", isPrivacyLocked: nil)
+        XCTAssertFalse(word.finishWord(isPrivacyLocked: false))
+        XCTAssertFalse(word.finishWord(isPrivacyLocked: nil))
     }
 
     // MARK: - Observed state
@@ -443,6 +539,36 @@ final class TrustSeamsTests: XCTestCase {
         XCTAssertEqual(state, .stale(lastObserved: "recording", observedAt: 100, ageSeconds: 60))
         state.adoptPoll("standby", at: 161)
         XCTAssertEqual(state, .fresh("standby", observedAt: 161))
+    }
+
+    func testALateAnswerChangesNothing() {
+        var state = State.unobserved
+        XCTAssertTrue(state.adoptPoll("recording", at: 100))
+        XCTAssertFalse(state.adoptPoll("idle", at: 99))
+        XCTAssertEqual(state, .fresh("recording", observedAt: 100))
+        state.pollTimedOut(at: 160)
+        let stale = State.stale(lastObserved: "recording", observedAt: 100, ageSeconds: 60)
+        for time in [0, 99, 101, 159.9] {
+            XCTAssertFalse(state.adoptPoll("idle", at: time))
+            XCTAssertFalse(state.adoptActionResponse("idle", at: time))
+            XCTAssertEqual(state, stale)
+        }
+        // An earlier timeout that comes in late does not open the way for one either.
+        state.pollTimedOut(at: 120)
+        state.refresh(at: 110, freshFor: 5)
+        XCTAssertEqual(state, stale)
+        XCTAssertFalse(state.adoptPoll("idle", at: 130))
+        XCTAssertTrue(state.adoptPoll("idle", at: 160))
+        XCTAssertEqual(state, .fresh("idle", observedAt: 160))
+    }
+
+    func testAnAnswerAtTheTimeOfTheTimeoutIsNotLostToRounding() {
+        for index in 1...2_000 {
+            let first = Double(index) * 0.1, second = first + Double(index) * 0.7
+            var state = State.fresh("x", observedAt: first)
+            state.pollTimedOut(at: second)
+            XCTAssertTrue(state.adoptPoll("y", at: second))
+        }
     }
 
     func testAnActionResponseCountsAsAPoll() {
@@ -487,8 +613,8 @@ final class TrustSeamsTests: XCTestCase {
         state.pollTimedOut(at: 130)
         state.pollTimedOut(at: 90)
         XCTAssertEqual(state, .stale(lastObserved: "x", observedAt: 100, ageSeconds: 30))
-        XCTAssertTrue(state.adoptPoll("y", at: 41))
-        XCTAssertEqual(state.currentValue, "y")
+        XCTAssertFalse(state.adoptPoll("y", at: 41), "from before the last thing heard")
+        XCTAssertEqual(state.lastObservedValue, "x")
     }
 
     func testFreshLastsForItsWindow() {
@@ -527,6 +653,441 @@ final class TrustSeamsTests: XCTestCase {
             var dumped = ""
             dump(value, to: &dumped)
             for text in ["\(value)", String(reflecting: value), dumped] { XCTAssertFalse(text.contains(secret), text) }
+        }
+    }
+
+    // MARK: - The scrubber
+
+    private func kinds(_ text: String) -> [PrivacyScrubber.Kind] { PrivacyScrubber.findings(in: text).map(\.kind) }
+
+    func testACodeSplitOverLinesIsFound() {
+        for text in [
+            "Your verification code is 123\n456", "Your verification code is 123456", "code: 12 34 56",
+            "Your verification code is 123\u{A0}\u{2009}\n\t  456", "OTP 4821", "482 913 is your Yap code",
+            "Your login code is\n\n482913", "your code is 1\u{200B}2\u{200B}3456", "Your security code is A7X9Q2"
+        ] {
+            XCTAssertEqual(kinds(text), [.oneTimeCode], text)
+            XCTAssertTrue(PrivacyScrubber.containsSecret(text))
+        }
+        XCTAssertEqual(PrivacyScrubber.scrub("Your verification code is 123\n456 ok"), "Your verification code is [code] ok")
+        for text in ["zip code 94110", "area code 4155", "error code 5003", "pin the note at 3:30", "we met 123 people"] {
+            XCTAssertEqual(kinds(text), [], text)
+        }
+    }
+
+    func testAnIndentedCardIsFound() {
+        for text in [
+            "4111 1111\n    1111 1111", "4111111111111111", "card 4111-1111-1111-1111 ok", "4111 1111\u{3000}1111\t\t1111",
+            "4111 1111\n" + String(repeating: " ", count: 500) + "1111 1111", "order 5 4111 1111 1111 1111", "3782 822463 10005"
+        ] {
+            XCTAssertEqual(kinds(text), [.paymentCard], text)
+        }
+        XCTAssertEqual(PrivacyScrubber.scrub("pay 4111 1111\n    1111 1111 now"), "pay [card] now")
+        XCTAssertEqual(kinds("4111 1111 1111 1112"), [])
+    }
+
+    func testAPasswordOnAnyLineIsFound() {
+        for text in [
+            "Notes\nxK9#mQ2$vL7!pR", "xK9#mQ2$vL7!pR", "a\r\nb\r\n  \"xK9#mQ2$vL7!pR\"\nc", "$9kL#mQ2vR!x", "password: tr0ub4dor",
+            "password is hunter2", "aB3dE6gH9kL2mN5p"
+        ] {
+            XCTAssertEqual(kinds(text), [.password], text)
+        }
+        XCTAssertEqual(PrivacyScrubber.scrub("Notes\nxK9#mQ2$vL7!pR\nBye"), "Notes\n[password]\nBye")
+        for text in ["YapSpeechService.swift", "iPhone15ProMax", "the password is wrong", "$24.99/Month", "2026-12-21T18:36:00Z", "Wi-Fi/Bluetooth"] {
+            XCTAssertEqual(kinds(text), [], text)
+        }
+    }
+
+    func testKeysAreFound() {
+        for text in [
+            "Authorization: Bearer abc123def456", "eyJhbGciOiJI.eyJzdWIiOiIx.SflKxwRJSM", "sk-abcdefghijklmnop1234",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "AKIAIOSFODNN7EXAMPLE", "api_key=abcd1234efgh"
+        ] {
+            XCTAssertEqual(kinds("first line\n" + text), [.credential], text)
+        }
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQ\nIBADAN\n-----END PRIVATE KEY-----"
+        XCTAssertEqual(PrivacyScrubber.scrub("a\n\(pem)\nb"), "a\n[key]\nb")
+        XCTAssertEqual(PrivacyScrubber.scrub("a\n-----BEGIN RSA PRIVATE KEY-----\nMIIEvQ\nIB"), "a\n[key]", "cut off")
+    }
+
+    func testALabelledPasswordIsFoundHoweverFarDown() {
+        for (text, scrubbed) in [
+            ("DB_PASSWORD=\nsecret", "DB_PASSWORD=\n[password]"), ("Password:\n\nswordfish", "Password:\n\n[password]"),
+            ("Password:\r\n\r\nswordfish", "Password:\r\n\r\n[password]"), ("password : abc", "password : [password]"),
+            ("Password:" + String(repeating: "\n \t", count: 400) + "swordfish", "Password:" + String(repeating: "\n \t", count: 400) + "[password]"),
+            ("{\"password\": \"correct horse battery\"}", "{\"password\": \"[password]\"}"), ("password: \"\nabc", "password: \"\n[password]"), ("passphrase: correct horse battery\nok", "passphrase: [password]\nok"),
+            ("DB_PASS=swordfish", "DB_PASS=[password]"),
+            ("password_2 := swordfish ok", "password_2 := [password] ok"), ("password is\n\nhunter2", "password is\n\n[password]")
+        ] {
+            XCTAssertEqual(PrivacyScrubber.scrub(text), scrubbed)
+            XCTAssertTrue(PrivacyScrubber.containsSecret(text), text)
+            XCTAssertFalse(PrivacyScrubber.containsSecret(scrubbed), scrubbed)
+        }
+    }
+
+    func testShortAndLetterOnlyKeysAreFound() {
+        for (text, scrubbed) in [
+            ("Authorization: bearer abc", "Authorization: [key]"), ("send bearer abc now", "send [key] now"),
+            ("Authorization: Basic dXNlcg==", "Authorization: Basic [key]"), ("authorization:\n\nabc", "authorization:\n\n[key]"),
+            ("api_key=abcdefghijkl", "api_key=[key]"), ("API_KEY=\n\nabc", "API_KEY=\n\n[key]"), ("x-api-key: abcdef", "x-api-key: [key]"),
+            ("AWS_SECRET_ACCESS_KEY=abcdefgh", "AWS_SECRET_ACCESS_KEY=[key]"), ("{\"accessToken\":\"abcdef\"}", "{\"accessToken\":\"[key]\"}"),
+            ("GITHUB_TOKEN=abcdef", "GITHUB_TOKEN=[key]"), ("STRIPE_KEY=abcdefgh", "STRIPE_KEY=[key]")
+        ] {
+            XCTAssertEqual(PrivacyScrubber.scrub(text, kinds: PrivacyScrubber.secrets), scrubbed)
+            XCTAssertFalse(PrivacyScrubber.containsSecret(scrubbed), scrubbed)
+        }
+        for text in ["the bearer of good news", "bearer bonds", "the key is under the mat", "a token of thanks"] {
+            XCTAssertEqual(kinds(text), [], text)
+        }
+    }
+
+    func testCoordinatesWithFewDigitsOrFractionsAreFound() {
+        for text in [
+            "37.8, -122.4", "-122.4, 37.8", "37.8 -122.4", "37.8,-122.4", "+37.8 +122.4", "37 −122", "37 -122", "−122 37", "37, −122",
+            "37½° N, 122⅛° W", "122⅛° W, 37½° N", "N 37½°, W 122⅛°", "W 122⅛° N 37½°", "37½ N 122⅛ W", "51½ -⅛", "-⅛ 51½", "51½, −⅛",
+            "37 1/2, -122 1/8", "37 1⁄2° N 122 1⁄8° W", "37½,\n\n   -122⅛", "37.8°, 122.4°", "lat: 37.8, lng: 122.4", "37 N 122 W",
+            "122 24 53 W, 37 45 35 N", "minus 33.9, 151.2"
+        ] {
+            XCTAssertEqual(PrivacyScrubber.scrub("at \(text) now"), "at [location] now", text)
+        }
+        XCTAssertEqual(PrivacyScrubber.scrub("geo:37.8,-122.4"), "geo:[location]")
+        for text in [
+            "1½ 2½ cups", "add ½ cup and ¼ spoon", "3 -2", "5 - 3", "2026-12-21 18:36", "call +44 20", "scores 1.5 and 2.5", "from 10-20 people",
+            "137.8, -200.4", "$85.50, $120.00", "version 1.2.3 -4"
+        ] {
+            XCTAssertFalse(kinds(text).contains(.coordinates), text)
+        }
+    }
+
+    func testLongRunsOfOneCharacterTakeNoTime() {
+        let start = secondsOfWork()
+        for unit in ["-", "-----BEGIN ", "1 ", "1", " ", "a.", "a@", "code ", "N 1 ", "\n", "eyJ", "key ", "1 a ", "½ ", "-½", "1/1 ",
+                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]"] {
+            _ = PrivacyScrubber.findings(in: String(repeating: unit, count: 2_500))
+        }
+        let blank = String(repeating: " \n", count: 50_000)
+        for start in ["password", "password:", "api_key", "api_key=", "bearer", "authorization:", "1", "37 N", "lat"] {
+            _ = PrivacyScrubber.findings(in: start + blank)
+        }
+        XCTAssertLessThan(secondsOfWork() - start, 12)
+        XCTAssertEqual(kinds(String(repeating: "-", count: 2_500)), [])
+        XCTAssertEqual(kinds(String(repeating: "a ", count: 300_000)), [.uncheckedText])
+    }
+
+    func testCoordinatesAreFoundHoweverTheyAreWritten() {
+        for text in [
+            "37.7749, -122.4194", "37.7749 -122.4194", "37.7749° N, 122.4194° W", "37 45 35 N, 122 24 53 W",
+            "37°45'35\"N 122°24'53\"W", "37° 45′ 35″ N, 122° 24′ 53″ W", "37 45 35 north 122 24 53 west", "37 45 35 N,\n    122 24 53 W",
+            "N 37 45 35, W 122 24 53"
+        ] {
+            XCTAssertEqual(kinds("at " + text), [.coordinates], text)
+        }
+        for text in ["go 5 north 3 west", "ratio 1.5, 2.5", "137.7749, 200.4194"] { XCTAssertEqual(kinds(text), [], text) }
+    }
+
+    func testAddressesAreToldFromPlaces() {
+        for text in ["742 Valencia St", "123 Market Street"] { XCTAssertEqual(kinds("at \(text) now"), [.streetAddress]) }
+        for text in ["99 Ranch", "Pier 39", "Studio 54", "7-Eleven", "Highway 101"] { XCTAssertEqual(kinds("at \(text) now"), []) }
+        XCTAssertEqual(PrivacyScrubber.scrub("from 99 Ranch to 742 Valencia St"), "from 99 Ranch to [address]")
+    }
+
+    func testLinksAreToldFromTechnicalWords() {
+        for text in ["例え.jp/plan", "example.com:8/private", "https://example.com", "例え.テスト", "xn--r8jz45g.jp", "localhost:3000/x", "example.sh/private"] {
+            XCTAssertEqual(PrivacyScrubber.scrub("see \(text) now"), "see [link] now", text)
+        }
+        let kept = "Node.js at 3:30 with Next.js, ASP.NET and install.sh v2.1"
+        XCTAssertEqual(PrivacyScrubber.scrub(kept), kept)
+    }
+
+    func testOnlyPlainPromptsWithNobodyInThemPass() {
+        XCTAssertTrue(PrivacyScrubber.isSafeNonHumanImagePrompt("a red cassette on black glass, 35mm"))
+        for prompt in ["a 👩‍💻", "a \u{1F600}", "a ☺", "a mаn", "a woman", "Two People", "", "   ", "a\u{200D}b", "naïve", String(repeating: "a", count: 2_001)] {
+            XCTAssertFalse(PrivacyScrubber.isSafeNonHumanImagePrompt(prompt), prompt)
+        }
+    }
+
+    // MARK: - The store
+
+    private struct Item: Codable, Equatable { var words: [String] }
+    private var folder: URL!
+
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("trust-seams-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() { try? FileManager.default.removeItem(at: folder) }
+
+    private func store(_ directory: URL? = nil, maximumBytes: Int = 10_000, lockTimeout: TimeInterval = 60) throws -> AtomicProtectedStore<Item> {
+        try AtomicProtectedStore(
+            directory: directory ?? folder, fileName: "items.json", maximumBytes: maximumBytes, lockTimeout: lockTimeout)
+    }
+
+    private func path(_ name: String) -> String { folder.appendingPathComponent(name).path }
+
+    private func assertThrows(_ expected: ProtectedStoreError, line: UInt = #line, _ body: () throws -> Void) {
+        XCTAssertThrowsError(try body(), line: line) { XCTAssertEqual($0 as? ProtectedStoreError, expected, line: line) }
+    }
+
+    func testAValueIsKeptAndReset() throws {
+        let store = try store(folder.appendingPathComponent("new/deep"))
+        XCTAssertNil(try store.load().value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path("new")), "reading makes nothing")
+        try store.update { XCTAssertNil($0); return Item(words: ["a"]) }
+        let read = try store.load()
+        XCTAssertEqual(read.value, Item(words: ["a"]))
+        let stamp = try store.reset()
+        XCTAssertNotEqual(stamp, read.stamp)
+        XCTAssertNil(try store.load().value)
+        XCTAssertEqual(try store.load().stamp, stamp)
+        assertThrows(.superseded) { try store.save(Item(words: ["late"]), readWith: read.stamp) }
+        XCTAssertNil(try store.load().value)
+        try store.save(Item(words: ["b"]), readWith: stamp)
+        XCTAssertEqual(try store.load().value, Item(words: ["b"]))
+        XCTAssertFalse("\(try store.load())".contains("b\""))
+    }
+
+    func testDataFromBeforeAnInterruptedResetDoesNotCount() throws {
+        let store = try store()
+        try store.update { _ in Item(words: ["a"]) }
+        let old = try Data(contentsOf: folder.appendingPathComponent("items.json"))
+        try store.reset()
+        try old.write(to: folder.appendingPathComponent("items.json"))
+        XCTAssertNil(try store.load().value)
+    }
+
+    func testLinksAreRefusedWhereverTheyAre() throws {
+        let elsewhere = folder.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let bait = elsewhere.appendingPathComponent("bait")
+        try Data("bait".utf8).write(to: bait)
+
+        for target in [elsewhere.path, path("nowhere")] {
+            let link = path("linked")
+            XCTAssertEqual(symlink(target, link), 0)
+            for url in [URL(fileURLWithPath: link), URL(fileURLWithPath: link + "/"), URL(fileURLWithPath: link + "/.")] {
+                let store = try store(url)
+                assertThrows(.symbolicLink) { _ = try store.load() }
+                assertThrows(.symbolicLink) { try store.update { _ in Item(words: []) } }
+                assertThrows(.symbolicLink) { try store.reset() }
+            }
+            unlink(link)
+        }
+        for name in ["items.json", ".items.json.stamp", ".items.json.lock"] {
+            for target in [bait.path, path("nowhere")] {
+                unlink(path(name))
+                XCTAssertEqual(symlink(target, path(name)), 0)
+                let store = try store()
+                assertThrows(.symbolicLink) { _ = try store.load() }
+                assertThrows(.symbolicLink) { try store.update { _ in Item(words: []) } }
+                assertThrows(.symbolicLink) { try store.reset() }
+                var info = stat()
+                XCTAssertEqual(lstat(path(name), &info), 0, "the link is left where it is")
+                unlink(path(name))
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: bait), Data("bait".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path("nowhere")))
+    }
+
+    private func assertRefused(_ error: ProtectedStoreError, at directory: URL, line: UInt = #line) throws {
+        let store = try store(directory)
+        assertThrows(error, line: line) { _ = try store.load() }
+        assertThrows(error, line: line) { try store.update { _ in Item(words: []) } }
+        assertThrows(error, line: line) { try store.reset() }
+    }
+
+    func testALinkAnywhereOnTheWayIsRefused() throws {
+        let other = folder.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other.appendingPathComponent("there"), withIntermediateDirectories: true)
+        XCTAssertEqual(symlink("other", path("via")), 0)
+        XCTAssertEqual(symlink("nowhere", path("dangling")), 0)
+        for way in ["via/sub", "via/sub/deep", "via/there", "via/there/deep", "dangling/sub", "dangling/sub/deep"] {
+            try assertRefused(.symbolicLink, at: folder.appendingPathComponent(way))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: other.path), ["there"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: other.path + "/there"), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path("nowhere")))
+        try Data().write(to: folder.appendingPathComponent("file"))
+        try assertRefused(.unexpectedFileType, at: folder.appendingPathComponent("file/sub"))
+    }
+
+    func testAPathThatGoesBackUpIsRefusedAsItStands() throws {
+        XCTAssertEqual(symlink("/", path("via")), 0)
+        for url in [
+            URL(fileURLWithPath: path("via/../x")), URL(fileURLWithPath: path("x/..")), URL(fileURLWithPath: path("../x")),
+            URL(string: "file://\(folder.path)/a/%2E%2E/x")!, URL(fileURLWithPath: "../x", relativeTo: folder),
+            URL(fileURLWithPath: "x", relativeTo: URL(fileURLWithPath: path("a/../b/"))), URL(string: "https://example.com/x")!
+        ] {
+            assertThrows(.invalidConfiguration) { _ = try self.store(url) }
+        }
+        // Two dots inside a name are only a name.
+        try store(folder.appendingPathComponent("a..b/...")).update { _ in Item(words: ["a"]) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path("a..b/.../items.json")))
+    }
+
+    func testOnlyTheSystemsOwnLinksAreFollowed() throws {
+        let name = "trust-seams-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: "/private/tmp/\(name)") }
+        try store(URL(fileURLWithPath: "/tmp/\(name)/sub")).update { _ in Item(words: ["a"]) }
+        XCTAssertEqual(try store(URL(fileURLWithPath: "/private/tmp/\(name)/sub")).load().value, Item(words: ["a"]))
+        for start in ["/tmpfoo", "/varfoo", "/data/var"] {
+            XCTAssertNil(try store(URL(fileURLWithPath: "\(start)-\(name)")).load().value)
+        }
+        XCTAssertEqual(mkdir(path("var"), 0o700), 0)
+        try store(folder.appendingPathComponent("var")).update { _ in Item(words: ["b"]) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path("var/items.json")))
+    }
+
+    func testABusyLockIsGivenUpOn() throws {
+        try store().update { _ in Item(words: ["a"]) }
+        let other = open(path(".items.json.lock"), O_RDWR)
+        XCTAssertEqual(flock(other, LOCK_EX), 0)
+        let start = ProcessInfo.processInfo.systemUptime
+        for timeout in [0, 0.1] {
+            let store = try store(lockTimeout: timeout)
+            assertThrows(.lockTimedOut) { _ = try store.load() }
+            assertThrows(.lockTimedOut) { try store.update { _ in XCTFail("ran"); return Item(words: []) } }
+            assertThrows(.lockTimedOut) { try store.reset() }
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 30)
+        close(other)
+        XCTAssertEqual(try store(lockTimeout: 5).load().value, Item(words: ["a"]))
+        let inside = try store(lockTimeout: 0.05)
+        assertThrows(.lockTimedOut) { try inside.update { _ in try inside.load().value ?? Item(words: []) } }
+        XCTAssertEqual(try AtomicProtectedStore<Item>(directory: folder, fileName: "a", maximumBytes: 1).lockTimeout, 2)
+        for timeout in [Double.nan, .infinity, -1] { assertThrows(.invalidConfiguration) { _ = try self.store(lockTimeout: timeout) } }
+    }
+
+    func testTheLockFileStaysAndManyMayMakeItAtOnce() throws {
+        for round in 0..<30 {
+            let place = folder.appendingPathComponent("round-\(round)/deep")
+            let errors = NSMutableArray()
+            let errorLock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                do {
+                    try self.store(place).update { Item(words: ($0?.words ?? []) + ["x"]) }
+                } catch { errorLock.withLock { errors.add("\(error)") } }
+            }
+            XCTAssertEqual(errors, [])
+            XCTAssertEqual(try store(place).load().value?.words.count, 8)
+        }
+        try store().update { _ in Item(words: []) }
+        var before = stat(), after = stat()
+        XCTAssertEqual(lstat(path(".items.json.lock"), &before), 0)
+        try store().reset()
+        XCTAssertEqual(lstat(path(".items.json.lock"), &after), 0)
+        XCTAssertEqual(before.st_ino, after.st_ino)
+    }
+
+    func testAPipeOrAFolderInPlaceOfTheFileIsRefused() throws {
+        XCTAssertEqual(mkfifo(path("items.json"), 0o600), 0)
+        assertThrows(.unexpectedFileType) { _ = try self.store().load() }
+        unlink(path("items.json"))
+        XCTAssertEqual(mkdir(path("items.json"), 0o700), 0)
+        assertThrows(.unexpectedFileType) { _ = try self.store().load() }
+        assertThrows(.unexpectedFileType) { _ = try self.store(self.folder.appendingPathComponent(".items.json.lock")).load() }
+    }
+
+    func testCorruptIsNotEmpty() throws {
+        let store = try store()
+        try store.update { _ in Item(words: ["a"]) }
+        for junk in ["", "{", "{\"words\":[]}", "null"] {
+            try Data(junk.utf8).write(to: folder.appendingPathComponent("items.json"))
+            assertThrows(.corrupt) { _ = try store.load() }
+            assertThrows(.corrupt) { try store.update { _ in XCTFail("asked"); return Item(words: []) } }
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("items.json")), Data(junk.utf8))
+        }
+        try store.reset()
+        XCTAssertNil(try store.load().value)
+        try Data("not a stamp".utf8).write(to: folder.appendingPathComponent(".items.json.stamp"))
+        assertThrows(.corrupt) { _ = try store.load() }
+        try store.reset()
+        try store.update { _ in Item(words: ["b"]) }
+        unlink(path(".items.json.stamp"))
+        assertThrows(.corrupt) { _ = try store.load() }
+    }
+
+    func testSizeIsCheckedBeforeReadingAndBeforeWriting() throws {
+        let small = try store(maximumBytes: 200)
+        try small.update { _ in Item(words: ["a"]) }
+        assertThrows(.tooLarge) { try small.update { _ in Item(words: Array(repeating: "word", count: 100)) } }
+        XCTAssertEqual(try small.load().value, Item(words: ["a"]))
+        // A sparse file of a terabyte: reading it at all would not end well.
+        XCTAssertEqual(truncate(path("items.json"), 1 << 40), 0)
+        assertThrows(.tooLarge) { _ = try small.load() }
+        let largest = try store(maximumBytes: .max)
+        XCTAssertEqual(largest.maximumBytes, AtomicProtectedStore<Item>.largestAllowedSize)
+        assertThrows(.tooLarge) { _ = try largest.load() }
+        try small.reset()
+        XCTAssertNil(try small.load().value)
+    }
+
+    func testNamesAndLimitsThatMakeNoSenseAreRefused() {
+        for name in ["", ".", "..", "a/b", "../a", ".hidden", "a\0b", String(repeating: "a", count: 300)] {
+            assertThrows(.invalidConfiguration) { _ = try AtomicProtectedStore<Item>(directory: self.folder, fileName: name, maximumBytes: 10) }
+        }
+        for limit in [0, -1, Int.min] { assertThrows(.invalidConfiguration) { _ = try self.store(maximumBytes: limit) } }
+    }
+
+    func testAFailedChangeLeavesTheOldValue() throws {
+        struct Stop: Error {}
+        let store = try store()
+        try store.update { _ in Item(words: ["a"]) }
+        XCTAssertThrowsError(try store.update { _ in throw Stop() })
+        XCTAssertEqual(try store.load().value, Item(words: ["a"]))
+        let numbers = try AtomicProtectedStore<Double>(directory: folder, fileName: "n.json", maximumBytes: 500)
+        for value in [Double.nan, .infinity] { assertThrows(.couldNotEncode) { try numbers.update { _ in value } } }
+        XCTAssertNil(try numbers.load().value)
+    }
+
+    func testNoChangeIsLostAndNoDescriptorIsLeftOpen() throws {
+        func openFiles() -> Int { (0..<Int32(1_024)).filter { fcntl($0, F_GETFD) != -1 }.count }
+        try store().update { _ in Item(words: []) }
+        let before = openFiles()
+        DispatchQueue.concurrentPerform(iterations: 60) { index in
+            // One store each, as separate processes would have.
+            let store = try? self.store()
+            _ = try? store?.update { Item(words: ($0?.words ?? []) + ["\(index)"]) }
+            _ = try? store?.load()
+        }
+        XCTAssertEqual(try store().load().value?.words.count, 60)
+        XCTAssertLessThan(openFiles() - before, 20, "each round would leave at least one")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path(".items.json.new")))
+    }
+
+    func testAnotherHolderOfTheLockIsWaitedFor() throws {
+        let store = try store()
+        try store.update { _ in Item(words: []) }
+        let other = open(path(".items.json.lock"), O_RDWR)
+        XCTAssertEqual(flock(other, LOCK_EX), 0)
+        let done = expectation(description: "loaded")
+        var released = false
+        let guardLock = NSLock()
+        DispatchQueue.global().async {
+            _ = try? store.load()
+            guardLock.withLock { XCTAssertTrue(released) }
+            done.fulfill()
+        }
+        usleep(200_000)
+        guardLock.withLock { released = true }
+        close(other)
+        wait(for: [done], timeout: 60)
+    }
+
+    func testFilesAreProtectedAndPrivate() throws {
+        let store = try store()
+        try store.update { _ in Item(words: ["a"]) }
+        for name in ["items.json", ".items.json.stamp", ".items.json.lock"] {
+            var info = stat()
+            XCTAssertEqual(lstat(path(name), &info), 0)
+            XCTAssertEqual(info.st_mode & 0o077, 0)
+            let file = open(path(name), O_RDONLY)
+            defer { close(file) }
+            let level = fcntl(file, F_GETPROTECTIONCLASS)
+            // Where the disk has protection classes at all, it is the one asked for.
+            if level > 0 { XCTAssertEqual(level, 2, name) }
         }
     }
 }

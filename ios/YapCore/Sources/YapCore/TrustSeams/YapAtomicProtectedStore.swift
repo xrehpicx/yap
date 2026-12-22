@@ -1,11 +1,11 @@
-import Darwin
 import Foundation
 
 /// Why a store would not read or write. None of these carries a path or any contents.
 public enum YapProtectedStoreError: Error, Equatable, Sendable {
-    /// Not a plain file name, or a size limit that is not one.
+    /// Not a plain file name, a folder path with `..` in it, or a limit that is not one.
     case invalidConfiguration
-    /// A symbolic link stands where the folder or one of the files belongs, live or dangling.
+    /// A symbolic link stands where one of the files belongs, or anywhere on the way to the
+    /// folder, live or dangling.
     case symbolicLink
     /// Something else that is not a file, or not a folder, stands there.
     case unexpectedFileType
@@ -14,6 +14,9 @@ public enum YapProtectedStoreError: Error, Equatable, Sendable {
     case corrupt
     /// The store was reset since the caller last read it.
     case superseded
+    /// Somebody else had the store for as long as this was willing to wait. Nothing was read
+    /// or written, and it is fine to try again.
+    case lockTimedOut
     case couldNotEncode
     /// The file could not be protected, so nothing was written.
     case couldNotProtect
@@ -24,9 +27,10 @@ public enum YapProtectedStoreError: Error, Equatable, Sendable {
 /// One value in one JSON file, shared safely by the app and its extensions.
 ///
 /// - Every read and write holds a `flock` on a file next to it, so two processes, or two
-///   threads, never work on it at the same time.
-/// - The folder is opened once and everything else is opened relative to it without following
-///   links, so nothing can be swapped underneath between a check and its use.
+///   threads, never work on it at the same time. The lock file is never removed.
+/// - The folder is opened once, with no link followed anywhere on the way there, and
+///   everything else is opened relative to it. Nothing can be swapped underneath between a
+///   check and its use.
 /// - The size is checked before anything is read into memory.
 /// - A file is replaced whole, by a rename.
 /// - Each reset leaves a new random stamp. A value read before the reset cannot be written
@@ -35,7 +39,8 @@ public enum YapProtectedStoreError: Error, Equatable, Sendable {
 /// Only "there is no file" reads as empty. Everything else that is wrong throws, so that
 /// trouble reading is never answered by writing over what is there.
 ///
-/// Calls wait for the lock. Keep `transform` short, and do not use the same store inside it.
+/// Calls wait for the lock, but never longer than `lockTimeout`. Keep `transform` short, and do
+/// not use the same store inside it: that only waits for itself and times out.
 public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable {
     public struct Snapshot {
         public let value: Value?
@@ -45,22 +50,30 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
 
     /// The most a store takes, whatever limit it is given.
     public static var largestAllowedSize: Int { 64 * 1_024 * 1_024 }
+    /// The longest a store waits for its lock, whatever it is given.
+    public static var longestLockTimeout: TimeInterval { 60 }
 
     public let maximumBytes: Int
-    private let directoryPath: String
+    /// In seconds.
+    public let lockTimeout: TimeInterval
+    /// What to go through from `/` to reach the folder.
+    private let folders: [String]
+    private let threads = NSLock()
     private let dataName: String
     private let stampName: String
     private let lockName: String
     private let temporaryName: String
 
-    /// Throws `invalidConfiguration` unless `fileName` is a plain name and `maximumBytes` is
-    /// above zero.
-    public init(directory: URL, fileName: String, maximumBytes: Int) throws {
-        guard directory.isFileURL, !fileName.isEmpty, !fileName.hasPrefix("."), fileName.utf8.count <= 200,
-              !fileName.contains("/"), !fileName.unicodeScalars.contains("\0"), maximumBytes > 0
+    /// Throws `invalidConfiguration` unless `directory` is a full path without `..`, `fileName`
+    /// is a plain name, `maximumBytes` is above zero and `lockTimeout` is not below it.
+    public init(directory: URL, fileName: String, maximumBytes: Int, lockTimeout: TimeInterval = 2) throws {
+        guard let folders = Self.folders(to: directory),
+              !fileName.isEmpty, !fileName.hasPrefix("."), fileName.utf8.count <= 200,
+              !fileName.contains("/"), !fileName.unicodeScalars.contains("\0"),
+              maximumBytes > 0, lockTimeout.isFinite, lockTimeout >= 0
         else { throw YapProtectedStoreError.invalidConfiguration }
-        // Without the trailing slash or dot that would make the system follow a link here.
-        directoryPath = directory.standardizedFileURL.path
+        self.folders = folders
+        self.lockTimeout = min(lockTimeout, Self.longestLockTimeout)
         self.maximumBytes = min(maximumBytes, Self.largestAllowedSize)
         dataName = fileName
         stampName = ".\(fileName).stamp"
@@ -73,16 +86,16 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
     public func load() throws -> Snapshot {
         guard let folder = try openFolder(create: false) else { return Snapshot(value: nil, stamp: nil) }
         defer { close(folder) }
-        return try withLock(in: folder, LOCK_SH) { try read(in: folder) }
+        return try withLock(in: folder) { try readSnapshot(in: folder) }
     }
 
     /// Reads, changes and writes under one lock. Nothing is written if `transform` throws.
     @discardableResult
     public func update(_ transform: (Value?) throws -> Value) throws -> Snapshot {
         try withLockedFolder { folder in
-            let current = try read(in: folder)
+            let current = try readSnapshot(in: folder)
             let value = try transform(current.value)
-            return try write(value, stamp: current.stamp, in: folder)
+            return try writeSnapshot(value, stamp: current.stamp, in: folder)
         }
     }
 
@@ -91,9 +104,9 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
     @discardableResult
     public func save(_ value: Value, readWith stamp: UUID?) throws -> Snapshot {
         try withLockedFolder { folder in
-            let current = try read(in: folder)
+            let current = try readSnapshot(in: folder)
             guard current.stamp == stamp else { throw YapProtectedStoreError.superseded }
-            return try write(value, stamp: current.stamp, in: folder)
+            return try writeSnapshot(value, stamp: current.stamp, in: folder)
         }
     }
 
@@ -120,7 +133,7 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
         var value: Content
     }
 
-    private func read(in folder: Int32) throws -> Snapshot {
+    private func readSnapshot(in folder: Int32) throws -> Snapshot {
         let stampData = try contents(of: stampName, in: folder, limit: 64)
         let data = try contents(of: dataName, in: folder, limit: maximumBytes)
         guard let stampData else {
@@ -138,7 +151,7 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
         return Snapshot(value: envelope.stamp == stamp ? envelope.value : nil, stamp: stamp)
     }
 
-    private func write(_ value: Value, stamp current: UUID?, in folder: Int32) throws -> Snapshot {
+    private func writeSnapshot(_ value: Value, stamp current: UUID?, in folder: Int32) throws -> Snapshot {
         let stamp = current ?? UUID()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -153,48 +166,133 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
 
     // MARK: Folder and lock
 
-    private func openFolder(create: Bool) throws -> Int32? {
-        var info = stat()
-        if lstat(directoryPath, &info) != 0 {
-            guard errno == ENOENT else { throw YapProtectedStoreError.system(errno) }
-            guard create else { return nil }
-            // Failing here is fine: opening it below says what is wrong.
-            try? FileManager.default.createDirectory(
-                atPath: directoryPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
-            )
-        } else if info.st_mode & S_IFMT == S_IFLNK {
-            throw YapProtectedStoreError.symbolicLink
+    /// The names on the way to `directory`, or nil for a path this will not use.
+    ///
+    /// Nothing here looks at the disk or tidies the path up. `link/../x` is not `x`, so a path
+    /// with `..` in it is refused as it stands.
+    private static func folders(to directory: URL) -> [String]? {
+        guard directory.isFileURL else { return nil }
+        // `path` has already taken out the `..` of a URL that was made relative to another.
+        var part: URL? = directory
+        while let url = part {
+            if url.relativePath.split(separator: "/").contains("..") { return nil }
+            part = url.baseURL
         }
-        let folder = Self.retrying { open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
-        guard folder >= 0 else { throw Self.openError(errno) }
+        let path = directory.path
+        guard path.hasPrefix("/"), !path.unicodeScalars.contains("\0") else { return nil }
+        var names = path.split(separator: "/").map(String.init).filter { $0 != "." }
+        guard !names.contains("..") else { return nil }
+        // The two links the system itself puts at the front of ordinary paths.
+        if names.first == "var" || names.first == "tmp" { names.insert("private", at: 0) }
+        return names
+    }
+
+    private static var folderFlags: Int32 { O_RDONLY | O_DIRECTORY | O_CLOEXEC }
+
+    /// Nil if the folder is not there and `create` is false.
+    private func openFolder(create: Bool) throws -> Int32? {
+        // As much of the way as there is. The system refuses a link at any point of it.
+        var depth = folders.count
+        var folder: Int32
+        while true {
+            let path = "/" + folders[..<depth].joined(separator: "/")
+            folder = Self.retrying { open(path, Self.folderFlags | O_NOFOLLOW_ANY) }
+            if folder >= 0 { break }
+            let code = errno
+            guard code == ENOENT, depth > 0 else { throw Self.openError(code) }
+            guard create else { return nil }
+            depth -= 1
+        }
+        // The rest is made one folder at a time, each inside the one just opened.
+        for name in folders[depth...] {
+            let parent = folder
+            defer { close(parent) }
+            if mkdirat(parent, name, 0o700) != 0, errno != EEXIST { throw YapProtectedStoreError.system(errno) }
+            folder = Self.retrying { openat(parent, name, Self.folderFlags | O_NOFOLLOW) }
+            guard folder >= 0 else {
+                let code = errno
+                // For a link put there just now the system only says that it is not a folder.
+                var info = stat()
+                if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFLNK {
+                    throw YapProtectedStoreError.symbolicLink
+                }
+                throw Self.openError(code)
+            }
+        }
         return folder
     }
 
     private func withLockedFolder<Result>(_ body: (Int32) throws -> Result) throws -> Result {
         guard let folder = try openFolder(create: true) else { throw YapProtectedStoreError.system(ENOENT) }
         defer { close(folder) }
-        return try withLock(in: folder, LOCK_EX) { try body(folder) }
+        return try withLock(in: folder) { try body(folder) }
     }
 
-    private func withLock<Result>(in folder: Int32, _ kind: Int32, _ body: () throws -> Result) throws -> Result {
-        for _ in 0..<16 {
-            try requireFileOrNothing(lockName, in: folder)
-            let file = Self.retrying {
-                openat(folder, lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-            }
-            guard file >= 0 else { throw Self.openError(errno) }
+    /// How long is left to wait. Runs on a clock that nobody can set.
+    private struct Patience {
+        private let end: TimeInterval
+        private var pause: TimeInterval = 0.001
+
+        init(_ seconds: TimeInterval) { end = ProcessInfo.processInfo.systemUptime + seconds }
+
+        /// Waits a moment, or throws if there is no time left.
+        mutating func wait() throws {
+            let left = end - ProcessInfo.processInfo.systemUptime
+            guard left > 0 else { throw YapProtectedStoreError.lockTimedOut }
+            usleep(useconds_t(max(1, min(pause, left) * 1_000_000)))
+            pause = min(pause * 2, 0.02)
+        }
+    }
+
+    private func withLock<Result>(in folder: Int32, _ body: () throws -> Result) throws -> Result {
+        var patience = Patience(lockTimeout)
+        while !threads.try() { try patience.wait() }
+        defer { threads.unlock() }
+        while true {
+            let file = try openLockFile(in: folder, &patience)
             defer { close(file) }
-            try Self.protect(file)
-            guard Self.retrying({ flock(file, kind) }) == 0 else { throw YapProtectedStoreError.system(errno) }
+            while flock(file, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK || errno == EINTR else { throw YapProtectedStoreError.system(errno) }
+                try patience.wait()
+            }
             defer { _ = flock(file, LOCK_UN) }
-            // If the lock file was deleted while this waited, others are locking a new one.
+            // This never removes the lock file. If something else did while this waited, others
+            // are locking a new one.
             var held = stat(), named = stat()
             guard fstat(file, &held) == 0 else { throw YapProtectedStoreError.system(errno) }
             guard fstatat(folder, lockName, &named, AT_SYMLINK_NOFOLLOW) == 0,
-                  held.st_ino == named.st_ino, held.st_dev == named.st_dev else { continue }
+                  held.st_ino == named.st_ino, held.st_dev == named.st_dev else {
+                try patience.wait()
+                continue
+            }
+            try Self.protect(file)
             return try body()
         }
-        throw YapProtectedStoreError.system(EAGAIN)
+    }
+
+    /// Opens the lock file, and makes it only when it is not there. Several callers making the
+    /// same file at once with a plain `O_CREAT` can be told on APFS that it does not exist.
+    private func openLockFile(in folder: Int32, _ patience: inout Patience) throws -> Int32 {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var code = ENOENT
+        for _ in 0..<64 {
+            try requireFileOrNothing(lockName, in: folder)
+            var file = Self.retrying { openat(folder, lockName, flags) }
+            if file < 0, errno == ENOENT {
+                file = Self.retrying { openat(folder, lockName, flags | O_CREAT | O_EXCL, 0o600) }
+            }
+            if file >= 0 {
+                var info = stat()
+                if fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG { return file }
+                close(file)
+                throw YapProtectedStoreError.unexpectedFileType
+            }
+            code = errno
+            // Somebody else was making it at the same moment.
+            guard code == EEXIST || code == ENOENT else { throw Self.openError(code) }
+            try patience.wait()
+        }
+        throw YapProtectedStoreError.system(code)
     }
 
     // MARK: Files
@@ -216,7 +314,7 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
         while true {
-            let count = Self.retrying { Darwin.read(file, &buffer, buffer.count) }
+            let count = Self.retrying { read(file, &buffer, buffer.count) }
             guard count >= 0 else { throw YapProtectedStoreError.system(errno) }
             if count == 0 { return data }
             data.append(contentsOf: buffer[0..<count])
@@ -246,7 +344,7 @@ public final class YapAtomicProtectedStore<Value: Codable>: @unchecked Sendable 
             var written = 0
             while written < bytes.count {
                 let count = Self.retrying {
-                    Darwin.write(file, bytes.baseAddress! + written, bytes.count - written)
+                    write(file, bytes.baseAddress! + written, bytes.count - written)
                 }
                 guard count > 0 else { throw YapProtectedStoreError.system(count < 0 ? errno : EIO) }
                 written += count

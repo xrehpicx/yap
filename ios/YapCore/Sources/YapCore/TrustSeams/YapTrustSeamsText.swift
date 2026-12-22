@@ -165,14 +165,20 @@ enum YapTextSpans {
     }
 
     static func overlaps(_ range: NSRange, anyOf sorted: [NSRange]) -> Bool {
-        // The first span that ends after this one starts is the only one that can touch it.
+        !touching(range, in: sorted).isEmpty
+    }
+
+    /// The spans that share something with `range`. They have to be in order and apart, as
+    /// `merged` leaves them.
+    static func touching(_ range: NSRange, in sorted: [NSRange]) -> ArraySlice<NSRange> {
+        // The first span that ends after this one starts, and the ones right behind it.
         var low = 0
         var high = sorted.count
         while low < high {
             let middle = (low + high) / 2
             if NSMaxRange(sorted[middle]) <= range.location { low = middle + 1 } else { high = middle }
         }
-        return low < sorted.count && sorted[low].location < NSMaxRange(range)
+        return sorted[low...].prefix { $0.location < NSMaxRange(range) }
     }
 }
 
