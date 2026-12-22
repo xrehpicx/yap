@@ -214,7 +214,7 @@ enum PhoneSyncSelection {
         // Where an image is selected the text has an object replacement character.
         let text = PhoneSyncText.pasteable(selection.text.replacingOccurrences(of: "\u{FFFC}", with: ""))
         guard !text.isEmpty else { return .declined(.empty) }
-        guard !PhoneSyncSecrets.isSensitive(String(text.prefix(maxCharacters + secretMargin))) else {
+        guard !PhoneSyncSecrets.isSensitive(text, within: maxCharacters + secretMargin) else {
             return .declined(.sensitiveText)
         }
         let sendable = selection.clipped ? text.dropLast(clippedTail) : text[...]
@@ -230,19 +230,24 @@ enum PhoneSyncSelection {
 /// Text that is plainly a password, a key, a one-time code or a card number. Refusing something
 /// harmless costs a copy and paste; sending a secret cannot be undone, so doubt refuses.
 enum PhoneSyncSecrets {
-    static func isSensitive(_ raw: String) -> Bool {
-        let text = plain(raw)
+    /// Looks at the first `limit` characters, not counting repeated whitespace: however far apart
+    /// the halves of a number are, both are seen.
+    static func isSensitive(_ raw: String, within limit: Int = .max) -> Bool {
+        let text = String(plain(raw).prefix(limit))
         return isOneTimeCode(text) || patterns.contains { matches($0, text) } || hasCardNumber(text)
     }
 
-    /// ASCII digits, spaces and hyphens in place of their look-alikes, and no invisible characters,
-    /// so that how a number was typeset does not matter.
+    /// ASCII digits and hyphens in place of their look-alikes, one space for any run of whitespace
+    /// or line breaks, and no invisible characters, so that how a number was typeset does not matter.
     private static func plain(_ raw: String) -> String {
         var out = String.UnicodeScalarView()
         for scalar in raw.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                if out.last != " " { out.append(" ") }
+                continue
+            }
             switch scalar.properties.generalCategory {
             case .format: continue
-            case .spaceSeparator: out.append(" ")
             case .dashPunctuation: out.append("-")
             case .decimalNumber:
                 out.append(contentsOf: String(Int(scalar.properties.numericValue ?? 0)).unicodeScalars)
@@ -270,7 +275,7 @@ enum PhoneSyncSecrets {
         // A JWT: `{"` in base64url.
         #"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}"#,
         // PEM. The dashes are plain hyphens by now, whatever the page made of them.
-        #"-{3,}\s?(?:BEGIN|END)\b"#,
+        #"-{3}\s?(?:BEGIN|END)\b"#,
         // HTTP credentials of any length.
         #"(?i)\bbearer\s+\S+"#,
         #"(?i)\bbasic\s+[A-Za-z0-9+/=]{6,}"#,
@@ -296,7 +301,7 @@ enum PhoneSyncSecrets {
     /// 4 to 8 digits, together or in the halves they are often shown in.
     private static let codeDigits = #"(?<![A-Za-z0-9])"# + codeDigitGroups
     private static let codeDigitGroups =
-        #"(?:[0-9]{4,8}|[0-9]{2,4}[ -][0-9]{2,4}|[0-9](?:[ -][0-9]){3,7})(?![A-Za-z0-9])"#
+        #"(?:[0-9]{4,8}|[0-9]{2,4}[ -]{1,3}[0-9]{2,4}|[0-9](?:[ -]{1,3}[0-9]){3,7})(?![A-Za-z0-9])"#
 
     /// What a message calls the one-time code it brings.
     private static let codeWords =
@@ -310,7 +315,7 @@ enum PhoneSyncSecrets {
 
     /// 4 to 8 digits and nothing else, together or in the halves they are often shown in.
     private static func isOneTimeCode(_ text: String) -> Bool {
-        matches(#"^(?:(?:G-)?[0-9]{4,8}|[0-9]{2,4}[ -][0-9]{2,4}|[0-9](?:[ -][0-9]){3,7})$"#, text)
+        matches("^(?:G-)?" + codeDigitGroups + "$", text)
     }
 
     /// 13 to 19 digits that pass the Luhn check, in one piece or in groups, on one line or
@@ -319,7 +324,7 @@ enum PhoneSyncSecrets {
     /// the last group of a card is ever shorter than three digits; others are a table of numbers.
     private static func hasCardNumber(_ text: String) -> Bool {
         var rest = text[...]
-        while let run = rest.range(of: #"[0-9](?:[\s-]{0,3}[0-9]){12,}"#, options: .regularExpression) {
+        while let run = rest.range(of: #"[0-9](?:[ -]*[0-9]){12,}"#, options: .regularExpression) {
             let groups = rest[run].split(whereSeparator: { $0.isWhitespace || $0 == "-" })
             for first in groups.indices {
                 var digits = ""

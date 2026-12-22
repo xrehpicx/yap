@@ -593,14 +593,18 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         "Your one-time password for Acme is 48291034", "Your code is 482-913", "PIN: 4821",
         "Code: 123456", "Google code: 123456", "G-123456", "PIN: 4829", "Use G-123456 to continue", "code 123456",
         "CODE - 4829", "Code\n\n123 456", "code=\"123456\"", "Code123456", "Backup codes: 1234 5678", "pin number is 4829",
+        "Your verification code is 123\n456", "Your verification code is 123 \r\n\t\u{00A0} 456", "Code: 123 -\n 456",
+        "Your verification code is\u{2028}1\n2\n3\n4\n5\n6", "123\n\n456 is your Acme code",
         "123456 is your PIN", "4829 Acme login code", "123456 code", "error code 5021",
     ]
-    private let codes = ["1234", "123456", "12345678", " 482913\n", "123 456", "123-456", "1 2 3 4 5 6", "G-482913", "١٢٣٤٥٦"]
+    private let codes = ["1234", "123456", "12345678", " 482913\n", "123 456", "123-456", "1 2 3 4 5 6", "G-482913", "١٢٣٤٥٦", "123\n   456"]
     private let cards = [
         "4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111", "378282246310005", "3782 822463 10005",
         "Card 5555 5555 5555 4444 exp 12/29", "call 415 555 0123 4111 1111 1111 1111", "4111\u{00A0}1111\u{2013}1111 1111",
         "41111111\u{200B}11111111", "6011111111111117", "6304 0000 0000 0000 00",
         "4111\n1111\n1111\n1111", "Card:\r\n4111 1111\r\n1111 1111", "3782\t822463\n10005",
+        "4111 1111\n    1111 1111", "4111\n\n\t\t\u{3000}\u{00A0}  1111\r\n\r\n1111 \u{200B} \u{2029} 1111",
+        "4111 1111\n    - 1111 1111", "4111 1111" + String(repeating: " ", count: 1_500) + "1111 1111",
     ]
 
     func testReachRefusesSecretsCodesAndCards() async throws {
@@ -626,6 +630,7 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             "Forgot your password?", "https://yap.example/docs?page=2", "hey Jude",
             "30ccfd9a8703a2cd942912d1986604d7d9d89a00", "max_tokens = 4096", "compass: north", "bypass = on",
             "error code E5021", "Clean up the code. 2026 can wait", "opcode 5021", "Code review for 12 files", "Pin the 2026 roadmap", "Review the security code today", "4111\n1111\n1111\n1112",
+            "4111 1111\n    1111 1112", "Chapter 12\n\n    34 pages",
         ]
         for text in harmless {
             mac.selected = text
