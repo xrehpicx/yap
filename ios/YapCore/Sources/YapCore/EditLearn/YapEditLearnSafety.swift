@@ -87,6 +87,7 @@ public struct YapEditLearnSensitivity: OptionSet, Sendable {
     }
 
     /// Whether the word right after this lowercased one may be a key: "bearer …", "api-key …".
+    /// `YapEditLearnScanner.announcesKey` also knows the labels that are several words.
     static func isKeyLead(_ word: String) -> Bool {
         isSecretLabel(word) || YapEditLearnScanner.schemes.contains(word) || YapEditLearnScanner.isKeyLabel(word)
     }
@@ -574,27 +575,94 @@ struct YapEditLearnScanner {
         authorization header headers scheme flow type support refresh handling setup idea income
         """.split(whereSeparator: \.isWhitespace).map(String.init))
 
-    /// "Bearer …" anywhere. "Basic", "token" and "API key" are ordinary words as well: there it
-    /// has to look like a key, be in a header, or be all there is.
+    /// What else is said of a token, or is basic. Only for those two: "bearer plan" is a key.
+    private static let ordinary: Set<String> = Set("""
+        i we you he she it they these those there here what when where while if then than so because as at by into per via
+        my your our his her its their no not only also just now still again too both each every all any some more less
+        will would can could should must may might do does did it's isn't doesn't don't didn't won't can't wasn't that's
+        works work worked working fails fail failed failing expires expire expiry expiration lasts leaked leaks looks seems
+        needs need needed gets got goes comes stays makes means uses used using usage says
+        limit limits count counts budget budgets rotation storage store validation verification lifetime cost costs price
+        prices pricing management manager generation counting format size window bucket exchange request response error
+        errors service provider server endpoint field name names list page screen
+        example examples layout version test tests ideas info information knowledge structure concept concepts function
+        functions functionality feature features plan plans question questions html css javascript python math english
+        training tier stuff thing things step steps rule rules principles skills understanding overview design hygiene
+        human needs access code app version email emails settings search ui text math form editor token-based read-only
+        to-do drag-and-drop
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+    /// What may stand between the label and the key: "basic auth …", "bearer token …".
+    private static let namings: Set<String> = [
+        "auth", "authentication", "token", "tokens", "key", "header", "value", "credential", "credentials",
+    ]
+
+    /// Whether this word and the ones before it announce a key, so that the next one may be it:
+    /// "token", "api key", "basic auth", "my token is". `word` gives them lowercased, and nothing
+    /// for a place before the first.
+    static func announcesKey(_ index: Int, _ word: (Int) -> String) -> Bool {
+        var last = index
+        while last > 0, index - last < 3, ["is", "was", "equals"].contains(word(last)) { last -= 1 }
+        func isLead(_ index: Int) -> Bool {
+            YapEditLearnSensitivity.isKeyLead(word(index))
+                || word(index) == "key" && ["api", "access", "secret", "private"].contains(word(index - 1))
+        }
+        return isLead(last) || namings.contains(word(last)) && isLead(last - 1)
+    }
+
+    /// "Bearer …" anywhere, whatever comes after it. "Basic", "token" and "API key" are ordinary
+    /// words as well. There it has to look like a key, be in a header or alone on its line, or
+    /// the label has to stand where a header has it and no sentence goes on like that.
     private func hasKeyAfterScheme(_ words: [Word], _ index: Int) -> Bool {
+        let scheme = words[index].text
         var next = index + 1
         guard next < words.count else { return false }
-        if words[index].text == "api", words[next].text == "key" { next += 1 } else {
-            guard Self.schemes.contains(words[index].text) else { return false }
+        if scheme == "api", words[next].text == "key" { next += 1 } else {
+            guard Self.schemes.contains(scheme) || Self.headers.contains(scheme) && scheme.hasSuffix("authorization") else { return false }
         }
-        let isBearer = words[index].text == "bearer"
+        let isBearer = scheme == "bearer"
+        let isNamed = next < words.count && Self.namings.contains(words[next].text)
+        if isNamed { next += 1 }
+        let first = next
         if isBearer {
-            let isNamed = ["token", "tokens"].contains(words[next].text)
-            if isNamed { next += 1 }
-            let first = next
             while next < words.count, next - first < 5, Self.joints.contains(words[next].text) { next += 1 }
-            // "The bearer token expires"
-            if isNamed, next == first { return false }
-        }
+        } else if next < words.count, words[next].isSign { next += 1 }
+        let isJoined = next > first
         guard next < words.count, !words[next].isSign, !Self.notKeys.contains(words[next].text),
               !Self.states.contains(words[next].text) else { return false }
-        if isBearer || index == 0 && next == words.count - 1 { return true }
-        return words[max(0, index - 4)..<index].contains { Self.headers.contains($0.text) } || looksLikeKey(words[next])
+        // "The bearer token expires"
+        if isBearer, !isNamed || isJoined { return true }
+        if index == 0, next == words.count - 1, !isNamed, !isJoined { return true }
+        if words[max(0, index - 4)..<index].contains(where: { Self.headers.contains($0.text) }), !isNamed, !isJoined { return true }
+        if looksLikeKey(words[next]) || isPutTogether(words[next], hyphens: scheme != "basic") { return true }
+
+        // Over the end of the line it is another matter.
+        guard !gap(words, before: next).contains(YapEditLearnPlainText.newline) else { return false }
+        let gap = gap(words, before: index)
+        let isOnLine = index == 0 || gap.contains(YapEditLearnPlainText.newline)
+        let isLast = next + 1 == words.count || self.gap(words, before: next + 1).contains(YapEditLearnPlainText.newline)
+        if isOnLine, isLast, !isNamed { return true }
+        // "Basic: fast and simple"
+        guard !isJoined, !Self.ordinary.contains(words[next].text) else { return false }
+        return isOnLine || Self.isUpper(bytes[words[index].range.lowerBound]) || words[index - 1].isSign
+            || gap.contains { !Self.isSpace($0) && $0 != UInt8(ascii: ",") && $0 != UInt8(ascii: "-") }
+    }
+
+    /// What stands between a word and the one before it.
+    private func gap(_ words: [Word], before index: Int) -> ArraySlice<UInt8> {
+        bytes[(index > 0 ? words[index - 1].range.upperBound : 0)..<words[index].range.lowerBound]
+    }
+
+    /// "abc+def", "abc=def" and "abc-def". A "basic drag-and-drop" is no key.
+    private func isPutTogether(_ word: Word, hyphens: Bool) -> Bool {
+        // A key that is longer looks like one anyway.
+        let end = min(bytes.count - 1, word.range.lowerBound + 64)
+        var index = word.range.lowerBound + 1
+        while index < end, !Self.isSpace(bytes[index]) {
+            let isJoint = "+=".utf8.contains(bytes[index]) || hyphens && "-_".utf8.contains(bytes[index])
+            if isJoint, Self.isWordy(bytes[index - 1]), Self.isWordy(bytes[index + 1]) { return true }
+            index += 1
+        }
+        return false
     }
 
     /// Digits, "=" at the end, or capitals where no name has them: "dXNlcjpwYXNz".

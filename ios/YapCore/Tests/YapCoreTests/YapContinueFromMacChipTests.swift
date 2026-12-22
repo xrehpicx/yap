@@ -122,6 +122,8 @@ final class YapContinueFromMacChipTests: XCTestCase {
             "Your code is 482910", "482910 is your verification code", "4111 1111 1111 1111", "4111\u{200B}1111\u{200B}1111\u{200B}1111",
             "ghp_abcdefghijklmnopqrstuvwx", "Authorization: Bearer abc123def456ghi789", "hubkiq-Pozsy5-tifxon", "P@ssw0rd99",
             "pa\tssword: swordfish", "O\u{1B}TP\u{1B}482910", "pa\u{301}ssword: demo", "pássword: demo", "Authorization: bearer supabase",
+            "Token supabase\nContent-Type: application/json", "API-Key abc-supabase\nAccept: b", "Basic abc+supabase\nHost: a",
+            "Bearer supabase\nHost: a",
             "hello \u{202E}there", "hello\u{200B}there", "hel\u{AD}lo there",
             "hello\u{0}there", "hello\u{1B}[2Jthere", "hello\u{7F}there", "code ４８２９１０", "OTP is A7X9K2"
         ] {

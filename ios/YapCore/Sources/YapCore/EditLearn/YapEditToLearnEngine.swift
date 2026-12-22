@@ -184,7 +184,7 @@ public enum YapEditToLearnEngine {
     private static func isNearSecretLabel(_ words: [Word], _ range: Range<Int>) -> Bool {
         words[max(0, range.lowerBound - labelReach)..<min(words.count, range.upperBound + labelReach)].contains {
             YapEditLearnSensitivity.isSecretLabel(YapEditLearnPlainText.folded($0.text))
-        } || range.lowerBound > 0 && YapEditLearnSensitivity.isKeyLead(YapEditLearnPlainText.folded(words[range.lowerBound - 1].text))
+        } || YapEditLearnScanner.announcesKey(range.lowerBound - 1) { $0 < 0 ? "" : YapEditLearnPlainText.folded(words[$0].text) }
     }
 
     // MARK: The diff

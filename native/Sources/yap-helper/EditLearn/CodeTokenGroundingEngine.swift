@@ -177,6 +177,8 @@ private struct Pass {
         var isLiteral: Bool
         /// Only a space or a hyphen stands between this and the next word.
         var joinsNext = false
+        /// The first word of what this is in without a space: "abc" for each in "abc-def+ghi".
+        var chunk = 0
     }
 
     private struct Replacement {
@@ -246,13 +248,16 @@ private struct Pass {
                     while position < bytes.count, isInWord(bytes[position]) { position += 1 }
                 }
             }
+            var chunk = words.count
             if let last = words.indices.last {
                 let gap = bytes[words[last].range.upperBound..<start]
                 words[last].joinsNext = gap.count <= 3 && gap.allSatisfy { $0 == 0x20 } || gap.elementsEqual([UInt8(ascii: "-")])
+                if !gap.contains(where: { $0 == 0x20 || (0x09...0x0D).contains($0) }) { chunk = words[last].chunk }
             }
             let text = isLiteral ? "" : String(decoding: bytes[start..<end].map(CodeTokenBytes.lower), as: UTF8.self)
             words.append(Word(
-                range: start..<end, text: text, sound: isLiteral ? [] : YapEditLearnSpelling.sound([text]), isLiteral: isLiteral
+                range: start..<end, text: text, sound: isLiteral ? [] : YapEditLearnSpelling.sound([text]), isLiteral: isLiteral,
+                chunk: chunk
             ))
         }
         return words
@@ -379,15 +384,13 @@ private struct Pass {
         return asked.count == 1 ? asked[0] : nil
     }
 
-    /// "Token supabase", "my api key is supabase"
+    /// "Token supabase", "my api key is supabase", and all of "API-Key abc-supabase+abc".
     private func mayBeKey(_ start: Int) -> Bool {
         func word(_ index: Int) -> String {
             index < 0 ? "" : YapEditLearnPlainText.folded(String(decoding: bytes[words[index].range], as: UTF8.self))
         }
-        var index = start - 1
-        while index >= 0, start - index < 4, ["is", "was", "equals"].contains(word(index)) { index -= 1 }
-        return YapEditLearnSensitivity.isKeyLead(word(index))
-            || word(index) == "key" && ["api", "access", "secret", "private"].contains(word(index - 1))
+        return YapEditLearnScanner.announcesKey(start - 1, word)
+            || words[start].chunk < start && YapEditLearnScanner.announcesKey(words[start].chunk - 1, word)
     }
 
     /// Whether the name was said, and not just the words it is made of.

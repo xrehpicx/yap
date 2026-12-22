@@ -194,6 +194,37 @@ final class YapEditToLearnTests: XCTestCase {
         ] { assertLearnsNothing(dictated, committed) }
     }
 
+    func testAKeyWithMoreAfterItIsASecret() {
+        for text in [
+            "Token supabase\nContent-Type: application/json", "API-Key abc-supabase\nAccept: */*", "Basic abc+supabase\nHost: a",
+            "Bearer supabase\nHost: a", "Bearer abc-supabase\r\nHost: a", "Bearer token supabase\nHost: a",
+            "Authorization: supabase\nHost: a", "Authorization: Token supabase\nHost: a", "Authorization supabase\nHost: a",
+            "Host: a\nToken supabase\nAccept: b", "Host: a\r\nBasic supabase\r\n\r\nhello", "X-API-Key supabase\nHost: a",
+            "Here it is. Token supabase. Thanks.", "Token supabase and then some more text", "send Token supabase to them",
+            "curl -H \"API-Key supabase\" and run it", "use the token abc-supabase for it", "use basic abc+supabase for it",
+            "the api key abc_supabase is new", "basic auth abc-supabase\nHost: a", "API key supabase\nHost: a",
+            "Token abc=supabase\nHost: a", "Basic: abc+supabase\nHost: a", "To\u{301}ken supabase\nHost: a", "Bas\tic supabase\nHost: a"
+        ] { XCTAssertFalse(YapEditLearnSensitivity.scan(text).isDisjoint(with: .secrets), text.debugDescription) }
+        for text in [
+            "Token refresh is broken\nplease look", "Basic setup is done\nnext is the server", "API key rotation is broken",
+            "the token limit is high\nand that is fine", "a basic drag-and-drop list", "basic token-based auth", "a simple, basic layout",
+            "Authorization is broken\nagain", "The bearer token expires\nevery hour"
+        ] { XCTAssertTrue(YapEditLearnSensitivity.scan(text).isDisjoint(with: .secrets), text.debugDescription) }
+    }
+
+    func testNothingIsLearnedFromAKeyWithMoreAfterIt() {
+        for (dictated, committed) in [
+            ("Token clod\nContent-Type: application/json", "Token Claude\nContent-Type: application/json"),
+            ("API-Key abc-clod\nAccept: all of it", "API-Key abc-Claude\nAccept: all of it"),
+            ("Basic abc+clod\nHost: here or there", "Basic abc+Claude\nHost: here or there"),
+            ("Bearer clod\nHost: here or there", "Bearer Claude\nHost: here or there"),
+            ("please send api key clod to the others", "please send api key Claude to the others"),
+            ("please send token clod to the others", "please send token Claude to the others")
+        ] {
+            if case .corrections = compare(dictated, committed) { XCTFail(committed.debugDescription) }
+        }
+    }
+
     func testEverydayTextIsNoSecret() {
         for text in [
             "see you at 10:30 on the 21st", "the password page is broken", "we need a token budget of 200",
@@ -250,7 +281,7 @@ final class YapEditToLearnTests: XCTestCase {
             "a", "1", "1 ", "@", ":", "a@", "://", "password ",
             "x is password ", "password for ", "is ", "-", "sk-", "eyJ", "code 1 ", "\u{200B}",
             ".com", "a.", "\"", "one ", "e\u{301}", "\t", "p\t", "pa\tsswor", "pa\u{1B}", "p\n", "é", "ﬃ", "𝐩", "bearer ", "basic\n",
-            "token ", "❤️", "क्‍", "\u{FDFA}"
+            "token ", "token:", "token:a-", "Token a ", "basic auth ", "api key is ", "❤️", "क्‍", "\u{FDFA}"
         ] {
             func text(_ bytes: Int) -> String { String(repeating: piece, count: bytes / piece.utf8.count) }
             XCTAssertLessThan(work { _ = YapEditLearnSensitivity.scan(text(limit)) }, 1.5, piece.debugDescription)

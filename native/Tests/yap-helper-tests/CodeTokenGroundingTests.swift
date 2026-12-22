@@ -188,6 +188,39 @@ final class CodeTokenGroundingTests: XCTestCase {
         XCTAssertEqual(ground("love supabase ❤️ 👩‍👩‍👧"), "love Supabase ❤️ 👩‍👩‍👧")
     }
 
+    /// A key ends where its line does or where the next word begins, not where the text ends.
+    func testAKeyWithMoreAfterItIsNotRewritten() {
+        for text in [
+            "Token supabase\nContent-Type: application/json", "API-Key abc-supabase\nAccept: */*", "Basic abc+supabase\nHost: a"
+        ] { assertStays(text) }
+        let labels = [
+            "Token", "Basic", "Bearer", "API-Key", "X-API-Key", "api key", "bearer token", "basic auth", "Authorization:",
+            "Authorization: Token", "Authorization: Basic", "Authorization: Bearer", "Proxy-Authorization: Basic", "API-Key:"
+        ]
+        for label in labels {
+            for value in ["supabase", "abc-supabase", "abc+supabase", "abc.supabase", "abc-x+supabase", "supabase-abc", "abc=supabase"] {
+                for (before, after) in [
+                    ("", "\nContent-Type: application/json"), ("", "\r\nHost: a\r\n\r\nhello"), ("", " and then some more text"),
+                    ("", ". Then we go on."), ("Host: a\n", "\nAccept: b"), ("Here it is. ", ". Thanks."), ("send ", " to them"),
+                    ("curl -H ", "\nand run it")
+                ] { assertStays(before + label + " " + value + after) }
+            }
+        }
+        // Without a space after the colon, and with something hidden in the label.
+        for text in ["API-Key:abc-supabase\nHost: a", "To\u{301}ken supabase\nHost: a", "Bas\tic abc+supabase\nHost: a"] { assertStays(text) }
+    }
+
+    func testNamesNearAnOrdinaryTokenAreStillPutIn() {
+        for (spoken, written) in [
+            ("refresh the token in the yap shared store", "refresh the token in the YapSharedStore"),
+            ("Token refresh is in the phone sync server", "Token refresh is in the PhoneSyncServer"),
+            ("Basic setup of the yap shared store\nis done", "Basic setup of the YapSharedStore\nis done"),
+            ("a basic drag-and-drop for the yap shared store", "a basic drag-and-drop for the YapSharedStore"),
+            ("API key rotation is in the phone sync server", "API key rotation is in the PhoneSyncServer"),
+            ("we want token-based access to supabase", "we want token-based access to Supabase")
+        ] { XCTAssertEqual(ground(spoken), written) }
+    }
+
     func testTokensThatAreNoNamesAreLeftOut() {
         let index = CodeTokenIndex([
             CodeToken("ghp_abcdefghijklmnopqrstuvwx"), CodeToken("two words"), CodeToken("new\nline"), CodeToken("nul\0nul"),
@@ -211,7 +244,7 @@ final class CodeTokenGroundingTests: XCTestCase {
         let alike = (0..<CodeTokenIndex.maximumTokens).map { CodeToken("aA" + String(repeating: "aB", count: $0 % 7) + "\($0)x") }
         let engine = CodeTokenGroundingEngine(index: CodeTokenIndex(alike + workspace), isCommonWord: { _ in true })
         let limit = YapEditLearnSensitivity.maximumBytes
-        for piece in ["a ", "a", "ab ", "phone sync ", "use ", "\"", "“", "'", " '", "`", "```", "a'", "a.", "\n", "é", "yap shared shared "] {
+        for piece in ["a ", "a", "ab ", "phone sync ", "use ", "\"", "“", "'", " '", "`", "```", "a'", "a.", "\n", "é", "yap shared shared ", "a-", "a+", "token-", "key is "] {
             let text = String(repeating: piece, count: limit / piece.utf8.count)
             XCTAssertLessThan(work { _ = engine.ground(text, gate: open) }, 3, piece.debugDescription)
         }
