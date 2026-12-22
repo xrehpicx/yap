@@ -19,7 +19,8 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
 
     private func punch(_ context: String, _ patch: String, names: [String] = []) -> YapPunchInEdit? {
         YapPunchInEngine.edit(
-            documentContextBeforeInput: context, spokenPatch: patch, isSensitiveField: false, knownNames: names
+            documentContextBeforeInput: context, spokenPatch: patch, isPrivacyLocked: false, isSensitiveField: false,
+            knownNames: names
         )
     }
 
@@ -107,7 +108,8 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
 
     func testPunchInAsksWhenTheContextIsTruncated() {
         let edit = YapPunchInEngine.edit(
-            documentContextBeforeInput: pier, spokenPatch: "Thursday at five", isSensitiveField: false, isContextTruncated: true
+            documentContextBeforeInput: pier, spokenPatch: "Thursday at five", isPrivacyLocked: false,
+            isSensitiveField: false, isContextTruncated: true
         )
         XCTAssertEqual(edit?.requiresConfirmation, true)
         XCTAssertEqual(edit?.changedNewSpan.text, "Thursday")
@@ -126,16 +128,25 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
         XCTAssertNil(punch("...", "Thursday at five"))
     }
 
-    func testPunchInNeverTouchesASensitiveField() {
-        XCTAssertNil(YapPunchInEngine.edit(
-            documentContextBeforeInput: pier, spokenPatch: "Thursday at five", isSensitiveField: true
-        ))
+    func testPunchInRefusesUnderPrivacyLockAndInASensitiveField() {
+        // With and without a cue, which is lined up on its own.
+        for patch in ["Thursday at five", "No, Thursday at five"] {
+            func edit(locked: Bool, sensitive: Bool) -> YapPunchInEdit? {
+                YapPunchInEngine.edit(
+                    documentContextBeforeInput: pier, spokenPatch: patch, isPrivacyLocked: locked, isSensitiveField: sensitive
+                )
+            }
+            XCTAssertNil(edit(locked: true, sensitive: false), patch)
+            XCTAssertNil(edit(locked: false, sensitive: true), patch)
+            XCTAssertNil(edit(locked: true, sensitive: true), patch)
+            XCTAssertEqual(edit(locked: false, sensitive: false)?.changedNewSpan.text, "Thursday", patch)
+        }
     }
 
     func testPunchInLeavesAWordTheCursorIsInsideOf() {
         let edit = YapPunchInEngine.edit(
-            documentContextBeforeInput: "meet at five Tues", spokenPatch: "Thursday", isSensitiveField: false,
-            documentContextAfterInput: "day"
+            documentContextBeforeInput: "meet at five Tues", spokenPatch: "Thursday", isPrivacyLocked: false,
+            isSensitiveField: false, documentContextAfterInput: "day"
         )
         XCTAssertNil(edit)
     }

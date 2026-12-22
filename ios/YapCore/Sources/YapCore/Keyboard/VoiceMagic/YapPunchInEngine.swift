@@ -59,17 +59,18 @@ public enum YapPunchInEngine {
     ///   - isContextTruncated: the host reported less than the whole text. The edit always
     ///     asks first then.
     ///   - knownNames: contacts and vocabulary, which keep their capital in mid-sentence.
-    /// - Returns: `nil` in a sensitive field, when nothing would change, and when the phrase
-    ///   does not fit anywhere: it is ordinary dictation then.
+    /// - Returns: `nil` under Privacy Lock, in a sensitive field, when nothing would change, and when
+    ///   the phrase does not fit anywhere: it is ordinary dictation then.
     public static func edit(
         documentContextBeforeInput: String?,
         spokenPatch: String,
+        isPrivacyLocked: Bool,
         isSensitiveField: Bool,
         documentContextAfterInput: String? = nil,
         isContextTruncated: Bool = false,
         knownNames: [String] = []
     ) -> YapPunchInEdit? {
-        guard !isSensitiveField, let context = documentContextBeforeInput, !context.isEmpty else { return nil }
+        guard !isPrivacyLocked, !isSensitiveField, let context = documentContextBeforeInput, !context.isEmpty else { return nil }
         let patch = YapVoiceMagicText.words(in: spokenPatch)
         guard !patch.isEmpty, patch.count <= maximumPatchWords else { return nil }
 
