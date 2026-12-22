@@ -264,10 +264,57 @@ yap_pids() {
     'index($0, device) && index($0, "/Yap.app/Yap") && !index($0, "/PlugIns/") && !index($0, "/Extensions/") { print $1 }'
 }
 
+# `make` makes sure the lock file $2 is there, `take` locks it through the shell's descriptor 9.
+# The file's name can be guessed, so what is there already is never written to, and a symbolic
+# link anywhere on the way is refused. Exits 75 when another run has the lock.
+lock_file() {
+  "$PYTHON" -I - "$1" "$2" <<'PY'
+import fcntl, os, stat, sys
+
+step, path = sys.argv[1:]
+NO_LINKS = 0x20000000    # O_NOFOLLOW_ANY, which this Python has no name for: no link in any part
+
+
+def lock_file():
+    # Not a plain O_CREAT: on APFS that can fail when two runs make the file at once.
+    for _ in range(100):
+        try:
+            return os.open(path, os.O_RDONLY | os.O_NONBLOCK | NO_LINKS)
+        except FileNotFoundError:
+            pass
+        try:
+            return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | NO_LINKS, 0o600)
+        except (FileExistsError, FileNotFoundError):
+            pass
+    sys.exit("the lock file cannot be made")
+
+
+try:
+    found = os.fstat(lock_file())
+    if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid():
+        sys.exit("the lock file is not a file of yours")
+    if step == "take":
+        if not os.path.samestat(found, os.fstat(9)):
+            sys.exit("the lock file was swapped")
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+except OSError as error:
+    sys.exit("the lock file: %s" % error.strerror)
+PY
+}
+
 # One run at a time on a simulator. The lock goes when this process does.
 lock_simulator() {
-  exec 9> "${TMPDIR:-/tmp}/yap-ios-video-qa-$UDID.lock"
-  lockf -s -t 0 9 || refuse "another video QA run is using this simulator"
+  local status=0 lock="${TMPDIR:-/tmp}/yap-ios-video-qa-$UDID.lock"
+  # macOS's own links, spelled out, so that every other link can be refused.
+  case "$lock" in /tmp/*|/var/*) lock="/private$lock" ;; esac
+  lock_file make "$lock" || refuse "no safe lock file at $lock"
+  # For reading: opened this way, no file is ever made or emptied.
+  exec 9< "$lock"
+  lock_file take "$lock" || status=$?
+  (( status != 75 )) || refuse "another video QA run is using this simulator"
+  (( ! status )) || refuse "no safe lock file at $lock"
   if [[ -n "$(yap_pids)" ]] && (( ! REPLACE_RUNNING )); then
     refuse "Yap is running on $UDID, maybe for someone else. Quit it, or pass --replace-running."
   fi
@@ -286,11 +333,22 @@ prepare_simulator() {
 
 # MARK: - The build
 
-ios_tree_is_clean() { [[ -z "$(git -C "$ROOT" status --porcelain -- ios)" ]]; }
+# Whether ios/ is exactly the commit's, with no new files. Not when git cannot tell.
+ios_tree_is_clean() {
+  local changes
+  changes="$(git -C "$ROOT" status --porcelain --untracked-files=normal -- ios)" && [[ -z "$changes" ]]
+}
+
+# What vouches for the app $2: the commit $1 it was built from, and a digest of its files, so
+# that a later build by hand in the same folder is not taken for this one.
+app_stamp() {
+  printf '%s ' "$1"
+  (cd "$2" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -d' ' -f1)
+}
 
 APP_IS_HEAD=0
 build_app() {
-  local head stamp log="$WORK/build.log"
+  local head stamp was_clean=0 log="$WORK/build.log"
   local app="$DERIVED/Build/Products/Debug-iphonesimulator/Yap.app"
   head="$(git -C "$ROOT" rev-parse HEAD)"
   stamp="$DERIVED/yap-video-qa-built-from"
@@ -303,6 +361,7 @@ build_app() {
     say "Building Yap at ${head:0:12} (a few minutes)"
     mkdir -p "$DERIVED"
     rm -f "$stamp"
+    if ios_tree_is_clean; then was_clean=1; fi
     if ! env -u XCODE_XCCONFIG_FILE -u OTHER_SWIFT_FLAGS xcodebuild \
       -project "$ROOT/ios/Yap.xcodeproj" -scheme Yap -configuration Debug \
       -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath "$DERIVED" \
@@ -311,13 +370,13 @@ build_app() {
       fail "the build failed"
     fi
     # Stamped only when what was built is exactly the commit, before and after.
-    if [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$head" ]] && ios_tree_is_clean; then
-      printf '%s\n' "$head" > "$stamp"
+    if (( was_clean )) && [[ -d "$app" && "$(git -C "$ROOT" rev-parse HEAD)" == "$head" ]] && ios_tree_is_clean; then
+      app_stamp "$head" "$app" > "$stamp"
     fi
   fi
   [[ -d "$app" ]] || fail "there is no Yap.app in $DERIVED"
   [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == "$BUNDLE_ID" ]] || fail "that Yap.app is not Yap"
-  if [[ -f "$stamp" && "$(cat "$stamp")" == "$head" ]]; then APP_IS_HEAD=1; fi
+  if [[ -f "$stamp" && "$(cat "$stamp")" == "$(app_stamp "$head" "$app")" ]] && ios_tree_is_clean; then APP_IS_HEAD=1; fi
   fact app_is_head "$APP_IS_HEAD"
   fact build_skipped "$SKIP_BUILD"
   fact app_version "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")"
@@ -718,9 +777,11 @@ SWIFT
 CRASH_REPORTS="$HOME/Library/Logs/DiagnosticReports"
 
 # After Yap went away by itself: macOS writes its report some seconds later, 15 on a busy Mac.
+# A report from another simulator is not the one waited for.
 await_crash_report() {
   local waited=0
-  until [[ -n "$(find "$CRASH_REPORTS" -maxdepth 1 -name 'Yap*.ips' -newer "$WORK/before-launch" -print -quit 2>/dev/null)" ]]; do
+  until [[ -n "$(find "$CRASH_REPORTS" -maxdepth 1 -name 'Yap*.ips' -newer "$WORK/before-launch" \
+    -exec grep -qi "$UDID" {} \; -print -quit 2>/dev/null)" ]]; do
     (( ++waited <= 45 )) || return 0
     sleep 1
   done
@@ -762,35 +823,50 @@ if os.path.exists(work + "/checkpoints.tsv"):
 udid, started = facts["udid"], float(facts["started_epoch"])
 
 
+# Only these words get from a crash report into this one. The rest of it can say anything.
+PROCESSES = {"Yap", "YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"}
+EXCEPTIONS = {"EXC_CRASH", "EXC_BAD_ACCESS", "EXC_BAD_INSTRUCTION", "EXC_ARITHMETIC", "EXC_BREAKPOINT",
+              "EXC_GUARD", "EXC_RESOURCE", "EXC_SOFTWARE"}
+SIGNALS = {"SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL", "SIGTRAP", "SIGFPE", "SIGKILL", "SIGTERM", "SIGSYS"}
+
+
+def known(value, words):
+    return value if isinstance(value, str) and value in words else "UNKNOWN"
+
+
+def simulators(body):
+    """The simulators a crash report names in the fields that say where the process ran."""
+    images = body.get("usedImages")
+    places = [body.get("procPath"), body.get("coalitionName")]
+    places += [i.get("path") for i in images if isinstance(i, dict)] if isinstance(images, list) else []
+    return {udid.upper() for place in places if isinstance(place, str)
+            for udid in re.findall(r"(?:SimDevice\.|/Devices/)([0-9A-Fa-f-]{36})(?![0-9A-Fa-f-])", place)}
+
+
 def yap_crashes():
-    """Crash reports of Yap and its extensions on this simulator since the run began.
-    One that cannot be read, or that does not say which simulator, counts too."""
+    """Crash reports of Yap and its extensions since the run began that name this simulator.
+    One that cannot be read, or names no simulator, may be anyone's: it is not counted."""
     found = []
     for path in sorted(glob.glob(crash_dir + "/*.ips")):
-        name = os.path.basename(path)
         try:
             if os.path.getmtime(path) < started:
                 continue
             with open(path, errors="replace") as f:
-                head, _, text = f.read().partition("\n")
-        except OSError:
+                head, _, body = f.read().partition("\n")
+            head, body = json.loads(head), json.loads(body)
+        except (OSError, ValueError):
             continue
-        try:
-            head, body = json.loads(head), json.loads(text)
-        except ValueError:
-            if name.startswith("Yap"):
-                found.append({"process": "Yap", "exception": "unreadable report", "signal": None})
+        if not isinstance(head, dict) or not isinstance(body, dict) or udid.upper() not in simulators(body):
             continue
         process = str(body.get("procName") or head.get("app_name") or "")
         if not (process.startswith("Yap") or str(head.get("bundleID", "")).startswith("com.yap-dictate.ios")):
             continue
-        devices = set(re.findall(r"(?:SimDevice\.|/Devices/)([0-9A-Fa-f-]{36})", text.replace("\\/", "/")))
-        if devices and udid not in {d.upper() for d in devices}:
-            continue
-        exception = body.get("exception") or {}
+        exception = body.get("exception")
+        exception = exception if isinstance(exception, dict) else {}
         found.append({
-            "process": process if re.fullmatch(r"\w+", process) else "Yap",
-            "exception": exception.get("type"), "signal": exception.get("signal"),
+            "process": known(process, PROCESSES),
+            "exception": known(exception.get("type"), EXCEPTIONS),
+            "signal": known(exception.get("signal"), SIGNALS),
         })
     return found
 
@@ -951,6 +1027,8 @@ print_plan() {
 
 main() {
   parse_args "$@"
+  (( ! SKIP_BUILD )) || ios_tree_is_clean \
+    || refuse "ios/ has uncommitted or new files, so the app already built may not be this code. Commit them, or leave out --skip-build."
   (( DISPOSABLE )) || find_simulator
   if (( DRY_RUN )); then
     print_plan

@@ -55,7 +55,9 @@ case "$1" in
 esac
 exit 0
 STUB
-chmod +x "$BOX/bin/xcrun"
+# Stands in for a build: the app is there already.
+printf '#!/bin/bash\nexit 0\n' > "$BOX/bin/xcodebuild"
+chmod +x "$BOX/bin/xcrun" "$BOX/bin/xcodebuild"
 export PATH="$BOX/bin:$PATH" BOX_PIDS="$BOX/pids"
 : > "$BOX_PIDS"
 : > "$CALLS"
@@ -162,7 +164,16 @@ exits "dry run finds the default" 0 "$QA_IPHONE" main --dry-run
 exits "dry run on an unknown simulator" 3 "no simulator to use" main --dry-run --udid 00000000-2222-4333-8444-555555555555
 
 # --- Whole runs, with the parts that need a simulator or Xcode stood in for
-head_sha="$(git -C "$HERE" rev-parse HEAD)"
+# In a checkout of the test's own, so that what is being edited in ios/ does not matter here.
+mkdir -p "$BOX/checkout/ios/Yap.xcodeproj"
+touch "$BOX/checkout/ios/Yap.xcodeproj/project.pbxproj"
+echo "let one = 1" > "$BOX/checkout/ios/App.swift"
+(cd "$BOX/checkout" && git init -q && git add . && git -c user.name=t -c user.email=t@example.com commit -qm one)
+cp -R "$BOX/checkout" "$BOX/checkout-edited"
+echo "let one = 2" > "$BOX/checkout-edited/ios/App.swift"
+cp -R "$BOX/checkout" "$BOX/checkout-added"
+echo "let two = 2" > "$BOX/checkout-added/ios/New.swift"
+head_sha="$(git -C "$BOX/checkout" rev-parse HEAD)"
 app="$BOX/dd/Build/Products/Debug-iphonesimulator/Yap.app"
 mkdir -p "$app"
 cat > "$app/Info.plist" <<'PLIST'
@@ -170,12 +181,14 @@ cat > "$app/Info.plist" <<'PLIST'
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.yap-dictate.ios</string>
 <key>CFBundleShortVersionString</key><string>1.2.3</string><key>CFBundleVersion</key><string>4</string></dict></plist>
 PLIST
-echo "$head_sha" > "$BOX/dd/yap-video-qa-built-from"
+echo code > "$app/Yap"
+app_stamp "$head_sha" "$app" > "$BOX/dd/yap-video-qa-built-from"
 
 # run <name> <options...>: a run in a box of its own, so that several can go at once.
 run() {
   local name="$1"
   shift
+  ROOT="${IN:-$BOX/checkout}"
   export TMPDIR="$BOX/$name.tmp" CALLS="$BOX/$name.calls" BOX_PIDS="$BOX/$name.pids"
   mkdir -p "$TMPDIR"
   : > "$CALLS"
@@ -215,12 +228,20 @@ echo 0000 > "$BOX/old/yap-video-qa-built-from"
 mkdir "$BOX/locked.tmp"
 exec 8> "$BOX/locked.tmp/yap-ios-video-qa-$OTHER.lock"
 lockf -s -t 0 8
+cp -R "$BOX/dd" "$BOX/rebuilt"
+echo "other code" > "$BOX/rebuilt/Build/Products/Debug-iphonesimulator/Yap.app/Yap"
+mkdir "$BOX/planted.tmp"
+echo precious > "$BOX/victim"
+ln -s "$BOX/victim" "$BOX/planted.tmp/yap-ios-video-qa-$OTHER.lock"
 
 start good --derived-data "$BOX/dd" --udid "$OTHER"
 CRASH_AT="yap://vibes" start crashed --derived-data "$BOX/dd" --udid "$OTHER"
 BLANK_AT=settings SAME_AT=vibes start wrong --derived-data "$BOX/old" --disposable
 RUNNING=777 start busy --derived-data "$BOX/dd" --udid "$QA_IPHONE"
 start locked --derived-data "$BOX/dd" --udid "$OTHER"
+start planted --derived-data "$BOX/dd" --udid "$OTHER"
+IN="$BOX/checkout-edited" start edited --derived-data "$BOX/dd" --udid "$OTHER"
+IN="$BOX/checkout-added" start added --derived-data "$BOX/dd" --udid "$OTHER"
 
 ended good 0 PASSED
 is "report: keys" "$(report good '" ".join(sorted(r))')" \
@@ -251,6 +272,46 @@ ended locked 2 "another video QA run"
 is "a refused run asks nothing of the simulator" "$(cat "$BOX/busy.calls" "$BOX/locked.calls" | sort -u)" "simctl list devices --json"
 is "and leaves nothing" "$(ls -d "$BOX/busy" "$BOX/locked" 2>/dev/null)" ""
 
+# A lock file's name can be guessed, so a link may be waiting there.
+ended planted 2 "no safe lock file"
+is "a link at the lock's path: its file is untouched" "$(cat "$BOX/victim")" precious
+lock_in() { (TMPDIR="$1" UDID="$OTHER"; yap_pids() { :; }; lock_simulator); }
+mkdir "$BOX/locks"
+ln -s "$BOX/not-there" "$BOX/locks/yap-ios-video-qa-$OTHER.lock"
+exits "lock: a dangling link" 2 "no safe lock file" lock_in "$BOX/locks"
+is "lock: nothing is made through it" "$(ls "$BOX/not-there" 2>/dev/null)" ""
+exits "lock: a folder that is a link" 2 "no safe lock file" lock_in "$BOX/link"
+is "lock: nothing is made in it" "$(ls "$BOX/real")" ""
+rm "$BOX/locks/yap-ios-video-qa-$OTHER.lock"
+echo kept > "$BOX/locks/yap-ios-video-qa-$OTHER.lock"
+exits "lock: a file already there" 0 "" lock_in "$BOX/locks"
+is "lock: it is not emptied" "$(cat "$BOX/locks/yap-ios-video-qa-$OTHER.lock")" kept
+
+lock_twice() { (TMPDIR="$BOX/locks" UDID="$OTHER"; yap_pids() { :; }; lock_simulator; lock_in "$BOX/locks"); }
+exits "lock: held for as long as the run" 2 "another video QA run" lock_twice
+
+# --- Which app --skip-build vouches for
+ended edited 2 "ios/ has uncommitted"
+ended added 2 "ios/ has uncommitted"
+vouched() { # vouched <checkout> <build> [0 to build first]: the app_is_head it notes
+  (
+    ROOT="$1" DERIVED="$2" WORK="$BOX/vouched" UDID="$OTHER" SKIP_BUILD="${3:-1}"
+    mkdir -p "$WORK"
+    : > "$WORK/facts.tsv"
+    build_app > /dev/null
+    sed -n 's/^app_is_head.//p' "$WORK/facts.tsv"
+  )
+}
+is "app: built from this commit" "$(vouched "$BOX/checkout" "$BOX/dd")" 1
+is "app: ios/ edited since" "$(vouched "$BOX/checkout-edited" "$BOX/dd")" 0
+is "app: a new file in ios/ since" "$(vouched "$BOX/checkout-added" "$BOX/dd")" 0
+is "app: rebuilt by hand since" "$(vouched "$BOX/checkout" "$BOX/rebuilt")" 0
+is "app: built with ios/ edited" "$(vouched "$BOX/checkout-edited" "$BOX/rebuilt" 0)" 0
+is "app: and no stamp for it" "$(ls "$BOX/rebuilt")" Build
+is "app: built again from the commit" "$(vouched "$BOX/checkout" "$BOX/rebuilt" 0)" 1
+is "app: that build, used again" "$(vouched "$BOX/checkout" "$BOX/rebuilt")" 1
+is "app: git cannot tell" "$( (ROOT="$BOX/nowhere"; ios_tree_is_clean 2>/dev/null) && echo clean)" ""
+
 # --- Crash reports: Yap's own, on this simulator, since the run began
 WORK="$BOX/work"
 mkdir -p "$WORK" "$BOX/crash-out"
@@ -266,12 +327,30 @@ crash maild-1 maild "$OTHER"
 crash Yap-old Yap "$OTHER"
 touch -t 202001010000 "$reports/Yap-old.ips"
 printf 'cut short' > "$reports/Yap-torn.ips"
+printf '{"app_name":"Yap"}\n{"procName":"Yap","procPath":"/Devices/%s/Yap' "$OTHER" > "$reports/Yap-torn-late.ips"
+printf '{"app_name":"Yap"}\n["%s"]\n' "$OTHER" > "$reports/Yap-list.ips"
+printf '{"app_name":"Yap"}\n{"procName":"Yap","exception":{"type":"EXC_CRASH","signal":"SIGABRT"}}\n' > "$reports/Yap-nowhere.ips"
+# Another simulator's, with this one only in its free text.
+printf '{"app_name":"Yap"}\n{"procName":"Yap","procPath":"/Devices/%s/Yap","asi":{"x":["/Devices/%s/"]}}\n' \
+  "$QA_IPHONE" "$OTHER" > "$reports/Yap-mentions.ips"
+# This simulator's, named only by a path and in lower case, with words that must not get out.
+printf '{"app_name":"Yap","bundleID":"com.yap-dictate.ios"}\n{"procName":"SECRET_PROCESS","procPath":"/Users/USER/Library/Developer/CoreSimulator/Devices/%s/data/Yap.app/Yap","exception":{"type":"SECRET_USER_DATA","signal":"SECRET_SIGNAL"}}\n' \
+  aaaaaaaa-2222-4333-8444-bbbbbbbbbbbb > "$reports/Yap-secret.ips"
+printf '{"app_name":"Yap"}\n{"procName":"Yap","coalitionName":"com.apple.CoreSimulator.SimDevice.AAAAAAAA-2222-4333-8444-BBBBBBBBBBBB","exception":{"type":["EXC_CRASH"],"signal":{}}}\n' \
+  > "$reports/Yap-shapes.ips"
 printf 'head_sha\t%s\nudid\t%s\nstarted_epoch\t%s\nruntime\tr\ndevice_type\tt\ndisposable\t0\nduration\t30\n' \
   "$head_sha" "$OTHER" "$(( $(date +%s) - 60 ))" > "$WORK/facts.tsv"
 echo '{}' > "$WORK/measured.json"
 write_report "$BOX/crash-out" "$WORK" "$reports"
 is "a run with nothing to show fails" "$?" 1
-is "crashes counted" "$(report crash-out '[c["process"] for c in r["crashes"]["reports"]]')" "['Yap', 'Yap', 'YapKeyboard']"
+is "only this simulator's crashes are counted" \
+  "$(report crash-out '(r["crashes"]["count"], [tuple(c.values()) for c in r["crashes"]["reports"]])')" \
+  "(2, [('Yap', 'EXC_CRASH', 'SIGABRT'), ('YapKeyboard', 'EXC_CRASH', 'SIGABRT')])"
+sed -i '' "s/$OTHER/AAAAAAAA-2222-4333-8444-BBBBBBBBBBBB/" "$WORK/facts.tsv"
+write_report "$BOX/crash-out" "$WORK" "$reports"
+is "unknown words become UNKNOWN" "$(report crash-out '[tuple(c.values()) for c in r["crashes"]["reports"]]')" \
+  "[('UNKNOWN', 'UNKNOWN', 'UNKNOWN'), ('Yap', 'UNKNOWN', 'UNKNOWN')]"
+is "nothing else of a crash report gets out" "$(cat "$BOX"/crash-out/qa_* | grep -c SECRET)" 0
 
 printf '%d passed, %d failed in %d s\n' "$passed" "$failed" "$SECONDS"
 (( failed == 0 ))
