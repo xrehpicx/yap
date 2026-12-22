@@ -21,6 +21,14 @@ final class YapTestClock: @unchecked Sendable {
     }
 }
 
+/// Set on one thread and read on another.
+final class YapTestFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() { lock.lock(); value = true; lock.unlock() }
+}
+
 /// The fastest of several runs, in seconds. What the machine is busy with only ever adds
 /// time, so the fastest is the nearest to what the work itself takes.
 func yapFastest(of runs: Int = 60, _ work: () -> Void) -> TimeInterval {
@@ -428,6 +436,165 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         try setLocked(false, url)
         XCTAssertTrue(app.resetAllLearnedData())
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    // MARK: Two processes at once
+
+    private var lockURL: URL { url.appendingPathExtension("lock") }
+
+    private func assertNothingOnDisk(says word: String, line: UInt = #line) throws {
+        for file in try FileManager.default.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil) {
+            XCTAssertNil(try Data(contentsOf: file).range(of: Data(word.utf8)), file.lastPathComponent, line: line)
+        }
+    }
+
+    #if os(macOS)
+    /// Another process that holds the lock until it is told to let go.
+    private func holdLockInAnotherProcess() throws -> () -> Void {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        process.arguments = [
+            "-e", "use Fcntl ':flock'; open(F, '<', $ARGV[0]) or die; flock(F, LOCK_EX) or die; $| = 1; print 'held'; <STDIN>;",
+            lockURL.path
+        ]
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        XCTAssertEqual(output.fileHandleForReading.readData(ofLength: 4), Data("held".utf8))
+        return {
+            try? input.fileHandleForWriting.close()
+            process.waitUntilExit()
+        }
+    }
+
+    /// The other process resets the model while this one is about to save.
+    func testASaveWaitsForAResetInAnotherProcessAndIsThenDropped() throws {
+        let keyboard = makeModel(stored: true)
+        keyboard.fileLockTimeout = 60
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        teach("more secrets", to: keyboard)
+        let saved = try Data(contentsOf: url)
+
+        let letGo = try holdLockInAnotherProcess()
+        let done = expectation(description: "the save returned")
+        let returned = YapTestFlag()
+        DispatchQueue.global().async {
+            XCTAssertEqual(try? keyboard.flush(), false, "what it knew from before the reset is not written back")
+            returned.set()
+            done.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertFalse(returned.isSet, "it waits while the lock is held")
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        // What a reset does, in the order it does it.
+        try Data(UUID().uuidString.utf8).write(to: stampURL, options: .atomic)
+        try FileManager.default.removeItem(at: url)
+        letGo()
+        wait(for: [done], timeout: 60)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(keyboard.counts.unigrams, 0)
+        try assertNothingOnDisk(says: "secret")
+    }
+
+    func testAnotherProcessThatKeepsTheLockStopsSavesAndResets() throws {
+        let keyboard = makeModel(stored: true)
+        let app = makeModel(stored: true)
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        teach("more secrets", to: keyboard)
+        let saved = try Data(contentsOf: url)
+        for model in [keyboard, app] { model.fileLockTimeout = 0.05 }
+
+        let letGo = try holdLockInAnotherProcess()
+        XCTAssertThrowsError(try keyboard.flush()) {
+            guard case YapPersonalKeyboardModel.StorageError.busy = $0 else { return XCTFail("\($0)") }
+        }
+        XCTAssertFalse(app.resetAllLearnedData(), "it could not be done, and says so")
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stampURL.path))
+        letGo()
+
+        // The reset is still owed, and is done as soon as it can be.
+        for model in [keyboard, app] { model.fileLockTimeout = 60 }
+        app.refresh()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(try keyboard.flush())
+        try assertNothingOnDisk(says: "secret")
+    }
+    #endif
+
+    /// A reset and a save that follows it, against a save of what was known before: whichever
+    /// comes first, the old words are gone and the new one is there.
+    func testAResetRacingASaveAlwaysWins() throws {
+        for round in 0..<60 {
+            let keyboard = makeModel(stored: true)
+            let app = makeModel(stored: true)
+            for model in [keyboard, app] { model.fileLockTimeout = 60 }
+            // Enough of it that a save takes a while.
+            for number in 0..<300 { keyboard.recordWord(word(number), isSensitiveField: false) }
+            teach("secret", to: keyboard)
+            DispatchQueue.concurrentPerform(iterations: 2) { side in
+                if side == 0 {
+                    _ = try? keyboard.flush()
+                } else {
+                    XCTAssertTrue(app.resetAllLearnedData())
+                    teach("after", to: app)
+                    XCTAssertEqual(try? app.flush(), true)
+                }
+            }
+            try assertNothingOnDisk(says: "secret")
+            let again = makeModel(stored: true)
+            XCTAssertEqual(again.counts.unigrams, 1, "round \(round)")
+            XCTAssertEqual(again.weight(of: "after"), 1, accuracy: 0.01, "round \(round)")
+            keyboard.refresh()
+            XCTAssertEqual(keyboard.weight(of: "secret"), 0)
+            XCTAssertTrue(app.resetAllLearnedData())
+        }
+    }
+
+    func testASymbolicLinkInPlaceOfAFileStopsEverything() throws {
+        let keyboard = makeModel(stored: true)
+        XCTAssertTrue(keyboard.resetAllLearnedData())
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        let folderURL = url.deletingLastPathComponent()
+        let elsewhere = folder.appendingPathComponent("elsewhere")
+
+        for place in [lockURL, stampURL, url, folderURL] {
+            teach("more secrets", to: keyboard)
+            // The very same thing is at the other end of the link: only the link is wrong.
+            try FileManager.default.moveItem(at: place, to: elsewhere)
+            try FileManager.default.createSymbolicLink(at: place, withDestinationURL: elsewhere)
+            let name = place.lastPathComponent
+            let saved = try Data(contentsOf: url)
+            let stamp = try Data(contentsOf: stampURL)
+
+            let other = makeModel(stored: true)
+            XCTAssertEqual(other.counts.unigrams, 0, "loaded through \(name)")
+            XCTAssertFalse(other.resetAllLearnedData(), "reset through \(name)")
+            XCTAssertThrowsError(try keyboard.flush(), "saved through \(name)") {
+                guard case YapPersonalKeyboardModel.StorageError.unreadable = $0 else { return XCTFail("\($0)") }
+            }
+            XCTAssertEqual(try Data(contentsOf: url), saved, name)
+            XCTAssertEqual(try Data(contentsOf: stampURL), stamp, name)
+
+            try FileManager.default.removeItem(at: place)
+            try FileManager.default.moveItem(at: elsewhere, to: place)
+            XCTAssertTrue(try keyboard.flush(), "nothing was lost to \(name)")
+        }
+    }
+
+    func testALockFileThatIsAPipeDoesNotHang() throws {
+        let keyboard = makeModel(stored: true)
+        teach("word", to: keyboard)
+        try FileManager.default.removeItem(at: lockURL)
+        XCTAssertEqual(mkfifo(lockURL.path, 0o600), 0)
+        XCTAssertThrowsError(try keyboard.flush())
+        try FileManager.default.removeItem(at: lockURL)
+        XCTAssertTrue(try keyboard.flush())
     }
 
     // MARK: Disk

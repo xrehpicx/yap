@@ -93,6 +93,223 @@ final class YapTypingLearningTests: XCTestCase {
         XCTAssertEqual(model.counts.unigrams, 0)
     }
 
+    // MARK: Privacy Lock
+
+    /// Everything the model could have kept a word in.
+    private func assertKnowsNothing(of words: [String], _ message: String = "", line: UInt = #line) {
+        for word in words {
+            XCTAssertEqual(model.weight(of: word), 0, "\(word) \(message)", line: line)
+            XCTAssertEqual(model.emoji(after: word), [], "\(word) \(message)", line: line)
+            XCTAssertFalse(model.isAllowlisted(word), "\(word) \(message)", line: line)
+        }
+    }
+
+    func testAWordTypedUnderPrivacyLockIsNotLearnedByUnlockingBeforeTheSpace() {
+        let harness = harness()
+        model.isPrivacyLocked = true
+        harness.type("secret")
+        XCTAssertFalse(harness.coordinator.rememberedText.contains { $0.contains("secret") })
+        model.isPrivacyLocked = false
+        harness.type(" ")
+        harness.coordinator.handleDisappear()
+        XCTAssertEqual(model.counts.unigrams, 0)
+        assertKnowsNothing(of: ["secret"])
+    }
+
+    func testAWordPartlyTypedUnderPrivacyLockIsNotLearned() {
+        for hide in [\YapPersonalKeyboardModel.isPrivacyLocked, \.isLearningEnabled] {
+            for (before, during, after) in [("sec", "ret", ""), ("", "sec", "ret"), ("se", "cr", "et"), ("secret", "", ""),
+                                            ("", "well-", "known"), ("", "s3", "cret")] {
+                let harness = harness()
+                harness.type(before)
+                model[keyPath: hide].toggle()
+                harness.type(during)
+                model[keyPath: hide].toggle()
+                harness.type(after + " ")
+                harness.coordinator.handleDisappear()
+                XCTAssertEqual(model.counts.unigrams, 0, "\(before)|\(during)|\(after)")
+            }
+        }
+    }
+
+    /// As many letters go in under the lock as were counted before it.
+    func testAWordSwappedUnderPrivacyLockForOneOfTheSameLengthIsNotLearned() {
+        let harness = harness()
+        harness.type("public")
+        model.isPrivacyLocked = true
+        for _ in 0..<6 { harness.backspace() }
+        harness.type("secret")
+        model.isPrivacyLocked = false
+        harness.type(" ")
+        harness.coordinator.handleDisappear()
+        XCTAssertEqual(model.counts.unigrams, 0)
+    }
+
+    func testPrivacyLockAndAResetClearWhatIsHeldAtOnce() {
+        let isWord: (String) -> Bool = { ["one", "two", "thr"].contains($0) }
+        for end in [{ self.model.isPrivacyLocked = true }, { self.model.isLearningEnabled = false },
+                    { _ = self.model.resetAllLearnedData() }] {
+            let harness = harness()
+            harness.type("one two ")
+            harness.key("t")
+            harness.coordinator.noteTouch(YapThumbDrift(dx: 0.1, dy: 0), for: "t")
+            XCTAssertTrue(harness.coordinator.rememberedText.contains(where: isWord))
+            end()
+            // No key was pressed in between.
+            XCTAssertFalse(harness.coordinator.rememberedText.contains(where: isWord))
+            model.isPrivacyLocked = false
+            model.isLearningEnabled = true
+            harness.coordinator.handleDisappear()
+            XCTAssertEqual(model.weight(of: "two"), 0)
+            XCTAssertTrue(model.resetAllLearnedData())
+        }
+    }
+
+    func testHiddenTextIsNotLearnedThroughWhatIsDoneToItLater() {
+        // An emoji after it.
+        var session = harness()
+        model.isPrivacyLocked = true
+        session.type("secret ")
+        model.isPrivacyLocked = false
+        for _ in 0..<3 { session.key("🔥") }
+        session.coordinator.handleDisappear()
+        assertKnowsNothing(of: ["secret"], "after an emoji")
+
+        for _ in 0..<2 {
+            // A correction made under the lock and taken back after it. The word is open again.
+            session = harness("see ")
+            model.isPrivacyLocked = true
+            session.type("teh ")
+            XCTAssertEqual(session.text, "see the ")
+            model.isPrivacyLocked = false
+            session.backspace()
+            XCTAssertEqual(session.text, "see teh")
+            session.space()
+            session.coordinator.handleDisappear()
+            assertKnowsNothing(of: ["teh", "the"], "after an undo")
+
+            // The spelling kept in the bar.
+            session = harness("see ")
+            model.isPrivacyLocked = true
+            session.type("teh")
+            model.isPrivacyLocked = false
+            session.suggestion(slot: 0)
+            session.coordinator.handleDisappear()
+            assertKnowsNothing(of: ["teh", "the"], "after a tap on the bar")
+        }
+
+        // Another reading of a word that was swiped under the lock.
+        session = harness("we ")
+        model.isPrivacyLocked = true
+        swipe(["pit", "put", "pot"], in: session)
+        model.isPrivacyLocked = false
+        session.suggestion(slot: 1)
+        XCTAssertEqual(session.text, "we put")
+        session.type(" it ")
+        session.coordinator.handleDisappear()
+        assertKnowsNothing(of: ["pit", "put"], "after another reading")
+        XCTAssertEqual(model.glideCorrections(forPredicted: ["pit"]), [])
+    }
+
+    func testASuggestionTakenForAHiddenWordIsNotLearned() {
+        for _ in 0..<2 { model.recordWord("Oluwaseun", isSensitiveField: false) }
+        let known = model.weight(of: "Oluwaseun")
+        let harness = harness("ping ")
+        model.isPrivacyLocked = true
+        harness.type("Oluwaseu")
+        model.isPrivacyLocked = false
+        harness.type("n")
+        harness.backspace()
+        harness.suggestion(slot: 1)
+        XCTAssertEqual(harness.text, "ping Oluwaseun ")
+        harness.coordinator.handleDisappear()
+        XCTAssertEqual(model.weight(of: "Oluwaseun"), known, accuracy: 0.01)
+    }
+
+    func testAHiddenWordIsNotKeptAsTheWordBeforeAnother() {
+        for word in ["secret", "plans", "now"] { model.recordWord(word, isSensitiveField: false) }
+        let harness = harness()
+        model.isPrivacyLocked = true
+        harness.type("my secret ")
+        model.isPrivacyLocked = false
+        harness.type("plans now ")
+        harness.coordinator.handleDisappear()
+        XCTAssertEqual(model.counts.bigrams, 1, "plans, now")
+        XCTAssertEqual(model.counts.trigrams, 0)
+    }
+
+    func testLearningGoesOnWithTheFirstWordAfterPrivacyLock() {
+        let harness = harness()
+        model.isPrivacyLocked = true
+        harness.type("my secret ")
+        model.isPrivacyLocked = false
+        for _ in 0..<2 { harness.type("lunch with Oluwaseun today. ") }
+        harness.coordinator.handleDisappear()
+        assertKnowsNothing(of: ["my", "secret"])
+        XCTAssertEqual(model.weight(of: "lunch"), 2, accuracy: 0.01)
+        XCTAssertEqual(model.nextWords(after: "with"), ["Oluwaseun"])
+        XCTAssertEqual(model.nextWords(after: "Oluwaseun", beforePrevious: "with"), ["today"])
+    }
+
+    func testAWordTypedWhileTheFieldWasSensitiveIsNotLearnedOnceItIsNot() {
+        let harness = harness()
+        harness.coordinator.isSensitiveContent = true
+        harness.type("secret")
+        harness.coordinator.isSensitiveContent = false
+        harness.type(" ")
+        harness.coordinator.handleDisappear()
+        XCTAssertEqual(model.counts.unigrams, 0)
+    }
+
+    // MARK: Resets
+
+    func testASwipeTakenBackBeforeAResetTeachesNothingAfterIt() {
+        // Taken back whole, and rubbed out letter by letter.
+        for typesSpaceFirst in [false, true] {
+            let harness = harness("we ")
+            swipe(["pit", "pot"], in: harness)
+            if typesSpaceFirst { harness.space() }
+            for _ in 0..<(typesSpaceFirst ? 4 : 1) { harness.backspace() }
+            XCTAssertEqual(harness.text, "we ")
+            XCTAssertTrue(harness.coordinator.rememberedText.contains("pit"))
+            XCTAssertTrue(model.resetAllLearnedData())
+            harness.type("put ")
+            harness.coordinator.handleDisappear()
+            XCTAssertEqual(model.glideCorrections(forPredicted: ["pit"]), [])
+            XCTAssertEqual(model.glideBoosts(for: ["pit"], after: nil), [0])
+            XCTAssertEqual(model.weight(of: "put"), 1, accuracy: 0.01, "typed after the reset")
+            XCTAssertTrue(model.resetAllLearnedData())
+        }
+    }
+
+    func testNothingElseBegunBeforeAResetIsLearnedAfterIt() {
+        // A swipe whose other reading is picked, a word half typed, and a correction undone.
+        var session = harness("we ")
+        swipe(["pit", "put", "pot"], in: session)
+        XCTAssertTrue(model.resetAllLearnedData())
+        session.suggestion(slot: 1)
+        session.coordinator.handleDisappear()
+        assertKnowsNothing(of: ["pit", "put"])
+
+        session = harness()
+        session.type("sec")
+        XCTAssertTrue(model.resetAllLearnedData())
+        session.type("ret ")
+        session.coordinator.handleDisappear()
+        XCTAssertEqual(model.counts.unigrams, 0)
+
+        for _ in 0..<2 {
+            session = harness("see ")
+            session.type("teh ")
+            XCTAssertTrue(model.resetAllLearnedData())
+            session.backspace()
+            session.space()
+            session.coordinator.handleDisappear()
+            XCTAssertEqual(model.counts.unigrams, 0)
+        }
+        XCTAssertFalse(model.isAllowlisted("teh"))
+    }
+
     func testTextThatWasAlreadyThereIsNotLearned() {
         let harness = harness("Confidential")
         harness.type(" and ")

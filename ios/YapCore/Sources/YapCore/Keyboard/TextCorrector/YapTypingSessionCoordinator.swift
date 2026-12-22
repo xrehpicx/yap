@@ -101,7 +101,6 @@ public final class YapTypingSessionCoordinator {
     /// whether anything is learned or suggested.
     public var personalModel: YapPersonalKeyboardModel? {
         didSet {
-            learner.forget()
             learner.model = personalModel
             corrector.personalModel = personalModel
         }
@@ -1457,7 +1456,7 @@ public final class YapTypingSessionCoordinator {
 
     /// - Parameter current: The text up to the end of the word, corrected already.
     private func noteWordFinished(in current: YapEffectiveContext, correction: YapCorrectionDecision?) {
-        guard learner.isActive else { return }
+        guard learner.isListening() else { return }
         learner.wordFinished(
             in: current.text, startsAtFieldStart: current.startsAtFieldStart, correction: correction,
             isCapsLockActive: shift.state == .capsLock, traits: traits

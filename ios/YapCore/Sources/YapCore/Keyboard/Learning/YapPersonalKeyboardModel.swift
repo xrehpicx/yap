@@ -108,8 +108,10 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     public let storageURL: URL?
 
     private let now: @Sendable () -> Date
-    private let lock = NSLock()
-    /// Held for the whole of a read or write of the file. Always taken before `lock`.
+    /// Recursive, so that `ifCurrent` can hold it while something is learned.
+    private let lock = NSRecursiveLock()
+    /// Held for the whole of a read or write of the file, by this model. The file lock keeps
+    /// out the others. Always taken in this order: `diskLock`, the file lock, `lock`.
     private let diskLock = NSLock()
     private let flushQueue = DispatchQueue(label: "app.yap.keyboard.learning", qos: .utility)
 
@@ -118,7 +120,8 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     private var learningEnabled: Bool
     private var privacyLocked: Bool
     private var hasUnsavedChanges = false
-    private var resets = 0
+    private var currentEpoch = 0
+    private var held: [WeakHeld] = []
 
     // Guarded by `diskLock`.
     /// The reset that `state` comes after. Each reset has an identifier of its own, and they
@@ -128,6 +131,10 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     /// written here: what was to be forgotten may still be in it.
     private var resetIsPending = false
     private var knownFile: FileIdentity?
+
+    /// How long to wait for another process that is using the files, in seconds. Set before
+    /// the model is shared.
+    var fileLockTimeout: TimeInterval = 2
 
     /// Reads the saved model, if there is one. A few milliseconds when it is full, so make
     /// it off the main thread.
@@ -162,13 +169,21 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     /// What is already known stays until `resetAllLearnedData()`.
     public var isLearningEnabled: Bool {
         get { read { _ in learningEnabled } }
-        set { lock.lock(); learningEnabled = newValue; lock.unlock() }
+        set { set(\.learningEnabled, to: newValue) }
     }
 
     /// Yap's Privacy Lock. On, nothing is learned and nothing learned is suggested.
     public var isPrivacyLocked: Bool {
         get { read { _ in privacyLocked } }
-        set { lock.lock(); privacyLocked = newValue; lock.unlock() }
+        set { set(\.privacyLocked, to: newValue) }
+    }
+
+    private func set(_ condition: ReferenceWritableKeyPath<YapPersonalKeyboardModel, Bool>, to value: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self[keyPath: condition] != value else { return }
+        self[keyPath: condition] = value
+        beginEpoch()
     }
 
     /// Whether something typed in a field may be learned right now.
@@ -176,9 +191,41 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
         read { _ in !isSensitiveField && learningEnabled && !privacyLocked }
     }
 
-    /// Goes up each time everything is forgotten, so that a word finished before a reset is
-    /// not learned after it.
-    var resetCount: Int { read { _ in resets } }
+    private struct WeakHeld {
+        weak var words: YapHeldWords?
+    }
+
+    /// Goes up with each reset, and each time Privacy Lock or learning goes on or off. What
+    /// was typed in one epoch is never learned in another: it was typed before a reset, or
+    /// while nothing was to be noted.
+    var epoch: Int { read { _ in currentEpoch } }
+
+    /// The epoch, and whether something typed right now may be learned, read together.
+    var learningConditions: (epoch: Int, allowsLearning: Bool) {
+        read { _ in (currentEpoch, learningEnabled && !privacyLocked) }
+    }
+
+    /// Clears `words` at the moment an epoch ends, without waiting for the next key.
+    func watch(_ words: YapHeldWords) {
+        lock.lock()
+        defer { lock.unlock() }
+        held.removeAll { $0.words == nil || $0.words === words }
+        held.append(WeakHeld(words: words))
+    }
+
+    /// Runs `body` if `epoch` is not over, and does not let it end until `body` is done.
+    func ifCurrent(_ epoch: Int, _ body: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard epoch == currentEpoch else { return }
+        body()
+    }
+
+    /// Call with `lock` held.
+    private func beginEpoch() {
+        currentEpoch += 1
+        for entry in held { entry.words?.clear() }
+    }
 
     private func read<T>(_ body: (State) -> T) -> T {
         lock.lock()
@@ -579,7 +626,12 @@ extension YapPersonalKeyboardModel {
         /// The model or its reset stamp is there and cannot be read: the device has not been
         /// unlocked since it started, or the stamp is damaged. Nothing is loaded or saved. A
         /// damaged stamp stays that way until `resetAllLearnedData` replaces it.
+        ///
+        /// Also thrown where a symbolic link stands in the place of a file or the folder.
         case unreadable
+        /// Another process has been using the files for too long. Nothing is loaded or saved;
+        /// the next `refresh` or `flush` tries again.
+        case busy
     }
 
     private struct FileIdentity: Equatable {
@@ -605,7 +657,17 @@ extension YapPersonalKeyboardModel {
     public func refresh() {
         diskLock.lock()
         defer { diskLock.unlock() }
-        _ = try? catchUp()
+        try? withFiles { try catchUp() }
+    }
+
+    /// Runs `work` while no other process, and no other model in this one, uses the files.
+    /// Everything that reads or writes them goes through here, so that whatever `work` finds
+    /// out about the reset stamp stays true until it is done. Call with `diskLock` held.
+    private func withFiles<T>(_ work: () throws -> T) throws -> T? {
+        guard let storageURL, let stampURL else { return nil }
+        return try YapLearningFileLock.withLock(
+            for: storageURL, and: [stampURL], timeout: fileLockTimeout, makeFolder: Self.makeFolder, work
+        )
     }
 
     /// Writes what has changed since the last write. Atomic, and readable only once the
@@ -616,11 +678,17 @@ extension YapPersonalKeyboardModel {
     public func flush() throws -> Bool {
         diskLock.lock()
         defer { diskLock.unlock() }
-        guard let storageURL else { return false }
         lock.lock()
         let changed = hasUnsavedChanges
         lock.unlock()
         guard changed else { return false }
+        return try withFiles { try save() } ?? false
+    }
+
+    /// The stamp is checked, the file taken in and the new one written under one file lock: a
+    /// reset comes wholly before all of it or wholly after. Call inside `withFiles`.
+    private func save() throws -> Bool {
+        guard let storageURL else { return false }
         try catchUp()
 
         lock.lock()
@@ -633,7 +701,6 @@ extension YapPersonalKeyboardModel {
         hasUnsavedChanges = false
         lock.unlock()
         do {
-            try prepareFolder(of: storageURL)
             try Self.encode(snapshot, resetStamp: resetStamp).write(
                 to: storageURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )
@@ -684,24 +751,23 @@ extension YapPersonalKeyboardModel {
         lock.lock()
         state = State(limits: limits)
         hasUnsavedChanges = false
-        resets += 1
+        beginEpoch()
         lock.unlock()
         guard storageURL != nil else { return true }
         resetIsPending = true
         do {
-            try resetDisk()
+            try withFiles { try resetDisk() }
             return true
         } catch {
             return false
         }
     }
 
-    /// Writes the stamp, and only then deletes the file. Call with `diskLock` held.
+    /// Writes the stamp, and only then deletes the file. Call inside `withFiles`.
     private func resetDisk() throws {
         guard let storageURL, let stampURL else { return }
         // A new one each time, whatever is there now: a damaged stamp is simply replaced.
         let stamp = UUID()
-        try prepareFolder(of: storageURL)
         try Data(stamp.uuidString.utf8).write(
             to: stampURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
@@ -716,7 +782,7 @@ extension YapPersonalKeyboardModel {
         }
     }
 
-    /// Call with `diskLock` held.
+    /// Call inside `withFiles`.
     private func catchUp() throws {
         guard let storageURL else { return }
         if resetIsPending { try resetDisk() }
@@ -725,7 +791,7 @@ extension YapPersonalKeyboardModel {
             resetStamp = stamp
             lock.lock()
             state = State(limits: limits)
-            resets += 1
+            beginEpoch()
             hasUnsavedChanges = false
             lock.unlock()
             knownFile = nil
@@ -765,18 +831,16 @@ extension YapPersonalKeyboardModel {
         return stamp
     }
 
-    private func prepareFolder(of url: URL) throws {
-        var folder = url.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: folder.path) {
-            try FileManager.default.createDirectory(
-                at: folder, withIntermediateDirectories: true,
-                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-            )
-            // What was learned stays on this device: it is not copied into a backup.
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? folder.setResourceValues(values)
-        }
+    private static func makeFolder(at url: URL) throws {
+        var folder = url
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        // What was learned stays on this device: it is not copied into a backup.
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
     }
 
     private static func identity(of url: URL) -> FileIdentity? {

@@ -1,24 +1,13 @@
 import Foundation
 
-/// Watches one typing session and tells the model what turned out to be meant.
+/// The word or two of text a typing session holds, and nothing else does.
 ///
-/// A finished word is held until the next one is finished, the cursor moves or the session
-/// ends. Until then it can still be undone, swapped for another candidate or gone back into,
-/// and a word that is never reaches the model. Only words typed, swiped or picked on this
-/// keyboard count: text that was already in the field is not learned.
-///
-/// It holds a word or two of text at most, in memory, and nothing at all in a sensitive
-/// field. The model checks the same conditions again before it learns anything.
-struct YapTypingLearner {
-    var model: YapPersonalKeyboardModel?
-    /// Nothing is noted in this field. Whatever was held when it became so is dropped.
-    var isSensitiveField = false {
-        didSet { if isSensitiveField { forget() } }
-    }
+/// It is an object so that the model can clear it the moment Privacy Lock goes on or
+/// everything is reset, from whatever thread that happens on.
+final class YapHeldWords: @unchecked Sendable {
+    typealias Touch = (letter: Character, drift: YapThumbDrift)
 
-    private typealias Touch = (letter: Character, drift: YapThumbDrift)
-
-    private struct Finished {
+    struct Finished {
         var word: String
         var previous: String?
         var beforePrevious: String?
@@ -30,42 +19,150 @@ struct YapTypingLearner {
         var swipedAs: String?
         /// Swipes taken back just before it, which it is the right reading of.
         var refusedSwipes: [String]
-        /// `resetCount` when it was finished.
-        var resetCount: Int
     }
 
-    private var finished: Finished?
-    /// How many letters of the word at the cursor were typed here, by hand.
-    private var typedLetters = 0
-    private var touches: [Touch] = []
-    /// The swipe behind the word at the cursor, once the user has gone back into it.
-    private var reopenedSwipe: String?
-    private var refusedSwipes: [String] = []
+    struct Contents {
+        var finished: Finished?
+        /// How many letters of the word at the cursor were typed here, by hand.
+        var typedLetters = 0
+        var touches: [Touch] = []
+        /// The swipe behind the word at the cursor, once the user has gone back into it.
+        var reopenedSwipe: String?
+        var refusedSwipes: [String] = []
+        /// What the user typed where a correction, a suggestion or a shortcut now stands.
+        var replaced: String?
+    }
+
+    private let lock = NSLock()
+    private var stored = Contents()
+
+    var contents: Contents {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    /// Changes one thing and leaves the rest as it is, even if it was cleared a moment ago.
+    func set<Value>(_ field: WritableKeyPath<Contents, Value>, to value: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        stored[keyPath: field] = value
+    }
+
+    func clear() { set(\.self, to: Contents()) }
+}
+
+/// Watches one typing session and tells the model what turned out to be meant.
+///
+/// A finished word is held until the next one is finished, the cursor moves or the session
+/// ends. Until then it can still be undone, swapped for another candidate or gone back into,
+/// and a word that is never reaches the model. Only words typed, swiped or picked on this
+/// keyboard count: text that was already in the field is not learned.
+///
+/// It holds a word or two of text at most, in memory, and nothing at all in a sensitive
+/// field or under Privacy Lock. When either begins, or everything is reset, what is held is
+/// dropped. What was typed meanwhile is still in the field afterwards, so from then on a word
+/// counts only if every letter of it was seen going in, and the word before it only if that
+/// one did too. The model checks the same conditions again before it learns anything.
+struct YapTypingLearner {
+    var model: YapPersonalKeyboardModel? {
+        didSet {
+            held.clear()
+            model?.watch(held)
+            epoch = model?.epoch ?? 0
+        }
+    }
+    /// Nothing is noted in this field. Whatever was held when it became so is dropped.
+    var isSensitiveField = false {
+        didSet { if isSensitiveField { hide() } }
+    }
+
+    private typealias Touch = YapHeldWords.Touch
+    private typealias Finished = YapHeldWords.Finished
+
+    private let held = YapHeldWords()
+    /// The model's epoch that everything held belongs to.
+    private var epoch = 0
+    /// Something may have been typed while nothing was noted, and may be in the text still.
+    /// It stays so: the user can come back to that text at any time.
+    private var mayFollowHiddenText = false
+
+    private var finished: Finished? {
+        get { held.contents.finished }
+        nonmutating set { held.set(\.finished, to: newValue) }
+    }
+    private var typedLetters: Int {
+        get { held.contents.typedLetters }
+        nonmutating set { held.set(\.typedLetters, to: newValue) }
+    }
+    private var touches: [Touch] {
+        get { held.contents.touches }
+        nonmutating set { held.set(\.touches, to: newValue) }
+    }
+    private var reopenedSwipe: String? {
+        get { held.contents.reopenedSwipe }
+        nonmutating set { held.set(\.reopenedSwipe, to: newValue) }
+    }
+    private var refusedSwipes: [String] {
+        get { held.contents.refusedSwipes }
+        nonmutating set { held.set(\.refusedSwipes, to: newValue) }
+    }
+    private var replaced: String? {
+        get { held.contents.replaced }
+        nonmutating set { held.set(\.replaced, to: newValue) }
+    }
 
     init() {}
 
-    var isActive: Bool {
-        guard !isSensitiveField, let model else { return false }
-        return model.allowsLearning(isSensitiveField: false)
+    /// Whether what is typed now may be noted. Everything that notes something asks this
+    /// first, and nothing held outlives a "no" or a change of epoch.
+    mutating func isListening() -> Bool {
+        guard let model else {
+            hide()
+            return false
+        }
+        let conditions = model.learningConditions
+        if conditions.epoch != epoch {
+            epoch = conditions.epoch
+            hide()
+        }
+        guard conditions.allowsLearning, !isSensitiveField else {
+            hide()
+            return false
+        }
+        return true
+    }
+
+    private mutating func hide() {
+        held.clear()
+        mayFollowHiddenText = true
+    }
+
+    /// Whether the whole of `word`, which is at the cursor, was typed here and seen.
+    private func sawTyped(_ word: String) -> Bool {
+        typedLetters > 0 && typedLetters >= word.count
     }
 
     /// The user's text this is holding. Empty once a session has ended.
     var heldText: [String] {
-        [finished?.word, finished?.previous, finished?.beforePrevious, finished?.swipedAs, reopenedSwipe]
-            .compactMap { $0 } + (finished?.refusedSwipes ?? []) + refusedSwipes
-            + (touches.isEmpty ? [] : [String(touches.map(\.letter))])
+        let held = held.contents
+        return [
+            held.finished?.word, held.finished?.previous, held.finished?.beforePrevious, held.finished?.swipedAs,
+            held.reopenedSwipe, held.replaced
+        ].compactMap { $0 } + (held.finished?.refusedSwipes ?? []) + held.refusedSwipes
+            + (held.touches.isEmpty ? [] : [String(held.touches.map(\.letter))])
     }
 
     // MARK: Keys
 
     mutating func letterTyped() {
-        guard isActive else { return }
+        guard isListening() else { return }
         typedLetters += 1
     }
 
     /// Where the thumb landed for the letter just typed.
     mutating func touched(_ letter: Character, _ drift: YapThumbDrift) {
-        guard isActive, touches.count < typedLetters else { return }
+        guard isListening(), touches.count < typedLetters else { return }
         touches.append((letter, drift))
     }
 
@@ -90,14 +187,15 @@ struct YapTypingLearner {
     ) {
         defer { wordBroken() }
         // Nothing typed since the last word: a swiped or picked word is already held.
-        guard isActive, typedLetters > 0 else { return }
+        guard isListening(), typedLetters > 0 else { return }
+        replaced = correction.flatMap { sawTyped($0.original) ? $0.original : nil }
         if correction?.source == .textReplacement {
             settle()
             refusedSwipes = []
             return
         }
         guard let token = YapKeyboardCorrectorEngine.trailingToken(in: text),
-              typedLetters >= (correction?.original ?? token.text).count,
+              sawTyped(correction?.original ?? token.text), !continuesHiddenWord(token),
               YapKeyboardCorrectorEngine.isCorrectable(token),
               !YapSmartPunctuationEngine.isCodeLike(contextBefore: text, traits: traits)
         else { return }
@@ -109,7 +207,7 @@ struct YapTypingLearner {
 
     /// - Parameter removed: What went, if it is known.
     mutating func deleted(_ count: Int, removed: String?) {
-        guard isActive else { return }
+        guard isListening() else { return }
         if typedLetters > 0, count <= typedLetters {
             typedLetters -= count
             if touches.count > typedLetters { touches.removeLast(touches.count - typedLetters) }
@@ -139,7 +237,7 @@ struct YapTypingLearner {
     mutating func swiped(
         _ word: String, after text: String, startsAtFieldStart: Bool, isCapsLockActive: Bool, traits: YapTextFieldTraits
     ) {
-        guard isActive else { return }
+        guard isListening() else { return }
         wordBroken()
         hold(
             word, after: text, startsAtFieldStart: startsAtFieldStart,
@@ -149,13 +247,13 @@ struct YapTypingLearner {
 
     /// Another candidate took the swiped word's place.
     mutating func swipeReplaced(by word: String) {
-        guard isActive, finished?.swipedAs != nil else { return }
+        guard isListening(), finished?.swipedAs != nil else { return }
         finished?.word = word
     }
 
     /// The swiped word was taken back whole.
     mutating func swipeUndone() {
-        guard isActive, let swipe = finished?.swipedAs else { return }
+        guard isListening(), let swipe = finished?.swipedAs else { return }
         refusedSwipes = finished?.refusedSwipes ?? []
         finished = nil
         wordBroken()
@@ -175,12 +273,16 @@ struct YapTypingLearner {
         _ word: String, inPlaceOf typed: String?, after text: String,
         startsAtFieldStart: Bool, isCapsLockActive: Bool, traits: YapTextFieldTraits
     ) {
-        guard isActive else { return }
+        guard isListening() else { return }
         if word.first.map(YapTextClass.isEmoji) == true {
             emojiTyped(word, after: text + (typed ?? ""))
             return
         }
+        let wasSeen = typed.map(sawTyped) ?? true
         wordBroken()
+        replaced = wasSeen ? typed : nil
+        // It says what the hidden word was.
+        guard wasSeen || !mayFollowHiddenText else { return }
         hold(
             word, after: text, startsAtFieldStart: startsAtFieldStart,
             isCapsLockActive: isCapsLockActive, traits: traits
@@ -191,15 +293,16 @@ struct YapTypingLearner {
     ///
     /// - Parameter isOpen: The cursor is at the end of the word, with nothing after it.
     mutating func replacementUndone(original: String, isOpen: Bool, wasCorrection: Bool) {
-        guard isActive else { return }
-        if wasCorrection {
-            model?.recordRefusedCorrection(of: original, isSensitiveField: isSensitiveField)
-        }
+        guard isListening() else { return }
+        // Otherwise `original` was there already, or was typed while nothing was noted.
+        let wasSeen = replaced == original
+        replaced = nil
+        if wasSeen, wasCorrection { noteRefusal(of: original) }
         wordBroken()
         if isOpen {
             finished = nil
-            typedLetters = original.count
-        } else if YapPersonalKeyboardModel.term(original) != nil {
+            if wasSeen { typedLetters = original.count }
+        } else if wasSeen, YapPersonalKeyboardModel.term(original) != nil {
             finished?.word = original
         } else {
             finished = nil
@@ -207,18 +310,28 @@ struct YapTypingLearner {
     }
 
     /// The user kept their own spelling where a correction was about to replace it.
-    func correctionRefused(of original: String) {
-        guard isActive else { return }
-        model?.recordRefusedCorrection(of: original, isSensitiveField: isSensitiveField)
+    mutating func correctionRefused(of original: String) {
+        guard isListening(), sawTyped(original) else { return }
+        noteRefusal(of: original)
+    }
+
+    private func noteRefusal(of original: String) {
+        guard let model else { return }
+        model.ifCurrent(epoch) {
+            model.recordRefusedCorrection(of: original, isSensitiveField: isSensitiveField)
+        }
     }
 
     /// - Parameter text: The text before the emoji.
     mutating func emojiTyped(_ emoji: String, after text: String) {
-        guard isActive else { return }
+        guard isListening() else { return }
         let trimmed = String(text.suffix(64).reversed().drop(while: YapTextClass.isInlineSpace).reversed())
-        if let token = YapKeyboardCorrectorEngine.trailingToken(in: trimmed),
-           YapKeyboardCorrectorEngine.isCorrectable(token) {
-            model?.recordEmoji(emoji, after: token.text, isSensitiveField: isSensitiveField)
+        if let model, let token = YapKeyboardCorrectorEngine.trailingToken(in: trimmed),
+           YapKeyboardCorrectorEngine.isCorrectable(token), !continuesHiddenWord(token),
+           finished?.word == token.text || sawTyped(token.text) {
+            model.ifCurrent(epoch) {
+                model.recordEmoji(emoji, after: token.text, isSensitiveField: isSensitiveField)
+            }
         }
         wordBroken()
     }
@@ -227,33 +340,36 @@ struct YapTypingLearner {
 
     /// The cursor is somewhere else. What was finished stands.
     mutating func placeLost() {
-        settle()
-        wordBroken()
-        refusedSwipes = []
-    }
-
-    /// Drops everything held, and learns none of it.
-    mutating func forget() {
-        finished = nil
-        wordBroken()
-        refusedSwipes = []
+        // A session may begin before there is a model: nothing has been typed yet.
+        guard model != nil else { return }
+        if isListening() { settle() }
+        held.clear()
     }
 
     /// Nothing can change the finished word any more: the model learns it.
+    ///
+    /// Call after `isListening`. An epoch that has ended since then is caught by `ifCurrent`.
     private mutating func settle() {
-        guard let word = finished else { return }
+        guard let model, let word = finished else { return }
         finished = nil
-        guard let model, model.resetCount == word.resetCount else { return }
-        model.recordWord(
-            word.word, previous: word.previous, beforePrevious: word.beforePrevious,
-            keepsSpelling: word.keepsSpelling, isSensitiveField: isSensitiveField
-        )
-        for touch in word.touches {
-            model.recordTouch(touch.drift, for: touch.letter, isSensitiveField: isSensitiveField)
+        model.ifCurrent(epoch) {
+            model.recordWord(
+                word.word, previous: word.previous, beforePrevious: word.beforePrevious,
+                keepsSpelling: word.keepsSpelling, isSensitiveField: isSensitiveField
+            )
+            for touch in word.touches {
+                model.recordTouch(touch.drift, for: touch.letter, isSensitiveField: isSensitiveField)
+            }
+            for swipe in [word.swipedAs].compactMap({ $0 }) + word.refusedSwipes {
+                model.recordSwipeCorrection(predicted: swipe, intended: word.word, isSensitiveField: isSensitiveField)
+            }
         }
-        for swipe in [word.swipedAs].compactMap({ $0 }) + word.refusedSwipes {
-            model.recordSwipeCorrection(predicted: swipe, intended: word.word, isSensitiveField: isSensitiveField)
-        }
+    }
+
+    /// Whether `token` may be the end of something longer that was begun while nothing was
+    /// noted: "known" in "well-known". The letters alone do not show it.
+    private func continuesHiddenWord(_ token: YapTypedToken) -> Bool {
+        mayFollowHiddenText && token.prefix.last.map(\.isWhitespace) == false
     }
 
     private mutating func hold(
@@ -265,13 +381,21 @@ struct YapTypingLearner {
         touches: [Touch] = [],
         swipedAs: String? = nil
     ) {
+        let last = finished
         settle()
         defer { refusedSwipes = [] }
-        guard let model, YapPersonalKeyboardModel.term(word) != nil else { return }
+        guard YapPersonalKeyboardModel.term(word) != nil else { return }
 
         let nearby = String(prefix.suffix(96))
-        let previous = Self.wordBefore(nearby)
-        let beforePrevious = previous.flatMap { Self.wordBefore($0.prefix) }
+        let before = Self.wordBefore(nearby)
+        var previous = before?.text
+        var beforePrevious = before.flatMap { Self.wordBefore($0.prefix) }?.text
+        if mayFollowHiddenText {
+            // The text cannot say which of its words were hidden. The last one held was not.
+            let wasSeen = previous != nil && previous == last?.word
+            previous = wasSeen ? previous : nil
+            beforePrevious = wasSeen ? last?.previous : nil
+        }
         // A capital the keyboard or the sentence put there says nothing about the word.
         let isCapitalGiven: Bool
         switch YapKeyboardCorrectorEngine.casePattern(of: word) {
@@ -287,13 +411,12 @@ struct YapTypingLearner {
         }
         finished = Finished(
             word: word,
-            previous: previous?.text,
-            beforePrevious: beforePrevious?.text,
+            previous: previous,
+            beforePrevious: beforePrevious,
             keepsSpelling: isCapsLockActive || isCapitalGiven,
             touches: touches,
             swipedAs: swipedAs,
-            refusedSwipes: refusedSwipes.filter { $0 != swipedAs && Self.couldBeOneSwipe($0, word) },
-            resetCount: model.resetCount
+            refusedSwipes: refusedSwipes.filter { $0 != swipedAs && Self.couldBeOneSwipe($0, word) }
         )
     }
 
