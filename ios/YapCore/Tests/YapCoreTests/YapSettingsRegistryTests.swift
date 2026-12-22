@@ -251,6 +251,73 @@ final class YapSettingsRegistryTests: XCTestCase {
         XCTAssertEqual(correct.glideSensitivity, 1)
     }
 
+    // MARK: - Saved Tuning Values
+
+    /// A value, and what it becomes where 0 to 1 is allowed and as a trail width.
+    private static let outOfRange: [(raw: Double, unit: Double, width: Double)] = [
+        (.nan, 0.5, 1),
+        (.infinity, 0.5, 1),
+        (-.infinity, 0.5, 1),
+        (-3, 0, 0.5),
+        (-Double.greatestFiniteMagnitude, 0, 0.5),
+        (42, 1, 2),
+        (.greatestFiniteMagnitude, 1, 2),
+    ]
+
+    private func assertTuning(
+        _ tuning: YapSettingsTuning, unit: Double, width: Double, _ message: String, line: UInt = #line
+    ) {
+        XCTAssertEqual(tuning.autocorrectAggressiveness, unit, message, line: line)
+        XCTAssertEqual(tuning.glideSensitivity, unit, message, line: line)
+        XCTAssertEqual(tuning.glideTrailWidth, width, message, line: line)
+        // JSON has no NaN or infinity: one that got this far could not be saved at all.
+        XCTAssertNoThrow(try JSONEncoder().encode(tuning), message, line: line)
+    }
+
+    func testSavedTuningIsNormalizedWhenMade() {
+        for (raw, unit, width) in Self.outOfRange {
+            let tuning = YapSettingsTuning(
+                autocorrectAggressiveness: raw, glideSensitivity: raw, glideTrailWidth: raw)
+            assertTuning(tuning, unit: unit, width: width, "\(raw)")
+        }
+        let valid = YapSettingsTuning(
+            autocorrectAggressiveness: 0.25, glideSensitivity: 0.75, glideTrailWidth: 1.5)
+        XCTAssertEqual(valid.autocorrectAggressiveness, 0.25)
+        XCTAssertEqual(valid.glideSensitivity, 0.75)
+        XCTAssertEqual(valid.glideTrailWidth, 1.5)
+    }
+
+    func testSavedTuningIsNormalizedWhenChanged() {
+        for (raw, unit, width) in Self.outOfRange {
+            var tuning = YapSettingsTuning(
+                autocorrectAggressiveness: 0.25, glideSensitivity: 0.75, glideTrailWidth: 1.5)
+            tuning.autocorrectAggressiveness = raw
+            tuning.glideSensitivity = raw
+            tuning.glideTrailWidth = raw
+            assertTuning(tuning, unit: unit, width: width, "\(raw)")
+        }
+    }
+
+    func testSavedTuningIsNormalizedWhenRead() throws {
+        // The one way JSON can carry a value that is not finite.
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+        func json(_ raw: String) -> Data {
+            Data(#"{"autocorrectAggressiveness":\#(raw),"glideSensitivity":\#(raw),"glideTrailWidth":\#(raw)}"#.utf8)
+        }
+        for (raw, unit, width) in Self.outOfRange {
+            let text = raw.isFinite ? "\(raw)" : "\"\(raw)\""
+            let tuning = try decoder.decode(YapSettingsTuning.self, from: json(text))
+            assertTuning(tuning, unit: unit, width: width, text)
+        }
+        // And as the app reads it, where those are not numbers at all.
+        for text in [#""nan""#, #""inf""#, #""-inf""#, "null"] {
+            let tuning = try JSONDecoder().decode(YapSettingsTuning.self, from: json(text))
+            assertTuning(tuning, unit: 0.5, width: 1, text)
+        }
+    }
+
     // MARK: - Autocorrect
 
     func testAutocorrectPresetsResolveAndDiverge() throws {

@@ -3,7 +3,8 @@ import Foundation
 // The settings Yap already saves (`YapSettings`, `YapKeyboardPreferences`) and the new ones that
 // go with sets and presets, as one value for the registry to read and write.
 
-/// What sets and presets add to the saved settings. Saved on its own, beside them.
+/// What sets and presets add to the saved settings. Saved on its own, beside them. Its numbers are
+/// always finite and in range, however they were set or read.
 public struct YapSettingsTuning: Codable, Equatable, Sendable {
     public var overrides: YapSetOverrides
     /// The keyboard's feel, when `overrides.feelOverride` is `.custom`.
@@ -13,9 +14,23 @@ public struct YapSettingsTuning: Codable, Equatable, Sendable {
     public var customFeelBase: YapKeyboardFeelPreset?
     /// The autocorrect preset last chosen. The values may have moved off it since.
     public var autocorrectBase: YapAutocorrectPreset
-    public var autocorrectAggressiveness: Double
-    public var glideSensitivity: Double
-    public var glideTrailWidth: Double
+    public var autocorrectAggressiveness: Double {
+        didSet { autocorrectAggressiveness = Self.unitValue(autocorrectAggressiveness) }
+    }
+    public var glideSensitivity: Double {
+        didSet { glideSensitivity = Self.unitValue(glideSensitivity) }
+    }
+    public var glideTrailWidth: Double {
+        didSet { glideTrailWidth = Self.trailWidth(glideTrailWidth) }
+    }
+
+    private static func unitValue(_ value: Double) -> Double {
+        yapTuningValue(value, in: 0...1, fallback: 0.5)
+    }
+
+    private static func trailWidth(_ value: Double) -> Double {
+        yapTuningValue(value, in: YapSettingsState.glideTrailWidthRange, fallback: 1)
+    }
 
     public init(
         overrides: YapSetOverrides = .none,
@@ -30,9 +45,9 @@ public struct YapSettingsTuning: Codable, Equatable, Sendable {
         self.customFeel = customFeel
         self.customFeelBase = customFeelBase
         self.autocorrectBase = autocorrectBase
-        self.autocorrectAggressiveness = autocorrectAggressiveness
-        self.glideSensitivity = glideSensitivity
-        self.glideTrailWidth = glideTrailWidth
+        self.autocorrectAggressiveness = Self.unitValue(autocorrectAggressiveness)
+        self.glideSensitivity = Self.unitValue(glideSensitivity)
+        self.glideTrailWidth = Self.trailWidth(glideTrailWidth)
     }
 
     /// One value that cannot be read is its default, and does not cost the others.
@@ -46,9 +61,9 @@ public struct YapSettingsTuning: Codable, Equatable, Sendable {
         customFeel = (try? c.decodeIfPresent(YapKeyboardFeelTuning.self, forKey: .customFeel)) ?? nil
         customFeelBase = (try? c.decodeIfPresent(YapKeyboardFeelPreset.self, forKey: .customFeelBase)) ?? nil
         autocorrectBase = value(.autocorrectBase, autocorrectBase)
-        autocorrectAggressiveness = value(.autocorrectAggressiveness, autocorrectAggressiveness)
-        glideSensitivity = value(.glideSensitivity, glideSensitivity)
-        glideTrailWidth = value(.glideTrailWidth, glideTrailWidth)
+        autocorrectAggressiveness = Self.unitValue(value(.autocorrectAggressiveness, autocorrectAggressiveness))
+        glideSensitivity = Self.unitValue(value(.glideSensitivity, glideSensitivity))
+        glideTrailWidth = Self.trailWidth(value(.glideTrailWidth, glideTrailWidth))
     }
 }
 
@@ -245,7 +260,7 @@ public struct YapSettingsState: Equatable, Sendable {
 
     /// The width of the trail a slide leaves. 1 is today's.
     public var glideTrailWidth: Double {
-        get { yapTuningValue(tuning.glideTrailWidth, in: Self.glideTrailWidthRange, fallback: 1) }
-        set { tuning.glideTrailWidth = yapTuningValue(newValue, in: Self.glideTrailWidthRange, fallback: 1) }
+        get { tuning.glideTrailWidth }
+        set { tuning.glideTrailWidth = newValue }
     }
 }
