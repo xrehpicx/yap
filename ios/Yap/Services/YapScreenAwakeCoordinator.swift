@@ -9,7 +9,7 @@ import YapCore
 ///
 /// The only place in Yap that sets `isIdleTimerDisabled` and `isProximityMonitoringEnabled`.
 /// Both belong to the whole app, so a screen does not set them: it holds a claim for as long
-/// as it is up (`yapScreenAwake`), and with no claim left, or Yap in the background, both are
+/// as it is up (`yapScreenAwake`), and with no claim left, or Yap anything but active, both are
 /// off.
 ///
 /// Motion is read twice a second, and only while a meeting is being recorded, with its page
@@ -28,7 +28,9 @@ final class YapScreenAwakeCoordinator {
     }
 
     private var claims: [UUID: Claim] = [:]
-    private var isInForeground = true
+    /// Kept by the notifications and not read again: iOS still calls Yap active while it
+    /// tells it that it is about to stop being so.
+    private var activity: YapAppActivity
     private var applied = YapScreenAwakeDecision.released
     private let motion = CMMotionManager()
     private var gravityZ: Double?
@@ -36,9 +38,29 @@ final class YapScreenAwakeCoordinator {
     private var observers: [NSObjectProtocol] = []
 
     private init() {
-        observe(UIApplication.didEnterBackgroundNotification) { $0.isInForeground = false }
-        observe(UIApplication.willEnterForegroundNotification) { $0.isInForeground = true }
+        switch UIApplication.shared.applicationState {
+        case .active: activity = .active
+        case .background: activity = .background
+        default: activity = .inactive
+        }
+        observe(UIApplication.willResignActiveNotification) { $0.activity = .inactive }
+        observe(UIApplication.didBecomeActiveNotification) { $0.activity = .active }
+        observe(UIApplication.didEnterBackgroundNotification) { $0.activity = .background }
+        observe(UIApplication.willEnterForegroundNotification) { $0.activity = .inactive }
         observe(UIDevice.batteryStateDidChangeNotification) { _ in }
+    }
+
+    /// `shared` never gets here. One that does leaves nothing on behind it.
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        motion.stopDeviceMotionUpdates()
+        guard applied != .released else { return }
+        // The last reference may be let go of on any thread; the screen is the main one's.
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { Self.setScreen(.released) }
+        } else {
+            DispatchQueue.main.async { Self.setScreen(.released) }
+        }
     }
 
     private func observe(
@@ -61,9 +83,6 @@ final class YapScreenAwakeCoordinator {
 
     /// The screen that holds `id` is up.
     func hold(_ id: UUID, _ claim: Claim) {
-        if claims.isEmpty {
-            isInForeground = UIApplication.shared.applicationState != .background
-        }
         claims[id] = claim
         refresh()
     }
@@ -89,7 +108,9 @@ final class YapScreenAwakeCoordinator {
     private func refresh() {
         let isRecording = isRecording
         let isFilming = claims.values.contains(where: \.isFilming)
-        readMotion(isRecording && !isFilming && isInForeground)
+        readMotion(YapScreenAwakePolicy.readsMotion(
+            isRecording: isRecording, isFilming: isFilming, appActivity: activity
+        ))
         if isRecording, !UIDevice.current.isBatteryMonitoringEnabled {
             // `YapResourceMonitor` has it on from launch and reads it too: never switched off.
             UIDevice.current.isBatteryMonitoringEnabled = true
@@ -102,7 +123,7 @@ final class YapScreenAwakeCoordinator {
             isTiltedSteady: tilt.isSteady,
             isCameraActive: isCameraActive,
             isFilming: isFilming,
-            isAppInForeground: isInForeground
+            appActivity: activity
         ))
     }
 
@@ -110,6 +131,10 @@ final class YapScreenAwakeCoordinator {
         // Letting go is always done, whatever this believes it had set.
         guard decision != applied || decision == .released else { return }
         applied = decision
+        Self.setScreen(decision)
+    }
+
+    private static func setScreen(_ decision: YapScreenAwakeDecision) {
         if UIApplication.shared.isIdleTimerDisabled != decision.keepAwake {
             UIApplication.shared.isIdleTimerDisabled = decision.keepAwake
         }

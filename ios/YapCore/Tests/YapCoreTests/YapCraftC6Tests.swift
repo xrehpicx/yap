@@ -11,11 +11,11 @@ final class YapCraftC6Tests: XCTestCase {
 
     private func decide(
         recording: Bool = true, charging: Bool = false, z: Double? = nil, steady: Bool = false,
-        camera: Bool = false, filming: Bool? = nil, foreground: Bool = true
+        camera: Bool = false, filming: Bool? = nil, activity: YapAppActivity = .active
     ) -> YapScreenAwakeDecision {
         YapScreenAwakePolicy.decide(
             isRecordingMeetingOrVideo: recording, isCharging: charging, gravityZ: z,
-            isTiltedSteady: steady, isCameraActive: camera, isFilming: filming, isAppInForeground: foreground
+            isTiltedSteady: steady, isCameraActive: camera, isFilming: filming, appActivity: activity
         )
     }
 
@@ -64,12 +64,52 @@ final class YapCraftC6Tests: XCTestCase {
                     for z in [nil, -1, 0, 0.95, .nan] as [Double?] {
                         XCTAssertEqual(
                             decide(recording: false, charging: charging, z: z, steady: steady, camera: camera), .released)
-                        XCTAssertEqual(
-                            decide(charging: charging, z: z, steady: steady, camera: camera, filming: camera, foreground: false),
-                            .released)
+                        for activity in [YapAppActivity.inactive, .background] {
+                            XCTAssertEqual(
+                                decide(charging: charging, z: z, steady: steady, camera: camera, filming: camera, activity: activity),
+                                .released)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// Control Center, a call or the app switcher over a recording: Yap is on screen still,
+    /// and not active.
+    func testInactiveLetsGoOfTheScreenAndStopsMotionUntilActiveAgain() throws {
+        func reads(_ activity: YapAppActivity, recording: Bool = true, filming: Bool = false) -> Bool {
+            YapScreenAwakePolicy.readsMotion(isRecording: recording, isFilming: filming, appActivity: activity)
+        }
+        for (activity, isActive) in [(YapAppActivity.active, true), (.inactive, false), (.active, true), (.background, false)] {
+            XCTAssertEqual(decide(charging: true, activity: activity), isActive ? awake : .released)
+            XCTAssertEqual(decide(z: -0.5, steady: true, activity: activity), isActive ? awake : .released)
+            XCTAssertEqual(decide(camera: true, filming: true, activity: activity), isActive ? awake : .released)
+            XCTAssertEqual(decide(z: 0.99, activity: activity), isActive ? dark : .released)
+            XCTAssertEqual(reads(activity), isActive)
+            XCTAssertFalse(reads(activity, filming: true))
+            XCTAssertFalse(reads(activity, recording: false))
+        }
+
+        // The app follows it, at once and on the notification itself.
+        let coordinator = try code("Yap/Services/YapScreenAwakeCoordinator.swift")
+        for (name, activity) in [
+            ("willResignActive", "inactive"), ("didBecomeActive", "active"),
+            ("didEnterBackground", "background"), ("willEnterForeground", "inactive")
+        ] {
+            XCTAssertTrue(coordinator.contains("observe(UIApplication.\(name)Notification) { $0.activity = .\(activity) }"), name)
+        }
+        let observe = try block(in: coordinator, from: "private func observe(")
+        XCTAssertTrue(observe.contains("self.refresh()"))
+        XCTAssertFalse(observe.contains("Task"))
+        let refresh = try block(in: coordinator, from: "private func refresh() {")
+        XCTAssertTrue(refresh.contains("readMotion(YapScreenAwakePolicy.readsMotion("))
+        XCTAssertTrue(refresh.contains("appActivity: activity"))
+        XCTAssertTrue(try block(in: coordinator, from: "private func readMotion(").contains("motion.stopDeviceMotionUpdates()"))
+
+        let teardown = try block(in: coordinator, from: "deinit {")
+        for step in ["NotificationCenter.default.removeObserver", "motion.stopDeviceMotionUpdates()", "setScreen(.released)"] {
+            XCTAssertTrue(teardown.contains(step), step)
         }
     }
 
@@ -245,7 +285,6 @@ final class YapCraftC6Tests: XCTestCase {
         XCTAssertEqual(setters, ["Services/YapScreenAwakeCoordinator.swift"])
 
         let coordinator = try code("Yap/Services/YapScreenAwakeCoordinator.swift")
-        XCTAssertTrue(coordinator.contains("observe(UIApplication.didEnterBackgroundNotification) { $0.isInForeground = false }"))
         XCTAssertTrue(coordinator.contains(".onDisappear { YapScreenAwakeCoordinator.shared.release(id) }"))
         for view in ["LiveMeetingView", "YapCameraCaptureView"] {
             XCTAssertTrue(try code("Yap/Views/\(view).swift").contains(".yapScreenAwake(.init("), view)

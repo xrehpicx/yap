@@ -21,6 +21,15 @@ public struct YapScreenAwakeDecision: Equatable, Sendable {
     public static let released = YapScreenAwakeDecision(keepAwake: false, enableProximityDimming: false)
 }
 
+/// Where Yap is, as iOS tells it.
+public enum YapAppActivity: CaseIterable, Sendable {
+    /// On screen, and the one being used.
+    case active
+    /// On its way in or out, or under Control Center, a call or the app switcher.
+    case inactive
+    case background
+}
+
 public enum YapScreenAwakePolicy {
     /// Gravity along the screen's axis, in g: -1 on its back, 0 upright, 1 face-down. Past
     /// this the iPhone is lying on its screen.
@@ -39,7 +48,7 @@ public enum YapScreenAwakePolicy {
     ///   - isFilming: a clip is being recorded. A viewfinder left open in a meeting is not
     ///     that, and does not by itself keep the screen, and the camera, on for an hour.
     ///     Not said, recording with the viewfinder up is taken to be filming.
-    ///   - isAppInForeground: Yap is not in the background.
+    ///   - appActivity: only an active Yap has a say over the screen.
     public static func decide(
         isRecordingMeetingOrVideo: Bool,
         isCharging: Bool,
@@ -47,9 +56,9 @@ public enum YapScreenAwakePolicy {
         isTiltedSteady: Bool,
         isCameraActive: Bool,
         isFilming: Bool? = nil,
-        isAppInForeground: Bool = true
+        appActivity: YapAppActivity = .active
     ) -> YapScreenAwakeDecision {
-        guard isRecordingMeetingOrVideo, isAppInForeground else { return .released }
+        guard isRecordingMeetingOrVideo, appActivity == .active else { return .released }
         if isFilming ?? isCameraActive {
             return YapScreenAwakeDecision(keepAwake: true, enableProximityDimming: false)
         }
@@ -61,6 +70,11 @@ public enum YapScreenAwakePolicy {
         }
         let isPropped = isTiltedSteady && gravity.map { abs($0) < proppedGravityZ } == true
         return YapScreenAwakeDecision(keepAwake: isCharging || isPropped, enableProximityDimming: false)
+    }
+
+    /// Whether how the iPhone lies is worth reading: only when `decide` would use it.
+    public static func readsMotion(isRecording: Bool, isFilming: Bool, appActivity: YapAppActivity) -> Bool {
+        isRecording && !isFilming && appActivity == .active
     }
 
     /// A reading that can be gravity. A little over 1 is the sensor's own error.
