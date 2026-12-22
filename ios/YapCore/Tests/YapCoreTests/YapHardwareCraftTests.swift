@@ -434,6 +434,36 @@ final class YapHardwareCraftTests: XCTestCase {
         XCTAssertEqual(result, YapWhiteboardDiff(addedLines: [after], removedLines: [before]))
     }
 
+    func testAHugeWordIsReadOnceAndNotForEveryLine() {
+        let huge = String(repeating: "a", count: 20_000)
+        let lines = (0..<20_000).map { "w\($0)" }
+        var result = YapWhiteboardDiff()
+        let forward = processorSeconds { result = diff([huge], lines) }
+        XCTAssertEqual(result.summary, "+20000 additions, 1 removed")
+        let backward = processorSeconds { result = diff(lines, [huge]) }
+        XCTAssertEqual(result.summary, "+1 addition, 20000 removed")
+        XCTAssertLessThan(forward, 0.1)
+        XCTAssertLessThan(backward, 0.1)
+
+        // Small enough to be read as a board, and with every line compared with the word.
+        let fewer = Array(lines.prefix(12_000))
+        XCTAssertLessThan(huge.utf8.count + fewer.reduce(0) { $0 + $1.utf8.count }, YapWhiteboardDiffEngine.boardLimit)
+        let reading = processorSeconds { _ = diff([], fewer) }
+        let comparing = processorSeconds { result = diff([huge], fewer) }
+        XCTAssertEqual(result.summary, "+12000 additions, 1 removed")
+        XCTAssertLessThan(comparing - reading, 0.5)
+    }
+
+    func testMoreTextThanABoardHoldsIsComparedAsItWasRead() {
+        let filler = String(repeating: "a", count: YapWhiteboardDiffEngine.boardLimit)
+        let before = [filler, "Launch plan", "Budget 40k", "---", "Risks", "Risks"]
+        let after = ["Risks", filler, "Budget 60k", "Launch plan", "Try ShazamKit", ""]
+        XCTAssertEqual(diff(before, after), YapWhiteboardDiff(
+            addedLines: ["Budget 60k", "Try ShazamKit"], removedLines: ["Budget 40k", "Risks"]
+        ))
+        XCTAssertEqual(diff(Array(before.dropFirst()), ["Budget 60k"]).modifiedPairs.count, 1)
+    }
+
     func testHugeLinesAreComparedByTheirWords() {
         let words = (0..<4_000).map { "w\($0)" }
         let (before, after) = (words.joined(separator: " "), words.reversed().joined(separator: " "))
@@ -517,6 +547,73 @@ final class YapHardwareCraftTests: XCTestCase {
         for bad in ["../\(good)", "/etc/passwd", "..", "", "a.mp4", "\(good).mp4", "../../../../../../../../../../../../etc/x.mp4"] {
             XCTAssertNil(YapCraftExportPolicy.fileURL(filename: bad, fileExtension: .mp4, in: directory), bad)
         }
+    }
+
+    func testAFilenameIsInSmallLetters() throws {
+        let id = try XCTUnwrap(UUID(uuidString: "ABCDEF01-2345-6789-ABCD-EF0123456789"))
+        let directory = URL(fileURLWithPath: "/tmp/exports", isDirectory: true)
+        for kind in YapCraftExportExtension.allCases {
+            let good = "abcdef01-2345-6789-abcd-ef0123456789.\(kind.rawValue)"
+            XCTAssertEqual(YapCraftExportPolicy.filename(for: id, fileExtension: kind), good)
+            XCTAssertTrue(YapCraftExportPolicy.isValidFilename(good, fileExtension: kind))
+            for bad in [
+                "\(id.uuidString).\(kind.rawValue)", "Abcdef01-2345-6789-abcd-ef0123456789.\(kind.rawValue)",
+                "abcdef01-2345-6789-abcd-ef0123456789.\(kind.rawValue.uppercased())",
+            ] {
+                XCTAssertFalse(YapCraftExportPolicy.isValidFilename(bad, fileExtension: kind), bad)
+                XCTAssertNil(YapCraftExportPolicy.fileURL(filename: bad, fileExtension: kind, in: directory), bad)
+            }
+        }
+    }
+
+    func testAnExportNeverGoesThroughALink() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("yap-craft-\(UUID().uuidString)", isDirectory: true)
+        let exports = root.appendingPathComponent("exports", isDirectory: true)
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try files.createDirectory(at: exports, withIntermediateDirectories: true)
+        try files.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        func url(_ name: String, in directory: URL) -> URL? {
+            YapCraftExportPolicy.fileURL(filename: name, fileExtension: .mp4, in: directory)
+        }
+        func newName() -> String { YapCraftExportPolicy.filename(for: UUID(), fileExtension: .mp4) }
+
+        // Nothing there yet, or a file from before: both are fine.
+        let name = newName()
+        let file = try XCTUnwrap(url(name, in: exports))
+        XCTAssertEqual(file.path, exports.path + "/" + name)
+        try Data("clip".utf8).write(to: file)
+        XCTAssertNotNil(url(name, in: exports))
+        XCTAssertNotNil(url(name, in: root.appendingPathComponent("later", isDirectory: true)))
+
+        // A link at the name, to a file outside, to nothing, and to a file beside it.
+        let secret = outside.appendingPathComponent("secret")
+        try Data("secret".utf8).write(to: secret)
+        for target in [secret, outside.appendingPathComponent("missing"), file] {
+            let linked = newName()
+            try files.createSymbolicLink(at: exports.appendingPathComponent(linked), withDestinationURL: target)
+            XCTAssertNil(url(linked, in: exports), target.lastPathComponent)
+        }
+        // A folder at the name is no file to write to.
+        let folder = newName()
+        try files.createDirectory(at: exports.appendingPathComponent(folder), withIntermediateDirectories: false)
+        XCTAssertNil(url(folder, in: exports))
+
+        // The directory itself a link, however it is written, and one that leads nowhere.
+        let linked = root.appendingPathComponent("linked")
+        try files.createSymbolicLink(at: linked, withDestinationURL: outside)
+        for path in [linked.path, linked.path + "/", linked.path + "//", linked.path + "/.", linked.path + "/./"] {
+            for isDirectory in [true, false] {
+                XCTAssertNil(url(newName(), in: URL(fileURLWithPath: path, isDirectory: isDirectory)), path)
+            }
+        }
+        let dangling = root.appendingPathComponent("dangling")
+        try files.createSymbolicLink(at: dangling, withDestinationURL: root.appendingPathComponent("nowhere"))
+        XCTAssertNil(url(newName(), in: dangling))
+        // Neither a file nor a web address is a directory.
+        XCTAssertNil(url(newName(), in: secret))
+        XCTAssertNil(url(newName(), in: try XCTUnwrap(URL(string: "https://example.com/exports"))))
     }
 
     func testAnExtensionIsNeverAPath() {

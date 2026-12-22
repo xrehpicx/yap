@@ -59,6 +59,10 @@ public struct YapWhiteboardDiff: Codable, Equatable, Sendable {
 public enum YapWhiteboardDiffEngine {
     /// Two lines at least this alike are one line that was changed.
     static let modifiedSimilarity = 0.6
+    /// With more text than this on the two boards together, in bytes, it is no whiteboard: a
+    /// full page of print is about 4,000. Its lines are then compared just as they were
+    /// read, none are paired, and nothing on it is taken for Heard.
+    static let boardLimit = 100_000
     /// With more unmatched pairs than this to compare, none are: a page of dense text is
     /// not a whiteboard, and its lines are reported as added and removed.
     static let pairLimit = 20_000
@@ -68,7 +72,8 @@ public enum YapWhiteboardDiffEngine {
     /// The same for a whole board: with more letters against letters than this, every line
     /// is compared by its words only. About 2,800 changed letters on each photo.
     static let spellingWorkLimit = 8_000_000
-    /// With more words to look up than this, lines are not paired, as with `pairLimit`.
+    /// With more words to look up than this, lines are not paired, as with `pairLimit`. A
+    /// word is a number by then, so a long one costs no more than a short one.
     static let wordWorkLimit = 500_000
     /// Anything longer, in bytes, is not a word anyone says.
     static let termLimit = 64
@@ -89,8 +94,10 @@ public enum YapWhiteboardDiffEngine {
         earlierLines: [String] = [],
         isEveryday: ((String) -> Bool)? = YapWhiteboardDiffEngine.wordList
     ) -> YapWhiteboardDiff {
-        let before = beforeLines.compactMap(Line.init)
-        let after = afterLines.compactMap(Line.init)
+        let size = beforeLines.reduce(0) { $0 + $1.utf8.count } + afterLines.reduce(0) { $0 + $1.utf8.count }
+        let isBoard = size <= boardLimit
+        let before = beforeLines.compactMap { isBoard ? Line($0) : Line(asRead: $0) }
+        let after = afterLines.compactMap { isBoard ? Line($0) : Line(asRead: $0) }
 
         // The same line is the same wherever it stands, and as many times as it is there.
         var unclaimed: [String: [Int]] = [:]
@@ -107,7 +114,8 @@ public enum YapWhiteboardDiffEngine {
             }
         }
 
-        let pairs = modifiedPairs(before: before, gone: gone.sorted(), after: after, fresh: fresh)
+        let pairs = isBoard
+            ? modifiedPairs(before: before, gone: gone.sorted(), after: after, fresh: fresh) : [:]
         let changedBefore = Set(pairs.values)
         let changed = fresh.filter { pairs[$0] != nil }
         return YapWhiteboardDiff(
@@ -116,7 +124,7 @@ public enum YapWhiteboardDiffEngine {
             modifiedPairs: changed.compactMap { index in
                 pairs[index].map { YapWhiteboardModification(before: before[$0].text, after: after[index].text) }
             },
-            newHeardTerms: heardTerms(
+            newHeardTerms: !isBoard ? [] : heardTerms(
                 in: fresh.map { after[$0].text },
                 knownFrom: beforeLines + earlierLines,
                 isEveryday: isEveryday
@@ -155,6 +163,14 @@ public enum YapWhiteboardDiffEngine {
                 key += word
             }
             self.key = key
+        }
+
+        /// The line and nothing worked out about it, for a board over `boardLimit`.
+        init?(asRead raw: String) {
+            guard raw.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+            text = raw
+            words = []
+            key = raw
         }
 
         private static func words(of text: String) -> [String] {
@@ -199,15 +215,24 @@ public enum YapWhiteboardDiffEngine {
     /// A line that is on one board only, made ready once to be compared with many others.
     private struct Unmatched {
         var index: Int
-        var words: [String]
-        var counts: [String: Int]
+        /// Each word by its number: its bytes are read once, and not again for every line it
+        /// is compared with.
+        var words: [Int]
+        var counts: [Int: Int]
         /// Empty when the line is too long to be compared letter by letter.
         var spelling: [UInt8]
 
-        init(_ line: Line, index: Int) {
+        /// - Parameter numbers: the number of every word so far, the same for both boards.
+        init(_ line: Line, index: Int, numbers: inout [String: Int]) {
             self.index = index
-            words = line.words
-            counts = line.words.reduce(into: [:]) { $0[$1, default: 0] += 1 }
+            words = []
+            words.reserveCapacity(line.words.count)
+            for word in line.words {
+                let number = numbers[word] ?? numbers.count
+                numbers[word] = number
+                words.append(number)
+            }
+            counts = words.reduce(into: [:]) { $0[$1, default: 0] += 1 }
             spelling = line.key.utf8.count <= spellingLimit ? Array(line.key.utf8) : []
         }
     }
@@ -219,8 +244,9 @@ public enum YapWhiteboardDiffEngine {
         let freshWords = fresh.reduce(0) { $0 + after[$1].words.count }
         guard gone.count * freshWords + fresh.count * goneWords <= wordWorkLimit else { return [:] }
 
-        let old = gone.map { Unmatched(before[$0], index: $0) }
-        let new = fresh.map { Unmatched(after[$0], index: $0) }
+        var numbers: [String: Int] = [:]
+        let old = gone.map { Unmatched(before[$0], index: $0, numbers: &numbers) }
+        let new = fresh.map { Unmatched(after[$0], index: $0, numbers: &numbers) }
         let spellingWork = old.reduce(0) { $0 + $1.spelling.count } * new.reduce(0) { $0 + $1.spelling.count }
         let comparesSpelling = spellingWork <= spellingWorkLimit
         var candidates: [(score: Double, before: Int, after: Int)] = []

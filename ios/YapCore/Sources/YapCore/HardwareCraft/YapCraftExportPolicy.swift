@@ -46,18 +46,40 @@ public enum YapCraftExportPolicy {
         "\(id.uuidString.lowercased()).\(fileExtension.rawValue)"
     }
 
-    /// A UUID and the extension, nothing else: no slash, no dot-dot, no second extension.
+    /// Exactly what `filename(for:fileExtension:)` makes: a UUID in small letters and the
+    /// extension. No slash, no dot-dot, no second extension, and no second spelling of one
+    /// file in capitals.
     public static func isValidFilename(_ filename: String, fileExtension: YapCraftExportExtension) -> Bool {
         let suffix = ".\(fileExtension.rawValue)"
         guard filename.hasSuffix(suffix), filename.utf8.count == 36 + suffix.utf8.count else { return false }
-        return UUID(uuidString: String(filename.dropLast(suffix.count))) != nil
+        guard let id = UUID(uuidString: String(filename.dropLast(suffix.count))) else { return false }
+        return filename.utf8.elementsEqual(self.filename(for: id, fileExtension: fileExtension).utf8)
     }
 
     /// Where `filename` is inside `directory`. `nil` for anything that is not a valid
-    /// filename: it never becomes part of a path.
+    /// filename: it never becomes part of a path. `nil` as well when `directory`, or what is
+    /// at that name already, is a symbolic link, or cannot be looked at: a write there could
+    /// land somewhere else. Either may be missing still.
+    ///
+    /// This is how things are now, so ask right before writing, and write atomically: that
+    /// replaces a link put there since, and does not follow it.
     public static func fileURL(filename: String, fileExtension: YapCraftExportExtension, in directory: URL) -> URL? {
         guard isValidFilename(filename, fileExtension: fileExtension) else { return nil }
+        guard directory.isFileURL else { return nil }
+        // With a slash or a dot after it, a link is followed before it is looked at.
+        var path = directory.path
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        guard !path.isEmpty, !path.utf8.contains(0), !path.hasSuffix("/."), !path.hasSuffix("/..") else { return nil }
+        guard isMissing(path, orOfType: S_IFDIR), isMissing("\(path)/\(filename)", orOfType: S_IFREG) else { return nil }
         return directory.appendingPathComponent(filename, isDirectory: false)
+    }
+
+    /// Whether nothing is at `path`, or something of just this type. A link is a type of its
+    /// own, whatever it leads to.
+    private static func isMissing(_ path: String, orOfType type: mode_t) -> Bool {
+        var info = stat()
+        if lstat(path, &info) == 0 { return info.st_mode & S_IFMT == type }
+        return errno == ENOENT
     }
 
     /// The id of a moment, an episode or a meeting (`episode-<uuid>`, `iphone-<uuid>`):
