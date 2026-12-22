@@ -135,9 +135,13 @@ enum Log {
     /// When true, lines are appended to `Paths.log` as well as stderr.
     static var writesToFile = false
 
+    /// What may be written: codes, cards, keys and passwords become a placeholder. Not a reason to
+    /// log what somebody said, only the last thing in the way of a line that does.
+    static func scrubbed(_ message: String) -> String { PrivacyScrubber.scrubDiagnostic(message) }
+
     static func info(_ message: String) {
         queue.async {
-            let line = "\(formatter.string(from: Date())) \(message)\n"
+            let line = "\(formatter.string(from: Date())) \(scrubbed(message))\n"
             let data = Data(line.utf8)
             FileHandle.standardError.write(data)
             guard writesToFile else { return }

@@ -43,6 +43,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Yap finds your Mac on your local network to sync dictations, vocabulary and snippets directly between your devices.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Yap reads the meetings about to start to show you a short brief before each one. Your calendar is read on this iPhone, is never changed, and never leaves it.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

@@ -67,6 +67,10 @@ struct MeetingDetailView: View {
     /// Plays the conversation and keeps the playhead. Held, not observed: only the deck
     /// is redrawn as the playhead moves, not the whole page.
     @State private var playback = YapMeetingPlayback()
+    /// The five seconds of a picked turn, at the ear.
+    @StateObject private var earTape = YapEarTape()
+    /// What a paired Mac does for this meeting.
+    @StateObject private var studio = YapMacStudio()
     /// Offers this meeting, at the playhead, to the user's Mac (Handoff).
     @State private var handoff = YapPlaybackHandoffPublisher()
     /// The conversation has audio on this iPhone. Looked up when the page appears.
@@ -227,6 +231,8 @@ struct MeetingDetailView: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: toast)
+        .overlay(alignment: .bottom) { YapEarTapeHint(tape: earTape) }
+        .sheet(item: $studio.cleanVoice, onDismiss: { studio.discardVoice() }) { YapCleanVoiceSheet(voice: $0) }
         .sheet(item: $viewing) { moment in
             YapVisualMomentDetailView(momentID: moment.id)
                 .environmentObject(model)
@@ -273,6 +279,9 @@ struct MeetingDetailView: View {
             // It plays through whatever audio session is there while Yap is listening.
             playback.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
             playback.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
+            earTape.gate = { [model] in model.pureYapGate }
+            earTape.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
+            earTape.releaseAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
             offerHandoff(handoffID(entry))
             model.nameMeetingIfNeeded(id: entry.id)
         }
@@ -284,6 +293,12 @@ struct MeetingDetailView: View {
         .onContinueUserActivity(YapPlaybackHandoff.activityType) { _ in
             playback.pause()
         }
+        // A turn picked while nothing plays can be heard by lifting the iPhone.
+        .onChange(of: focusedTurn) { _, turn in
+            guard let turn, !playback.isPlaying, let meeting = entry.session?.id else { return }
+            earTape.pick(turn: turn, of: entry.turns, meeting: meeting)
+        }
+        .onReceive(playback.$isPlaying) { if $0 { earTape.letGo() } }
         .onChange(of: entry.title) { _, title in
             if !titleFocused { titleDraft = title }
         }
@@ -301,6 +316,8 @@ struct MeetingDetailView: View {
             if locked {
                 // Nothing that was said is played while the lock is on, nor handed over.
                 playback.unload()
+                earTape.letGo()
+                studio.cancel()
                 handoff.withdraw()
                 // What was typed a moment ago is saved before it is taken off the screen.
                 saveNotesTask?.cancel()
@@ -331,6 +348,8 @@ struct MeetingDetailView: View {
             saveNotesTask?.cancel()
             saveNotes(entry.id)
             handoff.withdraw()
+            earTape.letGo()
+            studio.cancel()
             playback.stop()
         }
     }
@@ -660,6 +679,7 @@ struct MeetingDetailView: View {
 
     private func coverDescription(_ entry: YapMeetingLibraryEntry) -> String {
         switch entry.cover.source {
+        case .generated where YapMacStudio.isPainted(entry): return "Painted on your Mac"
         case .generated: return entry.cover.style.map { "\($0.displayName), composed on this iPhone" } ?? "Composed on this iPhone"
         case .mac: return "Painted on your Mac"
         case .photo: return "A photo from this meeting"
@@ -705,6 +725,16 @@ struct MeetingDetailView: View {
                 model.regenerateMeetingCover(id: entry.id)
             } label: {
                 Label("Regenerate Cover Art", systemImage: "sparkles")
+            }
+            if let mac = YapMacStudio.mac(model) {
+                Button {
+                    show("Painting on \(mac.macName)…")
+                    studio.paintCover(entry, model) { show($0) }
+                } label: {
+                    Label("Paint on \(mac.macName)", systemImage: "paintbrush")
+                }
+                .disabled(studio.working != nil)
+                .accessibilityIdentifier("meeting_detail_paint_cover")
             }
         }
         let photos = photos(of: entry)
@@ -769,6 +799,16 @@ struct MeetingDetailView: View {
                 }
                 .disabled(model.isNamingMeeting(id: entry.id))
                 .accessibilityIdentifier("meeting_detail_generate_title")
+            }
+            if hasAudio, !entry.isRecording, let mac = YapMacStudio.mac(model) {
+                Button {
+                    show("Cleaning up on \(mac.macName)…")
+                    studio.isolateVoice(entry, model) { show($0) }
+                } label: {
+                    Label("Clean Up Voices on \(mac.macName)", systemImage: "waveform.badge.mic")
+                }
+                .disabled(studio.working != nil)
+                .accessibilityIdentifier("meeting_detail_clean_voice")
             }
             Section("Cover") {
                 coverMenu(entry)

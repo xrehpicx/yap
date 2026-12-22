@@ -1153,6 +1153,8 @@ struct ScreenVocabulary: Sendable {
     /// Whether the active app renders/expects Markdown inline code backticks.
     var supportsInlineCode: Bool
     var plan: VocabularyPlan?
+    /// Names in the repository of the document in front, for `Dictation.process`.
+    var workspace: CodeWorkspaceGrounding?
 
     /// `texts` is what is on screen; `always` are the words the user always wants listened for;
     /// `personal` fills remaining slots under `Vocabulary.maxTerms` and always feeds `Vocabulary.snap`.
@@ -1272,6 +1274,8 @@ enum Dictation {
         }
         if let screen {
             text = Vocabulary.soundAlike(text, phrases: screen.phrases)
+            // "phone sync server" is `PhoneSyncServer` where that is a name in the open repository.
+            if let workspace = screen.workspace { text = workspace.ground(text) }
         }
         if format, (inlineCode ?? screen?.supportsInlineCode ?? false) {
             text = Formatter.formatInlineCode(text, screenCodeTokens: screen?.codeTokens ?? [])

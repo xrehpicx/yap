@@ -33,7 +33,11 @@ enum PhoneSyncE2EE {
     static let helloPath = "/v1/e2ee"
 
     static let maxSkewMilliseconds: UInt64 = 5 * 60 * 1000
-    static let maxEnvelopeBytes = 32 * 1024 * 1024
+    /// The most a sealed message may be. A full Studio Voice Isolation clip has to fit, both ways:
+    /// 25 MiB of audio is 34,952,536 bytes of base64, over 32 MiB before anything is added. This is
+    /// what `YapMacParityClient.maxAnswerBytes` allows as well. It opens nothing up: how much of a
+    /// request a Mac reads is still decided route by route (`PhoneSyncEngine.contentsLimit`).
+    static let maxEnvelopeBytes = 40 * 1024 * 1024
     static let saltBytes = 16
     static let tagBytes = 16
 

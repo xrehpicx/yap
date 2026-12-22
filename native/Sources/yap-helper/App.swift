@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Read off the main thread by `POST /v1/media`, at the moment a photo is written.
         didSet {
             ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
+            vaultShutter.setVaultLocked(config.ambientEncryptWithSecureEnclave)
             VoiceLearningPolicy.shared.setVaultOn(config.ambientEncryptWithSecureEnclave)
             tellAgentContextOfAmbientVault()
         }
@@ -72,6 +73,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
     /// On until the config has been read, so nothing Ambient is taken before then.
     private let ambientVaultSwitch = PhoneSyncLiveFlag(true)
+    /// The same switch with a memory: what was gathered for an iPhone before the vault came on is
+    /// not handed over after it went off again. Closed until the config has been read.
+    private let vaultShutter = PrivacyShutter(isPrivacyLocked: false)
 
     /// `recent.md` is held to the vault switch as this app has it, the moment it changes: while
     /// the vault is on nothing is written for an agent to read, and what was written before it
@@ -224,6 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         privacyMuted: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
     private lazy var pauseCadence = PauseCadence(isLocked: { [learningGate] in learningGate.isLocked })
     private lazy var benchVocabulary = BenchVocabularyEngine(isLocked: { [learningGate] in learningGate.isLocked })
+    private lazy var editLearning = DictationEditLearning(gate: learningGate)
+    private let codeWorkspaces = CodeWorkspaceCache()
     private var hotkeyDownAt = Date.distantPast
     private var isCleanTap = false
     /// Set when a modifier-only hotkey goes down during a hands-free/toggle take, so we only stop
@@ -1816,6 +1822,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
         let transcriber = self.transcriber!
+        let (learnsFromEdits, editLearning, learningGate) = (config.learnFromEdits, self.editLearning, self.learningGate)
+        let workspaces = codeWorkspaces
         Task.detached(priority: .userInitiated) {
             let started = Date()
             async let benchTerms = bench.prime {
@@ -1827,12 +1835,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 context.participantNames = participantNames
                 return context
             }
+            // Reading another app's document is reading the screen: the same switch.
+            async let workspace = readScreen && inlineCode
+                ? workspaces.grounding(for: frontApp, gate: learningGate) : nil
             let texts = readScreen ? ScreenContext.visibleText() : []
-            let benchWords = await benchTerms
+            let editWords = learnsFromEdits ? editLearning.vocabulary(bundleID: bundleID) : []
+            let benchWords = await benchTerms + editWords
             let readMs = Self.milliseconds(since: started)
             var vocabulary = ScreenVocabulary(
                 texts: texts, always: always, personal: benchWords + personalTerms,
                 supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
+            vocabulary.workspace = await workspace
             if await transcriber.supportsVocabulary {
                 vocabulary.plan = await transcriber.prepareVocabulary(
                     specs: vocabulary.acousticSpecs(learned: learned), classBTriggers: learned.classBTriggers)
@@ -2194,6 +2207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return environment
             },
             compute: phoneSyncComputeHost(),
+            parity: phoneSyncParityHost(),
             remote: phoneSyncRemoteHost(),
             selectionEnvironment: .live(),
             // Settings → Resources shows an iPhone's samples as they come in.
@@ -2208,6 +2222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             .sink { PhoneResourceTelemetryMonitor.shared.setPairedNames($0) }
         // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.
         ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
+        vaultShutter.setVaultLocked(config.ambientEncryptWithSecureEnclave)
         let vaultSwitch = ambientVaultSwitch
         let ambient = ambientController
         // The meeting being recorded, as the meeting controller writes it the moment one starts,
@@ -2270,6 +2285,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         phoneSync = service
         service.apply(enabled: config.phoneSyncEnabled)
+    }
+
+    /// Voice isolation and cover art for a paired iPhone. The gate is read afresh for every
+    /// request and again before its answer. No hook may be fired: there is no switch for that.
+    private func phoneSyncParityHost() -> PhoneSyncParityHost {
+        let ambient = ambientController
+        return .live(
+            gate: { [weak self] in
+                guard let self else { return .closed }
+                let config = await MainActor.run { self.config }
+                return PhoneSyncParityGate(
+                    computeEnabled: config.phoneSyncComputeEnabled && !config.paused,
+                    vaultLocked: config.ambientEncryptWithSecureEnclave || ambient.liveRecapInput().isVaultLocked,
+                    privacyLocked: ambient.isPrivacyMutedOrAboutToBe, hooksPaused: true)
+            },
+            compute: phoneSyncComputeHost(), hookEngine: hookEngine, allowedHookEvents: { [] })
     }
 
     /// This Mac's speech model and local LLM, as a paired iPhone may borrow them.
@@ -2598,7 +2629,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if await MainActor.run(body: { self.config.ambientEncryptWithSecureEnclave }) { return true }
             return ambientCtrl.liveRecapInput().isVaultLocked
         }
-        return await PhoneSyncRemoteRecapEngine.unlessLocked(vaultLocked, locked: .locked) {
+        let shutter = vaultShutter, ticket = shutter.beginRequest()
+        let recap: PhoneSyncRemoteRecap = await PhoneSyncRemoteRecapEngine.unlessLocked(vaultLocked, locked: .locked) {
             switch depth {
             case .live:
                 let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
@@ -2616,6 +2648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     snapshot, summarizer: summarizer, vaultLocked: vaultLocked)
             }
         }
+        return shutter.acceptResponse(ticket: ticket, value: recap) ?? .locked
     }
 
     private func toggleQuickRecapFromHotkey() {
@@ -4020,7 +4053,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let element = front?.processIdentifier == targetFocus?.pid ? targetFocus?.element : nil
         let request = EditWatchRequest(
             pastedText: text, rawBeforePolish: trace.rawBeforePolish, applied: trace.learned.applied,
-            watched: trace.learned.observed, pid: pid, bundleID: bundleID, element: element, debug: config.debug)
+            watched: trace.learned.observed, pid: pid, bundleID: bundleID, element: element, debug: config.debug,
+            onCommitted: { [editLearning] dictated, committed in
+                editLearning.learn(dictated: dictated, committed: committed, bundleID: bundleID)
+            })
         editObserver.beginWatching(request) { [weak self] result in
             self?.handleEditResult(result)
         }
@@ -4090,6 +4126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func forgetLearned(id: String) {
+        if let entry = learnedStore.entries.first(where: { $0.id == id }) {
+            let learning = editLearning
+            DispatchQueue.global(qos: .utility).async { learning.forget(heard: entry.heard, meant: entry.intended) }
+        }
         learnedStore.forget(id: id)
         learnedDidChange()
     }
@@ -4100,6 +4140,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if !done { Log.info("bench vocabulary: the file is in use, forgetting it will be tried again") }
         }
         pauseCadence.reset()
+        let learning = editLearning
+        DispatchQueue.global(qos: .utility).async { learning.forgetAll() }
         learnedDidChange()
     }
 

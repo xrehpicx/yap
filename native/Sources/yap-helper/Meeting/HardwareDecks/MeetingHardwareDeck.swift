@@ -107,7 +107,7 @@ struct MeetingHardwareDeck<Visuals: View>: View {
                     .fixedSize()
                 Spacer(minLength: 8)
                 HStack(spacing: 7) {
-                    DeckLED(deck: .teDark, color: content.lamp, size: 5)
+                    DeckStatusLight(deck: .teDark, input: content.ledInput, size: 5)
                     DeckLegend(content.statusLabel, size: 11, color: DeckLamp.screenInk.opacity(0.72))
                 }
             }
@@ -251,7 +251,7 @@ struct MeetingMonolithPlatter: View {
                     .fill(LinearGradient(colors: [Color.white, Color(deckHex: 0xE8E8E5)], startPoint: .top, endPoint: .bottom))
                     .frame(width: 78 * k, height: 78 * k)
                 VStack(spacing: 2) {
-                    DeckLED(deck: .monolithLight, color: content.lamp, size: 5).padding(.bottom, 3)
+                    DeckStatusLight(deck: .monolithLight, input: content.ledInput, size: 5).padding(.bottom, 3)
                     Text(DeckClock.elapsed(content.elapsed))
                         .font(.deckUI((content.elapsed >= 3600 ? 13 : 15.5) * k, .medium).monospacedDigit())
                         .foregroundStyle(Color(deckHex: 0x1C1C1C))
@@ -433,7 +433,7 @@ struct MeetingDeckRail: View {
     var body: some View {
         VStack(spacing: 10) {
             DeckExpandButton(deck: deck, action: onExpand)
-            DeckLED(deck: deck, color: content.lamp, size: 5)
+            DeckStatusLight(deck: deck, input: content.ledInput, size: 5)
                 .padding(.bottom, 2)
             key("bookmark", "Bookmark this moment", action: actions.mark)
             key("camera", "Snap a photo or clip", action: actions.snap)

@@ -217,6 +217,17 @@ final class YapMeetingArtworkGenerator: Sendable {
         return made
     }
 
+    /// Keeps a picture that was not composed here under a meeting's cover, as `cover` does.
+    func keep(
+        for meetingID: String, signature: String, variant: Int, palette: YapVibesPalette,
+        token: YapMeetingCoverFiles.Token, picture: @escaping @Sendable () async -> Data?
+    ) async -> URL? {
+        let record = Stored(variant: max(0, variant), signature: signature, palette: palette).record
+        let made = await files.make(meetingID: meetingID, signature: signature, record: record, token: token, draw: picture)
+        if made != nil { decoded.removeImages() }
+        return made
+    }
+
     // MARK: - Kept
 
     /// The covers that are never removed to make room, the most wanted first: the ones

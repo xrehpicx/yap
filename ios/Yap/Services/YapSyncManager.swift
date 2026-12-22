@@ -567,7 +567,7 @@ final class YapSyncManager: ObservableObject {
             : cursor.lastPushedAt.map { Date(timeIntervalSince1970: $0 - 60) }
         // New diagnostic lines ride along. They are only marked as sent once the Mac has
         // answered 200; until then the same lines go out again with the next sync.
-        let logs = sendsDiagnosticLogs ? diagnosticLog.pendingBatch() : .empty
+        let logs = sendsDiagnosticLogs ? await pendingLogs() : .empty
         let payload = YapSyncMerger.makePayload(
             deviceId: cursor.deviceId,
             deviceName: deviceName,
@@ -662,13 +662,19 @@ final class YapSyncManager: ObservableObject {
         store.loadSettings().syncDiagnosticLogsToMac
     }
 
+    /// Off the main thread: each line is looked through for secrets before it leaves.
+    private func pendingLogs() async -> YapDiagnosticLogBatch {
+        let log = diagnosticLog
+        return await Task.detached(priority: .utility) { log.pendingBatch() }.value
+    }
+
     /// More lines were waiting than fit into the sync: a first sync after a long time away
     /// from the Mac. They go to `POST /v1/logs`, a batch at a time. Anything but a `200`
     /// (a Mac that does not have the endpoint yet, the network going away) just ends this;
     /// what is left rides along with later syncs.
     private func uploadLogBacklog(to endpoint: YapSyncEndpoint, token: String, deviceId: String) async {
         for _ in 0..<Self.maxLogBacklogUploads {
-            let batch = diagnosticLog.pendingBatch()
+            let batch = await pendingLogs()
             guard !batch.isEmpty else { return }
             do {
                 try await client.uploadLogs(

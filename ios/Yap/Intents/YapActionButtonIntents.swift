@@ -117,6 +117,42 @@ struct YapQuickCatchUpIntent: AppIntent {
     }
 }
 
+/// "Get Latest Meeting Summary": the last meeting as text, for a shortcut to file away. Refused
+/// under Privacy Lock, which is asked before anything is read and again when it is ready.
+struct YapLatestMeetingSummaryIntent: AppIntent {
+    static let title: LocalizedStringResource = "Get Latest Meeting Summary"
+    static let description = IntentDescription(
+        "Returns the title, decisions and action items of the last recorded meeting as text.",
+        categoryName: "Meetings"
+    )
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let store = YapSharedStore.shared
+        let outcome = YapShortcutsGate.perform(
+            YapGetLatestMeetingSummary(), isPrivacyLocked: { store.loadSettings().privacyLockEnabled }
+        ) { _ in
+            guard let meeting = store.loadMeetings().filter({ $0.endedAt != nil }).max(by: { $0.startedAt < $1.startedAt }) else {
+                throw YapShortcutsRefusal.nothingFound
+            }
+            return YapMeetingNote(session: meeting, turns: store.loadTurns(), bookmarks: store.loadBookmarks(), summary: [])
+        }
+        switch outcome {
+        case .success(let note):
+            return .result(value: try YapMarkdownNoteExporter.markdown(
+                for: note, isPrivacyLocked: store.loadSettings().privacyLockEnabled
+            ))
+        case .refused(let reason): throw YapShortcutsIntentError(reason: reason)
+        }
+    }
+}
+
+/// A refusal in the words Shortcuts shows. They say nothing about what was asked.
+struct YapShortcutsIntentError: Error, CustomLocalizedStringResourceConvertible {
+    var reason: YapShortcutsRefusal
+    var localizedStringResource: LocalizedStringResource { "\(reason.message)" }
+}
+
 /// Makes the intents show up without any setup: in Shortcuts, Spotlight, Siri, and under
 /// Settings → Action Button → Shortcut.
 struct YapAppShortcuts: AppShortcutsProvider {

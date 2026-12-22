@@ -248,7 +248,7 @@ struct YapMeetingsRecorderDeckView: View {
     }
 
     private func lamp(_ deck: YapDeck) -> some View {
-        YapDeckLED(deck: deck, color: lampColor)
+        YapDeckStatusLight(deck: deck, isRecording: isRunning, isHeld: isRunning && model.isMeetingPaused)
     }
 
     private func titleField(ink: Color, prompt: Color) -> some View {

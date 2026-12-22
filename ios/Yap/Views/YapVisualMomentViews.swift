@@ -279,6 +279,7 @@ struct YapVisualMomentDetailView: View {
 
     @State private var image: UIImage?
     @State private var copied = false
+    @State private var isSplittingReceipt = false
     @State private var isConfirmingDelete = false
     @State private var isEditingCaption = false
     @State private var captionDraft = ""
@@ -325,6 +326,7 @@ struct YapVisualMomentDetailView: View {
             image = nil
             isEditingCaption = false
             captionDraft = ""
+            isSplittingReceipt = false
         }
         .onDisappear {
             // A caption still being dictated for this photo ends with what was said.
@@ -334,6 +336,14 @@ struct YapVisualMomentDetailView: View {
             player?.pause()
         }
         .accessibilityIdentifier("visual_detail_view")
+    }
+
+    /// The receipt this is a photo of, when there is a total to be read on it.
+    private func receipt(_ moment: YapVisualMoment) -> YapReceipt? {
+        YapReceiptLineReader.receipt(
+            ocrText: moment.trimmedOCRText, capturedAt: moment.capturedAt,
+            currencyHint: Locale.current.currency?.identifier, gate: model.pureYapGate
+        )
     }
 
     private func content(_ moment: YapVisualMoment) -> some View {
@@ -402,6 +412,17 @@ struct YapVisualMomentDetailView: View {
                             YapRowLabel(copied ? "Copied" : "Copy Text", systemImage: copied ? "checkmark" : "doc.on.doc")
                         }
                         .accessibilityIdentifier("visual_detail_copy_ocr")
+                        if let receipt = receipt(moment) {
+                            Button {
+                                isSplittingReceipt = true
+                            } label: {
+                                YapRowLabel("Split Receipt", systemImage: "person.2")
+                            }
+                            .accessibilityIdentifier("visual_detail_split_receipt")
+                            .sheet(isPresented: $isSplittingReceipt) {
+                                YapReceiptSplitView(receipt: receipt).environmentObject(model)
+                            }
+                        }
                     } else if visual.readingIDs.contains(moment.id) {
                         HStack(spacing: 8) {
                             ProgressView()

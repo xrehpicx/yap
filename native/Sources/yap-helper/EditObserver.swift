@@ -46,6 +46,9 @@ struct EditWatchRequest {
     var bundleID: String
     var element: AXUIElement?
     var debug = false
+    /// What was dictated and what became of it, when the two differ. Called on the observer's own
+    /// queue. Never for a secure field: those are not read.
+    var onCommitted: (@Sendable (_ dictated: String, _ committed: String) -> Void)?
 }
 
 struct EditWatchResult {
@@ -317,6 +320,7 @@ final class EditObserver: @unchecked Sendable {
         let finalSpan = lastNonEmptySpan
         let elapsed = Date().timeIntervalSince(startedAt)
         reset()
+        if finalSpan != baseline.span { request.onCommitted?(baseline.span, finalSpan) }
 
         var outcome = EditDiff.analyze(
             original: baseline.span, edited: finalSpan, rawBeforePolish: request.rawBeforePolish,

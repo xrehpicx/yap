@@ -47,8 +47,20 @@ struct LiveMeetingView: View {
     /// The photo opened from the strip.
     @State private var viewingPhoto: YapVisualMoment?
 
+    /// "Knock Twice to Mark", switched on in the page's menu.
+    @AppStorage(YapKnockToKeep.settingKey) private var marksOnKnock = false
+    @State private var knocks = YapKnockToKeep()
+
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
+    }
+
+    private var listensForKnocks: Bool {
+        marksOnKnock && model.activeMeeting != nil && !model.isMeetingPaused && !isPrivacyLocked
+    }
+
+    private func listenForKnocks(_ isWanted: Bool) {
+        knocks.listen(isWanted, isLocked: isPrivacyLocked) { [weak model] in _ = model?.markMoment() }
     }
 
     private static let bottomAnchor = "live-bottom"
@@ -88,6 +100,9 @@ struct LiveMeetingView: View {
             flushNotes()
             path = [.meeting(YapMeetingLibrary.localID(meetingID))]
         }
+        .onChange(of: listensForKnocks, initial: true) { _, isWanted in listenForKnocks(isWanted) }
+        .onAppear { listenForKnocks(listensForKnocks) }
+        .onDisappear { listenForKnocks(false) }
         // On a stand or on power the page stays readable, and face-down the screen is dark.
         .yapScreenAwake(.init(isRecording: model.activeMeeting != nil && !model.isMeetingPaused))
         .accessibilityElement(children: .contain)
@@ -176,6 +191,16 @@ struct LiveMeetingView: View {
                     }
                     .fontWeight(.semibold)
                     .accessibilityIdentifier("live_meeting_done")
+                }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Toggle("Knock Twice to Mark", systemImage: "hand.tap", isOn: $marksOnKnock)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("live_meeting_menu")
                 }
             }
         }
