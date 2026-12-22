@@ -515,39 +515,47 @@ enum ScreenContext {
         var clipped: Bool
     }
 
+    /// The app failed to answer, or the element is a password field: whether there is a selection, or
+    /// whether it may be read, is not known.
+    struct SelectionUnreadable: Error {}
+
     /// A selection that can only be read whole is read only if it is known to be no longer than this.
     static let maxWholeSelection = 100_000
 
-    /// The first `maxLength` UTF-16 units selected in one element, untrimmed; nil when nothing is
-    /// or the app does not answer. The range is asked for first, so a selection of any size costs
-    /// no more than its start. An element that cannot read part of its selection is asked for all of
-    /// it only once it has said how much that can be; one that will not say is not read.
-    static func selectedPrefix(_ reader: SelectionReader, maxLength: Int) -> SelectionPrefix? {
-        // An app that let one question time out would do the same with the next.
-        func hung(_ answer: SelectionReader.Answer) -> Bool { answer.error == .cannotComplete }
+    /// The first `maxLength` UTF-16 units selected in one element, untrimmed; nil when nothing is.
+    /// The range is asked for first, so a selection of any size costs no more than its start. An
+    /// element that cannot read part of its selection is asked for all of it only once it has said how
+    /// much that can be; one that will not say is not read. The next way to the text is tried only when
+    /// the element does not have the one before it: a question that failed ends it, by throwing.
+    static func selectedPrefix(_ reader: SelectionReader, maxLength: Int) throws -> SelectionPrefix? {
+        /// The answer, or nil when the element has no such thing.
+        func found(_ answer: SelectionReader.Answer) throws -> CFTypeRef? {
+            switch answer.error {
+            case .success where answer.value != nil: return answer.value
+            case .noValue, .attributeUnsupported, .parameterizedAttributeUnsupported, .notImplemented: return nil
+            default: throw SelectionUnreadable()
+            }
+        }
 
         // Never read password / secure fields, nor one that may be: the question failed.
         let subrole = reader.attribute(kAXSubroleAttribute)
-        guard isAnswered(subrole), subrole.value as? String != "AXSecureTextField" else { return nil }
+        guard isAnswered(subrole), subrole.value as? String != "AXSecureTextField" else { throw SelectionUnreadable() }
 
         /// Whether text of this length may be read whole. One that is not known may not.
-        func isReadable(_ length: SelectionReader.Answer) -> Bool {
-            guard let length = length.value as? Int else { return false }
+        func isReadable(_ length: SelectionReader.Answer) throws -> Bool {
+            guard let length = try found(length) as? Int else { return false }
             return length > 0 && length <= maxWholeSelection
         }
 
-        let selected = reader.attribute(kAXSelectedTextRangeAttribute)
-        if hung(selected) { return nil }
         var range = CFRange(location: 0, length: 0)
-        if let value = selected.value, CFGetTypeID(value) == AXValueGetTypeID(),
+        if let value = try found(reader.attribute(kAXSelectedTextRangeAttribute)), CFGetTypeID(value) == AXValueGetTypeID(),
             AXValueGetValue(value as! AXValue, .cfRange, &range)
         {
             guard range.length > 0 else { return nil }
             var start = CFRange(location: range.location, length: min(range.length, maxLength))
             if range.location >= 0, let parameter = AXValueCreate(.cfRange, &start) {
-                let read = reader.parameterized(kAXStringForRangeParameterizedAttribute, parameter)
-                if hung(read) { return nil }
-                if let text = read.value as? String, !text.isEmpty {
+                let read = try found(reader.parameterized(kAXStringForRangeParameterizedAttribute, parameter))
+                if let text = read as? String, !text.isEmpty {
                     return prefix(of: text, maxLength: maxLength, clipped: range.length > maxLength)
                 }
             }
@@ -555,18 +563,15 @@ enum ScreenContext {
         }
 
         // Web pages describe a selection by markers, which can say how long it is.
-        let markers = reader.attribute("AXSelectedTextMarkerRange")
-        if hung(markers) { return nil }
-        if let markerRange = markers.value {
-            guard isReadable(reader.parameterized("AXLengthForTextMarkerRange", markerRange)) else { return nil }
-            let marked = reader.parameterized("AXStringForTextMarkerRange", markerRange)
-            if hung(marked) { return nil }
-            if let text = marked.value as? String, !text.isEmpty { return prefix(of: text, maxLength: maxLength) }
+        if let markerRange = try found(reader.attribute("AXSelectedTextMarkerRange")) {
+            guard try isReadable(reader.parameterized("AXLengthForTextMarkerRange", markerRange)) else { return nil }
+            let marked = try found(reader.parameterized("AXStringForTextMarkerRange", markerRange))
+            if let text = marked as? String, !text.isEmpty { return prefix(of: text, maxLength: maxLength) }
         }
 
         // Nothing says how long this selection is, but it cannot be longer than all the text there.
-        guard isReadable(reader.attribute(kAXNumberOfCharactersAttribute)) else { return nil }
-        guard let text = reader.attribute(kAXSelectedTextAttribute).value as? String, !text.isEmpty else { return nil }
+        guard try isReadable(reader.attribute(kAXNumberOfCharactersAttribute)) else { return nil }
+        guard let text = try found(reader.attribute(kAXSelectedTextAttribute)) as? String, !text.isEmpty else { return nil }
         return prefix(of: text, maxLength: maxLength)
     }
 

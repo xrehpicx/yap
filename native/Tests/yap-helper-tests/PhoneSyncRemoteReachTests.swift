@@ -69,7 +69,7 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
                             self.reads += 1
                             self.onRead?()
                             if let element = self.element {
-                                return ScreenContext.selectedPrefix(
+                                return try ScreenContext.selectedPrefix(
                                     element.reader(), maxLength: PhoneSyncSelection.maxFetch)
                             }
                             return self.selected.map { ScreenContext.SelectionPrefix(text: $0, clipped: false) }
@@ -85,8 +85,9 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         var string: ((CFRange) -> String)?
         var markerLength: Int?
         var markerText: String?
-        /// The question it never answers.
+        /// The question it does not answer, and how that fails.
         var hangsOn: String?
+        var failure = AXError.cannotComplete
         private(set) var asked: [String] = []
         private(set) var ranges: [CFRange] = []
 
@@ -98,7 +99,7 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         func reader() -> ScreenContext.SelectionReader {
             func answer(_ name: String, _ value: () -> CFTypeRef?) -> ScreenContext.SelectionReader.Answer {
                 asked.append(name)
-                if name == hangsOn { return (.cannotComplete, nil) }
+                if name == hangsOn { return (failure, nil) }
                 return value().map { (.success, $0) } ?? (.attributeUnsupported, nil)
             }
             return ScreenContext.SelectionReader(
@@ -372,7 +373,7 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             whole.attributes[kAXNumberOfCharactersAttribute] = document.length as CFNumber
             whole.attributes[kAXSelectedTextAttribute] = document
             for element in [ranged, marked, whole] {
-                let read = try XCTUnwrap(ScreenContext.selectedPrefix(element.reader(), maxLength: limit), what)
+                let read = try XCTUnwrap(try ScreenContext.selectedPrefix(element.reader(), maxLength: limit), what)
                 XCTAssertTrue(read.clipped, what)
                 XCTAssertEqual(read.text.utf16.count, limit, what)
                 XCTAssertEqual(PhoneSyncSelection.outcome(for: read), .declined(.sensitiveText), what)
@@ -491,15 +492,71 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             element.string = { _ in "hello" }
             element.hangsOn = question
             mac.element = element
-            try await assertDeclined(engine, token: token, .empty, question)
+            try await assertDeclined(engine, token: token, .secureField, question)
             XCTAssertEqual(element.asked.last, question)
         }
         let secure = FakeElement()
         secure.attributes[kAXSubroleAttribute] = "AXSecureTextField" as CFString
         secure.select(0, 5)
         mac.element = secure
-        try await assertDeclined(engine, token: token, .empty, "it became a password field")
+        try await assertDeclined(engine, token: token, .secureField, "it became a password field")
         XCTAssertEqual(secure.asked, [kAXSubroleAttribute])
+    }
+
+    /// Astra R7: only a timeout stopped the fallbacks. After any other failure the next way in was
+    /// tried, and a timeout was reported as nothing being selected.
+    func testReachRefusesWhenAnyQuestionAboutTheSelectionFails() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        /// An element that gets as far as `question`, and would give up the text if asked past it.
+        func element(_ question: String, _ error: AXError) -> FakeElement {
+            let element = FakeElement()
+            element.attributes[kAXNumberOfCharactersAttribute] = 5 as CFNumber
+            element.attributes[kAXSelectedTextAttribute] = "hello" as CFString
+            if question.hasSuffix("ForTextMarkerRange") {
+                element.attributes["AXSelectedTextMarkerRange"] = "markers" as CFString
+                element.markerLength = 5
+                element.markerText = "hello"
+            }
+            if question == kAXStringForRangeParameterizedAttribute { element.select(0, 5) }
+            element.string = { _ in "hello" }
+            element.hangsOn = question
+            element.failure = error
+            return element
+        }
+        let questions = [
+            kAXSelectedTextRangeAttribute, kAXStringForRangeParameterizedAttribute, "AXSelectedTextMarkerRange",
+            "AXLengthForTextMarkerRange", "AXStringForTextMarkerRange", kAXNumberOfCharactersAttribute,
+            kAXSelectedTextAttribute,
+        ]
+        let hard: [AXError] = [
+            .cannotComplete, .failure, .invalidUIElement, .apiDisabled, .illegalArgument, .notEnoughPrecision,
+        ]
+        for question in questions {
+            for error in hard {
+                let failing = element(question, error)
+                mac.element = failing
+                try await assertDeclined(engine, token: token, .secureField, "\(question) \(error.rawValue)")
+                XCTAssertEqual(failing.asked.last, question, "and nothing more is asked")
+            }
+            // That it has no such thing is an answer, and the next way in is tried.
+            for error in [AXError.noValue, .attributeUnsupported, .parameterizedAttributeUnsupported, .notImplemented] {
+                mac.element = element(question, error)
+                let reply = try await reach(engine, token: token)
+                let isLastWayIn = [
+                    "AXLengthForTextMarkerRange", kAXNumberOfCharactersAttribute, kAXSelectedTextAttribute,
+                ].contains(question)
+                XCTAssertEqual(reply.text, isLastWayIn ? nil : "hello", "\(question) \(error.rawValue)")
+                XCTAssertEqual(reply.reason, isLastWayIn ? "empty" : nil, "\(question) \(error.rawValue)")
+            }
+        }
+
+        // Nor is it reported as empty when the app was still describing itself.
+        mac.focus = PhoneSyncPasteElement(role: "AXTextArea", settling: true)
+        mac.element = element(kAXSelectedTextRangeAttribute, .cannotComplete)
+        try await assertDeclined(engine, token: token, .secureField, "settling")
+        mac.guards = nil
+        try await assertDeclined(engine, token: token, .secureField, "settling, and would not say what it is in")
     }
 
     func testReachWithNothingSelected() async throws {
@@ -550,12 +607,9 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             try await assertDeclined(engine, token: token, .secureField, field.what)
         }
         mac.focus = PhoneSyncPasteElement(role: "AXStaticText")
-        mac.guards?.parentSubrole = "AXSecureTextField"
+        mac.guards?.kinds = ["AXStaticText", "AXGroup", "AXSecureTextField"]
         try await assertDeclined(engine, token: token, .secureField, "inside a password field")
-        mac.guards?.parentSubrole = nil
-        mac.guards?.parentRole = "AXSecureTextField"
-        try await assertDeclined(engine, token: token, .secureField, "inside a password field")
-        mac.guards?.parentRole = "AXGroup"
+        mac.guards?.kinds = ["AXStaticText", "AXGroup"]
         mac.guards?.protected = true
         try await assertDeclined(engine, token: token, .secureField, "protected content")
         XCTAssertEqual(mac.reads, 0, "the text was not even read")
@@ -582,6 +636,8 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
                 "field.\(kAXParentAttribute)": (.success, parent),
                 "parent.\(kAXRoleAttribute)": (.success, "AXGroup" as CFString),
                 "parent.\(kAXSubroleAttribute)": (.noValue, nil), "parent.AXProtectedContent": (.attributeUnsupported, nil),
+                "field.\(kAXRoleAttribute)": (.success, "AXTextArea" as CFString), "field.\(kAXTitleAttribute)": (.noValue, nil),
+                "parent.\(kAXTitleAttribute)": (.success, "Notes" as CFString), "parent.\(kAXParentAttribute)": (.noValue, nil),
             ]
             answers.merge(changes) { $1 }
             return PhoneSyncSelectionGuards.read(field) { element, names in
@@ -601,12 +657,13 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         }
 
         let reads = mac.reads
-        let field3 = [kAXSubroleAttribute, "AXProtectedContent", kAXParentAttribute].map { "field." + $0 }
-        let parent3 = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent"].map { "parent." + $0 }
+        let questions = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, "AXProtectedContent", kAXParentAttribute]
+        let ofField = questions.map { "field." + $0 }
+        let ofParent = questions.map { "parent." + $0 }
         let errors: [AXError] = [.cannotComplete, .apiDisabled, .failure, .invalidUIElement, .notImplemented, .illegalArgument]
         for error in errors {
             // All that was asked of one of them, as when it times out, and each question alone.
-            for failed in [field3, parent3] + (field3 + parent3).map({ [$0] }) {
+            for failed in [ofField, ofParent] + (ofField + ofParent).map({ [$0] }) {
                 mac.guards = guards(Dictionary(uniqueKeysWithValues: failed.map { ($0, (error, nil)) }))
                 XCTAssertNil(mac.guards, "\(error.rawValue) \(failed)")
                 try await assertDeclined(engine, token: token, .secureField, "\(error.rawValue) \(failed)")
@@ -637,7 +694,94 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         let failing = ScreenContext.SelectionReader(
             attribute: { $0 == kAXSubroleAttribute ? (.failure, nil) : (.success, "hello" as CFString) },
             parameterized: { _, _ in (.success, "hello" as CFString) })
-        XCTAssertNil(ScreenContext.selectedPrefix(failing, maxLength: 10))
+        XCTAssertThrowsError(try ScreenContext.selectedPrefix(failing, maxLength: 10))
+    }
+
+    /// Astra R7: only the parent was looked at, so a group inside a password field hid the field.
+    func testReachLooksAtEverythingTheFieldIsIn() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        mac.selected = "correct horse battery staple"
+        typealias Answer = ScreenContext.SelectionReader.Answer
+        // Elements to tell apart, the field first and each in the next. No process is asked.
+        let chain = (1...200).map { AXUIElementCreateApplication(pid_t($0)) }
+        var asked: [Int] = []
+        /// The guards of the first of `depth` elements, with these answers in place of the usual ones.
+        func guards(_ depth: Int, _ changes: [Int: [String: Answer]] = [:]) -> PhoneSyncSelectionGuards? {
+            asked = []
+            return PhoneSyncSelectionGuards.read(chain[0]) { element, names in
+                let index = chain.firstIndex { CFEqual($0, element) } ?? -1
+                asked.append(index)
+                return names.map { name -> Answer in
+                    if let changed = changes[index]?[name] { return changed }
+                    switch name {
+                    case kAXRoleAttribute: return (.success, "AXGroup" as CFString)
+                    case kAXParentAttribute: return index + 1 < depth ? (.success, chain[index + 1]) : (.noValue, nil)
+                    default: return (.attributeUnsupported, nil)
+                    }
+                }
+            }
+        }
+        func assertRead(_ guards: PhoneSyncSelectionGuards?, _ what: String, line: UInt = #line) async throws {
+            mac.guards = guards
+            let reply = try await reach(engine, token: token, line: line)
+            XCTAssertEqual(reply.text, "correct horse battery staple", what, line: line)
+        }
+        // Web pages nest deeply.
+        for depth in [1, 2, 3, 17, 40] {
+            try await assertRead(guards(depth), "\(depth) deep")
+            XCTAssertEqual(asked, Array(0..<depth), "each was asked once")
+        }
+        for none in [AXError.noValue, .attributeUnsupported] {
+            try await assertRead(guards(3, [2: [kAXParentAttribute: (none, nil)]]), "the top has no parent")
+        }
+
+        let reads = mac.reads
+        func assertRefused(_ guards: PhoneSyncSelectionGuards?, _ what: String, line: UInt = #line) async throws {
+            mac.guards = guards
+            try await assertDeclined(engine, token: token, .secureField, what, line: line)
+        }
+        let secure: [(String, CFTypeRef)] = [
+            (kAXRoleAttribute, "AXSecureTextField" as CFString), (kAXSubroleAttribute, "AXSecureTextField" as CFString),
+            (kAXRoleAttribute, "AXPasswordField" as CFString), (kAXTitleAttribute, "Password" as CFString),
+            (kAXTitleAttribute, "Secure entry" as CFString), ("AXProtectedContent", kCFBooleanTrue),
+        ]
+        let errors: [AXError] = [.cannotComplete, .failure, .invalidUIElement, .apiDisabled, .illegalArgument]
+        for place in [1, 2, 3, 9, 16, 30] {
+            for (name, value) in secure {
+                try await assertRefused(guards(32, [place: [name: (.success, value)]]), "\(name) \(value) at \(place)")
+            }
+            for error in errors {
+                let everything = [
+                    kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, "AXProtectedContent", kAXParentAttribute,
+                ]
+                let failures = Dictionary(uniqueKeysWithValues: everything.map { ($0, (error, nil) as Answer) })
+                try await assertRefused(guards(32, [place: failures]), "\(error.rawValue) at \(place)")
+                for name in everything {
+                    try await assertRefused(guards(32, [place: [name: (error, nil)]]), "\(name) \(error.rawValue) at \(place)")
+                }
+            }
+        }
+        try await assertRefused(guards(4, [2: [kAXParentAttribute: (.success, "?" as CFString)]]), "a parent that is no element")
+        // More than is looked at: what is above that is not known.
+        try await assertRefused(guards(200), "no end to it")
+        XCTAssertLessThan(asked.count, 100)
+        XCTAssertEqual(mac.reads, reads, "the text was not even read")
+
+        // Elements that are in each other: there is no top to get to, and it is not looked for twice.
+        for top in 0...3 {
+            try await assertRefused(guards(4, [3: [kAXParentAttribute: (.success, chain[top])]]), "a ring")
+            XCTAssertEqual(asked, [0, 1, 2, 3])
+        }
+        XCTAssertEqual(mac.reads, reads)
+        // An app is in nothing, whatever it says to that.
+        try await assertRead(
+            guards(9, [
+                2: [
+                    kAXRoleAttribute: (.success, kAXApplicationRole as CFString), kAXParentAttribute: (.failure, nil),
+                ],
+            ]), "the app")
+        XCTAssertEqual(asked, [0, 1, 2])
     }
 
     func testReachWithoutAccessibilityLooksAtNothing() async throws {
@@ -851,6 +995,64 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         XCTAssertNotNil(reply.text)
     }
 
+    /// Astra R7: an accent, or a tab, inside a word hid it.
+    func testReachRefusesASecretWithAccentsOrATabInAWord() async throws {
+        let split = [
+            "pa\u{301}ssword: demo", "O\u{301}TP: 482910", "pa\tssword: demo", "41111111\u{301}11111111",
+            // The same accent as one character, marks of the other two kinds, and more than one.
+            "p\u{E1}ssword: demo", "\u{D3}TP: 482910", "pa\u{20DD}ssword: demo", "pa\u{903}ssword: demo",
+            "p\u{301}\u{302}a\u{303}ssword\u{304}:\u{305} demo", "OTP\u{301}482910", "OTP\u{E9}482910", "4\u{301}8\u{301}2\u{301}9",
+            "to\u{212A}en=x", "pa\u{1E9B}sword: demo", "\u{FF50}assword\u{FF1A}demo", "Code\u{FF1A}482910",
+            "pass\nword: demo", "pass\r\n    word: demo", "pa\u{A0}ssword: demo", "O\tT\tP\t482910", "Be\tarer\tdemo",
+        ]
+        var leaks: [String] = []
+        func check(_ text: String) {
+            for clipped in [false, true]
+            where PhoneSyncSelection.outcome(for: .init(text: text, clipped: clipped)) != .declined(.sensitiveText) {
+                leaks.append("\(text.debugDescription) clipped \(clipped)")
+            }
+        }
+        split.forEach(check)
+        for secret in (secrets + codes + messages + cards) where secret.count < 100 {
+            let scalars = Array(secret.unicodeScalars)
+            for mark in ["\u{301}", "\u{903}", "\u{20DD}"] {
+                check(scalars.map { "\($0)" }.joined(separator: mark))
+                for place in scalars.indices.dropFirst() {
+                    check(scalars[..<place].map { "\($0)" }.joined() + mark + scalars[place...].map { "\($0)" }.joined())
+                }
+            }
+            for gap in ["\t", "\t\t", "\n", "\u{2003}"] {
+                for place in scalars.indices.dropFirst()
+                where scalars[place - 1].properties.isAlphabetic && scalars[place].properties.isAlphabetic {
+                    check(scalars[..<place].map { "\($0)" }.joined() + gap + scalars[place...].map { "\($0)" }.joined())
+                }
+            }
+        }
+        // Half of a code at the edge of what was read, with spaces that carry marks before the rest.
+        let edge = String(repeating: "word ", count: 60) + "Your code is 123" + String(repeating: " \u{301}", count: 300) + "4"
+        if case .text(let sent, _) = PhoneSyncSelection.outcome(for: .init(text: edge, clipped: true)), sent.contains("123") {
+            leaks.append("the first half of a code")
+        }
+        XCTAssertEqual(leaks.count, 0, leaks.prefix(20).joined(separator: "\n"))
+
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        for secret in split {
+            mac.selected = secret
+            try await assertDeclined(engine, token: token, .sensitiveText, secret.debugDescription)
+        }
+        // Accents, scripts written with marks, emoji and tables are sent as they are.
+        for text in [
+            "Crème brûlée à la carte, déjà vu", "Cre\u{300}me bru\u{302}le\u{301}e a\u{300} la carte", "हिन्दी में लिखा गया है",
+            "Tiếng Việt có dấu", "👩‍👩‍👧 1️⃣ Plan\t2️⃣ Build", "Name\tCity\tAge\nAsha\tPune\t34\nMaya\tDelhi\t29",
+            "Q1\t12\t45\t78\t90\t33\t21\t56\t78", "4111\t1111\t1111\t1112", "Notes\n\tFirst point\n\tSecond point",
+        ] {
+            mac.selected = text
+            let reply = try await reach(engine, token: token)
+            XCTAssertEqual(reply.text.map { Array($0.unicodeScalars) }, Array(text.unicodeScalars), text.debugDescription)
+        }
+    }
+
     /// Astra R6: 2,500 characters of `pwd-` took 139 ms. Measured in this thread's own processor time,
     /// which other work on the Mac does not add to, and at its best of several.
     func testReachSearchesAnyTextInTimeThatGrowsWithItsLength() {
@@ -872,7 +1074,8 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         let units = [
             "pwd-", "pwd_", "password", "password_", "token\"", "\"", "-", "a-", "a:", "a://b:", "auth-", "auth-----", "otp ",
             "code ", "code 123 ", "one-", "g-1", "sk-", "1 ", "1-", "12 ", "123 ", "999 ", "4111 ", "4111-", "1\u{1B}",
-            "4111\u{1B}", "p\u{1B}", "123456789 is your ", "word ", "é", "٣",
+            "4111\u{1B}", "p\u{1B}", "123456789 is your ", "word ", "é", "٣", "\u{301}", "\u{301}\u{323}", "p\u{301}",
+            "p\t", "pwd\t", "1\u{301}", "4111\u{301}", "code\t", "ṩ",
         ]
         for unit in units {
             // Tests are built without optimization, which makes this some ten times slower than Yap is.

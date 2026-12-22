@@ -12,7 +12,7 @@ enum PhoneSyncSelectionDecline: String, Codable, CaseIterable, Sendable {
     /// Nothing is selected, or nothing has keyboard focus.
     case empty
     /// A password field, an app holding secure keyboard entry, or an element that will not say
-    /// what it is and so could be one.
+    /// what it is and so could be one. Also when an app fails to answer about its selection.
     case secureField
     /// Yap has no Accessibility access. It is never asked for on an iPhone's behalf.
     case noAccessibility
@@ -59,36 +59,50 @@ struct PhoneSyncRemoteSelectionResponse: Codable, Equatable, Sendable {
 
 // MARK: - What is asked of this Mac
 
-/// What an element and the one it is in say that would make its text a secret.
+/// What an element and everything it is in say that would make its text a secret.
 struct PhoneSyncSelectionGuards: Equatable {
-    var subrole: String?
-    var parentRole: String?
-    var parentSubrole: String?
-    /// `AXProtectedContent`, on the element or its parent.
+    /// The roles, subroles and titles of all of them.
+    var kinds: [String] = []
+    /// `AXProtectedContent`, on any of them.
     var protected = false
 
+    /// Any of them is a password field, or is called one.
+    var isSecure: Bool { protected || kinds.contains(where: Self.namesASecret) }
+
+    static func namesASecret(_ kind: String) -> Bool {
+        let kind = kind.lowercased()
+        return kind.contains("secure") || kind.contains("password")
+    }
+
+    /// Elements looked at, the first one included. Text in a web page is often 30 deep.
+    static let maxDepth = 64
+
+    /// Looks at the element, at what that is in, and so on to the top, or until one is secure.
+    ///
     /// Nil unless every question got an answer. That an element has no parent, or no such attribute,
-    /// is an answer. A question that failed or timed out is not: it could have said "password".
+    /// is an answer. A question that failed or timed out is not: it could have said "password". Nor is
+    /// a way up that never gets to the top, because it is too long or leads back to itself.
     static func read(
         _ element: AXUIElement, ask: (AXUIElement, [String]) -> [ScreenContext.SelectionReader.Answer]
     ) -> PhoneSyncSelectionGuards? {
-        func answers(_ target: AXUIElement, _ names: [String]) -> [CFTypeRef?]? {
-            let answers = ask(target, names)
-            guard answers.count == names.count, answers.allSatisfy(ScreenContext.isAnswered) else { return nil }
-            return answers.map(\.value)
+        let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, "AXProtectedContent", kAXParentAttribute]
+        var result = PhoneSyncSelectionGuards()
+        var seen: [AXUIElement] = []
+        var current = element
+        while seen.count < maxDepth, !seen.contains(where: { CFEqual($0, current) }) {
+            seen.append(current)
+            let answers = ask(current, names)
+            guard answers.count == names.count, answers.dropLast().allSatisfy(ScreenContext.isAnswered) else { return nil }
+            result.kinds += answers[..<3].compactMap { $0.value as? String }
+            if answers[3].value as? Bool == true { result.protected = true }
+            // An app is not in anything.
+            if result.isSecure || answers[0].value as? String == kAXApplicationRole { return result }
+            guard ScreenContext.isAnswered(answers[4]) else { return nil }
+            guard let parent = answers[4].value else { return result }
+            guard CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            current = parent as! AXUIElement
         }
-        guard let own = answers(element, [kAXSubroleAttribute, "AXProtectedContent", kAXParentAttribute])
-        else { return nil }
-        var result = PhoneSyncSelectionGuards(subrole: own[0] as? String, protected: own[1] as? Bool == true)
-        guard let parent = own[2] else { return result }
-        guard CFGetTypeID(parent) == AXUIElementGetTypeID(),
-            let above = answers(
-                parent as! AXUIElement, [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent"])
-        else { return nil }
-        result.parentRole = above[0] as? String
-        result.parentSubrole = above[1] as? String
-        if above[2] as? Bool == true { result.protected = true }
-        return result
+        return nil
     }
 }
 
@@ -98,8 +112,8 @@ struct PhoneSyncSelectionElement {
     /// Nil when they could not all be read, and then nor is the text.
     var guards: PhoneSyncSelectionGuards?
     /// Reads the start of the selected text, `PhoneSyncSelection.maxFetch` of it at most. Called
-    /// only once everything else about the element has passed.
-    var selectedText: @MainActor () -> ScreenContext.SelectionPrefix?
+    /// only once everything else about the element has passed. Throws when the app failed to answer.
+    var selectedText: @MainActor () throws -> ScreenContext.SelectionPrefix?
 }
 
 /// Everything Reach asks this Mac, each question put only once the one before it passed.
@@ -136,14 +150,17 @@ struct PhoneSyncSelectionEnvironment {
                 guard let element, description.role?.isEmpty == false else {
                     return PhoneSyncSelectionElement(focus: description, selectedText: { nil })
                 }
+                // For all of them together: an app that is slow is not asked for ever.
+                let deadline = ProcessInfo.processInfo.systemUptime + 0.7
                 return PhoneSyncSelectionElement(
                     focus: description,
                     guards: PhoneSyncSelectionGuards.read(element) { target, names in
+                        guard ProcessInfo.processInfo.systemUptime < deadline else { return [] }
                         AXUIElementSetMessagingTimeout(target, 0.3)
                         return ScreenContext.answers(target, names)
                     },
                     selectedText: {
-                        ScreenContext.selectedPrefix(.live(element), maxLength: PhoneSyncSelection.maxFetch)
+                        try ScreenContext.selectedPrefix(.live(element), maxLength: PhoneSyncSelection.maxFetch)
                     })
             })
     }
@@ -170,14 +187,15 @@ enum PhoneSyncSelection {
         /// `settling` when the app may not have described all of itself yet.
         case selection(ScreenContext.SelectionPrefix?, settling: Bool)
         case declined(PhoneSyncSelectionDecline)
-        /// Nothing found, but the app is still describing itself: worth another look shortly.
-        case settling
+        /// Not read, but the app is still describing itself: worth another look shortly. With what to
+        /// answer if that was the last one.
+        case settling(PhoneSyncSelectionDecline)
     }
 
     enum Outcome: Equatable, Sendable {
         case text(String, truncated: Bool)
         case declined(PhoneSyncSelectionDecline)
-        case settling
+        case settling(PhoneSyncSelectionDecline)
     }
 
     /// The selection, or why not, asked in a fixed order. The first check to fail answers, and
@@ -201,21 +219,27 @@ enum PhoneSyncSelection {
             return .declined(refusal)
         }
         guard !isSecure(element) else { return .declined(.secureField) }
-        guard element.focus.role?.isEmpty == false, element.guards != nil else {
-            return element.focus.settling ? .settling : .declined(.secureField)
+        let settling = element.focus.settling
+        // Without a role yet, nothing may have focus.
+        guard element.focus.role?.isEmpty == false else { return settling ? .settling(.empty) : .declined(.secureField) }
+        let unreadable = settling ? Reading.settling(.secureField) : .declined(.secureField)
+        guard element.guards != nil else { return unreadable }
+        do {
+            return .selection(try element.selectedText(), settling: settling)
+        } catch {
+            return unreadable
         }
-        return .selection(element.selectedText(), settling: element.focus.settling)
     }
 
     /// What may be sent of what was read. The text is searched for secrets away from the main
     /// thread, which has a menu bar and a keyboard to answer to.
     static func outcome(of reading: Reading) async -> Outcome {
         switch reading {
-        case .settling: return .settling
+        case .settling(let reason): return .settling(reason)
         case .declined(let reason): return .declined(reason)
         case .selection(let selection, let settling):
             let found = await Task.detached(priority: .userInitiated) { outcome(for: selection) }.value
-            return found == .declined(.empty) && settling ? .settling : found
+            return found == .declined(.empty) && settling ? .settling(.empty) : found
         }
     }
 
@@ -246,15 +270,9 @@ enum PhoneSyncSelection {
     }
 
     static func isSecure(_ element: PhoneSyncSelectionElement) -> Bool {
-        let guards = element.guards
-        if guards?.protected == true || PhoneSyncPasteTarget.isSecure(element.focus) { return true }
-        let kinds = [
-            element.focus.role, element.focus.subrole, guards?.subrole, guards?.parentRole, guards?.parentSubrole,
-        ]
-        return kinds.contains {
-            guard let kind = $0?.lowercased() else { return false }
-            return kind.contains("secure") || kind.contains("password")
-        }
+        if element.guards?.isSecure == true || PhoneSyncPasteTarget.isSecure(element.focus) { return true }
+        return [element.focus.role, element.focus.subrole].compactMap { $0 }
+            .contains(where: PhoneSyncSelectionGuards.namesASecret)
     }
 
     /// What may be sent of a selection: trimmed, without control characters, and capped.
@@ -296,7 +314,7 @@ enum PhoneSyncSelection {
 extension PhoneSyncEngine {
     /// `GET /v1/remote/selection` from a paired iPhone.
     func remoteSelection() async -> PhoneSyncHTTPResponse {
-        var outcome = PhoneSyncSelection.Outcome.settling
+        var outcome = PhoneSyncSelection.Outcome.settling(.empty)
         for attempt in 1...PhoneSyncProtocol.pasteSettleAttempts {
             let vaultLocked = await host.remote.session().vaultLocked
             let reading = await MainActor.run {
@@ -306,7 +324,7 @@ extension PhoneSyncEngine {
                     environment: host.selectionEnvironment)
             }
             outcome = await PhoneSyncSelection.outcome(of: reading)
-            guard outcome == .settling, attempt < PhoneSyncProtocol.pasteSettleAttempts, !Task.isCancelled else { break }
+            guard case .settling = outcome, attempt < PhoneSyncProtocol.pasteSettleAttempts, !Task.isCancelled else { break }
             try? await Task.sleep(nanoseconds: UInt64(max(0, host.pasteSettleDelay) * 1_000_000_000))
         }
 
@@ -319,10 +337,8 @@ extension PhoneSyncEngine {
             response.text = text
             response.charCount = text.count
             response.truncated = truncated
-        case .declined(let reason):
+        case .declined(let reason), .settling(let reason):
             response.reason = reason.rawValue
-        case .settling:
-            response.reason = PhoneSyncSelectionDecline.empty.rawValue
         }
         // A count or a reason. Never the text, and never which app it was in.
         Log.info("phone sync: remote selection (\(response.reason ?? "\(response.charCount) chars"))")

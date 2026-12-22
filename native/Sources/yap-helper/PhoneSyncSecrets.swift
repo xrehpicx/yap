@@ -3,12 +3,15 @@ import Foundation
 /// Text that is plainly a password, a key, a one-time code or a card number. Refusing something
 /// harmless costs a copy and paste; sending a secret cannot be undone, so doubt refuses.
 ///
-/// One pass over the text and no regular expressions: what another app has selected decides what is
-/// scanned, so no text may take longer than its length accounts for.
+/// One pass over the text, or two, and no regular expressions: what another app has selected decides
+/// what is scanned, so no text may take longer than its length accounts for.
 enum PhoneSyncSecrets {
     static func isSensitive(_ text: String) -> Bool {
         var scan = PhoneSyncSecretScan(text)
-        return scan.findsSecret()
+        if scan.findsSecret() { return true }
+        guard scan.hasBreaks else { return false }
+        var joined = PhoneSyncSecretScan(text, joiningBreaks: true)
+        return joined.findsSecret()
     }
 
     /// Whether text that was cut off ends in what could be the start of a card number: 7 to 18
@@ -20,6 +23,15 @@ enum PhoneSyncSecrets {
     /// What can be between the digits of a number without ending it.
     static func isPadding(_ scalar: Unicode.Scalar) -> Bool {
         scalar.properties.isWhitespace || scalar.properties.generalCategory == .dashPunctuation || isInvisible(scalar)
+            || isMark(scalar)
+    }
+
+    /// An accent or another mark on the character before it.
+    static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
     }
 
     /// What is not sent, or cannot be seen in what is: control and format characters, others that
@@ -34,11 +46,16 @@ enum PhoneSyncSecrets {
 }
 
 /// The text reduced to what a secret is recognized by, one byte for each character: ASCII digits,
-/// hyphens and quotes in place of their look-alikes, and one space for any run of whitespace.
+/// hyphens and quotes in place of their look-alikes, letters without their accents, and one space for
+/// any run of whitespace.
 ///
-/// Invisible characters are left out, and where they were is a *seam*. A seam can be inside a word
-/// (`O␛TP`) or between a word and the secret after it (`OTP␛482910`), so it is read as whichever
+/// Invisible characters and marks are left out, and where they were is a *seam*. A seam can be inside
+/// a word (`O␛TP`) or between a word and the secret after it (`OTP␛482910`), so it is read as whichever
 /// finds something: a word is matched across it, and it counts as a space and as the edge of a word.
+/// So does either side of a letter that lost its accent.
+///
+/// A tab or a line break can be inside a word as well (`pa⇥ssword`). Those are spaces in one scan and
+/// seams in another, with `joiningBreaks`. Never between two digits: a table is not a card number.
 private struct PhoneSyncSecretScan {
     private static let space = UInt8(ascii: " ")
     private static let hyphen = UInt8(ascii: "-")
@@ -54,64 +71,94 @@ private struct PhoneSyncSecretScan {
     private var lower: [UInt8] = []
     /// Whether there is a seam before this character.
     private var seam: [Bool] = []
-    private let count: Int
+    private var count = 0
+    /// Whether joining the breaks would make a difference.
+    private(set) var hasBreaks = false
 
     /// What ends at a position, noted when its start is passed.
-    private var ends: [UInt8]
+    private var ends: [UInt8] = []
     private static let credentialEnd: UInt8 = 1
     private static let codeWordEnd: UInt8 = 2
     private static let digitsEnd: UInt8 = 4
     /// `123456 is your`
     private static let isYourEnd: UInt8 = 8
 
-    init(_ text: String) {
+    init(_ text: String, joiningBreaks: Bool = false) {
         let size = text.utf8.count + 1
         exact.reserveCapacity(size)
         lower.reserveCapacity(size)
         seam.reserveCapacity(size)
         var spaced = false
+        /// Whether the whitespace is more than plain spaces.
+        var broken = false
         var seamed = false
+        func append(_ plain: UInt8) {
+            if spaced, let last = lower.last {
+                let isBreak = broken && !(Self.isDigit(last) && Self.isDigit(plain))
+                if isBreak { hasBreaks = true }
+                if isBreak, joiningBreaks {
+                    seamed = true
+                } else {
+                    exact.append(Self.space)
+                    lower.append(Self.space)
+                    seam.append(false)
+                    seamed = false
+                }
+            }
+            exact.append(plain)
+            lower.append(plain >= 0x41 && plain <= 0x5A ? plain + 0x20 : plain)
+            seam.append(seamed)
+            spaced = false
+            broken = false
+            seamed = false
+        }
         for scalar in text.unicodeScalars {
-            var plain: UInt8
-            var small: UInt8
             let value = scalar.value
             if value > 0x20, value < 0x7F {
-                plain = UInt8(value)
-                small = value >= 0x41 && value <= 0x5A ? plain + 0x20 : plain
-            } else if value == 0x20 || value == 0x0A || value == 0x0D || value == 0x09 {
+                append(UInt8(value))
+            } else if value == 0x20 {
                 spaced = true
-                continue
+            } else if value == 0x0A || value == 0x0D || value == 0x09 {
+                spaced = true
+                broken = true
             } else if PhoneSyncSecrets.isInvisible(scalar) {
                 // Before whitespace: a vertical tab is both, and is a seam.
                 seamed = true
-                continue
+            } else if PhoneSyncSecrets.isMark(scalar) {
+                if !spaced, !seam.isEmpty { seam[seam.count - 1] = true }
+                seamed = true
             } else if scalar.properties.isWhitespace {
                 spaced = true
-                continue
+                broken = true
             } else {
-                plain = Self.stand(for: scalar)
-                small = plain
-                // The two that are ASCII letters once case is ignored.
-                if value == 0x17F { small = UInt8(ascii: "s") }
-                if value == 0x212A { small = UInt8(ascii: "k") }
+                let ascii = Self.ascii(in: scalar)
+                if ascii.isEmpty {
+                    append(Self.stand(for: scalar))
+                } else {
+                    seamed = true
+                    ascii.forEach(append)
+                    seamed = true
+                }
             }
-            if spaced, !lower.isEmpty {
-                exact.append(Self.space)
-                lower.append(Self.space)
-                seam.append(false)
-                seamed = false
-            }
-            exact.append(plain)
-            lower.append(small)
-            seam.append(seamed)
-            spaced = false
-            seamed = false
         }
         count = lower.count
         exact.append(0)
         lower.append(0)
         seam.append(false)
         ends = [UInt8](repeating: 0, count: count + 1)
+    }
+
+    /// The ASCII that a letter, or a wide or small form of a character, is made of: `a` of `á`, `K` of
+    /// the kelvin sign, `:` of `：`. Empty when there is none.
+    private static func ascii(in scalar: Unicode.Scalar) -> [UInt8] {
+        switch scalar.value {
+        case 0xFF01...0xFF5E: return [UInt8(scalar.value - 0xFEE0)]
+        case 0xFE50...0xFE6F: break
+        // Scripts that have none, left out only to save the time of asking.
+        case 0x370..<0x1D00, 0x2C80..<0xFB00: return []
+        default: if !scalar.properties.isAlphabetic { return [] }
+        }
+        return String(scalar).decomposedStringWithCompatibilityMapping.utf8.filter { $0 > 0x20 && $0 < 0x7F }
     }
 
     private static func stand(for scalar: Unicode.Scalar) -> UInt8 {
@@ -124,7 +171,7 @@ private struct PhoneSyncSecretScan {
         switch scalar.properties.generalCategory {
         case .dashPunctuation: return hyphen
         case .decimalNumber: return UInt8(ascii: "0") + UInt8(scalar.properties.numericValue ?? 0)
-        case .connectorPunctuation, .nonspacingMark, .spacingMark, .enclosingMark: return otherWord
+        case .connectorPunctuation: return otherWord
         default: return scalar.properties.isAlphabetic ? otherWord : other
         }
     }
