@@ -66,8 +66,9 @@ struct PhoneSyncSelectionElement {
     var parentSubrole: String?
     /// `AXProtectedContent`, on the element or its parent.
     var protected = false
-    /// Reads the selected text. Called only once everything else about the element has passed.
-    var selectedText: @MainActor () -> String?
+    /// Reads the start of the selected text, `PhoneSyncSelection.maxFetch` of it at most. Called
+    /// only once everything else about the element has passed.
+    var selectedText: @MainActor () -> ScreenContext.SelectionPrefix?
 }
 
 /// Everything Reach asks this Mac, each question put only once the one before it passed.
@@ -100,11 +101,15 @@ struct PhoneSyncSelectionEnvironment {
             },
             focusedElement: { front in
                 guard let (element, description) = probe.focus(front: front) else { return nil }
-                guard let element else {
+                // Without a role nothing is read, so an app that is hung is asked nothing more.
+                guard let element, description.role?.isEmpty == false else {
                     return PhoneSyncSelectionElement(focus: description, selectedText: { nil })
                 }
                 var result = PhoneSyncSelectionElement(
-                    focus: description, selectedText: { ScreenContext.selectedText(from: element) })
+                    focus: description,
+                    selectedText: {
+                        ScreenContext.selectedPrefix(.live(element), maxLength: PhoneSyncSelection.maxFetch)
+                    })
                 result.protected = ScreenContext.attribute(element, "AXProtectedContent") as? Bool == true
                 if let parent = ScreenContext.element(element, kAXParentAttribute) {
                     AXUIElementSetMessagingTimeout(parent, 0.3)
@@ -128,6 +133,11 @@ enum PhoneSyncSelection {
     /// How far past the cut a selection is searched for secrets, so that one the cut runs through
     /// is found and its first half is not sent.
     static let secretMargin = 2_000
+    /// UTF-16 units asked of the other app, whatever the size of the selection.
+    static let maxFetch = maxCharacters + secretMargin
+    /// The end of a clipped read is never sent: a card number cut in two there does not look like
+    /// one. It only comes into play when blank space or emoji use up most of the read.
+    static let clippedTail = 200
 
     enum Outcome: Equatable {
         case text(String, truncated: Bool)
@@ -199,18 +209,19 @@ enum PhoneSyncSelection {
     }
 
     /// What may be sent of a selection: trimmed, without control characters, and capped.
-    static func outcome(for raw: String?) -> Outcome {
-        guard let raw else { return .declined(.empty) }
+    static func outcome(for selection: ScreenContext.SelectionPrefix?) -> Outcome {
+        guard let selection else { return .declined(.empty) }
         // Where an image is selected the text has an object replacement character.
-        let text = PhoneSyncText.pasteable(raw.replacingOccurrences(of: "\u{FFFC}", with: ""))
+        let text = PhoneSyncText.pasteable(selection.text.replacingOccurrences(of: "\u{FFFC}", with: ""))
         guard !text.isEmpty else { return .declined(.empty) }
         guard !PhoneSyncSecrets.isSensitive(String(text.prefix(maxCharacters + secretMargin))) else {
             return .declined(.sensitiveText)
         }
-        let capped = PhoneSyncText.truncated(String(text.prefix(maxCharacters)), utf8Bytes: maxBytes)
+        let sendable = selection.clipped ? text.dropLast(clippedTail) : text[...]
+        let capped = PhoneSyncText.truncated(String(sendable.prefix(maxCharacters)), utf8Bytes: maxBytes)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !capped.isEmpty else { return .declined(.empty) }
-        return .text(capped, truncated: capped != text)
+        return .text(capped, truncated: selection.clipped || capped != text)
     }
 }
 
@@ -260,12 +271,34 @@ enum PhoneSyncSecrets {
         #"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}"#,
         // PEM. The dashes are plain hyphens by now, whatever the page made of them.
         #"-{3,}\s?(?:BEGIN|END)\b"#,
-        #"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"#,
-        // `password: hunter2`, and so the `password: String` of a program too.
-        #"(?i)\b(?:password|passwd|passcode|passphrase|api[ _-]?key|secret[ _-]?key|client[ _-]?secret|access[ _-]?token|auth[ _-]?token)["']?\s*[:=]\s*\S"#,
+        // HTTP credentials of any length.
+        #"(?i)\bbearer\s+\S+"#,
+        #"(?i)\bbasic\s+[A-Za-z0-9+/=]{6,}"#,
+        #"(?i)\bauthorization["']?\s*[:=]\s*\S"#,
+        // `password: hunter2`, `DB_PASSWORD=…`, `API_SECRET_KEY=…`, and so the `password: String`
+        // of a program too. Whatever comes before the word does not matter.
+        #"(?i)(?:password|passwd|passcode|passphrase|pwd|secret|token|(?:api|private|auth|access|signing|encryption)[ _-]?key)(?:[ _-]?key|[_-][a-z0-9_-]*)?["'\]]*\s*[:=]\s*\S"#,
+        // `AUTH_PASS=…`, but not a compass or a bypass.
+        #"(?i)(?<![a-z0-9])pass["'\]]*\s*[:=]\s*\S"#,
+        // A one-time code with the words that go with one, on either side of it.
+        codeWords + #"[\s\S]{0,40}?"# + codeDigits,
+        codeDigits + #"[\s\S]{0,40}?"# + codeWords,
+        #"(?i)\b(?:pin|cvv|cvc|cvv2|(?:your|the|this|use|enter)\s+(?:[a-z0-9-]+\s+){0,2}code)(?:\s+(?:code|number))?(?:\s+is\b)?[\s:=#]*"#
+            + codeDigits,
+        codeDigits + #"(?i)\s+(?:is|as)\s+(?:your|the)\b[^.\n]{0,40}\bcode\b"#,
         // A password inside an address.
         #"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"#,
     ]
+
+    /// 4 to 8 digits, together or in the halves they are often shown in.
+    private static let codeDigits =
+        #"(?<![A-Za-z0-9])(?:[0-9]{4,8}|[0-9]{2,4}[ -][0-9]{2,4}|[0-9](?:[ -][0-9]){3,7})(?![A-Za-z0-9])"#
+
+    /// What a message calls the one-time code it brings.
+    private static let codeWords =
+        #"(?i)\b(?:t?otp|2fa|mfa|two[\s-]?(?:factor|step)|one[\s-]?time|pass[\s-]?code|"#
+        + #"(?:verification|security|authentication|authorization|confirmation|activation|access|auth|"#
+        + #"log[\s-]?in|sign[\s-]?in|sms|recovery|backup|reset)[\s_-]+(?:code|pin|number))\b"#
 
     private static func matches(_ pattern: String, _ text: String) -> Bool {
         text.range(of: pattern, options: .regularExpression) != nil
@@ -276,13 +309,14 @@ enum PhoneSyncSecrets {
         matches(#"^(?:(?:G-)?[0-9]{4,8}|[0-9]{2,4}[ -][0-9]{2,4}|[0-9](?:[ -][0-9]){3,7})$"#, text)
     }
 
-    /// 13 to 19 digits that pass the Luhn check, in one piece or in groups, anywhere in the text.
+    /// 13 to 19 digits that pass the Luhn check, in one piece or in groups, on one line or
+    /// several, anywhere in the text.
     /// Every row of groups is tried, so a phone number before the card does not hide it. Only
     /// the last group of a card is ever shorter than three digits; others are a table of numbers.
     private static func hasCardNumber(_ text: String) -> Bool {
         var rest = text[...]
-        while let run = rest.range(of: #"[0-9](?:[ -]{0,3}[0-9]){12,}"#, options: .regularExpression) {
-            let groups = rest[run].split(whereSeparator: { $0 == " " || $0 == "-" })
+        while let run = rest.range(of: #"[0-9](?:[\s-]{0,3}[0-9]){12,}"#, options: .regularExpression) {
+            let groups = rest[run].split(whereSeparator: { $0.isWhitespace || $0 == "-" })
             for first in groups.indices {
                 var digits = ""
                 for group in groups[first...] {

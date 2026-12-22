@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import XCTest
 
@@ -38,6 +39,8 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         var parentSubrole: String?
         var protected = false
         var selected: String?
+        /// Answers for the element in place of `selected`, through the code that asks a real one.
+        var element: FakeElement?
         /// Looks at the focused element until the app has described itself.
         var settlesAfter = 0
         private(set) var trustAsks = 0
@@ -65,8 +68,55 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
                         protected: self.protected,
                         selectedText: {
                             self.reads += 1
-                            return self.selected
+                            if let element = self.element {
+                                return ScreenContext.selectedPrefix(
+                                    element.reader(), maxLength: PhoneSyncSelection.maxFetch)
+                            }
+                            return self.selected.map { ScreenContext.SelectionPrefix(text: $0, clipped: false) }
                         })
+                })
+        }
+    }
+
+    /// An element of another app. What it was asked is kept in order.
+    private final class FakeElement {
+        var attributes: [String: CFTypeRef] = [:]
+        /// `AXStringForRange`, if it has it.
+        var string: ((CFRange) -> String)?
+        var markerLength: Int?
+        var markerText: String?
+        /// The question it never answers.
+        var hangsOn: String?
+        private(set) var asked: [String] = []
+        private(set) var ranges: [CFRange] = []
+
+        func select(_ location: Int, _ length: Int) {
+            var range = CFRange(location: location, length: length)
+            attributes[kAXSelectedTextRangeAttribute] = AXValueCreate(.cfRange, &range)
+        }
+
+        func reader() -> ScreenContext.SelectionReader {
+            func answer(_ name: String, _ value: () -> CFTypeRef?) -> ScreenContext.SelectionReader.Answer {
+                asked.append(name)
+                if name == hangsOn { return (.cannotComplete, nil) }
+                return value().map { (.success, $0) } ?? (.attributeUnsupported, nil)
+            }
+            return ScreenContext.SelectionReader(
+                attribute: { name in answer(name) { self.attributes[name] } },
+                parameterized: { name, parameter in
+                    answer(name) {
+                        switch name {
+                        case kAXStringForRangeParameterizedAttribute:
+                            guard let string = self.string else { return nil }
+                            var range = CFRange()
+                            AXValueGetValue(parameter as! AXValue, .cfRange, &range)
+                            self.ranges.append(range)
+                            return string(range) as CFString
+                        case "AXLengthForTextMarkerRange": return self.markerLength.map { $0 as CFNumber }
+                        case "AXStringForTextMarkerRange": return self.markerText.map { $0 as CFString }
+                        default: return nil
+                        }
+                    }
                 })
         }
     }
@@ -235,6 +285,112 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         XCTAssertLessThanOrEqual(try XCTUnwrap(marks.text).utf8.count, PhoneSyncSelection.maxBytes)
     }
 
+    // MARK: - How much is read
+
+    func testReachFetchesOnlyTheStartOfAHugeSelection() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        let element = FakeElement()
+        element.select(1_200, 5_000_000)
+        element.string = { String(repeating: "a", count: $0.length) }
+        element.attributes[kAXSelectedTextAttribute] = "all five megabytes" as CFString
+        mac.element = element
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, String(repeating: "a", count: 500))
+        XCTAssertTrue(reply.truncated)
+        XCTAssertEqual(element.ranges.map(\.location), [1_200])
+        XCTAssertEqual(element.ranges.map(\.length), [PhoneSyncSelection.maxFetch])
+        XCTAssertLessThanOrEqual(PhoneSyncSelection.maxFetch, 2_500)
+        XCTAssertFalse(element.asked.contains(kAXSelectedTextAttribute))
+
+        // A short one is read as it is.
+        element.select(3, 12)
+        let short = try await reach(engine, token: token)
+        XCTAssertEqual(short.charCount, 12)
+        XCTAssertFalse(short.truncated)
+        XCTAssertEqual(element.ranges.last?.length, 12)
+
+        // Only a caret: nothing more is asked.
+        element.select(3, 0)
+        let before = element.asked.count
+        try await assertDeclined(engine, token: token, .empty)
+        XCTAssertEqual(element.asked[before...], [kAXSubroleAttribute, kAXSelectedTextRangeAttribute])
+    }
+
+    /// Blank space can push the end of what was fetched into what would be sent.
+    func testReachNeverSendsASecretCutByTheFetch() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        let element = FakeElement()
+        let start = "Ship it on Thursday. " + String(repeating: "x", count: 200) + " 4111 1111 1111 1111"
+        let document = String(repeating: "\n", count: PhoneSyncSelection.maxFetch - start.count + 6) + start
+        element.select(0, 5_000_000)
+        element.string = { (document as NSString).substring(with: NSRange(location: $0.location, length: $0.length)) }
+        mac.element = element
+        let reply = try await reach(engine, token: token)
+        XCTAssertTrue(reply.truncated)
+        XCTAssertTrue(try XCTUnwrap(reply.text).hasPrefix("Ship it on Thursday."))
+        XCTAssertFalse(try XCTUnwrap(reply.text).contains("4111"))
+    }
+
+    func testReachReadsTheWholeSelectionOnlyWithoutRanges() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        // No range at all, then a range that cannot be turned into text.
+        for hasRange in [false, true] {
+            let element = FakeElement()
+            if hasRange { element.select(0, 9_000) }
+            element.attributes[kAXSelectedTextAttribute] = String(repeating: "b", count: 9_000) as CFString
+            mac.element = element
+            let reply = try await reach(engine, token: token)
+            XCTAssertEqual(reply.text, String(repeating: "b", count: 500))
+            XCTAssertTrue(reply.truncated)
+
+            // Known to be huge, and with no way to read less of it.
+            element.select(0, 5_000_000)
+            let before = element.asked.count
+            try await assertDeclined(engine, token: token, .empty)
+            XCTAssertFalse(element.asked[before...].contains(kAXSelectedTextAttribute))
+        }
+
+        // A web page.
+        let page = FakeElement()
+        page.attributes["AXSelectedTextMarkerRange"] = "markers" as CFString
+        page.markerLength = 13
+        page.markerText = "from the page"
+        mac.element = page
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, "from the page")
+        XCTAssertFalse(reply.truncated)
+        page.markerLength = 5_000_000
+        let before = page.asked.count
+        try await assertDeclined(engine, token: token, .empty)
+        XCTAssertFalse(page.asked[before...].contains("AXStringForTextMarkerRange"))
+    }
+
+    func testReachAsksAHungAppNothingMore() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        for question in [
+            kAXSubroleAttribute, kAXSelectedTextRangeAttribute, kAXStringForRangeParameterizedAttribute,
+            "AXSelectedTextMarkerRange", kAXSelectedTextAttribute,
+        ] {
+            let element = FakeElement()
+            if question == kAXStringForRangeParameterizedAttribute { element.select(0, 5) }
+            element.string = { _ in "hello" }
+            element.hangsOn = question
+            mac.element = element
+            try await assertDeclined(engine, token: token, .empty, question)
+            XCTAssertEqual(element.asked.last, question)
+        }
+        let secure = FakeElement()
+        secure.attributes[kAXSubroleAttribute] = "AXSecureTextField" as CFString
+        secure.select(0, 5)
+        mac.element = secure
+        try await assertDeclined(engine, token: token, .empty, "it became a password field")
+        XCTAssertEqual(secure.asked, [kAXSubroleAttribute])
+    }
+
     func testReachWithNothingSelected() async throws {
         let (engine, mac) = makeRig()
         let token = pair(engine)
@@ -392,18 +548,28 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         "Authorization: Bearer " + "0123456789abcdef0123456789abcdef",
         "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==", "b3BlbnNzaA==\n-----END " + "RSA PRIVATE KEY-----",
         "password: hunter2", "Password: letmein", "API_KEY=\"a1b2c3d4\"", "postgres://admin:letmein@db.example/app",
+        "DB_PASSWORD=secret", "export API_SECRET_KEY=abc", "STRIPE_TOKEN=abc", "AUTH_PASS=abc", "db_pwd: abc",
+        "PRIVATE_KEY = abc", "DB_PASSWORD_PROD=abc", "{\"clientSecret\": \"abc\"}", "env['AUTH_KEY'] = 'abc'",
+        "Bearer shorttok", "curl -H 'authorization: bearer abc'", "Basic dXNlcjpw", "Authorization: Token abc",
+    ]
+    private let messages = [
+        "Your verification code is 123456", "OTP: 482910", "passcode 9941", "2FA code 123 456",
+        "security code is 847291", "YOUR VERIFICATION CODE IS:\n\n123456\n\nIt expires in 10 minutes.",
+        "123456 is your Acme verification code.", "G-482913 is your Google code", "Enter code 4821 to sign in",
+        "Your one-time password for Acme is 48291034", "Your code is 482-913", "PIN: 4821",
     ]
     private let codes = ["1234", "123456", "12345678", " 482913\n", "123 456", "123-456", "1 2 3 4 5 6", "G-482913", "١٢٣٤٥٦"]
     private let cards = [
         "4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111", "378282246310005", "3782 822463 10005",
         "Card 5555 5555 5555 4444 exp 12/29", "call 415 555 0123 4111 1111 1111 1111", "4111\u{00A0}1111\u{2013}1111 1111",
         "41111111\u{200B}11111111", "6011111111111117", "6304 0000 0000 0000 00",
+        "4111\n1111\n1111\n1111", "Card:\r\n4111 1111\r\n1111 1111", "3782\t822463\n10005",
     ]
 
     func testReachRefusesSecretsCodesAndCards() async throws {
         let (engine, mac) = makeRig()
         let token = pair(engine)
-        for secret in secrets + codes + cards {
+        for secret in secrets + codes + messages + cards {
             mac.selected = secret
             try await assertDeclined(engine, token: token, .sensitiveText, secret)
         }
@@ -421,7 +587,8 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
             "The beta ships Thursday.", "task-force and risk-based planning", "123", "123456789", "in 2026", "$1,234.56",
             "4111111111111112", "4111 1111 1111 1112", "1800000000000", "10 20 30 40 50 60 70 80 90 12 14 16",
             "Forgot your password?", "https://yap.example/docs?page=2", "hey Jude",
-            "30ccfd9a8703a2cd942912d1986604d7d9d89a00",
+            "30ccfd9a8703a2cd942912d1986604d7d9d89a00", "max_tokens = 4096", "compass: north", "bypass = on",
+            "error code 5021", "Pin the 2026 roadmap", "Review the security code today", "4111\n1111\n1111\n1112",
         ]
         for text in harmless {
             mac.selected = text
