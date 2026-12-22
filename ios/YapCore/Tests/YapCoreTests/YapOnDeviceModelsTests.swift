@@ -453,10 +453,82 @@ final class YapOnDeviceModelsTests: XCTestCase {
             try FileManager.default.createSymbolicLink(at: store.fileURL, withDestinationURL: target)
             XCTAssertEqual(store.storageProblem, .storageCorrupt, name)
             XCTAssertThrowsError(try store.optIn(), name)
-            try store.reset()
+            // Review 3, finding 1: starting over does not touch the link either.
+            XCTAssertThrowsError(try store.reset(), name) { XCTAssertEqual($0 as? YapVoiceprintError, .storageCorrupt, name) }
+            XCTAssertEqual(try? FileManager.default.destinationOfSymbolicLink(atPath: store.fileURL.path), target.path, name)
+            XCTAssertEqual(store.storageProblem, .storageCorrupt, name)
+            // Once the link is gone, so is the problem.
+            try? FileManager.default.removeItem(at: store.fileURL)
+            XCTAssertNoThrow(try store.reset(), name)
             XCTAssertNoThrow(try store.optIn(), name)
         }
         XCTAssertEqual(try Data(contentsOf: elsewhere.fileURL), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("nothing").path))
+    }
+
+    /// Review 3, finding 2: names go by everybody's latest, not by who was renamed first.
+    func testRenamesInOneMergeDoNotGetInEachOthersWay() throws {
+        let ids = (1...3).map { "00000000-0000-0000-0000-00000000000\($0)" }
+        let later = now.addingTimeInterval(60)
+        func check(_ renamed: [String], shown: [String], _ line: UInt = #line) throws {
+            let before = try zip(ids, ["Maya", "Alex", "Priya"]).enumerated().map {
+                try profile($1.1, axis($0), id: $1.0, version: 1)
+            }
+            let batch = try renamed.enumerated().map { try profile($1, axis($0), id: ids[$0], at: later, version: 2) }
+            var orders: [[Int]] = [[]]
+            for _ in batch { orders = orders.flatMap { order in batch.indices.filter { !order.contains($0) }.map { order + [$0] } } }
+            var seen: [[YapVoiceprintProfile]] = []
+            for order in orders {
+                let atOnce = try voices(optedIn: true, UUID().uuidString), inTurn = try voices(optedIn: true, UUID().uuidString)
+                let elsewhere = try voices(optedIn: true, UUID().uuidString), grouped = try voices(optedIn: true, UUID().uuidString)
+                for store in [atOnce, inTurn, elsewhere, grouped] { try store.merge(remote: before) }
+                try atOnce.merge(remote: order.map { batch[$0] })
+                for index in order { try inTurn.merge(remote: [batch[index]]) }
+                // Two devices that each have a part of it, and then meet.
+                try grouped.merge(remote: [batch[order[0]]])
+                try elsewhere.merge(remote: order.dropFirst().map { batch[$0] })
+                try grouped.merge(remote: elsewhere.profiles(privacyLockEnabled: false))
+                for store in [atOnce, inTurn, grouped] {
+                    let once = store.profiles(privacyLockEnabled: false)
+                    seen.append(once)
+                    for _ in 0..<2 { XCTAssertFalse(try store.merge(remote: batch).changedAnything, line: line) }
+                    XCTAssertEqual(store.profiles(privacyLockEnabled: false), once, line: line)
+                    let reread = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+                    XCTAssertEqual(reread.profiles(privacyLockEnabled: false), once, line: line)
+                    XCTAssertEqual(ids.prefix(shown.count).map { store.displayName(for: $0, privacyLockEnabled: false) }, shown, line: line)
+                }
+            }
+            for other in seen { XCTAssertEqual(other, seen[0], line: line) }
+        }
+        try check(["Alex", "Sam"], shown: ["Alex", "Sam", "Priya"])
+        // Swapped, and passed around.
+        try check(["Alex", "Maya"], shown: ["Alex", "Maya", "Priya"])
+        try check(["Alex", "Priya", "Maya"], shown: ["Alex", "Priya", "Maya"])
+        // Two people who do have the same name: the lowest id has it, and the others a number.
+        try check(["Sam", "sam"], shown: ["Sam", "sam 2", "Priya"])
+        try check(["Sam", "Sam", "Sam"], shown: ["Sam", "Sam 2", "Sam 3"])
+        try check(["Sam", "Sam", "Sam 2"], shown: ["Sam", "Sam 3", "Sam 2"])
+        let long = String(repeating: "x", count: 40)
+        try check([long, long], shown: [long, String(repeating: "x", count: 38) + " 2", "Priya"])
+    }
+
+    /// The number is not their name: it goes when it is no longer needed.
+    func testANumberAfterANameGoesWithTheOtherPerson() throws {
+        let store = try voices()
+        let one = "00000000-0000-0000-0000-000000000001", two = "00000000-0000-0000-0000-000000000002"
+        try store.merge(remote: [profile("Maya", axis(0), id: one), profile("Alex", axis(1), id: two)])
+        try store.merge(remote: [profile("Alex", axis(0), id: one, at: now.addingTimeInterval(60), version: 2)])
+        XCTAssertEqual(store.profiles(privacyLockEnabled: false).map(\.displayName), ["Alex", "Alex 2"])
+        XCTAssertEqual(store.match(axis(1), privacyLockEnabled: false).match?.label, "Alex 2")
+        XCTAssertEqual(try store.confirm(name: "Alex 2", embedding: axis(1), now: now).profile.id, two)
+        XCTAssertThrowsError(try store.rename(id: one, to: "Alex 2")) { XCTAssertEqual($0 as? YapVoiceprintError, .nameTaken) }
+        // Somebody who starts with nothing gets both of them.
+        let fresh = try voices(optedIn: true, "fresh")
+        XCTAssertEqual(try fresh.merge(remote: store.profiles(privacyLockEnabled: false)).added, 2)
+        XCTAssertEqual(fresh.profiles(privacyLockEnabled: false), store.profiles(privacyLockEnabled: false))
+        XCTAssertTrue(store.profiles(privacyLockEnabled: true).allSatisfy { !String(data: (try? JSONEncoder().encode($0)) ?? Data(), encoding: .utf8)!.contains("Alex") })
+        try store.delete(id: one)
+        XCTAssertEqual(store.profiles(privacyLockEnabled: false).map(\.displayName), ["Alex"])
     }
 
     /// Review 2, finding 1: a Mac's profiles have no version, and take nobody's place.
@@ -902,6 +974,54 @@ final class YapOnDeviceModelsTests: XCTestCase {
             // A list of things is one predicate, on either side of the verb.
             ("We did not approve the budget or the venue.", ["We did not approve the venue"], ["We approved the budget", "We approved the venue"]),
             ("The venue and the hotel were not booked.", ["The venue was not booked"], ["The venue was booked", "The hotel was booked"]),
+        ]
+        for (said, kept, dropped) in cases {
+            for line in kept { XCTAssertTrue(isKept(line, said), "\(line) / \(said)") }
+            for line in dropped { XCTAssertFalse(isKept(line, said), "\(line) / \(said)") }
+        }
+    }
+
+    /// Review 3, finding 3: a "not" is about the whole list, whatever is said about its items.
+    func testANoReachesTheEndOfAList() {
+        func isKept(_ line: String, _ said: String) -> Bool {
+            let turns = [turn(said, speaker: "Maya"), turn("The site copy is in review.", speaker: "Alex")]
+            let answer = "BULLETS:\n- The site copy is in review\nDECISIONS:\n- \(line)"
+            return YapMeetingCardTasks.parse(answer, turns: turns)?.decisions == [line]
+        }
+        let approved = "We approved the budget", cancelled = "We cancelled the launch", hired = "We hired a designer"
+        let all = [approved, cancelled, hired]
+        let cases: [(said: String, kept: [String], dropped: [String])] = [
+            ("We did not approve the budget, cancel the launch scheduled for Friday, or hire a designer.",
+             ["We did not approve the budget", "We did not cancel the launch", "We did not hire a designer"], all + ["We cancelled the launch scheduled for Friday"]),
+            ("We did not approve the budget, cancel the launch scheduled for Friday, nor hire a designer.", ["We did not hire a designer"], all),
+            ("We did not approve the budget, cancel the launch scheduled for Friday or hire a designer.", ["We did not hire a designer"], all),
+            ("We did not approve the budget, cancel the launch scheduled for Friday, and hire a designer.", [], all),
+            ("We didn’t approve the budget proposed by finance, cancel the launch that was planned for Friday, or hire a designer.",
+             ["We did not hire a designer"], all),
+            ("We did not hire a designer, approve the budget requested last week, or cancel the launch.", ["We did not approve the budget"], all),
+            // What stands between the items has a verb, a "no" or a time of its own.
+            ("We did not approve the budget, cancel the launch before Friday, or hire a designer.", ["We did not hire a designer"], all),
+            ("We did not approve the budget, cancel the launch because it was late, or hire a designer.", ["We did not hire a designer"], all),
+            ("We did not approve the budget, cancel the launch if the vendor signed, or hire a designer.", [], all),
+            ("We did not approve the budget, cancel the launch with no notice, or hire a designer.", [], all),
+            ("We did not approve the budget, ask the vendor to sign the contract, or hire a designer.", ["We did not hire a designer"],
+             [approved, hired, "We asked the vendor to sign the contract"]),
+            ("We did not approve the budget, the launch scheduled for Friday, or hire a designer.", ["We did not hire a designer"], [approved, hired]),
+            ("We did not approve the budget; cancel the launch scheduled for Friday; or hire a designer.", [], all),
+            ("We did not approve the budget, cancel the launch, or onboard contractors.", [], [approved, cancelled, "We onboarded contractors"]),
+            // The same with a verb in the past.
+            ("We never approved the budget, cancelled the launch scheduled for Friday, or hired a designer.",
+             ["We did not cancel the launch", "We never hired a designer"], all),
+            ("The budget was not approved, signed, or funded.", ["The budget was not signed"], ["The budget was signed", "The budget was funded"]),
+            ("We did not approve the budget, cancelled the launch, or hired a designer.", [], all),
+            ("We refused to approve the budget, cancel the launch scheduled for Friday, or hire a designer.", ["We did not hire a designer"], all),
+            // Somebody who does something starts over.
+            ("We did not approve the budget, but we cancelled the launch scheduled for Friday and hired a designer.",
+             [cancelled, hired], [approved, "We did not hire a designer"]),
+            ("We did not approve the budget, but we will cancel the launch or hire a designer.", ["We will hire a designer"],
+             [approved, "We will not hire a designer"]),
+            ("We did not approve the budget. Cancel the launch or hire a designer.", ["Hire a designer"], [approved, "We did not hire a designer"]),
+            ("We approved the budget, cancelled the launch scheduled for Friday, and hired a designer.", all, ["We did not hire a designer"]),
         ]
         for (said, kept, dropped) in cases {
             for line in kept { XCTAssertTrue(isKept(line, said), "\(line) / \(said)") }

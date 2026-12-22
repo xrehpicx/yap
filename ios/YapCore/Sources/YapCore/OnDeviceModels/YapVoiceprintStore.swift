@@ -98,7 +98,12 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
     /// profiles have the person's name for an id, and an id is shown to nobody but is kept
     /// after they are deleted: it must not say who they are.
     public let id: String
+    /// What to call them. Their `givenName`, or with a number after it while somebody else has
+    /// the same: "Alex 2".
     public internal(set) var displayName: String
+    /// The name they were given last, on whichever device. Two people can end up with the same
+    /// one when they are renamed on two devices. Merges go by this and never by the number.
+    var givenName: String
     /// 256 numbers, at unit length. Empty only in a copy redacted for Privacy Lock.
     public internal(set) var centroid: [Float]
     /// How many confirmed voiceprints the centroid is the average of.
@@ -230,6 +235,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
               case .success(let unit) = YapVoiceprintMath.validated(centroid) else { return nil }
         self.id = Self.opaqueID(id)
         self.displayName = name
+        self.givenName = name
         self.centroid = unit
         self.sampleCount = min(Self.sampleCountLimit, max(1, sampleCount))
         self.heardTopics = Self.topics(heardTopics)
@@ -252,6 +258,17 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
     static func usableName(_ raw: String) -> String? {
         guard let name = YapSpeakerLabel.cleaned(raw), !YapSpeakerLabel.isGenerated(name) else { return nil }
         return name
+    }
+
+    /// The same for names that only differ in upper and lower case.
+    static func nameKey(_ name: String) -> String {
+        name.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    /// "Alex 2", no longer than a name may be.
+    static func numbered(_ name: String, _ number: Int) -> String {
+        let ending = " \(number)"
+        return name.prefix(YapSpeakerLabel.nameLimit - ending.count).trimmingCharacters(in: .whitespaces) + ending
     }
 
     static func wholeSeconds(_ date: Date) -> Date {
@@ -278,6 +295,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
     public var redacted: YapVoiceprintProfile {
         var copy = self
         copy.displayName = YapSpeakerLabel.unknown
+        copy.givenName = YapSpeakerLabel.unknown
         copy.centroid = []
         copy.heardTopics = []
         copy.contributions = [:]
@@ -287,7 +305,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
     private enum CodingKeys: String, CodingKey {
         case id
         case displayName = "name"
-        case centroid, sampleCount, heardTopics, updatedAt, syncVersion, modelVersion, contributions, named
+        case centroid, sampleCount, heardTopics, updatedAt, syncVersion, modelVersion, contributions, named, givenName
     }
 
     public init(from decoder: Decoder) throws {
@@ -310,6 +328,10 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         self = profile
         if let stamp = try c.decodeIfPresent(Stamp.self, forKey: .named) {
             named = Stamp(updatedAt: Self.wholeSeconds(stamp.updatedAt), syncVersion: max(0, stamp.syncVersion))
+        }
+        if let given = try c.decodeIfPresent(String.self, forKey: .givenName) {
+            guard let name = Self.usableName(given) else { throw Self.unusable(decoder) }
+            givenName = name
         }
         guard let parts = try c.decodeIfPresent([String: Contribution].self, forKey: .contributions) else { return }
         contributions = [:]
@@ -342,6 +364,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         // Left out when it would only say the same again.
         if contributions != undivided { try c.encode(contributions, forKey: .contributions) }
         if named != Stamp(updatedAt: updatedAt, syncVersion: syncVersion) { try c.encode(named, forKey: .named) }
+        if givenName != displayName { try c.encode(givenName, forKey: .givenName) }
     }
 
     /// The usable profiles in a JSON list, such as a Mac's `voiceprints.json`. One without a
@@ -417,8 +440,8 @@ public enum YapVoiceprintError: Error, Equatable, Sendable {
     case storageUnavailable
     /// The file is there and is not one this store wrote whole: it is damaged, or a link to
     /// somewhere else. It is left as it is, and nothing is learned or changed, until
-    /// `reset()`. Also when its folder is a link. Then `reset()` throws this too: what is
-    /// behind the link is not Yap's to delete.
+    /// `reset()`. When the file or its folder is a link, `reset()` throws this too and leaves
+    /// the link: this store did not make it.
     case storageCorrupt
 }
 
@@ -501,7 +524,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         }
     }
 
-    /// Deletes the file, damaged or not, and starts over: nobody is known and the user is not
+    /// Deletes the file, damaged or not but never a link, and starts over: nobody is known and the user is not
     /// opted in. Only for when the user says so. Who had been deleted is forgotten as well,
     /// so a later sync can bring them back.
     public func reset() throws {
@@ -510,8 +533,9 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             case .missing:
                 loaded = State()
                 return
-            // A link is deleted, not what it leads to.
-            case .file, .link: break
+            case .file: break
+            // Whether or not it leads anywhere.
+            case .link: throw YapVoiceprintError.storageCorrupt
             // A folder is nothing this store made, and may have anything in it.
             case .folder, .other: throw YapVoiceprintError.storageUnavailable
             }
@@ -629,8 +653,8 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         try change { state in
             guard let index = state.profiles.firstIndex(where: { $0.id == id }) else { throw YapVoiceprintError.unknownSpeaker }
             if let other = Self.index(named: name, in: state), other != index { throw YapVoiceprintError.nameTaken }
-            guard state.profiles[index].displayName != name else { return }
-            state.profiles[index].displayName = name
+            guard state.profiles[index].givenName != name else { return }
+            state.profiles[index].givenName = name
             Self.stamp(&state.profiles[index], now: now)
             state.profiles[index].named = .init(
                 updatedAt: state.profiles[index].updatedAt, syncVersion: state.profiles[index].syncVersion
@@ -657,30 +681,27 @@ public final class YapVoiceprintStore: @unchecked Sendable {
 
     // MARK: Syncing with the Mac
 
-    /// Takes in the profiles of a paired Mac or another iPhone. Doing it twice is the same
-    /// as doing it once, and the order they come in makes no difference.
+    /// Takes in the profiles of a paired Mac or another iPhone. Doing it twice is the same as
+    /// doing it once, and the order of the list makes no difference.
     ///
     /// - The same id is the same profile: the later name is kept, and the later state of each
     ///   contribution. What a Mac sent is one contribution, next to those of the iPhones.
+    ///   Who is called what is settled for everybody at the end (`nameEverybody`), so people
+    ///   can be renamed to each other's names.
     /// - The same name under another id is the same person when the voices agree. Their
-    ///   samples are added to this iPhone's, which keeps its id.
+    ///   samples are added to this iPhone's, which keeps its id. When they do not agree, only
+    ///   somebody whose own device told the two apart by a number is taken in.
     /// - Somebody deleted here stays deleted, unless `restoringDeleted`.
     @discardableResult
     public func merge(remote: [YapVoiceprintProfile], restoringDeleted: Bool = false) throws -> YapVoiceprintMergeResult {
         try change { state in
             guard state.optedIn else { throw YapVoiceprintError.notOptedIn }
             var result = YapVoiceprintMergeResult()
-            // Profiles that are known here by their id go first, and all go by id.
-            let known = Set(state.profiles.map(\.id))
-            let ordered = remote.sorted { a, b in
-                let first = known.contains(a.id), second = known.contains(b.id)
-                if first != second { return first }
-                return a.id != b.id ? a.id < b.id : Self.hasOlderName(a, than: b)
-            }
+            var incoming: [String: YapVoiceprintProfile] = [:]
             // A redacted copy has no voice in it.
-            for incoming in ordered where incoming.centroid.count == YapVoiceprintMath.dimension {
+            for profile in remote where profile.centroid.count == YapVoiceprintMath.dimension {
                 // Deleted here, or made there from the voice of somebody who was.
-                let origins = incoming.origins
+                let origins = profile.origins
                 if state.deleted.contains(where: origins.contains) {
                     guard restoringDeleted else {
                         result.skippedDeleted += 1
@@ -688,54 +709,104 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                     }
                     state.deleted.removeAll(where: origins.contains)
                 }
-                if let index = state.profiles.firstIndex(where: { $0.id == incoming.id }) {
-                    Self.reconcile(index, with: incoming, in: &state, result: &result)
-                } else if let index = state.profiles.firstIndex(where: { !$0.origins.isDisjoint(with: origins) })
-                            ?? Self.index(named: incoming.displayName, in: state) {
-                    Self.absorb(incoming, into: index, in: &state, result: &result)
-                } else if state.profiles.count >= Self.profileLimit {
-                    result.overLimit += 1
-                } else {
-                    state.profiles.append(incoming)
-                    result.added += 1
-                }
+                incoming[profile.id] = incoming[profile.id].map { Self.joined($0, profile) } ?? profile
             }
+
+            // First everybody who is known here by their id. After that nobody's given name
+            // changes any more, and the others can be looked up by theirs.
+            for index in state.profiles.indices {
+                let current = state.profiles[index]
+                guard let theirs = incoming.removeValue(forKey: current.id) else { continue }
+                let next = Self.joined(current, theirs)
+                state.profiles[index] = next
+                if next == current { result.unchanged += 1 } else { result.updated += 1 }
+            }
+            // Somebody added can be who another one of the list was waiting for.
+            var waiting = incoming.values.sorted { $0.id < $1.id }
+            var known = 0
+            repeat {
+                known = state.profiles.count
+                waiting = waiting.filter { !Self.place($0, in: &state, result: &result) }
+            } while !waiting.isEmpty && state.profiles.count > known
+            result.conflicts += waiting.count
             return result
         }
     }
 
     private static func hasOlderName(_ a: YapVoiceprintProfile, than b: YapVoiceprintProfile) -> Bool {
-        (a.named.updatedAt, a.named.syncVersion, a.displayName) < (b.named.updatedAt, b.named.syncVersion, b.displayName)
+        (a.named.updatedAt, a.named.syncVersion, a.givenName) < (b.named.updatedAt, b.named.syncVersion, b.givenName)
     }
 
     /// Two states of the same profile. Each part goes by its own date or is worked out from
-    /// the contributions, so any number of them can come in any order.
-    private static func reconcile(
-        _ index: Int, with incoming: YapVoiceprintProfile, in state: inout State, result: inout YapVoiceprintMergeResult
-    ) {
-        let current = state.profiles[index]
+    /// the contributions, and who else is called the same does not matter here. So any number
+    /// of them can come in any order.
+    private static func joined(_ current: YapVoiceprintProfile, _ incoming: YapVoiceprintProfile) -> YapVoiceprintProfile {
         var next = current
         next.take(incoming.contributions)
         next.settle()
-        // Not when it was renamed over there to what somebody else is called here.
-        if hasOlderName(current, than: incoming), [nil, index].contains(Self.index(named: incoming.displayName, in: state)) {
-            next.displayName = incoming.displayName
+        if hasOlderName(current, than: incoming) {
+            next.givenName = incoming.givenName
             next.named = incoming.named
         }
         next.updatedAt = max(current.updatedAt, incoming.updatedAt)
         next.syncVersion = max(current.syncVersion, incoming.syncVersion)
-        guard next != current else {
-            result.unchanged += 1
-            return
-        }
-        state.profiles[index] = next
-        result.updated += 1
+        return next
     }
 
-    /// The same person under another id.
+    /// Works out what everybody is called, from the given names and ids of all of them and
+    /// nothing else. Of people with the same name the one with the lowest id has it, and the
+    /// others get the first number that nobody is called.
+    private static func nameEverybody(in state: inout State) {
+        // Also what makes "the first" profile the same one on every device.
+        state.profiles.sort { $0.id < $1.id }
+        var taken = Set<String>()
+        var others: [Int] = []
+        for index in state.profiles.indices {
+            let name = state.profiles[index].givenName
+            if taken.insert(YapVoiceprintProfile.nameKey(name)).inserted {
+                state.profiles[index].displayName = name
+            } else {
+                others.append(index)
+            }
+        }
+        for index in others {
+            var number = 2
+            var name = YapVoiceprintProfile.numbered(state.profiles[index].givenName, number)
+            while !taken.insert(YapVoiceprintProfile.nameKey(name)).inserted {
+                number += 1
+                name = YapVoiceprintProfile.numbered(state.profiles[index].givenName, number)
+            }
+            state.profiles[index].displayName = name
+        }
+    }
+
+    /// Finds a place for a profile whose id is not known here. `false` when somebody with
+    /// another voice has their name.
+    private static func place(
+        _ incoming: YapVoiceprintProfile, in state: inout State, result: inout YapVoiceprintMergeResult
+    ) -> Bool {
+        let byID = state.profiles.indices.sorted { state.profiles[$0].id < state.profiles[$1].id }
+        let origins = incoming.origins
+        if let index = byID.first(where: { !state.profiles[$0].origins.isDisjoint(with: origins) }) {
+            return absorb(incoming, into: index, in: &state, result: &result)
+        }
+        let key = YapVoiceprintProfile.nameKey(incoming.givenName)
+        let namesakes = byID.filter { YapVoiceprintProfile.nameKey(state.profiles[$0].givenName) == key }
+        for index in namesakes where absorb(incoming, into: index, in: &state, result: &result) { return true }
+        guard namesakes.isEmpty || incoming.displayName != incoming.givenName else { return false }
+        if state.profiles.count >= profileLimit {
+            result.overLimit += 1
+        } else {
+            state.profiles.append(incoming)
+            result.added += 1
+        }
+        return true
+    }
+
+    /// The same person under another id. `false`, and nothing changed, when it is not.
     private static func absorb(
         _ incoming: YapVoiceprintProfile, into index: Int, in state: inout State, result: inout YapVoiceprintMergeResult
-    ) {
+    ) -> Bool {
         let current = state.profiles[index]
         var next = current
         var isSomebodyElse = false
@@ -751,20 +822,22 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             next.take([key: theirs])
         }
         guard next.contributions != current.contributions else {
-            if isSomebodyElse { result.conflicts += 1 } else { result.unchanged += 1 }
-            return
+            if !isSomebodyElse { result.unchanged += 1 }
+            return !isSomebodyElse
         }
         next.settle()
         next.updatedAt = max(current.updatedAt, incoming.updatedAt)
         next.syncVersion = max(current.syncVersion, incoming.syncVersion)
         state.profiles[index] = next
         result.updated += 1
+        return true
     }
 
     // MARK: State
 
     private static func index(named name: String, in state: State) -> Int? {
-        state.profiles.firstIndex { $0.displayName.caseInsensitiveCompare(name) == .orderedSame }
+        let key = YapVoiceprintProfile.nameKey(name)
+        return state.profiles.firstIndex { YapVoiceprintProfile.nameKey($0.displayName) == key }
     }
 
     private static func stamp(_ profile: inout YapVoiceprintProfile, now: Date) {
@@ -832,6 +905,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             let before = try state()
             var after = before
             let value = try body(&after)
+            Self.nameEverybody(in: &after)
             guard after != before else { return value }
             do {
                 try write(after)

@@ -160,9 +160,11 @@ enum YapOnDeviceText {
         #"\b(?:refus(?:e|es|ed|ing|al)|declin(?:e|es|ed|ing)|block(?:s|ed|er|ers|ing)?|reject(?:s|ed|ing|ion)?|den(?:y|ies|ied)|veto(?:es|ed)?|cancel\w*|call(?:ed|ing)? off|turn(?:ed|ing)? down|fail(?:s|ed)? to)\b"#
     /// "No, …" answers somebody else, "…, didn't we?" asks, and "not only" is a yes.
     private static let particles = #"^\W*no\b\s*[,.!]|\b\w+n't (?:i|we|you|he|she|it|they)\s*(?=\?)|\bnot only\b"#
-    /// Where a no always stops counting.
+    /// What makes a clause a remark on the one before.
+    private static let subordinators = "although|though|whereas|while|because|without|unless|until|before|after|if|when"
+    /// Where another clause begins. A list can go on after it: "cancel it before Friday, or …".
     private static let clauseBreaks =
-        #"[;:—–]\s+|,?\s+(?:but|however|although|though|whereas|while|because|yet)\s+|,\s+(?=not\b)|,?\s+(?=(?:without|unless|until|before|after|if|when)\b)|,?\s+(?:and|so|then)\s+(?=(?:i|we|you|he|she|it|they|that|there|let's)\b)"#
+        #"[;:—–]\s+|,?\s+(?:but|however|yet)\s+|,\s+(?=not\b)|,?\s+(?=(?:\#(subordinators))\b)|,?\s+(?:and|so|then)\s+(?=(?:i|we|you|he|she|it|they|that|there|let's)\b)"#
     /// The words for something being settled. Turned around, these do harm.
     private static let outcomes = stems(
         "approve approval agree accept confirm launch release merge finish complete ship sign hire fund"
@@ -177,10 +179,14 @@ enum YapOnDeviceText {
     private static let determiners = "the|a|an|our|my|your|their|his|her|its|this|that|these|those|any|some|no|another"
     /// A verb that stands on its own, so a "not" before the "and" is not about it.
     private static let finiteVerbs =
-        #"^\W*to\b|\b(?:is|are|was|were|has|have|had|do|does|did|will|would|can|could|should|must|may|might)\b|'(?:ll|ve|re)\b"#
-        + #"|\b(?:sent|went|made|took|got|gave|paid|built|bought|sold|chose|kept|left|met|won|lost|began|said|told|found|held|led|ran|wrote)\b"#
+        #"^\W*to\b|\b(?:\#(auxiliaries))\b|'(?:ll|ve|re)\b|\b(?:\#(irregularPasts))\b"#
         + #"|\b(?:wants|needs|says|thinks|goes|works|agrees|approves|signs|plans|takes|makes)\b"#
-        + #"|(?<!\b(?:\#(determiners))\s)\b(?!(?:need|speed|feed|seed|indeed|hundred|embed)\b)\w{2,}ed\b"#
+        + #"|(?<!\b(?:\#(determiners))\s)\b\#(regularPast)"#
+    private static let helpers = "do|does|did|will|would|can|could|should|must|may|might"
+    private static let auxiliaries = "is|are|was|were|has|have|had|\(helpers)"
+    private static let irregularPasts =
+        "sent|went|made|took|got|gave|paid|built|bought|sold|chose|kept|left|met|won|lost|began|said|told|found|held|led|ran|wrote"
+    private static let regularPast = #"(?!(?:need|speed|feed|seed|indeed|hundred|embed)\b)\w{2,}ed\b"#
     private static let plainVerbs =
         "approve|agree|accept|confirm|launch|release|merge|finish|complete|ship|sign|hire|fund|book|buy|sell|send|start|stop|keep|move|pay"
         + "|make|take|change|add|open|close|delay|cut|drop|go|get|build|test|run|call|write|review|schedule|order|publish|announce|invite"
@@ -189,71 +195,199 @@ enum YapOnDeviceText {
     private static let leaningVerbs =
         #"^\W*(?:\w+ly\s+)?(?:(?:\#(plainVerbs))\s+\w|(?!(?:\#(determiners)|all|both|half|for|with|of|in|on|at|to|from|by|about|as|than|over|under|into|like|just|only|also|even|maybe|then)\b)\w+\s+(?:\#(determiners)|it|them|him|us|me)\b)"#
 
-    /// The predicates of `text`, each with its own yes or no. In "we did not approve the budget
-    /// or cancel the launch" the "not" is about both, and "cancel" only about the launch.
-    static func clauses(_ text: String) -> [Clause] {
-        sentences(withoutManners(text)).flatMap { sentence in
-            replacing(clauseBreaks, in: replacing(particles, in: sentence), with: "\n").components(separatedBy: "\n")
-        }.flatMap(predicates)
+    /// How a part that is not the first one begins, which tells what a "not" from before is to it.
+    private enum Lead {
+        /// "Hire a designer", "to hire a designer". That is no sentence of its own: it takes
+        /// its "did not" or "will" from before, whatever was said in between.
+        case bare
+        /// "Hired a designer": goes with "we never approved", and not with "we did not approve".
+        case past
+        /// "Hiring a designer".
+        case ongoing
+        /// "The launch scheduled for Friday": a thing with something said about it, or a
+        /// sentence. There is no telling.
+        case thing
+        /// "We hired a designer", "was moved to Friday".
+        case sentence
+        case other
+
+        init(_ text: String) {
+            func begins(_ pattern: String) -> Bool { YapOnDeviceText.contains(#"^\W*(?:\w+ly\s+)?(?:\#(pattern))"#, in: text) }
+            let past = "(?:\(YapOnDeviceText.irregularPasts)|\(YapOnDeviceText.regularPast))"
+            if YapOnDeviceText.contains(YapOnDeviceText.subject, in: text) {
+                self = .sentence
+            } else if begins(#"\#(past)(?!\s+(?:\#(YapOnDeviceText.auxiliaries))\b)"#) {
+                self = .past
+            } else if begins(#"\w{2,}ing\s"#) {
+                self = .ongoing
+            } else if begins(#"to\s"#) || (YapOnDeviceText.contains(YapOnDeviceText.leaningVerbs, in: text)
+                && !begins(#"[\w']+\s+(?:\#(YapOnDeviceText.auxiliaries))\b"#)) {
+                self = .bare
+            } else if YapOnDeviceText.contains(YapOnDeviceText.describedThing, in: text) {
+                self = .thing
+            } else {
+                self = YapOnDeviceText.contains(YapOnDeviceText.finiteVerbs, in: text) ? .sentence : .other
+            }
+        }
     }
 
-    /// What comes before the verb.
-    private static let opening =
-        #"^.*?(?=\s(?:is|are|was|were|has|have|had|do|does|did|will|would|can|could|should|must|may|might|not|never|cannot|\w+n't|\w+ed)\b)"#
+    /// "The launch that was planned", "the launch scheduled for Friday".
+    private static let describedThing =
+        #"^\W*(?:\#(determiners))\s+(?:[\w']+\s+){1,3}?(?:(?:that|which|who|whose|i|you|we|they)\b"#
+        + #"|\w{2,}ed\s+(?:for|by|on|at|in|to|from|with|as|last|next|this|earlier|today|yesterday|tomorrow)\b)"#
+    /// What a bare verb after an "or" can go with: "will sign", "to sign", "we sign".
+    private static let governors =
+        #"\b(?:\#(helpers))(?:n't)?\b|\b(?:(?:ca|wo)n't|cannot)\b|'ll\b|\bto\s+(?:(?:\#(plainVerbs))\b|\w+\s+(?:\#(determiners))\b)"#
+        + #"|^\W*(?:i|we|you|they|let's)\s+(?:\w+ly\s+)?(?:\#(plainVerbs))\b"#
+    /// "Did not approve", "won't sign", "refused to sign", and not "will not be signed".
+    private static let negatedBareVerb =
+        #"\b(?:\#(helpers)|ca|wo)(?:n't|\s*not|\s+never)\s+(?!(?:\w+ly\s+)?(?:be|have|get)\b)|\#(governingRefusals)"#
+
+    /// What a "not" in a sentence reaches: whether it is there for the next in the list. Both
+    /// where there is no telling.
+    private struct Reach {
+        /// For a bare verb.
+        var bare: Set<Bool> = [false]
+        /// For everything else.
+        var list: Set<Bool> = [false]
+        /// The verb it was said with is one like "approved", so "signed" goes on with it.
+        var isPast = false
+    }
 
     private struct Part {
         var text: String
         /// Who or what it is about, when only an earlier part says so.
         var about = ""
-        /// A "not" from an earlier part.
-        var isUnderNo = false
-        var hasNo: Bool { isUnderNo || YapOnDeviceText.contains(YapOnDeviceText.negators, in: text) }
+        /// Whether a "not" from an earlier part is about this one. Both when there is no telling.
+        var isUnderNo: Set<Bool> = [false]
+        var hasOwnNo: Bool { YapOnDeviceText.contains(YapOnDeviceText.negators, in: text) }
+        var hasNo: Set<Bool> { hasOwnNo ? [true] : isUnderNo }
+        var isRefusal: Bool { YapOnDeviceText.matches(YapOnDeviceText.refusals, in: text).count % 2 == 1 }
+        /// What goes on to the next: "refused to" is a no there too.
+        var passesOn: Set<Bool> {
+            YapOnDeviceText.contains(YapOnDeviceText.governingRefusals, in: text) ? Set(hasNo.map { !$0 }) : hasNo
+        }
     }
 
-    private static func predicates(_ clause: String) -> [Clause] {
+    /// The predicates of `text`, each with its own yes or no. In "we did not approve the budget
+    /// or cancel the launch" the "not" is about both, and "cancel" only about the launch. One
+    /// that can be read both ways is in the list twice.
+    static func clauses(_ text: String) -> [Clause] {
+        sentences(withoutManners(text)).flatMap { sentence in
+            var reach: Reach?
+            return replacing(clauseBreaks, in: replacing(particles, in: sentence), with: "\n").components(separatedBy: "\n")
+                .filter { !words($0).isEmpty }.flatMap { predicates($0, reach: &reach) }
+        }
+    }
+
+    /// What comes before the verb.
+    private static let opening =
+        #"^.*?(?=\s(?:\#(auxiliaries)|not|never|cannot|\w+n't|\w+ed)\b)"#
+
+    /// - Parameter reach: what the clauses before it in the sentence leave, `nil` for the first.
+    private static func predicates(_ clause: String, reach sentence: inout Reach?) -> [Clause] {
         func hasPredicate(_ text: String) -> Bool {
             [negators, refusals, subject, finiteVerbs, leaningVerbs, #"\b(?:\#(plainVerbs))\b"#].contains { contains($0, in: text) }
         }
+        let remark = #"^\W*(?:\#(subordinators))\b"#
+        let isFirst = sentence == nil, isRemark = contains(remark, in: clause)
+        var reach = sentence ?? Reach()
         var parts: [Part] = []
         var about = ""
-        for (index, line) in replacing(coordinators, in: clause, with: "\n$1 ").components(separatedBy: "\n").enumerated() {
-            guard index > 0, let last = parts.last else {
-                parts.append(Part(text: line))
+
+        /// Where the last part leaves things.
+        func pass(_ lead: Lead) {
+            guard let part = parts.last else { return }
+            let passes = part.passesOn
+            let isPast = !contains(negatedBareVerb, in: part.text)
+            if isFirst, parts.count == 1 {
+                reach = Reach(bare: passes, list: passes, isPast: isPast)
+                return
+            }
+            let hasSay = part.hasOwnNo || contains(governingRefusals, in: part.text)
+            let governs = hasSay || contains(governors, in: part.text)
+            // In a remark, and in an item of the list, a verb is as likely not what the next goes with.
+            if isRemark || lead == .bare || lead == .thing {
+                if hasSay || (governs && isRemark) { reach.bare.formUnion(passes) }
+                if hasSay || (lead == .sentence && isRemark) { reach.list.formUnion(passes) }
+                return
+            }
+            if governs { reach.bare = passes }
+            if hasSay || lead == .sentence || (lead == .past && parts.count == 1) {
+                reach.list = passes
+                reach.isPast = isPast
+            }
+        }
+
+        // "; or hire a designer" goes on with the list too.
+        let lines = replacing(coordinators, in: replacing(#"^\W*(?=(?:or|nor)\b)"#, in: clause, with: " "), with: "\n$1 ")
+            .components(separatedBy: "\n").filter { !words($0).isEmpty }
+        for (index, line) in lines.enumerated() {
+            let goesOn = contains(#"^(?:or|nor)\s"#, in: line)
+            guard index > 0 || (!isFirst && goesOn) else {
+                let lead = Lead(line)
+                // "…; cancel the launch": the next of a list, or what to do.
+                let isUnderNo = !isFirst && !isRemark && lead == .bare && reach.bare.contains(true)
+                parts.append(Part(text: contains(#"^\W*without\b"#, in: line) ? line : replacing(remark, in: line), isUnderNo: isUnderNo ? [true, false] : [false]))
                 about = matches(opening, in: line).first ?? ""
+                pass(lead)
                 continue
             }
-            let words = line.drop { $0 != " " }
-            let text = String(words), joint = line.prefix(line.count - words.count).lowercased()
+            let rest = line.drop { $0 != " " }
+            let text = String(rest), joint = line.prefix(line.count - rest.count).lowercased()
+            let lead = Lead(text)
             let isFinite = contains(subject, in: text) || contains(finiteVerbs, in: text)
-            // "The budget and the venue" is one thing, before the verb as well as after it.
-            guard hasPredicate(last.text), isFinite || [negators, refusals, leaningVerbs].contains(where: { contains($0, in: text) }) else {
+            let isVerb = isFinite || [negators, refusals, leaningVerbs].contains { contains($0, in: text) }
+            let last = parts.last
+            let hasLast = last.map { hasPredicate($0.text) } ?? false
+            // "Before Friday, or hire a designer": not the remark but the list goes on.
+            let resumes = !isFirst && (lead == .bare || lead == .past)
+            guard isVerb, hasLast || resumes else {
+                // "The budget and the venue" is one thing, before the verb as well as after it.
+                // After "did not cancel the launch, or" it may be a verb that is not known here,
+                // and "cancel" is not about that.
+                if let last, last.isRefusal, joint != "and", last.passesOn.contains(true),
+                   !contains(#"^\W*(?:\#(determiners))\b"#, in: text) {
+                    parts.append(Part(text: text, isUnderNo: [true, false]))
+                    continue
+                }
+                if parts.isEmpty { parts.append(Part(text: "")) }
                 parts[parts.count - 1].text += " " + joint + text
-                if parts.count == 1 { about = matches(opening, in: parts[0].text).first ?? "" }
+                if parts.count == 1 {
+                    about = matches(opening, in: parts[0].text).first ?? ""
+                    pass(Lead(parts[0].text))
+                }
                 continue
-            }
-            let isPassedOn: Bool
-            switch joint {
-            case "nor": isPassedOn = true
-            case "or": isPassedOn = !contains(subject, in: text)
-            default: isPassedOn = !isFinite
             }
             // "We did not book or cancel the venue": the venue is what was not booked, too.
             let hasOwnSubject = contains(subject, in: text) || contains(#"^\W*(?:\#(determiners))\b"#, in: text)
-            if !hasOwnSubject, stems(replacing(negators, in: last.text, with: " ")).subtracting(stems(about)).count == 1 {
+            if let last, hasLast, !hasOwnSubject, stems(replacing(negators, in: last.text, with: " ")).subtracting(stems(about)).count == 1 {
                 parts[parts.count - 1].text += " " + replacing(
                     #"^\W*(?:\w+ly\s+)?[\w']+"#, in: replacing(negators, in: text)
                 )
             }
-            let passes = last.hasNo != contains(governingRefusals, in: last.text)
+            let isUnderNo: Set<Bool>
+            switch (joint, lead) {
+            case ("nor", _): isUnderNo = [true]
+            case (_, .bare): isUnderNo = reach.bare
+            case (_, .ongoing): isUnderNo = last?.passesOn ?? reach.list
+            case (_, .thing): isUnderNo = reach.list.union([false])
+            case ("or", _): isUnderNo = contains(subject, in: text) ? [false] : reach.list
+            case ("and", .past): isUnderNo = reach.isPast ? reach.list.union([false]) : [false]
+            case (_, .past): isUnderNo = reach.isPast ? reach.list : reach.list.union([false])
+            case (_, .sentence): isUnderNo = [false]
+            default: isUnderNo = reach.list
+            }
             if hasOwnSubject { about = matches(opening, in: text).first ?? "" }
-            parts.append(Part(text: text, about: hasOwnSubject ? "" : about, isUnderNo: joint == "nor" || (isPassedOn && passes)))
+            parts.append(Part(text: text, about: hasOwnSubject ? "" : about, isUnderNo: isUnderNo))
+            pass(lead)
         }
-        return parts.compactMap { part in
+        sentence = reach
+        return parts.flatMap { part -> [Clause] in
             let words = stems(replacing(negators, in: part.text + " " + part.about, with: " "))
-            guard !words.isEmpty else { return nil }
+            guard !words.isEmpty else { return [] }
             // Two refusals are a yes: "refused to cancel".
-            let isRefused = matches(refusals, in: part.text).count % 2 == 1
-            return Clause(words: words, isNegative: part.hasNo != isRefused)
+            return part.hasNo.map { Clause(words: words, isNegative: $0 != part.isRefusal) }
         }
     }
 
