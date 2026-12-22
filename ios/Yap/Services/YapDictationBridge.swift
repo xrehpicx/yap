@@ -1574,7 +1574,7 @@ final class YapAppModel: ObservableObject {
     /// A finished dictation, copied without anybody pressing Copy. It stays on this iPhone:
     /// a dictation here never replaces what was just copied on a Mac.
     private func copyAutomatically(_ text: String) {
-        UIPasteboard.general.setItems([[UTType.plainText.identifier: text]], options: [.localOnly: true])
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
     }
 
     // MARK: - Action Button: Dictate & Copy

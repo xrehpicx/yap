@@ -77,6 +77,14 @@ public struct YapTimelineGapSpan: Identifiable, Codable, Equatable, Sendable {
         }
         return joined.filter { $0.duration >= minimumDuration }
     }
+
+    /// The gaps to keep once `gap` is over: those worth a line, and the short ones that
+    /// ended just now. The next gap may carry on from one of those, and they may add up.
+    static func kept(_ spans: [YapTimelineGapSpan], adding gap: YapTimelineGapSpan) -> [YapTimelineGapSpan] {
+        coalesced(spans + [gap], minimumDuration: 0).filter {
+            $0.duration >= minimumDuration || abs($0.endDate.timeIntervalSince(gap.endDate)) <= adjacencySlack
+        }
+    }
 }
 
 extension YapRecordingPauseReason {
@@ -105,8 +113,18 @@ extension YapRecordingPauseReason {
 public struct YapTimelineGapRecorder: Equatable, Sendable {
     private struct Open: Equatable, Sendable {
         var startDate: Date
+        /// The latest time at which it was known to hold.
+        var lastSeen: Date
         var reason: YapRecordingPauseReason
         var sessionId: UUID?
+
+        /// The gap, ending `now`. The clock can have been set back to before it began: it
+        /// then ends when it was last seen, or is left out when that says nothing either.
+        func closed(at now: Date) -> YapTimelineGapSpan? {
+            let end = now >= startDate ? now : lastSeen
+            guard now >= startDate || end > startDate else { return nil }
+            return YapTimelineGapSpan(startDate: startDate, endDate: end, reason: reason, sessionId: sessionId)
+        }
     }
 
     private var open: Open?
@@ -122,7 +140,8 @@ public struct YapTimelineGapRecorder: Equatable, Sendable {
     ///   - isCapturing: a meeting or Ambient Listening is on, paused or not.
     ///   - sessionId: the meeting being recorded; `nil` for Ambient Listening.
     ///   - reasons: everything that keeps audio out right now.
-    /// - Returns: the gap that ended with this change, however short it was.
+    /// - Returns: the gap that ended with this change, however short it was. `nil` as well
+    ///   when the clock was set back past its beginning and nobody can say how long it was.
     public mutating func update(
         isCapturing: Bool,
         sessionId: UUID?,
@@ -130,14 +149,13 @@ public struct YapTimelineGapRecorder: Equatable, Sendable {
         at now: Date
     ) -> YapTimelineGapSpan? {
         let held = isCapturing ? reasons : []
-        if let open, open.sessionId == sessionId, held.contains(open.reason) {
+        if let current = open, current.sessionId == sessionId, held.contains(current.reason) {
+            open?.lastSeen = max(current.lastSeen, now)
             return nil
         }
-        let closed = open.map {
-            YapTimelineGapSpan(startDate: $0.startDate, endDate: now, reason: $0.reason, sessionId: $0.sessionId)
-        }
+        let closed = open?.closed(at: now)
         open = YapRecordingPauseReason.gapPrecedence.first(where: held.contains).map {
-            Open(startDate: now, reason: $0, sessionId: sessionId)
+            Open(startDate: now, lastSeen: now, reason: $0, sessionId: sessionId)
         }
         return closed
     }

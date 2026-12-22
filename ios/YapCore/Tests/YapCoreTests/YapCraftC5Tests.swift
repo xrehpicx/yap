@@ -58,6 +58,39 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertEqual(YapMarkSnapper.snap(tapOffsetSeconds: .nan, utteranceWindows: []).offsetSeconds, 0)
     }
 
+    func testMarkStaysInsideTheSession() {
+        func snap(_ tap: Double, _ windows: [YapUtteranceWindow] = [], duration: Double?) -> YapSnappedMark {
+            YapMarkSnapper.snap(tapOffsetSeconds: tap, utteranceWindows: windows, sessionDurationSeconds: duration)
+        }
+        XCTAssertEqual(snap(95, duration: 90), YapSnappedMark(offsetSeconds: 90, rawTapOffsetSeconds: 90))
+        // The thought is inside, only the tap is past the end.
+        XCTAssertEqual(
+            snap(95, [.init(startSeconds: 84, endSeconds: 91)], duration: 90),
+            YapSnappedMark(offsetSeconds: 84, rawTapOffsetSeconds: 90))
+        // Both are past it.
+        XCTAssertEqual(
+            snap(95, [.init(startSeconds: 92)], duration: 90),
+            YapSnappedMark(offsetSeconds: 90, rawTapOffsetSeconds: 90))
+        // Inside, or with no length known, nothing is moved.
+        XCTAssertEqual(snap(42, [.init(startSeconds: 31)], duration: 90).offsetSeconds, 31)
+        XCTAssertEqual(snap(95, duration: nil).offsetSeconds, 95)
+        XCTAssertEqual(snap(5, duration: 0).offsetSeconds, 0)
+        XCTAssertEqual(snap(5, duration: -3).offsetSeconds, 0)
+    }
+
+    func testMarkIsAlwaysANumber() {
+        let odd: [Double] = [.nan, .infinity, -.infinity]
+        for value in odd {
+            let atTap = YapMarkSnapper.snap(tapOffsetSeconds: value, utteranceWindows: [], sessionDurationSeconds: 90)
+            XCTAssertEqual(atTap, YapSnappedMark(offsetSeconds: 0, rawTapOffsetSeconds: 0), "\(value)")
+            let ofLength = YapMarkSnapper.snap(tapOffsetSeconds: 42, utteranceWindows: [], sessionDurationSeconds: value)
+            XCTAssertEqual(ofLength, YapSnappedMark(offsetSeconds: 42, rawTapOffsetSeconds: 42), "\(value)")
+            let inWindow = YapMarkSnapper.snap(
+                tapOffsetSeconds: 42, utteranceWindows: [.init(startSeconds: value, endSeconds: value)], sessionDurationSeconds: 90)
+            XCTAssertEqual(inWindow.offsetSeconds, 42, "\(value)")
+        }
+    }
+
     // MARK: - What Was Just Said
 
     /// Loud enough to be speech, for `seconds`.
@@ -220,7 +253,7 @@ final class YapCraftC5Tests: XCTestCase {
     // MARK: - Copies
 
     func testOnlyCopyButtonsWriteTheUniversalClipboard() throws {
-        let local = "UIPasteboard.general.setItems([[UTType.plainText.identifier: text]], options: [.localOnly: true])"
+        let local = "UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])"
         for (path, button) in [
             ("Yap/Services/YapDictationBridge.swift", "func copyToClipboard(_ text: String) {\n        UIPasteboard.general.string = text"),
             ("YapKeyboard/KeyboardViewController.swift", "UIPasteboard.general.string = lastResult"),
@@ -229,6 +262,8 @@ final class YapCraftC5Tests: XCTestCase {
             XCTAssertEqual(code.components(separatedBy: "UIPasteboard.general.string =").count - 1, 1, path)
             XCTAssertTrue(code.contains(button), path)
             XCTAssertEqual(code.components(separatedBy: local).count - 1, 1, path)
+            // The type a Copy button writes. Some apps paste that one and not its parent.
+            XCTAssertFalse(code.contains("UTType.plainText"), path)
         }
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
         XCTAssertEqual(bridge.components(separatedBy: "copyAutomatically(formatted)").count - 1, 4)
@@ -314,6 +349,67 @@ final class YapCraftC5Tests: XCTestCase {
         let inMeeting = recorder.update(isCapturing: true, sessionId: meeting, reasons: [], at: start.addingTimeInterval(90))
         XCTAssertEqual(inMeeting?.sessionId, meeting)
         XCTAssertEqual(inMeeting?.duration, 30)
+    }
+
+    func testRecorderSurvivesAClockThatIsSetBack() {
+        var recorder = YapTimelineGapRecorder()
+        func at(_ offset: Double, _ reasons: Set<YapRecordingPauseReason>) -> YapTimelineGapSpan? {
+            recorder.update(isCapturing: true, sessionId: nil, reasons: reasons, at: start.addingTimeInterval(offset))
+        }
+        // Set back an hour before anything else was heard of it: there is no telling.
+        XCTAssertNil(at(4000, [.user]))
+        XCTAssertNil(at(400, []))
+        XCTAssertNil(recorder.currentReason)
+        // The next one is a gap like any other.
+        XCTAssertNil(at(500, [.user]))
+        XCTAssertEqual(at(980, [])?.label, "Paused · 8 min")
+
+        // Seen to hold for five minutes before the clock moved: that much is certain.
+        XCTAssertNil(at(4000, [.interruption]))
+        XCTAssertNil(at(4300, [.interruption, .user]))
+        XCTAssertNil(at(700, [.interruption, .user]))
+        let call = at(720, [.user])
+        XCTAssertEqual(call?.startDate, start.addingTimeInterval(4000))
+        XCTAssertEqual(call?.endDate, start.addingTimeInterval(4300))
+        // What comes after it counts from the new time.
+        let after = at(840, [])
+        XCTAssertEqual(after?.startDate, start.addingTimeInterval(720))
+        XCTAssertEqual(after?.label, "Paused · 2 min")
+
+        // Set back and put right again while it holds: its beginning has not moved.
+        XCTAssertNil(at(2000, [.user]))
+        XCTAssertNil(at(1000, [.user]))
+        let paused = at(2480, [])
+        XCTAssertEqual(paused?.startDate, start.addingTimeInterval(2000))
+        XCTAssertEqual(paused?.label, "Paused · 8 min")
+    }
+
+    func testShortGapsInARowAddUpInTheStore() {
+        let store = makeStore()
+        let first = gap(0, 10)
+        XCTAssertTrue(store.appendTimelineGap(first).isEmpty, "too short to show by itself")
+        XCTAssertTrue(store.loadTimelineGaps().isEmpty)
+        let joined = store.appendTimelineGap(gap(12, 22))
+        XCTAssertEqual(joined.map(\.duration), [22])
+        XCTAssertEqual(joined.first?.id, first.id)
+        XCTAssertEqual(store.loadTimelineGaps(), joined)
+
+        // Too far apart, for another reason, or in another meeting, they stay too short.
+        store.clearTimelineGaps()
+        store.appendTimelineGap(gap(100, 110))
+        store.appendTimelineGap(gap(116, 126))
+        store.appendTimelineGap(gap(127, 137, .interruption))
+        store.appendTimelineGap(gap(138, 148, .interruption, session: UUID()))
+        XCTAssertTrue(store.loadTimelineGaps().isEmpty)
+        XCTAssertTrue(store.deleteTimelineGaps(sessionId: UUID()).isEmpty)
+    }
+
+    func testShortGapsThatLeadNowhereAreNotKept() {
+        // What is kept is what is worth a line, and what the next gap may still carry on from.
+        let shown = gap(0, 60)
+        let old = gap(100, 108)
+        let latest = gap(200, 206)
+        XCTAssertEqual(YapTimelineGapSpan.kept([shown, old], adding: latest), [shown, latest])
     }
 
     func testStoreKeepsGapsTidy() {

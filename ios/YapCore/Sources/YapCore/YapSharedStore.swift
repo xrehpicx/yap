@@ -830,23 +830,24 @@ public final class YapSharedStore: @unchecked Sendable {
 
     public static let timelineGapLimit = 200
 
-    /// When nothing was recorded, and why. Oldest first, like turns.
+    /// When nothing was recorded, and why. Oldest first, like turns, and without the ones
+    /// too short to show: what is stored can end with some that may still grow.
     public func loadTimelineGaps() -> [YapTimelineGapSpan] {
-        load([YapTimelineGapSpan].self, for: .timelineGaps) ?? []
+        YapTimelineGapSpan.coalesced(load([YapTimelineGapSpan].self, for: .timelineGaps) ?? [])
     }
 
-    /// Adds a gap that is over. One too short to show is not kept, unless it carries on from
-    /// the gap before it. Returns the gaps as they are now.
+    /// Adds a gap that is over. One too short to show is kept until the next one, which may
+    /// carry on from it (`YapTimelineGapSpan.kept`). Returns the gaps to show now.
     @discardableResult
     public func appendTimelineGap(_ gap: YapTimelineGapSpan) -> [YapTimelineGapSpan] {
         lock.lock()
         defer { lock.unlock() }
         let stored = loadUnlocked([YapTimelineGapSpan].self, for: .timelineGaps) ?? []
-        let gaps = Array(YapTimelineGapSpan.coalesced(stored + [gap]).suffix(Self.timelineGapLimit))
+        let gaps = Array(YapTimelineGapSpan.kept(stored, adding: gap).suffix(Self.timelineGapLimit))
         if gaps != stored {
             saveUnlocked(gaps, for: .timelineGaps, mirrorToDefaults: false)
         }
-        return gaps
+        return YapTimelineGapSpan.coalesced(gaps)
     }
 
     /// Removes the gaps of a meeting that was deleted. Returns the ones that are left.
@@ -859,7 +860,7 @@ public final class YapSharedStore: @unchecked Sendable {
         if gaps != stored {
             saveUnlocked(gaps, for: .timelineGaps, mirrorToDefaults: false)
         }
-        return gaps
+        return YapTimelineGapSpan.coalesced(gaps)
     }
 
     public func clearTimelineGaps() {

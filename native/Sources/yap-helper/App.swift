@@ -259,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
+        CallAudioGuard.startWatching()
         DictationAudioStore.startRetention()
         installMainMenu()
         installSignalHandlers()

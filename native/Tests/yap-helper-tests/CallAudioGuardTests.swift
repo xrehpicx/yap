@@ -100,7 +100,98 @@ final class CallAudioGuardTests: XCTestCase {
         // What it answers depends on the Mac; that it answers does not.
         _ = CallAudioGuard.currentOutputRoute()
         _ = CallAudioGuard.currentMicrophoneUsers()
+        CallAudioGuard.startWatching()
         _ = CallAudioGuard.allowsSoundNow()
+    }
+
+    // MARK: Never waiting for the answer
+
+    private final class Box<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value
+        init(_ value: Value) { stored = value }
+        var value: Value {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
+    func testASoundNeverWaitsForCoreAudio() {
+        let queue = DispatchQueue(label: "test.call-audio-guard")
+        let asking = DispatchSemaphore(value: 0)
+        let mayAnswer = DispatchSemaphore(value: 0)
+        let askedOnMain = Box(false)
+        let monitor = CallAudioMonitor(queue: queue, timeToLive: .seconds(3600)) {
+            if Thread.isMainThread { askedOnMain.value = true }
+            asking.signal()
+            // CoreAudio, stuck. Were it asked by the sound, this test would fail here.
+            XCTAssertEqual(mayAnswer.wait(timeout: .now() + 60), .success)
+            return false
+        }
+        XCTAssertTrue(monitor.allowsSound, "plays until there is an answer")
+        XCTAssertEqual(asking.wait(timeout: .now() + 60), .success)
+        // It is being asked right now, and has not answered.
+        XCTAssertTrue(monitor.allowsSound)
+        // Once for the question under way, once for the one that was asked meanwhile.
+        mayAnswer.signal()
+        mayAnswer.signal()
+        queue.sync {}
+        queue.sync {}
+        XCTAssertFalse(monitor.allowsSound)
+        XCTAssertFalse(askedOnMain.value)
+    }
+
+    func testAnAnswerIsLookedUpAgainOnceItIsOld() {
+        let queue = DispatchQueue(label: "test.call-audio-guard")
+        let time = Box(ContinuousClock.now)
+        let onACall = Box(false)
+        let asked = Box(0)
+        let monitor = CallAudioMonitor(queue: queue, timeToLive: .seconds(2), now: { time.value }) {
+            asked.value += 1
+            return !onACall.value
+        }
+        monitor.refresh()
+        queue.sync {}
+        for _ in 0..<100 { XCTAssertTrue(monitor.allowsSound) }
+        queue.sync {}
+        XCTAssertEqual(asked.value, 1, "a fresh answer is only read")
+
+        onACall.value = true
+        time.value += .seconds(3)
+        XCTAssertTrue(monitor.allowsSound, "the old answer, at once")
+        queue.sync {}
+        XCTAssertFalse(monitor.allowsSound)
+        XCTAssertEqual(asked.value, 2)
+
+        // A change that is told does not wait for the answer to get old.
+        onACall.value = false
+        monitor.refresh()
+        queue.sync {}
+        XCTAssertTrue(monitor.allowsSound)
+        XCTAssertEqual(asked.value, 3)
+    }
+
+    func testChangesThatComeTogetherAreLookedAtOnce() {
+        let queue = DispatchQueue(label: "test.call-audio-guard")
+        let asked = Box(0)
+        let monitor = CallAudioMonitor(queue: queue) {
+            asked.value += 1
+            return true
+        }
+        queue.suspend()
+        for _ in 0..<50 { monitor.refresh() }
+        queue.resume()
+        queue.sync {}
+        XCTAssertEqual(asked.value, 1)
+    }
+
+    func testStringsFromCoreAudioAreReleased() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
+        let code = try String(contentsOf: sources.appendingPathComponent("CallAudioGuard.swift"), encoding: .utf8)
+        XCTAssertTrue(code.contains("var value: Unmanaged<CFString>?"))
+        XCTAssertTrue(code.contains("value.takeRetainedValue() as String"))
+        XCTAssertFalse(code.contains("var value: CFString?"))
     }
 
     func testEverySoundYapPlaysByItselfAsksFirst() throws {
@@ -108,6 +199,7 @@ final class CallAudioGuardTests: XCTestCase {
             .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
         let app = try String(contentsOf: sources.appendingPathComponent("App.swift"), encoding: .utf8)
         XCTAssertTrue(app.contains("guard config.sounds, CallAudioGuard.allowsSoundNow() else { return }\n        SoundPlayer.shared.play("))
+        XCTAssertTrue(app.contains("        CallAudioGuard.startWatching()\n"), "the first sound has no answer yet")
         XCTAssertEqual(app.components(separatedBy: "SoundPlayer.shared.play(").count - 1, 1, "a sound that goes round the guard")
     }
 }

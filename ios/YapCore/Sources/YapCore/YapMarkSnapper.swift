@@ -45,11 +45,19 @@ public enum YapMarkSnapper {
     ///
     /// An utterance in flight is followed to its start however long it has run: Yap cuts
     /// one after 18 seconds at the latest (`YapUtteranceSegmenterConfig.maxUtterance`).
+    ///
+    /// - Parameter sessionDurationSeconds: how long the session is, where that is known.
+    ///   Neither the mark nor the tap is put past its end. While a session is running, the
+    ///   tap is its end, and there is nothing to pass.
     public static func snap(
         tapOffsetSeconds: Double,
         utteranceWindows: [YapUtteranceWindow],
-        maxLookbackSeconds: Double = defaultLookbackSeconds
+        maxLookbackSeconds: Double = defaultLookbackSeconds,
+        sessionDurationSeconds: Double? = nil
     ) -> YapSnappedMark {
+        // A length that is not a number says nothing about where the session ends.
+        let end = sessionDurationSeconds.flatMap { $0.isFinite ? max(0, $0) : nil } ?? .greatestFiniteMagnitude
+        func inSession(_ seconds: Double) -> Double { min(max(0, seconds), end) }
         let tap = tapOffsetSeconds.isFinite ? max(0, tapOffsetSeconds) : 0
         let begun = utteranceWindows.filter { $0.startSeconds.isFinite && $0.startSeconds <= tap }
         let inFlight = begun
@@ -59,11 +67,11 @@ public enum YapMarkSnapper {
             .filter { window in window.endSeconds.map { tap - $0 <= maxLookbackSeconds } ?? false }
             .max { ($0.endSeconds ?? 0) < ($1.endSeconds ?? 0) }
         guard let thought = inFlight ?? recent else {
-            return YapSnappedMark(offsetSeconds: tap, rawTapOffsetSeconds: tap)
+            return YapSnappedMark(offsetSeconds: inSession(tap), rawTapOffsetSeconds: inSession(tap))
         }
         return YapSnappedMark(
-            offsetSeconds: max(0, thought.startSeconds),
-            rawTapOffsetSeconds: tap,
+            offsetSeconds: inSession(thought.startSeconds),
+            rawTapOffsetSeconds: inSession(tap),
             startedAt: thought.startedAt
         )
     }

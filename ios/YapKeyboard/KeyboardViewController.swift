@@ -814,7 +814,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if copies, settings.autoCopyDictations, hasFullAccess {
             // Nobody pressed Copy: it stays on this iPhone, and never replaces what was
             // just copied on a Mac nearby (Universal Clipboard). Copy still goes there.
-            UIPasteboard.general.setItems([[UTType.plainText.identifier: text]], options: [.localOnly: true])
+            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
             flash(inserted ? "Inserted · Copied" : "Copied", duration: offersUndo ? 6 : 1.4)
         } else if inserted {
             flash("Inserted", duration: offersUndo ? 6 : 1.4)

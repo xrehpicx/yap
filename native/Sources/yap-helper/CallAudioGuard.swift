@@ -8,8 +8,9 @@ import Foundation
 /// would come out of the built-in speakers, and an app other than Yap has the microphone.
 /// On headphones nobody else hears it, and it always plays.
 ///
-/// `allowsSound` is the rule, with no CoreAudio in it. What it is given is read from
-/// CoreAudio at the bottom of the file, each time a sound is about to play.
+/// `allowsSound` is the rule, with no CoreAudio in it. Asking CoreAudio can take a tenth of
+/// a second, which a key press must not wait for: `CallAudioMonitor` asks in the background,
+/// whenever something changes, and a sound only looks at the latest answer.
 enum CallAudioGuard {
     enum OutputRoute: Equatable, Sendable {
         case builtInSpeakers
@@ -77,13 +78,31 @@ enum CallAudioGuard {
 
     private static let headphoneSource: UInt32 = 0x6864_706E  // 'hdpn'
 
-    // MARK: What CoreAudio says
+    // MARK: The latest answer
 
-    /// Whether a sound may play right now. A handful of property reads: a millisecond or so,
-    /// and with headphones on not even the list of processes is asked for.
-    static func allowsSoundNow() -> Bool {
-        allowsSound(output: currentOutputRoute(), microphoneUsers: currentMicrophoneUsers())
+    private static let monitor: CallAudioMonitor = {
+        let queue = DispatchQueue(label: "com.yap-dictate.call-audio-guard", qos: .utility)
+        let changes = CallAudioChanges(queue: queue)
+        let monitor = CallAudioMonitor(queue: queue) {
+            // Listened to first and read second, so that nothing changes unseen in between.
+            changes.follow()
+            return allowsSound(output: currentOutputRoute(), microphoneUsers: currentMicrophoneUsers())
+        }
+        changes.onChange = { [weak monitor] in monitor?.refresh() }
+        return monitor
+    }()
+
+    /// Finds out in the background, so that the first sound already has an answer to look at.
+    static func startWatching() {
+        monitor.refresh()
     }
+
+    /// Whether a sound may play right now. Never waits for CoreAudio.
+    static func allowsSoundNow() -> Bool {
+        monitor.allowsSound
+    }
+
+    // MARK: What CoreAudio says
 
     /// Where a sound comes out: the default output device.
     static func currentOutputRoute() -> OutputRoute {
@@ -102,6 +121,17 @@ enum CallAudioGuard {
     /// is no help: Yap itself is what runs it while a take is being recorded.
     static func currentMicrophoneUsers() -> [MicrophoneUser]? {
         guard #available(macOS 14.2, *) else { return nil }
+        return processObjects()?.compactMap { process in
+            guard let isRunning: UInt32 = read(process, kAudioProcessPropertyIsRunningInput, into: 0), isRunning != 0,
+                  let pid: pid_t = read(process, kAudioProcessPropertyPID, into: 0)
+            else { return nil }
+            return MicrophoneUser(pid: pid, bundleID: readString(process, kAudioProcessPropertyBundleID))
+        }
+    }
+
+    /// Every process CoreAudio knows, with audio running or not.
+    @available(macOS 14.2, *)
+    fileprivate static func processObjects() -> [AudioObjectID]? {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var address = address(kAudioHardwarePropertyProcessObjectList)
         var size: UInt32 = 0
@@ -111,22 +141,17 @@ enum CallAudioGuard {
             repeating: AudioObjectID(kAudioObjectUnknown), count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return nil }
         // The list can have become shorter between the two calls.
-        return processes.prefix(Int(size) / MemoryLayout<AudioObjectID>.size).compactMap { process in
-            guard let isRunning: UInt32 = read(process, kAudioProcessPropertyIsRunningInput, into: 0), isRunning != 0,
-                  let pid: pid_t = read(process, kAudioProcessPropertyPID, into: 0)
-            else { return nil }
-            return MicrophoneUser(pid: pid, bundleID: readString(process, kAudioProcessPropertyBundleID))
-        }
+        return Array(processes.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
     }
 
-    private static func address(
+    fileprivate static func address(
         _ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
     ) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
     /// One fixed-size property; `nil` when the object does not have it.
-    private static func read<Value: FixedWidthInteger>(
+    fileprivate static func read<Value: FixedWidthInteger>(
         _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, into initial: Value
     ) -> Value? {
@@ -136,13 +161,150 @@ enum CallAudioGuard {
         return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
     }
 
+    /// CoreAudio hands over a string that is the caller's to release.
     private static func readString(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String {
         var address = address(selector)
-        var value: CFString?
-        var size = UInt32(MemoryLayout<CFString?>.size)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let status = withUnsafeMutablePointer(to: &value) {
             AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0)
         }
-        return status == noErr ? (value as String?) ?? "" : ""
+        guard status == noErr, let value else { return "" }
+        return value.takeRetainedValue() as String
+    }
+}
+
+// MARK: - Knowing Beforehand
+
+/// Keeps the latest answer to "may a sound play?" where it can be had at once. Finding it
+/// out happens on `queue`, one time after another, and never on the thread that asks.
+final class CallAudioMonitor: @unchecked Sendable {
+    /// Changes are told as they happen. This is for one that was not: an answer this old is
+    /// still given, and looked up again for the sound after it.
+    static let timeToLive: Duration = .seconds(2)
+
+    private let queue: DispatchQueue
+    private let timeToLive: Duration
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private let findOut: () -> Bool
+
+    /// Held for a few loads and stores, never while CoreAudio is asked.
+    private let lock = NSLock()
+    /// Until the first answer is in, Yap plays its sounds, as when macOS cannot say.
+    private var answer = true
+    private var askedAt: ContinuousClock.Instant?
+    private var isRefreshScheduled = false
+
+    init(
+        queue: DispatchQueue,
+        timeToLive: Duration = CallAudioMonitor.timeToLive,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        findOut: @escaping () -> Bool
+    ) {
+        self.queue = queue
+        self.timeToLive = timeToLive
+        self.now = now
+        self.findOut = findOut
+    }
+
+    var allowsSound: Bool {
+        let time = now()
+        let (allowed, isOld) = lock.withLock {
+            (answer, askedAt.map { $0.duration(to: time) >= timeToLive } ?? true)
+        }
+        if isOld { refresh() }
+        return allowed
+    }
+
+    /// Asks again, in the background. Several changes at once are looked at once.
+    func refresh() {
+        let isFirst = lock.withLock {
+            defer { isRefreshScheduled = true }
+            return !isRefreshScheduled
+        }
+        guard isFirst else { return }
+        queue.async { [self] in
+            // Before asking: a change that comes in meanwhile has to be looked at again.
+            lock.withLock { isRefreshScheduled = false }
+            let time = now()
+            let allowed = findOut()
+            lock.withLock {
+                answer = allowed
+                askedAt = time
+            }
+        }
+    }
+}
+
+/// Tells when an answer may have changed: another output, or a microphone in use by someone
+/// else. Everything here happens on `queue`, where CoreAudio delivers its changes as well.
+private final class CallAudioChanges: @unchecked Sendable {
+    private struct Property: Hashable {
+        var object: AudioObjectID
+        var selector: AudioObjectPropertySelector
+        var scope = kAudioObjectPropertyScopeGlobal
+    }
+
+    private let queue: DispatchQueue
+    /// Set once, before anything is followed.
+    var onChange: () -> Void = {}
+    private var followed: Set<Property> = []
+    /// One block for all of them; CoreAudio wants the same one back to stop.
+    private lazy var listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.onChange() }
+
+    init(queue: DispatchQueue) {
+        self.queue = queue
+    }
+
+    /// Follows what matters now: other devices and processes than last time, perhaps.
+    func follow() {
+        // Before that, CoreAudio does not say who has the microphone, and nothing depends on it.
+        guard #available(macOS 14.2, *) else { return }
+        let wanted = properties()
+        for property in followed.subtracting(wanted) {
+            // A process that has quit took its listener with it; the error says only that.
+            var address = CallAudioGuard.address(property.selector, scope: property.scope)
+            AudioObjectRemovePropertyListenerBlock(property.object, &address, queue, listener)
+            followed.remove(property)
+        }
+        for property in wanted.subtracting(followed) {
+            var address = CallAudioGuard.address(property.selector, scope: property.scope)
+            // One that fails is tried again next time.
+            if AudioObjectAddPropertyListenerBlock(property.object, &address, queue, listener) == noErr {
+                followed.insert(property)
+            }
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func properties() -> Set<Property> {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var wanted: Set<Property> = [
+            Property(object: system, selector: kAudioHardwarePropertyDefaultOutputDevice),
+            Property(object: system, selector: kAudioHardwarePropertyDefaultInputDevice),
+            Property(object: system, selector: kAudioHardwarePropertyProcessObjectList),
+        ]
+        if let output: AudioDeviceID = CallAudioGuard.read(system, kAudioHardwarePropertyDefaultOutputDevice, into: 0),
+           output != kAudioObjectUnknown {
+            // Headphones going into the jack of a Mac that has one device for both.
+            wanted.insert(Property(
+                object: output, selector: kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeOutput))
+        }
+        // On anything but the speakers every sound plays, whoever has the microphone.
+        guard CallAudioGuard.currentOutputRoute() == .builtInSpeakers else { return wanted }
+        if let input: AudioDeviceID = CallAudioGuard.read(system, kAudioHardwarePropertyDefaultInputDevice, into: 0),
+           input != kAudioObjectUnknown {
+            // An app that was already playing something and now joins a call.
+            wanted.insert(Property(object: input, selector: kAudioDevicePropertyDeviceIsRunningSomewhere))
+        }
+        // An app that was already open joining a call does not change the list of processes.
+        // Its "is running" does; "is running input" is there to read but tells nobody.
+        for process in CallAudioGuard.processObjects() ?? [] {
+            let pid: pid_t? = CallAudioGuard.read(process, kAudioProcessPropertyPID, into: 0)
+            // Not Yap itself, whose every sound would count as a change.
+            guard let pid, pid != getpid() else { continue }
+            wanted.insert(Property(object: process, selector: kAudioProcessPropertyIsRunning))
+        }
+        return wanted
     }
 }
