@@ -763,7 +763,7 @@ final class YapForegroundResumeTests: XCTestCase {
         let service = speech.replacingOccurrences(of: host, with: "")
         XCTAssertNotEqual(service, speech)
 
-        for call in ["setActive(", "setCategory(", "AVAudioEngine()", ".inputNode", "installTap(", "removeTap("] {
+        for call in ["setActive(", "setCategory(", "AVAudioEngine()", ".inputNode", "AVAudioSinkNode(", "engine.detach("] {
             XCTAssertGreaterThanOrEqual(count(of: call, in: host), 1, call)
             XCTAssertEqual(count(of: call, in: service), 0, "\(call) outside the audio queue")
         }
@@ -824,10 +824,12 @@ final class YapForegroundResumeTests: XCTestCase {
         let afterStart = block(in: host, from: "func takeDownAfterLoss(duringStart order: UInt64) {")
         XCTAssertTrue(afterStart.contains("lane.enqueue(unlessStartedAfter: order) {"))
 
-        // Taken down means the tap, the engine and the audio session.
+        // Taken down means the engine, the sink and the audio session.
         let takeDown = block(in: host, from: "private func takeDownOnQueue(releasesSession: SessionRelease) {")
-        XCTAssertTrue(takeDown.contains("engine.inputNode.removeTap(onBus: 0)"))
-        XCTAssertTrue(takeDown.contains("tapInstalled = false"))
+        XCTAssertTrue(takeDown.contains("removeSink()"))
+        let removal = block(in: host, from: "private func removeSink() {")
+        XCTAssertTrue(removal.contains("engine.detach(sink)"))
+        XCTAssertTrue(removal.contains("self.sink = nil"))
         XCTAssertTrue(takeDown.contains("engine.stop()"))
         XCTAssertTrue(takeDown.contains("guard wasRunning || releasesSession == .always else { return }"))
         XCTAssertTrue(takeDown.contains("setActive(false, options: .notifyOthersOnDeactivation)"))

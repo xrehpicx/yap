@@ -280,6 +280,13 @@ final class YapAppModel: ObservableObject {
         var onSandboxResult: ((String) -> Void)?
         /// Shown in the Dynamic Island instead of in Yap.
         var isIsland: Bool = false
+        /// When the microphone closed; `nil` while it is recording.
+        var endedAt: Date?
+
+        /// `text` as it is typed, copied or sent. History keeps it as it was said.
+        func textForDelivery(_ text: String) -> String {
+            YapRelativeDateResolver.textForDelivery(text, startedAt: startedAt, endedAt: endedAt)
+        }
     }
 
     /// A dictation whose words are in and are being cleaned up.
@@ -415,6 +422,7 @@ final class YapAppModel: ObservableObject {
             privacyLockEnabled: loadedSettings.privacyLockEnabled
         )
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
+        speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -1128,7 +1136,8 @@ final class YapAppModel: ObservableObject {
         onSandboxResult: ((String) -> Void)? = nil,
         isIsland: Bool = false,
         autoStops: Bool = true,
-        startedAt: Date? = nil
+        startedAt: Date? = nil,
+        touchDownUptime: TimeInterval? = nil
     ) {
         if isDictating {
             // The same keyboard request arriving twice (URL plus Darwin command) is one dictation.
@@ -1211,6 +1220,7 @@ final class YapAppModel: ObservableObject {
             // waveform, and is transcribed once when it is stopped. In Yap and in Yap
             // Keyboard the words still appear as they are spoken.
             livePartials: !isIsland,
+            touchDownUptime: touchDownUptime,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
                 self.islandCaptureStarted = true
@@ -1226,6 +1236,7 @@ final class YapAppModel: ObservableObject {
                 self?.islandDictationIsFinishing()
             },
             onCaptureStopped: { [weak self] in
+                self?.context?.endedAt = Date()
                 self?.playDictationStopSound()
             },
             onCountdown: { [weak self] seconds in
@@ -1452,13 +1463,18 @@ final class YapAppModel: ObservableObject {
             processedBy: processedBy ?? YapProcessedBy.onDevice(engine: usedEngine)
         )
         store.appendDictation(item)
+        // "Tomorrow" is another day by now if midnight came in between. Only where the text
+        // goes: what was stored just now is what was said.
+        let delivered = context.textForDelivery(formatted)
+        var outgoing = item
+        outgoing.formattedText = delivered
         history = store.loadHistory()
         YapWidgetReloader.shared.note(.dictationsChanged)
 
         if let requestId = context.requestId, keyboardIsWaiting {
             keyboardSession = YapKeyboardSessionState(
                 status: .completed,
-                finalText: formatted,
+                finalText: delivered,
                 finalTextId: item.id,
                 engineLabel: usedEngine.shortName,
                 requestId: requestId
@@ -1470,26 +1486,26 @@ final class YapAppModel: ObservableObject {
         switch context.source {
         case .actionButton where context.isIsland:
             // The clipboard and history always get the text; the Mac is extra.
-            UIPasteboard.general.string = formatted
-            deliverIslandDictation(item, startedAt: context.startedAt)
+            UIPasteboard.general.string = delivered
+            deliverIslandDictation(outgoing, startedAt: context.startedAt)
             sync.requestAutoSync()
             return
         case .actionButton:
-            UIPasteboard.general.string = formatted
-            quickDictate = .copied(formatted)
-            deliverToMac(item)
+            UIPasteboard.general.string = delivered
+            quickDictate = .copied(delivered)
+            deliverToMac(outgoing)
         case .app where settings.autoCopyDictations:
-            UIPasteboard.general.string = formatted
+            UIPasteboard.general.string = delivered
         default:
             break
         }
 
         if context.isSandbox {
-            sandboxLastResult = formatted
+            sandboxLastResult = delivered
             if settings.autoCopyDictations {
-                UIPasteboard.general.string = formatted
+                UIPasteboard.general.string = delivered
             }
-            context.onSandboxResult?(formatted)
+            context.onSandboxResult?(delivered)
         }
 
         YapHaptics.success()
@@ -1905,9 +1921,10 @@ final class YapAppModel: ObservableObject {
             source: polishing.context.source
         ))
         history = store.loadHistory()
-        UIPasteboard.general.string = text
+        let delivered = polishing.context.textForDelivery(text)
+        UIPasteboard.general.string = delivered
         sync.requestAutoSync()
-        return text
+        return delivered
     }
 
     /// An Action Button dictation has been stopped and its text is still on its way.
@@ -4247,6 +4264,8 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
+        speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // A meeting being played stops here, whichever page it is on, and none plays until
         // the lock is off.
         YapMeetingPlaybackGate.shared.setLocked(effects.stopsMeetingPlayback)
@@ -4451,7 +4470,8 @@ final class YapAppModel: ObservableObject {
             startDictation(
                 source: .keyboard,
                 requestId: command.requestId ?? UUID(),
-                trigger: command.trigger ?? .tap
+                trigger: command.trigger ?? .tap,
+                touchDownUptime: command.touchDownUptime
             )
         case .stopDictation:
             if isDictating, command.requestId == nil || command.requestId == context?.requestId {
