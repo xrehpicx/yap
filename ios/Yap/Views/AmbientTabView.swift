@@ -20,7 +20,8 @@ private struct AmbientLinkRequest: Equatable {
 ///   A paired Mac's session, only while one is running
 ///   Filter       All · Bookmarked · Visuals
 ///   Scrubber     the day from left to right: moments, meetings, and now
-///   Rail         moments, photos and meetings down a hairline, quiet stretches between them
+///   Rail         moments, photos and meetings down a hairline, quiet stretches between them,
+///                and why nothing was recorded where Yap knows ("On a call · 12 min")
 ///
 /// A meeting is recorded on the Meetings tab. Here it is one row that leads to it.
 struct AmbientTabView: View {
@@ -66,9 +67,9 @@ struct AmbientTabView: View {
         selectedDay ?? todayKey
     }
 
-    /// Every day there is something from, and today, oldest first.
+    /// Every day there is something from, or a reason why there is not, and today, oldest first.
     private var dayKeys: [String] {
-        Array(Set(library.ambientDays.map(\.key)).union([todayKey])).sorted()
+        Array(Set(library.ambientDays.map(\.key)).union(library.ambientGaps.keys).union([todayKey])).sorted()
     }
 
     var body: some View {
@@ -250,11 +251,13 @@ struct AmbientTabView: View {
                         .padding(.top, 14)
                     }
 
-                    let shown = YapAmbientTimeline.filtered(day.items, by: filter)
-                    if shown.isEmpty {
+                    let rows = YapAmbientTimeline.rows(day.items, gaps: library.ambientGaps[dayKey] ?? [], filter: filter)
+                    // A day with nothing but gaps is still an empty one. They say why, under it.
+                    if rows.allSatisfy(\.isGap) {
                         emptyState(day)
-                    } else {
-                        rail(shown, palette: vibesDay?.displayPalette)
+                    }
+                    if !rows.isEmpty {
+                        rail(rows, palette: vibesDay?.displayPalette)
                             .padding(.top, 12)
                     }
                 }
@@ -403,34 +406,18 @@ struct AmbientTabView: View {
 
     // MARK: - Rail
 
-    private func rail(_ items: [YapAmbientTimelineItem], palette: YapVibesPalette?) -> some View {
+    private func rail(_ rows: [YapAmbientTimelineRow], palette: YapVibesPalette?) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(items) { item in
-                AmbientRailRow(
-                    item: item,
-                    isExpanded: expanded.contains(item.id),
-                    isPrivacyLocked: isPrivacyLocked,
-                    wash: palette?.dominant.color,
-                    onToggle: {
-                        withAnimation(.snappy(duration: 0.24)) {
-                            if expanded.contains(item.id) {
-                                expanded.remove(item.id)
-                            } else {
-                                expanded.insert(item.id)
-                            }
-                        }
-                    },
-                    onOpenPhoto: { openedPhoto = OpenedPhoto(id: $0.id) },
-                    onOpenMeeting: { meeting in
-                        if meeting.isRecording {
-                            model.showMeetingsTab(.meetings, route: .live)
-                        } else {
-                            model.ambientNavigation.path.append(.meeting(meeting.id))
-                        }
-                    },
-                    onToast: show
-                )
-                .id(item.id)
+            ForEach(rows) { row in
+                // One view a row whichever kind it is, so the lazy stack can count its rows
+                // without building them.
+                VStack(alignment: .leading, spacing: 0) {
+                    switch row {
+                    case .item(let item): railRow(item, palette: palette)
+                    case .gap(let gap): AmbientRailGapRow(gap: gap)
+                    }
+                }
+                .id(row.id)
             }
         }
         // The rail itself: one hairline down the whole day, behind every row's mark.
@@ -443,6 +430,33 @@ struct AmbientTabView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_rail")
+    }
+
+    private func railRow(_ item: YapAmbientTimelineItem, palette: YapVibesPalette?) -> some View {
+        AmbientRailRow(
+            item: item,
+            isExpanded: expanded.contains(item.id),
+            isPrivacyLocked: isPrivacyLocked,
+            wash: palette?.dominant.color,
+            onToggle: {
+                withAnimation(.snappy(duration: 0.24)) {
+                    if expanded.contains(item.id) {
+                        expanded.remove(item.id)
+                    } else {
+                        expanded.insert(item.id)
+                    }
+                }
+            },
+            onOpenPhoto: { openedPhoto = OpenedPhoto(id: $0.id) },
+            onOpenMeeting: { meeting in
+                if meeting.isRecording {
+                    model.showMeetingsTab(.meetings, route: .live)
+                } else {
+                    model.ambientNavigation.path.append(.meeting(meeting.id))
+                }
+            },
+            onToast: show
+        )
     }
 
     /// Every day's moments, meetings and photos that have the words searched for.
@@ -473,7 +487,7 @@ struct AmbientTabView: View {
                     .padding(.top, 18)
                     .padding(.bottom, 2)
                     .accessibilityAddTraits(.isHeader)
-                rail(items, palette: nil)
+                rail(items.map(YapAmbientTimelineRow.item), palette: nil)
             }
         }
     }
@@ -576,7 +590,7 @@ struct AmbientTabView: View {
                 )
             }
             #endif
-            if hasTimeline {
+            if hasTimeline || !library.ambientGaps.isEmpty {
                 Button(role: .destructive) {
                     isConfirmingClear = true
                 } label: {

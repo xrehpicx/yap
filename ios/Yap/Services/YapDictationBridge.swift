@@ -3362,6 +3362,8 @@ final class YapAppModel: ObservableObject {
         store.clearBookmarks()
         sample.bookmarks.forEach(store.appendBookmark)
         bookmarks = store.loadBookmarks()
+        store.clearTimelineGaps()
+        timelineGaps = []
         sampleMacMeetings = sample.macMeetings
         YapWidgetReloader.shared.note(.bookmarksChanged)
         recapEngine.clearCache()

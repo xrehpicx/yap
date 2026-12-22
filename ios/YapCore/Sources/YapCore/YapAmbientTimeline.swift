@@ -280,6 +280,27 @@ public struct YapAmbientDay: Identifiable, Equatable, Sendable {
     }
 }
 
+/// A line of the timeline: something from the day, or a stretch in which nothing was
+/// recorded that says why. Only the rail has the second kind. A day's counts, its scrubber
+/// and the search are about what was kept.
+public enum YapAmbientTimelineRow: Identifiable, Equatable, Sendable {
+    case item(YapAmbientTimelineItem)
+    case gap(YapTimelineGapSpan)
+
+    /// An item's own id, so that scrolling to an item finds its row.
+    public var id: String {
+        switch self {
+        case .item(let item): return item.id
+        case .gap(let gap): return "gap-" + gap.id.uuidString
+        }
+    }
+
+    public var isGap: Bool {
+        if case .gap = self { return true }
+        return false
+    }
+}
+
 // MARK: - Building It
 
 public enum YapAmbientTimeline {
@@ -455,6 +476,53 @@ public enum YapAmbientTimeline {
                 return false
             }
         }
+    }
+
+    /// The gaps of each day, by the day they began on, like everything else here.
+    ///
+    /// None at all under Privacy Lock: when somebody was on a call is theirs to know. This is
+    /// the only way gaps get to the Ambient tab, so nothing there has to ask again.
+    public static func gapsByDay(
+        _ gaps: [YapTimelineGapSpan],
+        isPrivacyLocked: Bool,
+        calendar: Calendar = .current
+    ) -> [String: [YapTimelineGapSpan]] {
+        guard !isPrivacyLocked else { return [:] }
+        return Dictionary(grouping: gaps) { YapVibesDates.dayKey(for: $0.startDate, calendar: calendar) }
+    }
+
+    /// The rail of one day: its items as the filter shows them, newest first, and with
+    /// nothing filtered away its gaps between them, where they began.
+    ///
+    /// A quiet row says nothing was saved. Where gaps already say why, and leave less than
+    /// `quietGap` of it unexplained, it would only say the same silence twice, and is left out.
+    public static func rows(
+        _ items: [YapAmbientTimelineItem],
+        gaps: [YapTimelineGapSpan],
+        filter: YapAmbientFilter = .all
+    ) -> [YapAmbientTimelineRow] {
+        let shown = filtered(items, by: filter)
+        guard filter == .all, !gaps.isEmpty else { return shown.map(YapAmbientTimelineRow.item) }
+
+        var rows: [YapAmbientTimelineRow] = []
+        rows.reserveCapacity(shown.count + gaps.count)
+        var waiting = gaps.sorted { $0.startDate > $1.startDate }[...]
+        for item in shown {
+            while let gap = waiting.first, gap.startDate >= item.start {
+                rows.append(.gap(gap))
+                waiting.removeFirst()
+            }
+            if case .quiet(let quiet) = item, isExplained(quiet, by: gaps) { continue }
+            rows.append(.item(item))
+        }
+        return rows + waiting.map(YapAmbientTimelineRow.gap)
+    }
+
+    private static func isExplained(_ quiet: YapAmbientQuietGap, by gaps: [YapTimelineGapSpan]) -> Bool {
+        let explained = gaps.reduce(0) { sum, gap in
+            sum + max(0, min(gap.endDate, quiet.end).timeIntervalSince(max(gap.startDate, quiet.start)))
+        }
+        return explained > 0 && quiet.durationSeconds - explained < quietGap
     }
 
     /// Moments, meetings and photos whose words contain `query`. Nothing is matched under

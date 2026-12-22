@@ -13,6 +13,8 @@ final class YapEditorialLibraryModel: ObservableObject {
     @Published private(set) var entries: [YapMeetingLibraryEntry] = []
     /// The days of the Ambient timeline, newest first.
     @Published private(set) var ambientDays: [YapAmbientDay] = []
+    /// When nothing was recorded, and why, by day. Empty under Privacy Lock.
+    @Published private(set) var ambientGaps: [String: [YapTimelineGapSpan]] = [:]
 
     private var subscriptions = Set<AnyCancellable>()
     private let covers = YapMeetingArtworkGenerator.shared
@@ -81,6 +83,12 @@ final class YapEditorialLibraryModel: ObservableObject {
                     self?.ambientDays = next
                 }
             }
+            .store(in: &subscriptions)
+
+        app.$timelineGaps.combineLatest(privacyLock)
+            .map { YapAmbientTimeline.gapsByDay($0, isPrivacyLocked: $1) }
+            .removeDuplicates()
+            .sink { [weak self] in self?.ambientGaps = $0 }
             .store(in: &subscriptions)
     }
 

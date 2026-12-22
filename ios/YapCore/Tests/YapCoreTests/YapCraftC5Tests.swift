@@ -13,10 +13,10 @@ final class YapCraftC5Tests: XCTestCase {
         return try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8)
     }
 
-    private func makeStore() -> YapSharedStore {
+    private func makeStore(defaults: UserDefaults? = nil) -> YapSharedStore {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-craft-c5-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        return YapSharedStore(appGroupID: "test.yap.craft-c5.\(UUID().uuidString)", customContainerURL: directory)
+        return YapSharedStore(appGroupID: "test.yap.craft-c5.\(UUID().uuidString)", customContainerURL: directory, customDefaults: defaults)
     }
 
     // MARK: - Snapping
@@ -452,6 +452,117 @@ final class YapCraftC5Tests: XCTestCase {
         let gaps = store.loadTimelineGaps()
         XCTAssertEqual(gaps.count, YapSharedStore.timelineGapLimit)
         XCTAssertEqual(gaps.first?.startDate, start.addingTimeInterval(500))
+    }
+
+    // MARK: - Gaps On The Rail
+
+    private var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    /// Said `seconds` after `start`, 08:00 UTC. Over ten minutes apart, each is a moment.
+    private func turn(_ seconds: Double) -> YapTranscriptTurn {
+        YapTranscriptTurn(speaker: "You", text: "The plan is ready for Friday.", timestamp: start.addingTimeInterval(seconds))
+    }
+
+    /// "moment", "quiet" or the gap's own words, from the top of the rail down.
+    private func lines(_ rows: [YapAmbientTimelineRow]) -> [String] {
+        rows.map { row in
+            switch row {
+            case .gap(let gap): return gap.label
+            case .item(let item): return item.isQuiet ? "quiet" : "moment"
+            }
+        }
+    }
+
+    func testGapsSitBetweenTheDaysItemsWhereTheyBegan() throws {
+        let day = try XCTUnwrap(YapAmbientTimeline.days(turns: [turn(0), turn(3600), turn(7200)], calendar: utc).first)
+        XCTAssertEqual(lines(YapAmbientTimeline.rows(day.items, gaps: [])), ["moment", "quiet", "moment", "quiet", "moment"])
+
+        // In no order, and with some before the first moment and after the last.
+        let gaps = [gap(7300, 7780), gap(-600, -300), gap(60, 3540, .interruption), gap(4000, 4060, .dictation)]
+        let rows = YapAmbientTimeline.rows(day.items, gaps: gaps)
+        XCTAssertEqual(lines(rows), [
+            "Paused · 8 min", "moment",
+            // A minute of dictation does not account for an hour.
+            "Dictating · 1 min", "quiet", "moment",
+            // The call does, so the hour is not called quiet as well.
+            "On a call · 58 min", "moment",
+            "Paused · 5 min",
+        ])
+        let starts = rows.map { row -> Date in
+            switch row {
+            case .gap(let gap): return gap.startDate
+            case .item(let item): return item.start
+            }
+        }
+        XCTAssertEqual(starts, starts.sorted(by: >), "newest first")
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+        let ids = Set(rows.map(\.id))
+        XCTAssertTrue(day.items.filter { !$0.isQuiet }.allSatisfy { ids.contains($0.id) }, "the scrubber scrolls to an item by its id")
+    }
+
+    func testSeveralGapsCanAccountForOneQuietStretch() throws {
+        let day = try XCTUnwrap(YapAmbientTimeline.days(turns: [turn(0), turn(3600)], calendar: utc).first)
+        let two = [gap(100, 1600, .interruption), gap(1600, 3300)]
+        XCTAssertEqual(
+            lines(YapAmbientTimeline.rows(day.items, gaps: two)),
+            ["moment", "Paused · 28 min", "On a call · 25 min", "moment"]
+        )
+    }
+
+    func testGapsAreForTheWholeDayOnly() throws {
+        let day = try XCTUnwrap(YapAmbientTimeline.days(turns: [turn(0)], calendar: utc).first)
+        for filter in [YapAmbientFilter.bookmarked, .visuals] {
+            XCTAssertTrue(YapAmbientTimeline.rows(day.items, gaps: [gap(60, 600)], filter: filter).isEmpty)
+        }
+        // A day with nothing in it but gaps, and one with nothing at all.
+        XCTAssertEqual(lines(YapAmbientTimeline.rows([], gaps: [gap(0, 60), gap(100, 220)])), ["Paused · 2 min", "Paused · 1 min"])
+        XCTAssertTrue(YapAmbientTimeline.rows([], gaps: []).isEmpty)
+    }
+
+    func testEachGapIsOnTheDayItBeganOn() {
+        let morning = gap(0, 60)
+        let evening = gap(600, 720, .interruption)
+        // Begins at 23:00 and ends the next day.
+        let overnight = gap(15 * 3600, 25 * 3600)
+        let next = gap(30 * 3600, 30 * 3600 + 60)
+        let days = YapAmbientTimeline.gapsByDay([morning, evening, overnight, next], isPrivacyLocked: false, calendar: utc)
+        XCTAssertEqual(days, ["2027-01-15": [morning, evening, overnight], "2027-01-16": [next]])
+        XCTAssertTrue(YapAmbientTimeline.gapsByDay([], isPrivacyLocked: false, calendar: utc).isEmpty)
+    }
+
+    func testPrivacyLockHidesEveryGap() throws {
+        let gaps = [gap(60, 3540, .interruption), gap(4000, 4300)]
+        let locked = YapAmbientTimeline.gapsByDay(gaps, isPrivacyLocked: true, calendar: utc)
+        XCTAssertTrue(locked.isEmpty, "not even the days they were on")
+        // The rail is then what it was before there were gaps, its quiet row included.
+        let day = try XCTUnwrap(YapAmbientTimeline.days(turns: [turn(0), turn(3600)], calendar: utc).first)
+        XCTAssertEqual(
+            YapAmbientTimeline.rows(day.items, gaps: locked[day.key] ?? []),
+            day.items.map(YapAmbientTimelineRow.item)
+        )
+
+        // Settings that cannot be read count as locked, so gaps stay hidden then too.
+        let suite = "test.yap.craft-c5.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("not settings", forKey: "yap.shared.settings.v1")
+        let store = makeStore(defaults: defaults)
+        XCTAssertTrue(YapAmbientTimeline.gapsByDay(gaps, isPrivacyLocked: store.loadSettings().privacyLockEnabled).isEmpty)
+    }
+
+    func testTheAmbientTabGetsItsGapsFromTheLockedSource() throws {
+        let tab = try source("Yap/Views/AmbientTabView.swift")
+        XCTAssertTrue(tab.contains("YapAmbientTimeline.rows(day.items, gaps: library.ambientGaps[dayKey] ?? [], filter: filter)"))
+        XCTAssertTrue(tab.contains("AmbientRailGapRow(gap: gap)"))
+        XCTAssertFalse(tab.contains("model.timelineGaps"), "those are there with Privacy Lock on as well")
+        let library = try source("Yap/Services/YapEditorialLibraryModel.swift")
+        XCTAssertTrue(library.contains("app.$timelineGaps.combineLatest(privacyLock)"))
+        XCTAssertTrue(library.contains("YapAmbientTimeline.gapsByDay($0, isPrivacyLocked: $1)"))
+        XCTAssertTrue(try source("Yap/Views/AmbientTimelineRows.swift").contains("YapTimelineGapHairlineView(gap: gap)"))
     }
 
     func testGapsSurviveCoding() throws {
