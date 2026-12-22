@@ -112,7 +112,7 @@ struct YapAmbientDeckData {
         // What this session heard: since it began. In standby, the day so far.
         let calendar = Calendar.current
         let from = since ?? calendar.startOfDay(for: now)
-        let heard = model.turns.withoutOneRoomDuplicates.filter { $0.timestamp >= from }
+        let heard = model.turns.withoutOneRoomDuplicates(from: from)
         let speakers = heard.reduce(into: [String]()) { list, turn in
             if !list.contains(turn.speaker) { list.append(turn.speaker) }
         }

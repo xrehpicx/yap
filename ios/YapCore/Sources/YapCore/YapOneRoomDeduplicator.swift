@@ -128,6 +128,15 @@ public extension Sequence where Element == YapTranscriptTurn {
             return turn
         }
     }
+
+    /// What to show of a stretch of time: every sentence with a version in it, once.
+    ///
+    /// The stretch is cut out first and the copies left out after. The other way round, a
+    /// sentence whose clearer version was written down just outside of it would be missing:
+    /// that version is not in the stretch, and the one that is was hidden behind it.
+    func withoutOneRoomDuplicates(from start: Date, through end: Date = .distantFuture) -> [YapTranscriptTurn] {
+        filter { $0.timestamp >= start && $0.timestamp <= end }.withoutOneRoomDuplicates
+    }
 }
 
 // MARK: - Deduplicator
@@ -176,13 +185,9 @@ public enum YapOneRoomDeduplicator {
         let phoneTurns = usable.filter { turns[$0].origin != .mac }
         guard !macTurns.isEmpty, !phoneTurns.isEmpty else { return result }
 
-        var readings: [Int: Reading] = [:]
-        func reading(_ index: Int) -> Reading {
-            if let known = readings[index] { return known }
-            let made = Reading(turns[index])
-            readings[index] = made
-            return made
-        }
+        var vocabulary = Vocabulary()
+        let readings = turns.map { Reading($0, vocabulary: &vocabulary) }
+        var aligner = Aligner(vocabulary)
 
         // The words of a shown turn its copies already account for. Two copies from one
         // device have to be different parts of it: somebody who said a thing twice said it
@@ -190,18 +195,23 @@ public enum YapOneRoomDeduplicator {
         var claimed: [Int: [Range<Int>]] = [:]
         for index in result.indices {
             guard let original = result[index].duplicateOfTurnID, let target = indexByID[original] else { continue }
-            claimed[target, default: []].append(alignment(of: reading(index).words, in: reading(target).words).range)
+            claimed[target, default: []].append(aligner.align(readings[index].words, in: readings[target].words).range)
         }
 
-        let macSpans = SpanIndex(macTurns.filter { result[$0].duplicateOfTurnID == nil }.map {
+        let macSpans = SpanIndex(macTurns.filter { result[$0].duplicateOfTurnID == nil && !readings[$0].isShortReply }.map {
             (index: $0, span: span(of: turns[$0], shiftedBy: -offset))
         })
+        var macWords = WordIndex(macSpans.entries.map { readings[$0.index] }, vocabulary: vocabulary)
         var pairs: [Pair] = []
-        for phone in phoneTurns where result[phone].duplicateOfTurnID == nil {
+        for phone in phoneTurns where result[phone].duplicateOfTurnID == nil && !readings[phone].isShortReply {
             let heard = span(of: turns[phone], shiftedBy: 0)
-            for (mac, span) in macSpans.candidates(near: heard, within: timeTolerance) {
+            let near = macSpans.candidates(near: heard, within: timeTolerance)
+            macWords.forEachSharing(with: readings[phone], among: near.indices) { place, shared, telling in
+                let (mac, span) = macSpans.entries[place]
                 guard max(heard.lowerBound, span.lowerBound) - min(heard.upperBound, span.upperBound) <= timeTolerance,
-                      let similarity = similarity(reading(phone), reading(mac)) else { continue }
+                      let similarity = similarity(
+                          readings[phone], readings[mac], shared: shared, telling: telling, aligner: &aligner
+                      ) else { return }
                 pairs.append(Pair(
                     phone: phone, mac: mac, similarity: similarity,
                     distance: abs(heard.lowerBound - span.lowerBound)
@@ -217,13 +227,13 @@ public enum YapOneRoomDeduplicator {
         }
 
         for pair in pairs {
-            let macIsClearer = !isClearer(reading(pair.phone), than: reading(pair.mac))
+            let macIsClearer = !isClearer(readings[pair.phone], than: readings[pair.mac])
             let shown = macIsClearer ? pair.mac : pair.phone
             let copy = macIsClearer ? pair.phone : pair.mac
             // A link always points at a turn that is shown, never at another copy.
             guard result[shown].duplicateOfTurnID == nil, result[copy].duplicateOfTurnID == nil,
                   claimed[copy] == nil, !circular.contains(copy) else { continue }
-            let part = alignment(of: reading(copy).words, in: reading(shown).words).range
+            let part = aligner.align(readings[copy].words, in: readings[shown].words).range
             guard !(claimed[shown] ?? []).contains(where: { overlaps($0, part) }) else { continue }
             claimed[shown, default: []].append(part)
             result[copy].duplicateOfTurnID = turns[shown].id
@@ -259,7 +269,7 @@ public enum YapOneRoomDeduplicator {
     struct SpanIndex {
         typealias Entry = (index: Int, span: ClosedRange<TimeInterval>)
 
-        private let entries: [Entry]
+        let entries: [Entry]
         /// The latest end among the entries up to and including each one. Unlike the ends
         /// themselves it never goes down, so it can be searched, and a long turn that is
         /// still going on is not missed.
@@ -285,7 +295,7 @@ public enum YapOneRoomDeduplicator {
         }
 
         /// The first position from which `holds` is true, when it is false before and true after.
-        private static func partition(_ count: Int, _ holds: (Int) -> Bool) -> Int {
+        static func partition(_ count: Int, _ holds: (Int) -> Bool) -> Int {
             var (low, high) = (0, count)
             while low < high {
                 let middle = (low + high) / 2
@@ -310,62 +320,146 @@ public enum YapOneRoomDeduplicator {
     }
 
     /// How much two turns say the same, from 0 to 1, or `nil` when they are not one sentence.
-    private static func similarity(_ a: Reading, _ b: Reading) -> Double? {
-        guard !a.isShortReply, !b.isShortReply else { return nil }
+    ///
+    /// - Parameters:
+    ///   - shared: how many words they have in common, a word said twice counting twice.
+    ///   - telling: how many of those are not `commonWords`.
+    private static func similarity(
+        _ a: Reading, _ b: Reading, shared: Int, telling: Int, aligner: inout Aligner
+    ) -> Double? {
         let (short, long) = a.words.count <= b.words.count ? (a, b) : (b, a)
-        let shared = sharedCount(short.words, long.words)
+        // "I think we should go home" and "I think we should do lunch" share most of their
+        // words, and none that matter.
+        func tellsEnough(_ kept: Int) -> Bool {
+            short.tellingCount == 0 || Double(kept) / Double(short.tellingCount) > 0.5
+        }
+        guard tellsEnough(telling) else { return nil }
         let jaccard = Double(shared) / Double(short.words.count + long.words.count - shared)
+        if jaccard >= overlapThreshold { return jaccard }
 
         // One device often cuts what is said into shorter turns than the other. Then the
         // short one has to be found in one place of the long one: its words scattered over
         // a long turn mean nothing.
-        let part = alignment(of: short.words, in: long.words)
-        let containment = Double(part.shared) / Double(short.words.count)
-        let isContained = containment >= overlapThreshold && part.shared > shortReplyWordLimit
-        guard jaccard >= overlapThreshold || isContained else { return nil }
-
-        // "I think we should go home" and "I think we should do lunch" share most of their
-        // words, and none that matter.
-        let telling = short.words.filter { !commonWords.contains($0) }
-        if !telling.isEmpty {
-            let kept = sharedCount(telling, jaccard >= overlapThreshold ? long.words : Array(long.words[part.range]))
-            guard Double(kept) / Double(telling.count) > 0.5 else { return nil }
+        func isContained(_ count: Int) -> Bool {
+            count > shortReplyWordLimit && Double(count) / Double(short.words.count) >= overlapThreshold
         }
-        return jaccard
+        // No place has more of them than the whole turn, and looking for it takes longer.
+        guard isContained(shared) else { return nil }
+        let part = aligner.align(short.words, in: long.words)
+        return isContained(part.shared) && tellsEnough(part.telling) ? jaccard : nil
     }
 
-    /// How many words the two have in common, a word said twice counting twice.
-    private static func sharedCount(_ a: [String], _ b: [String]) -> Int {
-        var left = Dictionary(b.map { ($0, 1) }, uniquingKeysWith: +)
-        return a.reduce(0) { count, word in
-            guard let remaining = left[word], remaining > 0 else { return count }
-            left[word] = remaining - 1
-            return count + 1
+    /// A number for every word there is, so that comparing turns compares numbers.
+    private struct Vocabulary {
+        private var numbers: [String: Int] = [:]
+        /// Whether each word is one that matters.
+        private(set) var isTelling: [Bool] = []
+
+        var count: Int { isTelling.count }
+
+        mutating func number(of word: String) -> Int {
+            if let known = numbers[word] { return known }
+            numbers[word] = count
+            isTelling.append(!commonWords.contains(word))
+            return count - 1
         }
     }
 
-    /// The stretch of `long` that has the most of `short`'s words in it, and how many. The
-    /// stretch may be a little longer than `short`, for words only one device caught.
-    private static func alignment(of short: [String], in long: [String]) -> (range: Range<Int>, shared: Int) {
-        guard !short.isEmpty, !long.isEmpty else { return (0..<0, 0) }
-        let width = short.count + max(1, short.count / 4)
-        let wanted = Dictionary(short.map { ($0, 1) }, uniquingKeysWith: +)
-        var best: (range: Range<Int>, shared: Int) = (0..<0, 0)
-        for start in 0...max(0, long.count - width) {
-            var left = wanted
-            var first: Int?
-            var last = start
+    /// Which turns each word is in. However many turns were said at one moment, this gives
+    /// what one has in common with all the others by counting, and turns with nothing in
+    /// common are never looked at.
+    private struct WordIndex {
+        /// For each word the turns it is in, in order, and how often.
+        private var places: [[(place: Int, count: Int)]]
+        private let isTelling: [Bool]
+        private var shared: [Int]
+        private var telling: [Int]
+
+        init(_ readings: [Reading], vocabulary: Vocabulary) {
+            places = Array(repeating: [], count: vocabulary.count)
+            isTelling = vocabulary.isTelling
+            shared = Array(repeating: 0, count: readings.count)
+            telling = shared
+            for (place, reading) in readings.enumerated() {
+                for (word, count) in reading.wordCounts { places[word].append((place, count)) }
+            }
+        }
+
+        /// Calls `body` for each turn in `range` that has a word in common with `reading`:
+        /// its place, how many words they share, and how many of those matter.
+        mutating func forEachSharing(
+            with reading: Reading, among range: Range<Int>, _ body: (Int, Int, Int) -> Void
+        ) {
+            guard !range.isEmpty else { return }
+            var met: [Int] = []
+            for (word, count) in reading.wordCounts {
+                let entries = places[word]
+                let matters = isTelling[word]
+                var next = SpanIndex.partition(entries.count) { entries[$0].place >= range.lowerBound }
+                while next < entries.count, entries[next].place < range.upperBound {
+                    let (place, times) = entries[next]
+                    let common = min(count, times)
+                    if shared[place] == 0 { met.append(place) }
+                    shared[place] += common
+                    if matters { telling[place] += common }
+                    next += 1
+                }
+            }
+            for place in met {
+                body(place, shared[place], telling[place])
+                shared[place] = 0
+                telling[place] = 0
+            }
+        }
+    }
+
+    /// Finds where in a long turn a short one is.
+    private struct Aligner {
+        private let isTelling: [Bool]
+        /// How many more of each word are wanted. All 0 between two calls.
+        private var wanted: [Int]
+
+        init(_ vocabulary: Vocabulary) {
+            isTelling = vocabulary.isTelling
+            wanted = Array(repeating: 0, count: vocabulary.count)
+        }
+
+        /// The first stretch of `long` that has the most of `short`'s words in it, how many,
+        /// and how many of those matter. The stretch may be a little longer than `short`, for
+        /// words only one device caught.
+        mutating func align(_ short: [Int], in long: [Int]) -> (range: Range<Int>, shared: Int, telling: Int) {
+            guard !short.isEmpty, !long.isEmpty else { return (0..<0, 0, 0) }
+            let width = min(long.count, short.count + max(1, short.count / 4))
+            for word in short { wanted[word] += 1 }
+
+            // A window of that width goes along the turn, a word in and a word out each time.
             var shared = 0
-            for position in start..<min(long.count, start + width) {
-                guard let remaining = left[long[position]], remaining > 0 else { continue }
-                left[long[position]] = remaining - 1
+            var best = (start: 0, shared: 0)
+            for end in long.indices {
+                if wanted[long[end]] > 0 { shared += 1 }
+                wanted[long[end]] -= 1
+                let start = end - width + 1
+                if start > 0 {
+                    wanted[long[start - 1]] += 1
+                    if wanted[long[start - 1]] > 0 { shared -= 1 }
+                }
+                if start >= 0, shared > best.shared { best = (start, shared) }
+            }
+            for word in long[(long.count - width)...] { wanted[word] += 1 }
+
+            var first: Int?
+            var last = 0
+            var telling = 0
+            for position in best.start..<(best.start + width) where wanted[long[position]] > 0 {
+                wanted[long[position]] -= 1
                 first = first ?? position
                 last = position
-                shared += 1
+                if isTelling[long[position]] { telling += 1 }
             }
-            if let first, shared > best.shared { best = (first..<(last + 1), shared) }
+            for word in short { wanted[word] = 0 }
+            guard let first else { return (0..<0, 0, 0) }
+            return (first..<(last + 1), best.shared, telling)
         }
-        return best
     }
 
     /// Whether two copies stand for the same part of a turn. A word or so at the seam where
@@ -390,14 +484,18 @@ public enum YapOneRoomDeduplicator {
     /// What matching needs to know about a turn, read once.
     private struct Reading {
         /// Lower case, without punctuation, accents, "um"s and stuttered words.
-        let words: [String]
+        let words: [Int]
+        /// Each of them once, with how often it is there.
+        let wordCounts: [(word: Int, count: Int)]
+        /// How many of them are not `commonWords`.
+        let tellingCount: Int
         let isShortReply: Bool
         /// 0 to 2: ends like a sentence, has capitals.
         let punctuation: Int
         /// 0 for nobody, 1 for "Speaker 2", 2 for a name.
         let attribution: Int
 
-        init(_ turn: YapTranscriptTurn) {
+        init(_ turn: YapTranscriptTurn, vocabulary: inout Vocabulary) {
             var words: [String] = []
             let folded = turn.text
                 .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
@@ -406,7 +504,10 @@ public enum YapOneRoomDeduplicator {
                 let word = String(piece)
                 if !YapOneRoomDeduplicator.fillers.contains(word), word != words.last { words.append(word) }
             }
-            self.words = words
+            let numbers = words.map { vocabulary.number(of: $0) }
+            self.words = numbers
+            wordCounts = Dictionary(numbers.map { ($0, 1) }, uniquingKeysWith: +).map { (word: $0.key, count: $0.value) }
+            tellingCount = numbers.reduce(0) { $0 + (vocabulary.isTelling[$1] ? 1 : 0) }
             isShortReply = words.count <= shortReplyWordLimit
                 || YapLocalVibesBuilder.wordCount(turn.text) <= shortReplyWordLimit
                 || words.allSatisfy(YapOneRoomDeduplicator.replyWords.contains)

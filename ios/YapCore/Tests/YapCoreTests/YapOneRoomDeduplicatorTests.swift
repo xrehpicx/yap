@@ -347,6 +347,61 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
         XCTAssertEqual(compared, 2_000, "each with the one near it, not 4,000,000 pairs")
     }
 
+    /// The linked turns, and the least processor time it took in three goes: a busy machine
+    /// makes any one of them slow.
+    private func timedLinking(_ turns: [YapTranscriptTurn]) -> (linked: [YapTranscriptTurn], seconds: Double) {
+        var linked: [YapTranscriptTurn] = []
+        let seconds = (0..<3).map { _ in
+            let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            linked = YapOneRoomDeduplicator.linking(turns)
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1e9
+        }
+        return (linked, seconds.min() ?? 0)
+    }
+
+    /// 250 turns from each device, all at one moment, so that time tells none of them apart.
+    func testManyTurnsAtOneMomentAreMatchedQuickly() {
+        let nouns = ["keyboard", "budget", "calendar", "printer", "garden", "invoice", "airport", "website", "kitchen", "contract"]
+        let verbs = ["review", "rewrite", "cancel", "schedule", "measure"]
+        let rooms: [(name: String, sentence: (Int) -> String)] = [
+            ("little in common", { "Topic\($0) needs owner\($0) and budget\($0) before review\($0)." }),
+            ("much alike", { "Please review the proposal number \($0) with everyone before lunch." }),
+            ("some words in common", {
+                "Could Maya \(verbs[$0 % 5]) the \(nouns[$0 / 5 % 10]) and then \(verbs[$0 / 50]) the \(nouns[$0 % 10]) for client\($0)?"
+            }),
+            ("long and partly the same", { index in
+                "Item\(index) " + (0..<40).map { "\(nouns[($0 + index) % 10])\($0 % 7)" }.joined(separator: " ") + " done\(index)."
+            })
+        ]
+        for room in rooms {
+            let phone = (0..<250).map { turn(room.sentence($0).lowercased(), at: 0) }
+            let mac = (0..<250).map { turn(room.sentence($0), at: 0, mac: true) }
+            var random = SplitMix(state: 3)
+            let turns = (phone + mac).shuffled(using: &random)
+
+            let (linked, seconds) = timedLinking(turns)
+            XCTAssertLessThan(seconds, 1, "\(room.name): processor time")
+
+            let links = Dictionary(uniqueKeysWithValues: linked.map { ($0.id, $0.duplicateOfTurnID) })
+            XCTAssertEqual(phone.map { links[$0.id] ?? nil }, mac.map(\.id), "\(room.name): each with its own sentence")
+            XCTAssertEqual(Set(linked.withoutOneRoomDuplicates.map(\.id)), Set(mac.map(\.id)), room.name)
+        }
+
+        // Nothing at all tells these apart, and still no two share a copy.
+        let same = (0..<500).map { turn("Please send me the quarterly report.", at: 0, mac: $0 % 2 == 0) }
+        let (linked, seconds) = timedLinking(same)
+        XCTAssertLessThan(seconds, 1)
+        XCTAssertEqual(linked.withoutOneRoomDuplicates.count, 250)
+        XCTAssertEqual(Set(linked.compactMap(\.duplicateOfTurnID)).count, 250)
+
+        // And turns that only share their small words are left alone.
+        let apart = (0..<250).flatMap { index in
+            [turn("I think that we should have the alpha\(index) for you", at: 0),
+             turn("I think that we should have the omega\(index) for you", at: 0, mac: true)]
+        }
+        XCTAssertEqual(YapOneRoomDeduplicator.linking(apart), apart)
+    }
+
     /// The search finds exactly what looking at every turn would, long turns included.
     func testTheTimeWindowMissesNothing() {
         var random = SplitMix(state: 11)
@@ -448,6 +503,53 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
             turns: linked, window: .fiveMinutes, now: Date(timeIntervalSince1970: base + 10)
         )
         XCTAssertEqual(recap.map(\.id), [mac.id])
+    }
+
+    /// The sentence was said as the window began. The Mac wrote it down a moment earlier, so
+    /// only this iPhone's version is in the window.
+    func testASentenceWhoseClearerVersionIsOutsideTheWindowIsStillShown() {
+        let now = Date(timeIntervalSince1970: base)
+        let engine = YapQuickRecapEngine()
+        for window in YapCatchUpWindow.allCases {
+            let edge = -window.seconds
+            let mac = turn("We should ship the new keyboard on Friday.", at: edge - 1, mac: true, speaker: "Maya")
+            let phone = turn("we should ship the new keyboard on friday", at: edge + 1)
+            let linked = YapOneRoomDeduplicator.linking([mac, phone])
+            XCTAssertEqual(linked.map(\.duplicateOfTurnID), [nil, mac.id])
+
+            XCTAssertEqual(engine.filterAndDeduplicate(turns: linked, window: window, now: now).map(\.id), [phone.id])
+            let summary = engine.summarize(turns: linked, window: window, now: now)
+            XCTAssertEqual(summary.turnCount, 1)
+            XCTAssertTrue(summary.bullets.contains { $0.contains("ship the new keyboard") })
+            // The deck: everything since listening began, with no end.
+            let since = now.addingTimeInterval(edge)
+            XCTAssertEqual(linked.withoutOneRoomDuplicates(from: since).map(\.id), [phone.id])
+
+            // With both of them in it, once, and the clearer one.
+            XCTAssertEqual(linked.withoutOneRoomDuplicates(from: since.addingTimeInterval(-2)).map(\.id), [mac.id])
+        }
+
+        // The other end: a Mac whose clock is ahead writes down what is still to come here.
+        let ahead = turn("Send the draft to the design team tonight.", at: 30, mac: true)
+        let heard = turn("send the draft to the design team tonight", at: -5)
+        let linked = YapOneRoomDeduplicator.linking([ahead, heard], macClockOffset: 35)
+        XCTAssertEqual(linked[1].duplicateOfTurnID, ahead.id)
+        XCTAssertEqual(engine.filterAndDeduplicate(turns: linked, window: .fiveMinutes, now: now).map(\.id), [heard.id])
+    }
+
+    /// The deck and the Catch-Up sheet are compiled where no test target reaches, so that
+    /// they ask for a stretch of time the way tested above is read from their source.
+    func testTheDeckAndTheCatchUpSheetCutOutTheTimeFirst() throws {
+        let ios = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for (file, call) in [
+            ("YapAmbientDeckView", "model.turns.withoutOneRoomDuplicates(from: from)"),
+            ("QuickCatchUpSheetView", "model.turns.withoutOneRoomDuplicates(from: from, through: summary.generatedAt)")
+        ] {
+            let code = try String(contentsOf: ios.appendingPathComponent("Yap/Views/\(file).swift"), encoding: .utf8)
+            XCTAssertTrue(code.contains(call), file)
+            XCTAssertFalse(code.contains("withoutOneRoomDuplicates.filter"), file)
+        }
     }
 
     func testTheMacsVersionIsShownWithTheMoodAndSoundsMeasuredHere() {
