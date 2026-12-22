@@ -107,6 +107,9 @@ public struct YapGetLatestMeetingSummary: YapShortcutsAction {
 public struct YapSearchAmbientTimeline: YapShortcutsAction {
     public static let returnsWords = true
     public static let maxResults = 50
+    /// What is longer is cut, here and in the other actions, as soon as it comes in: nothing
+    /// is searched, matched or sent on before that.
+    public static let queryLimit = 200
     static let excerptLimit = 240
 
     public struct Hit: Codable, Equatable, Sendable {
@@ -124,14 +127,23 @@ public struct YapSearchAmbientTimeline: YapShortcutsAction {
         }
     }
 
-    public var query: String
-    public var since: Date?
-    public var limit: Int
+    public let query: String
+    public let since: Date?
+    public let limit: Int
 
     public init(query: String, since: Date? = nil, limit: Int = 10) {
-        self.query = query
+        self.query = YapBridgeText.input(query, limit: Self.queryLimit)
         self.since = since
-        self.limit = limit
+        self.limit = min(max(1, limit), Self.maxResults)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            query: try c.decode(String.self, forKey: .query),
+            since: try c.decodeIfPresent(Date.self, forKey: .since),
+            limit: try c.decode(Int.self, forKey: .limit)
+        )
     }
 
     /// The Ambient turns that have every word of the query in them. Run it inside the gate.
@@ -147,7 +159,7 @@ public struct YapSearchAmbientTimeline: YapShortcutsAction {
         }
         .sorted { ($0.timestamp, $0.id.uuidString) > ($1.timestamp, $1.id.uuidString) }
         guard !found.isEmpty else { throw YapShortcutsRefusal.nothingFound }
-        return Response(hits: found.prefix(min(max(1, limit), Self.maxResults)).map { turn in
+        return Response(hits: found.prefix(limit).map { turn in
             Hit(
                 moment: YapShortcutsMoment(momentID: turn.id, date: turn.timestamp),
                 speaker: turn.speaker,
@@ -163,10 +175,17 @@ public struct YapSaveToAmbient: YapShortcutsAction {
     public static let returnsWords = false
     public static let textLimit = 4_000
 
-    public var text: String
+    /// More than `textLimit`, so that `validatedText` can tell that it was longer.
+    static let inputLimit = 8_000
+
+    public let text: String
 
     public init(text: String) {
-        self.text = text
+        self.text = YapBridgeText.input(text, limit: Self.inputLimit)
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(text: try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .text))
     }
 
     /// The text to keep.
@@ -225,6 +244,7 @@ public struct YapControlMacAmbient: YapShortcutsAction {
 
 public struct YapAskMemory: YapShortcutsAction {
     public static let returnsWords = true
+    public static let questionLimit = 500
 
     public struct Response: Codable, Equatable, Sendable {
         public var answer: String
@@ -237,10 +257,14 @@ public struct YapAskMemory: YapShortcutsAction {
         }
     }
 
-    public var question: String
+    public let question: String
 
     public init(question: String) {
-        self.question = question
+        self.question = YapBridgeText.input(question, limit: Self.questionLimit)
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(question: try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .question))
     }
 }
 
@@ -248,10 +272,14 @@ public struct YapDraftIssueFromVoice: YapShortcutsAction {
     public typealias Response = YapVoiceIssueDraft
     public static let returnsWords = true
 
-    public var note: String
+    public let note: String
 
     public init(note: String) {
-        self.note = note
+        self.note = YapBridgeText.input(note, limit: YapVoiceIssueDrafter.noteLimit)
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(note: try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .note))
     }
 
     public func run() throws -> YapVoiceIssueDraft {
@@ -509,6 +537,7 @@ public struct YapVoiceIssueDraft: Codable, Equatable, Sendable {
 /// then rotate" as an issue. Rules, not a model: every word in it was said.
 public enum YapVoiceIssueDrafter {
     public static let titleLimit = 80
+    public static let noteLimit = 8_000
     static let summaryLimit = 4_000
     static let stepLimit = 20
 
@@ -551,7 +580,7 @@ public enum YapVoiceIssueDrafter {
     /// `nil` when nothing is left once "file a bug" is taken off. Behind the gate, as
     /// `YapDraftIssueFromVoice`: this does not ask about Privacy Lock itself.
     public static func draft(from spoken: String) -> YapVoiceIssueDraft? {
-        let input = String(spoken.prefix(20_000)).replacingOccurrences(of: "’", with: "'")
+        let input = YapBridgeText.input(spoken, limit: noteLimit).replacingOccurrences(of: "’", with: "'")
         // Line by line, so that steps typed one under the other stay apart.
         var text = input.split(whereSeparator: \.isNewline).map { YapBridgeText.flat(String($0)) }
             .filter { !$0.isEmpty }.joined(separator: "\n")

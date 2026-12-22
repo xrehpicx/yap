@@ -216,8 +216,9 @@ public struct YapNowPlayingDictationCoordinator: Equatable, Sendable {
 
     /// - Parameter playing: what is playing right now; `nil` when nothing is.
     public mutating func dictationBegan(playing: YapNowPlayingMediaKind?, at now: Date) -> Command {
-        // A second dictation before the first has ended changes nothing.
-        guard let playing, policy.shouldPauseForDictation(playing) else { return .none }
+        // A second dictation before the first has ended changes nothing: playback is paused
+        // already, and has been since the first.
+        guard pausedAt == nil, let playing, policy.shouldPauseForDictation(playing) else { return .none }
         pausedAt = now
         return .pause
     }

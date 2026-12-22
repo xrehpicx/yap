@@ -9,7 +9,8 @@ import Foundation
 public struct YapReminderDraft: Equatable, Identifiable, Sendable {
     /// The moment it was said in.
     public let momentID: UUID
-    /// What there is to do, as an instruction: "Call dentist".
+    /// What there is to do, as an instruction: "Call dentist". One line, and never longer than
+    /// `YapReminderBridgePlanner.titleLimit`.
     public let title: String
     /// `nil` when no day or time was said. Midnight at the start of the day when a day was
     /// said and no time: see `hasDueTime`.
@@ -19,7 +20,7 @@ public struct YapReminderDraft: Equatable, Identifiable, Sendable {
 
     public init(momentID: UUID, title: String, dueDate: Date? = nil, hasDueTime: Bool = false) {
         self.momentID = momentID
-        self.title = title
+        self.title = YapBridgeText.line(title, limit: YapReminderBridgePlanner.titleLimit) ?? ""
         self.dueDate = dueDate
         self.hasDueTime = dueDate != nil && hasDueTime
     }
@@ -48,11 +49,29 @@ public struct YapReminderDraft: Equatable, Identifiable, Sendable {
 // MARK: - What Went to Reminders Already
 
 /// The open loops that are in Reminders, so none is put there twice. Ids only: no titles.
-public struct YapReminderExportLedger: Codable, Equatable, Sendable {
+///
+/// A damaged one never makes a second reminder. What can be read of it counts, and as long as
+/// there is something that cannot, nothing new is claimed.
+public struct YapReminderExportLedger: YapAppBridgeList {
+    /// One of the two ids may have been lost to damage, never both.
     public struct Entry: Codable, Equatable, Sendable {
-        public var momentID: UUID
+        public var momentID: UUID?
         /// `YapReminderDraft.id`.
-        public var loopID: UUID
+        public var loopID: UUID?
+
+        init(momentID: UUID, loopID: UUID) {
+            self.momentID = momentID
+            self.loopID = loopID
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            momentID = try? c.decode(UUID.self, forKey: .momentID)
+            loopID = try? c.decode(UUID.self, forKey: .loopID)
+            guard momentID != nil || loopID != nil else {
+                throw DecodingError.dataCorruptedError(forKey: .loopID, in: c, debugDescription: "An entry without an id")
+            }
+        }
     }
 
     /// Past this many the oldest are forgotten.
@@ -60,26 +79,63 @@ public struct YapReminderExportLedger: Codable, Equatable, Sendable {
 
     /// Oldest first.
     public private(set) var entries: [Entry]
+    /// Something was in Reminders of which it is no longer known what.
+    public private(set) var hasUnreadableEntries = false
 
     public init() {
         entries = []
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case entries, hasUnreadableEntries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let read = try YapBoundedList.read(Entry.self, from: c.superDecoder(forKey: .entries), limit: Self.limit)
+        entries = read.elements
+        let wasKnown = c.contains(.hasUnreadableEntries) && (try? c.decode(Bool.self, forKey: .hasUnreadableEntries)) != false
+        hasUnreadableEntries = read.unreadable > 0 || wasKnown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(entries, forKey: .entries)
+        if hasUnreadableEntries { try c.encode(true, forKey: .hasUnreadableEntries) }
+    }
+
+    public var count: Int { entries.count }
+
+    mutating func forgetOldest(_ count: Int) {
+        entries.removeFirst(min(count, entries.count))
+    }
+
+    /// The same without the memory of what was lost.
+    func recovered() -> YapReminderExportLedger {
+        var ledger = self
+        ledger.hasUnreadableEntries = false
+        return ledger
+    }
+
     /// The moments something was exported from. A moment can hold several open loops:
     /// `contains` is what says whether one of them is in Reminders.
     public var exportedMomentIDs: Set<UUID> {
-        Set(entries.map(\.momentID))
+        Set(entries.compactMap(\.momentID))
     }
 
     public func contains(_ draft: YapReminderDraft) -> Bool {
         let id = draft.id
-        return entries.contains { $0.loopID == id }
+        return entries.contains { entry in
+            // Of an entry that lost its open loop, any of that moment could be the one.
+            entry.loopID.map { $0 == id } ?? (entry.momentID == draft.momentID)
+        }
     }
 
-    /// Writes `draft` down. `false` when it was there already: it is not to be created.
+    /// Writes `draft` down. `false` when it was there already, or could have been: it is not
+    /// to be created.
     @discardableResult
     public mutating func claim(_ draft: YapReminderDraft) -> Bool {
-        guard !contains(draft) else { return false }
+        guard !hasUnreadableEntries, !contains(draft) else { return false }
         entries.append(Entry(momentID: draft.momentID, loopID: draft.id))
         if entries.count > Self.limit {
             entries.removeFirst(entries.count - Self.limit)
@@ -99,23 +155,35 @@ public final class YapReminderExportStore: Sendable {
     private let file: YapAppBridgeFile<YapReminderExportLedger>
 
     public init(directory: URL) {
-        file = YapAppBridgeFile(url: directory.appendingPathComponent("reminder-exports.json"))
+        file = YapAppBridgeFile(url: directory.appendingPathComponent("reminder-exports.json"), onDamage: .refuse)
     }
 
+    /// Throws `.needsRecovery` when none of it can be read.
     public func ledger() throws -> YapReminderExportLedger {
         try file.load() ?? YapReminderExportLedger()
     }
 
     /// Call before creating the reminder, and create it only on `true`. Written down first,
     /// so two taps, or Yap closing in between, do not make two. Throws when it could not be
-    /// written down: creating it then could make a second one later.
+    /// written down: creating it then could make a second one later. `.needsRecovery` when the
+    /// ledger is damaged and `draft` may have been in the part that was lost.
     public func claim(_ draft: YapReminderDraft) throws -> Bool {
-        try file.update(default: YapReminderExportLedger()) { $0.claim(draft) }
+        try file.update(default: YapReminderExportLedger()) { ledger in
+            if ledger.hasUnreadableEntries, !ledger.contains(draft) { throw YapAppBridgeStoreError.needsRecovery }
+            return ledger.claim(draft)
+        }
     }
 
     /// Creating the reminder failed.
     public func release(_ draft: YapReminderDraft) throws {
         try file.update(default: YapReminderExportLedger()) { $0.release(draft) }
+    }
+
+    /// Goes on after `.needsRecovery`, with every entry that can be read. Only when the user
+    /// asked for it: what was lost may be put in Reminders a second time. The damaged file is
+    /// kept next to the new one.
+    public func recover() throws {
+        try file.recover { $0.recovered() }
     }
 }
 
@@ -123,6 +191,8 @@ public final class YapReminderExportStore: Sendable {
 
 public enum YapReminderBridgePlanner {
     public static let titleLimit = 120
+    /// The most of what was said that is looked at.
+    static let openLoopLimit = 4_000
 
     /// The reminder for one open loop. `nil` under Privacy Lock, and when nothing is left to
     /// do once the "remind me" and the time are taken out.
@@ -137,7 +207,7 @@ public enum YapReminderBridgePlanner {
         calendar: Calendar = .current
     ) -> YapReminderDraft? {
         guard !isPrivacyLocked else { return nil }
-        let said = YapBridgeText.flat(openLoop).replacingOccurrences(of: "’", with: "'")
+        let said = YapBridgeText.flat(YapBridgeText.input(openLoop, limit: openLoopLimit)).replacingOccurrences(of: "’", with: "'")
         // Of several sentences, the one with something to do in it. The rest is conversation.
         let sentences = YapBridgeText.sentences(said)
         let text = sentences.count > 1
@@ -272,7 +342,6 @@ enum YapSpokenDateReader {
         case exact(hour: Int, minute: Int)
         /// "at 2": morning or afternoon is still to be decided.
         case bare(hour: Int, minute: Int)
-        /// The end of the day it is said of.
         case midnight
         case endOfBusiness
     }
@@ -536,7 +605,12 @@ enum YapSpokenDateReader {
         case .endOfBusiness:
             return assumed(17, on: day ?? today)
         case .midnight:
-            return (at(24, 0, on: day ?? today), true)
+            // "Tomorrow at midnight" is when tomorrow begins. Today has begun, and "tonight" or
+            // "Friday night" go on until midnight, so theirs is the one at the end.
+            guard let day, day > today, part != .evening, part != .night else {
+                return (at(24, 0, on: day ?? today), true)
+            }
+            return (at(0, 0, on: day), true)
         case .exact(let hour, let minute):
             // "Tonight at 1am" is after midnight.
             let isLate = part == .night && hour < 5

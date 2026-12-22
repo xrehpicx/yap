@@ -9,7 +9,7 @@ import Foundation
 public struct YapReadingHighlightClip: Codable, Equatable, Identifiable, Sendable {
     public enum Invalid: Error, Equatable, Sendable {
         case emptyQuote
-        /// Not a web page: a file, a script, an address without a host.
+        /// Not a web page: a file, a script, an address without a host, or one of absurd length.
         case unsupportedURL
     }
 
@@ -62,7 +62,7 @@ public struct YapReadingHighlightClip: Codable, Equatable, Identifiable, Sendabl
         self.articleTitle = YapBridgeText.line(articleTitle, limit: 200)
         self.author = YapBridgeText.line(author, limit: 100)
         self.clippedAt = clippedAt
-        self.heardTerms = Array(heardTerms.prefix(Self.heardLimit))
+        self.heardTerms = heardTerms.prefix(Self.heardLimit).compactMap { YapBridgeText.line($0, limit: 80) }
     }
 
     /// Read from disk as carefully as from the share sheet.
@@ -99,7 +99,8 @@ public struct YapReadingHighlightClip: Codable, Equatable, Identifiable, Sendabl
 
     /// The page, without a name and password or the passage itself ("#:~:text=…") in it.
     private static func webPage(_ url: URL) throws -> URL {
-        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+        guard url.absoluteString.utf8.count <= YapBridgeText.linkLimit,
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
               ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
               !(parts.host ?? "").isEmpty else { throw Invalid.unsupportedURL }
         parts.user = nil
@@ -114,10 +115,8 @@ public struct YapReadingHighlightClip: Codable, Equatable, Identifiable, Sendabl
 
     /// Paragraphs stay, the space around them goes.
     private static func cleanedQuote(_ text: String) -> (text: String, isShortened: Bool) {
-        // One character can be made of any number of parts, so those are counted first.
-        let scalarLimit = quoteLimit * 8
-        let isHuge = text.unicodeScalars.dropFirst(scalarLimit).first != nil
-        let bounded = isHuge ? String(String.UnicodeScalarView(text.unicodeScalars.prefix(scalarLimit))) : text
+        let bounded = YapBridgeText.bounded(text, limit: quoteLimit)
+        let isHuge = bounded.utf8.count < text.utf8.count
         let quote = bounded.split(whereSeparator: \.isNewline).map { YapBridgeText.flat(String($0)) }
             .filter { !$0.isEmpty }.joined(separator: "\n")
         return (YapBridgeText.capped(quote, at: quoteLimit), isHuge || quote.count > quoteLimit)
@@ -177,21 +176,29 @@ enum YapHeardTerms {
 
 /// The clips on disk, in a file of their own.
 public final class YapReadingHighlightStore: Sendable {
-    /// Past this many the ones clipped longest ago go.
+    /// Past this many, or past `YapAppBridgeStorage.maxBytes`, the ones clipped longest ago go.
     public static let limit = 2_000
 
-    private struct Clips: Codable, Equatable {
+    private struct Clips: YapAppBridgeList {
         /// Oldest first.
         var list: [YapReadingHighlightClip] = []
 
         init() {}
 
         init(from decoder: Decoder) throws {
-            list = try YapLossyList<YapReadingHighlightClip>(from: decoder).elements
+            list = try YapBoundedList.read(
+                YapReadingHighlightClip.self, from: decoder, limit: YapReadingHighlightStore.limit
+            ).elements
         }
 
         func encode(to encoder: Encoder) throws {
-            try YapLossyList(list).encode(to: encoder)
+            try list.encode(to: encoder)
+        }
+
+        var count: Int { list.count }
+
+        mutating func forgetOldest(_ count: Int) {
+            list.removeFirst(min(count, list.count))
         }
     }
 

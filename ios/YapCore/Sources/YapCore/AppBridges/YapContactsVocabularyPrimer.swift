@@ -100,8 +100,10 @@ public enum YapContactsVocabularyPrimer {
         }
 
         for record in try records().prefix(maxRecords) {
-            let given = nameWords(record.givenName)
-            let family = nameWords(record.familyName)
+            // An address can be split over the two: "123" and "Market Street".
+            let isAddress = isAddress(record.givenName + " " + record.familyName)
+            let given = isAddress ? [] : nameWords(record.givenName)
+            let family = isAddress ? [] : nameWords(record.familyName)
             for word in given + family { file(word, in: &names) }
 
             for (spoken, spelled) in [
@@ -171,14 +173,45 @@ public enum YapContactsVocabularyPrimer {
     /// Words without the marks and emoji around them. An address of any kind is no name, and
     /// neither is anything in the field it is in.
     private static func cleanWords(_ field: String) -> [String] {
+        guard field.utf8.count <= maxFieldBytes else { return [] }
         let text = field.precomposedStringWithCanonicalMapping
-        guard !text.contains("@"), !text.contains("://"), !text.lowercased().contains("www.") else { return [] }
+        guard !text.contains("@"), !text.contains("://"), !text.lowercased().contains("www."),
+              !isAddress(text) else { return [] }
         return text.replacingOccurrences(of: "’", with: "'")
             .split { character in
                 !(character.isLetter || character.isNumber || character == "'" || character == "-" || character == "&")
             }
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'-")) }
             .filter { !$0.isEmpty }
+    }
+
+    /// Longer than any name, and not looked into.
+    private static let maxFieldBytes = 1_024
+
+    private static let addresses = [
+        // "123 Market Street", "221B Baker St.", "350 5th Ave", "1515 Broadway": a number, a word
+        // or a few, and what kind of road it is. "24 Hour Fitness" and "2 Way Radio" are not.
+        #"(?:^|[\s,;(])\d+[a-z]?(?:[-/]\d+[a-z]?)?,?\s+(?:broadway|(?:[\p{L}\p{N}.'’-]+\s+){1,5}(?:street|str|st|avenue|ave|av|boulevard|blvd|road|rd|drive|dr|lane|ln|court|ct|way|place|pl|parkway|pkwy|highway|hwy|freeway|fwy|expressway|expy|terrace|ter|circle|cir|square|sq|plaza|plz|trail|trl|alley|loop|crescent|close|row))\b"#,
+        // "100 Avenue B", "42nd Street", "Highway 1", "Baker Street 221B".
+        #"\d\s+(?:avenue|ave)\s+[a-z]\b"#,
+        #"^\W*\d+(?:st|nd|rd|th)\s+(?:street|st|avenue|ave)\W*$"#,
+        #"\b(?:highway|hwy|route|rte|street|avenue|boulevard|road|lane|\p{L}*stra(?:ß|ss)e)\.?\s+\d+[a-z]?\b"#,
+        // "Suite 500", "Apt 4B", "450 Mission #4", "P.O. Box 9".
+        #"\b(?:suite|ste|apt|apartment|unit|floor|room|rm)\b\.?\s*#?\s*\d+[a-z]?\b"#,
+        #"\d.*#\s*\d"#,
+        #"\bp\.?\s*o\.?\s*box\b"#,
+        // Postal codes: 94103 and 94103-1234, SW1A 1AA, K1A 0B1.
+        #"\b\d{5}(?:-\d{4})?\b"#,
+        #"\b[a-z]{1,2}\d[a-z\d]?\s+\d[a-z]{2}\b"#,
+        #"\b[a-z]\d[a-z][ -]?\d[a-z]\d\b"#,
+    ].map(YapBridgePattern.init)
+
+    /// A street or postal address, or a part of one. Its words are no names, and "Street" would
+    /// be expected everywhere.
+    private static func isAddress(_ text: String) -> Bool {
+        // There is no address without a number, and hardly a name with one.
+        guard text.utf8.count <= 2 * maxFieldBytes + 1, text.contains(where: \.isNumber) else { return false }
+        return addresses.contains { $0.matches(text) }
     }
 
     /// "SMITH" and "smith" are Smith. "McDonald" and "JP" stay as they are.

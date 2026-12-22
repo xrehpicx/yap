@@ -171,6 +171,7 @@ public enum YapMapsLinkParser {
 
     private static func isWeb(_ url: URL) -> Bool {
         ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+            && url.absoluteString.utf8.count <= YapBridgeText.linkLimit
     }
 
     private struct Query {
@@ -234,7 +235,7 @@ public enum YapMapsLinkParser {
 // MARK: - The Shelf
 
 /// The saved places, each once.
-public struct YapSavedPlacesIndex: Codable, Equatable, Sendable {
+public struct YapSavedPlacesIndex: YapAppBridgeList {
     /// Past this many the ones saved longest ago go.
     public static let limit = 1_000
     /// Two places of the same name this close are one: a link's pin and a map's middle are
@@ -253,15 +254,19 @@ public struct YapSavedPlacesIndex: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         // Each was looked for among the others when it was saved: not again on every read.
-        let saved = try YapLossyList<YapSavedPlace>(from: decoder).elements
-        entries = Array(saved.sorted(by: Self.isEarlier).suffix(Self.limit))
+        let saved = try YapBoundedList.read(YapSavedPlace.self, from: decoder, limit: Self.limit).elements
+        entries = saved.sorted(by: Self.isEarlier)
     }
 
     public func encode(to encoder: Encoder) throws {
-        try YapLossyList(entries).encode(to: encoder)
+        try entries.encode(to: encoder)
     }
 
     public var count: Int { entries.count }
+
+    mutating func forgetOldest(_ count: Int) {
+        entries.removeFirst(min(count, entries.count))
+    }
 
     /// Newest first. None under Privacy Lock.
     public func places(isPrivacyLocked: Bool) -> [YapSavedPlace] {

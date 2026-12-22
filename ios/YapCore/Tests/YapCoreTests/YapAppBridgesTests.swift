@@ -122,6 +122,12 @@ final class YapAppBridgesTests: XCTestCase {
             ("call at 14:30", date(2026, 12, 16, 14, 30), true),
             ("call tomorrow 08:15", date(2026, 12, 17, 8, 15), true),
             ("call at midnight", date(2026, 12, 17), true),
+            ("call tomorrow at midnight", date(2026, 12, 17), true),
+            ("call at midnight tomorrow", date(2026, 12, 17), true),
+            ("call Monday at midnight", date(2026, 12, 21), true),
+            ("call today at midnight", date(2026, 12, 17), true),
+            ("call tonight at midnight", date(2026, 12, 17), true),
+            ("call Friday night at midnight", date(2026, 12, 19), true),
             ("call at 5 tomorrow", date(2026, 12, 17, 17), true),
             ("call in the morning", date(2026, 12, 17, 9), true),
             ("call in 20 minutes", wednesday.addingTimeInterval(1_200), true),
@@ -172,7 +178,8 @@ final class YapAppBridgesTests: XCTestCase {
     func testWhatOnlySoundsLikeADateStaysInTheTitle() {
         for said in [
             "Review Monday's slides", "Take vitamins every Monday", "Prepare the 2pm meeting", "Look at 2 apartments",
-            "Reply to the Tuesday thread", "Meet Sam at 2 Main Street", "Ask if I may 3 times", "Fix the 3:45 ratio", "Find out what broke since Friday", "Read tomorrow's agenda",
+            "Reply to the Tuesday thread", "Meet Sam at 2 Main Street", "Ask if I may 3 times",
+            "Fix the 3:45 ratio", "Find out what broke since Friday", "Read tomorrow's agenda",
         ] {
             XCTAssertEqual(draft(said)?.title, said)
             XCTAssertNil(draft(said)?.dueDate, said)
@@ -285,6 +292,35 @@ final class YapAppBridgesTests: XCTestCase {
             YapContactNameRecord(givenName: "maya", organizationName: "24/7"),
         ])
         XCTAssertEqual(found.terms, ["Maya", "O'Neil-Smith", "Maya O'Neil-Smith"])
+    }
+
+    func testAddressesAreNotNames() {
+        for address in [
+            "123 Market Street", "450 Mission Ave Apt 4B", "221B Baker St.", "350 5th Ave", "1515 Broadway", "12-14 King's Rd",
+            "1 Dr. Carlton B. Goodlett Pl", "9 N. Main Blvd, Suite 500", "77 Sunset Pkwy", "8 Elm Ln", "5 Oak Ct", "6 Bay Way",
+            "10 Pine Drive", "PO Box 9", "P.O. Box 12, Reno", "Suite 500", "Unit 12", "450 Mission #4", "Highway 1", "Hauptstraße 5",
+            "100 Avenue B", "42nd Street", "San Francisco, CA 94103", "Reno 89501-1234", "London SW1A 1AA", "Ottawa K1A 0B1",
+            "Home, 123 Market Street", "123 Market Street\nSan Francisco",
+        ] {
+            for record in [
+                YapContactNameRecord(givenName: address), YapContactNameRecord(familyName: address),
+                YapContactNameRecord(nickname: address), YapContactNameRecord(organizationName: address),
+                YapContactNameRecord(phoneticGivenName: address),
+            ] {
+                XCTAssertEqual(vocabulary([record]).terms, [], address)
+            }
+        }
+        // Split into a first and a last name, as Contacts does with what is typed in one line.
+        XCTAssertEqual(vocabulary([YapContactNameRecord(givenName: "123", familyName: "Market Street")]).terms, [])
+        XCTAssertEqual(vocabulary([YapContactNameRecord(givenName: "123 Market", familyName: "Street")]).terms, [])
+        // The name next to an address is still one, and so is one that only looks like it.
+        let kept = vocabulary([
+            YapContactNameRecord(givenName: "Siobhan", organizationName: "123 Market Street"),
+            YapContactNameRecord(givenName: "Maya #2"), YapContactNameRecord(givenName: "Della", familyName: "Street"),
+            YapContactNameRecord(organizationName: "24 Hour Fitness"), YapContactNameRecord(organizationName: "Studio 54"),
+        ])
+        XCTAssertEqual(kept.terms, ["Siobhan", "Maya", "Della", "Della Street", "24 Hour Fitness", "Studio 54", "Street"])
+        XCTAssertEqual(vocabulary([YapContactNameRecord(givenName: String(repeating: "Maya ", count: 100_000))]).terms, [])
     }
 
     func testAccentsAndScriptsAreKept() {
@@ -428,6 +464,17 @@ final class YapAppBridgesTests: XCTestCase {
         XCTAssertEqual(playback.dictationEnded(isPlaying: false, at: wednesday), .none)
     }
 
+    func testASecondDictationDoesNotPauseAgain() {
+        var playback = YapNowPlayingDictationCoordinator()
+        XCTAssertEqual(playback.dictationBegan(playing: .podcast, at: wednesday), .pause)
+        let later = wednesday.addingTimeInterval(400)
+        XCTAssertEqual(playback.dictationBegan(playing: .podcast, at: later), .none)
+        XCTAssertEqual(playback.pausedAt, wednesday)
+        // Counted from the first: ten minutes have gone by.
+        XCTAssertEqual(playback.dictationEnded(isPlaying: false, at: wednesday.addingTimeInterval(700)), .none)
+        XCTAssertEqual(playback.dictationBegan(playing: .podcast, at: later), .pause)
+    }
+
     // MARK: - Shortcuts
 
     private func assertRefusedWhenLocked<Action: YapShortcutsAction>(
@@ -519,6 +566,55 @@ final class YapAppBridgesTests: XCTestCase {
         }
         XCTAssertThrowsError(try YapSearchAmbientTimeline(query: "zebra").run(on: turns)) {
             XCTAssertEqual($0 as? YapShortcutsRefusal, .nothingFound)
+        }
+    }
+
+    func testWhatComesInIsCutAtOnce() throws {
+        let huge = "merger " + String(repeating: "plan ", count: 1_000_000)
+        // One letter with a million accents.
+        let stacked = "e" + String(repeating: "\u{301}", count: 1_000_000)
+
+        func json<Action: Encodable>(_ action: Action, _ key: String, _ text: String) throws -> Data {
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(action)) as? [String: Any])
+            fields[key] = text
+            return try JSONSerialization.data(withJSONObject: fields)
+        }
+        for text in [huge, stacked] {
+            func check(_ kept: [String], _ limit: Int, line: UInt = #line) {
+                for kept in kept {
+                    XCTAssertLessThanOrEqual(kept.count, limit, line: line)
+                    XCTAssertLessThanOrEqual(kept.utf8.count, limit * 32, line: line)
+                    XCTAssertFalse(kept.isEmpty, line: line)
+                }
+            }
+            // Made here, and read from what Shortcuts kept.
+            let search = YapSearchAmbientTimeline(query: text, limit: 9_999)
+            let readSearch = try JSONDecoder().decode(YapSearchAmbientTimeline.self, from: json(search, "query", text))
+            check([search.query, readSearch.query], YapSearchAmbientTimeline.queryLimit)
+            XCTAssertEqual(search.limit, YapSearchAmbientTimeline.maxResults)
+            let ask = YapAskMemory(question: text)
+            let readAsk = try JSONDecoder().decode(YapAskMemory.self, from: json(ask, "question", text))
+            check([ask.question, readAsk.question], YapAskMemory.questionLimit)
+            let issue = YapDraftIssueFromVoice(note: text)
+            let readIssue = try JSONDecoder().decode(YapDraftIssueFromVoice.self, from: json(issue, "note", text))
+            check([issue.note, readIssue.note], YapVoiceIssueDrafter.noteLimit)
+            let save = YapSaveToAmbient(text: text)
+            let readSave = try JSONDecoder().decode(YapSaveToAmbient.self, from: json(save, "text", text))
+            check([save.text, readSave.text], YapSaveToAmbient.inputLimit)
+            check([try save.validatedText()], YapSaveToAmbient.textLimit)
+
+            check([YapReminderDraft(momentID: momentID, title: text).title], YapReminderBridgePlanner.titleLimit)
+            check([try XCTUnwrap(draft("I need to call " + text)).title], YapReminderBridgePlanner.titleLimit)
+        }
+        XCTAssertEqual(YapReminderDraft(momentID: momentID, title: " Call\nMom ").title, "Call Mom")
+        XCTAssertEqual(try YapSearchAmbientTimeline(query: "cafe " + String(repeating: " ", count: 100_000)).run(on: [
+            turn("Meet at the cafe"),
+        ]).hits.count, 1)
+
+        let long = "https://maps.apple.com/?q=" + String(repeating: "a", count: 100_000)
+        XCTAssertNil(place(long))
+        XCTAssertThrowsError(try clip("Hi", long)) {
+            XCTAssertEqual($0 as? YapReadingHighlightClip.Invalid, .unsupportedURL)
         }
     }
 
@@ -933,6 +1029,298 @@ final class YapAppBridgesTests: XCTestCase {
         )
         XCTAssertEqual(locked.map(\.key), ["2026-12-16"])
         XCTAssertEqual(locked[0].rows, days[0].items.map(YapAmbientBridgeRow.ambient))
+    }
+
+    // MARK: - The Files
+
+    private var ledgerFile: URL { folder.appendingPathComponent("reminder-exports.json") }
+
+    private func task(_ name: String) -> YapReminderDraft {
+        YapReminderDraft(momentID: YapSyncID.uuid(from: name), title: name)
+    }
+
+    func testFilesAreClosedWhileTheIPhoneIsLocked() throws {
+        XCTAssertTrue(YapAppBridgeStorage.writing.contains(.completeFileProtectionUnlessOpen))
+        // The classes share bits, so "contains" alone would not tell two of them apart.
+        XCTAssertEqual(YapAppBridgeStorage.writing, [.atomic, .completeFileProtectionUnlessOpen])
+        _ = try YapReminderExportStore(directory: folder).claim(task("One"))
+        let found = try FileManager.default.attributesOfItem(atPath: ledgerFile.path)[.protectionKey] as? FileProtectionType
+        try XCTSkipIf(found == nil, "This disk has no protection classes")
+        XCTAssertEqual(found, .completeUnlessOpen)
+    }
+
+    func testStoresOnOneFileDoNotWriteOverEachOther() throws {
+        let folder = folder!, moment = momentID
+        let failures = NSLock()
+        var failed = 0
+        DispatchQueue.concurrentPerform(iterations: 60) { index in
+            do {
+                // A store of its own each time, as the app and an intent have.
+                let draft = YapReminderDraft(momentID: moment, title: "Task \(index / 2)")
+                _ = try YapReminderExportStore(directory: folder).claim(draft)
+                let quote = try YapReadingHighlightClip(quoteText: "Quote \(index)", clippedAt: Date(), isPrivacyLocked: false)
+                try YapReadingHighlightStore(directory: folder).save(quote)
+            } catch {
+                failures.lock()
+                failed += 1
+                failures.unlock()
+            }
+        }
+        XCTAssertEqual(failed, 0)
+        XCTAssertEqual(try YapReminderExportStore(directory: folder).ledger().entries.count, 30)
+        XCTAssertEqual(try YapReadingHighlightStore(directory: folder).clips(isPrivacyLocked: false).count, 60)
+    }
+
+    #if os(macOS)
+    /// Runs this very test in processes of its own, which all claim at the same time.
+    func testProcessesDoNotWriteOverEachOther() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let each = 40
+        if let shared = environment["YAP_BRIDGE_FOLDER"], let name = environment["YAP_BRIDGE_CHILD"] {
+            let shared = URL(fileURLWithPath: shared)
+            try Data().write(to: shared.appendingPathComponent("ready-" + name))
+            let deadline = Date().addingTimeInterval(120)
+            while !FileManager.default.fileExists(atPath: shared.appendingPathComponent("go").path) {
+                guard Date() < deadline else { return XCTFail("Never told to begin") }
+                usleep(500)
+            }
+            let store = YapReminderExportStore(directory: shared)
+            var won = 0
+            for index in 0..<each {
+                XCTAssertTrue(try store.claim(task("\(name) \(index)")))
+                // Every process wants this one as well.
+                if try store.claim(task("Shared \(index)")) { won += 1 }
+            }
+            try Data("\(won)".utf8).write(to: shared.appendingPathComponent("won-" + name))
+            return
+        }
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let names = ["A", "B", "C"]
+        let children = try names.map { name in
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = [
+                "-XCTest", "YapCoreTests.YapAppBridgesTests/testProcessesDoNotWriteOverEachOther",
+                Bundle(for: Self.self).bundlePath,
+            ]
+            child.environment = environment.merging(["YAP_BRIDGE_FOLDER": folder.path, "YAP_BRIDGE_CHILD": name]) { $1 }
+            child.standardOutput = FileHandle.nullDevice
+            child.standardError = FileHandle.nullDevice
+            try child.run()
+            return child
+        }
+        defer { for child in children where child.isRunning { child.terminate() } }
+        let deadline = Date().addingTimeInterval(120)
+        while !names.allSatisfy({ FileManager.default.fileExists(atPath: folder.appendingPathComponent("ready-" + $0).path) }) {
+            guard Date() < deadline, children.allSatisfy(\.isRunning) else { return XCTFail("The other processes did not start") }
+            usleep(5_000)
+        }
+        try Data().write(to: folder.appendingPathComponent("go"))
+        for child in children {
+            child.waitUntilExit()
+            XCTAssertEqual(child.terminationStatus, 0)
+        }
+        let ledger = try YapReminderExportStore(directory: folder).ledger()
+        XCTAssertEqual(ledger.entries.count, (names.count + 1) * each)
+        let won = try names.map { name in
+            Int(try String(contentsOf: folder.appendingPathComponent("won-" + name), encoding: .utf8)) ?? 0
+        }
+        XCTAssertEqual(won.reduce(0, +), each, "Each shared reminder is made by one process")
+    }
+    #endif
+
+    func testAStoreWaitsForTheLockOfAnother() throws {
+        let store = YapReminderExportStore(directory: folder)
+        XCTAssertTrue(try store.claim(task("One")))
+        // Opened anew, so it is as foreign to the store as another process's.
+        let lock = open(ledgerFile.path + ".lock", O_RDWR)
+        XCTAssertGreaterThanOrEqual(lock, 0)
+        defer { close(lock) }
+        XCTAssertEqual(flock(lock, LOCK_EX), 0)
+        let done = expectation(description: "claimed"), early = expectation(description: "claimed under the lock")
+        early.isInverted = true
+        let two = task("Two")
+        DispatchQueue.global().async {
+            XCTAssertEqual(try? store.claim(two), true)
+            early.fulfill()
+            done.fulfill()
+        }
+        wait(for: [early], timeout: 0.3)
+        XCTAssertEqual(flock(lock, LOCK_UN), 0)
+        wait(for: [done], timeout: 60)
+    }
+
+    func testLinksAreNotFollowed() throws {
+        let files = FileManager.default
+        let real = folder.appendingPathComponent("real"), linked = folder.appendingPathComponent("linked")
+        try files.createDirectory(at: real, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: linked, withDestinationURL: real)
+        let victim = folder.appendingPathComponent("victim")
+        try Data("[]".utf8).write(to: victim)
+
+        func assertRefused(_ directory: URL, line: UInt = #line) {
+            let store = YapSavedPlacesStore(directory: directory)
+            for attempt in [
+                { _ = try store.save(self.saved("Tartine")) }, { _ = try store.places(isPrivacyLocked: false) },
+            ] {
+                XCTAssertThrowsError(try attempt(), line: line) {
+                    XCTAssertEqual($0 as? YapAppBridgeStoreError, .notAPlainFile, line: line)
+                }
+            }
+        }
+        assertRefused(linked)
+        XCTAssertThrowsError(try YapSavedPlacesStore(directory: linked).removeAll())
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: real.path), [])
+
+        for name in ["saved-places.json.lock", "saved-places.json"] {
+            let link = real.appendingPathComponent(name)
+            try? files.removeItem(at: link)
+            try files.createSymbolicLink(at: link, withDestinationURL: victim)
+            assertRefused(real)
+            try files.removeItem(at: link)
+        }
+        XCTAssertEqual(try Data(contentsOf: victim), Data("[]".utf8))
+    }
+
+    func testADamagedLedgerNeverExportsTwice() throws {
+        let store = YapReminderExportStore(directory: folder)
+        let one = task("One"), two = task("Two"), three = task("Three")
+        XCTAssertTrue(try store.claim(one))
+        XCTAssertTrue(try store.claim(two))
+        let whole = try String(contentsOf: ledgerFile, encoding: .utf8)
+        func damage(_ change: (String) -> String) throws { try Data(change(whole).utf8).write(to: ledgerFile) }
+        func assertNeedsRecovery(_ draft: YapReminderDraft, line: UInt = #line) {
+            XCTAssertThrowsError(try store.claim(draft), line: line) {
+                XCTAssertEqual($0 as? YapAppBridgeStoreError, .needsRecovery, line: line)
+            }
+        }
+
+        // One id lost: the other still says which it was, and the rest works as ever.
+        for id in [two.id, two.momentID] {
+            try damage { $0.replacingOccurrences(of: id.uuidString, with: "?") }
+            XCTAssertFalse(try store.claim(one))
+            XCTAssertFalse(try store.claim(two))
+            XCTAssertTrue(try store.claim(three))
+            XCTAssertFalse(try store.claim(two))
+        }
+
+        // Both lost: what is left is known, and nothing new is claimed, for it could be the lost one.
+        let written = try JSONSerialization.jsonObject(with: Data(whole.utf8)) as? [String: Any]
+        let entries = try XCTUnwrap(written?["entries"] as? [Any])
+        for bad in [5, "x", NSNull(), [String: Any](), ["loopID": 7]] as [Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["entries": [bad, entries[0]]])
+            try data.write(to: ledgerFile)
+            XCTAssertFalse(try store.claim(one))
+            assertNeedsRecovery(two)
+            XCTAssertEqual(try Data(contentsOf: ledgerFile), data)
+        }
+        // Still so after the file was written again without it.
+        try store.release(one)
+        assertNeedsRecovery(two)
+        assertNeedsRecovery(one)
+
+        // The user says to go on: the entries that could be read are kept.
+        try JSONSerialization.data(withJSONObject: ["entries": [5, entries[0]]]).write(to: ledgerFile)
+        try store.recover()
+        XCTAssertFalse(try store.claim(one))
+        XCTAssertTrue(try store.claim(three))
+
+        // Not a ledger at all: refused and left as it is, however often it is tried.
+        for broken in ["", "not json", "[]", "{}", #"{"entries":5}"#, #"{"entries":null}"#, String(whole.dropLast(9))] {
+            try damage { _ in broken }
+            assertNeedsRecovery(one)
+            assertNeedsRecovery(one)
+            XCTAssertThrowsError(try store.ledger())
+            XCTAssertThrowsError(try store.release(one))
+            XCTAssertEqual(try String(contentsOf: ledgerFile, encoding: .utf8), broken)
+        }
+        try store.recover()
+        XCTAssertTrue(try store.claim(one))
+        XCTAssertEqual(
+            try String(contentsOf: ledgerFile.appendingPathExtension("damaged"), encoding: .utf8), String(whole.dropLast(9))
+        )
+        // Nothing is wrong now, so there is nothing to recover.
+        try store.recover()
+        XCTAssertFalse(try store.claim(one))
+    }
+
+    func testAFileThatIsTooLargeIsNotRead() throws {
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Valid but for its size, so only the size can be what it is refused for.
+        func grow(_ name: String, _ start: String) throws -> URL {
+            let file = folder.appendingPathComponent(name)
+            var data = Data(start.utf8)
+            data.append(Data(repeating: UInt8(ascii: " "), count: YapAppBridgeStorage.maxBytes + 1 - data.count))
+            try data.write(to: file)
+            return file
+        }
+        let place = String(decoding: try JSONEncoder().encode([saved("Tartine")]), as: UTF8.self)
+        let quote = String(decoding: try JSONEncoder().encode([clip("One")]), as: UTF8.self)
+
+        let places = YapSavedPlacesStore(directory: folder)
+        let shelf = try grow("saved-places.json", place)
+        XCTAssertEqual(try places.places(isPrivacyLocked: false), [])
+        XCTAssertTrue(files.fileExists(atPath: shelf.appendingPathExtension("damaged").path))
+        // One byte less, and it is read.
+        try Data(contentsOf: shelf.appendingPathExtension("damaged")).dropLast().write(to: shelf)
+        XCTAssertEqual(try places.places(isPrivacyLocked: false).map(\.name), ["Tartine"])
+
+        _ = try grow("reading-highlights.json", quote)
+        XCTAssertEqual(try YapReadingHighlightStore(directory: folder).clips(isPrivacyLocked: false), [])
+        _ = try grow("reminder-exports.json", #"{"entries":[]}"#)
+        XCTAssertThrowsError(try YapReminderExportStore(directory: folder).claim(task("One"))) {
+            XCTAssertEqual($0 as? YapAppBridgeStoreError, .needsRecovery)
+        }
+    }
+
+    func testAListThatIsTooLongIsNotRead() throws {
+        struct Counted: Decodable {
+            nonisolated(unsafe) static var made = 0
+            init(from decoder: Decoder) throws { Self.made += 1 }
+        }
+        struct List: Decodable {
+            var count: Int
+            init(from decoder: Decoder) throws {
+                count = try YapBoundedList.read(Counted.self, from: decoder, limit: 10).elements.count
+            }
+        }
+        func read(_ count: Int) throws -> Int {
+            Counted.made = 0
+            let json = "[" + Array(repeating: "1", count: count).joined(separator: ",") + "]"
+            return try JSONDecoder().decode(List.self, from: Data(json.utf8)).count
+        }
+        XCTAssertEqual(try read(10), 10)
+        XCTAssertEqual(try read(40), 10)
+        XCTAssertEqual(Counted.made, 10)
+        XCTAssertThrowsError(try read(41))
+        XCTAssertThrowsError(try read(900_000))
+        XCTAssertEqual(Counted.made, 0)
+        // A list that is a little too long keeps its newest.
+        let limit = YapSavedPlacesIndex.limit
+        let many = (0...limit).map { saved("Place \($0)", after: Double($0)) }
+        let shelf = try JSONDecoder().decode(YapSavedPlacesIndex.self, from: JSONEncoder().encode(many))
+        XCTAssertEqual(shelf.count, limit)
+        XCTAssertEqual(shelf.places(isPrivacyLocked: false).first?.name, "Place \(limit)")
+    }
+
+    func testYapCanReadWhatItWrites() throws {
+        // Fewer clips than there may be, and more than fits in a file.
+        let long = String(repeating: "読", count: YapReadingHighlightClip.quoteLimit - 10)
+        let clips = try (0..<348).map { try clip("\(1_000 + $0) \(long)", at: wednesday.addingTimeInterval(Double($0))) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("reading-highlights.json")
+        let store = YapReadingHighlightStore(directory: folder)
+        try JSONEncoder().encode(Array(clips[..<340])).write(to: file)
+        XCTAssertEqual(try store.clips(isPrivacyLocked: false).count, 340)
+        for clip in clips[340..<348] { XCTAssertTrue(try store.save(clip)) }
+        let kept = try store.clips(isPrivacyLocked: false)
+        XCTAssertEqual(kept.first, clips[347])
+        XCTAssertGreaterThan(kept.count, 300)
+        XCTAssertLessThan(kept.count, 348)
+        XCTAssertEqual(kept, Array(clips[..<348].suffix(kept.count).reversed()))
+        XCTAssertLessThanOrEqual(try Data(contentsOf: file).count, YapAppBridgeStorage.maxBytes)
     }
 
     // MARK: - The Rules of the Folder
