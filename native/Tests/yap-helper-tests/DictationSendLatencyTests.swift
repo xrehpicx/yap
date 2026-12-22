@@ -595,11 +595,23 @@ final class DictationSendLatencyTests: XCTestCase {
         }
         XCTAssertFalse(StrictJSON.hasOneReading(Data([0x22, 0xFF, 0x22])), "Not UTF-8")
         XCTAssertFalse(StrictJSON.hasOneReading(#"{"a":1}"#.data(using: .utf16)!), "Not UTF-8 either")
-        func nested(_ depth: Int) -> Data {
-            Data((String(repeating: "[", count: depth) + String(repeating: "]", count: depth)).utf8)
+    }
+
+    func testSettingsMayNestAHundredDeepAndNoDeeper() {
+        // `count` containers in all, the last of them `innermost`.
+        func nested(_ count: Int, _ open: String, _ innermost: String, _ close: String) -> Data {
+            Data((String(repeating: open, count: count - 1) + innermost
+                + String(repeating: close, count: count - 1)).utf8)
         }
-        XCTAssertTrue(StrictJSON.hasOneReading(nested(StrictJSON.maximumDepth)))
-        XCTAssertFalse(StrictJSON.hasOneReading(nested(100_000)), "Refused, not a crash")
+        for (open, innermost, close) in [
+            ("[", "[]", "]"), ("[", "[1]", "]"), ("[", "{}", "]"), ("[", #"{"a":1}"#, "]"),
+            (#"{"a":"#, "{}", "}"), (#"{"a":"#, #"{"a":1}"#, "}"), (#"{"a":"#, "[]", "}"), (#"{"a":"#, "[1]", "}"),
+        ] {
+            let shape = open + innermost + close
+            XCTAssertTrue(StrictJSON.hasOneReading(nested(100, open, innermost, close)), shape)
+            XCTAssertFalse(StrictJSON.hasOneReading(nested(101, open, innermost, close)), shape)
+            XCTAssertFalse(StrictJSON.hasOneReading(nested(100_000, open, innermost, close)), "\(shape): refused, not a crash")
+        }
     }
 
     func testNoSendIsRecordedWhenThereIsNoSettingsFile() throws {

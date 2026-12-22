@@ -6,7 +6,8 @@ import Foundation
 /// `JSONSerialization` and JavaScript may take the last. Where a switch decides what may be
 /// written down, a file that names it twice does not say which of the two it means.
 struct StrictJSON {
-    /// Deeper than any file Yap writes, and shallow enough for the stack of any thread.
+    /// How many objects and arrays may be inside one another, the outermost included. Deeper than
+    /// any file Yap writes, and shallow enough for the stack of any thread.
     static let maximumDepth = 100
 
     /// Whether this is one JSON value as RFC 8259 has it, in UTF-8 and with nothing after it, in
@@ -40,8 +41,8 @@ struct StrictJSON {
         while let next, next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D { position += 1 }
     }
 
+    /// `depth` is how many objects and arrays this value is inside.
     private mutating func skipValue(depth: Int) -> Bool {
-        guard depth <= Self.maximumDepth else { return false }
         skipSpace()
         switch next {
         case UInt8(ascii: "{"): return skipObject(depth: depth)
@@ -55,7 +56,7 @@ struct StrictJSON {
     }
 
     private mutating func skipObject(depth: Int) -> Bool {
-        guard skip("{") else { return false }
+        guard depth < Self.maximumDepth, skip("{") else { return false }
         skipSpace()
         if skip("}") { return true }
         // As `String`, which is how the decoders tell keys apart.
@@ -71,7 +72,7 @@ struct StrictJSON {
     }
 
     private mutating func skipArray(depth: Int) -> Bool {
-        guard skip("[") else { return false }
+        guard depth < Self.maximumDepth, skip("[") else { return false }
         skipSpace()
         if skip("]") { return true }
         repeat {

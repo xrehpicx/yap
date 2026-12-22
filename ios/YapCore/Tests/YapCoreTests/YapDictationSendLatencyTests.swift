@@ -480,11 +480,23 @@ final class YapDictationSendLatencyTests: XCTestCase {
         }
         XCTAssertFalse(YapStrictJSON.hasOneReading(Data([0x22, 0xFF, 0x22])), "Not UTF-8")
         XCTAssertFalse(YapStrictJSON.hasOneReading(#"{"a":1}"#.data(using: .utf16)!), "Not UTF-8 either")
-        func nested(_ depth: Int) -> Data {
-            Data((String(repeating: "[", count: depth) + String(repeating: "]", count: depth)).utf8)
+    }
+
+    func testSettingsMayNestAHundredDeepAndNoDeeper() {
+        // `count` containers in all, the last of them `innermost`.
+        func nested(_ count: Int, _ open: String, _ innermost: String, _ close: String) -> Data {
+            Data((String(repeating: open, count: count - 1) + innermost
+                + String(repeating: close, count: count - 1)).utf8)
         }
-        XCTAssertTrue(YapStrictJSON.hasOneReading(nested(YapStrictJSON.maximumDepth)))
-        XCTAssertFalse(YapStrictJSON.hasOneReading(nested(100_000)), "Refused, not a crash")
+        for (open, innermost, close) in [
+            ("[", "[]", "]"), ("[", "[1]", "]"), ("[", "{}", "]"), ("[", #"{"a":1}"#, "]"),
+            (#"{"a":"#, "{}", "}"), (#"{"a":"#, #"{"a":1}"#, "}"), (#"{"a":"#, "[]", "}"), (#"{"a":"#, "[1]", "}"),
+        ] {
+            let shape = open + innermost + close
+            XCTAssertTrue(YapStrictJSON.hasOneReading(nested(100, open, innermost, close)), shape)
+            XCTAssertFalse(YapStrictJSON.hasOneReading(nested(101, open, innermost, close)), shape)
+            XCTAssertFalse(YapStrictJSON.hasOneReading(nested(100_000, open, innermost, close)), "\(shape): refused, not a crash")
+        }
     }
 
     func testNoSendIsRecordedWhenThereAreNoSavedSettings() throws {
