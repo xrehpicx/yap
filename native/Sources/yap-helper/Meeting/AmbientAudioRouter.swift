@@ -19,6 +19,7 @@ final class AmbientAudioRouter: @unchecked Sendable {
         let name: String
         let transportType: UInt32
         let isRunningSomewhere: Bool
+        var nominalSampleRate: Double = 0
 
         var isBluetooth: Bool {
             transportType == kAudioDeviceTransportTypeBluetooth
@@ -280,7 +281,8 @@ final class AmbientAudioRouter: @unchecked Sendable {
                 deviceID: id,
                 name: deviceName(id),
                 transportType: transportType(id),
-                isRunningSomewhere: isRunningSomewhere(id)
+                isRunningSomewhere: isRunningSomewhere(id),
+                nominalSampleRate: nominalSampleRate(id)
             ))
         }
         return result
@@ -322,6 +324,16 @@ final class AmbientAudioRouter: @unchecked Sendable {
         var size = UInt32(MemoryLayout<UInt32>.size)
         _ = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value)
         return value
+    }
+
+    private static func nominalSampleRate(_ id: AudioDeviceID) -> Double {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var value: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? value : 0
     }
 
     private static func isRunningSomewhere(_ id: AudioDeviceID) -> Bool {

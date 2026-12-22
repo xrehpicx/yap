@@ -524,7 +524,8 @@ enum MeetingVocabularyCorrector {
                 speakerId: template.speakerId,
                 channel: template.channel,
                 isOverlap: template.isOverlap,
-                language: template.language
+                language: template.language,
+                overlapWith: template.overlapWith
             )]
         }
         let span = max(0, end - start)
@@ -545,7 +546,8 @@ enum MeetingVocabularyCorrector {
                 speakerId: template.speakerId,
                 channel: template.channel,
                 isOverlap: template.isOverlap,
-                language: template.language
+                language: template.language,
+                overlapWith: template.overlapWith
             ))
             cursor = next
         }

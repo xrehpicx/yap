@@ -223,7 +223,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastHALCallbackCount: UInt64 = 0
     private var halStallTicks: Int = 0
 
-    private let gateMic = TwoStageSpeechGate()
+    /// Starts from how the user talks and follows whoever is in the room, so its levels are never saved.
+    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.shared.load())
     private let gateSys = TwoStageSpeechGate()
     private var sileroManager: VadManager?
     private var sileroLoading = false
@@ -231,7 +232,9 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     private var config = Config()
     private var isEnabled = false
-    private var privacyMuted = false
+    private var privacyMuted = false {
+        didSet { VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted) }
+    }
     /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
     private var liftedPrivacyMute: LiftedPrivacyMute?
     private struct LiftedPrivacyMute {
@@ -684,6 +687,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         workQueue.async { [self] in
             let wasEnabled = isEnabled
             config = newConfig
+            VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted)
             isEnabled = newConfig.ambientEnabled && !newConfig.paused
             if !newConfig.ambientAgentContext || !isEnabled {
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
@@ -1662,8 +1666,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     guard io.materialized, FileManager.default.fileExists(atPath: upd.plan.dir.path) else { continue }
                     let (doc, _, _) = persistMergedIO(upd.plan, io: io)
                     if !upd.spans.isEmpty {
-                        io.spool?.scrubSpans(upd.spans)
-                        if let spool = io.spool {
+                        if let spool = io.spool, spool.scrubSpans(upd.spans) {
                             if let wf = spool.waveformCache() { WaveformCache.save(wf, in: upd.plan.dir) }
                             _ = MeetingStorageTier.writeCompactAAC(
                                 streamingFromWAVChunksIn: spool.micDirectory,
@@ -1672,6 +1675,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                                 gain: io.gain
                             )
                         } else {
+                            // Also when a chunk still has the sound: `audio.m4a` is not made from it then,
+                            // but erased by itself.
                             AmbientEpisodeArchiver.scrubArchivedAudio(in: upd.plan.dir, spans: upd.spans)
                         }
                     }
@@ -1900,6 +1905,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     private func startMicCaptureLocked(deviceID: AudioDeviceID?) {
+        gateMic.voice = PersonalVoiceFloorStore.shared.load()
         // Prefer lightweight direct AUHAL capture (4096-frame IO buffer + zero-alloc SIMD raw pre-gate
         // -> ~11.7 hw wakeups/s and zero worker wakeups in a quiet room!).
         let hal = AmbientHALCapture(preferredInputDeviceID: deviceID, desiredBufferFrames: 4096)
@@ -1934,6 +1940,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         onAssistantReset?()
+        // What the room sounded like goes with the capture.
+        gateMic.voice = PersonalVoiceFloorStore.shared.load()
         drainTimer?.cancel()
         drainTimer = nil
         housekeepingTimer?.cancel()
@@ -2098,8 +2106,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 sysChunk = nil
             }
 
-            levelMeter.note(micChunk)
             let dMic = gateMic.analyzeDSP(micChunk)
+            levelMeter.note(micChunk, voice: gateMic.voice, noiseRMS: gateMic.noiseRMS)
             let dSys = sysChunk.map { gateSys.analyzeDSP($0) }
             processChunkLocked(
                 micChunk: micChunk, sysChunk: sysChunk,
@@ -3568,7 +3576,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
         if plan.extractOpenLoops {
-            let updatedLoops = AmbientOpenLoopStore.ingest(document: doc, youAliases: selfAliases, in: storage.loopsURL)
+            let updatedLoops = AmbientOpenLoopStore.ingestCommitments(
+                from: doc, youAliases: selfAliases, in: storage.loopsURL)
             let loopsCb = onOpenLoopsUpdated
             let docCb = onOpenLoopsDocumentIngested
             DispatchQueue.main.async {
@@ -4127,8 +4136,15 @@ final class AmbientLevelMeter: @unchecked Sendable {
         return rms.isFinite ? min(1, max(0, rms * 8)) : 0
     }
 
-    func note(_ chunk: [Float], at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        let next = Self.level(of: chunk)
+    /// With `voice`, this person's ordinary speech reads near the middle however quiet it is.
+    func note(
+        _ chunk: [Float], voice: PersonalVoiceFloorTracker? = nil, noiseRMS: Float = 0,
+        at now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        var next = Self.level(of: chunk)
+        if let voice, next < 1 {
+            next = voice.meterLevel(rms: next / PersonalVoiceFloorTracker.meterScale, noiseRMS: noiseRMS)
+        }
         lock.lock()
         // Rises at once, falls gently, so a meter does not flicker between syllables.
         level = max(next, level * 0.7)
