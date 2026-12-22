@@ -203,10 +203,10 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
     }
 
     func testNothingLearnedIsShownWhileLockedOrSwitchedOff() {
-        let model = makeModel()
-        teach("call Priya", to: model, times: 4)
-        teachEverything(model, isSensitiveField: false)
         for hide in [\YapPersonalKeyboardModel.isPrivacyLocked, \.isLearningEnabled] {
+            let model = makeModel()
+            teach("call Priya", to: model, times: 4)
+            teachEverything(model, isSensitiveField: false)
             model[keyPath: hide].toggle()
             XCTAssertEqual(model.nextWords(after: "call"), [])
             XCTAssertEqual(model.completions(for: "pri"), [])
@@ -216,11 +216,70 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
             XCTAssertEqual(model.weight(of: "priya"), 0)
             XCTAssertEqual(model.glideBoosts(for: ["priya"], after: "call"), [0])
             XCTAssertEqual(model.glideCorrections(forPredicted: ["pit"]), [])
-            // A word the user stopped Yap correcting stays that way: it shows nothing.
-            XCTAssertTrue(model.isAllowlisted("teh"))
+            // Switched off, a word the user stopped Yap correcting stays that way: it shows
+            // nothing. Privacy Lock forgets that too.
+            let isKept = hide == \.isLearningEnabled
+            XCTAssertEqual(model.isAllowlisted("teh"), isKept)
             model[keyPath: hide].toggle()
+            XCTAssertEqual(model.nextWords(after: "call"), isKept ? ["Priya"] : [])
         }
-        XCTAssertEqual(model.nextWords(after: "call"), ["Priya"])
+    }
+
+    func testPrivacyLockWipesWhatWasLearnedBeforeIt() {
+        let model = makeModel()
+        for _ in 0..<3 { model.recordWord("xylotest", previous: "my", isSensitiveField: false) }
+        model.recordWord("my", isSensitiveField: false)
+        for _ in 0..<3 { model.recordWord("xylotest", previous: "my", isSensitiveField: false) }
+        teachEverything(model, isSensitiveField: false)
+        XCTAssertTrue(model.frequentWords(limit: 200).contains("xylotest"))
+        XCTAssertEqual(model.nextWords(after: "my").first, "xylotest")
+        XCTAssertGreaterThan(model.glideBoosts(for: ["xylotest"], after: "my")[0], 0)
+        XCTAssertFalse(model.glideCorrections(forPredicted: ["pit"]).isEmpty)
+
+        model.isPrivacyLocked = true
+        // Gone while it is on, not only hidden.
+        XCTAssertTrue(model.counts == (0, 0, 0))
+        XCTAssertTrue(model.thumbDrift.isNeutral)
+        model.isPrivacyLocked = false
+        XCTAssertTrue(model.counts == (0, 0, 0))
+        XCTAssertEqual(model.frequentWords(limit: 200), [])
+        XCTAssertEqual(model.completions(for: "xyl"), [])
+        XCTAssertEqual(model.nextWords(after: "my"), [])
+        XCTAssertEqual(model.weight(of: "xylotest"), 0)
+        XCTAssertEqual(model.glideBoosts(for: ["xylotest", "secret", "put"], after: "my"), [0, 0, 0])
+        assertEmpty(model, "after Privacy Lock")
+
+        // It learns again from here, from nothing.
+        model.recordWord("xylotest", isSensitiveField: false)
+        XCTAssertEqual(model.weight(of: "xylotest"), 1, accuracy: 0.01)
+    }
+
+    /// A model with a file: nothing is read back while locked, and what little is known
+    /// after the lock is added to the file, not written over it.
+    func testPrivacyLockLeavesTheSavedFileWholeAndUnread() throws {
+        let model = makeModel(stored: true)
+        teach("hello world", to: model, times: 3)
+        try model.flush()
+        let saved = try Data(contentsOf: url)
+        teach("unsaved", to: model, times: 3)
+
+        model.isPrivacyLocked = true
+        model.refresh()
+        XCTAssertFalse(try model.flush())
+        XCTAssertEqual(model.counts.unigrams, 0)
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        let lockedFromTheStart = YapPersonalKeyboardModel(storageURL: url, isPrivacyLocked: true, now: { [clock] in clock.now })
+        XCTAssertEqual(lockedFromTheStart.counts.unigrams, 0)
+
+        model.isPrivacyLocked = false
+        teach("again", to: model)
+        XCTAssertEqual(model.counts.unigrams, 1)
+        XCTAssertTrue(try model.flush())
+        for one in [model, makeModel(stored: true)] {
+            XCTAssertEqual(one.counts.unigrams, 3)
+            XCTAssertEqual(one.nextWords(after: "hello"), ["world"])
+            XCTAssertEqual(one.weight(of: "unsaved"), 0)
+        }
     }
 
     func testResetWipesMemoryAndDisk() throws {

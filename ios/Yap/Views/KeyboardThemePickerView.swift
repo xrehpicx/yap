@@ -244,7 +244,7 @@ final class KeyboardThemeDeckView: UIView {
     /// The height of the full preview: four rows of keys and the room round them. The
     /// same at every phone width, since a key is 43 pt tall at all of them.
     static var keyboardHeight: CGFloat {
-        let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390, showsMic: true))
+        let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390))
         return snapshot.size.height - snapshot.accessoryBarFrame.maxY + keyboardPadding
     }
 
@@ -342,7 +342,7 @@ final class KeyboardThemeDeckView: UIView {
         switch style {
         case .keyboard:
             snapshot = YapKeyLayoutEngine.layout(
-                YapKeyLayoutRequest(availableWidth: bounds.width, layer: shownLayer, showsMic: true)
+                YapKeyLayoutRequest(availableWidth: bounds.width, layer: shownLayer)
             )
             // The bar is not part of the preview: the keys start just under its top edge.
             stage.setAffineTransform(.identity)

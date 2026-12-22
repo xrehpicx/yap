@@ -1704,6 +1704,22 @@ public final class YapTypingSessionCoordinator {
         return finish([.wiped], reevaluatesAutoCap: false, refreshesQuickType: false)
     }
 
+    /// Privacy Lock went on: every word this holds to offer or to give back goes, as the
+    /// personal model's do. That is a swiped word's alternates, the pills that undo a
+    /// correction or a Delete swipe, and the words accepted and restored in this session.
+    ///
+    /// It is a new generation, so a bar worked out before the lock is refused when it
+    /// arrives. The text field is not touched or asked anything, and typing goes on from
+    /// where it was.
+    public func forgetSuggestions() {
+        editGeneration &+= 1
+        forgetRememberedText()
+        shadowEngine.lastAutoReplacement = nil
+        corrector.resetSession()
+        quickType = policy.allowsPredictions && shadowEngine.isEnabled ? .empty : .suppressed
+        quickTypeGeneration = editGeneration
+    }
+
     // MARK: - Internals
 
     private func beginSession(now: TimeInterval, resetCorrector: Bool, looksAtSelection: Bool = true) {

@@ -5,7 +5,7 @@ import Foundation
 public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Sendable {
     /// Voice-Only, the default: the dictation pad over one row of keys.
     case voice
-    /// Native Keyboard, in beta: the letters, with push-to-talk on their own Mic key.
+    /// Native Keyboard, in beta: the letters, with a push-to-talk microphone on the bar.
     /// Stored as `abc`, the name it had when it was a deck of the voice keyboard.
     case abc
 
@@ -44,7 +44,7 @@ public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Se
     public var summary: String {
         switch self {
         case .voice: return "A dictation pad with Space, Return, Delete and quick punctuation."
-        case .abc: return "A full letter keyboard. Hold its Mic key to talk; the keys stay on screen."
+        case .abc: return "A full letter keyboard. Hold the microphone over the keys to talk; they stay on screen."
         }
     }
 
@@ -126,6 +126,9 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// "Blend with Bottom Dock": the theme's background fades out above the system's strip
     /// with Globe and the microphone. Off, it is solid down to a crisp edge there.
     public var blendWithBottomDock: Bool
+    /// The color of the trail a finger leaves in Slide to Type: the theme's own, one of
+    /// the presets, or any color.
+    public var glideTrailColor: YapGlideTrailColor
 
     // MARK: - Dictionary Reset
 
@@ -137,7 +140,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees. The two that follow the
     /// dictionary reset are not.
-    public static let userConfigurableCount = 26
+    public static let userConfigurableCount = 27
 
     public init(
         autoCapitalization: Bool = true,
@@ -166,6 +169,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
         themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance,
         blendWithBottomDock: Bool = true,
+        glideTrailColor: YapGlideTrailColor = .themeAccent,
         dictionaryResetGeneration: Int = 0,
         dictionaryResetAt: Date? = nil
     ) {
@@ -195,6 +199,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.themeID = themeID
         self.themeAppearance = themeAppearance
         self.blendWithBottomDock = blendWithBottomDock
+        self.glideTrailColor = glideTrailColor
         self.dictionaryResetGeneration = dictionaryResetGeneration
         self.dictionaryResetAt = dictionaryResetAt
     }
@@ -241,6 +246,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
             ?? d.themeAppearance
         // Added in Build 12: on for everyone who has never seen the switch.
         blendWithBottomDock = flag(.blendWithBottomDock, d.blendWithBottomDock)
+        // Added after it: the theme's own color, which is what the trail always had.
+        glideTrailColor = (try? c.decodeIfPresent(YapGlideTrailColor.self, forKey: .glideTrailColor)) ?? d.glideTrailColor
         dictionaryResetGeneration = max(
             0,
             (try? c.decodeIfPresent(Int.self, forKey: .dictionaryResetGeneration)) ?? d.dictionaryResetGeneration

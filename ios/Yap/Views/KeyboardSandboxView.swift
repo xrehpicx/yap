@@ -208,7 +208,7 @@ final class KeyboardSandboxModel: ObservableObject {
         session = YapKeyboardTypingSession(
             bridge: document,
             settings: YapKeyboardRuntimeSettings(preferences: preferences),
-            field: YapKeyboardFieldContext(showsGlobe: false, showsMic: true)
+            field: YapKeyboardFieldContext(showsGlobe: false)
         )
         document.willChange = { [weak self] in self?.pushUndoSnapshot() }
         document.didChange = { [weak self] in self?.refresh() }
@@ -261,8 +261,7 @@ final class KeyboardSandboxModel: ObservableObject {
                 autocapitalizationKind: field.autocapitalizationKind,
                 enablesReturnKeyAutomatically: field.enablesReturnKeyAutomatically
             ),
-            showsGlobe: false,
-            showsMic: true
+            showsGlobe: false
         )
     }
 
@@ -541,6 +540,9 @@ struct KeyboardSandboxView: View {
         .onChange(of: model.keyboardPreferences) { _, preferences in
             sandbox.apply(preferences)
         }
+        .onChange(of: model.settings.privacyLockEnabled, initial: true) { _, isLocked in
+            sandbox.session.isPrivacyLocked = isLocked
+        }
         .onChange(of: sandbox.mode) { _, mode in
             // One keyboard at a time: the real one goes down for the preview, and a
             // dictation into the preview has nowhere to go once it is off screen.
@@ -755,7 +757,7 @@ struct KeyboardSandboxView: View {
                     if sandbox.text.isEmpty {
                         Text(
                             sandbox.previewMode == .abc
-                                ? "Type on the keys. Hold the Mic key to talk, or tap it for hands-free."
+                                ? "Type on the keys. Hold the microphone over them to talk, or tap it for hands-free."
                                 : "Hold the pad and talk, or tap it for hands-free."
                         )
                         .foregroundStyle(.tertiary)

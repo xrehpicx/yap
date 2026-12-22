@@ -6,11 +6,11 @@ import Foundation
 /// A word is kept three ways: as it is typed (`I'm`), as the keys its path runs over
 /// (`i`, `m`: letters only, without case, and with a doubled letter counted once, since a
 /// finger does not leave a key to press it again), and as how common it is. Words are
-/// filed by first and last key, which is all the decoder needs to find the few hundred a
-/// path could be out of several thousand.
+/// filed by first and last key, which is all the decoder needs to find the couple of
+/// thousand a path could be out of twenty-five thousand.
 ///
 /// Never changed once made, so one instance serves the main thread and anything else
-/// that reads it. The English list is about 46 KB of source and under 300 KB in memory,
+/// that reads it. The English list is about 220 KB of source and 1.2 MB in memory,
 /// and is only in memory while it is wanted: see `purgeCache()`.
 public final class YapGlideLexicon: @unchecked Sendable {
     /// The rank given to a word of the user's own: a contact's name, a learned term. Common
@@ -170,12 +170,13 @@ public final class YapGlideLexicon: @unchecked Sendable {
         var entries: [(word: String, rank: Int)] = []
         entries.reserveCapacity(YapGlideWordList.wordCount)
         var tierRank = 0
-        for piece in source.split(whereSeparator: { $0 == " " || $0 == "\n" }) {
-            if piece.first == "#" {
-                tierRank = Int(piece.dropFirst()) ?? tierRank
+        // By bytes: the list is long, and a character at a time takes several times as long.
+        for piece in source.utf8.split(whereSeparator: { $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\n") }) {
+            if piece.first == UInt8(ascii: "#") {
+                tierRank = Int(Substring(piece.dropFirst())) ?? tierRank
                 continue
             }
-            entries.append((String(piece), tierRank == 0 ? entries.count : tierRank))
+            entries.append((String(Substring(piece)), tierRank == 0 ? entries.count : tierRank))
         }
         return entries
     }
@@ -200,13 +201,17 @@ public final class YapGlideLexicon: @unchecked Sendable {
         var path: [UInt8] = []
         path.reserveCapacity(folded.utf8.count)
         for scalar in folded.unicodeScalars {
+            let value = scalar.value
             let key: UInt8
-            switch scalar.value {
-            case 97...122: key = UInt8(scalar.value - 97)
-            case 65...90: key = UInt8(scalar.value - 65)
-            // An apostrophe, straight or curly, and a hyphen are on no letter key.
-            case 39, 45, 0x2019: continue
-            default: return nil
+            if value >= 97, value <= 122 {
+                key = UInt8(value - 97)
+            } else if value >= 65, value <= 90 {
+                key = UInt8(value - 65)
+            } else if value == 39 || value == 45 || value == 0x2019 {
+                // An apostrophe, straight or curly, and a hyphen are on no letter key.
+                continue
+            } else {
+                return nil
             }
             if path.last != key { path.append(key) }
         }

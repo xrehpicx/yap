@@ -772,8 +772,23 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         // A hold that is taken away ends like a lift: the microphone is not left open.
         XCTAssertTrue(block(in: model, from: "func voiceHoldInterrupted() {").contains("voiceHoldEnded()"))
 
-        // While it records, the letters stay and the bar is the recording strip.
+        // And so does the microphone on the bar, by the pad's own two calls. It stands
+        // beside what the bar shows, not in it: the bar changes under a finger that holds it.
         let view = code(try source("Shared/YapKeyboardView.swift"))
+        let mic = block(in: view, from: "private var barMicKey: some View {")
+        XCTAssertTrue(mic.contains("voicePressBegan()"))
+        XCTAssertTrue(mic.contains("voicePressEnded()"))
+        XCTAssertTrue(mic.contains("mic.isAccentFilled ? YapTheme.accent"))
+        XCTAssertTrue(mic.contains("accessibilityLabel(mic.accessibilityLabel)"))
+        let accessory = block(in: view, from: "private var accessoryBar: some View {")
+        XCTAssertEqual(count(of: "barMicKey", in: accessory), 1)
+        XCTAssertTrue(accessory.contains("quickTypeBar(state)\n                    } else {\n                        yapControlsBar\n                    }\n                }"))
+        XCTAssertFalse(block(in: view, from: "private var yapControlsBar: some View {").contains("barMicKey"))
+        // The keyboard leaving ends a hold on it, as it ends one on a key.
+        XCTAssertTrue(block(in: keyboard, from: "override func viewWillDisappear(_ animated: Bool) {")
+            .contains("viewModel.voiceHoldInterrupted()"))
+
+        // While it records, the letters stay and the bar is the recording strip.
         let bar = block(in: view, from: "private var yapControlsBar: some View {")
         XCTAssertTrue(bar.contains("case .capture:\n                if isQwerty {\n                    recordingStrip"))
         let strip = block(in: view, from: "private var recordingStrip: some View {")

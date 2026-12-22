@@ -39,6 +39,54 @@ final class YapTypingLearningTests: XCTestCase {
         XCTAssertNotEqual(harness.key("w").quickType?.primary?.text, "Oluwaseun")
     }
 
+    /// What the keyboard does when Privacy Lock goes on: the model forgets, and so does
+    /// everything the session was holding to offer.
+    func testPrivacyLockTakesASwipesAlternatesOffTheBar() throws {
+        for mode in [YapTypingSessionCoordinator.QuickTypeMode.inline, .deferred] {
+            let harness = harness()
+            let coordinator = harness.coordinator
+            coordinator.quickTypeMode = mode
+            for _ in 0..<3 { harness.type("xylotest xylotext ") }
+            swipe(["xylotest", "xylotext"], in: harness)
+            let alternate = try XCTUnwrap(coordinator.pinnedQuickType?.primary)
+            XCTAssertEqual(alternate.text, "xylotext")
+            let text = harness.text
+            let generation = coordinator.editGeneration
+            let staleBar = coordinator.quickType
+
+            model.isPrivacyLocked = true
+            coordinator.forgetSuggestions()
+            XCTAssertNil(coordinator.pinnedQuickType)
+            XCTAssertTrue(coordinator.quickType.isEmpty)
+            XCTAssertEqual(coordinator.rememberedText, [])
+            XCTAssertFalse(coordinator.publishQuickType(staleBar, forGeneration: generation), "worked out before the lock")
+            XCTAssertFalse(coordinator.refreshQuickType().slots.contains { $0?.kind == .glide })
+
+            // The slot, and the very candidate that was on it.
+            XCTAssertFalse(coordinator.handleSuggestionTap(slot: 1, now: harness.now).contains(.glideReplaced))
+            XCTAssertEqual(coordinator.handleSuggestionTap(alternate, now: harness.now).events, [.ignored])
+            XCTAssertEqual(harness.text, text)
+            model.isPrivacyLocked = false
+            XCTAssertNil(coordinator.pinnedQuickType, "came back after the lock")
+            XCTAssertEqual(coordinator.handleSuggestionTap(alternate, now: harness.now).events, [.ignored])
+
+            // Swiping goes on as before, and its alternates can still be swapped in.
+            swipe(["there", "three"], in: harness)
+            XCTAssertEqual(coordinator.handleSuggestionTap(slot: 1, now: harness.now).events, [.glideReplaced])
+            XCTAssertTrue(harness.text.hasSuffix(" three"))
+        }
+    }
+
+    func testForgettingSuggestionsDropsWhatTheCorrectorAndTheUndoPillRemember() {
+        let harness = harness(checker: MockSpellChecker(guesses: ["teh": ["the"]]))
+        harness.type("teh ")
+        XCTAssertNotNil(harness.coordinator.shadowEngine.lastAutoReplacement)
+        harness.coordinator.forgetSuggestions()
+        XCTAssertNil(harness.coordinator.shadowEngine.lastAutoReplacement)
+        XCTAssertFalse(harness.coordinator.refreshQuickType().slots.contains { $0?.kind == .undo })
+        XCTAssertEqual(harness.text, "The ")
+    }
+
     func testNothingTypedInASensitiveFieldIsLearnedOrHeld() {
         for traits in [
             YapTextFieldTraits(isSecureTextEntry: true), YapTextFieldTraits(isCodeOrIdentifierField: true),
@@ -212,12 +260,13 @@ final class YapTypingLearningTests: XCTestCase {
     }
 
     func testASuggestionTakenForAHiddenWordIsNotLearned() {
-        for _ in 0..<2 { model.recordWord("Oluwaseun", isSensitiveField: false) }
-        let known = model.weight(of: "Oluwaseun")
         let harness = harness("ping ")
         model.isPrivacyLocked = true
         harness.type("Oluwaseu")
         model.isPrivacyLocked = false
+        // Known from elsewhere: the lock wiped whatever was known before it.
+        for _ in 0..<2 { model.recordWord("Oluwaseun", isSensitiveField: false) }
+        let known = model.weight(of: "Oluwaseun")
         harness.type("n")
         harness.backspace()
         harness.suggestion(slot: 1)
@@ -227,11 +276,12 @@ final class YapTypingLearningTests: XCTestCase {
     }
 
     func testAHiddenWordIsNotKeptAsTheWordBeforeAnother() {
-        for word in ["secret", "plans", "now"] { model.recordWord(word, isSensitiveField: false) }
         let harness = harness()
         model.isPrivacyLocked = true
         harness.type("my secret ")
         model.isPrivacyLocked = false
+        // Known words, so that a pair with one of them could be kept.
+        for word in ["secret", "plans", "now"] { model.recordWord(word, isSensitiveField: false) }
         harness.type("plans now ")
         harness.coordinator.handleDisappear()
         XCTAssertEqual(model.counts.bigrams, 1, "plans, now")

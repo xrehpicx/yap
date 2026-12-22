@@ -1227,8 +1227,9 @@ final class YapKeyboardThemeTests: XCTestCase {
 
     func testTheBlankGlassThemesAreWiredOnTheDeck() throws {
         let palette = code(try source("Shared/Keyboard/YapKeyboardSurfacePalette.swift"))
-        // Increase Contrast leaves the system palette's outline on every key, Phantom's too.
-        XCTAssertTrue(palette.contains("if !contrast {\n            palette.keyStroke = variant.hidesKeycaps ? nil :"))
+        // Clear glass has no line round it. Increase Contrast leaves the system palette's
+        // outline on every key, Phantom's too.
+        XCTAssertTrue(palette.contains("if !contrast { palette.keyStroke = nil }"))
         let deck = code(try source("Shared/Keyboard/YapKeyDeckSurfaceView.swift"))
         XCTAssertTrue(deck.contains("if settings.keyCallouts, palette.theme.showsCallout(forLabel: label) {"))
         // Nothing is animated as a finger lands; the light goes out when it lifts.

@@ -25,6 +25,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         didSet {
             settingsGeneration &+= 1
             sendTracker.isPrivacyLocked = settings.privacyLockEnabled
+            onPrivacyLockChanged?(settings.privacyLockEnabled)
         }
     }
     /// Settings → Keyboard, as Yap last saved it. Read from the shared store when the
@@ -58,6 +59,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The keyboard preferences are not what they were: the typing session takes them.
     /// Handed the ones that were in effect before.
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
+    /// Privacy Lock as it is now: the typing session notes nothing while it is on.
+    var onPrivacyLockChanged: ((Bool) -> Void)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
     var openHostApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     var openSystemSettings: (() -> Void)?
@@ -1448,8 +1451,10 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.typing?.apply(self.viewModel.keyboardPreferences, replacing: previous)
         }
+        typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
+        viewModel.onPrivacyLockChanged = { [weak typing] isLocked in typing?.isPrivacyLocked = isLocked }
         typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
-        // The Mic key on the letters: push-to-talk right there, the letters still up.
+        // The microphone of a letter deck that has one of its own: Yap's is on the bar.
         typing.onMicTap = { [weak self] in self?.viewModel.voiceTapped() }
         typing.onMicHoldBegan = { [weak self] in self?.viewModel.voiceHoldBegan() }
         typing.onMicHoldEnded = { [weak self] in self?.viewModel.voiceHoldEnded() }
@@ -1574,6 +1579,8 @@ final class KeyboardViewController: UIInputViewController {
         autoListenWork = nil
         // No finger, callout or repeat outlives the keyboard, and nothing typed is kept.
         surface?.cancelInteraction()
+        // Nor does a dictation held on the bar's microphone: it ends as a lift would.
+        viewModel.voiceHoldInterrupted()
         typing?.end()
         lexiconRequest += 1
         lexiconsLoaded = false

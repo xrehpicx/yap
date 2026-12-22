@@ -188,6 +188,7 @@
 		DAFE00000000000000000011 /* YapKeyboardPerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */; };
 		DB11A2000000000000000001 /* YapGlideDecoderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000001 /* YapGlideDecoderTests.swift */; };
 		DB11A2000000000000000002 /* YapGlideTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000002 /* YapGlideTestSupport.swift */; };
+		DB11A2000000000000000012 /* YapGlideRealSwipes.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000012 /* YapGlideRealSwipes.swift */; };
 		DB11A2000000000000000003 /* YapGestureTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000003 /* YapGestureTestSupport.swift */; };
 		DB11A2000000000000000004 /* YapTypingLatencyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000004 /* YapTypingLatencyTests.swift */; };
 		DB11A2000000000000000005 /* YapTouchGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000005 /* YapTouchGestureTests.swift */; };
@@ -426,6 +427,7 @@
 		DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardPerformanceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapKeyboardPerformanceTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000001 /* YapGlideDecoderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlideDecoderTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapGlideDecoderTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000002 /* YapGlideTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlideTestSupport.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapGlideTestSupport.swift"; sourceTree = "<group>"; };
+		DB11A1000000000000000012 /* YapGlideRealSwipes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlideRealSwipes.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapGlideRealSwipes.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000003 /* YapGestureTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGestureTestSupport.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapGestureTestSupport.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000004 /* YapTypingLatencyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTypingLatencyTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapTypingLatencyTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000005 /* YapTouchGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTouchGestureTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapTouchGestureTests.swift"; sourceTree = "<group>"; };
@@ -709,6 +711,7 @@
 				DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */,
 				DB11A1000000000000000001 /* YapGlideDecoderTests.swift */,
 				DB11A1000000000000000002 /* YapGlideTestSupport.swift */,
+				DB11A1000000000000000012 /* YapGlideRealSwipes.swift */,
 				DB11A1000000000000000003 /* YapGestureTestSupport.swift */,
 				DB11A1000000000000000004 /* YapTypingLatencyTests.swift */,
 				DB11A1000000000000000005 /* YapTouchGestureTests.swift */,
@@ -1114,6 +1117,7 @@
 				DAFE00000000000000000011 /* YapKeyboardPerformanceTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapGlideDecoderTests.swift in Sources */,
 				DB11A2000000000000000002 /* YapGlideTestSupport.swift in Sources */,
+				DB11A2000000000000000012 /* YapGlideRealSwipes.swift in Sources */,
 				DB11A2000000000000000003 /* YapGestureTestSupport.swift in Sources */,
 				DB11A2000000000000000004 /* YapTypingLatencyTests.swift in Sources */,
 				DB11A2000000000000000005 /* YapTouchGestureTests.swift in Sources */,

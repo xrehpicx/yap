@@ -8,7 +8,7 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 26 settings in `YapKeyboardPreferences` has a field of its own here, 26 in
+/// Each of the 27 settings in `YapKeyboardPreferences` has a field of its own here, 27 in
 /// all, and `init(preferences:)` copies it as it was set: nothing is folded into anything
 /// else. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
@@ -90,6 +90,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var themeAppearance: YapKeyboardThemeAppearance
     /// The theme's background fades out above the system's strip under the keyboard.
     public var blendWithBottomDock: Bool
+    /// The color of the trail behind a gliding finger.
+    public var glideTrailColor: YapGlideTrailColor
 
     public init(
         autoCapitalization: Bool = true,
@@ -117,7 +119,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         showToolbarExtras: Bool = true,
         themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
         themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance,
-        blendWithBottomDock: Bool = true
+        blendWithBottomDock: Bool = true,
+        glideTrailColor: YapGlideTrailColor = .themeAccent
     ) {
         self.autoCapitalization = autoCapitalization
         self.autoCorrection = autoCorrection
@@ -145,6 +148,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.themeID = themeID
         self.themeAppearance = themeAppearance
         self.blendWithBottomDock = blendWithBottomDock
+        self.glideTrailColor = glideTrailColor
     }
 
     public static let `default` = YapKeyboardRuntimeSettings()
@@ -174,7 +178,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 26 settings into 26 fields.
+    /// one for one, 27 settings into 27 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
@@ -185,7 +189,8 @@ public extension YapKeyboardRuntimeSettings {
     ///                             glideTyping, gboardGestures
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
-    ///   Theme                     themeID, themeAppearance, blendWithBottomDock
+    ///   Theme                     themeID, themeAppearance, blendWithBottomDock,
+    ///                             glideTrailColor
     ///
     /// Each haptic is copied as its own switch stands, whatever the master switch says, so
     /// turning the master switch back on brings back exactly what was chosen. What is felt
@@ -217,7 +222,8 @@ public extension YapKeyboardRuntimeSettings {
             showToolbarExtras: preferences.showToolbarExtras,
             themeID: preferences.themeID,
             themeAppearance: preferences.themeAppearance,
-            blendWithBottomDock: preferences.blendWithBottomDock
+            blendWithBottomDock: preferences.blendWithBottomDock,
+            glideTrailColor: preferences.glideTrailColor
         )
     }
 }

@@ -125,11 +125,14 @@ private final class YapOverlayPlateView: UIView {
 
 /// The trail a gliding finger leaves: a tapered ribbon, widest under the finger and
 /// thinning to nothing along the last sixth of a second of its path. Yap's orange on
-/// System Glass, and the theme's own accent on a theme (`glideTrailFill`).
+/// System Glass, the theme's own accent on a theme, or the color picked in Settings
+/// (`glideTrailFill`).
 ///
 /// One `CAShapeLayer` whose path is a filled outline of that ribbon, rebuilt as the finger
 /// moves and on every frame while it rests, so the tail keeps shortening. A few dozen
 /// points at most: no bitmap, no blur, nothing a keyboard extension's memory would notice.
+/// A trail of several colors is the same ribbon cut across into a few pieces, one shape
+/// layer each, made the first time such a trail is drawn.
 /// The display link only runs while a finger is gliding.
 @MainActor
 final class YapGlideTrailLayer: CAShapeLayer {
@@ -145,10 +148,25 @@ final class YapGlideTrailLayer: CAShapeLayer {
     var tint: UIColor = YapKeyboardSurfacePalette.systemGlideTrail {
         didSet {
             guard tint != oldValue else { return }
-            fillColor = tint.cgColor
+            fillColor = gradient == nil ? tint.cgColor : nil
             shadowColor = tint.cgColor
         }
     }
+    /// The colors of a trail that has more than one. `nil` fills all of it with `tint`.
+    var gradient: YapKeyboardSurfacePalette.GlideTrailGradient? {
+        didSet {
+            guard gradient != oldValue else { return }
+            fillColor = gradient == nil ? tint.cgColor : nil
+            if gradient == nil {
+                bands.forEach { $0.removeFromSuperlayer() }
+                bands.removeAll()
+            } else if isLive {
+                rebuild(now: CACurrentMediaTime())
+            }
+        }
+    }
+    /// The pieces of a trail of several colors, tail to finger.
+    private(set) var bands: [CAShapeLayer] = []
     /// A little light round the ribbon, where there are no keys for it to stand out from.
     /// It is cast from the ribbon's own outline (`shadowPath`), so nothing is drawn
     /// offscreen to find its shape.
@@ -160,7 +178,15 @@ final class YapGlideTrailLayer: CAShapeLayer {
         }
     }
 
-    private var points: [(point: CGPoint, time: CFTimeInterval)] = []
+    private struct Sample {
+        var point: CGPoint
+        var time: CFTimeInterval
+        /// How far the finger had come by then, and how fast it was going.
+        var distance: CGFloat = 0
+        var speed: CGFloat = 0
+    }
+
+    private var points: [Sample] = []
     private var link: CADisplayLink?
     private var isLive = false
     private var isDirty = false
@@ -205,8 +231,9 @@ final class YapGlideTrailLayer: CAShapeLayer {
         let now = CACurrentMediaTime()
         // Only its last stretch: the rest would be gone by now had it been drawn live.
         let recent = start.suffix(12)
-        points = recent.enumerated().map { offset, point in
-            (point, now - Self.lifetime * Double(recent.count - 1 - offset) / Double(max(recent.count, 1)))
+        points.removeAll(keepingCapacity: true)
+        for (offset, point) in recent.enumerated() {
+            append(point, at: now - Self.lifetime * Double(recent.count - 1 - offset) / Double(max(recent.count, 1)))
         }
         rebuild(now: now)
         if link == nil {
@@ -220,8 +247,20 @@ final class YapGlideTrailLayer: CAShapeLayer {
     /// touch event brought, or by the next frame, whichever comes first.
     func extend(to point: CGPoint) {
         guard isLive else { return }
-        points.append((point, CACurrentMediaTime()))
+        append(point, at: CACurrentMediaTime())
         isDirty = true
+    }
+
+    private func append(_ point: CGPoint, at time: CFTimeInterval) {
+        var sample = Sample(point: point, time: time)
+        if let last = points.last {
+            let step = hypot(point.x - last.point.x, point.y - last.point.y)
+            sample.distance = last.distance + step
+            let speed = min(step / CGFloat(max(time - last.time, 0.001)), YapGlideTrailGeometry.fullSpeed)
+            // Smoothed: touches come in unevenly, and the color would flicker with them.
+            sample.speed = last.speed + (speed - last.speed) * 0.35
+        }
+        points.append(sample)
     }
 
     func flush() {
@@ -255,6 +294,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
         points.removeAll()
         removeAnimation(forKey: "yap.trail.fade")
         path = nil
+        bands.forEach { $0.path = nil }
         isHidden = true
     }
 
@@ -280,8 +320,67 @@ final class YapGlideTrailLayer: CAShapeLayer {
             // The finger is resting: only the point under it is left.
             points = [head]
         }
-        path = Self.ribbon(through: points.map(\.point), ages: points.map { now - $0.time })
+        let places = points.map(\.point), ages = points.map { now - $0.time }
+        path = Self.ribbon(through: places, ages: ages)
         if glows { shadowPath = path }
+        if let gradient { paint(gradient, through: places, ages: ages) }
+    }
+
+    /// Fills the ribbon in the gradient's colors: neighbors of one color as one piece.
+    private func paint(
+        _ gradient: YapKeyboardSurfacePalette.GlideTrailGradient, through places: [CGPoint], ages: [CFTimeInterval]
+    ) {
+        var used = 0
+        func fill(_ path: CGPath?, _ color: Int) {
+            guard let path, gradient.fills.indices.contains(color) else { return }
+            if used == bands.count {
+                let band = CAShapeLayer()
+                band.actions = ["path": NSNull(), "fillColor": NSNull(), "hidden": NSNull()]
+                addSublayer(band)
+                bands.append(band)
+            }
+            bands[used].path = path
+            bands[used].fillColor = gradient.fills[color].cgColor
+            used += 1
+        }
+        func color(at index: Int) -> Int {
+            let sample = points[index]
+            return gradient.palette.index(
+                progress: points.count > 1 ? CGFloat(index) / CGFloat(points.count - 1) : 1,
+                speed: sample.speed / YapGlideTrailGeometry.fullSpeed,
+                distance: sample.distance
+            )
+        }
+        if points.count == 1 {
+            fill(path, color(at: 0))
+        } else if points.count > 1 {
+            let sides = Self.sides(through: places, ages: ages)
+            var start = 0
+            while start < points.count - 1 {
+                let shade = color(at: start + 1)
+                var end = start + 1
+                while end < points.count - 1, color(at: end + 1) == shade { end += 1 }
+                let piece = CGMutablePath()
+                piece.move(to: sides.left[start])
+                for index in (start + 1)...end { piece.addLine(to: sides.left[index]) }
+                for index in (start...end).reversed() { piece.addLine(to: sides.right[index]) }
+                piece.closeSubpath()
+                fill(piece, shade)
+                // Round where it meets the next piece, so a turn leaves no notch, and under
+                // the finger. A piece of its own: it may wind the other way.
+                let half = Self.headHalfWidth * Self.width(at: ages[end])
+                fill(CGPath(ellipseIn: CGRect(
+                    x: places[end].x - half, y: places[end].y - half, width: 2 * half, height: 2 * half
+                ), transform: nil), shade)
+                start = end
+            }
+        }
+        for band in bands.dropFirst(used) { band.path = nil }
+    }
+
+    /// How wide the ribbon is at a point of this age: nothing at the tail, 1 at the finger.
+    private static func width(at age: CFTimeInterval) -> CGFloat {
+        CGFloat(max(0, min(1, 1 - age / lifetime))).squareRoot()
     }
 
     /// The outline of a ribbon through `points`, as wide as each point is young.
@@ -296,6 +395,23 @@ final class YapGlideTrailLayer: CAShapeLayer {
             ))
             return path
         }
+        let (left, right) = sides(through: points, ages: ages)
+        path.move(to: left[0])
+        for point in left.dropFirst() { path.addLine(to: point) }
+        for point in right.reversed() { path.addLine(to: point) }
+        path.closeSubpath()
+        // A round end under the finger, drawn the way round the ribbon is: the other way,
+        // the two would cancel out where they overlap and leave a nick in it.
+        path.move(to: CGPoint(x: head.x + headHalfWidth, y: head.y))
+        path.addArc(center: head, radius: headHalfWidth, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
+        path.closeSubpath()
+        return path
+    }
+
+    /// The ribbon's two edges: a point on each for every point of the path.
+    private static func sides(
+        through points: [CGPoint], ages: [CFTimeInterval]
+    ) -> (left: [CGPoint], right: [CGPoint]) {
         var left: [CGPoint] = []
         var right: [CGPoint] = []
         left.reserveCapacity(points.count)
@@ -313,22 +429,12 @@ final class YapGlideTrailLayer: CAShapeLayer {
                 dx = 1
                 dy = 0
             }
-            // Thinner the older the point: nothing at the tail, full width at the finger.
-            let youth = CGFloat(max(0, min(1, 1 - ages[index] / lifetime)))
-            let half = headHalfWidth * youth.squareRoot()
+            // Thinner the older the point.
+            let half = headHalfWidth * width(at: ages[index])
             left.append(CGPoint(x: points[index].x - dy * half, y: points[index].y + dx * half))
             right.append(CGPoint(x: points[index].x + dy * half, y: points[index].y - dx * half))
         }
-        path.move(to: left[0])
-        for point in left.dropFirst() { path.addLine(to: point) }
-        for point in right.reversed() { path.addLine(to: point) }
-        path.closeSubpath()
-        // A round end under the finger, drawn the way round the ribbon is: the other way,
-        // the two would cancel out where they overlap and leave a nick in it.
-        path.move(to: CGPoint(x: head.x + headHalfWidth, y: head.y))
-        path.addArc(center: head, radius: headHalfWidth, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
-        path.closeSubpath()
-        return path
+        return (left, right)
     }
 }
 
@@ -514,6 +620,7 @@ public final class YapCalloutOverlayView: UIView {
         trailFades = !reduceMotion
         trail.frame = bounds
         trail.tint = palette.glideTrailFill
+        trail.gradient = palette.glideTrailGradient
         trail.glows = palette.glideTrailGlows
         trail.begin(points: points)
     }
@@ -652,6 +759,7 @@ public final class YapCalloutOverlayView: UIView {
     private func restyle() {
         // The theme or its appearance changed: a trail under a finger changes with it.
         trail?.tint = palette.glideTrailFill
+        trail?.gradient = palette.glideTrailGradient
         trail?.glows = palette.glideTrailGlows
         for callout in callouts where callout.touchID != nil {
             callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)

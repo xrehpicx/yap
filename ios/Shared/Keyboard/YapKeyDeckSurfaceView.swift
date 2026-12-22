@@ -143,7 +143,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             accessibility: .current,
             theme: session.settings.themeID,
             themeAppearance: session.settings.themeAppearance,
-            blendsWithDock: session.settings.blendWithBottomDock
+            blendsWithDock: session.settings.blendWithBottomDock,
+            glideTrailColor: session.settings.glideTrailColor
         )
         super.init(frame: .zero)
 
@@ -246,6 +247,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         apply(effects, now: now, prior: [])
         let snapshot = arbiter.snapshot
         session.surfaceDidLayout(barHeight: snapshot.accessoryBarFrame.height, width: snapshot.size.width)
+        session.surfaceInsetsDidChange(left: snapshot.request.safeAreaLeft, right: snapshot.request.safeAreaRight)
     }
 
     private func renderIfNeeded() {
@@ -340,7 +342,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             accessibility: .current,
             theme: session.settings.themeID,
             themeAppearance: session.settings.themeAppearance,
-            blendsWithDock: session.settings.blendWithBottomDock
+            blendsWithDock: session.settings.blendWithBottomDock,
+            glideTrailColor: session.settings.glideTrailColor
         )
         guard resolved != palette else { return }
         palette = resolved

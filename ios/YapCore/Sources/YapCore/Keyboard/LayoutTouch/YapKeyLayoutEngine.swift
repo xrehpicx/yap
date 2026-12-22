@@ -511,16 +511,15 @@ public enum YapKeyLayoutEngine {
         if request.showsMic, type.allowsMicKey {
             leading.append(Draft(id: .mic, label: "mic", role: .mic, x: 0, width: 0))
         }
-        // Without Globe or Mic, `123` takes the width the pair would have had.
-        let leadingWidth = leading.count == 1 ? wide : small
-
         func typing(_ output: String, alternates: [String]? = nil) -> Draft {
             character(output, x: 0, width: small, id: .bottomRow(output), alternates: alternates)
         }
         let space = Draft(id: .space, label: "space", output: " ", role: .space, x: 0, width: 0)
         var items: [BottomItem] = leading.map { draft in
             var sized = draft
-            sized.width = leadingWidth
+            // `123` is the same key whatever is beside it: what Globe and Mic leave is Space's.
+            // Without a Space, in a URL field, it takes what the pair would have had.
+            sized.width = leading.count == 1 && !type.hasSpaceKey ? wide : small
             return .fixed(sized)
         }
         switch type {

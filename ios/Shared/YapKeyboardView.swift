@@ -525,8 +525,9 @@ private struct YapLiveDot: View {
 ///                                not here: they are one UIKit touch surface,
 ///                                `YapKeyDeckSurfaceView`, laid over the space this view
 ///                                leaves under the bar by `YapKeyboardSurfaceController`.
-///                                Dictation is push-to-talk on their own Mic key, and the
-///                                letters stay on screen throughout; the bar becomes the
+///                                The microphone is at the end of the bar in every field:
+///                                hold it to talk, tap it for hands-free. The letters stay
+///                                on screen throughout, and the rest of the bar becomes the
 ///                                recording strip meanwhile.
 ///
 /// The two share a `YapKeyboardTypingSession`: this view shows its QuickType slots.
@@ -576,6 +577,8 @@ public struct YapKeyboardView: View {
     @State private var drawer: Drawer? = nil
     @State private var selectedWindow: YapCatchUpWindow
     @State private var isHolding = false
+    /// The finger on the bar's microphone has slid well off it: lifting is no tap.
+    @State private var hasLeftMic = false
     @State private var holdTask: Task<Void, Never>?
     @GestureState private var isVoiceDown = false
 
@@ -825,18 +828,103 @@ public struct YapKeyboardView: View {
         return nil
     }
 
+    /// Over the letters the microphone has the end of the bar to itself. It is beside
+    /// whatever else the bar shows and never part of it, so it is the same view from the
+    /// touch that starts a dictation to the lift that ends it.
     @ViewBuilder
     private var accessoryBar: some View {
-        if let state = quickTypeState {
-            quickTypeBar(state)
+        if isQwerty {
+            HStack(spacing: 0) {
+                Group {
+                    if let state = quickTypeState {
+                        quickTypeBar(state)
+                    } else {
+                        yapControlsBar
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                barMicKey
+            }
+            .padding(.leading, typing.barInsets.left)
+            .padding(.trailing, typing.barInsets.right)
+            .frame(height: barHeight)
         } else {
             yapControlsBar
         }
     }
 
+    // MARK: The Microphone on the Bar
+
+    /// How wide the microphone's part of the bar is: a full-size target round a round key.
+    private static let barMicWidth: CGFloat = 50
+
+    /// Dictation, one tap away in every field. Hold it to talk and lift to insert, or tap it
+    /// and tap again. Filled with the accent while the microphone is live.
+    private var barMicKey: some View {
+        let mic = phase.micKey
+        let size = candidateCapsuleHeight
+        return Image(systemName: mic.symbolName)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(mic.isAccentFilled ? Color.white : palette.functionKeyLabel)
+            .opacity(mic.emphasis == .dimmed ? 0.4 : 1)
+            .frame(width: size + 6, height: size)
+            .background {
+                Capsule().fill(
+                    mic.isAccentFilled ? YapTheme.accent : (isVoiceDown ? palette.functionKeyPressed : palette.functionKey)
+                )
+            }
+            .overlay(alignment: .topTrailing) {
+                // A tap opens Yap, or Settings, before anything is heard.
+                if mic.showsAttentionDot {
+                    Circle()
+                        .fill(YapTheme.accent)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -3, y: 3)
+                }
+            }
+            .shadow(color: palette.keyShadow, radius: 0, x: 0, y: 1)
+            .scaleEffect(isVoiceDown ? 0.94 : 1)
+            .animation(.snappy(duration: 0.14), value: isVoiceDown)
+            .animation(.snappy(duration: 0.2), value: mic)
+            .frame(width: Self.barMicWidth, height: barHeight)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($isVoiceDown) { _, state, _ in state = true }
+                    .onChanged { value in
+                        let hasLeft = hypot(value.translation.width, value.translation.height) > 48
+                        if hasLeftMic != hasLeft { hasLeftMic = hasLeft }
+                    }
+            )
+            .onChange(of: isVoiceDown) { _, down in
+                if down {
+                    voicePressBegan()
+                } else if hasLeftMic, !isHolding {
+                    holdTask?.cancel()
+                    holdTask = nil
+                } else {
+                    voicePressEnded()
+                }
+                if !down { hasLeftMic = false }
+            }
+            .onDisappear {
+                // The letters went with a finger still on it: a hold ends as a lift would.
+                holdTask?.cancel()
+                holdTask = nil
+                guard isHolding else { return }
+                isHolding = false
+                actions.onVoiceHoldEnded()
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(mic.accessibilityLabel)
+            .accessibilityAddTraits(mic.isAccentFilled ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { actions.onVoiceTap() }
+            .accessibilityIdentifier("yap_keyboard_bar_mic")
+    }
+
     /// Slot 0 keeps what was typed or offers to take a correction back, slot 1 is the best
-    /// candidate, slot 2 the next. The three slots are the whole bar: there is no button
-    /// beside them, and none that leaves the letters.
+    /// candidate, slot 2 the next. They share what the microphone leaves of the bar evenly,
+    /// and nothing on it leaves the letters.
     ///
     /// Hairlines stand between ordinary predictions. The ones on either side of the
     /// candidate that will be applied are hidden, so its capsule stands by itself.
@@ -892,10 +980,11 @@ public struct YapKeyboardView: View {
         .accessibilityIdentifier("yap_keyboard_undo_delete")
     }
 
-    /// Height of the capsule round the candidate that will be applied: 36 pt under a
-    /// full-height bar, less where the bar itself is shorter.
+    /// Height of the capsule round the candidate that will be applied, and of the
+    /// microphone beside it: 34 pt with 5 pt over it and under it in portrait, and the same
+    /// air round a lower one where the bar is lower.
     private var candidateCapsuleHeight: CGFloat {
-        min(36, max(barHeight - 6, 22))
+        min(34, max(barHeight - 10, 22))
     }
 
     @ViewBuilder
@@ -909,7 +998,7 @@ public struct YapKeyboardView: View {
                     .foregroundStyle(candidate.willAutoApply ? palette.activeCandidateLabel : palette.candidateLabel)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity)
                     .frame(height: candidateCapsuleHeight)
                     .background {

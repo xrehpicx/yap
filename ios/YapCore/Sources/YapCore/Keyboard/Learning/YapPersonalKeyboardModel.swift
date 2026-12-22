@@ -19,9 +19,10 @@ public struct YapVocabularyTerm: Equatable, Hashable, Sendable {
 /// follow which words. Sentences are not kept, and nothing here goes over the network.
 ///
 /// **Privacy.** Every method that learns asks whether the field is sensitive, and does
-/// nothing if it is, if Privacy Lock is on, or if learning is switched off. Words, swipe
-/// habits and emoji are not handed out either while locked or switched off. The words the
-/// user stopped Yap correcting and the thumb drift still apply: neither shows anything.
+/// nothing if it is, if Privacy Lock is on, or if learning is switched off. Turning Privacy
+/// Lock on also wipes everything here from memory. While learning is only switched off,
+/// words, swipe habits and emoji are kept but not handed out; the words the user stopped Yap
+/// correcting and the thumb drift still apply, as neither shows anything.
 ///
 /// **Size.** Every table has a fixed capacity and drops what counts least when it is full.
 /// Full, it takes under 1.5 MB (`approximateByteCount`).
@@ -120,6 +121,9 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     private var learningEnabled: Bool
     private var privacyLocked: Bool
     private var hasUnsavedChanges = false
+    /// Privacy Lock emptied `state`, and the file has not been taken in again since. Until it
+    /// is, `state` must not be written over the file.
+    private var wasWipedByLock = false
     private var currentEpoch = 0
     private var held: [WeakHeld] = []
 
@@ -169,21 +173,35 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     /// What is already known stays until `resetAllLearnedData()`.
     public var isLearningEnabled: Bool {
         get { read { _ in learningEnabled } }
-        set { set(\.learningEnabled, to: newValue) }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            guard learningEnabled != newValue else { return }
+            learningEnabled = newValue
+            beginEpoch()
+        }
     }
 
     /// Yap's Privacy Lock. On, nothing is learned and nothing learned is suggested.
+    ///
+    /// The moment it goes on, everything learned is wiped from memory, saved or not, and
+    /// turning it off does not bring it back. A saved file is left alone and not read while
+    /// locked; the first `refresh` or `flush` after that takes it in again. To delete it too,
+    /// use `resetAllLearnedData()`.
     public var isPrivacyLocked: Bool {
         get { read { _ in privacyLocked } }
-        set { set(\.privacyLocked, to: newValue) }
-    }
-
-    private func set(_ condition: ReferenceWritableKeyPath<YapPersonalKeyboardModel, Bool>, to value: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard self[keyPath: condition] != value else { return }
-        self[keyPath: condition] = value
-        beginEpoch()
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            guard privacyLocked != newValue else { return }
+            privacyLocked = newValue
+            if newValue {
+                state = State(limits: limits)
+                hasUnsavedChanges = false
+                wasWipedByLock = true
+            }
+            beginEpoch()
+        }
     }
 
     /// Whether something typed in a field may be learned right now.
@@ -693,8 +711,9 @@ extension YapPersonalKeyboardModel {
         try catchUp()
 
         lock.lock()
-        guard hasUnsavedChanges else {
-            // Another process reset the model: there is nothing left to save.
+        guard hasUnsavedChanges, !wasWipedByLock else {
+            // Another process reset the model, or Privacy Lock wiped it: there is nothing
+            // left to save, or the file has to be taken in first.
             lock.unlock()
             return false
         }
@@ -797,6 +816,15 @@ extension YapPersonalKeyboardModel {
             lock.unlock()
             knownFile = nil
         }
+        // Under Privacy Lock what was saved stays on the disk.
+        lock.lock()
+        let isLocked = privacyLocked
+        if !isLocked, wasWipedByLock {
+            wasWipedByLock = false
+            knownFile = nil
+        }
+        lock.unlock()
+        guard !isLocked else { return }
         guard let identity = Self.identity(of: storageURL), identity != knownFile else { return }
         guard (identity.size ?? 0) <= Self.maximumFileBytes else { return }
         guard let data = try? Data(contentsOf: storageURL) else { throw StorageError.unreadable }
@@ -806,6 +834,8 @@ extension YapPersonalKeyboardModel {
         let today = YapRecencyDecay.day(of: now())
         lock.lock()
         defer { lock.unlock() }
+        // The lock went on while the file was being read. It is read again after it.
+        guard !privacyLocked, !wasWipedByLock else { return }
         if state.isEmpty {
             state = loaded
         } else {

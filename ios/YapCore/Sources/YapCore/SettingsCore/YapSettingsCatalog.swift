@@ -103,6 +103,11 @@ public enum YapSettingsCatalog {
             keywords: ["glide", "swipe", "slide to type", "ribbon"],
             page: .keyboard, tier: .fineTune, keyPath: \State.glideTrailWidth
         ).erased(),
+        YapSetting(
+            id: "keyboard.trailColor", title: "Swipe Trail Color",
+            keywords: ["glide", "slide to type", "colour", "ribbon"] + YapGlideTrailColor.presets.map(\.title),
+            page: .keyboard, tier: .fineTune, keyPath: \State.keyboard.glideTrailColor
+        ).erased(),
         fineTune("keyboard.glideTyping", "Slide to Type", ["glide", "swipe", "gesture"], \.glideTyping),
         fineTune("keyboard.checkSpelling", "Check Spelling", ["spellcheck", "misspelled"], \.checkSpelling),
         fineTune("keyboard.predictiveBar", "Predictive Text Bar", ["suggestions", "quicktype"], \.predictiveTextBar),

@@ -241,7 +241,7 @@ final class YapKeyboardUnifiedTests: XCTestCase {
     // MARK: - Settings
 
     func testTheFourNewSettingsSitSideBySide() throws {
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 26, "21, two from each of two branches, and the dock switch")
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 27, "21, two from each of two branches, the dock switch and the trail's color")
         let defaults = YapKeyboardPreferences.default
         XCTAssertTrue(defaults.glideTyping)
         XCTAssertTrue(defaults.gboardGestures)
@@ -313,6 +313,60 @@ final class YapKeyboardUnifiedTests: XCTestCase {
     }
 
     // MARK: - The Glide Trail
+
+    /// "Swipe Trail Color": saved as one word or as `#RRGGBB`, and the theme's own color for
+    /// anyone whose preferences were saved before it, or by a build with a color this one
+    /// does not know. Nothing else they chose is lost either way.
+    func testTheTrailColorIsKeptAndOldPreferencesReadAsTheThemesOwn() throws {
+        func decode(_ json: String) throws -> YapKeyboardPreferences {
+            try JSONDecoder().decode(YapKeyboardPreferences.self, from: Data(json.utf8))
+        }
+        let old = try decode(#"{"glideTyping":false,"themeID":"blank","blendWithBottomDock":false}"#)
+        XCTAssertEqual(old.glideTrailColor, .themeAccent)
+        XCTAssertEqual(old.themeID, .blank)
+        XCTAssertFalse(old.glideTyping)
+        for odd in ["\"plasma\"", "7", "null", "{}", "\"#12\""] {
+            let read = try decode(#"{"autoCorrection":false,"glideTrailColor":\#(odd)}"#)
+            XCTAssertEqual(read.glideTrailColor, .themeAccent, odd)
+            XCTAssertFalse(read.autoCorrection, odd)
+        }
+
+        for color in YapGlideTrailColor.presets + [.custom(hex: 0x12AB9F)] {
+            var preferences = YapKeyboardPreferences.default
+            preferences.glideTrailColor = color
+            let back = try JSONDecoder().decode(YapKeyboardPreferences.self, from: JSONEncoder().encode(preferences))
+            XCTAssertEqual(back, preferences, color.title)
+            XCTAssertEqual(preferences.isAtDefaults, color == .themeAccent, color.title)
+            XCTAssertEqual(preferences.resettingSettings().glideTrailColor, .themeAccent)
+            // It reaches a keyboard that is up as a change of settings and nothing else.
+            let update = YapKeyboardPreferenceUpdate.resolve(from: .default, to: preferences)
+            XCTAssertEqual(update.settings.glideTrailColor, color)
+            XCTAssertNil(update.switchesToABC)
+            XCTAssertFalse(update.forgetsLearning)
+        }
+    }
+
+    /// Whatever color is picked, it is seen on the letter caps of every theme.
+    func testEveryTrailColorIsSeenOnEveryThemesKeys() {
+        let colors = YapGlideTrailColor.presets.dropFirst() + [.custom(hex: 0x000000), .custom(hex: 0xFFFFFF), .custom(hex: 0x808080)]
+        for theme in YapKeyboardThemeID.allCases {
+            for isDark in [false, true] {
+                let variant = YapKeyboardTheme.variant(theme, isDark: isDark)
+                let cap = variant.legendBackdrop(.alpha, increaseContrast: false)
+                for color in colors {
+                    let trail = YapGlideTrailPalette(
+                        color: color, accent: variant.glideTrail(increaseContrast: false), cap: cap, isDark: isDark
+                    )
+                    for ink in trail.ramp {
+                        XCTAssertGreaterThanOrEqual(
+                            ink.contrast(against: cap.opacity(1)), YapKeyboardLegibility.symbol,
+                            "\(color.title) on \(theme.rawValue) \(isDark ? "dark" : "light")"
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     /// The trail of a gliding finger is the theme's accent, and is seen on the letter
     /// caps it is drawn over: 3 to 1 as it is seen there, its opacity counted, in every

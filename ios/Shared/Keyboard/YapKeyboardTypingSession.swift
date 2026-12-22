@@ -16,6 +16,8 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     public private(set) var hasTraits = false
     /// `needsInputModeSwitchKey`: the deck carries a Globe key of its own.
     public var showsGlobe: Bool
+    /// The bottom row carries a Mic key too. It does not: the microphone is on the bar over
+    /// the keys, in every field, and Space has the room.
     public var showsMic: Bool
 
     public init(
@@ -24,7 +26,7 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         appearance: YapKeyboardAppearanceMode = .default,
         traits: YapTextFieldTraits = YapTextFieldTraits(),
         showsGlobe: Bool = false,
-        showsMic: Bool = true
+        showsMic: Bool = false
     ) {
         self.keyboardType = keyboardType
         self.returnKeyType = returnKeyType
@@ -39,7 +41,7 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     /// Every trait is optional on the protocol: one the host leaves out gets the value a
     /// plain text field would have, and `hasTraits` says whether that hides a private one.
     @MainActor
-    public init(inputTraits: any UITextInputTraits, needsInputModeSwitchKey: Bool, showsMic: Bool = true) {
+    public init(inputTraits: any UITextInputTraits, needsInputModeSwitchKey: Bool, showsMic: Bool = false) {
         let keyboardRawValue = (inputTraits.keyboardType ?? .default).rawValue
         let contentType = inputTraits.textContentType.flatMap { $0 }?.rawValue
         self.init(
@@ -103,7 +105,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
     }
     /// Height of the accessory bar the deck is laid out under.
-    @Published public private(set) var barHeight: CGFloat = 42
+    @Published public private(set) var barHeight: CGFloat = YapCore.YapKeyboardMetrics.portraitAccessoryBarHeight
+    /// What the bar keeps clear of at its two ends: the sensor housing and the rounded
+    /// corners of an iPhone on its side, as the keys do. Nothing in portrait.
+    @Published public private(set) var barInsets: UIEdgeInsets = .zero
     /// Width of the keyboard, from the deck's own bounds.
     @Published public private(set) var surfaceWidth: CGFloat = 0
     /// What the voice key is doing, for the Mic keycap on the letter deck. Not published:
@@ -156,11 +161,48 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The glide decoder, with the user's own names and terms beside the language's
     /// words. Made the first time a finger glides, and again when the vocabulary changes.
     private var glideDecoder: YapGlideDecoder?
+    /// What the user has typed since the keyboard came up: the words they use, which
+    /// follow which, and which swipes they put right. It tips close calls between swiped
+    /// words, and a word typed twice can be swiped. In memory only: it has no file, and
+    /// `end()` empties it with everything else that was typed.
+    private let recentWriting = YapPersonalKeyboardModel(
+        storageURL: nil,
+        limits: YapPersonalKeyboardModel.Limits(
+            unigrams: 1_000, bigrams: 2_000, trigrams: 500, swipeCorrections: 64, refusals: 64, emoji: 16
+        )
+    )
+    /// Privacy Lock: nothing typed is noted, not even for as long as the keyboard is up, and
+    /// what was noted before it went on is forgotten.
+    public var isPrivacyLocked: Bool {
+        get { recentWriting.isPrivacyLocked }
+        set {
+            guard recentWriting.isPrivacyLocked != newValue else { return }
+            recentWriting.isPrivacyLocked = newValue
+            if newValue {
+                // The bar may be showing words that were just forgotten, a swipe's
+                // alternates among them. It is emptied now, not when the next one is ready.
+                coordinator.forgetSuggestions()
+                newestGeneration.invalidate()
+                displayedGeneration = nil
+                if quickType != coordinator.quickType { quickType = coordinator.quickType }
+                if wordState != .unknown {
+                    wordState = .unknown
+                    onHitboxContextChange?()
+                }
+            }
+            // A bar that was never asked for needs no other in its place, and the text
+            // field is not to be asked yet.
+            guard requestedGeneration != nil else { return }
+            requestedGeneration = nil
+            refreshQuickType()
+        }
+    }
     private var lastDocumentID: String?
     private var retryScheduled = false
     /// What the deck last measured, waiting for the turn of the run loop it is published on.
     private var pendingSurface: (barHeight: CGFloat, width: CGFloat)?
     private var surfacePublishScheduled = false
+    private var pendingInsets: UIEdgeInsets?
 
     /// - Parameter deferInitialSessionSync: `true` in the keyboard extension, which builds
     ///   the session in `viewDidLoad`, before the app in front has finished connecting.
@@ -193,6 +235,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.policy = coordinator.policy
         self.lastDocumentID = deferInitialSessionSync ? nil : bridge.documentIdentifier
         coordinator.quickTypeMode = .deferred
+        coordinator.personalModel = recentWriting
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
     }
 
@@ -247,6 +290,17 @@ public final class YapKeyboardTypingSession: ObservableObject {
             self.pendingSurface = nil
             if self.barHeight != measured.barHeight { self.barHeight = measured.barHeight }
             if self.surfaceWidth != measured.width { self.surfaceWidth = measured.width }
+        }
+    }
+
+    /// The same for the room the bar keeps at its ends: published on the next turn too.
+    func surfaceInsetsDidChange(left: CGFloat, right: CGFloat) {
+        let insets = UIEdgeInsets(top: 0, left: left, bottom: 0, right: right)
+        pendingInsets = insets
+        guard barInsets != insets else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let insets = self.pendingInsets, self.barInsets != insets else { return }
+            self.barInsets = insets
         }
     }
 
@@ -347,13 +401,21 @@ public final class YapKeyboardTypingSession: ObservableObject {
     func glide(points: [CGPoint], snapshot: YapKeyLayoutSnapshot, now: TimeInterval) -> Bool {
         guard allowsGlide, isDeckActive, let geometry = YapGlideKeyboardGeometry(snapshot: snapshot)
         else { return false }
-        let candidates = decoder().decode(
+        var decoder = decoder()
+        // Words typed a moment ago that no list has: read afresh, there are never many.
+        let own = recentWriting.frequentWords(limit: Self.maximumRecentWords)
+            .filter { word in !decoder.lexicons.contains { $0.contains(word) } }
+        if !own.isEmpty { decoder.lexicons.append(YapGlideLexicon(userWords: own)) }
+        let candidates = decoder.decode(
             path: points, geometry: geometry, previousWord: coordinator.previousWordHint
         )
         guard !candidates.isEmpty else { return false }
         let result = finish(coordinator.handleGlide(candidates: candidates.map(\.word), now: now), now: now)
         return result.contains(.glideInserted)
     }
+
+    /// The most words of the user's own that a swipe is read against beside the lists.
+    private static let maximumRecentWords = 200
 
     /// Parses the word list ahead of the first glide, off the main thread: a few
     /// milliseconds, each time the keyboard comes up where words can be glided. Not
@@ -410,7 +472,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         // Contact names and the terms Yap has learned, written the way the user writes them.
         let own = YapGlideLexicon(userWords: coordinator.corrector.vocabularyTerms)
         if own.count > 0 { lexicons.append(own) }
-        let decoder = YapGlideDecoder(lexicons: lexicons)
+        let decoder = YapGlideDecoder(lexicons: lexicons, personalization: recentWriting)
         glideDecoder = decoder
         return decoder
     }
@@ -493,6 +555,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         wordState = .unknown
         releaseGlide()
         let result = coordinator.handleDisappear()
+        recentWriting.resetAllLearnedData()
         checker.forget()
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
         onResult?(result, Self.now())
