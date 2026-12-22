@@ -407,6 +407,66 @@ final class OpenLoopStoreLockTests: XCTestCase {
         XCTAssertFalse(manager.fileExists(atPath: target.path))
     }
 
+    private func protectionClass(_ url: URL) -> Int32 {
+        let file = open(url.path, O_RDONLY | O_CLOEXEC)
+        defer { close(file) }
+        return fcntl(file, F_GETPROTECTIONCLASS)
+    }
+
+    /// By a second name the lock could be the store itself, which would lose its protection.
+    func testALockThatIsAnotherNameOfTheStoreStopsTheChange() throws {
+        AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex")], to: url)
+        let file = open(url.path, O_RDWR | O_CLOEXEC)
+        XCTAssertEqual(fcntl(file, F_SETPROTECTIONCLASS, YapNoFollowFolder.completeUnlessOpen), 0)
+        close(file)
+        let before = try Data(contentsOf: url), lock = AmbientOpenLoopStore.lockURL(for: url)
+        XCTAssertEqual(protectionClass(url), YapNoFollowFolder.completeUnlessOpen, "or a change of it would not show")
+        try manager.removeItem(at: lock)
+        try manager.linkItem(at: url, to: lock)
+
+        XCTAssertThrowsError(try YapNoFollowFolder(root, creating: false).holdingLock(lock.lastPathComponent) { XCTFail("ran without a lock") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused)
+        }
+        XCTAssertEqual(AmbientOpenLoopStore.delete(id: "a", in: url).map(\.id), ["a"])
+        AmbientOpenLoopStore.save([], to: url)
+        XCTAssertEqual(protectionClass(url), YapNoFollowFolder.completeUnlessOpen)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+
+        try manager.removeItem(at: lock)
+        XCTAssertEqual(AmbientOpenLoopStore.delete(id: "a", in: url), [])
+    }
+
+    func testALockWithSomethingInItStopsTheChange() throws {
+        AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex")], to: url)
+        let lock = AmbientOpenLoopStore.lockURL(for: url)
+        try Data("mine".utf8).write(to: lock)
+        XCTAssertThrowsError(try YapNoFollowFolder(root, creating: false).holdingLock(lock.lastPathComponent) { XCTFail("ran without a lock") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused)
+        }
+        XCTAssertEqual(AmbientOpenLoopStore.delete(id: "a", in: url).map(\.id), ["a"])
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url).map(\.id), ["a"])
+        XCTAssertEqual(try Data(contentsOf: lock), Data("mine".utf8))
+    }
+
+    func testANameThatReadsAsDotsOrNothingIsRefused() throws {
+        for path in ["file:///tmp/%CC%81.", "file:///tmp/.%E2%80%8D.", "file:///tmp/%E2%80%8B.."] {
+            XCTAssertNil(YapNoFollowFolder.checkedPath(try XCTUnwrap(URL(string: path))), path)
+        }
+        let opened = try YapNoFollowFolder(root, creating: false)
+        for coded in ["%CC%81.", ".%E2%80%8D.", "%E2%80%8B..", ".%C2%AD.", "%EF%BB%BF.", "..%EF%B8%8F", "%E2%80%8B"] {
+            let name = try XCTUnwrap(coded.removingPercentEncoding)
+            XCTAssertThrowsError(try opened.replace(name, with: Data("1".utf8), maxBytes: 9, temporaryName: "t"), coded) {
+                XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused, coded)
+            }
+            for path in [coded, coded + "/loops.json"] {
+                let url = try XCTUnwrap(URL(string: URL(fileURLWithPath: root.path, isDirectory: true).absoluteString + path), path)
+                XCTAssertNil(YapNoFollowFolder.checkedPath(url), path)
+                AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex")], to: url)
+            }
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), [])
+    }
+
     /// The name is taken from the URL, so the URL has to be checked before it is taken apart.
     func testAURLThatHidesSomethingIsNotWritten() throws {
         let folder = root.absoluteString.hasSuffix("/") ? root.absoluteString : root.absoluteString + "/"

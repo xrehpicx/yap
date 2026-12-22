@@ -462,6 +462,34 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
         XCTAssertNil(YapNoFollowFolder.checkedPath(URL(string: "https://example.com/a")!))
     }
 
+    /// They read as `.`, `..` or nothing.
+    private let disguisedDots = [
+        "%CC%81.", ".%CC%81", ".%E2%80%8D.", "%E2%80%8B..", "%E2%80%8B.", "..%E2%80%8F", ".%C2%AD.", "%EF%BB%BF..", ".%EF%B8%8F.",
+        "%E2%80%AE..", ".%E2%81%A0", ".%E2%81%A5.", "%E1%A0%8E..", "%E3%85%A4..", ".%F3%A0%84%80.", "%F3%A0%80%81..", "..%01", ".%7F.",
+        "%E2%80%A8..", "%E2%80%8B%CC%81.%E2%80%8D", "%E2%80%8B", "%CC%81", "%E2%80%8D%EF%B8%8F",
+    ]
+
+    func testAFileNameThatReadsAsDotsOrNothingIsRefused() throws {
+        for path in ["file:///tmp/%CC%81.", "file:///tmp/.%E2%80%8D.", "file:///tmp/%E2%80%8B.."] {
+            XCTAssertNil(YapNoFollowFolder.checkedPath(try XCTUnwrap(URL(string: path))), path)
+        }
+        let folder = try YapNoFollowFolder(root, creating: false)
+        for name in try [".", "..", ""] + disguisedDots.map({ try XCTUnwrap($0.removingPercentEncoding) }) {
+            let calls: [() throws -> Void] = [
+                { _ = try folder.contents(of: name, maxBytes: 9) }, { try folder.remove(name) },
+                { try folder.replace(name, with: Data("1".utf8), maxBytes: 9, temporaryName: "t") },
+                { try folder.replace("x", with: Data("1".utf8), maxBytes: 9, temporaryName: name) },
+                { try folder.holdingLock(name) { XCTFail("ran without a lock") } },
+            ]
+            for (index, call) in calls.enumerated() {
+                XCTAssertThrowsError(try call(), "\(name.debugDescription) \(index)") {
+                    XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused, "\(name.debugDescription) \(index)")
+                }
+            }
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), ["outside"], "nothing was made")
+    }
+
     func testAPathThatHidesSomethingIsRefused() throws {
         func hostile(in folder: String) -> [(String, URL?)] {
             let base = URL(string: "file://\(folder)/a/")!
@@ -482,7 +510,10 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
                 ("one before the last dots", URL(string: "file://\(folder)/x/%CC%81..")),
                 ("a spacing and an enclosing mark", URL(string: "file://\(folder)/%E0%A4%83..%E2%83%9D/x")),
                 ("one not coded", URL(fileURLWithPath: folder + "/\u{0301}../x")),
-            ]
+                ("one dot", URL(string: "file://\(folder)/./x")), ("one coded dot", URL(string: "file://\(folder)/%2E/x")),
+            ] + disguisedDots.flatMap { name in
+                [("\(name) last", URL(string: "file://\(folder)/\(name)")), ("\(name) inside", URL(string: "file://\(folder)/\(name)/x"))]
+            }
         }
         XCTAssertNil(YapNoFollowFolder.checkedPath(try XCTUnwrap(URL(string: "file:///private/tmp/%CC%81../x"))))
         for (name, url) in hostile(in: "/tmp") {
@@ -502,7 +533,7 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
     }
 
     func testAnUnusualButHonestPathIsKept() throws {
-        for path in ["/a b/caf\u{E9}/x?#;%41", "/a/..b/c..", "/a/\u{0301}x", "/a/\u{0301}...", "/a/\u{0301}.x", "/a%2F..%2Fb"] {
+        for path in ["/a b/caf\u{E9}/x?#;%41", "/a/..b/c..", "/a/\u{0301}x", "/a/\u{0301}...", "/a/\u{0301}.x", "/a%2F..%2Fb", "/a/.\u{200B}x", "/a/\u{1F469}\u{200D}\u{1F4BB}/\u{2764}\u{FE0F}"] {
             let checked = YapNoFollowFolder.checkedPath(URL(fileURLWithPath: path, isDirectory: true))
             XCTAssertEqual(checked, path)
         }
@@ -511,6 +542,72 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
         try folder.replace(name, with: Data("1".utf8), maxBytes: 9, temporaryName: "t")
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.appendingPathComponent("new").path).count, 1)
         XCTAssertEqual(try folder.contents(of: name, maxBytes: 9), Data("1".utf8))
+    }
+
+    // MARK: What Is Not Just a Lock
+
+    private func protectionClass(_ url: URL) -> Int32 {
+        let file = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+        defer { close(file) }
+        return fcntl(file, F_GETPROTECTIONCLASS)
+    }
+
+    /// By a second name the lock could be the ledger itself, which would lose its protection.
+    func testALockThatIsAnotherNameOfTheLedgerIsRefused() throws {
+        let store = store(in: folder), lock = folder.appendingPathComponent("tape-edits.lock")
+        _ = try store.ticket(now: noon)
+        let ledger = Darwin.open(store.fileURL.path, O_RDWR | O_CLOEXEC)
+        XCTAssertEqual(fcntl(ledger, F_SETPROTECTIONCLASS, YapNoFollowFolder.completeUnlessOpen), 0)
+        close(ledger)
+        let before = try Data(contentsOf: store.fileURL), protection = protectionClass(store.fileURL)
+        XCTAssertEqual(protection, YapNoFollowFolder.completeUnlessOpen, "or a change of it would not show")
+        try manager.removeItem(at: lock)
+        try manager.linkItem(at: store.fileURL, to: lock)
+
+        XCTAssertThrowsError(try YapNoFollowFolder(folder, creating: false).holdingLock("tape-edits.lock") { XCTFail("ran without a lock") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused)
+        }
+        assertRefused(store)
+        XCTAssertEqual(protectionClass(store.fileURL), protection)
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), before)
+
+        try manager.removeItem(at: lock)
+        XCTAssertNoThrow(try store.ticket(now: noon))
+    }
+
+    func testOnlyAnEmptyFileWithOneNameIsALock() throws {
+        let opened = try YapNoFollowFolder(root, creating: false)
+        let full = root.appendingPathComponent("full"), linked = root.appendingPathComponent("linked")
+        try Data("mine".utf8).write(to: full)
+        try Data().write(to: linked)
+        try manager.linkItem(at: linked, to: root.appendingPathComponent("other"))
+        XCTAssertEqual(mkfifo(root.appendingPathComponent("pipe").path, 0o600), 0)
+        for url in [full, linked] {
+            let file = Darwin.open(url.path, O_RDWR | O_CLOEXEC)
+            XCTAssertEqual(fcntl(file, F_SETPROTECTIONCLASS, YapNoFollowFolder.completeUnlessOpen), 0)
+            close(file)
+        }
+        for name in ["full", "linked", "other", "pipe"] {
+            XCTAssertThrowsError(try opened.holdingLock(name) { XCTFail("ran without a lock") }, name) {
+                XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused, name)
+            }
+        }
+        for url in [full, linked] { XCTAssertEqual(protectionClass(url), YapNoFollowFolder.completeUnlessOpen) }
+        XCTAssertEqual(try Data(contentsOf: full), Data("mine".utf8))
+    }
+
+    /// It was a lock when it was opened, and is another file's second name once it is had.
+    func testALockThatIsLinkedWhileWaitingIsRefused() throws {
+        let opened = try YapNoFollowFolder(root, creating: false), time = TestClock()
+        let url = root.appendingPathComponent("lock"), letGo = try holdLock(url)
+        time.onSleep = { _ in
+            guard time.sleeps.count == 1 else { return }
+            Darwin.link(url.path, self.root.appendingPathComponent("other").path)
+            letGo()
+        }
+        XCTAssertThrowsError(try opened.holdingLock("lock", timeout: 0.2, clock: time.clock) { XCTFail("ran without a lock") }) {
+            XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused)
+        }
     }
 
     // MARK: Waiting for the Lock

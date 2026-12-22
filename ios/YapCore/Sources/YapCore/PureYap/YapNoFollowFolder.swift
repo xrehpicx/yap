@@ -15,8 +15,8 @@ final class YapNoFollowFolder {
     enum Failure: Error, Equatable {
         /// There is no such folder.
         case missing
-        /// A link, something that is not a plain file, a path with `..`, or a file that is
-        /// larger than it may be.
+        /// A link, something that is not a plain file, a path with `.` or `..`, a file that is
+        /// larger than it may be, or a lock file that is more than a lock.
         case refused
         /// Somebody else held the lock for as long as this could wait. Nothing was done.
         case lockTimeout
@@ -184,13 +184,25 @@ final class YapNoFollowFolder {
     }
 
     private func isFile(_ file: Int32, stillNamed name: String) throws -> Bool {
-        var held = stat(), named = stat()
-        guard fstat(file, &held) == 0 else { throw Failure.unavailable }
+        guard let held = try Self.lockInfo(file) else { return false }
+        var named = stat()
         guard fstatat(descriptor, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
             if errno == ENOENT { return false }
             throw Self.failure(errno)
         }
         return held.st_dev == named.st_dev && held.st_ino == named.st_ino
+    }
+
+    /// `nil` when the file was deleted since it was opened. Throws `refused` for one that is not
+    /// just a lock: ours is an empty file with one name. By a second name it could be the very
+    /// file the lock is for, and lose its protection as a lock does.
+    private static func lockInfo(_ file: Int32) throws -> stat? {
+        var info = stat()
+        guard fstat(file, &info) == 0 else { throw Failure.unavailable }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink <= 1, info.st_size == 0 else {
+            throw Failure.refused
+        }
+        return info.st_nlink == 1 ? info : nil
     }
 
     /// With `O_CREAT` alone, APFS can say there is no such folder when several create the file
@@ -205,13 +217,18 @@ final class YapNoFollowFolder {
                 if file < 0, errno == EEXIST || errno == ENOENT { continue }
             }
             guard file >= 0 else { throw Self.failure(errno) }
-            guard Self.size(ofFile: file) != nil else {
+            do {
+                // Before anything about it is changed.
+                if try Self.lockInfo(file) != nil {
+                    // It is empty, and has to open while the iPhone is locked.
+                    _ = Self.protect(file, Self.noProtection)
+                    return file
+                }
+            } catch {
                 close(file)
-                throw Failure.refused
+                throw error
             }
-            // It is empty, and has to open while the iPhone is locked.
-            _ = Self.protect(file, Self.noProtection)
-            return file
+            close(file)
         }
         throw Failure.unavailable
     }
@@ -245,7 +262,7 @@ final class YapNoFollowFolder {
         }
         // `url.path` will not do. It leaves `%00` and `%2F` as they are, as if that was the name.
         var path = url.path(percentEncoded: false)
-        guard path.utf8.first == slash, isPlain(url.absoluteString), !hasParentOrNul(path.utf8) else { return nil }
+        guard path.utf8.first == slash, isPlain(url.absoluteString), hasOnlyNames(path.utf8) else { return nil }
         while path.utf8.count > 1, path.utf8.last == slash { path.unicodeScalars.removeLast() }
         let bytes = Array(path.utf8)
         // The system's own links, and the only ones there may be: temporary folders and some
@@ -259,22 +276,28 @@ final class YapNoFollowFolder {
     private static let slash = UInt8(ascii: "/")
 
     /// Bytes, not characters: an accent after a slash makes the two one character.
-    private static func hasParentOrNul<Bytes: Collection>(_ bytes: Bytes) -> Bool where Bytes.Element == UInt8 {
-        bytes.contains(0) || bytes.split(separator: slash).contains { isParent(String(decoding: $0, as: UTF8.self)) }
+    private static func hasOnlyNames<Bytes: Collection>(_ bytes: Bytes) -> Bool where Bytes.Element == UInt8 {
+        !bytes.contains(0) && bytes.split(separator: slash).allSatisfy { isName(String(decoding: $0, as: UTF8.self)) }
     }
 
-    /// `..`, also with accents before, on or after the dots: it reads as `..` and is no name of ours.
-    private static func isParent(_ name: String) -> Bool {
-        name.unicodeScalars.lazy.filter {
-            switch $0.properties.generalCategory {
-            case .nonspacingMark, .spacingMark, .enclosingMark: return false
-            default: return true
-            }
-        }.elementsEqual("..".unicodeScalars)
+    /// `false` for `.`, `..` and nothing at all, also with accents or characters that do not show
+    /// before, on or after the dots: it reads as one of those and is no name of ours.
+    private static func isName(_ name: String) -> Bool {
+        let seen = name.unicodeScalars.filter { !isUnseen($0) }
+        return !seen.isEmpty && !seen.elementsEqual(".".unicodeScalars) && !seen.elementsEqual("..".unicodeScalars)
     }
 
-    /// `false` for a URL that says, or hides behind `%`, something no path of ours has: `..`, a
-    /// zero, a slash inside a name, or bytes that are not text.
+    /// Accents, and what takes up no room: joiners, direction marks, variation selectors, fillers,
+    /// control characters.
+    private static func isUnseen(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark, .format, .control, .lineSeparator, .paragraphSeparator: return true
+        default: return scalar.properties.isDefaultIgnorableCodePoint
+        }
+    }
+
+    /// `false` for a URL that says, or hides behind `%`, something no path of ours has: `.` or
+    /// `..`, a zero, a slash inside a name, or bytes that are not text.
     private static func isPlain(_ urlString: String) -> Bool {
         let coded = Array(urlString.utf8)
         var bytes: [UInt8] = []
@@ -291,7 +314,7 @@ final class YapNoFollowFolder {
             bytes.append(high << 4 | low)
             index += 3
         }
-        return !hasParentOrNul(bytes) && String(validatingUTF8: bytes.map { CChar(bitPattern: $0) } + [0]) != nil
+        return hasOnlyNames(bytes) && String(validatingUTF8: bytes.map { CChar(bitPattern: $0) } + [0]) != nil
     }
 
     private static func hexDigit(_ byte: UInt8) -> UInt8? {
@@ -333,7 +356,7 @@ final class YapNoFollowFolder {
     }
 
     private static func isFileName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && !isParent(name) && !name.utf8.contains(UInt8(ascii: "/")) && !name.utf8.contains(0)
+        isName(name) && !name.utf8.contains(slash) && !name.utf8.contains(0)
     }
 
     // MARK: Calls
