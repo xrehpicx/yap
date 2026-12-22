@@ -246,7 +246,8 @@ public struct YapMacComputeAPI: Sendable {
         switch error {
         case .timedOut: return .timeout
         case .unauthorized: return .unauthorized
-        case .badResponse, .notYap: return .badResponse
+        // Not `.unauthorized`: nobody has shown that it was the Mac that said so.
+        case .badResponse, .notYap, .unauthenticatedRefusal: return .badResponse
         case .server(let status, _): return .server(status)
         case .unreachable, .invalidEndpoint, .notPaired, .pairingNotActive: return .unreachable
         }

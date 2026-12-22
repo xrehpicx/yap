@@ -1314,81 +1314,14 @@ public struct YapHTTPResponse: Equatable, Sendable {
 }
 
 public enum YapHTTPResponseParser {
-    /// Returns a response once `data` holds a complete one, `nil` while more bytes are needed.
-    /// Handles `Content-Length`, `Transfer-Encoding: chunked`, and read-until-close bodies.
+    /// Returns a response once `data` holds a complete one, `nil` while more bytes are needed,
+    /// and `nil` for one that never will be. Handles `Content-Length`, `Transfer-Encoding:
+    /// chunked`, and read-until-close bodies. What comes from a socket is read as it arrives
+    /// instead: see `YapHTTPResponseReader`.
     public static func parse(_ data: Data, isComplete: Bool) -> YapHTTPResponse? {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let headerEnd = data.range(of: separator) else { return nil }
-        guard let head = String(data: data.subdata(in: data.startIndex..<headerEnd.lowerBound), encoding: .utf8) else {
-            return nil
-        }
-        var lines = head.components(separatedBy: "\r\n")
-        guard !lines.isEmpty else { return nil }
-        let statusParts = lines.removeFirst().split(separator: " ", maxSplits: 2)
-        guard statusParts.count >= 2, statusParts[0].hasPrefix("HTTP/"), let status = Int(statusParts[1]) else {
-            return nil
-        }
-
-        var headers: [String: String] = [:]
-        for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            headers[name] = value
-        }
-
-        let bodyData = data.subdata(in: headerEnd.upperBound..<data.endIndex)
-
-        // These never have a body, and the Mac sends a 304 without a length: done as soon
-        // as the header is in, without waiting for the connection to close.
-        if status == 304 || status == 204 {
-            return YapHTTPResponse(status: status, headers: headers, body: Data())
-        }
-
-        if let encoding = headers["transfer-encoding"], encoding.lowercased().contains("chunked") {
-            guard let decoded = decodeChunked(bodyData) else {
-                return nil
-            }
-            return YapHTTPResponse(status: status, headers: headers, body: decoded)
-        }
-
-        if let lengthText = headers["content-length"], let length = Int(lengthText), length >= 0 {
-            guard bodyData.count >= length else { return nil }
-            return YapHTTPResponse(status: status, headers: headers, body: Data(bodyData.prefix(length)))
-        }
-
-        // No length: the body runs until the peer closes.
-        guard isComplete else { return nil }
-        return YapHTTPResponse(status: status, headers: headers, body: bodyData)
-    }
-
-    /// Returns the decoded body, or `nil` while the terminating zero-size chunk is still missing.
-    static func decodeChunked(_ data: Data) -> Data? {
-        var output = Data()
-        var cursor = data.startIndex
-        let crlf = Data("\r\n".utf8)
-        while cursor < data.endIndex {
-            guard let lineEnd = data.range(of: crlf, in: cursor..<data.endIndex) else { return nil }
-            guard let sizeLine = String(data: data.subdata(in: cursor..<lineEnd.lowerBound), encoding: .utf8) else {
-                return nil
-            }
-            let sizeText = sizeLine.split(separator: ";").first.map(String.init) ?? ""
-            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16) else { return nil }
-            cursor = lineEnd.upperBound
-            if size == 0 {
-                return output
-            }
-            guard data.endIndex - cursor >= size else { return nil }
-            output.append(data.subdata(in: cursor..<(cursor + size)))
-            cursor += size
-            // Skip the CRLF after the chunk when it has arrived.
-            if data.endIndex - cursor >= 2 {
-                cursor += 2
-            } else {
-                return nil
-            }
-        }
-        return nil
+        var reader = YapHTTPResponseReader()
+        guard let response = try? reader.append(data) else { return isComplete ? reader.finish() : nil }
+        return response
     }
 }
 
@@ -1401,6 +1334,9 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
     case notYap
     /// 401 / 403: the token was revoked, or the PIN was wrong.
     case unauthorized
+    /// A pairing that is encrypted was turned down in the clear, which anyone on the network can
+    /// do. It says nothing about the pairing: never a reason to forget the Mac or its token.
+    case unauthenticatedRefusal
     case pairingNotActive
     case server(status: Int, message: String?)
 
@@ -1414,6 +1350,7 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
         case .badResponse: return "bad_response"
         case .notYap: return "not_yap"
         case .unauthorized: return "http_401"
+        case .unauthenticatedRefusal: return "unauthenticated_refusal"
         case .pairingNotActive: return "pairing_not_active"
         case .server(let status, _): return "http_\(status)"
         }
@@ -1435,6 +1372,8 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
             return "That address isn't running Yap Sync."
         case .unauthorized:
             return "Your Mac didn't accept this iPhone. Pair again."
+        case .unauthenticatedRefusal:
+            return "Yap couldn't confirm that this answer came from your Mac. If you unpaired this iPhone there, pair again."
         case .pairingNotActive:
             return "Open Yap on your Mac and choose Pair iPhone to show a PIN."
         case .server(let status, let message):
@@ -1897,7 +1836,7 @@ public final class YapNetworkTransport: YapSyncTransport {
         private let timeout: TimeInterval
         private let connectTimeout: TimeInterval
         private let queue = DispatchQueue(label: "com.yap-dictate.sync.exchange")
-        private var buffer = Data()
+        private var reader = YapHTTPResponseReader()
         private var continuation: CheckedContinuation<YapHTTPResponse, Error>?
         private var finished = false
         private var lastWaitingReason: String?
@@ -1978,14 +1917,19 @@ public final class YapNetworkTransport: YapSyncTransport {
         private func receive() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
                 guard let self else { return }
-                if let data, !data.isEmpty {
-                    self.buffer.append(data)
-                }
                 let ended = isComplete || error != nil
-                if let response = YapHTTPResponseParser.parse(self.buffer, isComplete: ended) {
+                let response: YapHTTPResponse?
+                do {
+                    response = try self.reader.append(data ?? Data()) ?? (ended ? self.reader.finish() : nil)
+                } catch {
+                    // Too large, or not HTTP. Hung up on without reading the rest.
+                    self.complete(.failure(YapPeerSyncError.badResponse))
+                    return
+                }
+                if let response {
                     self.complete(.success(response))
                 } else if ended {
-                    if let error, self.buffer.isEmpty {
+                    if let error, self.reader.isEmpty {
                         self.complete(.failure(YapPeerSyncError.unreachable(error.localizedDescription)))
                     } else {
                         self.complete(.failure(YapPeerSyncError.badResponse))
@@ -2177,6 +2121,75 @@ public final class YapKeychainTokenStore: YapSyncTokenStoring {
     private func saveSimulatorFallback(_ token: String, account: String) -> Bool {
         #if os(iOS) && targetEnvironment(simulator)
         UserDefaults.standard.set(token, forKey: simulatorKey(account: account))
+        return true
+        #else
+        return false
+        #endif
+    }
+}
+
+/// Pins in the Keychain, beside the pairing tokens and readable whenever those are.
+public struct YapKeychainPinStore: YapE2EEPinStoring {
+    public struct Failure: Error, Equatable {
+        public let status: OSStatus
+    }
+
+    private let service: String
+    private let account: String
+
+    public init(service: String = "com.yap-dictate.ios.mac-sync", account: String = "e2ee-pin") {
+        self.service = service
+        self.account = account
+    }
+
+    private func query(_ id: UUID) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "\(account).\(id.uuidString)"
+        ]
+    }
+
+    public func hasPin(_ id: UUID) throws -> Bool {
+        if hasSimulatorPin(id) { return true }
+        return try Self.isFound(SecItemCopyMatching(query(id) as CFDictionary, nil))
+    }
+
+    public func savePin(_ id: UUID) throws {
+        var attributes = query(id)
+        attributes[kSecValueData as String] = Data(String(YapPhoneSyncE2EE.version).utf8)
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status != errSecSuccess, status != errSecDuplicateItem else { return }
+        guard saveSimulatorPin(id) else { throw Failure(status: status) }
+    }
+
+    /// Only a Keychain that says there is no such item is believed. A locked one, or one that
+    /// fails, has said nothing.
+    static func isFound(_ status: OSStatus) throws -> Bool {
+        switch status {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return false
+        #if os(iOS) && targetEnvironment(simulator)
+        case errSecMissingEntitlement: return false
+        #endif
+        default: throw Failure(status: status)
+        }
+    }
+
+    // Unsigned Simulator builds have no keychain access group. Only there, as with the tokens,
+    // the app's own defaults stand in.
+    private func hasSimulatorPin(_ id: UUID) -> Bool {
+        #if os(iOS) && targetEnvironment(simulator)
+        return UserDefaults.standard.bool(forKey: "yap.sync.simulatorPin.\(service).\(account).\(id.uuidString)")
+        #else
+        return false
+        #endif
+    }
+
+    private func saveSimulatorPin(_ id: UUID) -> Bool {
+        #if os(iOS) && targetEnvironment(simulator)
+        UserDefaults.standard.set(true, forKey: "yap.sync.simulatorPin.\(service).\(account).\(id.uuidString)")
         return true
         #else
         return false

@@ -85,7 +85,17 @@ extension PhoneSyncEngine {
         }
         // Not at the hello: requests the iPhone sent in the clear just before may still be on
         // their way then. This one shows it has what it needs to never do so again.
-        devices.markEncrypted(deviceId: caller.device.deviceId)
+        // Written down before anything is done: an answer says this Mac will hold to it.
+        do {
+            guard try devices.markEncrypted(caller.device) else {
+                // Unpaired while this was being opened. Sealed, so the iPhone can believe it.
+                return seal(Self.frame(.error(401, "Unauthorized")), context: context, keys: caller.keys)
+            }
+        } catch {
+            return seal(
+                Self.frame(.error(500, "Your Mac couldn't save its paired iPhones. Check its free disk space.")),
+                context: context, keys: caller.keys)
+        }
 
         var inner = PhoneSyncHTTPRequest(
             method: request.method, path: request.path, headers: opened.frame.headers, body: opened.frame.body,
@@ -96,13 +106,14 @@ extension PhoneSyncEngine {
         let answer = inner.body.count <= limit
             ? await respond(to: inner, connection: connection)
             : .error(413, PhoneSyncHTTPAccumulator.tooLargeMessage(limit: limit))
+        return seal(Self.frame(answer), context: context, keys: caller.keys)
+    }
 
+    private static func frame(_ answer: PhoneSyncHTTPResponse) -> PhoneSyncE2EE.Frame {
         var headers = ["cache-control": answer.cacheControl]
         if answer.status != 304 { headers["content-type"] = answer.contentType }
         for (name, value) in answer.headers { headers[name.lowercased()] = value }
-        return seal(
-            PhoneSyncE2EE.Frame(status: answer.status, headers: headers, body: answer.body), context: context,
-            keys: caller.keys)
+        return PhoneSyncE2EE.Frame(status: answer.status, headers: headers, body: answer.body)
     }
 
     private func seal(

@@ -1,5 +1,13 @@
 import Foundation
 
+/// Remembers which pairings have been encrypted, so that they are never anything else again.
+/// Not being able to tell is an error of its own here, never a "no".
+public protocol YapE2EEPinStoring: Sendable {
+    func hasPin(_ id: UUID) throws -> Bool
+    /// Returns once the pin is kept for good. One that is there already is not touched.
+    func savePin(_ id: UUID) throws
+}
+
 /// Seals what a paired iPhone sends its Mac, once the Mac can open it. Every client keeps making
 /// the requests it always made, with `Authorization: Bearer <token>`: here the token becomes a
 /// key instead of being sent.
@@ -13,7 +21,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
     #if canImport(Network) && canImport(Security)
     /// The one the app uses, so that every client shares what is known about each Mac.
     public static let standard = YapPhoneSyncE2EETransport(
-        base: YapNetworkTransport(), pins: YapKeychainTokenStore(account: "e2ee-pin"))
+        base: YapNetworkTransport(), pins: YapKeychainPinStore())
     #endif
 
     /// What is known about one pairing while the app runs.
@@ -23,8 +31,17 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         var offset: Int64
     }
 
+    private enum Pin {
+        /// The pin store was asked, and has none.
+        case absent
+        /// The Mac has proved it holds the key, and that could not be written down yet.
+        case unsaved
+        case saved
+    }
+
     private struct State {
-        var pinned: [Data: Bool] = [:]
+        /// Only what is known: a pairing whose pin could not be read is not in here.
+        var pins: [Data: Pin] = [:]
         var sessions: [Data: Session] = [:]
         var sequence: UInt64 = 0
         /// Addresses whose last answer said the Mac there can do this.
@@ -32,18 +49,23 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
     }
 
     private static let maxAdvertised = 64
-    /// What a Mac may say without the key: that it does not know this iPhone (it cannot prove
-    /// that, having forgotten the key), or that the server turned the request away before it was
-    /// opened. Only the status is passed on, never a word of what came with it.
+    /// What a Mac may say without the key: that the server turned the request away before it was
+    /// opened. Only the status is passed on, never a word of what came with it. 401 is one of
+    /// these only until the pairing is pinned.
     private static let plainRefusals: Set<Int> = [401, 408, 413, 429, 503]
 
     /// A Mac that could do this, or something pretending to be it, now says it cannot.
     static let noLongerSealed = YapPeerSyncError.server(
         status: 426, message: "Your Mac stopped encrypting sync. Update Yap on your Mac.")
 
+    /// Whether the pairing has to be sealed cannot be read, or cannot be written down. Nothing is
+    /// sent until it can: to carry on would be to forget it, now or at the next launch.
+    static let pinUnavailable = YapPeerSyncError.server(
+        status: 0, message: "Yap couldn't check this pairing in the Keychain. Unlock your iPhone and try again.")
+
     private let base: YapSyncTransport
-    /// Where a pin outlives the app, beside the tokens. Holds the version, under the key's id.
-    private let pins: YapSyncTokenStoring
+    /// Where a pin outlives the app, under the key's id.
+    private let pins: YapE2EEPinStoring
     private let requireEncryption: Bool
     private let now: @Sendable () -> Date
     private let lock = NSLock()
@@ -52,7 +74,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
     /// `requireEncryption` never sends a paired request in the clear, even to a Mac that cannot
     /// do anything else.
     public init(
-        base: YapSyncTransport, pins: YapSyncTokenStoring, requireEncryption: Bool = false,
+        base: YapSyncTransport, pins: YapE2EEPinStoring, requireEncryption: Bool = false,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.base = base
@@ -72,28 +94,36 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
     ) async throws -> YapHTTPResponse {
         let exchange = Exchange(endpoint: endpoint, timeout: timeout, connectTimeout: connectTimeout)
         // Finding a Mac and pairing with it have no key to be sealed with.
-        guard let token = Self.bearerToken(of: request) else { return try await sendPlain(request, exchange) }
+        guard let token = Self.bearerToken(of: request) else { return try await deliver(request, exchange) }
         let keys = YapPhoneSyncE2EE.Keys(token: token)
 
         switch YapPhoneSyncE2EE.route(
-            pinned: isPinned(keys), advertised: isAdvertised(endpoint), requireEncryption: requireEncryption)
+            pinned: try isPinned(keys), advertised: isAdvertised(endpoint), requireEncryption: requireEncryption)
         {
         case .sealed:
             return try await sendSealed(request, keys, exchange)
         case .offer:
             switch try await hello(keys, exchange) {
             case .ready: return try await sendSealed(request, keys, exchange)
-            case .unsupported: return try await sendPlain(request, exchange)
+            case .unsupported:
+                guard let answer = try await sendPlain(request, keys, exchange) else { throw Self.noLongerSealed }
+                return answer
             case .refused(let answer): return answer
             }
         case .plaintext:
-            let answer = try await sendPlain(request, exchange)
+            guard let answer = try await sendPlain(request, keys, exchange) else {
+                return try await sendSealed(request, keys, exchange)
+            }
+            guard answer.status == 401 || answer.status == 403 else { return answer }
             // Refused in the clear by a Mac that can do this: it may be that this pairing is
             // sealed already, by another request while this one was on its way, or before the
             // pin was lost. The Mac did nothing with it, so it can be sent again.
-            guard answer.status == 401, isPinned(keys) || isAdvertised(endpoint),
-                  case .ready = try await hello(keys, exchange) else { return answer }
-            return try await sendSealed(request, keys, exchange)
+            if answer.status == 401, try isPinned(keys) || isAdvertised(endpoint),
+               case .ready = try await hello(keys, exchange) {
+                return try await sendSealed(request, keys, exchange)
+            }
+            guard try !mustSeal(keys) else { throw YapPeerSyncError.unauthenticatedRefusal }
+            return answer
         }
     }
 
@@ -134,7 +164,17 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         case refused(YapHTTPResponse)
     }
 
-    private func sendPlain(_ request: YapHTTPRequest, _ exchange: Exchange) async throws -> YapHTTPResponse {
+    /// Sends the token and all that comes with it in the clear: the only place that does. What
+    /// is known about the pairing is looked at again here, since another request may have pinned
+    /// it after this was decided on. Then nothing is sent, and it returns `nil`.
+    private func sendPlain(
+        _ request: YapHTTPRequest, _ keys: YapPhoneSyncE2EE.Keys, _ exchange: Exchange
+    ) async throws -> YapHTTPResponse? {
+        guard try !mustSeal(keys) else { return nil }
+        return try await deliver(request, exchange)
+    }
+
+    private func deliver(_ request: YapHTTPRequest, _ exchange: Exchange) async throws -> YapHTTPResponse {
         let left = try exchange.remaining()
         let answer = try await base.send(
             request, to: exchange.endpoint, timeout: left, connectTimeout: min(left, exchange.connectTimeout))
@@ -148,6 +188,8 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         // Twice, since a Mac that was started again, or whose clock is far from this one, says
         // so instead of doing what was asked.
         for _ in 0..<2 {
+            // A pin that could not be written down before has to be now.
+            if withState({ $0.pins[keys.id] == .unsaved }) { try pin(keys) }
             if session(keys) == nil {
                 switch try await hello(keys, exchange) {
                 case .ready: break
@@ -161,7 +203,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
             case .sealed(_, let frame):
                 return YapHTTPResponse(status: frame.status, headers: frame.headers, body: frame.body)
             case .plain(let answer):
-                return try Self.refusal(answer)
+                return try refusal(answer, keys)
             }
         }
         throw YapPeerSyncError.badResponse
@@ -178,14 +220,14 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         }
         switch answer {
         case .sealed(let header, _):
-            pin(keys)
+            try pin(keys)
             adopt(header, keys)
             return .ready
         case .plain(let response) where response.status == 404 || response.status == 405:
             noteAdvertisement(false, at: exchange.endpoint)
             return .unsupported
         case .plain(let response):
-            return .refused(try Self.refusal(response))
+            return .refused(try refusal(response, keys))
         }
     }
 
@@ -213,12 +255,17 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         return .sealed(opened.header, opened.frame)
     }
 
-    /// What a pinned Mac said in the clear, cut down to what may be passed on.
-    private static func refusal(_ answer: YapHTTPResponse) throws -> YapHTTPResponse {
-        guard plainRefusals.contains(answer.status) else { throw YapPeerSyncError.badResponse }
-        // A Mac from before this says 401 to a header it cannot read. One that can read it says
-        // so, and means that it no longer knows this iPhone.
-        guard answer.status != 401 || YapPhoneSyncE2EE.isAdvertised(in: answer.headers) else { throw noLongerSealed }
+    /// What a Mac said in the clear to a sealed request, cut down to what may be passed on.
+    private func refusal(_ answer: YapHTTPResponse, _ keys: YapPhoneSyncE2EE.Keys) throws -> YapHTTPResponse {
+        guard Self.plainRefusals.contains(answer.status) else { throw YapPeerSyncError.badResponse }
+        if answer.status == 401 {
+            // A Mac from before this says 401 to a header it cannot read. One that can read it
+            // says so, and means that it does not know this iPhone.
+            guard YapPhoneSyncE2EE.isAdvertised(in: answer.headers) else { throw Self.noLongerSealed }
+            // A Mac that has forgotten the key cannot prove that it has, and neither can anyone
+            // pretending. An app told 401 forgets the pairing, so it is not told that.
+            guard try !mustSeal(keys) else { throw YapPeerSyncError.unauthenticatedRefusal }
+        }
         return YapHTTPResponse(status: answer.status)
     }
 
@@ -248,25 +295,39 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         return body(&state)
     }
 
-    /// The key's id is as long as a UUID, which is what the token store files things under.
+    /// The key's id is as long as a UUID, which is what the pin store files things under.
     private static func pinID(_ keys: YapPhoneSyncE2EE.Keys) -> UUID {
         keys.id.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
-    private func isPinned(_ keys: YapPhoneSyncE2EE.Keys) -> Bool {
-        if let known = withState({ $0.pinned[keys.id] }) { return known }
-        let kept = pins.loadToken(for: Self.pinID(keys)) != nil
+    /// Throws when the pin cannot be read, and remembers nothing then: the next request asks
+    /// again.
+    private func isPinned(_ keys: YapPhoneSyncE2EE.Keys) throws -> Bool {
+        if let known = withState({ $0.pins[keys.id] }) { return known != .absent }
+        let kept: Bool
+        do { kept = try pins.hasPin(Self.pinID(keys)) } catch { throw Self.pinUnavailable }
         // Another request may have pinned it while this one looked: a pin is never taken back.
         return withState { state in
-            let pinned = kept || state.pinned[keys.id] == true
-            state.pinned[keys.id] = pinned
-            return pinned
+            if state.pins[keys.id] == nil { state.pins[keys.id] = kept ? .saved : .absent }
+            return state.pins[keys.id] != .absent
         }
     }
 
-    private func pin(_ keys: YapPhoneSyncE2EE.Keys) {
-        guard withState({ $0.pinned.updateValue(true, forKey: keys.id) }) != true else { return }
-        pins.saveToken(String(YapPhoneSyncE2EE.version), for: Self.pinID(keys))
+    private func mustSeal(_ keys: YapPhoneSyncE2EE.Keys) throws -> Bool {
+        try requireEncryption || isPinned(keys)
+    }
+
+    /// From here on the pairing is sealed, whether or not that can be written down. Throws when
+    /// it cannot, before anything is sealed: the Mac then holds the iPhone to nothing that the
+    /// iPhone would have forgotten at its next launch.
+    private func pin(_ keys: YapPhoneSyncE2EE.Keys) throws {
+        let isSaved = withState { state in
+            if state.pins[keys.id] != .saved { state.pins[keys.id] = .unsaved }
+            return state.pins[keys.id] == .saved
+        }
+        guard !isSaved else { return }
+        do { try pins.savePin(Self.pinID(keys)) } catch { throw Self.pinUnavailable }
+        withState { $0.pins[keys.id] = .saved }
     }
 
     private func isAdvertised(_ endpoint: YapSyncEndpoint) -> Bool {

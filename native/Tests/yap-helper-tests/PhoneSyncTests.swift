@@ -445,7 +445,7 @@ final class PhoneSyncTests: XCTestCase {
         let store = PhoneSyncDeviceStore(url: url)
         XCTAssertTrue(store.devices.isEmpty)
 
-        let token = store.pair(deviceId: "IPHONE-1", deviceName: "Raj’s iPhone", now: t0)
+        let token = try store.pair(deviceId: "IPHONE-1", deviceName: "Raj’s iPhone", now: t0)
         XCTAssertEqual(try permissions(url), 0o600)
         let onDisk = try String(contentsOf: url, encoding: .utf8)
         XCTAssertFalse(onDisk.contains(token), "the bearer token itself is never written to disk")
@@ -459,7 +459,7 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(PhoneSyncDeviceStore(url: url).authenticate(token: token)?.deviceName, "Raj’s iPhone")
 
         // Pairing the same iPhone again retires its old token.
-        let second = store.pair(deviceId: "iphone-1", deviceName: "Raj’s iPhone", now: t0.addingTimeInterval(60))
+        let second = try store.pair(deviceId: "iphone-1", deviceName: "Raj’s iPhone", now: t0.addingTimeInterval(60))
         XCTAssertEqual(store.devices.count, 1)
         XCTAssertNil(store.authenticate(token: token))
         XCTAssertNotNil(store.authenticate(token: second))

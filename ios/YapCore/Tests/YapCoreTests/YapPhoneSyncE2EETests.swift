@@ -1,4 +1,5 @@
 import CryptoKit
+import Security
 import XCTest
 
 @testable import YapCore
@@ -277,6 +278,7 @@ final class YapPhoneSyncE2EETests: XCTestCase {
         private var _acted: [String] = []
         private var _sealing: Bool
         private var _pinned = false
+        private var _sealedStatus = 200
         private var window = E2EE.ReplayWindow()
         /// The Mac's clock, in milliseconds ahead of the iPhone's.
         let ahead: Int64
@@ -308,6 +310,11 @@ final class YapPhoneSyncE2EETests: XCTestCase {
             get { locked { _tamper } }
             set { locked { _tamper = newValue } }
         }
+        /// What it answers a sealed request with, sealed.
+        var sealedStatus: Int {
+            get { locked { _sealedStatus } }
+            set { locked { _sealedStatus = newValue } }
+        }
         func restart() { locked { window = E2EE.ReplayWindow() } }
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
@@ -336,6 +343,7 @@ final class YapPhoneSyncE2EETests: XCTestCase {
                     if window.admit(opened.header, now: clock) == .accepted {
                         _pinned = true
                         _acted.append(request.path)
+                        frame.status = _sealedStatus
                         frame.headers = ["etag": "\"abc\""]
                         frame.body = Data("sealed:".utf8) + opened.frame.body
                     } else {
@@ -354,8 +362,116 @@ final class YapPhoneSyncE2EETests: XCTestCase {
         }
     }
 
+    /// Pins as the Keychain keeps them, and a Keychain that is locked, full or broken.
+    private final class Pins: YapE2EEPinStoring, @unchecked Sendable {
+        struct Broken: Error {}
+        private let lock = NSLock()
+        private var kept: Set<UUID> = []
+        private var _reads = true
+        private var _saves = true
+
+        private func locked<T>(_ body: () throws -> T) rethrows -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return try body()
+        }
+
+        var reads: Bool {
+            get { locked { _reads } }
+            set { locked { _reads = newValue } }
+        }
+        var saves: Bool {
+            get { locked { _saves } }
+            set { locked { _saves = newValue } }
+        }
+        var count: Int { locked { kept.count } }
+
+        func hasPin(_ id: UUID) throws -> Bool {
+            try locked {
+                guard _reads else { throw Broken() }
+                return kept.contains(id)
+            }
+        }
+
+        func savePin(_ id: UUID) throws {
+            try locked {
+                guard _saves else { throw Broken() }
+                kept.insert(id)
+            }
+        }
+    }
+
+    /// Opens once, for everyone waiting and everyone who comes later.
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isOpen = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+
+        func open() {
+            lock.lock()
+            isOpen = true
+            let all = waiting
+            waiting = []
+            lock.unlock()
+            all.forEach { $0.resume() }
+        }
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if isOpen {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiting.append(continuation)
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    /// A network that decides when, and whether, a request gets to the Mac. `nil` lets it through.
+    private struct Network: YapSyncTransport {
+        let mac: FakeMac
+        let meddle: @Sendable (YapHTTPRequest) async -> YapHTTPResponse?
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            if let forged = await meddle(request) { return forged }
+            return try await mac.send(request, to: endpoint, timeout: timeout)
+        }
+    }
+
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        /// How many there were before this one.
+        func next() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            value += 1
+            return value - 1
+        }
+    }
+
+    private final class Log: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [YapHTTPRequest] = []
+        var requests: [YapHTTPRequest] { lock.withLock { kept } }
+        func add(_ request: YapHTTPRequest) { lock.withLock { kept.append(request) } }
+    }
+
+    private let ping = YapHTTPRequest(method: "GET", path: "/v1/ping")
+
+    private func assertNothingWasSentInTheClear(_ requests: [YapHTTPRequest], line: UInt = #line) {
+        for request in requests where request.path != "/v1/ping" {
+            let wire = String(decoding: request.serialized(hostHeader: "mac"), as: UTF8.self)
+            XCTAssertFalse(wire.contains(token), request.path, line: line)
+            XCTAssertFalse(wire.contains("private words"), request.path, line: line)
+        }
+    }
+
     private func transport(
-        _ mac: FakeMac, pins: YapSyncTokenStoring = YapInMemoryTokenStore(), requireEncryption: Bool = false
+        _ mac: YapSyncTransport, pins: YapE2EEPinStoring = Pins(), requireEncryption: Bool = false
     ) -> YapPhoneSyncE2EETransport {
         let now = Date(timeIntervalSince1970: Double(at) / 1000)
         return YapPhoneSyncE2EETransport(base: mac, pins: pins, requireEncryption: requireEncryption, now: { now })
@@ -409,7 +525,7 @@ final class YapPhoneSyncE2EETests: XCTestCase {
 
     func testAPinnedMacIsNeverSpokenToInTheClearAgain() async throws {
         let mac = FakeMac(token: token, sealing: true, now: at)
-        let pins = YapInMemoryTokenStore()
+        let pins = Pins()
         let first = transport(mac, pins: pins)
         _ = try await first.send(YapHTTPRequest(method: "GET", path: "/v1/ping"), to: self.mac, timeout: 5)
         _ = try await send(request(), first)
@@ -432,13 +548,191 @@ final class YapPhoneSyncE2EETests: XCTestCase {
         mac.tamper = { _, _ in YapHTTPResponse(status: 503, body: Data("forged".utf8)) }
         let busy = try await first.send(request(), to: self.mac, timeout: 5)
         XCTAssertEqual(busy, YapHTTPResponse(status: 503), "the status alone")
-        // It really has forgotten this iPhone, and cannot prove it without the key.
-        mac.tamper = { _, _ in YapHTTPResponse(status: 401, headers: ["x-yap-e2ee": "2"]) }
-        let unpaired = try await first.send(request(), to: self.mac, timeout: 5)
-        XCTAssertEqual(unpaired, YapHTTPResponse(status: 401))
         mac.tamper = nil
         let again = try await send(request(), first)
         XCTAssertEqual(again, "sealed:private words")
+    }
+
+    /// What makes the app forget a Mac is `.unauthorized`, and nothing else.
+    func testOnlyASealedRefusalSaysThatAPinnedPairingIsOver() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let pins = Pins()
+        let transport = transport(mac, pins: pins)
+        let client = YapPeerSyncClient(transport: transport)
+        let upload = YapDiagnosticLogUpload(deviceId: "A", deviceName: "iPhone", lines: ["x"])
+        _ = try await transport.send(ping, to: self.mac, timeout: 5)
+        _ = try await send(request(), transport)
+
+        func failure(_ client: YapPeerSyncClient) async -> YapPeerSyncError? {
+            do {
+                try await client.uploadLogs(self.mac, token: token, upload: upload)
+                return nil
+            } catch {
+                return error as? YapPeerSyncError
+            }
+        }
+        mac.tamper = { _, _ in YapHTTPResponse(status: 401, headers: ["x-yap-e2ee": "2"], body: Data("{}".utf8)) }
+        let forged = await failure(client)
+        XCTAssertEqual(forged, .unauthenticatedRefusal)
+        let relaunched = await failure(YapPeerSyncClient(transport: self.transport(mac, pins: pins)))
+        XCTAssertEqual(relaunched, .unauthenticatedRefusal, "at the hello as well")
+        XCTAssertEqual(YapMacComputeAPI.failure(for: YapPeerSyncError.unauthenticatedRefusal), .badResponse)
+        mac.tamper = { _, _ in YapHTTPResponse(status: 401) }
+        let old = await failure(client)
+        XCTAssertEqual(old, YapPhoneSyncE2EETransport.noLongerSealed)
+        mac.tamper = { _, _ in YapHTTPResponse(status: 403, headers: ["x-yap-e2ee": "2"]) }
+        let forbidden = await failure(client)
+        XCTAssertEqual(forbidden, .badResponse)
+
+        mac.tamper = nil
+        mac.sealedStatus = 401
+        let real = await failure(client)
+        XCTAssertEqual(real, .unauthorized)
+
+        // Never sealed, so nothing better can be had: a Mac may still say so in the clear.
+        for sealing in [false, true] {
+            let stranger = FakeMac(token: "another", sealing: sealing, now: at)
+            let fresh = self.transport(stranger)
+            _ = try await fresh.send(ping, to: self.mac, timeout: 5)
+            let unpaired = await failure(YapPeerSyncClient(transport: fresh))
+            XCTAssertEqual(unpaired, .unauthorized)
+        }
+    }
+
+    // MARK: - Two at once
+
+    func testAnOfferThatFailsAfterAnotherPinnedSendsNothingInTheClear() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let offers = Counter()
+        let bothAsked = Gate(), firstIsDone = Gate()
+        let sent = Log()
+        let network = Network(mac: mac) { request in
+            sent.add(request)
+            guard request.path == E2EE.helloPath else { return nil }
+            switch offers.next() {
+            case 0:
+                await bothAsked.wait()
+                return nil
+            case 1:
+                bothAsked.open()
+                await firstIsDone.wait()
+                return YapHTTPResponse(status: 404)
+            default:
+                return nil
+            }
+        }
+        let transport = transport(network)
+        _ = try await transport.send(ping, to: self.mac, timeout: 30)
+
+        let results = await withTaskGroup(of: Result<String, Error>.self) { group in
+            for path in ["/v1/a", "/v1/b"] {
+                group.addTask {
+                    do { return .success(try await self.send(self.request(path), transport)) } catch { return .failure(error) }
+                }
+            }
+            var results: [Result<String, Error>] = []
+            for await result in group {
+                results.append(result)
+                firstIsDone.open()
+            }
+            return results
+        }
+        XCTAssertEqual(try results[0].get(), "sealed:private words")
+        XCTAssertThrowsError(try results[1].get()) {
+            XCTAssertEqual($0 as? YapPeerSyncError, YapPhoneSyncE2EETransport.noLongerSealed)
+        }
+        let after = try await send(request("/v1/c"), transport)
+        XCTAssertEqual(after, "sealed:private words")
+        XCTAssertEqual(mac.acted.count, 2)
+        assertNothingWasSentInTheClear(sent.requests)
+    }
+
+    func testAPlaintextRequestOvertakenByAPinIsNotTurnedAwayForGood() async throws {
+        for status in [401, 403] {
+            let mac = FakeMac(token: token, sealing: true, now: at)
+            let onItsWay = Gate(), pinned = Gate()
+            let network = Network(mac: mac) { request in
+                guard request.path == "/v1/early" else { return nil }
+                onItsWay.open()
+                await pinned.wait()
+                return YapHTTPResponse(status: status)
+            }
+            let transport = transport(network)
+            // Before the Mac has said anything about itself.
+            async let early = send(request("/v1/early"), transport)
+            await onItsWay.wait()
+            _ = try await transport.send(ping, to: self.mac, timeout: 30)
+            _ = try await send(request(), transport)
+            pinned.open()
+            do {
+                let answer = try await early
+                XCTFail("expected a refusal, got \(answer)")
+            } catch {
+                // Sent again sealed for a 401, and that was turned away in the clear too.
+                XCTAssertEqual(
+                    error as? YapPeerSyncError,
+                    status == 401 ? YapPhoneSyncE2EETransport.noLongerSealed : .unauthenticatedRefusal)
+            }
+        }
+    }
+
+    // MARK: - A Keychain that fails
+
+    func testAPinThatCannotBeReadIsNotTakenForNone() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let pins = Pins()
+        let first = transport(mac, pins: pins)
+        _ = try await first.send(ping, to: self.mac, timeout: 5)
+        _ = try await send(request(), first)
+        XCTAssertEqual(pins.count, 1)
+
+        // Launched again with the Keychain locked, and someone posing as a Build 12 Mac.
+        mac.sealing = false
+        pins.reads = false
+        let second = transport(mac, pins: pins)
+        let before = mac.requests.count
+        for _ in 0..<2 { await assertRefused(request(), second, YapPhoneSyncE2EETransport.pinUnavailable) }
+        XCTAssertEqual(mac.requests.count, before, "nothing was sent at all")
+        // Finding a Mac has nothing to do with it.
+        _ = try await second.send(ping, to: self.mac, timeout: 5)
+
+        // Nothing was remembered of it: the pin counts as soon as it can be read.
+        pins.reads = true
+        await assertRefused(request(), second, YapPhoneSyncE2EETransport.noLongerSealed)
+        mac.sealing = true
+        let answer = try await send(request(), second)
+        XCTAssertEqual(answer, "sealed:private words")
+        assertNothingWasSentInTheClear(mac.requests)
+    }
+
+    func testAPinThatCannotBeSavedStopsTheRequestAndStillHolds() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let pins = Pins()
+        pins.saves = false
+        let first = transport(mac, pins: pins)
+        _ = try await first.send(ping, to: self.mac, timeout: 5)
+        for _ in 0..<2 { await assertRefused(request(), first, YapPhoneSyncE2EETransport.pinUnavailable) }
+        XCTAssertEqual(mac.acted, [])
+        // Sealed from here on all the same, whatever the Mac now claims to be.
+        mac.sealing = false
+        pins.saves = true
+        await assertRefused(request(), first, YapPhoneSyncE2EETransport.noLongerSealed)
+        XCTAssertEqual(pins.count, 1, "written down as soon as it could be")
+        await assertRefused(request(), transport(mac, pins: pins), YapPhoneSyncE2EETransport.noLongerSealed)
+        mac.sealing = true
+        let answer = try await send(request(), first)
+        XCTAssertEqual(answer, "sealed:private words")
+        assertNothingWasSentInTheClear(mac.requests)
+    }
+
+    func testOnlyAKeychainThatSaysSoHasNoPin() throws {
+        XCTAssertTrue(try YapKeychainPinStore.isFound(errSecSuccess))
+        XCTAssertFalse(try YapKeychainPinStore.isFound(errSecItemNotFound))
+        for status in [errSecInteractionNotAllowed, errSecNotAvailable, errSecAuthFailed, errSecIO, errSecDecode] {
+            XCTAssertThrowsError(try YapKeychainPinStore.isFound(status)) {
+                XCTAssertEqual($0 as? YapKeychainPinStore.Failure, .init(status: status))
+            }
+        }
     }
 
     func testRequiringEncryptionRefusesABuild12Mac() async {
@@ -502,7 +796,7 @@ final class YapPhoneSyncE2EETests: XCTestCase {
                 throw YapPeerSyncError.timedOut
             }
         }
-        let transport = YapPhoneSyncE2EETransport(base: Silent(), pins: YapInMemoryTokenStore(), requireEncryption: true)
+        let transport = YapPhoneSyncE2EETransport(base: Silent(), pins: Pins(), requireEncryption: true)
         await assertRefused(request(), transport, .unreachable("No answer in time."))
     }
 

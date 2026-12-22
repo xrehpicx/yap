@@ -319,19 +319,26 @@ final class PhoneSyncE2EETests: XCTestCase {
     private let logs = Data(#"{"lines":["sync.ok"]}"#.utf8)
 
     /// A Mac with one paired iPhone, in a folder of the test's own.
-    private func makeRig(requireEncryption: Bool = false) -> Rig {
+    private func makeRig(requireEncryption: Bool = false) throws -> Rig {
         let clock = Clock()
+        let engine = makeEngine(PhoneSyncDeviceStore(url: devicesURL), clock, requireEncryption: requireEncryption)
+        return Rig(
+            engine: engine, clock: clock, token: try engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
+    }
+
+    private func makeEngine(
+        _ devices: PhoneSyncDeviceStore, _ clock: Clock, requireEncryption: Bool = false
+    ) -> PhoneSyncEngine {
         var host = PhoneSyncEngine.Host(readConfig: { Config() }, applyConfig: { _ in })
         host.macName = { "Test Mac" }
         host.macId = { "MAC" }
         host.historyURL = tmp.appendingPathComponent("history.jsonl")
         host.now = { clock.now }
         host.requireEncryption = requireEncryption
-        let engine = PhoneSyncEngine(
-            host: host, devices: PhoneSyncDeviceStore(url: devicesURL), stateURL: tmp.appendingPathComponent("state.json"),
+        return PhoneSyncEngine(
+            host: host, devices: devices, stateURL: tmp.appendingPathComponent("state.json"),
             diagnosticLog: PhoneSyncDiagnosticLog(url: logURL),
             telemetry: PhoneResourceTelemetryStore(root: tmp.appendingPathComponent("telemetry")))
-        return Rig(engine: engine, clock: clock, token: engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
     }
 
     private var devicesURL: URL { tmp.appendingPathComponent("devices.json") }
@@ -376,7 +383,7 @@ final class PhoneSyncE2EETests: XCTestCase {
     }
 
     func testSealedRequestIsDoneOnceAndItsAnswerSealed() async throws {
-        let rig = makeRig()
+        let rig = try makeRig()
         let request = try sealed(rig)
         XCTAssertNil(rig.engine.refusalBeforeBody(for: request.request))
         XCTAssertTrue(rig.engine.isPairedCaller(request.request))
@@ -399,7 +406,7 @@ final class PhoneSyncE2EETests: XCTestCase {
     }
 
     func testStaleRequestsAreNotDoneAndSayWhatTimeItIs() async throws {
-        let rig = makeRig()
+        let rig = try makeRig()
         let now = E2EE.milliseconds(rig.clock.now)
         for request in [
             try sealed(rig, timestamp: now - 300_001), try sealed(rig, timestamp: now + 300_001),
@@ -416,7 +423,7 @@ final class PhoneSyncE2EETests: XCTestCase {
     }
 
     func testTamperedAndForeignRequestsAreRefused() async throws {
-        let rig = makeRig()
+        let rig = try makeRig()
         let good = try sealed(rig).request
         var body = good
         body.body[0] ^= 1
@@ -450,7 +457,7 @@ final class PhoneSyncE2EETests: XCTestCase {
     }
 
     func testSealedContentsAreHeldToTheRoutesOwnLimit() async throws {
-        let rig = makeRig()
+        let rig = try makeRig()
         let over = try sealed(
             rig, PhoneSyncTelemetry.path, body: Data(count: PhoneSyncTelemetry.maxBodyBytes + 1))
         XCTAssertLessThanOrEqual(over.request.body.count, rig.engine.bodyLimit(for: over.request))
@@ -461,7 +468,7 @@ final class PhoneSyncE2EETests: XCTestCase {
     // MARK: - Build 12
 
     func testABuild12IPhoneIsServedUntilItIsUpgradedAndNeverAfter() async throws {
-        let rig = makeRig()
+        let rig = try makeRig()
         for _ in 0..<2 {
             let status = await plain(rig)
             XCTAssertEqual(status, 200)
@@ -489,11 +496,11 @@ final class PhoneSyncE2EETests: XCTestCase {
 
         // Another iPhone still on Build 12 is not held to it, and pairing again starts over.
         let other = Rig(
-            engine: rig.engine, clock: rig.clock, token: rig.engine.devices.pair(deviceId: "IPHONE-2", deviceName: "Old"))
+            engine: rig.engine, clock: rig.clock, token: try rig.engine.devices.pair(deviceId: "IPHONE-2", deviceName: "Old"))
         let old = await plain(other)
         XCTAssertEqual(old, 200)
         let again = Rig(
-            engine: rig.engine, clock: rig.clock, token: rig.engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
+            engine: rig.engine, clock: rig.clock, token: try rig.engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
         let repaired = await plain(again)
         XCTAssertEqual(repaired, 200)
     }
@@ -507,8 +514,121 @@ final class PhoneSyncE2EETests: XCTestCase {
         XCTAssertEqual(E2EE.Keys(tokenHash: device.tokenHash)?.id, E2EE.Keys(token: token).id)
     }
 
+    // MARK: - What is on disk
+
+    /// Runs `body` while nothing can be written next to the devices file.
+    private func whileDiskRefuses<T>(_ body: () async throws -> T) async throws -> T {
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: tmp.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmp.path) }
+        return try await body()
+    }
+
+    func testASealedRequestIsNotDoneUntilThePinIsOnDisk() async throws {
+        let rig = try makeRig()
+        try await whileDiskRefuses {
+            for _ in 0..<2 {
+                let told = try await answer(rig, try sealed(rig))
+                XCTAssertEqual(told.frame.status, 500)
+                XCTAssertNil(rig.engine.devices.devices[0].e2eeVersion, "not said to be saved")
+                let after = await plain(rig)
+                XCTAssertEqual(after, 401, "the token alone gets nobody in, saved or not")
+            }
+        }
+        XCTAssertEqual(logged, 0)
+        XCTAssertNil(PhoneSyncDeviceStore(url: devicesURL).devices[0].e2eeVersion)
+
+        // Another change that can be saved again does not lose it, nor count as having saved it.
+        rig.engine.devices.markSynced(deviceId: "IPHONE-1", deviceName: nil, at: rig.clock.now)
+        let still = await plain(rig)
+        XCTAssertEqual(still, 401)
+
+        let told = try await answer(rig, try sealed(rig))
+        XCTAssertEqual(told.frame.status, 200)
+        XCTAssertEqual(logged, 1)
+        XCTAssertEqual(PhoneSyncDeviceStore(url: devicesURL).devices[0].e2eeVersion, 2)
+        let after = await plain(rig)
+        XCTAssertEqual(after, 401)
+    }
+
+    func testPairingAndUnpairingCountOnlyOnceSaved() async throws {
+        let rig = try makeRig()
+        let code = rig.engine.pairing.begin()
+        try await whileDiskRefuses {
+            XCTAssertThrowsError(try rig.engine.devices.pair(deviceId: "IPHONE-2", deviceName: "New")) {
+                XCTAssertEqual($0 as? PhoneSyncDeviceStore.Failure, .notSaved)
+            }
+            let body = Data(#"{"pin":"\#(code.pin)","deviceName":"New","deviceId":"IPHONE-2"}"#.utf8)
+            let refused = await rig.engine.respond(
+                to: PhoneSyncHTTPRequest(method: "POST", path: "/v1/pair", body: body), connection: connection)
+            XCTAssertEqual(refused.status, 500)
+            XCTAssertFalse(rig.engine.devices.unpair(deviceId: "IPHONE-1"))
+        }
+        XCTAssertEqual(rig.engine.devices.devices.map(\.deviceId), ["IPHONE-1"])
+        XCTAssertEqual(PhoneSyncDeviceStore(url: devicesURL).devices, rig.engine.devices.devices)
+        XCTAssertTrue(rig.engine.devices.unpair(deviceId: "IPHONE-1"))
+        // Unpaired between its request being opened and being answered.
+        let gone = PhoneSyncDevice(
+            deviceId: "IPHONE-1", deviceName: "", tokenHash: PhoneSyncCrypto.sha256Hex(rig.token), pairedAt: 0)
+        XCTAssertFalse(try rig.engine.devices.markEncrypted(gone))
+    }
+
+    /// Whatever is where the devices file should be, it is not followed, not waited for, not
+    /// taken for an empty list and not written over, and no iPhone is told to forget this Mac.
+    func testADevicesFileThatIsNotOneIsAnErrorAndNotAnEmptyList() async throws {
+        let paired = try makeRig()
+        _ = try await answer(paired, try sealed(paired))
+        let real = tmp.appendingPathComponent("elsewhere.json")
+        try FileManager.default.moveItem(at: devicesURL, to: real)
+        // As an older Yap would have it, were it to be believed.
+        let kept = try String(contentsOf: real, encoding: .utf8).replacingOccurrences(of: "\"e2eeVersion\" : 2,", with: "")
+        XCTAssertFalse(kept.contains("e2eeVersion"))
+        try Data(kept.utf8).write(to: real)
+
+        let path = devicesURL.path
+        let plants: [(String, () throws -> Void)] = [
+            ("symlink", { try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: real.path) }),
+            ("dangling", { try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: real.path + ".no") }),
+            ("folder", { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false) }),
+            ("pipe", { XCTAssertEqual(mkfifo(path, 0o600), 0) }),
+            ("huge", { try Data(count: 1024 * 1024 + 1).write(to: URL(fileURLWithPath: path)) }),
+        ]
+        for (name, plant) in plants {
+            try plant()
+            let store = PhoneSyncDeviceStore(url: devicesURL)
+            XCTAssertFalse(store.isReadable, name)
+            XCTAssertTrue(store.devices.isEmpty, name)
+            XCTAssertNil(store.authenticate(token: paired.token), name)
+            XCTAssertFalse(store.unpair(deviceId: "IPHONE-1"), name)
+            XCTAssertThrowsError(try store.pair(deviceId: "IPHONE-3", deviceName: "New"), name) {
+                XCTAssertEqual($0 as? PhoneSyncDeviceStore.Failure, .unreadable, name)
+            }
+            let rig = Rig(engine: makeEngine(store, paired.clock), clock: paired.clock, token: paired.token)
+            let status = await plain(rig)
+            XCTAssertEqual(status, 503, name)
+            let request = try sealed(rig).request
+            let response = await rig.engine.respond(to: request, connection: connection)
+            XCTAssertEqual(response.status, 503, name)
+            XCTAssertEqual(rig.engine.refusalBeforeBody(for: request)?.status, 503, name)
+            XCTAssertNil(rig.engine.refusalBeforeBody(for: PhoneSyncHTTPRequest(method: "GET", path: "/v1/ping")), name)
+
+            // Not remembered: once the file is itself again, so is the Mac.
+            try FileManager.default.removeItem(atPath: path)
+            XCTAssertTrue(store.isReadable, name)
+        }
+        XCTAssertEqual(try String(contentsOf: real, encoding: .utf8), kept, "never written through a link")
+        XCTAssertEqual(logged, 1)
+    }
+
+    func testADevicesFileOthersCouldReadIsMadePrivate() throws {
+        _ = try makeRig()
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: devicesURL.path)
+        XCTAssertEqual(PhoneSyncDeviceStore(url: devicesURL).devices.count, 1)
+        let mode = try FileManager.default.attributesOfItem(atPath: devicesURL.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+    }
+
     func testRequiringEncryptionRefusesBuild12() async throws {
-        let rig = makeRig(requireEncryption: true)
+        let rig = try makeRig(requireEncryption: true)
         let status = await plain(rig)
         XCTAssertEqual(status, 401)
         let told = try await answer(rig, try sealed(rig))
@@ -518,7 +638,7 @@ final class PhoneSyncE2EETests: XCTestCase {
     // MARK: - Over a socket
 
     func testLoopbackAdvertisesAndAnswersSealed() async throws {
-        let rig = makeRig()
+        let rig = try makeRig()
         let server = YapPhoneSyncServer(
             engine: rig.engine, preferredPort: 0, advertise: false,
             addresses: { PhoneSyncNetwork.Addresses(lan: ["192.168.1.20"], tailscale: nil) })
