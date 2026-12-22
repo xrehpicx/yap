@@ -1296,9 +1296,15 @@ enum MeetingStore {
         }
     }
 
-    /// Returns `true` if another (or the current) process holds an active `recording.lock` in `sessionDir`.
+    /// Whether this or another process holds `recording.lock` in `sessionDir`, or that cannot be ruled
+    /// out: a lock file or folder that cannot be opened and checked counts as locked. False only when
+    /// there is no folder, no lock file, or one that nobody holds.
     static func isSessionLocked(_ sessionDir: URL) -> Bool {
-        (try? SessionFolder(sessionDir))?.isLocked(lockFileName) ?? false
+        do {
+            return try SessionFolder(sessionDir).isLocked(lockFileName)
+        } catch {
+            return error as? SessionFolder.Failure != .io(ENOENT)
+        }
     }
 
     /// Reads the daemon's `state.json` to find the currently active meeting session ID, if any.

@@ -234,6 +234,37 @@ final class VaultFailClosedTests: XCTestCase {
         XCTAssertEqual(MeetingStore.loadSpeakerEmbeddings(in: dir), ["S0": [1, 0]])
     }
 
+    func testBulkSealAndDecryptLeaveASessionWhoseLockCannotBeChecked() throws {
+        let (dir, _) = try savedSession()
+        let backend = SoftwareVaultBackend()
+        let lock = dir.appendingPathComponent("recording.lock").path
+        func contents() throws -> [String: Data] {
+            let names = try fm.contentsOfDirectory(atPath: dir.path).filter { $0 != "recording.lock" }
+            return Dictionary(uniqueKeysWithValues: names.map { ($0, fm.contents(atPath: dir.path + "/" + $0) ?? Data()) })
+        }
+        func lockUnreadably() {
+            XCTAssertTrue(fm.createFile(atPath: lock, contents: nil))
+            XCTAssertEqual(chmod(lock, 0), 0)
+        }
+
+        lockUnreadably()
+        let readable = try contents()
+        XCTAssertEqual(try AmbientVault.encryptAllPlaintextAmbientSessions(root: root, backend: backend), 0)
+        XCTAssertFalse(AmbientVault.isSessionEncrypted(in: dir))
+        XCTAssertEqual(try contents(), readable)
+        try fm.removeItem(atPath: lock)
+        XCTAssertEqual(try AmbientVault.encryptAllPlaintextAmbientSessions(root: root, backend: backend), 1)
+
+        lockUnreadably()
+        let sealed = try contents()
+        XCTAssertEqual(try AmbientVault.decryptAllEncryptedAmbientSessions(root: root, backend: backend), 0)
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: dir))
+        XCTAssertEqual(try contents(), sealed)
+        assertNothingReadable()
+        try fm.removeItem(atPath: lock)
+        XCTAssertEqual(try AmbientVault.decryptAllEncryptedAmbientSessions(root: root, backend: backend), 1)
+    }
+
     func testAFailedSealLeavesASavedMomentWholeAndUnsealed() throws {
         let (dir, doc) = try savedSession()
         // Fails after the transcript has been sealed.

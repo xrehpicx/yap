@@ -336,19 +336,20 @@ final class SessionFolder {
         return try lock(name, create: false)?.release() ?? false
     }
 
-    /// Whether someone holds the lock file `name`. A link or anything but a plain file is not a
-    /// lock, as `lock` never takes one. A plain file that is held counts even if `lock` would
-    /// refuse it: the answer decides whether a recording may be deleted.
+    /// Whether the lock file `name` is held, or might be. The answer decides whether a recording may
+    /// be deleted or sealed, so false is only for a name with nothing there, or an empty file of this
+    /// user's that could be locked just now. A link, a file `lock` would refuse and one that cannot
+    /// be opened all count as held. Nothing is changed.
     func isLocked(_ name: String) -> Bool {
-        guard Self.isSafeName(name) else { return false }
+        guard Self.isSafeName(name) else { return true }
         let file = openat(fd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard file >= 0 else { return false }
+        guard file >= 0 else { return errno != ENOENT }
         defer { close(file) }
-        var info = stat()
-        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { return false }
-        if flock(file, LOCK_EX | LOCK_NB) != 0 { return errno == EWOULDBLOCK }
-        _ = flock(file, LOCK_UN)
-        return false
+        guard flock(file, LOCK_EX | LOCK_NB) == 0 else { return true }
+        defer { _ = flock(file, LOCK_UN) }
+        // Checked while it is held: a file removed before then no longer speaks for the name.
+        guard let info = try? Self.checkOwn(file) else { return true }
+        return info.st_size != 0
     }
 
     // MARK: Removing

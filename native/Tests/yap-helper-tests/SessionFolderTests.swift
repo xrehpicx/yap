@@ -170,6 +170,79 @@ final class SessionFolderTests: XCTestCase {
         XCTAssertFalse(MeetingStore.clearStaleSessionLock(in: root.appendingPathComponent("missing")))
     }
 
+    func testALockThatCannotBeCheckedCountsAsHeld() throws {
+        let outside = root.appendingPathComponent("outside"), dir = root.appendingPathComponent("session")
+        let lock = dir.appendingPathComponent("recording.lock")
+        XCTAssertFalse(MeetingStore.isSessionLocked(dir), "there is no session")
+        let folder = try SessionFolder.create(at: dir)
+        XCTAssertFalse(MeetingStore.isSessionLocked(dir), "there is no lock")
+        fm.createFile(atPath: outside.path, contents: nil, attributes: [.posixPermissions: 0o600])
+
+        let held = try XCTUnwrap(MeetingStore.acquireSessionLock(in: dir))
+        XCTAssertTrue(MeetingStore.isSessionLocked(dir))
+        XCTAssertEqual(chmod(lock.path, 0), 0)
+        XCTAssertTrue(MeetingStore.isSessionLocked(dir), "held, mode 000")
+        held.release()
+        XCTAssertFalse(MeetingStore.isSessionLocked(dir))
+
+        func assertHeld(_ what: String, _ make: () throws -> Void) throws {
+            try make()
+            var before = stat(), after = stat()
+            XCTAssertEqual(lstat(lock.path, &before), 0, what)
+            XCTAssertTrue(MeetingStore.isSessionLocked(dir), what)
+            XCTAssertEqual(lstat(lock.path, &after), 0, what)
+            XCTAssertEqual(before.st_ino, after.st_ino, what)
+            XCTAssertEqual(before.st_mode, after.st_mode, what)
+            try fm.removeItem(at: lock)
+            XCTAssertFalse(MeetingStore.isSessionLocked(dir), what)
+        }
+        try assertHeld("mode 000") {
+            fm.createFile(atPath: lock.path, contents: nil)
+            XCTAssertEqual(chmod(lock.path, 0), 0)
+        }
+        try assertHeld("symlink") { try fm.createSymbolicLink(at: lock, withDestinationURL: outside) }
+        try assertHeld("symlink to nothing") {
+            try fm.createSymbolicLink(at: lock, withDestinationURL: root.appendingPathComponent("missing"))
+        }
+        try assertHeld("hard link") { try fm.linkItem(at: outside, to: lock) }
+        try assertHeld("not empty") { try folder.write(Data("x".utf8), to: "recording.lock") }
+        try assertHeld("pipe") { XCTAssertEqual(mkfifo(lock.path, 0o600), 0) }
+        try assertHeld("folder") { try fm.createDirectory(at: lock, withIntermediateDirectories: false) }
+
+        // One a crash left is free, and looking at it does not change it.
+        fm.createFile(atPath: lock.path, contents: nil, attributes: [.posixPermissions: 0o644])
+        XCTAssertFalse(MeetingStore.isSessionLocked(dir))
+        XCTAssertEqual(try fm.attributesOfItem(atPath: lock.path)[.posixPermissions] as? Int, 0o644)
+
+        // Nothing can be ruled out in a session folder that cannot be opened.
+        let linked = root.appendingPathComponent("linked")
+        try fm.createSymbolicLink(at: linked, withDestinationURL: dir)
+        XCTAssertTrue(MeetingStore.isSessionLocked(linked))
+        XCTAssertEqual(chmod(dir.path, 0), 0)
+        let locked = MeetingStore.isSessionLocked(dir)
+        XCTAssertEqual(chmod(dir.path, 0o700), 0)
+        XCTAssertTrue(locked)
+    }
+
+    func testASessionWhoseLockCannotBeCheckedIsNotDeleted() throws {
+        let dir = root.appendingPathComponent("session")
+        let folder = try SessionFolder.create(at: dir)
+        try folder.write(Data("words".utf8), to: "transcript.json")
+        let held = try XCTUnwrap(MeetingStore.acquireSessionLock(in: dir))
+        XCTAssertEqual(chmod(dir.appendingPathComponent("recording.lock").path, 0), 0)
+        for state in ["held", "left by a crash"] {
+            XCTAssertThrowsError(try MeetingStore.deleteSession(id: "session", root: root, activeSessionId: ""), state) {
+                XCTAssertEqual(($0 as NSError).code, 12, state)
+            }
+            XCTAssertEqual(try folder.read("transcript.json"), Data("words".utf8), state)
+            XCTAssertTrue(fm.fileExists(atPath: dir.path), state)
+            guard state == "held" else { break }
+            held.release()
+            fm.createFile(atPath: dir.appendingPathComponent("recording.lock").path, contents: nil)
+            XCTAssertEqual(chmod(dir.appendingPathComponent("recording.lock").path, 0), 0)
+        }
+    }
+
     func testALinkedRecordingLockIsRefusedAndItsTargetLeftAlone() throws {
         let outside = root.appendingPathComponent("outside"), dir = root.appendingPathComponent("session")
         fm.createFile(atPath: outside.path, contents: nil, attributes: [.posixPermissions: 0o600])
@@ -178,12 +251,8 @@ final class SessionFolderTests: XCTestCase {
         try fm.createSymbolicLink(at: lock, withDestinationURL: outside)
         XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
 
-        // The target being locked says nothing about this session.
-        let held = open(outside.path, O_RDWR)
-        XCTAssertEqual(flock(held, LOCK_EX | LOCK_NB), 0)
-        XCTAssertFalse(MeetingStore.isSessionLocked(dir))
-        close(held)
-
+        // Whether or not anyone holds the target.
+        XCTAssertTrue(MeetingStore.isSessionLocked(dir))
         XCTAssertFalse(MeetingStore.clearStaleSessionLock(in: dir))
         XCTAssertTrue(fm.fileExists(atPath: outside.path))
         // A link to nothing must not make a file where it points.
@@ -210,7 +279,6 @@ final class SessionFolderTests: XCTestCase {
         try folder.remove("recording.lock")
         XCTAssertEqual(mkfifo(lock.path, 0o600), 0)
         XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
-        XCTAssertFalse(MeetingStore.isSessionLocked(dir))
 
         // One of ours that others could read is taken, and made private.
         try folder.remove("recording.lock")
