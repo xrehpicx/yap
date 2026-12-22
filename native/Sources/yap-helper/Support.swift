@@ -741,10 +741,34 @@ struct Config: Codable, Equatable {
     /// `load` answers with the defaults for a file, or a switch, that is missing or damaged, and
     /// those have Ambient unlocked. That is not good enough here: the file has to say, in so
     /// many words, that Ambient is unlocked and that history is on.
+    ///
+    /// Privacy Mute is kept by the running app, which is asked separately, and Yap writes none of
+    /// it here. So it may be missing, but a file that does have it has to say that it is off.
     static func reasonNotToTimeSends(from url: URL = Paths.config) -> String? {
         struct Switches: Decodable {
             let history: Bool
             let ambientEncryptWithSecureEnclave: Bool
+            let isMuted: Bool
+
+            private enum CodingKeys: String, CodingKey {
+                case history, ambientEncryptWithSecureEnclave
+                case privacyMuted, privacyMuteUntil, ambientPrivacyMuteUntil
+            }
+
+            init(from decoder: Decoder) throws {
+                let saved = try decoder.container(keyedBy: CodingKeys.self)
+                history = try saved.decode(Bool.self, forKey: .history)
+                ambientEncryptWithSecureEnclave = try saved.decode(
+                    Bool.self, forKey: .ambientEncryptWithSecureEnclave)
+                // Anything but `false` counts, `null` and damage too.
+                let muted = saved.contains(.privacyMuted)
+                    && (try? saved.decode(Bool.self, forKey: .privacyMuted)) != false
+                // Any end at all counts, past or not: nothing here says what it is written in.
+                let hasEnd = try [CodingKeys.privacyMuteUntil, .ambientPrivacyMuteUntil].contains {
+                    try saved.contains($0) && !saved.decodeNil(forKey: $0)
+                }
+                isMuted = muted || hasEnd
+            }
         }
         guard let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode(Switches.self, from: data)
@@ -753,6 +777,7 @@ struct Config: Codable, Equatable {
                 + "Ambient is locked (changing any setting in the Yap app writes it again)"
         }
         if !saved.history { return "dictation history is off" }
+        if saved.isMuted { return "Yap's settings file has a Privacy Mute in it that is not off" }
         return saved.ambientEncryptWithSecureEnclave ? "Ambient is locked with Touch ID" : nil
     }
 }

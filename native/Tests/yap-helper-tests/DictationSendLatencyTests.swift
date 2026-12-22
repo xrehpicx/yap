@@ -510,6 +510,28 @@ final class DictationSendLatencyTests: XCTestCase {
         }
     }
 
+    /// Yap keeps Privacy Mute in the running app and writes none of these. A file that has one
+    /// all the same is believed, unless it says in so many words that nothing is muted.
+    func testNoSendIsRecordedWhenTheSettingsFileHasAPrivacyMute() throws {
+        func file(_ mute: String) -> Data {
+            Data("{\"history\":true,\"ambientEncryptWithSecureEnclave\":false\(mute)}".utf8)
+        }
+        for mute in [
+            #","privacyMuted":true"#, #","privacyMuted":"yes""#, #","privacyMuted":"false""#,
+            #","privacyMuted":0"#, #","privacyMuted":1"#, #","privacyMuted":null"#,
+            #","privacyMuted":[]"#, #","privacyMuted":{}"#,
+            #","privacyMuteUntil":4102444800"#, #","privacyMuteUntil":"2100-01-01T00:00:00Z""#,
+            #","privacyMuted":false,"ambientPrivacyMuteUntil":4102444800"#,
+        ] {
+            XCTAssertFalse(try isRecorded(config: file(mute)), mute)
+        }
+        for mute in ["", #","privacyMuted":false"#, #","privacyMuted":false,"privacyMuteUntil":null"#] {
+            XCTAssertTrue(try isRecorded(config: file(mute)), mute)
+        }
+        // Yap's own file, which has many more settings in it.
+        XCTAssertFalse(try isRecorded(config: config { $0["privacyMuted"] = true }))
+    }
+
     func testNoSendIsRecordedWhenThereIsNoSettingsFile() throws {
         XCTAssertFalse(try isRecorded(config: nil))
     }
