@@ -176,7 +176,8 @@ public struct YapWhisperModeDetector: Equatable, Sendable {
     /// Takes one buffer and returns how to treat the audio from here on.
     @discardableResult
     public mutating func ingest(_ frame: YapWhisperAudioFrame) -> YapWhisperAudioProfile {
-        guard !frame.rmsDBFS.isNaN, frame.rmsDBFS < .infinity,
+        // Not even -infinity: `YapWhisperAudioFrame(samples:)` gives silence a real level.
+        guard frame.rmsDBFS.isFinite,
               frame.zeroCrossingsPerSecond.isFinite,
               frame.duration.isFinite, frame.duration > 0 else { return profile }
         let level = min(0, max(-120, frame.rmsDBFS))

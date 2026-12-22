@@ -151,11 +151,31 @@ final class YapPsychicKeyboardTests: XCTestCase {
             detector.ingest(YapWhisperAudioFrame(rmsDBFS: level, zeroCrossingsPerSecond: crossings, duration: duration))
         }
         XCTAssertEqual(detector, before)
-        // Digital silence is a level like any other.
-        detector.ingest(YapWhisperAudioFrame(rmsDBFS: -.infinity, zeroCrossingsPerSecond: 0, duration: 0.05))
-        XCTAssertTrue(detector.profile.isWhisperDetected)
         detector.reset()
         XCTAssertEqual(detector, YapWhisperModeDetector())
+    }
+
+    func testLevelsThatAreNotNumbersChangeNothing() throws {
+        var whispering = YapWhisperModeDetector()
+        feed(&whispering, whisper(), seconds: 2)
+        XCTAssertTrue(whispering.profile.isWhisperDetected)
+        for start in [YapWhisperModeDetector(), whispering] {
+            for level in [-Double.infinity, .infinity, .nan] {
+                var detector = start
+                for _ in 0..<200 {
+                    let profile = detector.ingest(YapWhisperAudioFrame(rmsDBFS: level, zeroCrossingsPerSecond: 4_000, duration: 0.05))
+                    XCTAssertEqual(profile, start.profile, "\(level)")
+                }
+                XCTAssertEqual(detector, start, "\(level)")
+            }
+        }
+        // Digital silence, as it is measured, is a level like any other.
+        let silence = try XCTUnwrap(YapWhisperAudioFrame(samples: [Float](repeating: 0, count: 1_024), sampleRate: 16_000))
+        XCTAssertEqual(silence.rmsDBFS, -120, accuracy: 0.001)
+        var detector = whispering
+        detector.ingest(silence)
+        XCTAssertNotEqual(detector, whispering)
+        XCTAssertTrue(detector.profile.isWhisperDetected)
     }
 
     func testMeasuringSamples() throws {
@@ -528,6 +548,61 @@ final class YapPsychicKeyboardTests: XCTestCase {
         XCTAssertEqual(try resolve("make it 4pm instead", times, "From 3pm to 2pm"), .rejected("ignored_change"))
     }
 
+    private func answer(_ said: String, _ draft: String, _ response: String) throws -> YapVoiceInPlaceEditPlanner.Resolution {
+        YapVoiceInPlaceEditPlanner.resolve(try request(said, draft), response: response, currentDraft: draft, context: open)
+    }
+
+    func testAnswersAboutSomethingElseAreRefused() throws {
+        for said in ["make it warmer", "shorter", "longer", "make it more formal", "more casual", "clearer", "firmer",
+                     "rewrite this", "make it sound like a pirate"] {
+            XCTAssertEqual(try answer(said, "Send the report.", "asdf qwer zxcv"), .rejected("unrelated"), said)
+        }
+        let bad = [
+            ("make it warmer", "Send the report.", "Thank you so much!", "unrelated"),
+            ("make it warmer", "Send the report.", "The weather is lovely today.", "unrelated"),
+            ("make it warmer", "Send the report.", "Send the report asdf qwer zxcv.", "new_words"),
+            ("make it warmer", "Ok.", "Asdf.", "unrelated"),
+            ("make it warmer", "Can you look at my PR, its the login bug",
+             "Can you look at my PR, its the login bug, please make it warmer and friendlier.", "prompt_echo"),
+            ("make it warmer", "Will do.", "asdf qwer zxcv", "unrelated"),
+            ("make it warmer", "Read https://a.co/x today.", "asdf qwer https://a.co/x zxcv", "unrelated"),
+            ("make it warmer", "Envía el informe.", "asdf qwer zxcv", "unrelated"),
+            ("make it warmer", "请把报告发给我", "今天天气很好", "unrelated"),
+        ]
+        for (said, draft, response, reason) in bad {
+            XCTAssertEqual(try answer(said, draft, response), .rejected(reason), response)
+        }
+    }
+
+    func testHonestRewritesStillPass() throws {
+        let good = [
+            ("make it warmer", "Send the report.", "Could you please send the report when you get a chance?"),
+            ("make it warmer", "Send the report.", "Hi! Would you mind sharing the report? I'd really appreciate it."),
+            ("make it more formal", "Send the report.", "Kindly forward the document at your earliest convenience."),
+            ("firmer", "Send the report.", "I need the report sent now."),
+            ("longer", "Send the report.", "Please send the report over to me as soon as you get a chance."),
+            ("shorter", "I just wanted to check whether you could maybe send the report over to me at some point today", "Can you send the report today?"),
+            ("make it more formal", "hey can't make the meeting tmrw, my kid is sick",
+             "Unfortunately, I cannot attend the meeting tomorrow, as my child is unwell."),
+            ("more casual", "I would like to discuss the contract with you tomorrow.", "Hey, wanna chat about the contract tomorrow?"),
+            ("clearer", "The thing with the build is that it is broken because of the signing change.",
+             "The build is broken because of the signing change."),
+            ("make it warmer", "Ok.", "Sounds good, thanks!"),
+            ("make it warmer", "Envía el informe.", "¿Podrías enviar el informe, por favor? ¡Gracias!"),
+            ("make it warmer", "请把报告发给我", "麻烦请把报告发给我，谢谢"),
+            // Asked for in so many words.
+            ("make it sound like a pirate", "Send the report.", "Arrr, send me the report, matey!"),
+            ("rewrite it to say I'm not coming", "See you at the party.", "I'm not coming."),
+            ("rewrite this as see you at noon", "Not coming today.", "See you at noon."),
+            ("rewrite this in Spanish", "Send the report.", "Envía el informe."),
+            ("translate it to French", "I can't join.", "Je ne peux pas venir."),
+        ]
+        for (said, draft, response) in good {
+            XCTAssertEqual(try answer(said, draft, response),
+                           .accepted(YapVoiceDraftEdit(kind: .rewrite, newDraft: response)), "\(said): \(response)")
+        }
+    }
+
     // MARK: - Technical fields
 
     private func technical(_ spoken: String, _ kind: YapTechnicalFieldKind = .code) -> String {
@@ -698,6 +773,54 @@ final class YapPsychicKeyboardTests: XCTestCase {
         XCTAssertEqual(builder.toggle(clip(" \n "), context: open), .blocked(.emptyItem))
     }
 
+    func testSecretsInsideLongerClipsNeverGetIn() {
+        let secrets = [
+            "Notes\nxK9#mQ2$vL7!pR",
+            "xK9#mQ2$vL7!pR\nNotes",
+            "Notes\r\n\r\n\txK9#mQ2$vL7!pR  \r\nmore notes",
+            "Wi-Fi at the cabin is xK9#mQ2$vL7!pR, ask Sam",
+            "server (\"xK9#mQ2$vL7!pR\")",
+            "login raj aB3xK9mQ2vL7!",
+            "Notes\nMyDogSpot#2019",
+            "Email\nraj@example.com\nhubkiq-Pozsy5-tifxon",
+            "Router\nPassword: summer2026",
+            "The password is hunter2x",
+            "curl -H\nAuthorization: Bearer abcdef1234567890abcdef",
+            "token\neyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abc123",
+            "deploy\nAKIAABCDEFGH12345678",
+            "Notes\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc",
+            "db\npostgres://admin:hunter2@db.example.com/yap",
+        ].map { clip($0) }
+        var builder = collage([])
+        for item in secrets {
+            XCTAssertTrue(item.isSecret, item.text)
+            XCTAssertEqual(builder.toggle(item, context: open), .blocked(.secretItem), item.text)
+        }
+        XCTAssertEqual(builder.count, 0)
+        XCTAssertNil(builder.pasteText(style: .paragraphs, context: open))
+        for style in YapCollageStyle.allCases {
+            XCTAssertEqual(YapMultiClipCollageBuilder.join(secrets, style: style), "")
+        }
+    }
+
+    func testOrdinaryLongerClipsAreNotSecrets() {
+        for text in [
+            "Notes\nMeet at 5pm on 21 December 2026!\nBring the Q3 deck.",
+            "Read https://a.co/Path?x=1&Y=2#Top3 and [Docs](https://a.co/Path?x=1&Y=2) today",
+            "Write to Raj+Work2026@Example.com or <Raj2026@Example.com>.",
+            "Loving the iPhone17ProMax! #LaunchDay2026 @YapKeyboard2026",
+            "Great launch\n#LaunchDay2026",
+            "let name = items[0].userName\nlet bytes: Array<UInt8> = []\nvar x1=fooBar+bazQux",
+            "See ios/YapCore/App2/Foo+Bar.swift and C++17/C++20-Compatible code",
+            "Order 2026-12-21T10:00:00+05:30, ref AB-1234-CD",
+            "The password is expired. Password: required. The bearer of authentication-related news",
+            "Before\nXCTAssertNil(old[0].isSelf2)\n{\"schemaVersion\":1,\"on\":true}",
+            "My API key is in the vault", "Total: $1,250.00 (20% off) = $1,000.00",
+        ] {
+            XCTAssertFalse(clip(text).isSecret, text)
+        }
+    }
+
     func testNothingIsPastedIntoAPasswordFieldOrUnderPrivacyLock() {
         for (context, block) in [(secure, YapMultiClipCollageBuilder.Block.secureField), (locked, .privacyLock)] {
             var builder = collage([clip("a")])
@@ -777,7 +900,7 @@ final class YapPsychicKeyboardTests: XCTestCase {
             .appendingPathComponent("Sources/YapCore/PsychicKeyboard")
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(files.count, 6)
+        XCTAssertEqual(files.count, 7)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
             let imports = source.split(separator: "\n").filter { $0.contains("import ") && !$0.hasPrefix("//") && !$0.contains("///") }

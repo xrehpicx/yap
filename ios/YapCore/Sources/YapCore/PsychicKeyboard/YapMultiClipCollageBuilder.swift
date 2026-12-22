@@ -45,21 +45,75 @@ public struct YapCollageItem: Identifiable, Equatable, Sendable, CustomStringCon
     public var debugDescription: String { description }
 
     private static let knownSecrets = YapPsychicPattern(
-        #"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[\w-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abposr]-[\w-]{10,}|AIza[\w-]{30,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*)"#,
+        #"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|npm_[A-Za-z0-9]{30,}|sk-[\w-]{16,}|[sr]k_(?:live|test)_\w{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abposr]-[\w-]{10,}|AIza[\w-]{30,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*)"#,
         caseSensitive: true
     )
-    private static let linkOrPath = YapPsychicPattern(#"^(?:[a-z][a-z0-9+.\-]*://|www\.|[~.]?/)|^[^@\s]+@[^@\s]+\.[a-z]+$"#)
+    /// Secret because of what stands next to it: "Bearer …", "password: …", "https://me:…@host".
+    private static let labelledSecrets = YapPsychicPattern(
+        #"\bbearer\s+(?=\S*\d)[\w.~+/\-]{16,}|\b(?:password|passwd|passcode|passphrase|pwd|(?:api|access|secret|private)[ _\-]?key|(?:access|auth|api|refresh)[ _\-]?token|client[ _\-]?secret)["']?\s*(?:[:=]|\bis\b)\s*(?=\S*\d)(?=\S*[a-z])\S{6,}|://[^\s/:@]+:[^\s/@]+@"#
+    )
+    /// The passwords iPhone makes up: "hubkiq-Pozsy5-tifxon".
+    private static let keychainPassword = YapPsychicPattern(
+        #"(?<![\w\-])(?=[\w\-]*[A-Z])(?=[\w\-]*[a-z])(?=[\w\-]*\d)[A-Za-z0-9]{6}-[A-Za-z0-9]{6}-[A-Za-z0-9]{6}(?![\w\-])"#,
+        caseSensitive: true
+    )
+    private static let linkOrPath = YapPsychicPattern(
+        #"^(?:[a-z][a-z0-9+.\-]*://|www\.|[~.]?/)|^[^@\s]+@[^@\s]+\.[a-z]+$|^[\w.+\-]+(?:/[\w.+\-]+)+\.[a-z]{1,6}$"#
+    )
+    /// A link inside a word, as in "[Docs](https://…)", and type names that hold a digit.
+    private static let notPassword = YapPsychicPattern(#"[a-z][a-z0-9+.\-]{0,20}://\S*|\bU?Int(?:8|16|32|64)\b|\bFloat(?:16|32|64)\b"#)
+    /// "XCTAssertNil(old[0].isSelf)", "{"version":1,…"
+    private static let code = YapPsychicPattern(#"^[!#.]*[a-z_][\w.]*(?:\(\S*\)|\[\w*\])|^[{\[]+\\?"\w+\\?":"#)
+    private static let tag = YapPsychicPattern(#"^[#@][a-z]\w*$"#)
+    private static let wordInside = YapPsychicPattern(#"\p{Lu}\p{Ll}{2,}|\p{Ll}{3,}"#, caseSensitive: true)
+    /// What a sentence or Markdown puts around a word.
+    private static let wrapping = CharacterSet(charactersIn: "\"'“”‘’`()[]{}<>,.;:!?…*_~")
 
-    /// A key or token in a known format, or a single "word" of 12 to 128 characters that
-    /// mixes capitals, small letters, digits and symbols, the way generated passwords do.
+    /// A key or token in a known format, or a generated password anywhere in the text: on a
+    /// line of its own, or between other words.
     static func looksSecret(_ text: String) -> Bool {
-        if knownSecrets.matches(text) { return true }
-        let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (12...128).contains(word.count), !word.contains(where: \.isWhitespace), !linkOrPath.matches(word) else { return false }
-        return word.contains(where: \.isUppercase)
+        if knownSecrets.matches(text) || labelledSecrets.matches(text) || keychainPassword.matches(text) { return true }
+        return text.split(whereSeparator: \.isNewline).contains { line in
+            let words = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            return words.contains { looksGenerated($0, isAlone: words.count == 1) }
+        }
+    }
+
+    /// Alone on its line, any word of 12 to 128 characters that mixes capitals, small
+    /// letters, digits and symbols counts. Among other words it has to look random too:
+    /// "#LaunchDay2026" and "items[0].userName" mix them as well.
+    private static func looksGenerated(_ word: String, isAlone: Bool) -> Bool {
+        // Past that it is data, and looking for links in it would be slow.
+        guard (12...2_048).contains(word.count) else { return false }
+        let bare = word.trimmingCharacters(in: wrapping)
+        guard !linkOrPath.matches(bare) else { return false }
+        var rest = word
+        for match in notPassword.all(in: word).reversed() { rest.removeSubrange(match.range) }
+        guard mixesEverything(rest) else { return false }
+        if isAlone, !tag.matches(rest), !code.matches(rest) { return true }
+        // The "!" of "iPhone17ProMax!" belongs to the sentence, unless the rest is noise.
+        let core = rest.trimmingCharacters(in: wrapping)
+        return isRandom(rest) || mixesEverything(core) && isRandom(core)
+    }
+
+    private static func mixesEverything(_ word: String) -> Bool {
+        (12...128).contains(word.count)
+            && word.contains(where: \.isUppercase)
             && word.contains(where: \.isLowercase)
             && word.contains(where: \.isNumber)
             && word.contains { "!@#$%^&*+=?~|<>{}[]".contains($0) }
+    }
+
+    /// Hardly any of it reads as words, and the kind of character keeps changing.
+    private static func isRandom(_ word: String) -> Bool {
+        // "sqr" and "vvvp" are not words.
+        let inWords = wordInside.all(in: word).map { word[$0.range] }
+            .filter { $0.contains { "aeiouyAEIOUY".contains($0) } }
+            .reduce(0) { $0 + $1.count }
+        guard Double(inWords) <= Double(word.count) * 0.4 else { return false }
+        let kinds = word.map { $0.isUppercase ? 0 : $0.isLowercase ? 1 : $0.isNumber ? 2 : 3 }
+        let changes = zip(kinds, kinds.dropFirst()).filter { $0 != $1 }.count
+        return Double(changes) >= Double(kinds.count - 1) * 0.4
     }
 }
 

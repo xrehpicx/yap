@@ -553,6 +553,11 @@ public enum YapVoiceInPlaceEditPlanner {
         #"[a-z][a-z0-9+.\-]*://[^\s)>\]]*[^\s)>\].,!?;:]|[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+|(?<!\w)[@#]\w+|`[^`]+`|\b\w+_\w+\b|\b[a-z]+[A-Z]\w*\b"#,
         caseSensitive: true
     )
+    /// "Translate it", and "rewrite it in Spanish". Not "in plain English".
+    private static let translation = YapPsychicPattern(
+        #"^translate\b|\b(?:in|into|to) (?:arabic|bengali|cantonese|chinese|czech|danish|dutch|english|farsi|finnish|french|german|greek|gujarati|hebrew|hindi|hungarian|indonesian|italian|japanese|kannada|korean|malay|malayalam|mandarin|marathi|norwegian|persian|polish|portuguese|punjabi|romanian|russian|spanish|swahili|swedish|tagalog|tamil|telugu|thai|turkish|ukrainian|urdu|vietnamese)\b"#
+    )
+    private static let dictatedText = YapPsychicPattern(#"\b(?:to say|to tell \w+|saying|as|so (?:that )?it says)\s+(?:that\s+)?(.+)$"#)
     private static let negation = YapPsychicPattern(#"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot)\b|n['’]t\b"#)
     private static let softNegation = YapPsychicPattern(#"\bno (?:worries|problem|rush|pressure)\b|\bif not\b"#)
     private static let wordPattern = YapPsychicPattern(#"[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
@@ -585,6 +590,16 @@ public enum YapVoiceInPlaceEditPlanner {
             limits = (before * 0.3)...(before * 2 + 10)
             instruction = said
         }
+        // "…, please make it warmer and friendlier": the request itself, typed into the message.
+        let request: String
+        switch change {
+        case .tone(let tone): request = tone.instruction.components(separatedBy: ".")[0]
+        case .custom(let said): request = said
+        }
+        let phrase = " " + words(request).joined(separator: " ") + " "
+        if " \(outWords.joined(separator: " ")) ".contains(phrase), !" \(inWords.joined(separator: " ")) ".contains(phrase) {
+            return "prompt_echo"
+        }
         guard limits.contains(after) else { return "length" }
 
         // Facts: nothing new, and nothing gone unless the change was about it.
@@ -602,14 +617,16 @@ public enum YapVoiceInPlaceEditPlanner {
         guard outLiterals.isSubset(of: inLiterals.union(facts(literals, instruction))) else { return "new_literal" }
 
         // A translation changes every other word, so nothing below can be compared.
-        if instruction.lowercased().hasPrefix("translate") { return nil }
+        if translation.matches(instruction) { return nil }
+        // "Rewrite it to say I'm not coming": what the message should now say.
+        let dictated = dictatedText.first(in: instruction)?[1] ?? ""
 
         func negates(_ text: String) -> Bool {
             var text = text
             for match in softNegation.all(in: text).reversed() { text.removeSubrange(match.range) }
             return negation.matches(text)
         }
-        guard negates(input) == negates(output) else { return "negation" }
+        guard negates(input) == negates(output) || !dictated.isEmpty && negates(dictated) == negates(output) else { return "negation" }
 
         let known = Set(inWords).union(words(instruction))
         let inNames = names(in: input), outNames = names(in: output)
@@ -618,14 +635,33 @@ public enum YapVoiceInPlaceEditPlanner {
             guard inNames.isSubset(of: Set(outWords.flatMap { [$0, $0.components(separatedBy: "'")[0]] })) else { return "dropped_name" }
             if input.contains("?"), !output.contains("?") { return "dropped_question" }
         }
-        return nil
+
+        let freedom: YapRewriteMeaningCheck.Freedom
+        switch change {
+        case .tone(.shorter): freedom = .shorter
+        case .tone: freedom = .close
+        case .custom: freedom = .open
+        }
+        // Links and code were compared exactly above. They do not make other words related.
+        func prose(_ text: String) -> [String] {
+            var text = text
+            for match in literals.all(in: text).reversed() { text.replaceSubrange(match.range, with: " ") }
+            return words(text)
+        }
+        return YapRewriteMeaningCheck.problem(
+            input: prose(input),
+            output: prose(output),
+            instruction: words(instruction),
+            dictated: words(dictated),
+            freedom: freedom
+        )
     }
 
     /// Capitalized words that do not begin a sentence.
     private static func names(in text: String) -> Set<String> {
         Set(capitalizedWord.all(in: text).compactMap { match in
             let before = text[..<match.range.lowerBound]
-            guard let last = before.last(where: { !$0.isWhitespace && !"\"“‘'(".contains($0) }), !".!?:…•-".contains(last),
+            guard let last = before.last(where: { !$0.isWhitespace && !"\"“‘'(¿¡".contains($0) }), !".!?:…•-".contains(last),
                   !before.reversed().prefix(while: \.isWhitespace).contains(where: \.isNewline) else { return nil }
             let word = text[match.range].lowercased()
             return ordinaryCapitals.contains(word) ? nil : word
