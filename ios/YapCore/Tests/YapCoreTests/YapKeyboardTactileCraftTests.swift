@@ -585,6 +585,142 @@ final class YapKeyboardTactileCraftTests: XCTestCase {
         }
     }
 
+    func testRedoAfterALongDeletionDoesNotDependOnHowMuchWasTyped() {
+        let long = String(repeating: "x", count: 400_001)
+        for count in [1, 63, 64, 65, 200] {
+            for syncs in [false, true] {
+                let deck = Deck("Start. " + long)
+                deck.bridge.setText("Start. ")
+                deck.tape.noteTyping(deleted: long, inserted: "")
+                if syncs { deck.tape.sync(deck.field) }
+                let typed = String(repeating: "a", count: count)
+                deck.type(typed)
+                deck.put(.dictation, " Spoken.")
+
+                for _ in 0..<2 {
+                    XCTAssertNotEqual(deck.undo(), .hostDiverged)
+                    XCTAssertEqual(deck.text, "Start. " + typed)
+                    XCTAssertNotEqual(deck.undo(), .hostDiverged)
+                    XCTAssertEqual(deck.text, "Start. ")
+                    XCTAssertNotEqual(deck.redo(), .hostDiverged, "\(count)")
+                    XCTAssertEqual(deck.text, "Start. " + typed)
+                    XCTAssertNotEqual(deck.redo(), .hostDiverged)
+                    XCTAssertEqual(deck.text, "Start. " + typed + " Spoken.")
+                }
+
+                deck.move(to: 0)
+                for other in ["", "Other. "] {
+                    deck.bridge.setText(other)
+                    XCTAssertEqual(deck.redo(), .hostDiverged, "\(count)")
+                    XCTAssertEqual(deck.text, other)
+                }
+            }
+        }
+    }
+
+    func testAHostThatShowsOnlyTheInsertionDoesNotMakeTheFieldEmpty() {
+        // One byte too large to tell the text by, and text the journal lost sight of.
+        let unreadable = "a" + String(repeating: "\u{301}", count: 128)
+        XCTAssertEqual(unreadable.utf8.count, 257)
+        XCTAssertEqual(unreadable.count, 1)
+        let long = String(repeating: "x", count: 400_001)
+
+        for inserted in ["b", "Spoken words. ", String(repeating: "c", count: 64)] {
+            for isDictated in [false, true] {
+                for syncsEmpty in [false, true] {
+                    let lost = Deck("Start. " + long)
+                    lost.bridge.setText("Start. ")
+                    lost.tape.noteTyping(deleted: long, inserted: "")
+                    for deck in [Deck("Before " + unreadable), Deck(unreadable), lost] {
+                        let before = deck.text
+                        if syncsEmpty {
+                            deck.bridge.contextWindow = 0
+                            deck.tape.sync(deck.field)
+                        }
+                        deck.bridge.contextWindow = inserted.count
+                        if isDictated {
+                            deck.put(.dictation, inserted)
+                        } else {
+                            deck.bridge.insertText(inserted)
+                            deck.tape.noteTyping(inserted: inserted)
+                        }
+                        XCTAssertNotEqual(deck.undo(), .hostDiverged)
+                        XCTAssertEqual(deck.text, before)
+
+                        deck.bridge.setText("")
+                        XCTAssertEqual(deck.redo(), .hostDiverged)
+                        XCTAssertEqual(deck.text, "")
+                    }
+                }
+            }
+        }
+    }
+
+    func testALongTextDeletedToTheStartIsKnownToBeGone() {
+        for count in [10, 64, 65, 300] {
+            let draft = String(repeating: "z", count: count)
+            let deck = Deck(draft)
+            deck.backspace(count)
+            deck.put(.dictation, "Spoken. ")
+            for (index, text) in [(1, ""), (2, "Spoken. "), (0, draft), (1, ""), (0, draft), (2, "Spoken. ")] {
+                XCTAssertNotEqual(deck.move(to: index), .hostDiverged, "\(count)")
+                XCTAssertEqual(deck.text, text)
+            }
+
+            // A host that never showed all of it: clearing the field can still be undone.
+            let partly = Deck()
+            partly.bridge.setText(draft)
+            partly.bridge.contextWindow = count / 2
+            partly.tape.reset()
+            partly.tape.sync(partly.field)
+            for _ in 0..<count { partly.bridge.deleteBackward() }
+            for _ in 0..<count { partly.tape.noteTyping(deleted: "z", inserted: "") }
+            if count > 128 {
+                XCTAssertNotEqual(partly.undo(), .hostDiverged)
+                XCTAssertEqual(partly.text, draft)
+            }
+        }
+    }
+
+    func testTheByteCountFollowsEveryChange() {
+        let deck = Deck("Start. ")
+        /// What is kept besides the checkpoints: the text before them and what is pending.
+        func rest() -> Int {
+            deck.tape.checkpoints.reduce(deck.tape.retainedBytes) {
+                $0 - $1.deltaText.utf8.count - $1.removedText.utf8.count - $1.tailContext.utf8.count
+            }
+        }
+        XCTAssertEqual(rest(), 7)
+        deck.type("né")
+        XCTAssertEqual(rest(), 7 + 3)
+        deck.backspace()
+        XCTAssertEqual(rest(), 7 + 1)
+        // Deleted as another spelling of the same character than it was typed in.
+        deck.type("e\u{301}")
+        XCTAssertEqual(rest(), 7 + 4)
+        deck.tape.noteTyping(deleted: "\u{e9}", inserted: "")
+        deck.bridge.deleteBackward()
+        XCTAssertEqual(rest(), 7 + 1)
+        deck.backspace(3)
+        XCTAssertEqual(rest(), 7 + 2)
+        for word in ["these ", "wêre ", "swiped "] { deck.put(.swipeBurst, word) }
+        XCTAssertEqual(deck.tape.checkpoints.map(\.label), ["Typing", "Swipe"])
+        XCTAssertEqual(rest(), 7)
+        deck.put(.stretch, "swipeeed ", replacing: "swiped ")
+        deck.undo()
+        deck.undo()
+        XCTAssertEqual(rest(), 7)
+        deck.type("x")
+        XCTAssertEqual(deck.tape.checkpoints.count, 1)
+        XCTAssertEqual(rest(), 7 + 1)
+        // The oldest go, and the text before them is a full tail.
+        for index in 0..<60 { deck.put(.dictation, "Part \(index). ") }
+        XCTAssertEqual(deck.tape.checkpoints.count, 40)
+        XCTAssertEqual(rest(), 64)
+        deck.tape.reset()
+        XCTAssertEqual(deck.tape.retainedBytes, 0)
+    }
+
     func testTheButtonsGoFiveStepsBackAndAllTheWayForward() {
         let deck = Deck()
         for index in 0..<8 { deck.put(.dictation, "\(index). ") }
