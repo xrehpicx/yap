@@ -203,13 +203,24 @@ final class DictationSendLatencyTests: XCTestCase {
         var time = 100.0
         var front: pid_t? = 7
         var isPrivate = false
+        var isSecureInputOn = false
+        /// The apps in which a password field has the keyboard.
+        var secureFields: Set<pid_t> = []
+        var fieldChecks: [pid_t] = []
+        var answersAtStart = true
         var saved: [DictationSendSample] = []
     }
 
     private func timer(_ world: World) -> DictationSendTimer {
         DictationSendTimer(
-            now: { world.time }, frontmostPID: { world.front }, isPrivate: { world.isPrivate }, watchesClicks: false,
-            save: { world.saved.append($0) })
+            now: { world.time }, frontmostPID: { world.front }, isPrivate: { world.isPrivate },
+            isSecureInputOn: { world.isSecureInputOn },
+            isSecureField: {
+                world.fieldChecks.append($0)
+                return world.secureFields.contains($0)
+            },
+            checkAtStart: { check, done in if world.answersAtStart { done(check()) } },
+            watchesClicks: false, save: { world.saved.append($0) })
     }
 
     private func dictate(
@@ -265,6 +276,85 @@ final class DictationSendLatencyTests: XCTestCase {
         world.isPrivate = false
         timer.keyPressed(returnKey)
         XCTAssertEqual(world.saved, [])
+    }
+
+    /// Goes through a dictation with `change` made before one of its steps, and undone after it.
+    private func isSaved(_ change: (World, Bool) -> Void, at step: Int, landing: DictationSendTimer.Landing = .landed) -> Bool {
+        let world = World()
+        let timer = timer(world)
+        let steps: [() -> Void] = [
+            { timer.started(at: 100) },
+            {
+                world.time = 103
+                timer.delivered("on my way", landing: landing, pid: 7, bundleID: self.slack)
+            },
+            {
+                world.time = 105
+                timer.keyPressed(self.returnKey)
+            },
+            { timer.deliveryResolved(landed: true) },
+        ]
+        for (index, run) in steps.enumerated() {
+            if index == step { change(world, true) }
+            run()
+            if index == step { change(world, false) }
+        }
+        return !world.saved.isEmpty
+    }
+
+    func testNothingIsTimedInAPasswordFieldOrUnderSecureInput() {
+        let secureInput = { (world: World, on: Bool) in world.isSecureInputOn = on }
+        let secureField = { (world: World, on: Bool) in world.secureFields = on ? [7] : [] }
+        let privacy = { (world: World, on: Bool) in world.isPrivate = on }
+        for (name, change) in [("secure input", secureInput), ("password field", secureField), ("privacy", privacy)] {
+            for step in 0..<3 {
+                XCTAssertFalse(isSaved(change, at: step), "\(name), step \(step)")
+            }
+        }
+        // Sent before the paste was known to have landed, and saved only then.
+        XCTAssertFalse(isSaved(secureInput, at: 3, landing: .unconfirmed))
+        XCTAssertTrue(isSaved({ _, _ in }, at: 0))
+        XCTAssertTrue(isSaved({ _, _ in }, at: 0, landing: .unconfirmed))
+        // A password field in some other app is no matter.
+        XCTAssertTrue(isSaved({ world, on in world.secureFields = on ? [8] : [] }, at: 1))
+    }
+
+    func testAFieldThatIsNotKnownInTimeIsNotTimed() {
+        let world = World()
+        world.answersAtStart = false
+        let timer = timer(world)
+        dictate(timer, world)
+        timer.keyPressed(returnKey)
+        XCTAssertEqual(world.saved, [])
+    }
+
+    func testOnlyTheKeyThatSendsWaitsForTheFieldToBeChecked() {
+        let world = World()
+        let timer = timer(world)
+        timer.keyPressed(returnKey)
+        XCTAssertEqual(world.fieldChecks, [])
+        dictate(timer, world)
+        XCTAssertEqual(world.fieldChecks, [7, 7], "At the start and where the text landed")
+        for _ in 0..<5 { timer.keyPressed(DictationSendKeyPress(keyCode: kVK_ANSI_Q)) }
+        XCTAssertEqual(world.fieldChecks.count, 2)
+        timer.keyPressed(returnKey)
+        XCTAssertEqual(world.fieldChecks.count, 3)
+        XCTAssertEqual(world.saved.count, 1)
+    }
+
+    func testWhatCountsAsAPasswordField() {
+        func isSecure(role: (AXError, String?), subrole: (AXError, String?)) -> Bool {
+            DictationSendSecureField.isSecure { $0 == kAXRoleAttribute ? role : subrole }
+        }
+        let password = "AXSecureTextField"
+        XCTAssertTrue(isSecure(role: (.success, "AXTextField"), subrole: (.success, password)))
+        XCTAssertTrue(isSecure(role: (.success, password), subrole: (.noValue, nil)))
+        XCTAssertFalse(isSecure(role: (.success, "AXTextArea"), subrole: (.noValue, nil)))
+        XCTAssertFalse(isSecure(role: (.success, "AXTextField"), subrole: (.attributeUnsupported, nil)))
+        // An app that does not answer may be hiding one.
+        XCTAssertTrue(isSecure(role: (.success, "AXTextField"), subrole: (.cannotComplete, nil)))
+        XCTAssertTrue(isSecure(role: (.cannotComplete, nil), subrole: (.noValue, nil)))
+        XCTAssertFalse(DictationSendSecureField.saysThereIsNone(.apiDisabled))
     }
 
     func testOnlyTextThatWentInIsTimed() {
@@ -484,12 +574,103 @@ final class DictationSendLatencyTests: XCTestCase {
         holder.waitUntilExit()
         XCTAssertEqual(try impatient.append(try sample(), now: now).sampleCount, 2)
     }
+
+    func testLinksOnTheWayToTheFolderAreRefused() throws {
+        let manager = FileManager.default
+        let elsewhere = container.appendingPathComponent("elsewhere", isDirectory: true)
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let nowhere = container.appendingPathComponent("nowhere", isDirectory: true)
+        let link = container.appendingPathComponent("link", isDirectory: true)
+
+        for (target, name) in [(elsewhere, "live"), (nowhere, "dangling")] {
+            try manager.createSymbolicLink(at: link, withDestinationURL: target)
+            // Right above the folder, and further up with a folder between them still to be made.
+            for parent in [link, link.appendingPathComponent("a/b", isDirectory: true)] {
+                let store = DictationSendLatencyStore(directoryURL: parent.appendingPathComponent("send-times", isDirectory: true), lockTimeout: 2)
+                XCTAssertThrowsError(try store.append(try sample(), now: now), name) {
+                    XCTAssertEqual($0 as? DictationSendLatencyStore.StoreError, .unsafeLocation, name)
+                }
+                XCTAssertThrowsError(try store.reset(now: now), name)
+                XCTAssertEqual(store.load(now: now), [])
+            }
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: elsewhere.path), [], name)
+            XCTAssertFalse(manager.fileExists(atPath: nowhere.path), name)
+            try manager.removeItem(at: link)
+        }
+
+        // What was there before the link still is not read through it.
+        let real = elsewhere
+        let there = { (parent: URL) in DictationSendLatencyStore(directoryURL: parent.appendingPathComponent("send-times", isDirectory: true), lockTimeout: 2) }
+        try there(real).append(try sample(), now: now)
+        try manager.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertEqual(there(real).load(now: now).count, 1)
+        XCTAssertEqual(there(link).load(now: now), [])
+    }
+
+    func testMissingFoldersAreMadeForThisUserOnly() throws {
+        let parent = container.appendingPathComponent("a/b", isDirectory: true)
+        let deep = DictationSendLatencyStore(directoryURL: parent.appendingPathComponent("send-times", isDirectory: true), lockTimeout: 2)
+        XCTAssertEqual(deep.load(now: now), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.path), "Reading makes nothing")
+        try deep.append(try sample(), now: now)
+        XCTAssertEqual(deep.load(now: now).count, 1)
+        for folder in [parent, deep.directoryURL] {
+            let mode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int
+            XCTAssertEqual(mode, 0o700)
+        }
+    }
+
+    func testWhatACutShortWriteLeftBehindGoesWithTheNextOne() throws {
+        try store.append(try sample(), now: now)
+        for name in [".tmp", ".\(UUID().uuidString).tmp"] {
+            try Data("{}".utf8).write(to: store.directoryURL.appendingPathComponent(DictationSendLatencyStore.fileName + name))
+        }
+        try store.reset(now: now)
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: store.directoryURL.path)),
+            [DictationSendLatencyStore.fileName, DictationSendLatencyStore.lockName])
+    }
+
+    /// The writers of one process take turns before they get to the lock file, so this opens it
+    /// without them, as several processes would.
+    func testOpeningTheLockAtTheSameTimeNeverFails() throws {
+        for round in 0..<100 {
+            let url = container.appendingPathComponent("round-\(round)", isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            XCTAssertGreaterThanOrEqual(directory, 0)
+            defer { close(directory) }
+            let results = NSMutableArray()
+            let guarded = NSLock()
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                let inode: Any
+                do {
+                    let lock = try DictationSendLatencyStore.openLock(in: directory)
+                    var info = stat()
+                    fstat(lock, &info)
+                    close(lock)
+                    inode = NSNumber(value: info.st_ino)
+                } catch { inode = "\(error)" }
+                guarded.lock()
+                results.add(inode)
+                guarded.unlock()
+            }
+            XCTAssertEqual(results.count, 8)
+            XCTAssertEqual(NSSet(array: results as! [Any]).count, 1, "One file for all of them: \(results)")
+            XCTAssertTrue(results.firstObject is NSNumber, "\(results)")
+        }
+    }
+
     func testWritersAtTheSameTimeLoseNothing() throws {
         let samples = try (0..<40).map { _ in try sample() }
         let patient = DictationSendLatencyStore(directoryURL: folder, lockTimeout: 60)
         let date = now
         DispatchQueue.concurrentPerform(iterations: samples.count) { index in
-            XCTAssertNotNil(try? patient.append(samples[index], now: date))
+            do {
+                try patient.append(samples[index], now: date)
+            } catch {
+                XCTFail("\(error)")
+            }
         }
         XCTAssertEqual(Set(store.load(now: now).map(\.id)), Set(samples.map(\.id)))
     }

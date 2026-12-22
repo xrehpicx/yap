@@ -21,6 +21,10 @@ struct DictationSendLatencyStore: Sendable {
         /// Another process held the lock for longer than `lockTimeout`.
         case busy
         case system(Int32)
+
+        init(_ code: Int32) {
+            self = code == ELOOP || code == ENOTDIR ? .unsafeLocation : .system(code)
+        }
     }
 
     let directoryURL: URL
@@ -130,7 +134,7 @@ struct DictationSendLatencyStore: Sendable {
         let file = openat(directory, Self.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else {
             if errno == ENOENT { return Contents() }
-            throw errno == ELOOP ? StoreError.unsafeLocation : StoreError.system(errno)
+            throw StoreError(errno)
         }
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
         let info = try Self.regularFile(file)
@@ -148,10 +152,8 @@ struct DictationSendLatencyStore: Sendable {
            existing.st_mode & S_IFMT != S_IFREG {
             throw StoreError.unsafeLocation
         }
-        // Always the same name: a write that was cut short leaves one file at most, and only
-        // the holder of the lock is ever here.
-        let temporaryName = Self.fileName + ".tmp"
-        unlinkat(directory, temporaryName, 0)
+        removeLeftovers(in: directory)
+        let temporaryName = "\(Self.fileName).\(UUID().uuidString).tmp"
         let file = openat(directory, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw StoreError.system(errno) }
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
@@ -167,26 +169,98 @@ struct DictationSendLatencyStore: Sendable {
         }
     }
 
+    /// What a write that was cut short left behind: samples that `reset()` has to reach too.
+    /// Only the holder of the lock is ever here, so nobody is still writing one of these.
+    private func removeLeftovers(in directory: Int32) {
+        let copy = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard copy >= 0 else { return }
+        guard let listing = fdopendir(copy) else {
+            close(copy)
+            return
+        }
+        defer { closedir(listing) }
+        var leftovers: [String] = []
+        while let entry = readdir(listing) {
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if name.hasPrefix(Self.fileName + "."), name.hasSuffix(".tmp") { leftovers.append(name) }
+        }
+        for name in leftovers { unlinkat(directory, name, 0) }
+    }
+
     // MARK: The Folder And The Lock
 
+    /// No link is followed anywhere on the way to the folder, not only at its end. Everything
+    /// after this goes through the descriptor, so the folder cannot be swapped for another.
     private func openDirectory(create: Bool) throws -> Int32 {
-        guard let directory = PrivateDirectory.openDescriptor(directoryURL, create: create) else {
-            throw StoreError.unsafeLocation
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        var existing = Self.withoutSystemLinks(directoryURL.path) as NSString
+        var missing: [String] = []
+        var directory = open(existing as String, flags | O_NOFOLLOW_ANY)
+        while directory < 0 {
+            guard create, errno == ENOENT, existing.length > 1 else { throw StoreError(errno) }
+            missing.append(existing.lastPathComponent)
+            existing = existing.deletingLastPathComponent as NSString
+            directory = open(existing as String, flags | O_NOFOLLOW_ANY)
+        }
+        do {
+            while let name = missing.popLast() {
+                guard mkdirat(directory, name, 0o700) == 0 || errno == EEXIST else { throw StoreError(errno) }
+                let next = openat(directory, name, flags | O_NOFOLLOW)
+                guard next >= 0 else { throw StoreError(errno) }
+                close(directory)
+                directory = next
+            }
+            var info = stat()
+            guard fstat(directory, &info) == 0 else { throw StoreError(errno) }
+            guard info.st_uid == getuid() else { throw StoreError.unsafeLocation }
+            guard info.st_mode & 0o7777 == 0o700 || fchmod(directory, 0o700) == 0 else { throw StoreError(errno) }
+        } catch {
+            close(directory)
+            throw error
         }
         return directory
     }
 
+    /// `/var` and `/tmp` are links that the system itself put there.
+    private static func withoutSystemLinks(_ path: String) -> String {
+        ["/var", "/tmp"].contains { path == $0 || path.hasPrefix($0 + "/") } ? "/private" + path : path
+    }
+
+    /// Made with `O_EXCL` or opened, never both in one call: when several writers do that at
+    /// once for a file that is not there yet, APFS tells some of them that it does not exist.
+    static func openLock(in directory: Int32) throws -> Int32 {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var failure = ENOENT
+        for _ in 0..<100 {
+            var lock = openat(directory, lockName, flags)
+            if lock < 0, errno == ENOENT {
+                lock = openat(directory, lockName, flags | O_CREAT | O_EXCL, 0o600)
+            }
+            if lock >= 0 { return lock }
+            failure = errno
+            guard failure == EEXIST || failure == ENOENT || failure == EINTR else { break }
+            usleep(1_000)
+        }
+        throw StoreError(failure)
+    }
+
+    /// Writers in this process take turns here first, and then with other processes.
+    private static let writers = NSLock()
+
     /// The lock is on a file of its own, which is never replaced or deleted: a lock on the
     /// file that is renamed over would be a lock on the old one.
     private func withLock<Result>(_ body: (Int32) throws -> Result) throws -> Result {
+        let deadline = DictationSendClock.now() + lockTimeout
+        guard Self.writers.lock(before: Date(timeIntervalSinceNow: lockTimeout)) else { throw StoreError.busy }
+        defer { Self.writers.unlock() }
         let directory = try openDirectory(create: true)
         defer { close(directory) }
-        let lock = openat(directory, Self.lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-        guard lock >= 0 else { throw errno == ELOOP ? StoreError.unsafeLocation : StoreError.system(errno) }
+        let lock = try Self.openLock(in: directory)
         defer { close(lock) }
         _ = try Self.regularFile(lock)
         // Never waited for without an end: `yap send-time` should not hang.
-        let deadline = DictationSendClock.now() + lockTimeout
         while flock(lock, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EINTR else { throw StoreError.system(errno) }
             guard DictationSendClock.now() < deadline else { throw StoreError.busy }

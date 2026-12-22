@@ -347,6 +347,42 @@ struct DictationSendSessionTracker: Sendable {
     }
 }
 
+/// Whether what has the keyboard is a password field.
+enum DictationSendSecureField {
+    /// A key waits for this while it is checked, so an app that hangs may not hold it long.
+    private static let timeout: Float = 0.1
+
+    /// Also true when the app does not answer: it could be one. An app that answers that it has
+    /// no such thing is not one, and for those there is still `IsSecureEventInputEnabled`.
+    static func isFocused(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+        guard result == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return !saysThereIsNone(result)
+        }
+        let element = value as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, timeout)
+        return isSecure { name in
+            var value: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+            return (result, value as? String)
+        }
+    }
+
+    static func isSecure(_ attribute: (String) -> (AXError, String?)) -> Bool {
+        [kAXSubroleAttribute, kAXRoleAttribute].contains { name in
+            let (result, value) = attribute(name)
+            return result == .success ? value == "AXSecureTextField" : !saysThereIsNone(result)
+        }
+    }
+
+    static func saysThereIsNone(_ result: AXError) -> Bool {
+        result == .noValue || result == .attributeUnsupported || result == .notImplemented
+    }
+}
+
 /// Runs the tracker in the app: which app the text went into, how long to wait, and where a
 /// finished sample goes. Main thread only.
 final class DictationSendTimer {
@@ -359,9 +395,15 @@ final class DictationSendTimer {
     }
 
     private var tracker: DictationSendSessionTracker
+    /// Which start the check of its field belongs to.
+    private var startCount = 0
+    private var isStartFieldClear = false
     private let now: () -> Double
     private let frontmostPID: () -> pid_t?
     private let isPrivate: () -> Bool
+    private let isSecureInputOn: () -> Bool
+    private let isSecureField: (pid_t) -> Bool
+    private let checkAtStart: (_ check: @escaping () -> Bool, _ done: @escaping (Bool) -> Void) -> Void
     private let save: (DictationSendSample) -> Void
     private let watchesClicks: Bool
 
@@ -374,12 +416,23 @@ final class DictationSendTimer {
 
     /// - Parameters:
     ///   - isPrivate: nothing may be recorded at the moment.
+    ///   - isSecureInputOn: some app has asked that nobody sees the keys. As in a password field.
+    ///   - isSecureField: whether a password field has the keyboard in that app.
+    ///   - checkAtStart: runs that for the start of a dictation, which must not wait for it.
     ///   - watchesClicks: off in tests, which have no window server to ask.
     init(
         now: @escaping () -> Double = DictationSendClock.now,
         wallClock: @escaping @Sendable () -> Date = { Date() },
         frontmostPID: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
         isPrivate: @escaping () -> Bool,
+        isSecureInputOn: @escaping () -> Bool = { IsSecureEventInputEnabled() },
+        isSecureField: @escaping (pid_t) -> Bool = DictationSendSecureField.isFocused,
+        checkAtStart: @escaping (@escaping () -> Bool, @escaping (Bool) -> Void) -> Void = { check, done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = check()
+                DispatchQueue.main.async { done(result) }
+            }
+        },
         watchesClicks: Bool = true,
         save: @escaping (DictationSendSample) -> Void = DictationSendLatencyStore.saveInBackground
     ) {
@@ -387,29 +440,46 @@ final class DictationSendTimer {
         self.now = now
         self.frontmostPID = frontmostPID
         self.isPrivate = isPrivate
+        self.isSecureInputOn = isSecureInputOn
+        self.isSecureField = isSecureField
+        self.checkAtStart = checkAtStart
         self.watchesClicks = watchesClicks
         self.save = save
     }
 
     deinit { stopWaiting() }
 
+    private var isBlocked: Bool { isPrivate() || isSecureInputOn() }
+
     func started(at time: Double) {
         cancel()
-        tracker.isPrivacyLocked = isPrivate()
+        startCount += 1
+        isStartFieldClear = false
+        tracker.isPrivacyLocked = isBlocked
+        guard !tracker.isPrivacyLocked, let pid = frontmostPID() else { return }
         tracker.dictationStarted(at: time)
+        let start = startCount
+        checkAtStart({ [isSecureField] in isSecureField(pid) }) { [weak self] isSecure in
+            guard let self, self.startCount == start else { return }
+            if isSecure { self.cancel() } else { self.isStartFieldClear = true }
+        }
     }
 
     /// - Parameter action: what Yap presses after the text, when it does.
     func delivered(_ text: String, landing: Landing, pid: pid_t?, bundleID: String?, action: PostPasteAction? = nil) {
-        tracker.isPrivacyLocked = isPrivate()
+        let deliveredAt = now()
+        tracker.isPrivacyLocked = isBlocked
         let sends = action?.action == .pressReturn || action?.action == .pressCmdReturn
         // Undo, Clear and the like do away with the text, or may.
-        guard landing != .notInserted, let pid, action == nil || sends else {
+        guard landing != .notInserted, let pid, action == nil || sends,
+              // Not known yet is as good as private.
+              isStartFieldClear, !tracker.isPrivacyLocked, !isSecureField(pid)
+        else {
             cancel()
             return
         }
         tracker.dictationDelivered(
-            at: now(), wordCount: text.split(whereSeparator: \.isWhitespace).count,
+            at: deliveredAt, wordCount: text.split(whereSeparator: \.isWhitespace).count,
             insertedCharCount: text.count, awaitsAutoSend: sends)
         guard tracker.isAwaitingSend else { return }
         target = (pid, bundleID)
@@ -425,7 +495,7 @@ final class DictationSendTimer {
             cancel()
             return
         }
-        if let held, !isPrivate() { save(held) }
+        if let held, !isBlocked { save(held) }
         held = nil
     }
 
@@ -437,11 +507,13 @@ final class DictationSendTimer {
             stopWaiting()
             return
         }
-        tracker.isPrivacyLocked = isPrivate()
+        tracker.isPrivacyLocked = isBlocked
         let sample = tracker.keyPressed(key, at: now(), bundleID: target.bundleID)
         guard !tracker.isAwaitingSend else { return }
         stopWaiting()
-        guard let sample else { return }
+        // Asked before the key reaches the app, which may move on to another field with it.
+        // Only the key that sends waits for this.
+        guard let sample, !isSecureField(target.pid) else { return }
         if isUnconfirmed { held = sample } else { save(sample) }
     }
 

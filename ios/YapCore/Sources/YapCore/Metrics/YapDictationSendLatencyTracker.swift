@@ -188,8 +188,25 @@ public struct YapDictationSendSessionTracker: Sendable {
         didSet { if isPrivacyLocked { state = .idle } }
     }
 
+    /// The same, for a field that nothing may be recorded about. See `isSensitive`.
+    public var isInSensitiveField = false {
+        didSet { if isInSensitiveField { state = .idle } }
+    }
+
+    private var isBlocked: Bool { isPrivacyLocked || isInSensitiveField }
+
     public init(wallClock: @escaping @Sendable () -> Date = { Date() }) {
         self.wallClock = wallClock
+    }
+
+    /// Whether a field may hold a secret or an identifier: a password, a code, a user name, an
+    /// address, a number. The typing policy decides, as it does for everything else that is
+    /// written to disk.
+    ///
+    /// - Parameter contentType: the raw value of the field's `UITextContentType`. All of them
+    ///   name something in a form, and none a message, so a field that has one is left alone.
+    public static func isSensitive(_ traits: YapTextFieldTraits, contentType: String?) -> Bool {
+        !traits.policy.allowsLearning || contentType?.isEmpty == false
     }
 
     /// The text is in the field and may still be sent.
@@ -209,7 +226,7 @@ public struct YapDictationSendSessionTracker: Sendable {
 
     /// A draft that was still waiting to be sent is dropped.
     public mutating func dictationStarted(at time: Double) {
-        guard !isPrivacyLocked, time.isFinite, time >= 0 else {
+        guard !isBlocked, time.isFinite, time >= 0 else {
             state = .idle
             return
         }
@@ -218,7 +235,7 @@ public struct YapDictationSendSessionTracker: Sendable {
 
     public mutating func dictationDelivered(at time: Double, wordCount: Int, insertedCharCount: Int) {
         // Text from anywhere else, such as the Action Button, has no start known here.
-        guard case .dictating(let startedAt) = state, !isPrivacyLocked,
+        guard case .dictating(let startedAt) = state, !isBlocked,
               time.isFinite, time >= startedAt, time - startedAt <= YapDictationSendSample.maximumTotalSeconds,
               wordCount >= 0, insertedCharCount > 0
         else {
@@ -326,7 +343,7 @@ public struct YapDictationSendSessionTracker: Sendable {
     /// clock went backward, and under Privacy Lock.
     private mutating func draft(at time: Double) -> Draft? {
         guard case .delivered(var draft) = state else { return nil }
-        guard !isPrivacyLocked, time.isFinite, time >= draft.latestAt,
+        guard !isBlocked, time.isFinite, time >= draft.latestAt,
               time - draft.deliveredAt <= YapDictationSendSample.maximumReviewSeconds
         else {
             state = .idle

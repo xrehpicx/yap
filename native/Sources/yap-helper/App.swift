@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let editObserver = EditObserver()
     /// Times each dictation from its start to its send. Nothing is recorded whenever no audio
     /// of a dictation is kept either: under Privacy Mute, with Ambient locked, with history off.
+    /// Nor in a password field, or while any app has secure keyboard entry on.
     private lazy var sendTimer = DictationSendTimer(isPrivate: { [weak self] in
         self?.keepsDictationClips != true
     })

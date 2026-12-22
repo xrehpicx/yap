@@ -221,6 +221,71 @@ final class YapDictationSendLatencyTests: XCTestCase {
         XCTAssertNil(pressReturn(&tracker, at: 106))
     }
 
+    func testFieldsThatHoldSecretsOrIdentifiersAreSensitive() {
+        func isSensitive(_ traits: YapTextFieldTraits, _ contentType: String? = nil) -> Bool {
+            YapDictationSendSessionTracker.isSensitive(traits, contentType: contentType)
+        }
+        XCTAssertTrue(isSensitive(YapTextFieldTraits(isSecureTextEntry: true)))
+        XCTAssertTrue(isSensitive(YapTextFieldTraits(isCodeOrIdentifierField: true)))
+        for type in [
+            "username", "password", "new-password", "one-time-code", "email", "tel", "cc-number", "name", "postal-code"
+        ] {
+            XCTAssertTrue(isSensitive(YapTextFieldTraits(), type), type)
+        }
+        let open: Set<YapKeyboardKind> = [.default, .asciiCapable, .webSearch, .twitter, .numbersAndPunctuation]
+        for kind in YapKeyboardKind.allCases {
+            XCTAssertEqual(isSensitive(YapTextFieldTraits(keyboardKind: kind)), !open.contains(kind), "\(kind)")
+        }
+        XCTAssertFalse(isSensitive(YapTextFieldTraits(), ""))
+        // A chat that turns autocorrection off is still a chat.
+        XCTAssertFalse(isSensitive(YapTextFieldTraits(autocorrectionEnabled: false)))
+    }
+
+    func testNothingIsTimedInASensitiveField() {
+        // From the start, even when the text then lands somewhere else.
+        var tracker = YapDictationSendSessionTracker()
+        tracker.isInSensitiveField = true
+        tracker.dictationStarted(at: 1)
+        tracker.isInSensitiveField = false
+        tracker.dictationDelivered(at: 2, wordCount: 1, insertedCharCount: 4)
+        XCTAssertFalse(tracker.isAwaitingSend)
+
+        // Where the text landed.
+        tracker.dictationStarted(at: 3)
+        tracker.isInSensitiveField = true
+        tracker.dictationDelivered(at: 4, wordCount: 1, insertedCharCount: 4)
+        XCTAssertFalse(tracker.isAwaitingSend)
+
+        // When it is sent, by Return and by the app.
+        tracker = delivered()
+        tracker.isInSensitiveField = true
+        XCTAssertNil(pressReturn(&tracker, at: 106))
+        tracker = delivered()
+        tracker.isInSensitiveField = true
+        XCTAssertNil(clear(&tracker, at: 106))
+        // It takes both to be off.
+        tracker.isPrivacyLocked = false
+        tracker.dictationStarted(at: 107)
+        tracker.dictationDelivered(at: 108, wordCount: 1, insertedCharCount: 4)
+        XCTAssertFalse(tracker.isAwaitingSend)
+    }
+
+    /// The keyboard itself is not built for these tests, so this reads its source.
+    func testTheKeyboardChecksTheFieldBeforeEveryStep() throws {
+        let ios = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: ios.appendingPathComponent("YapKeyboard/KeyboardViewController.swift"), encoding: .utf8
+        )
+        for step in ["dictationStarted(", "dictationDelivered(", "returnOrSendKeyPressed(", "hostDocumentChanged("] {
+            let parts = source.components(separatedBy: "sendTracker.\(step)")
+            XCTAssertEqual(parts.count, 2, step)
+            XCTAssertTrue(parts[0].suffix(200).contains("checkFieldForSend()"), step)
+        }
+        XCTAssertTrue(source.contains("isInSensitiveField = isSensitiveField?() ?? true"))
+        XCTAssertTrue(source.contains("viewModel.isSensitiveField = {"))
+    }
+
     func testAClockThatCannotBeRightDropsTheDraft() {
         for bad in [103, -1, .nan, .infinity, -.infinity] as [Double] {
             var tracker = delivered()
@@ -413,12 +478,102 @@ final class YapDictationSendLatencyTests: XCTestCase {
     }
     #endif
 
+    func testLinksOnTheWayToTheFolderAreRefused() throws {
+        let manager = FileManager.default
+        let elsewhere = container.appendingPathComponent("elsewhere", isDirectory: true)
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let nowhere = container.appendingPathComponent("nowhere", isDirectory: true)
+        let link = container.appendingPathComponent("link", isDirectory: true)
+
+        for (target, name) in [(elsewhere, "live"), (nowhere, "dangling")] {
+            try manager.createSymbolicLink(at: link, withDestinationURL: target)
+            // Right above the folder, and further up with a folder between them still to be made.
+            for parent in [link, link.appendingPathComponent("a/b", isDirectory: true)] {
+                let store = YapDictationSendLatencyStore(containerURL: parent, lockTimeout: 2)
+                XCTAssertThrowsError(try store.append(try sample(), now: now), name) {
+                    XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation, name)
+                }
+                XCTAssertThrowsError(try store.reset(now: now), name)
+                XCTAssertEqual(store.load(now: now), [])
+            }
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: elsewhere.path), [], name)
+            XCTAssertFalse(manager.fileExists(atPath: nowhere.path), name)
+            try manager.removeItem(at: link)
+        }
+
+        // What was there before the link still is not read through it.
+        let real = elsewhere
+        let there = { (parent: URL) in YapDictationSendLatencyStore(containerURL: parent, lockTimeout: 2) }
+        try there(real).append(try sample(), now: now)
+        try manager.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertEqual(there(real).load(now: now).count, 1)
+        XCTAssertEqual(there(link).load(now: now), [])
+    }
+
+    func testMissingFoldersAreMadeForThisUserOnly() throws {
+        let parent = container.appendingPathComponent("a/b", isDirectory: true)
+        let deep = YapDictationSendLatencyStore(containerURL: parent, lockTimeout: 2)
+        XCTAssertEqual(deep.load(now: now), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.path), "Reading makes nothing")
+        try deep.append(try sample(), now: now)
+        XCTAssertEqual(deep.load(now: now).count, 1)
+        for folder in [parent, deep.directoryURL] {
+            let mode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int
+            XCTAssertEqual(mode, 0o700)
+        }
+    }
+
+    func testWhatACutShortWriteLeftBehindGoesWithTheNextOne() throws {
+        try store.append(try sample(), now: now)
+        for name in [".tmp", ".\(UUID().uuidString).tmp"] {
+            try Data("{}".utf8).write(to: store.directoryURL.appendingPathComponent(YapDictationSendLatencyStore.fileName + name))
+        }
+        try store.reset(now: now)
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: store.directoryURL.path)),
+            [YapDictationSendLatencyStore.fileName, YapDictationSendLatencyStore.lockName])
+    }
+
+    /// The writers of one process take turns before they get to the lock file, so this opens it
+    /// without them, as several processes would.
+    func testOpeningTheLockAtTheSameTimeNeverFails() throws {
+        for round in 0..<100 {
+            let url = container.appendingPathComponent("round-\(round)", isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            XCTAssertGreaterThanOrEqual(directory, 0)
+            defer { close(directory) }
+            let results = NSMutableArray()
+            let guarded = NSLock()
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                let inode: Any
+                do {
+                    let lock = try YapDictationSendLatencyStore.openLock(in: directory)
+                    var info = stat()
+                    fstat(lock, &info)
+                    close(lock)
+                    inode = NSNumber(value: info.st_ino)
+                } catch { inode = "\(error)" }
+                guarded.lock()
+                results.add(inode)
+                guarded.unlock()
+            }
+            XCTAssertEqual(results.count, 8)
+            XCTAssertEqual(NSSet(array: results as! [Any]).count, 1, "One file for all of them: \(results)")
+            XCTAssertTrue(results.firstObject is NSNumber, "\(results)")
+        }
+    }
+
     func testWritersAtTheSameTimeLoseNothing() throws {
         let samples = try (0..<40).map { _ in try sample() }
         let patient = YapDictationSendLatencyStore(containerURL: container, lockTimeout: 60)
         let date = now
         DispatchQueue.concurrentPerform(iterations: samples.count) { index in
-            XCTAssertNotNil(try? patient.append(samples[index], now: date))
+            do {
+                try patient.append(samples[index], now: date)
+            } catch {
+                XCTFail("\(error)")
+            }
         }
         XCTAssertEqual(Set(store.load(now: now).map(\.id)), Set(samples.map(\.id)))
     }

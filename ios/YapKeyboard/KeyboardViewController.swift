@@ -51,6 +51,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var contextBeforeInput: (() -> String?)?
     /// How much text is in the field. Only asked for while a dictation waits to be sent.
     var currentFieldExtent: (() -> FieldExtent?)?
+    /// Whether the field may hold a password, a code or an identifier. No dictation is timed
+    /// there, nor where nobody can say.
+    var isSensitiveField: (() -> Bool)?
     /// The keyboard preferences are not what they were: the typing session takes them.
     /// Handed the ones that were in effect before.
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
@@ -549,6 +552,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             let request = YapKeyboardPendingRequest(trigger: trigger, anchor: currentAnchor?())
             begin(request)
             stopTimingSend()
+            checkFieldForSend()
             sendTracker.dictationStarted(at: startedAt)
             store.postKeyboardCommand(YapKeyboardCommand(
                 action: .startDictation,
@@ -840,6 +844,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let inserted = insertText?(text + " ") ?? false
         if inserted {
             sendDocumentID = currentDocumentID?()
+            checkFieldForSend()
             sendTracker.dictationDelivered(
                 at: YapDictationSendClock.now(),
                 wordCount: text.split(whereSeparator: \.isWhitespace).count,
@@ -986,6 +991,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     // MARK: - Start To Send
 
+    /// Before a dictation is timed, when its text lands, and before its send is recorded.
+    private func checkFieldForSend() {
+        sendTracker.isInSensitiveField = isSensitiveField?() ?? true
+    }
+
     /// The keyboard put `text` in the field for the user. Called before it does.
     func willInsertForSend(_ text: String, returnKeyType: @autoclosure () -> YapReturnKeyType) {
         guard sendTracker.isAwaitingSend else { return }
@@ -994,6 +1004,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             sendTracker.userEdited(at: now)
             return
         }
+        checkFieldForSend()
         // The keys on screen have no Shift+Return or ⌘Return.
         saveSend(sendTracker.returnOrSendKeyPressed(
             at: now, isShiftModified: false, isCommandModified: false, returnKeyType: returnKeyType().rawValue
@@ -1026,6 +1037,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let now = YapDictationSendClock.now()
         let mayHaveEmptiedIt = sendFieldWasAllSelected || now - lastDeleteAt < Self.deleteSettleSeconds
         sendFieldWasAllSelected = extent.isAllSelected
+        // Only an empty field can mean a send.
+        if extent.before == 0, extent.after == 0 { checkFieldForSend() }
         saveSend(sendTracker.hostDocumentChanged(
             at: now, beforeLength: extent.before, afterLength: extent.after, hadRecentDeleteOrCut: mayHaveEmptiedIt
         ))
@@ -1346,6 +1359,13 @@ final class KeyboardViewController: UIInputViewController {
             // Some apps show only the line the cursor is on. There is still text then.
             let unseen = after == 0 && selected == 0 && proxy.hasText ? 1 : 0
             return .init(before: selected + unseen, after: after, isAllSelected: selected > 0 && after == 0)
+        }
+        viewModel.isSensitiveField = { [weak self] in
+            guard let self else { return true }
+            return YapDictationSendSessionTracker.isSensitive(
+                self.currentField().traits,
+                contentType: self.textDocumentProxy.textContentType.flatMap { $0 }?.rawValue
+            )
         }
         viewModel.openHostApp = { [weak self] url, completion in
             guard let self else {
