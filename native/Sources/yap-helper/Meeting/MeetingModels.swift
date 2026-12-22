@@ -1275,10 +1275,16 @@ enum MeetingStore {
 
     private static let lockFileName = "recording.lock"
 
-    /// Clears a `recording.lock` left by a crash. One that is held stays, and the answer is false.
+    /// Clears a `recording.lock` left by a crash. True only when none is left: one that is held,
+    /// cannot be opened or is not a lock file of Yap's stays, and the session must be left alone.
     @discardableResult
     static func clearStaleSessionLock(in sessionDir: URL) -> Bool {
-        (try? SessionFolder(sessionDir).clearLock(lockFileName)) ?? true
+        do {
+            return try SessionFolder(sessionDir).clearLock(lockFileName)
+        } catch {
+            Log.info("meeting: could not clear the recording lock (code=\(AmbientVault.failureCode(error)))")
+            return false
+        }
     }
 
     /// Returns `true` if another (or the current) process holds an active `recording.lock` in `sessionDir`.

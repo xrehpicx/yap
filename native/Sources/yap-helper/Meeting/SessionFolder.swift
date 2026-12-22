@@ -279,15 +279,18 @@ final class SessionFolder {
 
         /// Removes the lock file, if the name is still that file's, and lets go. The file goes while
         /// it is still held, so the next holder's cannot be the one removed. Harmless to repeat.
-        func release() {
-            guard file >= 0 else { return }
+        /// Returns whether this call removed the file.
+        @discardableResult
+        func release() -> Bool {
+            guard file >= 0 else { return false }
             var named = stat()
-            if fstatat(folder.fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0, SessionFolder.isSame(named, identity) {
-                unlinkat(folder.fd, name, 0)
-            }
+            let removed = fstatat(folder.fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0
+                && SessionFolder.isSame(named, identity)
+                && unlinkat(folder.fd, name, 0) == 0
             _ = flock(file, LOCK_UN)
             close(file)
             file = -1
+            return removed
         }
 
         deinit { release() }
@@ -302,9 +305,12 @@ final class SessionFolder {
 
     /// Takes the lock file `name`, made if needed, or returns nil when someone else holds it. Only
     /// an empty file of this user's under this one name will do.
-    func lock(_ name: String) throws -> Lock? {
+    func lock(_ name: String) throws -> Lock? { try lock(name, create: true) }
+
+    private func lock(_ name: String, create: Bool) throws -> Lock? {
         guard Self.isSafeName(name) else { throw Failure.unsafeName }
-        let file = openat(fd, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (create ? O_CREAT : 0)
+        let file = openat(fd, name, flags, 0o600)
         guard file >= 0 else { throw Failure.io(errno) }
         do {
             // One of ours that others may read is made private rather than refused.
@@ -322,24 +328,12 @@ final class SessionFolder {
         }
     }
 
-    /// Removes what a crash, or anyone else, left under the lock's name, unless it is a file that
-    /// someone holds. Returns false in that case.
+    /// Removes the lock file a crash left, after taking it as `lock` would. True only when there is
+    /// none, or it was taken and removed. False when someone holds it or it could not be removed;
+    /// throws for anything `lock` refuses, which stays as it is.
     func clearLock(_ name: String) throws -> Bool {
-        guard let kind = try mode(name) else { return true }
-        guard kind == S_IFREG else {
-            // Never a lock, so there is no holder to ask.
-            try remove(name)
-            return true
-        }
-        let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard file >= 0 else { throw Failure.io(errno) }
-        var info = stat()
-        guard fstat(file, &info) == 0, flock(file, LOCK_EX | LOCK_NB) == 0 else {
-            close(file)
-            return false
-        }
-        Lock(folder: self, name: name, identity: info, file: file).release()
-        return true
+        guard try exists(name) else { return true }
+        return try lock(name, create: false)?.release() ?? false
     }
 
     /// Whether someone holds the lock file `name`. A link or anything but a plain file is not a

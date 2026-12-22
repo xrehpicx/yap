@@ -335,6 +335,42 @@ final class AuditP0P1FixesTests: XCTestCase {
         XCTAssertEqual(MeetingStore.loadTranscript(in: dir)?.status, .recording)
     }
 
+    func testCrashRecoveryLeavesAnEpisodeWhoseLockCannotBeCleared() throws {
+        let fm = FileManager.default
+        for hasSpool in [false, true] {
+            let dir = try writeInterruptedEpisode(id: "amb-shut-\(hasSpool)")
+            let lock = dir.appendingPathComponent("recording.lock").path
+            let chunk = dir.appendingPathComponent("mic/000000.wav")
+            if hasSpool {
+                try fm.createDirectory(at: chunk.deletingLastPathComponent(), withIntermediateDirectories: false)
+                let wav = try PCM16WAVFile(creating: chunk)
+                try wav.append(int16: (0..<32_000).map { Int16(8_000 * sin(Double($0) * 0.17)) })
+                wav.close(sync: true)
+            }
+            XCTAssertEqual(chmod(lock, 0), 0)
+            let transcript = try Data(contentsOf: dir.appendingPathComponent("transcript.json"))
+            let names = try fm.contentsOfDirectory(atPath: dir.path).sorted()
+
+            XCTAssertFalse(MeetingStore.clearStaleSessionLock(in: dir))
+            XCTAssertNil(AmbientEpisodeArchiver.completeInterruptedEpisode(in: dir))
+            var recovered: [MeetingTranscriptDocument] = []
+            XCTAssertEqual(AmbientEpisodeArchiver.sweepOrphanedSpools(root: tmpRoot) { recovered.append($0) }, 0)
+            XCTAssertTrue(recovered.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("transcript.json")), transcript)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), names)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: lock)[.posixPermissions] as? Int, 0)
+            XCTAssertEqual(fm.fileExists(atPath: chunk.path), hasSpool)
+
+            // Once the lock can be checked, the same episode is recovered.
+            XCTAssertEqual(chmod(lock, 0o600), 0)
+            XCTAssertEqual(
+                AmbientEpisodeArchiver.sweepOrphanedSpools(root: tmpRoot) { recovered.append($0) }, hasSpool ? 1 : 0)
+            XCTAssertEqual(recovered.map(\.id), [dir.lastPathComponent])
+            XCTAssertFalse(fm.fileExists(atPath: lock))
+            XCTAssertFalse(fm.fileExists(atPath: chunk.path))
+        }
+    }
+
     func testXCTestGuardRefusesRealSupportFolder() {
         XCTAssertTrue(TestDataGuard.isRunningUnderXCTest)
         let real = MeetingStore.rootDirectory
