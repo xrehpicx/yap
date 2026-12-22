@@ -71,6 +71,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             var cancellations = 0
             /// A step that cannot be cut short, as the recognizer is halfway through a take.
             var stubborn: TimeInterval = 0
+            /// How often the local LLM was started ahead of a take.
+            var prewarms = 0
+            /// Starting it takes until this is false again.
+            var prewarmHangs = false
         }
 
         private let lock = NSLock()
@@ -130,6 +134,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                             llmModel: "Gemma 4 E2B (MLX)", polishApplied: state.polishApplied, asrMs: 40, neuralMs: 9,
                             polishMs: 120)
                     }
+                },
+                prewarmPolish: {
+                    self.with { $0.prewarms += 1 }
+                    while self.with({ $0.prewarmHangs }) { try? await Task.sleep(nanoseconds: 2_000_000) }
                 },
                 busyWait: busyWait,
                 temporaryDirectory: temporaryDirectory)
@@ -2086,6 +2094,121 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(rig.engine.streams.count, 0)
     }
 
+    // MARK: The local LLM, ahead of a take and after it
+
+    func testADictationStreamStartsTheLLMOnceWithoutWaitingForIt() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        // A cold engine that is not ready until the test says so: every piece, and the end of
+        // the take, are answered all the same.
+        rig.compute.with { $0.prewarmHangs = true }
+        defer { rig.compute.with { $0.prewarmHangs = false } }
+        try await equal(try await chunk(rig, token: token, seq: 0, isSpeech: false).status, 200)
+        try await waitFor("the LLM is started with the first piece") { rig.compute.with { $0.prewarms == 1 } }
+        try await equal(try await chunk(rig, token: token, seq: 1).status, 200)
+        try await equal(try await chunk(rig, token: token, seq: 1).status, 200, "sent twice")
+        try await equal(try await finish(rig, token: token).status, 200)
+        XCTAssertEqual(rig.compute.with { $0.prewarms }, 1, "once a take, not once a piece")
+
+        // The next take asks again: the engine may have gone back to sleep since.
+        try await equal(try await chunk(rig, token: token, session: "S-2", seq: 0, isSpeech: false).status, 200)
+        try await waitFor("started for the next take") { rig.compute.with { $0.prewarms == 2 } }
+    }
+
+    func testPiecesThatArriveTogetherStartTheLLMOnce() async throws {
+        // In the store: every piece finds a stream that has taken nothing yet, and they are added
+        // at once. One of those added is the first.
+        let samples = [Float](repeating: 0.1, count: 160)
+        for round in 0..<50 {
+            let store = PhoneSyncStreamStore()
+            let name = key("RACE-\(round)")
+            let tickets: [PhoneSyncStreamStore.Ticket] = (0..<8).compactMap { _ in
+                guard case .stream(let ticket) = store.open(name, mode: .dictation) else { return nil }
+                return ticket
+            }
+            XCTAssertEqual(tickets.count, 8)
+            XCTAssertTrue(tickets.allSatisfy { $0.state.lastSeq == nil })
+            let lock = NSLock()
+            var firsts = 0
+            DispatchQueue.concurrentPerform(iterations: 8) { index in
+                let appended = store.append(name, token: tickets[index].token, seq: index, samples: samples)
+                if case .added(_, _, true) = appended { lock.withLock { firsts += 1 } }
+            }
+            XCTAssertEqual(firsts, 1, "round \(round)")
+        }
+
+        // Over the wire: the same pieces, sent together, start it once.
+        let rig = makeRig()
+        let token = try await pair(rig)
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for seq in 0..<6 {
+                group.addTask { try await self.chunk(rig, token: token, seq: seq, isSpeech: false).status }
+            }
+            for try await status in group { XCTAssertEqual(status, 200) }
+        }
+        try await waitFor("started") { rig.compute.with { $0.prewarms > 0 } }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(rig.compute.with { $0.prewarms }, 1)
+    }
+
+    func testTheLLMIsNotStartedForAStreamItWillNotPolishOrOverADictationHere() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        // Only a dictation is polished.
+        for mode in ["ambient", "meeting"] {
+            try await equal(try await chunk(rig, token: token, session: mode, seq: 0, mode: mode).status, 200, mode)
+            _ = try await finish(rig, token: token, session: mode, mode: mode)
+        }
+        // "Local AI Polish" is off.
+        rig.app.config.localPolish = false
+        try await equal(try await chunk(rig, token: token, session: "OFF", seq: 0, isSpeech: false).status, 200)
+        _ = try await cancel(rig, token: token, session: "OFF")
+        rig.app.config.localPolish = true
+        // This Mac is dictating when the piece arrives, or begins to while it is decoded.
+        rig.compute.with { $0.dictating = true }
+        try await equal(try await chunk(rig, token: token, session: "BUSY", seq: 0).status, 503)
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictationAsks = 0
+            state.dictatingFromAsk = 3
+        }
+        try await equal(try await chunk(rig, token: token, session: "LATE", seq: 0).status, 503)
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictatingFromAsk = nil
+        }
+        // A take that may start it is the last thing to happen, so one start is all there was.
+        try await equal(try await chunk(rig, token: token, session: "YES", seq: 0, isSpeech: false).status, 200)
+        try await waitFor("started for the one that may") { rig.compute.with { $0.prewarms > 0 } }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(rig.compute.with { $0.prewarms }, 1)
+    }
+
+    func testATakeTooShortToPolishNeverWaitsForTheLLM() async {
+        final class Waits: @unchecked Sendable {
+            private let lock = NSLock()
+            private var asked: [TimeInterval] = []
+            var all: [TimeInterval] { lock.withLock { asked } }
+            func add(_ wait: TimeInterval) { lock.withLock { asked.append(wait) } }
+        }
+        let waits = Waits()
+        func polish(_ text: String) async -> String {
+            await PhoneSyncComputePipeline.polish(text, style: .standard, wait: 7) { wait in
+                waits.add(wait)
+                return false
+            }
+        }
+        let long = Array(repeating: "word", count: DictationRewriter.maximumPolishWords + 1).joined(separator: " ")
+        for text in ["", "It just works.", "Yes.", "one two three four", long] {
+            await equal(await polish(text), text)
+        }
+        XCTAssertEqual(waits.all, [], "nothing here is polished, so nothing is waited for")
+        // Five words are polished, so a cold engine is waited for, and the text survives one
+        // that never comes up.
+        await equal(await polish("one two three four five"), "one two three four five")
+        XCTAssertEqual(waits.all, [7])
+    }
+
     func testAPieceSentTwiceIsAcknowledgedAndIgnored() async throws {
         let rig = makeRig()
         let token = try await pair(rig)
@@ -2505,13 +2628,13 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         guard case .stream(let ticket) = store.open(a, mode: .dictation) else { return XCTFail("not opened") }
         XCTAssertNotEqual(ticket.token, refused.token, "a new stream under the old name")
         XCTAssertEqual(store.append(a, token: refused.token, seq: 0, samples: second), .gone, "the old one is gone")
-        guard case .added(let state, let due) = store.append(a, token: ticket.token, seq: 0, samples: second) else {
+        guard case .added(let state, let due, true) = store.append(a, token: ticket.token, seq: 0, samples: second) else {
             return XCTFail("not added")
         }
         XCTAssertEqual(state.bufferedSamples, 16_000)
         XCTAssertTrue(due, "a second of new audio is worth a look")
         XCTAssertEqual(store.append(a, token: ticket.token, seq: 0, samples: second), .duplicate(state))
-        guard case .added(_, let dueAgain) = store.append(a, token: ticket.token, seq: 1, samples: second) else {
+        guard case .added(_, let dueAgain, false) = store.append(a, token: ticket.token, seq: 1, samples: second) else {
             return XCTFail("not added")
         }
         XCTAssertTrue(dueAgain)
@@ -3929,7 +4052,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(store.count, 0)
 
         guard case .stream(let ticket) = store.open(take, mode: .dictation) else { return XCTFail("not opened") }
-        guard case .added(let held, _) = store.append(take, token: ticket.token, seq: 0, samples: second) else {
+        guard case .added(let held, _, _) = store.append(take, token: ticket.token, seq: 0, samples: second) else {
             return XCTFail("not added")
         }
         guard case .stream(let roomTicket) = store.open(room, mode: .ambient) else { return XCTFail("not opened") }
@@ -3966,7 +4089,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         })
         XCTAssertTrue(waitedOut, "another caller got at the store during the look")
         XCTAssertEqual(got.wait(timeout: .now() + 5), .success, "and gets at it afterwards")
-        guard case .added(let grown, _) = appended else { return XCTFail("not added") }
+        guard case .added(let grown, _, _) = appended else { return XCTFail("not added") }
         XCTAssertEqual(grown.bufferedSamples, 32_000)
 
         // The end of a stream: dropped where it is, audio and all, and its job handed back.

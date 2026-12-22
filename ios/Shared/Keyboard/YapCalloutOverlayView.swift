@@ -146,6 +146,17 @@ final class YapGlideTrailLayer: CAShapeLayer {
         didSet {
             guard tint != oldValue else { return }
             fillColor = tint.cgColor
+            shadowColor = tint.cgColor
+        }
+    }
+    /// A little light round the ribbon, where there are no keys for it to stand out from.
+    /// It is cast from the ribbon's own outline (`shadowPath`), so nothing is drawn
+    /// offscreen to find its shape.
+    var glows = false {
+        didSet {
+            guard glows != oldValue else { return }
+            shadowOpacity = glows ? 0.6 : 0
+            shadowPath = glows ? path : nil
         }
     }
 
@@ -174,7 +185,14 @@ final class YapGlideTrailLayer: CAShapeLayer {
         strokeColor = nil
         lineJoin = .round
         // Its own changes are never animated: the path follows the finger frame by frame.
-        actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull(), "fillColor": NSNull()]
+        actions = [
+            "path": NSNull(), "opacity": NSNull(), "hidden": NSNull(), "fillColor": NSNull(),
+            "shadowPath": NSNull(), "shadowOpacity": NSNull(), "shadowColor": NSNull()
+        ]
+        shadowColor = tint.cgColor
+        shadowOffset = .zero
+        shadowRadius = 7
+        shadowOpacity = 0
         isHidden = true
     }
 
@@ -263,6 +281,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
             points = [head]
         }
         path = Self.ribbon(through: points.map(\.point), ages: points.map { now - $0.time })
+        if glows { shadowPath = path }
     }
 
     /// The outline of a ribbon through `points`, as wide as each point is young.
@@ -304,11 +323,11 @@ final class YapGlideTrailLayer: CAShapeLayer {
         for point in left.dropFirst() { path.addLine(to: point) }
         for point in right.reversed() { path.addLine(to: point) }
         path.closeSubpath()
-        // A round end under the finger.
-        path.addEllipse(in: CGRect(
-            x: head.x - headHalfWidth, y: head.y - headHalfWidth,
-            width: headHalfWidth * 2, height: headHalfWidth * 2
-        ))
+        // A round end under the finger, drawn the way round the ribbon is: the other way,
+        // the two would cancel out where they overlap and leave a nick in it.
+        path.move(to: CGPoint(x: head.x + headHalfWidth, y: head.y))
+        path.addArc(center: head, radius: headHalfWidth, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
+        path.closeSubpath()
         return path
     }
 }
@@ -495,6 +514,7 @@ public final class YapCalloutOverlayView: UIView {
         trailFades = !reduceMotion
         trail.frame = bounds
         trail.tint = palette.glideTrailFill
+        trail.glows = palette.glideTrailGlows
         trail.begin(points: points)
     }
 
@@ -632,6 +652,7 @@ public final class YapCalloutOverlayView: UIView {
     private func restyle() {
         // The theme or its appearance changed: a trail under a finger changes with it.
         trail?.tint = palette.glideTrailFill
+        trail?.glows = palette.glideTrailGlows
         for callout in callouts where callout.touchID != nil {
             callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
             callout.glyph.foregroundColor = palette.label.cgColor

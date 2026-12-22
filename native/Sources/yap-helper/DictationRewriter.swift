@@ -89,6 +89,16 @@ enum DictationRewriter {
     /// Minimum word count to invoke the LLM when deterministic formatting has already run.
     /// Short 1–4 word utterances stay at 0 ms overhead unless formatting raw speech.
     static let minimumPolishWords = 5
+    /// Keeps pathological huge monologues bounded for a 4096-token context window.
+    static let maximumPolishWords = 450
+
+    /// Whether `polish` would ask the LLM about `text` at all. Cheap, and asks no engine: a caller
+    /// that would wait for a cold one looks here first.
+    static func shouldPolish(_ text: String, formattingRaw: Bool = false) -> Bool {
+        let count = extractWords(text).count
+        guard formattingRaw || count >= minimumPolishWords else { return false }
+        return count <= maximumPolishWords
+    }
 
     static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
 
@@ -216,16 +226,8 @@ enum DictationRewriter {
         logsRejectedWords: Bool = true
     ) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return text }
-
+        guard !trimmed.isEmpty, shouldPolish(trimmed, formattingRaw: formattingRaw) else { return text }
         let inputWords = extractWords(trimmed)
-        if !formattingRaw && inputWords.count < minimumPolishWords {
-            return text
-        }
-        // Keep pathological huge monologues bounded for a 4096-token context window.
-        if inputWords.count > 450 {
-            return text
-        }
 
         // Never block the dictation hot path waiting on a cold llama-server startup or Metal compile.
         // If not already warm, kick off background warm-up and return baseline formatted text immediately.
@@ -274,7 +276,7 @@ enum DictationRewriter {
         hints: [(heard: String, intended: String)] = [], literal: Bool = false
     ) -> (text: String, verdict: Verdict) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleaned = stripDelimiters(response, original: trimmed)
+        let cleaned = Formatter.keepingOpenEnd(stripDelimiters(response, original: trimmed), of: trimmed)
         var verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: hints)
         if literal, verdict == .accept, let broken = LiteralCodeGuard.violation(input: trimmed, output: cleaned) {
             verdict = .reject(broken)
@@ -347,7 +349,11 @@ enum DictationRewriter {
         pattern:
             #"`[^`]+`|[A-Za-z0-9_-]+\.[a-z]{2,6}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b|(?<!\w)/[a-zA-Z0-9_-]+|\b[A-Z]{2,}-\d+\b"#
     )
-    private static let wordRegex = try! NSRegularExpression(pattern: #"[a-z0-9']+"#)
+    /// Letters and digits of any script, with the apostrophes between them: "don't" is one word,
+    /// and an apostrophe by itself is none.
+    private static let wordRegex = try! NSRegularExpression(
+        pattern: #"[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:'[\p{L}\p{M}\p{N}]+)*"#)
+    private static let curlyApostrophes = try! NSRegularExpression(pattern: "[’‘ʼ]")
     private static let repairTokenRegex = try! NSRegularExpression(pattern: #"\d+(?:[.,:/-]\d+)*|[a-z0-9']+"#)
 
     private static let spokenNumberToDigit: [String: String] = [
@@ -1158,7 +1164,9 @@ enum DictationRewriter {
     }
 
     private static func extractWords(_ text: String) -> [String] {
-        matches(of: wordRegex, in: text.lowercased())
+        let straight = curlyApostrophes.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "'")
+        return matches(of: wordRegex, in: straight.lowercased())
     }
 
     private static func matches(of regex: NSRegularExpression, in text: String) -> [String] {

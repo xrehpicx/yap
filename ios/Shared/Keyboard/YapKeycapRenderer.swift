@@ -232,7 +232,7 @@ final class YapKeycapRenderer {
 
     /// Draws every cap and symbol the deck can come to show before a key asks for one.
     /// On for a deck that is typed on. A swatch in the theme picker only ever shows what
-    /// it is first drawn with, and a page of fourteen has no use for the rest.
+    /// it is first drawn with, and a page of sixteen has no use for the rest.
     var prewarms = true
     /// The caps of the palette that is up, all of them held by the sculptor.
     private(set) var warmedCaps: [YapKeycapImageSpec] = []
@@ -268,6 +268,7 @@ final class YapKeycapRenderer {
             }
             renderedPalette = state.palette
             renderedScale = state.displayScale
+            releaseFade = state.palette.releaseFade
         }
         if prewarms {
             warm(for: snapshot, state: state)
@@ -355,6 +356,9 @@ final class YapKeycapRenderer {
         let slot = slots[index]
         guard slot.isPressed != pressed else { return }
         slot.isPressed = pressed
+        if releaseFade > 0 {
+            fade(slot.cap, isPressed: pressed)
+        }
         if let image = slot.image {
             slot.cap.contents = pressed ? (slot.pressedImage ?? image) : image
             slot.capAppliedImage = pressed ? (slot.pressedImage ?? image) : image
@@ -363,6 +367,22 @@ final class YapKeycapRenderer {
             slot.capAppliedColor = pressed ? slot.pressedFill : slot.fill
         }
     }
+
+    /// Glass goes bright the instant a finger lands and lets go of the light slowly. It is
+    /// one animation Core Animation runs by itself, made on release, after the letter.
+    private func fade(_ cap: CALayer, isPressed: Bool) {
+        cap.removeAnimation(forKey: Self.releaseKey)
+        guard !isPressed else { return }
+        let fade = CABasicAnimation(keyPath: "backgroundColor")
+        fade.fromValue = cap.backgroundColor
+        fade.duration = releaseFade
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        cap.add(fade, forKey: Self.releaseKey)
+    }
+
+    private static let releaseKey = "yap.release"
+    /// The palette's, kept here because a press has no palette to ask.
+    private var releaseFade: TimeInterval = 0
 
     /// Fades every label and icon out for the trackpad, or back in.
     func setLabelsDimmed(_ dimmed: Bool, duration: TimeInterval) {
@@ -586,7 +606,10 @@ final class YapKeycapRenderer {
         // a whole number, and drawn as measured its sides would be soft and the gap beside
         // it would look wider than it is. Snapped, keys are 98 or 99 px with 20 px between.
         let cap = slot.cap
-        let alignedFrame = frame.pixelAligned(toScale: state.displayScale)
+        // On open glass Space is a slim hairline pill, 32 pt of the key's 43.
+        let isBareSpace = palette.hidesKeycaps && key.role == .space && palette.keyStroke == nil
+        let shape = isBareSpace ? frame.insetBy(dx: 4, dy: frame.height * 0.13) : frame
+        let alignedFrame = shape.pixelAligned(toScale: state.displayScale)
         let sculpted = palette.surfaceStyle.isSculpted
             ? sculptedCap(fill: slot.fill, pressedFill: slot.pressedFill, state: state)
             : nil
@@ -644,7 +667,8 @@ final class YapKeycapRenderer {
                 slot.capFrame = alignedFrame
                 cap.frame = alignedFrame
             }
-            let radius = min(palette.cornerRadius, frame.height / 2, frame.width / 2)
+            let radius = isBareSpace
+                ? alignedFrame.height / 2 : min(palette.cornerRadius, frame.height / 2, frame.width / 2)
             if slot.capCornerRadius != radius {
                 slot.capCornerRadius = radius
                 cap.cornerRadius = radius
@@ -654,10 +678,10 @@ final class YapKeycapRenderer {
                 slot.capAppliedColor = targetColor
                 cap.backgroundColor = targetColor.cgColor
             }
-            if let stroke = palette.keyStroke {
+            if let stroke = isBareSpace ? palette.spaceStroke : palette.keyStroke {
                 if !slot.capHasStroke {
                     slot.capHasStroke = true
-                    cap.borderWidth = 1
+                    cap.borderWidth = palette.keyStrokeWidth
                 }
                 if slot.capStrokeColor !== stroke && slot.capStrokeColor != stroke {
                     slot.capStrokeColor = stroke
@@ -762,7 +786,7 @@ final class YapKeycapRenderer {
         var isHoming = false
         var numeral: String?
         if key.role == .space {
-            label = palette.isGlassEra || palette.surfaceStyle.isSculpted ? "" : key.label
+            label = palette.isGlassEra || palette.surfaceStyle.isSculpted || palette.theme.hidesLetterLegends ? "" : key.label
         } else if key.role == .character {
             (label, isHoming, numeral) = Self.characterLegend(for: key, isUppercase: state.isUppercase, palette: palette)
         } else {
@@ -974,12 +998,18 @@ final class YapKeycapRenderer {
             slot.mark = layer
             return layer
         }()
-        let size = CGSize(width: 9, height: 2)
+        let size: CGSize
+        let drop: CGFloat
+        switch state.palette.theme.homingMarkShape {
+        case .dash: (size, drop) = (CGSize(width: 9, height: 2), 0.2)
+        case .hairline: (size, drop) = (CGSize(width: 9, height: 4 / 3), 0.2)
+        case .dot: (size, drop) = (CGSize(width: 4, height: 4), -2 / face.height)
+        }
         let next = MarkCache(
             color: state.palette.homingMarkFill,
             frame: CGRect(
                 x: (face.midX - size.width / 2).rounded(toScale: state.displayScale),
-                y: (face.midY + face.height * 0.2).rounded(toScale: state.displayScale),
+                y: (face.midY + face.height * drop).rounded(toScale: state.displayScale),
                 width: size.width, height: size.height
             ),
             isVisible: true

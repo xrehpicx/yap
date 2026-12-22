@@ -317,6 +317,9 @@ struct PhoneSyncComputeHost {
     var polish: (PhoneSyncPolishJob) async throws -> PhoneSyncPolishOutput = { job in
         PhoneSyncPolishOutput(text: job.text)
     }
+    /// An iPhone has begun a dictation this Mac will polish when it ends: starts the local LLM
+    /// if it is cold. Best effort. Nobody waits for it, and it gives way to a dictation here.
+    var prewarmPolish: () async -> Void = {}
     /// How long a request waits for this Mac to stop dictating before it is told `busy`.
     var busyWait: TimeInterval = PhoneSyncProtocol.computeBusyWait
     /// Where a compressed file is put for the moment it takes to open it.
@@ -816,19 +819,32 @@ enum PhoneSyncComputePipeline {
         return SpeechRewriter.currentBackend?.label
     }
 
+    /// Starts the local LLM in the background if it is cold, and returns at once. Never downloads
+    /// one, and does nothing for an engine that is running or on its way. `wanted` is asked again
+    /// right before anything is launched.
+    static func prewarmEngine(while wanted: @escaping @MainActor @Sendable () -> Bool) async {
+        await SpeechRewriter.shared.prewarm(while: wanted)
+    }
+
+    /// Waits for the local LLM, starting it if it is cold, for at most `wait` seconds. False at
+    /// once when there is no engine, or when its weights would have to be downloaded.
+    static func engineReady(within wait: TimeInterval) async -> Bool {
+        await SpeechRewriter.shared.ensureReady(maxWaitSeconds: wait, allowDownload: false)
+    }
+
     /// One guarded LLM pass. A cold engine is started and waited for, for at most `wait`
-    /// seconds; it keeps warming after that, so the next request finds it ready. The text comes
-    /// back unchanged when there is no engine, when its weights would have to be downloaded,
-    /// or when the edit fails the rewriter's checks.
+    /// seconds; it keeps warming after that, so the next request finds it ready. Text the
+    /// rewriter would leave alone anyway (under its five words, say) waits for nothing. The text
+    /// comes back unchanged when there is no engine, when its weights would have to be
+    /// downloaded, or when the edit fails the rewriter's checks.
     static func polish(
         _ text: String, style: DictationStyle, hints: [(heard: String, intended: String)] = [],
-        wait: TimeInterval = PhoneSyncProtocol.computePolishWait
+        wait: TimeInterval = PhoneSyncProtocol.computePolishWait,
+        engineReady: (TimeInterval) async -> Bool = { await PhoneSyncComputePipeline.engineReady(within: $0) }
     ) async -> String {
-        guard !Task.isCancelled, SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk else {
-            return text
-        }
+        guard !Task.isCancelled, DictationRewriter.shouldPolish(text) else { return text }
         let started = Date()
-        guard await SpeechRewriter.shared.ensureReady(maxWaitSeconds: wait), !Task.isCancelled else { return text }
+        guard await engineReady(wait), !Task.isCancelled else { return text }
         let left = max(1.5, wait - Date().timeIntervalSince(started))
         return await DictationRewriter.polish(
             text, style: style, hints: hints, timeoutSeconds: left, priority: llmPriority,
@@ -1124,7 +1140,9 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
     }
 
     enum Appended: Equatable {
-        case added(State, previewDue: Bool)
+        /// `isFirstAcceptedChunk` is true for one piece of a stream and no other, however many
+        /// arrive at once: it is settled in the step that adds the piece.
+        case added(State, previewDue: Bool, isFirstAcceptedChunk: Bool)
         case duplicate(State)
         /// The stream would hold more than `maxSeconds`. Nothing was added.
         case tooLong
@@ -1293,12 +1311,13 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         guard let session = sessions[key], session.token == token else { return .gone }
         if let last = session.state.lastSeq, seq <= last { return .duplicate(session.state) }
         guard session.samples.count + samples.count <= maxSamples else { return .tooLong }
+        let isFirst = session.state.lastSeq == nil
         session.samples.append(contentsOf: samples)
         session.state.lastSeq = seq
         session.state.bufferedSamples = session.samples.count
         let unread = session.samples.count - session.previewedSamples
         let due = Double(unread) >= PhoneSyncProtocol.streamPreviewSeconds * PhoneSyncAudioDecoder.sampleRate
-        return .added(session.state, previewDue: due)
+        return .added(session.state, previewDue: due, isFirstAcceptedChunk: isFirst)
     }
 
     /// A copy of a dictation's audio for a preview to read: its own memory, so the stream's
@@ -1535,8 +1554,9 @@ extension PhoneSyncEngine {
             return .computeError(413, "Request body is larger than 2 MB", code: "too_large")
         }
         let allowed = await MainActor.run {
-            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady(),
-             dictating: host.compute.isInteractiveDictationActive())
+            let config = host.readConfig()
+            return (enabled: config.phoneSyncComputeEnabled, polishes: config.localPolish,
+                    ready: host.compute.isReady(), dictating: host.compute.isInteractiveDictationActive())
         }
         guard allowed.enabled else {
             stopStreams()
@@ -1619,7 +1639,8 @@ extension PhoneSyncEngine {
 
         if mode.gathers {
             return await streamGather(
-                key, ticket: ticket, sessionId: sessionId, body: body, samples: samples, bytes: bytes, started: started)
+                key, ticket: ticket, sessionId: sessionId, body: body, samples: samples, bytes: bytes, started: started,
+                polishes: allowed.polishes)
         }
         return await streamRecognize(
             key, ticket: ticket, sessionId: sessionId, mode: mode, body: body, samples: samples, started: started)
@@ -1666,9 +1687,12 @@ extension PhoneSyncEngine {
     /// nothing else to do. A dictation on this Mac turns the piece away, as it does every other
     /// piece: asked again here, since decoding the audio took a moment, and in the one step that
     /// adds the piece, so a dictation cannot begin between the asking and the adding.
+    ///
+    /// With `polishes`, the first piece taken starts the LLM beside the stream, so it is warm by
+    /// the time the iPhone lets go of the button.
     private func streamGather(
         _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
-        body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date
+        body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date, polishes: Bool
     ) async -> PhoneSyncHTTPResponse {
         let appended = await beforeDictation { [streams] dictating in
             streams.append(key, token: ticket.token, seq: body.seq, samples: samples, unless: dictating)
@@ -1683,7 +1707,11 @@ extension PhoneSyncEngine {
         case .tooLong:
             let limit = Int(PhoneSyncProtocol.maxStreamDictationSeconds)
             return .computeError(400, "A dictation stream holds at most \(limit) seconds", code: "audio_too_long")
-        case .added(let state, let previewDue):
+        case .added(let state, let previewDue, let isFirstAcceptedChunk):
+            if polishes, isFirstAcceptedChunk {
+                let compute = host.compute
+                Task(priority: .userInitiated) { await compute.prewarmPolish() }
+            }
             var partial = state.partialText
             if previewDue, body.isSpeech != false, let text = await streamPreview(key, token: ticket.token) {
                 partial = text

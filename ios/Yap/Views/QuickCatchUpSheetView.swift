@@ -216,7 +216,7 @@ struct QuickCatchUpSheetView: View {
     private func recentTurns(_ summary: YapCatchUpSummary) -> [YapTranscriptTurn] {
         guard model.catchUpSource == .thisDevice else { return [] }
         let from = summary.generatedAt.addingTimeInterval(-summary.window.seconds)
-        return model.turns.filter { $0.timestamp >= from && $0.timestamp <= summary.generatedAt }
+        return model.turns.withoutOneRoomDuplicates(from: from, through: summary.generatedAt)
     }
 
     private func transcriptDrawer(_ turns: [YapTranscriptTurn]) -> some View {

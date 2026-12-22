@@ -1155,7 +1155,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
             XCTAssertTrue(settings.contains("DEVELOPMENT_TEAM = R9QFK9NM3Y;"), id)
             XCTAssertTrue(settings.contains("IPHONEOS_DEPLOYMENT_TARGET = 18.0;"), id)
             XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), id)
-            XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 11;"), id)
+            XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 12;"), id)
             XCTAssertTrue(settings.contains("INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;"), id)
             XCTAssertTrue(settings.contains("CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;"), id)
             XCTAssertTrue(settings.contains("APPLICATION_EXTENSION_API_ONLY = YES;"), id)

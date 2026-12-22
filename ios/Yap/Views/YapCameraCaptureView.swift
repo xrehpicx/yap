@@ -105,6 +105,10 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
 ///
 /// Whether the session may start at all is `YapCameraLifecycle`'s to say: the viewfinder can
 /// be dismissed while iOS is still asking for camera access.
+///
+/// iOS takes the camera away for a call, another app or the heat, and now and then it fails.
+/// The session comes back by itself, on the lens and the zoom it had, and a camera that is
+/// getting hot takes fewer frames first (`YapCameraResiliencePolicy`).
 final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     enum State: Equatable {
         case starting
@@ -144,6 +148,10 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var videoQuality: YapCameraReadout.VideoQuality = .hd1080
     /// Whether a clip taken now has sound, and why not when it has none.
     @Published private(set) var clipAudio: YapClipAudio.Track = .sound
+    /// Why iOS has paused the camera. `nil` while it has not.
+    @Published private(set) var interruption: YapCameraInterruption?
+    /// The camera failed and is being started again.
+    @Published private(set) var isRecovering = false
     /// No camera here, and a made-up one in its place: the Simulator, in a Debug build.
     @Published private(set) var isSimulated = false
 
@@ -152,7 +160,13 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     /// The shutter, the lenses and Flip have something to work.
     var isOperable: Bool {
-        state == .running || isSimulated
+        (state == .running && interruption == nil && !isRecovering) || isSimulated
+    }
+
+    /// What the chip says while the camera is away, and coming back without the user.
+    var pauseText: String? {
+        if let interruption { return interruption.statusText }
+        return isRecovering ? "Restarting camera" : nil
     }
 
     /// Set up before anything else touches it: with this off, starting the session does
@@ -179,6 +193,41 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// The zoom a tap on a stop is moving to. Until the camera gets there the picker says
     /// where it is going, not the zooms it passes on the way. Main thread.
     private var rampTarget: (zoom: CGFloat, until: Date)?
+    /// The zoom to come back to while the camera is away. Main thread.
+    private var heldZoom: CGFloat?
+
+    // Coming back. Only touched on the session queue.
+    /// The start the session is running for.
+    private var activeTicket: Int?
+    /// The side the user has the camera on, also while the session has no camera.
+    private var wantedPosition: AVCaptureDevice.Position = .back
+    private var retries = YapCameraRetryBudget()
+    private var isRetryPending = false
+    /// The latest way back. One that was waiting when another began is not taken.
+    private var returnNumber = 0
+    /// Starting the session is not enough: its camera has to be taken out and put back.
+    private var needsRebuild = false
+    private var pressureObservation: NSKeyValueObservation?
+    /// The frame rate the format runs at by itself, and the one it is held to.
+    private var baseFrameRate: Double = 0
+    private var frameRate: Double = 0
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(
+            self, selector: #selector(sessionWasInterrupted(_:)),
+            name: AVCaptureSession.wasInterruptedNotification, object: session
+        )
+        center.addObserver(
+            self, selector: #selector(sessionInterruptionEnded(_:)),
+            name: AVCaptureSession.interruptionEndedNotification, object: session
+        )
+        center.addObserver(
+            self, selector: #selector(sessionFailed(_:)),
+            name: AVCaptureSession.runtimeErrorNotification, object: session
+        )
+    }
 
     /// The back camera with the most lenses, as one device: all three, the wide with the
     /// ultra-wide, the wide with a telephoto, or the wide alone.
@@ -237,11 +286,14 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     func stop() {
         lifecycle.stop()
         state = .starting
+        interruption = nil
+        isRecovering = false
+        heldZoom = nil
         queue.async { [weak self, session] in
-            if session.isRunning {
-                // A clip that is still recording ends here, and is handed over.
-                session.stopRunning()
-            }
+            // Also when it is not running: paused by a call, iOS would start it again
+            // afterwards unless it has been told to stop. A clip that is still recording ends
+            // here, and is handed over.
+            session.stopRunning()
             // The microphone, if a clip had it, is let go of with the viewfinder.
             self?.clips.releaseMicrophone(from: session)
         }
@@ -258,8 +310,12 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     private func configureAndRun(_ ticket: Int) {
         queue.async { [weak self] in
             guard let self, self.lifecycle.isCurrent(ticket) else { return }
-            if !self.isConfigured {
-                if let problem = self.configure(position: .back) {
+            self.activeTicket = ticket
+            // Opened, or "Try Again": all the tries there are.
+            self.retries.reset()
+            self.isRetryPending = false
+            if !self.isConfigured || self.needsRebuild {
+                if let problem = self.configure(position: self.wantedPosition) {
                     #if DEBUG && targetEnvironment(simulator)
                     if problem == .unavailable {
                         self.adoptSimulatedCamera(for: ticket)
@@ -269,6 +325,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
                     return
                 }
                 self.isConfigured = true
+                self.needsRebuild = false
             }
             guard self.lifecycle.isCurrent(ticket) else { return }
             if !self.session.isRunning {
@@ -279,12 +336,26 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             // `startRunning()` takes a while. Stopped meanwhile: `stop()` has queued its own
             // `stopRunning()` behind this block, and this makes sure of it.
             guard self.lifecycle.isCurrent(ticket) else {
-                if self.session.isRunning {
-                    self.session.stopRunning()
+                self.session.stopRunning()
+                return
+            }
+            // Opened during a call, say: it starts when iOS gives the camera back.
+            if !self.session.isRunning, self.session.isInterrupted {
+                DispatchQueue.main.async {
+                    guard self.lifecycle.isCurrent(ticket) else { return }
+                    // First, so that the shutter is at no point one that works.
+                    self.interruption = self.interruption ?? .other
+                    self.state = .running
                 }
                 return
             }
             self.publish(self.session.isRunning ? .running : .failed, for: ticket)
+            // "Try Again" after the camera gave up: back on the zoom it had.
+            DispatchQueue.main.async {
+                guard self.lifecycle.isCurrent(ticket), self.state == .running, let zoom = self.heldZoom else { return }
+                self.heldZoom = nil
+                self.setPinchZoom(rawFactor: zoom)
+            }
         }
     }
 
@@ -305,7 +376,13 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         let zoom = CGFloat(setup.defaultRawFactor)
         setZoom(zoom, on: device)
         observeZoom(of: device)
+        observePressure(of: device)
+        wantedPosition = position
         DispatchQueue.main.async {
+            // The other camera counts its zoom its own way.
+            if self.heldZoom != nil, self.device != device {
+                self.heldZoom = zoom
+            }
             self.position = position
             self.device = device
             self.rampTarget = nil
@@ -428,6 +505,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             if let device = self.input?.device {
                 let fresh = Self.zoomSetup(for: device, position: device.position)
                 self.setZoom(CGFloat(fresh.clamped(Double(zoom))), on: device)
+                self.settleFrameRate(of: device)
                 setup = fresh
             }
             DispatchQueue.main.async {
@@ -486,6 +564,10 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
                     // On the main thread.
                     self?.isRecording = false
                     self?.recordingStartedAt = nil
+                    self?.queue.async { [weak self] in
+                        // What the clip was held to may be let go of now.
+                        self?.adaptFrameRate()
+                    }
                     completion(clip)
                 }
             )
@@ -596,7 +678,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// The device says its zoom changed: a ramp on its way, a pinch, or the Camera
     /// Control's slider. Main thread.
     private func zoomChanged(to zoom: CGFloat, on device: AVCaptureDevice) {
-        guard device == self.device else { return }
+        // While the camera is away its zoom is not one the user chose.
+        guard device == self.device, heldZoom == nil else { return }
         if let target = rampTarget {
             // On the way to a stop: say the stop until the camera is there.
             if abs(zoom - target.zoom) < 0.01 || Date() > target.until {
@@ -642,6 +725,311 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
     }
 
+    // MARK: Coming Back
+
+    /// iOS has taken the camera: a call, another app, the heat. On whatever thread.
+    @objc private func sessionWasInterrupted(_ notification: Notification) {
+        let code = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+        yapLog(.app, "camera.interrupted", ["reason": code])
+        holdZoomNow()
+        queue.async { [weak self] in
+            guard let self, let ticket = self.activeTicket, self.lifecycle.isCurrent(ticket) else { return }
+            // A clip that iOS has not ended itself ends here, and is saved.
+            self.clips.stop()
+            DispatchQueue.main.async {
+                guard self.lifecycle.isCurrent(ticket) else { return }
+                self.holdZoom()
+                self.interruption = YapCameraInterruption(reasonCode: code)
+            }
+        }
+    }
+
+    @objc private func sessionInterruptionEnded(_ notification: Notification) {
+        yapLog(.app, "camera.interruption_ended")
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard let ticket = self.activeTicket, self.lifecycle.isCurrent(ticket) else {
+                // Nothing on screen: whatever iOS has just given back is not wanted.
+                self.session.stopRunning()
+                return
+            }
+            self.bringBack(ticket, after: 0)
+        }
+    }
+
+    @objc private func sessionFailed(_ notification: Notification) {
+        let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        let wasReset = error?.domain == AVFoundationErrorDomain
+            && error?.code == AVError.Code.mediaServicesWereReset.rawValue
+        yapLog(.app, "camera.runtime_error", ["code": error?.code, "reset": wasReset])
+        holdZoomNow()
+        queue.async { [weak self] in
+            guard let self, let ticket = self.activeTicket, self.lifecycle.isCurrent(ticket) else { return }
+            self.failPendingPhoto()
+            self.retry(ticket, mediaServicesWereReset: wasReset)
+        }
+    }
+
+    /// The next try, after its wait, or "Camera Unavailable" when there have been enough. On
+    /// the session queue.
+    private func retry(_ ticket: Int, mediaServicesWereReset: Bool) {
+        if mediaServicesWereReset {
+            needsRebuild = true
+        }
+        // One failure can be told more than once. It is one try.
+        guard !isRetryPending else { return }
+        guard let attempt = retries.next(
+            now: ProcessInfo.processInfo.systemUptime, mediaServicesWereReset: mediaServicesWereReset
+        ) else {
+            yapLog(.app, "camera.gave_up", ["tries": retries.used])
+            // "Try Again" sets the camera up from the start.
+            isConfigured = false
+            session.stopRunning()
+            DispatchQueue.main.async {
+                guard self.lifecycle.isCurrent(ticket) else { return }
+                self.isRecovering = false
+                self.interruption = nil
+                self.state = .failed
+            }
+            return
+        }
+        isRetryPending = true
+        if attempt.rebuilds {
+            needsRebuild = true
+        }
+        DispatchQueue.main.async {
+            guard self.lifecycle.isCurrent(ticket) else { return }
+            self.holdZoom()
+            self.isRecovering = true
+            if self.state == .failed {
+                self.state = .starting
+            }
+        }
+        bringBack(ticket, after: attempt.delay)
+    }
+
+    /// Runs the session again as the user had it: the same camera, zoom, and Photo or Video.
+    /// On the session queue.
+    private func bringBack(_ ticket: Int, after delay: TimeInterval) {
+        returnNumber += 1
+        let number = returnNumber
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.returnNumber == number, self.lifecycle.isCurrent(ticket) else { return }
+            self.prepareReturn(ticket, number: number)
+        }
+    }
+
+    /// The camera is in the session again, and then the main thread is asked for the zoom and
+    /// for who has the microphone: as late as can be, a meeting may have been started.
+    private func prepareReturn(_ ticket: Int, number: Int) {
+        isRetryPending = false
+        failPendingPhoto()
+        // Taken away (again) meanwhile: the end of that brings it back.
+        guard !session.isInterrupted else {
+            DispatchQueue.main.async {
+                guard self.lifecycle.isCurrent(ticket) else { return }
+                self.isRecovering = false
+                if self.interruption == nil {
+                    self.interruption = .other
+                }
+            }
+            return
+        }
+        if needsRebuild || !isConfigured {
+            guard configure(position: wantedPosition) == nil else {
+                retry(ticket, mediaServicesWereReset: false)
+                return
+            }
+            needsRebuild = false
+            isConfigured = true
+        }
+        DispatchQueue.main.async {
+            guard self.lifecycle.isCurrent(ticket) else { return }
+            let zoom = self.heldZoom ?? self.currentRawZoom
+            let track = self.clips.plannedTrack()
+            self.queue.async {
+                guard self.returnNumber == number, self.lifecycle.isCurrent(ticket) else { return }
+                self.resume(ticket, zoom: zoom, track: track)
+            }
+        }
+    }
+
+    private func resume(_ ticket: Int, zoom: CGFloat, track: YapClipAudio.Track) {
+        var sounds: YapClipAudio.Track?
+        // A clip that is recording has the camera back already.
+        if sessionMedia == .video, !clips.isRecording {
+            session.beginConfiguration()
+            sounds = clips.reattach(to: session, track: track)
+            session.commitConfiguration()
+        }
+        if !session.isRunning {
+            session.startRunning()
+        }
+        guard lifecycle.isCurrent(ticket) else {
+            // Closed while it was starting, as in `configureAndRun`.
+            session.stopRunning()
+            return
+        }
+        guard session.isRunning else {
+            if !session.isInterrupted {
+                retry(ticket, mediaServicesWereReset: false)
+            }
+            return
+        }
+        var restored = zoom
+        if let device = input?.device {
+            let setup = Self.zoomSetup(for: device, position: device.position)
+            restored = CGFloat(setup.clamped(Double(zoom)))
+            setZoom(restored, on: device)
+            adaptFrameRate()
+        }
+        DispatchQueue.main.async {
+            guard self.lifecycle.isCurrent(ticket) else { return }
+            self.heldZoom = nil
+            self.rampTarget = nil
+            self.currentRawZoom = restored
+            if let sounds {
+                self.clipAudio = sounds
+            }
+            self.interruption = nil
+            self.isRecovering = false
+            self.state = .running
+            if track == .sound, let sounds, sounds != .sound {
+                self.restoreSound(ticket, tries: 3)
+            }
+        }
+    }
+
+    /// The call that has just ended can keep the microphone for a moment longer than the
+    /// camera. Asked for again, so that the clips after it are not all silent. Main thread.
+    private func restoreSound(_ ticket: Int, tries: Int) {
+        guard tries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.lifecycle.isCurrent(ticket), self.media == .video, self.isOperable,
+                  !self.isRecording, !self.isSwitchingMedia, self.clips.plannedTrack() == .sound else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.lifecycle.isCurrent(ticket), self.session.isRunning,
+                      self.sessionMedia == .video, !self.clips.isRecording else { return }
+                self.session.beginConfiguration()
+                let sounds = self.clips.reattach(to: self.session, track: .sound)
+                self.session.commitConfiguration()
+                DispatchQueue.main.async {
+                    guard self.lifecycle.isCurrent(ticket) else { return }
+                    if sounds == .sound {
+                        self.clipAudio = .sound
+                    } else {
+                        self.restoreSound(ticket, tries: tries - 1)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ahead of what the camera itself says its zoom is once it has been taken away.
+    private func holdZoomNow() {
+        DispatchQueue.main.async {
+            guard self.state == .running else { return }
+            self.holdZoom()
+        }
+    }
+
+    /// Main thread. The first one counts: what the camera says after that is not the user's.
+    private func holdZoom() {
+        if heldZoom == nil {
+            heldZoom = currentRawZoom
+        }
+    }
+
+    /// A photo the camera failed under will not come any more. On the session queue.
+    private func failPendingPhoto() {
+        guard let completion else { return }
+        self.completion = nil
+        DispatchQueue.main.async {
+            self.isCapturing = false
+            completion(nil)
+        }
+    }
+
+    // MARK: Heat
+
+    /// Fewer frames as the camera heats up, before iOS switches it off. On the session queue.
+    private func observePressure(of device: AVCaptureDevice) {
+        pressureObservation?.invalidate()
+        settleFrameRate(of: device)
+        pressureObservation = device.observe(\.systemPressureState) { [weak self] _, _ in
+            self?.queue.async {
+                self?.adaptFrameRate()
+            }
+        }
+    }
+
+    /// The camera or its format has changed: how fast it runs by itself is read again.
+    private func settleFrameRate(of device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.activeVideoMinFrameDuration = .invalid
+        device.activeVideoMaxFrameDuration = .invalid
+        let shortest = device.activeVideoMinFrameDuration.seconds
+        device.unlockForConfiguration()
+        baseFrameRate = shortest.isFinite && shortest > 0 ? 1 / shortest : 0
+        frameRate = baseFrameRate
+        adaptFrameRate()
+    }
+
+    private func adaptFrameRate() {
+        guard let device = input?.device, baseFrameRate > 0 else { return }
+        let pressure = Self.pressure(of: device)
+        let wanted = YapCameraResiliencePolicy.frameRate(
+            base: baseFrameRate, pressure: pressure, current: frameRate, isRecording: clips.isRecording
+        )
+        guard abs(wanted - frameRate) > 0.5 else { return }
+        if wanted >= baseFrameRate {
+            guard (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            device.activeVideoMinFrameDuration = .invalid
+            device.activeVideoMaxFrameDuration = .invalid
+            frameRate = baseFrameRate
+        } else {
+            guard let rate = YapCameraResiliencePolicy.supportedFrameRate(
+                wanted,
+                ranges: device.activeFormat.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate },
+                limits: Self.effectLimits(of: device)
+            ), rate < frameRate || !clips.isRecording, (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let duration = CMTime(value: 1, timescale: CMTimeScale(rate))
+            // The longest first: the shortest may not be over it.
+            if device.activeVideoMaxFrameDuration < duration {
+                device.activeVideoMaxFrameDuration = duration
+            }
+            device.activeVideoMinFrameDuration = duration
+            frameRate = rate
+        }
+        yapLog(.app, "camera.frame_rate", ["fps": Int(frameRate.rounded()), "pressure": pressure.rawValue])
+    }
+
+    private static func pressure(of device: AVCaptureDevice) -> YapCameraPressure {
+        switch device.systemPressureState.level {
+        case .nominal: return .nominal
+        case .fair: return .fair
+        case .serious: return .serious
+        case .critical: return .critical
+        case .shutdown: return .shutdown
+        default: return .nominal
+        }
+    }
+
+    /// The frame rates the video effects that are on in Control Center allow.
+    private static func effectLimits(of device: AVCaptureDevice) -> [ClosedRange<Double>] {
+        let format = device.activeFormat
+        var limits: [AVFrameRateRange?] = []
+        if device.isCenterStageActive { limits.append(format.videoFrameRateRangeForCenterStage) }
+        if device.isPortraitEffectActive { limits.append(format.videoFrameRateRangeForPortraitEffect) }
+        if device.isStudioLightActive { limits.append(format.videoFrameRateRangeForStudioLight) }
+        if #available(iOS 18.0, *), device.isBackgroundReplacementActive {
+            limits.append(format.videoFrameRateRangeForBackgroundReplacement)
+        }
+        return limits.compactMap { $0 }.map { $0.minFrameRate...$0.maxFrameRate }
+    }
+
     /// The Camera Control's own zoom and exposure sliders, on iPhones that have it. A light
     /// press shows them; a full press is the shutter (`AVCaptureEventInteraction`).
     @available(iOS 18.0, *)
@@ -662,7 +1050,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     func flip() {
         // Not in the middle of a clip: the camera would change under it.
-        guard !isRecording, !isSwitchingMedia else { return }
+        guard isOperable, !isRecording, !isSwitchingMedia else { return }
         #if DEBUG && targetEnvironment(simulator)
         if isSimulated {
             adoptSimulatedLenses(for: position == .back ? .front : .back)
@@ -676,6 +1064,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             guard self.configure(position: next) != nil else { return }
             // No such camera, or it would not start: go back to the one that works.
             if let problem = self.configure(position: current) {
+                // "Try Again" sets it up from the start.
+                self.isConfigured = false
                 DispatchQueue.main.async {
                     // Only while the viewfinder is still up.
                     if self.state == .running {
@@ -827,7 +1217,11 @@ private final class YapCameraPreviewUIView: UIView {
     }
 
     func setDevice(_ device: AVCaptureDevice?) {
-        guard rotation?.device != device else { return }
+        guard rotation?.device != device else {
+            // The same camera, put back into the session, comes with a connection of its own.
+            applyPreviewRotation()
+            return
+        }
         rotation = device.map { AVCaptureDevice.RotationCoordinator(device: $0, previewLayer: previewLayer) }
         applyPreviewRotation()
     }
@@ -845,7 +1239,7 @@ private final class YapCameraPreviewUIView: UIView {
     private func applyPreviewRotation() {
         guard let rotation, let connection = previewLayer.connection else { return }
         let angle = rotation.videoRotationAngleForHorizonLevelPreview
-        if connection.isVideoRotationAngleSupported(angle) {
+        if connection.videoRotationAngle != angle, connection.isVideoRotationAngleSupported(angle) {
             connection.videoRotationAngle = angle
         }
     }
@@ -910,6 +1304,9 @@ struct YapCameraCaptureView: View {
     @State private var failureMessage: String?
     /// Close was pressed in the middle of a clip: the camera goes once the clip is saved.
     @State private var closesAfterClip = false
+    /// The camera was opened for a clip and has been set to Video for it. Once: after a call
+    /// it stays on what the user has set it to since.
+    @State private var hasSetRequestedMedia = false
 
     init() {
         _mode = State(initialValue: YapCameraMode(kind: YapVisualCaptureService.shared.defaultKind))
@@ -991,9 +1388,12 @@ struct YapCameraCaptureView: View {
         }
         // Opened to record a clip: set to Video as soon as there is a camera to set.
         .onChange(of: camera.isOperable, initial: true) { _, isOperable in
-            if isOperable, visual.requestedMedia == .video {
+            if isOperable, !hasSetRequestedMedia, visual.requestedMedia == .video {
                 camera.setMedia(.video)
             }
+        }
+        .onChange(of: camera.media) { _, media in
+            if media == .video { hasSetRequestedMedia = true }
         }
         .sheet(item: $viewing) { moment in
             // Shows nothing of it under Privacy Lock, should the lock come on while it is up.
@@ -1003,6 +1403,11 @@ struct YapCameraCaptureView: View {
         .onChange(of: isPrivacyLocked, initial: true) { _, locked in
             if locked { viewing = nil }
         }
+        .yapScreenAwake(.init(
+            isRecording: camera.isRecording || (model.activeMeeting != nil && !model.isMeetingPaused),
+            isCamera: true,
+            isFilming: camera.isRecording
+        ))
         .accessibilityIdentifier("camera_capture_view")
     }
 
@@ -1168,11 +1573,32 @@ struct YapCameraCaptureView: View {
                 }
             }
             recordingPill
+            pauseChip
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .animation(.easeOut(duration: 0.18), value: camera.isRecording)
+        .animation(.easeOut(duration: 0.18), value: camera.pauseText)
+    }
+
+    /// Why the picture stands still, for as long as it does. It goes by itself: there is
+    /// nothing for the user to do.
+    @ViewBuilder
+    private var pauseChip: some View {
+        if let text = camera.pauseText {
+            Label(text, systemImage: "pause.fill")
+                .font(.footnote.weight(.medium))
+                .imageScale(.small)
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(Color.black.opacity(0.62), in: Capsule())
+                .transition(.opacity)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(text)
+                .accessibilityIdentifier("camera_pause_chip")
+        }
     }
 
     /// Photo | Video: what the shutter takes. Not to be changed in the middle of a clip.
@@ -1460,7 +1886,10 @@ struct YapCameraCaptureView: View {
 
     private func save(_ clip: YapRecordedClip, kind: YapVisualMomentKind, meetingId: UUID?, destination: String?) {
         isSaving = true
+        // The lock button ends a clip as well, and Yap is on its way to the background then.
+        let hold = YapBackgroundHold(name: "YapClipSave")
         Task { @MainActor in
+            defer { hold.end() }
             let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId)
             isSaving = false
             if let moment {

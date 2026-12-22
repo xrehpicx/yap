@@ -15,6 +15,11 @@ import Foundation
 public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sendable {
     /// The system keyboard's own flat keys over its material. The default.
     case systemGlass
+    /// The system's glass keys, thinner, with a fine edge and no letters on them.
+    case glassBlank
+    /// No keys at all to look at: open glass, two dots to find home by, and a few bare
+    /// symbols along the edges.
+    case phantomGlass
     /// Cushioned porcelain keycaps with a cobalt Return.
     case porcelainSculpt
     /// Physical PBT caps in a black chassis, with a vermilion Space and Delete.
@@ -47,10 +52,20 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
     /// The theme a keyboard wears until the user picks another.
     public static let defaultTheme: YapKeyboardThemeID = .systemGlass
 
+    /// Drawn on the system's own keyboard glass, with no tray of Yap's behind the keys.
+    public var isGlass: Bool {
+        switch self {
+        case .systemGlass, .glassBlank, .phantomGlass: return true
+        default: return false
+        }
+    }
+
     /// The name in Settings.
     public var displayName: String {
         switch self {
         case .systemGlass: return "System Glass"
+        case .glassBlank: return "Glass Blank"
+        case .phantomGlass: return "Phantom"
         case .porcelainSculpt: return "Porcelain"
         case .bramsOrange: return "Analog Orange"
         case .blank: return "Blank"
@@ -71,6 +86,8 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
     public var summary: String {
         switch self {
         case .systemGlass: return "The system’s own keys"
+        case .glassBlank: return "Clear keys, no letters"
+        case .phantomGlass: return "Open glass, no keys"
         case .porcelainSculpt: return "Cushioned, cobalt Return"
         case .bramsOrange: return "Vermilion Space & Delete"
         case .blank: return "No letters at all"
@@ -354,6 +371,16 @@ public enum YapKeycapLegendDesign: String, Sendable {
     case monospaced
 }
 
+/// What marks the two home keys of a theme that prints no letters.
+public enum YapHomingMarkShape: String, Sendable {
+    /// A short dash low on the cap, where a real one has its ridge.
+    case dash
+    /// The same, finer: a hairline on glass.
+    case hairline
+    /// A dot in the middle of where the key would be.
+    case dot
+}
+
 /// The four kinds of keycap a theme draws differently, plus Shift while it is on.
 public enum YapKeycapRoleStyle: String, CaseIterable, Sendable {
     /// Letters, numbers and punctuation.
@@ -377,7 +404,7 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     public var isDark: Bool
     public var surface: YapKeycapSurfaceStyle
 
-    /// What the keys sit in. Nil on System Glass, which sits on the system's own material.
+    /// What the keys sit in. Nil on the glass themes, which sit on the system's own material.
     public var tray: YapThemeColor?
     /// Text and icons drawn straight on the tray: the QuickType bar, the voice keyboard's
     /// captions.
@@ -407,6 +434,10 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     public var printsCapitals: Bool
     /// Letter keys carry no legend at all.
     public var hidesLetterLegends: Bool
+    /// No keycaps are drawn: a key is only seen while a finger is on it, and Space is a
+    /// line. With Increase Contrast on, every key has an outline all the same.
+    public var hidesKeycaps: Bool
+    public var homingMarkShape: YapHomingMarkShape
     /// The letters that carry a homing mark instead.
     public var homingKeys: [String]
     /// How strongly the symbols on Shift, Delete, 123, Return, Globe and the microphone
@@ -455,23 +486,83 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
         return tray.luminance < 0.24
     }
 
-    /// The tray as it is painted over the system's keyboard material: opaque when the
-    /// user has asked for less transparency or more contrast, and a breath short of it
-    /// otherwise so the material's light still reaches the edges.
-    public func trayFill(opaque: Bool) -> YapThemeColor? {
-        guard let tray else { return nil }
-        return opaque ? tray.opacity(1) : tray.opacity(0.94)
+    /// What is painted between the system's keyboard glass and the keys.
+    ///
+    /// The strip under every keyboard, with Globe and the microphone in it, is the system's
+    /// and cannot be painted: whatever Yap lays behind its keys ends right above it. So a
+    /// tray is not a slab that stops there, unless the user has asked for one: it has faded
+    /// away by the bottom edge.
+    /// Over glass of its own kind, light on light or dark on dark, it is no more than a tint
+    /// to begin with. Over glass of the other kind the bar's lettering needs all of the tray
+    /// under it, and the tray is opaque from there down to the last row of keys, whose caps
+    /// carry their own legends over the fade.
+    ///
+    /// It goes by the tray and not by the variant's name: Analog Orange's Light sits in a
+    /// black chassis, which is a dark tray on a light field.
+    ///
+    /// - Parameters:
+    ///   - hostIsDark: the glass behind the keyboard is dark.
+    ///   - solid: less transparency or more contrast was asked for.
+    ///   - blendsWithDock: "Blend with Bottom Dock" is on. Off, a theme's tray is all of its
+    ///     color, whatever the glass, and ends in a crisp edge at the system's strip. The
+    ///     glass themes have no tray to show, on glass of their own kind.
+    public func trayTreatment(
+        hostIsDark: Bool, solid: Bool, blendsWithDock: Bool = true
+    ) -> YapKeyboardTrayTreatment {
+        guard let tray else {
+            // A glass theme held to the appearance the glass is not in brings its own.
+            guard isDark != hostIsDark else { return .none }
+            let foot = hidesKeycaps ? YapKeyboardTrayTreatment.bareFoot : YapKeyboardTrayTreatment.bottomFeather
+            return .plate(trayBackdrop, foot: blendsWithDock ? foot : 0)
+        }
+        guard blendsWithDock else { return .plate(tray.opacity(1), foot: 0) }
+        if solid || trayIsDark != hostIsDark {
+            return .plate(tray.opacity(1), foot: YapKeyboardTrayTreatment.bottomFeather)
+        }
+        return .veil(tray.opacity(YapKeyboardTrayTreatment.veilStrength))
+    }
+
+    /// What a key stands on, as it is seen: the tray's tint over the system's glass of its
+    /// own kind, or the tray itself where that is a plate.
+    public func seenBackdrop(hostIsDark: Bool, solid: Bool, blendsWithDock: Bool = true) -> YapThemeColor {
+        switch trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock) {
+        case .none: return Self.systemBackdrop(isDark: hostIsDark)
+        case .veil(let tint): return tint.composited(over: Self.systemBackdrop(isDark: hostIsDark))
+        case .plate(let color, _): return color
+        }
+    }
+
+    /// The same theme with its tray as it is seen, for what is written straight on it: the
+    /// bar and the voice keyboard's captions. Quiet text is then as quiet as it can be on
+    /// what is really behind it.
+    public func seated(hostIsDark: Bool, solid: Bool, blendsWithDock: Bool = true) -> YapKeyboardThemeVariant {
+        guard tray != nil else { return self }
+        var seated = self
+        seated.tray = seenBackdrop(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)
+        return seated
+    }
+
+    /// The system's keyboard glass over a plain page, as it measures on iOS 27.
+    public static func systemBackdrop(isDark: Bool) -> YapThemeColor {
+        YapThemeColor(isDark ? 0x202020 : 0xE2E3E8)
     }
 
     // MARK: Legends
 
     /// Whether a typing key's legend is printed.
     ///
-    /// Only Blank leaves any out, and only the letters: numbers, punctuation and the keys
+    /// Only the blank themes leave any out, and only the letters: numbers, punctuation and the keys
     /// of the `123` and `#+=` layers keep theirs, so a password can still be typed.
     public func showsLegend(forCharacterLabel label: String) -> Bool {
         guard hidesLetterLegends else { return true }
         return !(label.count == 1 && label.first?.isLetter == true)
+    }
+
+    /// Whether pressing the key for `label` raises a bubble with it. On the two blank glass
+    /// themes the glass lights up under the finger instead: a letter that jumps out at
+    /// every press is not a keyboard with no letters on it.
+    public func showsCallout(forLabel label: String) -> Bool {
+        !themeID.isGlass || showsLegend(forCharacterLabel: label)
     }
 
     /// Whether the key that types `output` carries a homing mark.
@@ -562,9 +653,9 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     // MARK: On the Tray
 
     /// What the bar and the voice keyboard are written on: the theme's tray, or for
-    /// System Glass, which has none, the system keyboard's backdrop without its material.
+    /// a glass theme, which has none, the system keyboard's backdrop without its material.
     public var trayBackdrop: YapThemeColor {
-        tray?.opacity(1) ?? YapThemeColor(isDark ? 0x202020 : 0xE2E3E8)
+        tray?.opacity(1) ?? Self.systemBackdrop(isDark: isDark)
     }
 
     /// Text on the tray: the theme's ink, or black or white with Increase Contrast on.
@@ -597,9 +688,78 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     }
 }
 
+// MARK: - Behind the Keys
+
+/// What the keyboard paints behind its keys (`YapKeyboardThemeVariant.trayTreatment`).
+public enum YapKeyboardTrayTreatment: Hashable, Sendable {
+    /// Nothing: the system's glass runs behind the keys and on under the strip below them.
+    case none
+    /// A tint of the glass that has faded to nothing at the top edge and the bottom one.
+    case veil(YapThemeColor)
+    /// The tray itself, opaque behind everything that is written on it, and faded out behind
+    /// the last row of keys, over its last `foot` points. With no foot it is whole right down
+    /// to the bottom edge.
+    case plate(YapThemeColor, foot: Double)
+
+    /// How much of the tray's color a veil has where it is strongest.
+    public static let veilStrength = 0.34
+    /// How far above the system's strip the fade begins: inside the last row of keys.
+    public static let bottomFeather = 32.0
+    /// The same where the last row has no caps, and its symbols are written on the tray: the
+    /// fade is all under them.
+    public static let bareFoot = 12.0
+    /// And how far under the top edge a veil is at its full strength. The system's glass
+    /// begins above Yap's first pixel.
+    public static let topFeather = 18.0
+    /// A plate's is shorter: it is whole again before the first line of text in the bar.
+    public static let plateTopFeather = 14.0
+
+    /// What is painted, at its full strength. `nil` for nothing.
+    public var color: YapThemeColor? {
+        switch self {
+        case .none: return nil
+        case .veil(let tint): return tint
+        case .plate(let color, _): return color
+        }
+    }
+
+    /// One stop of the gradient: where it is, 0 at the top edge and 1 at the bottom, and
+    /// how much of the color is there.
+    public struct Stop: Equatable, Sendable {
+        public var location: Double
+        public var strength: Double
+    }
+
+    /// The gradient of a tray `height` points tall. It eases in and out: a straight ramp
+    /// shows a faint line where it starts, which is the line it is there to be rid of.
+    public func stops(height: Double) -> [Stop] {
+        guard color != nil, height > 0, height.isFinite else { return [] }
+        let topReach: Double
+        let foot: Double
+        if case .plate(_, let bare) = self {
+            (topReach, foot) = (Self.plateTopFeather, bare)
+        } else {
+            (topReach, foot) = (Self.topFeather, Self.bottomFeather)
+        }
+        // On a keyboard too short for both, the two meet in the middle.
+        let scale = min(1, height / (topReach + foot))
+        let top = topReach * scale / height
+        let bottom = foot * scale / height
+        let steps = 6
+        let ramp = (0...steps).map { step -> (Double, Double) in
+            let t = Double(step) / Double(steps)
+            return (t, t * t * (3 - 2 * t))
+        }
+        let rise = ramp.map { Stop(location: $0.0 * top, strength: $0.1) }
+        guard foot > 0 else { return rise + [Stop(location: 1, strength: 1)] }
+        let fall = ramp.reversed().map { Stop(location: 1 - $0.0 * bottom, strength: $0.1) }
+        return rise + fall
+    }
+}
+
 // MARK: - The Themes
 
-/// The fourteen themes, each in Light and in Dark.
+/// The sixteen themes, each in Light and in Dark.
 public enum YapKeyboardTheme {
     /// The top letter row of a QWERTY deck, and the numeral over each letter.
     public static let topRowNumerals: [String: String] = [
@@ -643,6 +803,8 @@ public enum YapKeyboardTheme {
         cornerRadius: Double = 7,
         printsCapitals: Bool = false,
         hidesLetterLegends: Bool = false,
+        hidesKeycaps: Bool = false,
+        homingMarkShape: YapHomingMarkShape = .dash,
         homingKeys: [String] = [],
         functionLegendOpacity: Double = 1,
         increasedContrastDepth: Double = 0,
@@ -669,6 +831,8 @@ public enum YapKeyboardTheme {
             cornerRadius: cornerRadius,
             printsCapitals: printsCapitals,
             hidesLetterLegends: hidesLetterLegends,
+            hidesKeycaps: hidesKeycaps,
+            homingMarkShape: homingMarkShape,
             homingKeys: homingKeys,
             functionLegendOpacity: functionLegendOpacity,
             increasedContrastDepth: increasedContrastDepth,
@@ -710,6 +874,29 @@ public enum YapKeyboardTheme {
                 action: cap(0x007AFF, 0xFFFFFF), accentsPlainReturn: false,
                 // As the system's own keycap measures on iOS 27, and as the deck draws it.
                 cornerRadius: 8.5
+            )
+        case .glassBlank:
+            // As these keys come out over the glass. The deck lets the glass through them
+            // (`YapKeyboardSurfacePalette.BlankGlassFill`), and more of it than System Glass.
+            return make(
+                id, isDark: false, surface: .flatGlass, tray: nil, trayInk: 0x000000,
+                alpha: cap(0xF4F4F6, 0x000000), modifier: cap(0xF4F4F6, 0x000000),
+                action: cap(0x007AFF, 0xFFFFFF), accentsPlainReturn: false, accent: 0xFF6B2C,
+                cornerRadius: 8.5, hidesLetterLegends: true, homingMarkShape: .hairline,
+                homingKeys: ["f", "j"], functionLegendOpacity: 0.82
+            )
+        case .phantomGlass:
+            // There is no cap: a legend is read against the glass itself.
+            return make(
+                id, isDark: false, surface: .flatGlass, tray: nil, trayInk: 0x000000,
+                alpha: YapKeycapFinish(fill: YapThemeColor(0xE2E3E8), pressedFill: YapThemeColor(0xFBFBFC), legend: .black),
+                modifier: YapKeycapFinish(fill: YapThemeColor(0xE2E3E8), pressedFill: YapThemeColor(0xFBFBFC), legend: .black),
+                action: YapKeycapFinish(
+                    fill: YapThemeColor(0xE2E3E8), pressedFill: YapThemeColor(0xFBFBFC), legend: YapThemeColor(0x0A55C8)
+                ),
+                accentsPlainReturn: false, accent: 0xFF6B2C, cornerRadius: 13,
+                hidesLetterLegends: true, hidesKeycaps: true, homingMarkShape: .dot,
+                homingKeys: ["f", "j"], functionLegendOpacity: 0.78
             )
         case .porcelainSculpt:
             return make(
@@ -812,6 +999,26 @@ public enum YapKeyboardTheme {
                 alpha: cap(0x444444, 0xFFFFFF), modifier: cap(0x444444, 0xFFFFFF),
                 action: cap(0x0A84FF, 0xFFFFFF), accentsPlainReturn: false,
                 cornerRadius: 8.5
+            )
+        case .glassBlank:
+            return make(
+                id, isDark: true, surface: .flatGlass, tray: nil, trayInk: 0xFFFFFF,
+                alpha: cap(0x3B3B3B, 0xFFFFFF), modifier: cap(0x3B3B3B, 0xFFFFFF),
+                action: cap(0x0A84FF, 0xFFFFFF), accentsPlainReturn: false, accent: 0xFF6B2C,
+                cornerRadius: 8.5, hidesLetterLegends: true, homingMarkShape: .hairline,
+                homingKeys: ["f", "j"], functionLegendOpacity: 0.82
+            )
+        case .phantomGlass:
+            return make(
+                id, isDark: true, surface: .flatGlass, tray: nil, trayInk: 0xFFFFFF,
+                alpha: YapKeycapFinish(fill: YapThemeColor(0x202020), pressedFill: YapThemeColor(0x595959), legend: .white),
+                modifier: YapKeycapFinish(fill: YapThemeColor(0x202020), pressedFill: YapThemeColor(0x595959), legend: .white),
+                action: YapKeycapFinish(
+                    fill: YapThemeColor(0x202020), pressedFill: YapThemeColor(0x595959), legend: YapThemeColor(0x5EB0FF)
+                ),
+                accentsPlainReturn: false, accent: 0xFF6B2C, cornerRadius: 13,
+                hidesLetterLegends: true, hidesKeycaps: true, homingMarkShape: .dot,
+                homingKeys: ["f", "j"], functionLegendOpacity: 0.78
             )
         case .porcelainSculpt:
             return make(

@@ -42,7 +42,7 @@ struct KeyboardThemePickerView: View {
                         card(theme)
                     }
                 }
-                Text("Themes dress the letter keys of Native Keyboard, and color the bar and the dictation pad of Voice-Only. Every theme has a Light and a Dark of its own.")
+                Text("Themes dress the letter keys of Native Keyboard, and color the bar and the dictation pad of Voice-Only. Every theme has a Light and a Dark of its own. Glass Blank and Phantom print no letters; 123 still shows every number and symbol.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -64,7 +64,7 @@ struct KeyboardThemePickerView: View {
     private var preview: some View {
         let variant = YapKeyboardTheme.variant(prefs.themeID, isDark: showsDark)
         return VStack(alignment: .leading, spacing: 10) {
-            KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, style: .keyboard)
+            KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .keyboard)
                 .frame(height: KeyboardThemeDeckView.keyboardHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay {
@@ -120,7 +120,7 @@ struct KeyboardThemePickerView: View {
             model.updateKeyboardPreferences { $0.themeID = theme }
         } label: {
             VStack(alignment: .leading, spacing: 9) {
-                KeyboardThemeDeck(theme: theme, isDark: showsDark, style: .swatch)
+                KeyboardThemeDeck(theme: theme, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .swatch)
                     .aspectRatio(KeyboardThemeDeckView.swatchSize.width / KeyboardThemeDeckView.swatchSize.height, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .overlay {
@@ -176,9 +176,19 @@ struct KeyboardThemeChip: View {
 
     var body: some View {
         HStack(spacing: 2.5) {
-            chip(variant.alpha.fill)
-            chip(variant.modifier.fill)
-            chip(variant.themeID == .bramsOrange ? variant.space.fill : variant.action.fill)
+            if variant.hidesKeycaps {
+                // Open glass, and the two dots on it.
+                ForEach(0..<2, id: \.self) { _ in
+                    Circle()
+                        .fill(Color(uiColor: UIColor(variant.homingMark(increaseContrast: false))))
+                        .frame(width: 3, height: 3)
+                        .frame(width: 14.75, height: 12)
+                }
+            } else {
+                chip(variant.alpha.fill)
+                chip(variant.modifier.fill)
+                chip(variant.themeID == .bramsOrange ? variant.space.fill : variant.action.fill)
+            }
         }
         .padding(3)
         .background(
@@ -212,14 +222,16 @@ struct KeyboardThemeDeck: UIViewRepresentable {
 
     var theme: YapKeyboardThemeID
     var isDark: Bool
+    /// Off, the tray behind the keys is the theme's whole color and not a tint of it.
+    var blendsWithDock: Bool
     var style: Style
 
     func makeUIView(context: Context) -> KeyboardThemeDeckView {
-        KeyboardThemeDeckView(theme: theme, isDark: isDark, style: style)
+        KeyboardThemeDeckView(theme: theme, isDark: isDark, blendsWithDock: blendsWithDock, style: style)
     }
 
     func updateUIView(_ view: KeyboardThemeDeckView, context: Context) {
-        view.show(theme: theme, isDark: isDark)
+        view.show(theme: theme, isDark: isDark, blendsWithDock: blendsWithDock)
     }
 }
 
@@ -242,6 +254,7 @@ final class KeyboardThemeDeckView: UIView {
     private let style: KeyboardThemeDeck.Style
     private var theme: YapKeyboardThemeID
     private var isDark: Bool
+    private var blendsWithDock: Bool
 
     private let renderer = YapKeycapRenderer()
     /// Holds the renderer's two containers, moved and scaled as one.
@@ -254,9 +267,10 @@ final class KeyboardThemeDeckView: UIView {
     private var shownLayer: YapKeyboardLayer?
     private var pressed: [ObjectIdentifier: YapKeyID] = [:]
 
-    init(theme: YapKeyboardThemeID, isDark: Bool, style: KeyboardThemeDeck.Style) {
+    init(theme: YapKeyboardThemeID, isDark: Bool, blendsWithDock: Bool, style: KeyboardThemeDeck.Style) {
         self.theme = theme
         self.isDark = isDark
+        self.blendsWithDock = blendsWithDock
         self.style = style
         super.init(frame: .zero)
         isOpaque = true
@@ -285,10 +299,11 @@ final class KeyboardThemeDeckView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show(theme: YapKeyboardThemeID, isDark: Bool) {
-        guard theme != self.theme || isDark != self.isDark else { return }
+    func show(theme: YapKeyboardThemeID, isDark: Bool, blendsWithDock: Bool) {
+        guard theme != self.theme || isDark != self.isDark || blendsWithDock != self.blendsWithDock else { return }
         self.theme = theme
         self.isDark = isDark
+        self.blendsWithDock = blendsWithDock
         redraw()
     }
 
@@ -312,7 +327,8 @@ final class KeyboardThemeDeckView: UIView {
             overSystemBackdrop: false,
             accessibility: .current,
             theme: theme,
-            themeAppearance: isDark ? .dark : .light
+            themeAppearance: isDark ? .dark : .light,
+            blendsWithDock: blendsWithDock
         )
     }
 

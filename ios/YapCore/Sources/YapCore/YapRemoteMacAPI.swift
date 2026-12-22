@@ -136,7 +136,7 @@ public struct YapRemoteMacAPI: Sendable {
         return Self.filledIn(status, from: mac)
     }
 
-    /// `POST /v1/remote/action`: start a meeting, stop, pause or resume, mark the moment, or
+    /// `POST /v1/remote/action`: start a meeting or Ambient Listening, stop, pause or resume, mark the moment, or
     /// ask for Quick Catch-Up of the last `windowMinutes`.
     ///
     /// An answer with `ok: false` is returned, not thrown: the Mac heard the request and
@@ -451,6 +451,25 @@ public actor YapRemoteMacSessionPoller {
     private let privacyLocked: PrivacyLock
     private let grace: TimeInterval
     private var lastSeen: [UUID: (session: YapRemoteMacSession, at: Date)] = [:]
+    /// Counts the answers taken in between rounds (`note`), and which of them was each Mac's
+    /// last. A count and not a time: the iPhone's clock can be set back.
+    private var notes = 0
+    private var lastNote: [UUID: Int] = [:]
+    /// Numbers the controls as they are sent (`beginControl`), and the newest one of which
+    /// each Mac's answer was taken in.
+    private let controls = ControlCounter()
+    private var lastControl: [UUID: Int] = [:]
+
+    private final class ControlCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var last = 0
+        func next() -> Int {
+            lock.withLock {
+                last += 1
+                return last
+            }
+        }
+    }
 
     public init(
         grace: TimeInterval = YapRemoteMacTiming.sessionGrace,
@@ -499,40 +518,56 @@ public actor YapRemoteMacSessionPoller {
         now: Date = Date()
     ) async -> YapRemoteMacPollResult {
         let targets = Self.targets(macs, priority: priority)
+        let notesBefore = notes
         let fetch = fetch
+        let privacyLocked = privacyLocked
         var answers: [UUID: Result<YapRemoteMacStatus, YapComputeFailure>] = [:]
-        await withTaskGroup(of: (UUID, Result<YapRemoteMacStatus, YapComputeFailure>).self) { group in
+        var sawLock = false
+        await withTaskGroup(of: (UUID, Result<YapRemoteMacStatus, YapComputeFailure>, Bool).self) { group in
             for mac in targets {
                 group.addTask {
+                    // Read for each Mac as it is asked and again the moment it answers, not
+                    // once for the round: another Mac can keep the round open until the
+                    // lock is off again.
+                    let lockedWhenAsked = privacyLocked()
                     do {
-                        return (mac.id, .success(try await fetch(mac)))
+                        let status = try await fetch(mac)
+                        let locked = privacyLocked() || lockedWhenAsked
+                        return (mac.id, .success(status.presented(privacyLocked: locked)), locked)
                     } catch {
-                        return (mac.id, .failure(YapMacComputeAPI.failure(for: error)))
+                        let locked = privacyLocked() || lockedWhenAsked
+                        return (mac.id, .failure(YapMacComputeAPI.failure(for: error)), locked)
                     }
                 }
             }
-            for await (id, answer) in group {
+            for await (id, answer, locked) in group {
                 answers[id] = answer
+                sawLock = sawLock || locked
             }
         }
 
         // A Mac that is no longer paired has nothing to keep.
         let paired = Set(macs.map(\.id))
         lastSeen = lastSeen.filter { paired.contains($0.key) }
+        lastNote = lastNote.filter { paired.contains($0.key) }
 
-        // Read once the Macs have answered: a lock that came on while they were asked
-        // counts, for what they just said and for what was kept from before.
+        // Read once more now that all have answered: a lock that is on counts for what every
+        // Mac just said. One that was on at any time in the round counts for what was kept
+        // from before it, also when it is off again by now.
         let locked = privacyLocked()
-        if locked {
-            lastSeen = lastSeen.mapValues { seen in
-                var session = seen.session
-                session.status = session.status.redacted()
-                return (session, seen.at)
-            }
+        if locked || sawLock {
+            forgetWords()
         }
 
         var observations: [YapRemoteMacSessionSelector.Observation] = []
         for mac in targets {
+            // It answered a control while this round was under way. What the round heard, or
+            // did not hear, may be from before that: the control's answer stands, and the
+            // next round asks again.
+            if let note = lastNote[mac.id], note > notesBefore, let last = lastSeen[mac.id] {
+                observations.append(.answered(last.session))
+                continue
+            }
             switch answers[mac.id] {
             case .success(let answered):
                 let status = answered.presented(privacyLocked: locked)
@@ -565,9 +600,52 @@ public actor YapRemoteMacSessionPoller {
         return result
     }
 
+    /// The number of a control that is about to be sent, for `note` once it is answered.
+    /// Taken before the request is made, and without waiting: two controls are numbered in
+    /// the order they were pressed, whichever is answered first.
+    public nonisolated func beginControl() -> Int {
+        controls.next()
+    }
+
+    /// Takes in what a Mac said between two rounds, in its answer to a control. If the next
+    /// round gets no answer, this is what is remembered: the session that was just started,
+    /// or that there is none any more after a stop.
+    ///
+    /// Privacy Lock is read here, whatever it was when the control was sent.
+    ///
+    /// - Parameter generation: the control's number, from `beginControl`.
+    /// - Returns: the session as it was kept. `nil` when that Mac has already answered a
+    ///   control sent after this one: this answer is from before that, and changes nothing.
+    @discardableResult
+    public func note(
+        _ session: YapRemoteMacSession, generation: Int, at now: Date = Date()
+    ) -> YapRemoteMacSession? {
+        // Per Mac: an answer from one says nothing about what another was told.
+        guard generation >= lastControl[session.macID] ?? 0 else { return nil }
+        lastControl[session.macID] = generation
+        var session = session
+        session.status = session.status.presented(privacyLocked: privacyLocked())
+        lastSeen[session.macID] = (session, now)
+        notes += 1
+        lastNote[session.macID] = notes
+        return session
+    }
+
+    /// Privacy Lock came on: what is remembered of each session stays, without its words.
+    /// Not left to the next round, by which time the lock may be off again.
+    public func forgetWords() {
+        lastSeen = lastSeen.mapValues { seen in
+            var session = seen.session
+            session.status = session.status.redacted()
+            return (session, seen.at)
+        }
+    }
+
     /// Forgets what the Macs said: after unpairing, or when the user signs the feature off.
+    /// Not which controls were answered: one still on its way is as old as it was.
     public func reset() {
         lastSeen.removeAll()
+        lastNote.removeAll()
     }
 }
 
