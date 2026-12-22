@@ -1126,7 +1126,8 @@ final class YapBuild5BTests: XCTestCase {
         XCTAssertFalse(locked.trends.last7Days.topSounds.contains { $0.label == "Crying" })
 
         // The recorded meeting keeps its moods and loses its words.
-        let standup = try XCTUnwrap(locked.meetings.first { $0.title == "Standup" })
+        let standup = try XCTUnwrap(locked.meetings.first { $0.id == "iphone-\(meetingId.uuidString.lowercased())" })
+        XCTAssertTrue(YapMeetingTitle.isPlaceholder(standup.title), "it goes by when it was")
         XCTAssertFalse(standup.isLocked)
         XCTAssertEqual(standup.vibeMood, .neutral)
         XCTAssertTrue(standup.highlights.isEmpty)

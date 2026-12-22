@@ -109,6 +109,14 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
 /// iOS takes the camera away for a call, another app or the heat, and now and then it fails.
 /// The session comes back by itself, on the lens and the zoom it had, and a camera that is
 /// getting hot takes fewer frames first (`YapCameraResiliencePolicy`).
+///
+/// The preview layer is the controller's and not the view's, because the layer is part of the
+/// session. Attaching it, detaching it, or only letting go of it while it is attached
+/// reconfigures the session, on the thread that does it, and waits for whatever the session is
+/// in the middle of: starting, or stopping as the viewfinder closes. On the main thread that
+/// froze Yap for as long as it took. So it is attached here, before the session has anything to
+/// do, and detached when the controller is gone and its session has stopped
+/// (`YapCameraSessionShutdown`). Views come and go in between without touching the session.
 final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     enum State: Equatable {
         case starting
@@ -160,7 +168,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     /// The shutter, the lenses and Flip have something to work.
     var isOperable: Bool {
-        (state == .running && interruption == nil && !isRecovering) || isSimulated
+        lifecycle.isWanted && ((state == .running && interruption == nil && !isRecovering) || isSimulated)
     }
 
     /// What the chip says while the camera is away, and coming back without the user.
@@ -176,6 +184,9 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         session.automaticallyConfiguresApplicationAudioSession = false
         return session
     }()
+
+    /// The picture, for the viewfinder to show. Its `session` is nobody else's to set.
+    let previewLayer: AVCaptureVideoPreviewLayer
 
     private let lifecycle = YapCameraLifecycle()
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera", qos: .userInitiated)
@@ -213,6 +224,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     private var frameRate: Double = 0
 
     override init() {
+        previewLayer = AVCaptureVideoPreviewLayer(session: session)
+        previewLayer.videoGravity = .resizeAspectFill
         super.init()
         let center = NotificationCenter.default
         center.addObserver(
@@ -226,6 +239,15 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         center.addObserver(
             self, selector: #selector(sessionFailed(_:)),
             name: AVCaptureSession.runtimeErrorNotification, object: session
+        )
+    }
+
+    /// On whichever thread let go last. Nothing is waited for here.
+    deinit {
+        YapCameraSessionShutdown(session: session, preview: previewLayer).run(
+            on: queue,
+            stop: { $0.stopRunning() },
+            detach: { $0.session = nil }
         )
     }
 
@@ -262,6 +284,9 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     func start() {
         let ticket = lifecycle.start()
         state = .starting
+        // Left over from before the viewfinder was closed.
+        if interruption != nil { interruption = nil }
+        if isRecovering { isRecovering = false }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             configureAndRun(ticket)
@@ -283,19 +308,24 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     /// The viewfinder is gone. Called on the main thread. From this line on no start that
     /// is still under way may turn the camera on, and the shutter does nothing.
+    ///
+    /// Nothing is published: the screen is on its way out and has nothing left to draw.
     func stop() {
         lifecycle.stop()
-        state = .starting
-        interruption = nil
-        isRecovering = false
         heldZoom = nil
-        queue.async { [weak self, session] in
+        // Holds on to the controller, whose last reference SwiftUI may drop before this runs:
+        // the microphone is still to be let go of.
+        queue.async { [self] in
             // Also when it is not running: paused by a call, iOS would start it again
             // afterwards unless it has been told to stop. A clip that is still recording ends
             // here, and is handed over.
             session.stopRunning()
             // The microphone, if a clip had it, is let go of with the viewfinder.
-            self?.clips.releaseMicrophone(from: session)
+            clips.releaseMicrophone(from: session)
+            zoomObservation?.invalidate()
+            zoomObservation = nil
+            pressureObservation?.invalidate()
+            pressureObservation = nil
         }
     }
 
@@ -326,6 +356,10 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
                 }
                 self.isConfigured = true
                 self.needsRebuild = false
+            } else if self.zoomObservation == nil, let device = self.input?.device {
+                // Opened again: `stop()` had stopped listening to the camera.
+                self.observeZoom(of: device)
+                self.observePressure(of: device)
             }
             guard self.lifecycle.isCurrent(ticket) else { return }
             if !self.session.isRunning {
@@ -1136,13 +1170,11 @@ extension YapCameraController: AVCaptureSessionControlsDelegate {
 // MARK: - Preview
 
 /// The viewfinder. It also carries the interaction that makes the hardware buttons a shutter.
+///
+/// It shows the controller's preview layer and leaves the layer's session alone, also as it is
+/// taken down: see `YapCameraController`.
 private final class YapCameraPreviewUIView: UIView {
-    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        // Always this class: `layerClass` above names it.
-        layer as! AVCaptureVideoPreviewLayer
-    }
+    private let previewLayer: AVCaptureVideoPreviewLayer
 
     var onShutter: (() -> Void)?
     /// The camera's zoom as a pinch begins, and where a pinch wants it.
@@ -1152,10 +1184,11 @@ private final class YapCameraPreviewUIView: UIView {
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var captureInteraction: UIInteraction?
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    init(previewLayer: AVCaptureVideoPreviewLayer) {
+        self.previewLayer = previewLayer
+        super.init(frame: .zero)
         backgroundColor = .black
-        previewLayer.videoGravity = .resizeAspectFill
+        layer.addSublayer(previewLayer)
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
     }
 
@@ -1206,14 +1239,14 @@ private final class YapCameraPreviewUIView: UIView {
     }
 
     /// The viewfinder is being taken down: the hardware buttons stop being a shutter here
-    /// and now, and the view lets go of the session.
+    /// and now. The session is stopping on its own queue meanwhile, and nothing here may wait
+    /// for it.
     func tearDown() {
         removeCaptureInteraction()
         onShutter = nil
         onPinchZoom = nil
         currentZoom = { 1 }
         rotation = nil
-        previewLayer.session = nil
     }
 
     func setDevice(_ device: AVCaptureDevice?) {
@@ -1233,7 +1266,22 @@ private final class YapCameraPreviewUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layOutPreview()
         applyPreviewRotation()
+    }
+
+    /// The picture fills the view: at once, or along with the rotation that is resizing it.
+    private func layOutPreview() {
+        guard previewLayer.superlayer === layer, previewLayer.frame != bounds else { return }
+        CATransaction.begin()
+        let duration = UIView.inheritedAnimationDuration
+        if duration > 0 {
+            CATransaction.setAnimationDuration(duration)
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        previewLayer.frame = bounds
+        CATransaction.commit()
     }
 
     private func applyPreviewRotation() {
@@ -1250,8 +1298,7 @@ private struct YapCameraPreview: UIViewRepresentable {
     let onShutter: () -> Void
 
     func makeUIView(context: Context) -> YapCameraPreviewUIView {
-        let view = YapCameraPreviewUIView()
-        view.previewLayer.session = camera.session
+        let view = YapCameraPreviewUIView(previewLayer: camera.previewLayer)
         view.onShutter = onShutter
         view.currentZoom = { [weak camera] in camera?.currentRawZoom ?? 1 }
         view.onPinchZoom = { [weak camera] zoom in camera?.setPinchZoom(rawFactor: zoom) }
@@ -1375,6 +1422,8 @@ struct YapCameraCaptureView: View {
         .onAppear {
             // A clip only ever takes the microphone when nothing else in Yap has it.
             camera.clips.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
+            camera.clips.activateAudioSession = { [speech = model.speechService] in try speech.activateClipAudioSession($0, switchOn: $1) }
+            camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
             meter.watch()
             camera.start()
         }

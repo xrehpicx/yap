@@ -10,6 +10,7 @@ import Foundation
 //   GET  /v1/compute/capabilities  `Authorization: Bearer <token>` → YapMacComputeCapabilities
 //   POST /v1/compute/transcribe    YapComputeTranscribeRequest → YapComputeTranscribeResponse
 //   POST /v1/compute/polish        YapComputePolishRequest → YapComputePolishResponse
+//   POST /v1/compute/meeting-title YapComputeMeetingTitleRequest → YapComputeMeetingTitleResponse
 //
 // `403` with `code: "disabled"`, and `503` with `code: "busy"` or `code: "unavailable"`, are
 // not errors to show: the next Mac is asked, and after the last one this iPhone does the
@@ -1188,6 +1189,32 @@ public struct YapComputePolishResponse: Codable, Equatable, Sendable {
         } else {
             ms = nil
         }
+    }
+}
+
+/// Body of `POST /v1/compute/meeting-title`.
+public struct YapComputeMeetingTitleRequest: Codable, Equatable, Sendable {
+    /// `Speaker: text` lines (`YapMeetingTitle.excerpt`).
+    public var transcript: String
+
+    public init(transcript: String) {
+        self.transcript = transcript
+    }
+}
+
+/// `200 OK` body of `POST /v1/compute/meeting-title`.
+public struct YapComputeMeetingTitleResponse: Codable, Equatable, Sendable {
+    /// `nil` when the Mac's language model had no title worth using.
+    public var title: String?
+    public var macName: String?
+    public var llmModel: String?
+    public var ms: Int?
+
+    public init(title: String?, macName: String? = nil, llmModel: String? = nil, ms: Int? = nil) {
+        self.title = title
+        self.macName = macName
+        self.llmModel = llmModel
+        self.ms = ms
     }
 }
 

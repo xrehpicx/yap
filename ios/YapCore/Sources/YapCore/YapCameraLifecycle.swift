@@ -48,6 +48,13 @@ public final class YapCameraLifecycle: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The viewfinder is on screen, whichever start it is on.
+    public var isWanted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return wantsCamera
+    }
+
     /// Whether the start `ticket` was handed out for is still the one that counts.
     public func isCurrent(_ ticket: Int) -> Bool {
         lock.lock()

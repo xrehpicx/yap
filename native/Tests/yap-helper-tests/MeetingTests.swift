@@ -332,9 +332,9 @@ final class MeetingTests: XCTestCase {
 
         let created = try MeetingStore.createSession(
             title: "Active Standup", captureMode: .dualChannel, languageMode: .auto, root: root)
-        let lockFD = MeetingStore.acquireSessionLock(in: created.directory)
-        XCTAssertGreaterThanOrEqual(lockFD, 0)
-        defer { MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory) }
+        let lock = MeetingStore.acquireSessionLock(in: created.directory)
+        XCTAssertNotNil(lock)
+        defer { lock?.release() }
 
         // While locked (or passed as activeSessionId), session is labeled `.recording` — never `.interrupted`.
         let listed = MeetingStore.listSessions(root: root, activeSessionId: created.id)
@@ -350,7 +350,7 @@ final class MeetingTests: XCTestCase {
 
         // After releasing lock and writing sessionEnd without transcript (simulating shutdown mid-finalize),
         // session must be `.interrupted` (not stuck as `.finalizing` forever) and recoverable.
-        MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory)
+        lock?.release()
         try MeetingStore.appendManifestEvent(.sessionEnd(endedAt: "2026-01-01T00:10:00Z", durationSeconds: 600), in: created.directory)
         let afterShutdown = MeetingStore.listSessions(root: root)
         XCTAssertEqual(afterShutdown.first?.status, .interrupted)
@@ -1038,6 +1038,76 @@ final class MeetingTests: XCTestCase {
                 in: created.directory, micSamples: combinedMic, sysSamples: combinedSys, forceRegenerate: true))
         let updatedSize = ((try? FileManager.default.attributesOfItem(atPath: updatedAudio.path)[.size]) as? NSNumber)?.intValue ?? 0
         XCTAssertGreaterThan(updatedSize, firstSize)
+    }
+
+    func testMeetingTitleLosesQuotesAndMarkdownWhereverTheyAre() {
+        // The same list as in the iPhone's `testAModelsAnswerIsCleaned`.
+        for (raw, title) in [
+            (#"Roadmap "Q4" Review"#, "Roadmap Q4 Review"),
+            ("Q4 **Roadmap** Review", "Q4 Roadmap Review"),
+            ("Roadmap “Q4” Review", "Roadmap Q4 Review"),
+            ("Roadmap 'Q4' Review", "Roadmap Q4 Review"),
+            ("Roadmap ‘Q4 Plan’ Review", "Roadmap Q4 Plan Review"),
+            ("Fix `parseTitle` Crash", "Fix parseTitle Crash"),
+            ("Q4 __Roadmap__ *Budget* ~~Old~~ _Review_", "Q4 Roadmap Budget Old Review"),
+            ("***Q4*** Roadmap ** Review", "Q4 Roadmap Review"),
+            ("Q4 [Roadmap](https://example.com/a_(b)?q=1) Review", "Q4 Roadmap Review"),
+            ("[**Roadmap** Review](https://example.com)", "Roadmap Review"),
+            ("Roadmap Review [Notes](https://exam", "Roadmap Review Notes"),
+            ("**Title:** ## \"Q4\" Roadmap ##", "Q4 Roadmap"),
+            ("O'Brien's Budget Review", "O'Brien's Budget Review"),
+            ("Don’t Ship O’Brien’s Build", "Don’t Ship O’Brien’s Build"),
+            ("'Don't Ship' Decision", "Don't Ship Decision"),
+            ("Users' Feedback Review", "Users' Feedback Review"),
+            ("Rock 'n' Roll Playlist", "Rock 'n' Roll Playlist"),
+            ("Rename user_id Column", "Rename user_id Column"),
+            ("Fix C# Issue #42", "Fix C# Issue #42"),
+            ("Budget [Draft] Review (Q4)", "Budget [Draft] Review (Q4)"),
+            ("Q4 [outer [inner [deep]]](https://x) Review", "Q4 outer [inner [deep]] Review"),
+            ("Q4 [a [b](https://x/(1)) c](https://y/((2))) Review", "Q4 a b c Review"),
+            ("Q4 ![Roadmap [v2]](https://x [y) Review", "Q4 Roadmap [v2] Review"),
+            ("Q4 Roadmap \\", "Q4 Roadmap"),
+            (#"\"Q4\" \*Roadmap\* \[Review\](https://x)"#, "Q4 Roadmap Review"),
+            (#"Fix AC\DC \ Playback"#, "Fix AC DC Playback"),
+            ("\u{1B}Q4\u{200B} Road\u{200D}map\u{FEFF} \u{202E}Review\u{2066}\u{07}", "Q4 Road map Review"),
+            ("> – Release Planning_", "Release Planning"),
+        ] {
+            XCTAssertEqual(MeetingTitleGenerator.sanitizeTitle(raw), title, raw)
+            XCTAssertEqual(MeetingTitleGenerator.sanitizeTitle(title), title, "cleaning it again changes nothing")
+        }
+        // Any depth, and in no time: a pattern would go over these again and again.
+        let depth = 20_000
+        let deep = String(repeating: "[", count: depth) + "Roadmap" + String(repeating: "](x)", count: depth)
+        XCTAssertEqual(MeetingTitleGenerator.sanitizeTitle("Q4 " + deep + " Review"), "Q4 Roadmap Review")
+        let started = Date()
+        for hostile in ["[", "[a](", "[](", "](", "\\", "![", "[a](b", "(", "[a]"] {
+            _ = MeetingTitleGenerator.sanitizeTitle("Q4 " + String(repeating: hostile, count: depth) + " Review")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 20)
+        for value in [0x1B, 0x07, 0x7F, 0x9B, 0xAD, 0x200B, 0x200C, 0x200D, 0x200E, 0x202A, 0x202E, 0x2060, 0x2066, 0x2069, 0xFEFF] {
+            let hidden = String(Unicode.Scalar(UInt32(value))!)
+            XCTAssertEqual(MeetingTitleGenerator.sanitizeTitle("\(hidden)Q4\(hidden) Roadmap\(hidden)"), "Q4 Roadmap", String(value, radix: 16))
+        }
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Meeting **Summary**"))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Meeting\u{200B}\u{1B}"))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("[](https://example.com) \"\""))
+    }
+
+    /// Yap for iPhone and Yap for Mac clean a title by the same code, which neither can import
+    /// from the other.
+    func testAMeetingTitleIsCleanedByTheSameRulesOnIPhoneAndMac() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let rules = try [
+            "ios/YapCore/Sources/YapCore/YapMeetingTitle.swift", "native/Sources/yap-helper/Meeting/MeetingTitleGenerator.swift",
+        ].map { path -> Substring in
+            let source = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            let start = try XCTUnwrap(source.range(of: "// MARK: - Characters and Markdown (the same"), path)
+            let end = try XCTUnwrap(source.range(of: "// MARK: End of what is the same"), path)
+            return source[start.lowerBound..<end.lowerBound]
+        }
+        XCTAssertTrue(rules[0].contains("func withoutLinks") && rules[0].contains("func oneLine"))
+        XCTAssertTrue(rules[0] == rules[1], "change both, or neither")
     }
 
     func testMeetingTitleGeneratorDefaultCheckSanitizerAndExcerpt() throws {

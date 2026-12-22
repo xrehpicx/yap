@@ -90,8 +90,10 @@ public extension YapSharedStore {
         var sessions = loadMeetings()
         if let uuid = YapMeetingLibrary.sessionID(fromLocalID: id),
            let index = sessions.firstIndex(where: { $0.id == uuid }) {
-            guard !name.isEmpty, sessions[index].title != name else { return annotations }
-            sessions[index].title = name
+            // The same words count too: somebody chose them, and a title that is being worked
+            // out for this meeting must not replace them.
+            guard !name.isEmpty else { return annotations }
+            sessions[index].rename(to: name)
             saveMeetings(sessions)
             return annotations
         }
@@ -179,6 +181,16 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
     /// The cover it shows. Worked out by whoever keeps the library: it depends on the
     /// photos on this iPhone and on which covers have been made.
     public var cover = YapMeetingCover()
+
+    /// Whether `typed`, submitted where this meeting's title is changed, is to be saved.
+    ///
+    /// The title it already has counts: somebody wants to keep it. Not for a meeting from the
+    /// Mac, which keeps its own title there, and not for a title Yap made. That one is not
+    /// replaced anyway, and with Privacy Lock on, what is shown for it is only the time.
+    public func takesTitle(_ typed: String) -> Bool {
+        guard typed.trimmingCharacters(in: .whitespacesAndNewlines) == title else { return true }
+        return session.map { $0.titleOrigin != .generated } ?? false
+    }
 
     /// Where the cover composed on this iPhone is, once it has been made.
     public var localCoverURL: URL? {
@@ -299,7 +311,7 @@ public enum YapMeetingLibrary {
     ///   - vibes: the meetings of the Vibes snapshot, the Mac's and this iPhone's own.
     ///   - recordingMeeting: the meeting being recorded now.
     ///   - privacyLockEnabled: nothing that was said is put into an entry: no transcript,
-    ///     no brief, no notes.
+    ///     no brief, no notes, and no title but one somebody typed on this iPhone.
     public static func entries(
         sessions: [YapMeetingSession],
         vibes: [YapVibesMeeting],
@@ -325,7 +337,7 @@ public enum YapMeetingLibrary {
 
         var entries: [YapMeetingLibraryEntry] = []
         var used = Set<String>()
-        for session in sessions {
+        for session in sessions.hidingGeneratedTitles(privacyLockEnabled) {
             let id = localID(session.id)
             guard used.insert(id).inserted else { continue }
             let isRecording = session.id == recordingMeeting
@@ -354,9 +366,10 @@ public enum YapMeetingLibrary {
             let isLocal = meeting.id.hasPrefix(localPrefix)
             let ownTurns = sessionID(fromLocalID: meeting.id).flatMap { bySession[$0] } ?? byFirstTurn[meeting.id] ?? []
             let given = annotations.titles[meeting.id]
+            let shown = privacyLockEnabled ? meeting.neutralTitle : meeting.title
             entries.append(entry(
                 id: meeting.id,
-                title: meeting.isLocked ? meeting.title : (given ?? meeting.title),
+                title: meeting.isLocked ? shown : (given ?? shown),
                 startedAt: meeting.createdDate ?? Date(timeIntervalSince1970: 0),
                 duration: meeting.durationSeconds,
                 source: isLocal ? .iphone : .mac,

@@ -78,8 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// (turns, and photos' captions and text) is removed. The Ambient controller has its own
     /// copy of the settings and is not told of this switch at once.
     private func tellAgentContextOfAmbientVault() {
-        AmbientAgentContextBridge.setAmbientVaultOn(
-            config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable)
+        AmbientAgentContextBridge.setAmbientVaultOn(config.ambientEncryptWithSecureEnclave)
     }
     private var state = DaemonState()
     private let recorder = Recorder()
@@ -2310,6 +2309,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return PhoneSyncPolishOutput(text: job.text) }
                 let localPolish = await MainActor.run { self.config.localPolish }
                 return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            },
+            meetingTitle: { [weak self] job in
+                guard let self else { throw PhoneSyncComputeFailure.unavailable }
+                // As for this Mac's own meetings, a title does not need Local AI Polish to be on.
+                // Without it the LLM is let go of again once the title is made.
+                let keepWarm = await MainActor.run { self.config.localPolish || self.speaker.isSpeaking }
+                return try await PhoneSyncComputePipeline.meetingTitle(job, keepServerWarm: keepWarm)
             },
             prewarmPolish: { [weak self] in
                 // A dictation begun here since the iPhone's first piece has this Mac to itself.
@@ -5244,7 +5250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.ambientController.applyGeneratedTitle(
                 sessionId: doc.id, title: title, source: source, wordCount: words
             ) { updated in
-                if let updated { Log.info("ambient: \(source.rawValue) title set for \(updated.id)") }
+                if updated != nil { Log.info("ambient: applied \(source.rawValue) title to \(doc.id)") }
                 finish(updated)
             }
         }
@@ -6086,7 +6092,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
             if let updated = try? MeetingStore.renameTitle(id: doc.id, title: title) {
-                Log.info("meeting: auto-titled \(updated.id)")
+                Log.info("meeting: applied a generated title to \(doc.id)")
                 self.store?.reloadMeetings()
                 if self.store?.selectedMeetingId == updated.id {
                     self.store?.selectMeeting(id: updated.id)

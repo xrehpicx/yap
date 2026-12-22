@@ -36,6 +36,8 @@ struct LiveMeetingView: View {
     @State private var tab: Tab = .transcript
     @State private var titleDraft = ""
     @FocusState private var titleFocused: Bool
+    /// Something was typed in the title since it was tapped, or Return was pressed.
+    @State private var titleTyped = false
     @State private var notesDraft = YapLiveMeetingNotesDraft()
     @FocusState private var notesFocused: Bool
     @State private var saveNotesTask: Task<Void, Never>?
@@ -179,6 +181,10 @@ struct LiveMeetingView: View {
         }
         .onChange(of: titleFocused) { _, focused in
             if !focused { commitTitle(meeting) }
+            titleTyped = false
+        }
+        .onChange(of: titleDraft) { _, _ in
+            if titleFocused { titleTyped = true }
         }
         .onChange(of: meeting.title) { _, title in
             if !titleFocused { titleDraft = title }
@@ -293,7 +299,10 @@ struct LiveMeetingView: View {
                 .foregroundStyle(deck.ink)
                 .submitLabel(.done)
                 .focused($titleFocused)
-                .onSubmit { titleFocused = false }
+                .onSubmit {
+                    titleTyped = true
+                    titleFocused = false
+                }
                 .accessibilityLabel("Meeting title")
                 .accessibilityIdentifier("meeting_title_button")
             // Only when it leaves this iPhone.
@@ -315,7 +324,8 @@ struct LiveMeetingView: View {
         let name = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty {
             titleDraft = meeting.title
-        } else {
+        } else if titleTyped || name != meeting.title {
+            // Only tapped and left, it stays Yap's to replace. Typed again, it is theirs.
             model.renameActiveMeeting(name)
         }
     }

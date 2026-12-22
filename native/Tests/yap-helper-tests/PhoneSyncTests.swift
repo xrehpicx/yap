@@ -97,6 +97,8 @@ final class PhoneSyncTests: XCTestCase {
             var dictatingChecks = 0
             var transcribeJobs: [PhoneSyncTranscribeJob] = []
             var polishJobs: [PhoneSyncPolishJob] = []
+            var titleJobs: [PhoneSyncMeetingTitleJob] = []
+            var title: String?
             var output = PhoneSyncTranscribeOutput(
                 rawText: "um ship it on thursday", formattedText: "Ship it on Thursday.", asrModel: "Parakeet v3",
                 llmModel: "Gemma 4 E2B (MLX)", polishApplied: true, asrMs: 185, neuralMs: 19, polishMs: 190)
@@ -184,6 +186,11 @@ final class PhoneSyncTests: XCTestCase {
                             text: state.polished ?? job.text, polished: state.polished != nil,
                             llmModel: state.status.llmModel)
                     }
+                },
+                meetingTitle: { job in
+                    self.with { $0.titleJobs.append(job) }
+                    try await self.work()
+                    return self.with { PhoneSyncMeetingTitleOutput(title: $0.title, llmModel: $0.status.llmModel) }
                 },
                 busyWait: busyWait,
                 temporaryDirectory: temporaryDirectory)
@@ -5136,6 +5143,106 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertTrue(rig.engine.computeJobs.isIdle)
     }
 
+    private func meetingTitle(_ rig: Rig, token: String?, _ body: [String: Any]) async throws -> PhoneSyncHTTPResponse {
+        await rig.engine.respond(
+            to: try request("POST", PhoneSyncComputeRoute.meetingTitle, token: token, json: body), connection: connection)
+    }
+
+    func testAMeetingTitleIsMadeForAPairedIPhoneAlone() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(PhoneSyncComputeRoute.meetingTitle, "/v1/compute/meeting-title")
+        XCTAssertTrue(PhoneSyncComputeRoute.isWork(PhoneSyncComputeRoute.meetingTitle))
+        let transcript = "Speaker 1: Let's fix the crash in the bleed gate.\nSpeaker 2: And cut a release today."
+
+        rig.compute.with { $0.title = "Bleed Gate Crash Fix" }
+        let response = try await meetingTitle(rig, token: token, ["transcript": transcript])
+        XCTAssertEqual(response.status, 200, String(decoding: response.body, as: UTF8.self))
+        let json = try object(response)
+        XCTAssertEqual(Set(json.keys), ["title", "macName", "llmModel", "ms"])
+        XCTAssertEqual(json["title"] as? String, "Bleed Gate Crash Fix")
+        XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertEqual(rig.compute.with { $0.titleJobs }, [PhoneSyncMeetingTitleJob(transcript: transcript)])
+
+        // No title, or one this Mac would not give a meeting of its own.
+        for bad in [nil, "Meeting Summary", "Sure, here is a title for your meeting.", "Meeting — Dec 7, 7:01 AM"] {
+            rig.compute.with { $0.title = bad }
+            let none = try object(try await meetingTitle(rig, token: token, ["transcript": transcript]))
+            XCTAssertTrue(none["title"] is NSNull, bad ?? "nil")
+        }
+        rig.compute.with { $0.title = "Bleed Gate Crash Fix" }
+
+        let limit = PhoneSyncProtocol.maxMeetingTitleTextBytes
+        XCTAssertEqual(limit, 32 * 1024)
+        let full = try await meetingTitle(rig, token: token, ["transcript": String(repeating: "a", count: limit)])
+        XCTAssertEqual(full.status, 200)
+        let handled = rig.compute.with { $0.titleJobs.count }
+        for (name, body, status, code) in [
+            ("one byte over", ["transcript": String(repeating: "a", count: limit + 1)] as [String: Any], 400, "text_too_long"),
+            ("more bytes than characters", ["transcript": String(repeating: "é", count: limit / 2 + 1)], 400, "text_too_long"),
+            ("far too much", ["transcript": String(repeating: "a", count: PhoneSyncProtocol.maxMeetingTitleBodyBytes)], 413, "too_large"),
+            ("only spaces", ["transcript": " \n "], 400, "empty_text"),
+            ("no transcript", ["text": "hello"], 400, "invalid_request"),
+        ] {
+            let refused = try await meetingTitle(rig, token: token, body)
+            XCTAssertEqual(refused.status, status, name)
+            XCTAssertEqual(try refusal(refused)["code"], code, name)
+        }
+
+        let anonymous = try await meetingTitle(rig, token: nil, ["transcript": transcript])
+        XCTAssertEqual(anonymous.status, 401)
+        let forged = try await meetingTitle(rig, token: PhoneSyncCrypto.makeToken(), ["transcript": transcript])
+        XCTAssertEqual(forged.status, 401)
+        var fromBrowser = try request("POST", PhoneSyncComputeRoute.meetingTitle, token: token, json: ["transcript": transcript])
+        fromBrowser.headers["origin"] = "https://evil.example"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+        let wrongMethod = await rig.engine.respond(
+            to: try request("GET", PhoneSyncComputeRoute.meetingTitle, token: token), connection: connection)
+        XCTAssertEqual(wrongMethod.status, 405)
+
+        rig.app.config.phoneSyncComputeEnabled = false
+        let disabled = try await meetingTitle(rig, token: token, ["transcript": transcript])
+        XCTAssertEqual(disabled.status, 403)
+        XCTAssertEqual(try refusal(disabled)["code"], "disabled")
+        rig.app.config.phoneSyncComputeEnabled = true
+
+        rig.compute.with { $0.dictating = true }
+        let busy = try await meetingTitle(rig, token: token, ["transcript": transcript])
+        XCTAssertEqual(busy.status, 503)
+        XCTAssertEqual(try refusal(busy)["code"], "busy")
+        rig.compute.with { $0.dictating = false }
+        XCTAssertEqual(rig.compute.with { $0.titleJobs.count }, handled, "none of that reached the LLM")
+
+        rig.compute.with { $0.error = PhoneSyncComputeFailure.unavailable }
+        let noModel = try await meetingTitle(rig, token: token, ["transcript": transcript])
+        XCTAssertEqual(noModel.status, 503)
+        XCTAssertEqual(try refusal(noModel)["code"], "unavailable")
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+
+        // The parser turns a body that is too large away before it reads any of it.
+        let head = PhoneSyncHTTPRequest(
+            method: "POST", path: PhoneSyncComputeRoute.meetingTitle, headers: ["authorization": "Bearer \(token)"])
+        XCTAssertEqual(rig.engine.bodyLimit(for: head), PhoneSyncProtocol.maxMeetingTitleBodyBytes)
+        // The log is told how much there was, and whether it was named.
+        XCTAssertEqual(
+            PhoneSyncComputePipeline.meetingTitleLogLine(words: 14, ms: 210, titled: true),
+            "phone sync: compute meeting title 14 words in 210ms (titled)")
+    }
+
+    func testAnIPhonesTranscriptMakesTheSameExcerptAsThisMacsOwn() throws {
+        XCTAssertEqual(
+            MeetingTitleGenerator.buildContextExcerpt(transcript: "You:  Fix the\tcrash\r\n\n Sarah: Today "),
+            "Transcript:\nYou: Fix the crash\nSarah: Today")
+        XCTAssertNil(MeetingTitleGenerator.buildContextExcerpt(transcript: "You: Hi there"))
+        XCTAssertNil(MeetingTitleGenerator.buildContextExcerpt(transcript: " \n "))
+        let long = (0..<2_000).map { "You: line \($0) of the meeting" }.joined(separator: "\n")
+        let excerpt = try XCTUnwrap(MeetingTitleGenerator.buildContextExcerpt(transcript: long))
+        XCTAssertLessThan(excerpt.count, 3_400)
+        XCTAssertTrue(excerpt.hasPrefix("Transcript:\nYou: line 0 of"))
+        XCTAssertTrue(excerpt.hasSuffix("line 1999 of the meeting"))
+    }
+
     func testOnlyAPairedIPhoneSendingAudioGetsTheLargerBodyLimit() async throws {
         let rig = makeRig()
         let token = try await pair(rig)
@@ -5562,6 +5669,9 @@ final class PhoneSyncTests: XCTestCase {
             "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncComputeRoute.capabilities, transcribe,
             PhoneSyncComputeRoute.polish, PhoneSyncArtwork.pathPrefix + String(repeating: "a", count: 32),
         ]
+        XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(PhoneSyncComputeRoute.meetingTitle))
+        XCTAssertEqual(announce(PhoneSyncComputeRoute.meetingTitle, token: nil, length: large), unauthorized)
+        XCTAssertEqual(announce(PhoneSyncComputeRoute.meetingTitle, token: token, origin: evil, length: large), forbidden)
         for path in paired {
             XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(path), path)
             for length in [small + 1, large + 1, 999_999_999] {
