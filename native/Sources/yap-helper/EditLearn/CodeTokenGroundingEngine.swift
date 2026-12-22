@@ -73,7 +73,7 @@ struct CodeTokenIndex: Sendable {
         guard (2...Self.maximumTokenBytes).contains(bytes.count),
               bytes.allSatisfy({ CodeTokenBytes.isWordy($0) || "._-/+#$".utf8.contains($0) }),
               bytes.contains(where: CodeTokenBytes.isLetter),
-              YapSensitiveText.scan(token.text).isDisjoint(with: .secrets) else { return }
+              YapSensitiveText.scan(token.text).isDisjoint(with: .blocking) else { return }
         let words = Self.split(token.text)
         guard (1...Self.maximumWords).contains(words.count) else { return }
         let key = words.joined()
@@ -140,8 +140,9 @@ enum CodeTokenBytes {
 /// Puts names of the workspace into a transcript.
 ///
 /// Most names are made of ordinary words, and "my phone number" must not become `phoneNumber`.
-/// So a name of ordinary words is only put in when it is long and no verb begins it, or when
-/// a word next to it says that it is code ("the start date variable"). In doubt the text stays.
+/// So a name of ordinary words is only put in when a word next to it says that it is code ("the
+/// start date variable"). One with a word in it that only programmers or this project use
+/// ("phone sync server") needs none. In doubt the text stays.
 ///
 /// The time grows with the length of the text: at each word a fixed number of spans is looked up.
 struct CodeTokenGroundingEngine {
@@ -155,13 +156,13 @@ struct CodeTokenGroundingEngine {
     }
 
     /// The transcript with the names put in. Unchanged while anything is locked, when it is too
-    /// long, and when there is a password or code in it.
+    /// long, and when there is a password or code or something hidden in it.
     func ground(_ transcript: String, gate: YapEditLearnGate) -> String {
         guard gate.isOpen, !index.entries.isEmpty, !YapSensitiveText.isTooLong(transcript) else { return transcript }
         var pass = Pass(bytes: Array(transcript.utf8), index: index, isCommonWord: isCommonWord)
         guard let changed = pass.run(),
               // Last, because most dictations have no name in them.
-              YapSensitiveText.scan(transcript).isDisjoint(with: .secrets) else { return transcript }
+              YapSensitiveText.scan(transcript).isDisjoint(with: .blocking) else { return transcript }
         return changed
     }
 }
@@ -305,7 +306,9 @@ private struct Pass {
     // MARK: Names
 
     private mutating func replacement(at start: Int) -> Replacement? {
-        guard !words[start].isLiteral, start == 0 || !Self.quoting.contains(words[start - 1].text) else { return nil }
+        guard !words[start].isLiteral, start == 0 || !Self.quoting.contains(words[start - 1].text), !mayBeKey(start) else {
+            return nil
+        }
         // Every span that starts here, by its letters.
         var keys: [String] = [], key = ""
         for position in start..<min(words.count, start + index.longestSpan) {
@@ -376,41 +379,96 @@ private struct Pass {
         return asked.count == 1 ? asked[0] : nil
     }
 
+    /// "Token supabase", "my api key is supabase"
+    private func mayBeKey(_ start: Int) -> Bool {
+        func word(_ index: Int) -> String {
+            index < 0 ? "" : YapPlainText.folded(String(decoding: bytes[words[index].range], as: UTF8.self))
+        }
+        var index = start - 1
+        while index >= 0, start - index < 4, ["is", "was", "equals"].contains(word(index)) { index -= 1 }
+        return YapSensitiveText.isKeyLead(word(index))
+            || word(index) == "key" && ["api", "access", "secret", "private"].contains(word(index - 1))
+    }
+
     /// Whether the name was said, and not just the words it is made of.
     private mutating func isMeant(_ match: CodeTokenIndex.Match, _ span: Range<Int>, likeness: Double) -> Bool {
         // Nobody says "dot swift" otherwise.
         if match.isVerbal { return true }
         let entry = index.entries[match.entry], said = words[span].map(\.text)
-        if hasCue(entry.token, span) { return true }
-        let isOrdinary = said.allSatisfy { isCommon($0) }
+        // Without a list of English, no word can be told to be out of the ordinary.
+        let isUnusual = isCommon("the") && said.contains { !Self.technical.contains($0) && !isCommon($0) }
+        if hasCue(entry, span, isUnusual: isUnusual, likeness: likeness) { return true }
         if said.count == 1 {
             // One word is only given its capitals back, or put right when it is hardly wrong.
-            return !isOrdinary && (likeness == 1 || likeness >= 0.85 && said[0].utf8.count >= 6)
+            return isUnusual && (likeness == 1 || likeness >= 0.85 && said[0].utf8.count >= 6)
         }
         guard !said.contains(where: Vocabulary.isFunctionWord) else { return false }
-        if !isOrdinary { return true }
-        // "In use effect" is no English, and "we use effect" is.
+        // "In use effect" is no English, and "we use effect" and "the use policy" are.
         if said[0] == "use" {
-            guard said.count == 2, !["case", "cases", "by"].contains(said[1]) else { return false }
-            if span.count == words.count { return true }
-            return span.lowerBound > 0 && words[span.lowerBound - 1].joinsNext
-                && Self.beforeUse.contains(words[span.lowerBound - 1].text)
+            guard entry.words.count == 2, said.count == 2, Self.hooks.contains(entry.words[1]) else { return false }
+            return span.count == words.count || before(span).map(Self.beforeUse.contains) == true
         }
-        guard entry.words.count >= 3, said.count >= 3, !Self.verbs.contains(said[0]) else { return false }
+        guard !Self.verbs.contains(said[0]) else { return false }
+        if isUnusual { return true }
+        guard entry.words.count >= 3, said.count >= 3, entry.words.contains(where: Self.technical.contains) else { return false }
         // What was only heard as something like it has to share most of its words.
         return likeness == 1 || 2 * Set(said).intersection(entry.words).count > said.count
     }
 
-    /// Whether a word right beside it says that it is code.
-    private func hasCue(_ token: CodeToken, _ span: Range<Int>) -> Bool {
-        func isCue(_ word: String, _ cues: Set<String>) -> Bool {
-            cues.contains(word) || word == "file" && token.kind == .file || word == "branch" && token.kind == .branch
-        }
-        if span.lowerBound > 0, words[span.lowerBound - 1].joinsNext,
-           isCue(words[span.lowerBound - 1].text, Self.cuesBefore) { return true }
-        return span.upperBound < words.count && words[span.upperBound - 1].joinsNext
-            && isCue(words[span.upperBound].text, Self.cuesAfter)
+    // MARK: Words beside a name
+
+    /// The word a space before, or `nil`.
+    private func before(_ span: Range<Int>) -> String? {
+        span.lowerBound > 0 && words[span.lowerBound - 1].joinsNext ? words[span.lowerBound - 1].text : nil
     }
+
+    private func after(_ span: Range<Int>) -> String? {
+        span.upperBound < words.count && words[span.upperBound - 1].joinsNext ? words[span.upperBound].text : nil
+    }
+
+    /// Whether the words beside it say that it is code.
+    private func hasCue(_ entry: CodeTokenIndex.Entry, _ span: Range<Int>, isUnusual: Bool, likeness: Double) -> Bool {
+        let token = entry.token, before = before(span) ?? "", after = after(span) ?? ""
+        if token.kind == .file, before == "file" || after == "file" { return true }
+        if token.kind == .branch, before == "branch" || after == "branch" { return true }
+        if Self.declaring.contains(before) || Self.declaring.contains(after) { return true }
+        if isUnusual || entry.words.contains(where: Self.technical.contains) || entry.words.contains("use") {
+            return Self.cuesBefore.contains(before) || Self.cuesAfter.contains(after)
+        }
+
+        // From here on it is all ordinary English: "a world class health care system".
+        let isType = token.text.utf8.first.map { (0x41...0x5A).contains($0) } == true
+            && token.text.utf8.contains { (0x61...0x7A).contains($0) }
+        if after == "dot", span.upperBound + 1 < words.count, words[span.upperBound].joinsNext,
+           CodeWorkspaceScanner.endings.contains(words[span.upperBound + 1].text) { return true }
+        // A few words back, in the same sentence.
+        var isRefactored = false, isHandled = false, position = span.lowerBound - 1
+        while position >= 0, span.lowerBound - position <= 3, words[position].joinsNext {
+            if Self.codeVerbs.contains(words[position].text) { isRefactored = true }
+            if Self.handling.contains(words[position].text) { isHandled = true }
+            position -= 1
+        }
+        if isType {
+            // "I took a health care class"
+            let isPlain = span.count > 2 && ["", "the", "in", "inside", "from"].contains(before)
+            if after == "class", isPlain || isRefactored || isHandled { return true }
+            if Self.typeCues.contains(after), isRefactored || isHandled { return true }
+        } else if Self.valueCues.contains(after) {
+            // "How does the health care system function"
+            if !["function", "method", "property"].contains(after) || isRefactored || isHandled { return true }
+        }
+        guard span.count > 1, likeness == 1, endsClause(span) else { return false }
+        if isRefactored || before == "import" { return true }
+        guard span.lowerBound > 1, words[span.lowerBound - 2].joinsNext else { return before == "class" && isType }
+        let introducing = words[span.lowerBound - 2].text
+        if before == "dot" { return introducing != "dot" }
+        guard ["the", "new"].contains(introducing) else { return false }
+        return isType ? before == "class" || Self.typeCues.contains(before) : Self.valueCues.contains(before)
+    }
+
+    /// Whether the name is the end of what is said of it: "import health care system data" is
+    /// about data.
+    private func endsClause(_ span: Range<Int>) -> Bool { after(span).map(Self.continuing.contains) ?? true }
 
     private mutating func isCommon(_ word: String) -> Bool {
         if let known = common[word] { return known }
@@ -428,6 +486,34 @@ private struct Pass {
         "struct", "enum", "protocol", "function", "func", "method", "hook", "variable", "constant", "class", "component",
         "property", "callback", "module", "interface", "actor", "prop", "symbol", "identifier",
     ]
+    /// No English sentence has these beside a noun.
+    private static let declaring: Set<String> = ["struct", "enum", "func", "typealias"]
+    private static let typeCues: Set<String> = ["component", "module", "interface", "protocol", "actor", "type", "file"]
+    private static let valueCues: Set<String> = [
+        "function", "method", "hook", "variable", "constant", "property", "callback", "prop",
+    ]
+    /// Done to code and to little else.
+    private static let codeVerbs: Set<String> = [
+        "refactor", "refactoring", "instantiate", "subclass", "debug",
+    ]
+    /// Done to code as well: these count with another word that says so.
+    private static let handling: Set<String> = [
+        "import", "rename", "open", "call", "calls", "calling", "implement", "implements", "override", "extend", "extends",
+    ]
+    private static let continuing: Set<String> = [
+        "and", "or", "to", "so", "then", "into", "first", "again", "now", "before", "after", "because", "since", "using", "please",
+        "instead", "next",
+    ]
+    /// In the dictionary or not, these are about software: a long name with one in it is a name.
+    private static let technical: Set<String> = Set("""
+        yap sync async api url uri json xml html css sql http https auth oauth config param params args enum struct func
+        callback middleware websocket webhook mutex regex backend frontend repo git npm cli sdk ui ux dom gpu cpu tcp udp
+        dns tls ssl ssh ide ios macos retry
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+    /// What comes after "use" in the names of hooks and not in a sentence.
+    private static let hooks: Set<String> = [
+        "effect", "state", "memo", "callback", "ref", "reducer", "context", "query", "mutation", "selector", "dispatch", "router",
+    ]
     private static let beforeUse: Set<String> = [
         "the", "a", "in", "inside", "our", "your", "this", "with", "call", "calls", "calling", "called", "from",
     ]
@@ -436,6 +522,6 @@ private struct Pass {
         use get set make open close load save start stop update delete create add remove show hide send fetch handle run
         check find render parse is has can should did will on reset clear select copy move build play pause read write
         validate refresh begin end cancel submit toggle enable disable register request resolve apply launch connect
-        disconnect retry merge push pull log sign view edit change choose pick turn put keep let try test print search
+        disconnect retry sync merge push pull log sign view edit change choose pick turn put keep let try test print search
         """.split(whereSeparator: \.isWhitespace).map(String.init))
 }

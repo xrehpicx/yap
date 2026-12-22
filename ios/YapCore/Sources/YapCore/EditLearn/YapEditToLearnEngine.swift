@@ -42,7 +42,7 @@ public enum YapEditToLearnOutcome: Equatable, Sendable {
         /// Privacy Lock, Privacy Mute, the vault or a secure field. Neither text was read.
         case locked
         case tooLong
-        /// One of the two has a password, a code or a card number in it.
+        /// One of the two has a password, a code or a card number in it, or hides something.
         case secret
         /// Too much changed for it to be a correction.
         case rewritten
@@ -99,8 +99,8 @@ public enum YapEditToLearnEngine {
         guard replaced.count <= maximumCorrections else { return .none(.rewritten) }
         guard !replaced.isEmpty else { return .none(.nothingToLearn) }
         // After the cheap checks: most messages are sent as they were dictated.
-        guard YapSensitiveText.scan(dictated).isDisjoint(with: .secrets),
-              YapSensitiveText.scan(committed).isDisjoint(with: .secrets) else { return .none(.secret) }
+        guard YapSensitiveText.scan(dictated).isDisjoint(with: .blocking),
+              YapSensitiveText.scan(committed).isDisjoint(with: .blocking) else { return .none(.secret) }
 
         var found: [YapEditCorrection] = []
         for change in replaced {
@@ -183,8 +183,8 @@ public enum YapEditToLearnEngine {
 
     private static func isNearSecretLabel(_ words: [Word], _ range: Range<Int>) -> Bool {
         words[max(0, range.lowerBound - labelReach)..<min(words.count, range.upperBound + labelReach)].contains {
-            YapSensitiveText.isSecretLabel($0.text.lowercased())
-        }
+            YapSensitiveText.isSecretLabel(YapPlainText.folded($0.text))
+        } || range.lowerBound > 0 && YapSensitiveText.isKeyLead(YapPlainText.folded(words[range.lowerBound - 1].text))
     }
 
     // MARK: The diff
@@ -356,7 +356,7 @@ public enum YapEditToLearnEngine {
                       $0 == " " || isWordy($0) || $0.properties.generalCategory == .nonspacingMark
                           || ".-_+#'&".unicodeScalars.contains($0)
                   }),
-                  !side.split(separator: " ").contains(where: { YapSensitiveText.isSecretLabel($0.lowercased()) }),
+                  !side.split(separator: " ").contains(where: { YapSensitiveText.isSecretLabel(YapPlainText.folded(String($0))) }),
                   YapSensitiveText.scan(side).isEmpty else { return false }
         }
         // "GPT 4" → "GPT 5" is another thing, not another spelling.

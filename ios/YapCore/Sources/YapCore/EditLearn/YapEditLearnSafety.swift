@@ -32,7 +32,7 @@ public struct YapEditLearnGate: Equatable, Sendable {
 ///
 /// It leans to one side: a harmless text that is taken for a secret costs one suggestion, a
 /// secret that is not would be kept. The time grows with the length of the text and nothing
-/// else: there are no regular expressions, and every word is looked at a fixed number of times.
+/// else: there are no regular expressions, and the text is gone over a fixed number of times.
 public struct YapSensitiveText: OptionSet, Sendable {
     public let rawValue: Int
     public init(rawValue: Int) { self.rawValue = rawValue }
@@ -45,7 +45,8 @@ public struct YapSensitiveText: OptionSet, Sendable {
     public static let phoneNumber = YapSensitiveText(rawValue: 1 << 3)
     public static let emailAddress = YapSensitiveText(rawValue: 1 << 4)
     public static let link = YapSensitiveText(rawValue: 1 << 5)
-    /// Characters nobody can see. The text was read without them and with a space for each.
+    /// Characters nobody can see and no script needs. The text was read without them and with a
+    /// space for each.
     public static let hidden = YapSensitiveText(rawValue: 1 << 6)
     /// Not read at all.
     public static let tooLong = YapSensitiveText(rawValue: 1 << 7)
@@ -53,17 +54,24 @@ public struct YapSensitiveText: OptionSet, Sendable {
     /// What makes a whole text off limits. An address or a link only matters where it is.
     public static let secrets: YapSensitiveText = [.credential, .oneTimeCode, .cardNumber, .tooLong]
 
+    /// What nothing is learned from, put into or offered: also a text that hides something, as
+    /// it cannot be told what.
+    public static let blocking: YapSensitiveText = [.secrets, .hidden]
+
     /// About five thousand words.
     public static let maximumBytes = 32 * 1_024
 
     public static func scan(_ text: String) -> YapSensitiveText {
         guard !isTooLong(text) else { return .tooLong }
         let (plain, hasHidden) = YapPlainText.bytes(of: text)
-        guard hasHidden else { return YapSensitiveScanner.scan(plain) }
-        // One may split a word ("pass·word") or hold two apart.
-        let without = YapSensitiveScanner.scan(plain.filter { $0 != YapPlainText.hidden })
-        let apart = YapSensitiveScanner.scan(plain.map { $0 == YapPlainText.hidden ? 0x20 : $0 })
-        return without.union(apart).union(.hidden)
+        // A tab, a line break or something hidden may split a word ("pass·word") or hold two
+        // apart ("OTP·482910").
+        let (whole, isDisguised) = YapSplitLabels.joined(plain)
+        var found = YapSensitiveScanner.scan(whole.map { $0 == YapPlainText.hidden ? 0x20 : $0 })
+        if isDisguised { found.insert(.credential) }
+        guard hasHidden else { return found }
+        let without = YapSplitLabels.joined(plain.filter { $0 != YapPlainText.hidden }).bytes
+        return found.union(YapSensitiveScanner.scan(without)).union(.hidden)
     }
 
     /// Takes the same time for any length: a string that came from the system knows its UTF-16
@@ -77,24 +85,45 @@ public struct YapSensitiveText: OptionSet, Sendable {
     static func isSecretLabel(_ word: String) -> Bool {
         YapSensitiveScanner.isPasswordLabel(word) || YapSensitiveScanner.secretLabels.contains(word)
     }
+
+    /// Whether the word right after this lowercased one may be a key: "bearer …", "api-key …".
+    static func isKeyLead(_ word: String) -> Bool {
+        isSecretLabel(word) || YapSensitiveScanner.schemes.contains(word) || YapSensitiveScanner.isKeyLabel(word)
+    }
 }
 
 /// Text as ASCII, for looking at and not for showing: every kind of space, quote, dash and digit
-/// is its plain one, and any other character is a stand-in.
+/// is its plain one, a letter with an accent or in a fancy style is the plain letter, and any
+/// other character is a stand-in.
 enum YapPlainText {
     static let hidden: UInt8 = 0
     static let letter: UInt8 = 0x80
     static let other: UInt8 = 0x81
+    /// A tab, or a space no keyboard has. It may stand in the middle of a word.
+    static let tab: UInt8 = 0x09
+    static let newline: UInt8 = 0x0A
 
     static func bytes(of text: String) -> (bytes: [UInt8], hasHidden: Bool) {
+        let scalars = Array(text.unicodeScalars)
         var bytes: [UInt8] = [], hasHidden = false
-        bytes.reserveCapacity(text.utf8.count)
-        for scalar in text.unicodeScalars {
+        bytes.reserveCapacity(scalars.count)
+        for (index, scalar) in scalars.enumerated() {
             guard let byte = byte(for: scalar) else { continue }
-            if byte == hidden { hasHidden = true }
-            bytes.append(byte)
+            switch byte {
+            case hidden:
+                if belongs(index, in: scalars) { continue }
+                hasHidden = true
+                bytes.append(byte)
+            case letter, other: bytes.append(contentsOf: plain(scalar) ?? [byte])
+            default: bytes.append(byte)
+            }
         }
         return (bytes, hasHidden)
+    }
+
+    /// A word for comparing with labels: lowercased, without accents and without what is hidden.
+    static func folded(_ word: String) -> String {
+        String(decoding: bytes(of: word).bytes.filter { $0 != hidden }, as: UTF8.self).lowercased()
     }
 
     /// Whether nobody can see it, line breaks and tabs aside.
@@ -104,20 +133,22 @@ enum YapPlainText {
     private static func byte(for scalar: Unicode.Scalar) -> UInt8? {
         let value = scalar.value
         switch value {
-        case 0x0A, 0x0D: return 0x0A
-        case 0x09: return 0x20
+        case 0x0A, 0x0D: return newline
+        case 0x09: return tab
         case 0..<0x20, 0x7F: return hidden
         case 0x20..<0x7F: return UInt8(value)
-        case 0x85, 0x2028, 0x2029: return 0x0A
+        case 0x85, 0x2028, 0x2029: return newline
         case 0x80..<0xA0, 0xAD: return hidden
+        case 0xA0, 0x3000: return 0x20
         // The last one is the empty Braille cell.
-        case 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0x2800: return 0x20
+        case 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x2800: return tab
         case 0x2B9...0x2BC, 0x2018...0x201B, 0x2032: return UInt8(ascii: "'")
         case 0xAB, 0xBB, 0x201C...0x201F: return UInt8(ascii: "\"")
         case 0x2010...0x2015, 0x2212: return UInt8(ascii: "-")
         case 0xFF01...0xFF5E: return UInt8(value - 0xFEE0)
         // Letters of common scripts. Asking Unicode about each would take most of the time.
-        case 0xC0..<0x2B9, 0x3041..<0x3097, 0x30A1..<0x30FB, 0x3400..<0xD800: return letter
+        case 0xC0..<0x2B9: return letter
+        case _ where isOwnScript(value): return letter
         default:
             let properties = scalar.properties
             if properties.numericType == .decimal, let digit = properties.numericValue {
@@ -133,6 +164,108 @@ enum YapPlainText {
                 return properties.isAlphabetic ? letter : other
             }
         }
+    }
+
+    /// Kana, Chinese and Korean: nothing in them is a Latin letter in disguise.
+    private static func isOwnScript(_ value: UInt32) -> Bool {
+        (0x3041..<0x3097).contains(value) || (0x30A1..<0x30FB).contains(value) || (0x3400..<0xD800).contains(value)
+    }
+
+    /// Whether a character nobody sees is part of how this is written: the one that makes an
+    /// emoji of a sign or a family of emoji, and the joiners of Persian, Hindi and their like.
+    private static func belongs(_ index: Int, in scalars: [Unicode.Scalar]) -> Bool {
+        guard index > 0 else { return false }
+        let before = scalars[index - 1], after = index + 1 < scalars.count ? scalars[index + 1] : nil
+        func isEmoji(_ scalar: Unicode.Scalar) -> Bool { !scalar.isASCII && scalar.properties.isEmoji }
+        func joinsLetters(_ scalar: Unicode.Scalar) -> Bool { (0x600..<0x1000).contains(scalar.value) || (0x1780..<0x1900).contains(scalar.value) }
+        switch scalars[index].value {
+        case 0xFE0E, 0xFE0F: return isEmoji(before) || before.properties.isEmoji && after?.value == 0x20E3
+        case 0x200C, 0x200D:
+            guard let after else { return false }
+            if joinsLetters(before), joinsLetters(after) { return true }
+            return scalars[index].value == 0x200D && isEmoji(after)
+                && (isEmoji(before) || before.value == 0xFE0F && index > 1 && isEmoji(scalars[index - 2]))
+        default: return false
+        }
+    }
+
+    // MARK: Letters that look like others
+
+    /// The plain letters or digits in "é", "ﬃ", "𝐩" and "ⓟ". `nil` when there are none.
+    private static func plain(_ scalar: Unicode.Scalar) -> [UInt8]? {
+        switch scalar.value {
+        case 0xC0..<0x2B9: return latin[Int(scalar.value) - 0xC0]
+        case 0x370..<0x530: return lookalikes[scalar].map { [$0] } ?? nil
+        case 0x530..<0x1D00, 0x1F1E6...0x1FAFF: return nil
+        case let value where isOwnScript(value): return nil
+        default: return decomposed(scalar)
+        }
+    }
+
+    private static func decomposed(_ scalar: Unicode.Scalar) -> [UInt8]? {
+        let parts = String(scalar).decomposedStringWithCompatibilityMapping.unicodeScalars
+        // "™" is no "TM", and "½" no 12.
+        guard parts.count == 1 || scalar.properties.isAlphabetic else { return nil }
+        let plain = parts.filter { $0.isASCII && ($0.properties.isAlphabetic || $0.properties.numericType == .decimal) }
+        return plain.isEmpty ? nil : plain.map { UInt8($0.value) }
+    }
+
+    private static let latin: [[UInt8]?] = {
+        // These have a stroke and no accent that could be taken off.
+        let others: [Unicode.Scalar: String] = [
+            "ß": "ss", "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ð": "d", "ħ": "h", "ŧ": "t", "Ŧ": "T",
+            "ı": "i", "ƿ": "w", "ɑ": "a", "ɡ": "g", "ɩ": "i", "ʀ": "r",
+        ]
+        return (0xC0..<0x2B9).map { value -> [UInt8]? in
+            guard let scalar = Unicode.Scalar(UInt32(value)) else { return nil }
+            return others[scalar].map { Array($0.utf8) } ?? decomposed(scalar)
+        }
+    }()
+
+    /// Greek and Cyrillic letters that are drawn as Latin ones.
+    private static let lookalikes: [Unicode.Scalar: UInt8] = Dictionary(uniqueKeysWithValues: zip(
+        "аеорсухіјѕԁԝһгкптмвАВЕКМНОРСТУХІЈЅαεικνορτυχωςΑΒΕΖΗΙΚΜΝΟΡΤΥΧ".unicodeScalars,
+        "aeopcyxijsdwhrkntmbABEKMHOPCTYXIJSaeiknoptuxwsABEZHIKMNOPTYX".utf8
+    ))
+}
+
+/// Puts labels back together that a tab, a line break or something hidden cuts in two, and
+/// leaves every other one where it is: "pa⇥ssword" is a password, "Name⇥Plan" are two words.
+enum YapSplitLabels {
+    private static let labels: [UInt8: [[UInt8]]] = Dictionary(grouping: [
+        "password", "passwd", "passcode", "passphrase", "authorization", "credentials", "verification",
+        "bearer", "basic", "secret", "apikey", "api-key", "api_key", "token", "code", "codes",
+        "pin", "otp", "totp", "pwd", "cvv", "cvc", "ssn",
+    ].map { Array($0.utf8) }, by: { $0[0] })
+    /// Nobody cuts one of these by accident, so what follows does not matter.
+    private static let telling = Set([
+        "password", "passwd", "passcode", "passphrase", "authorization", "credentials", "secret", "bearer",
+    ].map { Array($0.utf8) })
+    /// These may have more before them, as in "wifipassword".
+    private static let longest = 8
+
+    static func joined(_ bytes: [UInt8]) -> (bytes: [UInt8], isDisguised: Bool) {
+        func isSplit(_ byte: UInt8) -> Bool { byte == YapPlainText.tab || byte == YapPlainText.newline || byte == YapPlainText.hidden }
+        func isLetter(_ byte: UInt8) -> Bool { (0x61...0x7A).contains(byte | 0x20) || byte == YapPlainText.letter }
+        // Where the characters are that split nothing.
+        let places = bytes.indices.filter { !isSplit(bytes[$0]) }
+        guard places.count < bytes.count else { return (bytes, false) }
+        var isDropped = [Bool](repeating: false, count: bytes.count), isDisguised = false
+        for start in places.indices {
+            for label in labels[bytes[places[start]] | 0x20] ?? [] {
+                let end = start + label.count
+                guard end <= places.count, places[end - 1] - places[start] >= label.count,
+                      label.indices.allSatisfy({ bytes[places[start + $0]] | 0x20 == label[$0] | 0x20 }) else { continue }
+                let isStart = start == 0 || places[start] - places[start - 1] > 1 || !isLetter(bytes[places[start - 1]])
+                let isEnd = end == places.count || places[end] - places[end - 1] > 1 || !isLetter(bytes[places[end]])
+                guard isStart && isEnd || label.count >= longest else { continue }
+                for place in places[start]...places[end - 1] where isSplit(bytes[place]) { isDropped[place] = true }
+                // "Boarding pass" may end a line that "word count" follows.
+                let cuts = (1..<label.count).filter { places[start + $0] - places[start + $0 - 1] > 1 }
+                if telling.contains(label), !(cuts == [4] && label.starts(with: Array("pass".utf8))) { isDisguised = true }
+            }
+        }
+        return (bytes.indices.filter { !isDropped[$0] }.map { bytes[$0] }, isDisguised)
     }
 }
 
@@ -176,7 +309,9 @@ struct YapSensitiveScanner {
     private static func isLower(_ byte: UInt8) -> Bool { byte >= 0x61 && byte <= 0x7A }
     private static func isLetter(_ byte: UInt8) -> Bool { isUpper(byte) || isLower(byte) || byte == YapPlainText.letter }
     private static func isWordy(_ byte: UInt8) -> Bool { isDigit(byte) || isLetter(byte) }
-    private static func isSpace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x0A }
+    private static func isSpace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == YapPlainText.tab || byte == YapPlainText.newline
+    }
     private static func isSign(_ byte: UInt8) -> Bool { byte == UInt8(ascii: ":") || byte == UInt8(ascii: "=") }
 
     private func has(_ word: StaticString, at start: Int, in range: Range<Int>) -> Bool {
@@ -361,7 +496,7 @@ struct YapSensitiveScanner {
 
     static let secretLabels: Set<String> = ["secret", "pin", "otp", "cvv", "cvc", "ssn", "credentials"]
 
-    private static func isKeyLabel(_ word: String) -> Bool {
+    static func isKeyLabel(_ word: String) -> Bool {
         guard word.utf8.count >= 5, word.utf8.count <= 40 else { return false }
         return ["token", "secret", "apikey", "api_key", "api-key", "_key", "credentials", "authorization", "cookie"]
             .contains(where: word.hasSuffix)
@@ -395,10 +530,7 @@ struct YapSensitiveScanner {
 
     private mutating func lookAtLabels(_ words: [Word]) {
         for index in words.indices {
-            if words[index].text == "bearer", index + 1 < words.count {
-                let value = words[index + 1]
-                if value.range.count >= 16, value.digits > 0 { found.insert(.credential) }
-            }
+            if hasKeyAfterScheme(words, index) { found.insert(.credential) }
             guard let label = Self.label(words, index) else { continue }
             if label.isPassword, Self.isSaidBefore(words, index, label.count) { found.insert(.credential) }
             var next = index + label.count
@@ -421,10 +553,57 @@ struct YapSensitiveScanner {
             let value = words[next]
             if label.isPassword {
                 if !Self.states.contains(value.text) { found.insert(.credential) }
-            } else if value.range.count >= 6, value.digits > 0 || hasSign && value.range.count >= 8,
-                      !Self.states.contains(value.text) {
-                found.insert(.credential)
+            } else if !Self.states.contains(value.text) {
+                // "Authorization: …" and "API key: …" are followed by one, whatever it looks like;
+                // "token: …" may be about words.
+                let word = words[index].text
+                let least = word.hasSuffix("authorization") ? 1 : ["token", "cookie"].contains(word) ? 8 : 4
+                if value.range.count >= 6 && value.digits > 0 || hasSign && value.range.count >= least {
+                    found.insert(.credential)
+                }
             }
+        }
+    }
+
+    /// What stands before a key in a header.
+    static let schemes: Set<String> = ["bearer", "basic", "digest", "token", "apikey", "api-key", "api_key", "x-api-key"]
+    private static let headers: Set<String> = ["authorization", "proxy-authorization", "header", "headers"]
+    /// "Bearer auth", "the bearer of", "basic setup"
+    private static let notKeys: Set<String> = Set("""
+        a an the of or and is are was for from in on to that this which with has have had auth authentication
+        authorization header headers scheme flow type support refresh handling setup idea income
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+
+    /// "Bearer …" anywhere. "Basic", "token" and "API key" are ordinary words as well: there it
+    /// has to look like a key, be in a header, or be all there is.
+    private func hasKeyAfterScheme(_ words: [Word], _ index: Int) -> Bool {
+        var next = index + 1
+        guard next < words.count else { return false }
+        if words[index].text == "api", words[next].text == "key" { next += 1 } else {
+            guard Self.schemes.contains(words[index].text) else { return false }
+        }
+        let isBearer = words[index].text == "bearer"
+        if isBearer {
+            let isNamed = ["token", "tokens"].contains(words[next].text)
+            if isNamed { next += 1 }
+            let first = next
+            while next < words.count, next - first < 5, Self.joints.contains(words[next].text) { next += 1 }
+            // "The bearer token expires"
+            if isNamed, next == first { return false }
+        }
+        guard next < words.count, !words[next].isSign, !Self.notKeys.contains(words[next].text),
+              !Self.states.contains(words[next].text) else { return false }
+        if isBearer || index == 0 && next == words.count - 1 { return true }
+        return words[max(0, index - 4)..<index].contains { Self.headers.contains($0.text) } || looksLikeKey(words[next])
+    }
+
+    /// Digits, "=" at the end, or capitals where no name has them: "dXNlcjpwYXNz".
+    private func looksLikeKey(_ word: Word) -> Bool {
+        let range = word.range
+        guard range.count >= 8 else { return false }
+        if word.digits > 0 || range.upperBound < bytes.count && bytes[range.upperBound] == UInt8(ascii: "=") { return true }
+        return range.dropLast(2).contains {
+            Self.isLower(bytes[$0]) && Self.isUpper(bytes[$0 + 1]) && Self.isUpper(bytes[$0 + 2])
         }
     }
 
@@ -501,6 +680,9 @@ struct YapSensitiveScanner {
             let isCode = (4...8).contains(run) || (4...8).contains(word.digits)
                 || word.digits >= 2 && word.letters > 0 && (5...8).contains(word.range.count)
                 || word.digits == 3 && labelBefore >= 0 && ["cvv", "cvc"].contains(words[labelBefore].text)
+            // "OTP482910"
+            if (4...8).contains(word.digits), word.letters > 0,
+               Self.codeLabels.contains(String(word.text.prefix { !$0.isNumber })) { found.insert(.oneTimeCode) }
             guard isCode else { continue }
             if index - labelBefore <= Self.reach { found.insert(.oneTimeCode) }
             waiting = index

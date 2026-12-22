@@ -142,6 +142,47 @@ final class YapEditToLearnTests: XCTestCase {
         }
     }
 
+    /// A label that was cut up, accented or written in letters that only look right is one still.
+    func testADisguisedLabelIsASecret() {
+        for secret in [
+            "pa\tssword: clod", "pa\tssword: swordfish", "pa\tss\tword swordfish", "pa\nssword: swordfish",
+            "pa\u{2009}ssword: swordfish", "my\tpa\u{1B}ssword is swordfish", "O\u{1B}TP\u{1B}482910", "O\tTP 482910",
+            "p\u{1}i\u{1}n 4829", "pa\u{301}ssword: demo", "p\u{20DD}a\u{903}ssword: demo", "pássword: demo", "ṕaşśwörd: demo",
+            "ｐａｓｓｗｏｒｄ： demo", "𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝: demo", "ⓟⓐⓢⓢⓦⓞⓡⓓ: demo", "p\u{430}ssw\u{43E}rd: demo", "to\tken: supabase"
+        ] {
+            XCTAssertFalse(YapSensitiveText.scan(secret).isDisjoint(with: .secrets), secret.debugDescription)
+            XCTAssertEqual(compare("ask clod, \(secret)", "ask Claude, \(secret)"), .none(.secret), secret.debugDescription)
+        }
+        XCTAssertEqual(compare("pa\tssword clod", "pa\tssword Claude"), .none(.secret))
+        XCTAssertEqual(compare("pa\tssword: clod", "pa\tssword: Claude"), .none(.secret))
+        XCTAssertEqual(compare("pássword: clod", "pássword: Claude"), .none(.secret))
+    }
+
+    func testKeysInHeadersAreSecrets() {
+        for secret in [
+            "Authorization: bearer supabase", "authorization: Basic supabase", "AUTHORIZATION: demo", "Bearer supabase",
+            "send bearer supabase with it", "Basic supabase", "Token supabase", "header token supabase", "use Basic dXNlcjpwYXNz here",
+            "API-Key: demo", "X-API-Key: demo", "api key: demo", "API-Key supabase", "Be\u{1B}arer supabase", "Bear\u{301}er supabase",
+            "Autho\trization: supabase", "Proxy-Authorization: demo", "say \"Bearer supabase\" there"
+        ] {
+            XCTAssertFalse(YapSensitiveText.scan(secret).isDisjoint(with: .secrets), secret.debugDescription)
+        }
+    }
+
+    func testNothingIsLearnedFromATextWithHiddenCharacters() {
+        for hidden in [
+            "\u{1B}", "\u{0}", "\u{7F}", "\u{85}\u{200B}", "\u{200B}", "\u{202E}", "\u{2060}", "\u{FEFF}", "\u{AD}",
+            "\u{E0041}"
+        ] {
+            XCTAssertEqual(
+                compare("ask clod about lun\(hidden)ch", "ask Claude about lun\(hidden)ch"), .none(.secret), hidden.debugDescription)
+        }
+        // These belong to the emoji and the scripts they are in.
+        for text in ["👩‍👩‍👧", "❤️", "1️⃣", "🏳️‍🌈", "क्‍ष", "می‌خواهم", "a\tb", "José", "naïve café"] {
+            XCTAssertEqual(compare("ask clod now \(text)", "ask Claude now \(text)").corrections.map(\.meant), ["Claude"], text)
+        }
+    }
+
     func testAnEditedSecretIsNotLearned() {
         for (dictated, committed) in [
             ("write to raj@exmaple.com now", "write to raj@Example.com now"), ("see exmaple.com for it", "see Example.com for it"),
@@ -159,7 +200,10 @@ final class YapEditToLearnTests: XCTestCase {
             "PhoneSyncServer.swift has a bug", "YapContinueFromMacChipEngine2 is long", "error 404 again", "iPhone17 Pro!",
             "the password is required", "the secret is out", "what is the password",
             "this is a password field", "the bug is the password reset flow", "the page is missing a password",
-            "let's meet at 5, code review after", "नमस्ते दुनिया", "👩‍👩‍👧 hi"
+            "let's meet at 5, code review after", "basic idea of it is fine", "the bearer of bad news", "we need bearer auth here",
+            "the token is missing", "a basic useEffect hook",
+            "Email\tto\tKen\nPlan\tPro", "boarding pass\nWord count", "pass the salt",
+            "Москва и Ελλάδα", "naïve café résumé", "नमस्ते दुनिया", "👩‍👩‍👧 hi"
         ] { XCTAssertTrue(YapSensitiveText.scan(text).isDisjoint(with: .secrets), text) }
         XCTAssertTrue(YapSensitiveText.scan("write raj@yap.app").contains(.emailAddress))
         XCTAssertTrue(YapSensitiveText.scan("raj at yap dot app").contains(.emailAddress))
@@ -205,7 +249,8 @@ final class YapEditToLearnTests: XCTestCase {
         for piece in [
             "a", "1", "1 ", "@", ":", "a@", "://", "password ",
             "x is password ", "password for ", "is ", "-", "sk-", "eyJ", "code 1 ", "\u{200B}",
-            ".com", "a.", "\"", "one ", "e\u{301}"
+            ".com", "a.", "\"", "one ", "e\u{301}", "\t", "p\t", "pa\tsswor", "pa\u{1B}", "p\n", "é", "ﬃ", "𝐩", "bearer ", "basic\n",
+            "token ", "❤️", "क्‍", "\u{FDFA}"
         ] {
             func text(_ bytes: Int) -> String { String(repeating: piece, count: bytes / piece.utf8.count) }
             XCTAssertLessThan(work { _ = YapSensitiveText.scan(text(limit)) }, 1.5, piece.debugDescription)

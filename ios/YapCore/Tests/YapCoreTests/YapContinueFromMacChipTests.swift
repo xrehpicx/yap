@@ -121,6 +121,8 @@ final class YapContinueFromMacChipTests: XCTestCase {
             "pass\u{200D}word: swordfish", "p\u{AD}assword is swordfish", "482910", "482 910",
             "Your code is 482910", "482910 is your verification code", "4111 1111 1111 1111", "4111\u{200B}1111\u{200B}1111\u{200B}1111",
             "ghp_abcdefghijklmnopqrstuvwx", "Authorization: Bearer abc123def456ghi789", "hubkiq-Pozsy5-tifxon", "P@ssw0rd99",
+            "pa\tssword: swordfish", "O\u{1B}TP\u{1B}482910", "pa\u{301}ssword: demo", "pássword: demo", "Authorization: bearer supabase",
+            "hello \u{202E}there", "hello\u{200B}there", "hel\u{AD}lo there",
             "hello\u{0}there", "hello\u{1B}[2Jthere", "hello\u{7F}there", "code ４８２９１０", "OTP is A7X9K2"
         ] {
             var engine = YapContinueFromMacChipEngine()
@@ -158,6 +160,37 @@ final class YapContinueFromMacChipTests: XCTestCase {
         XCTAssertNotNil(engine.chip(in: open, now: now))
     }
 
+    /// The same draft at the same moment, as long and with the same first words: only the text is
+    /// another, and the chip looks the same.
+    func testAnOlderChipNeverInsertsANewerText() throws {
+        let id = UUID(), beginning = String(repeating: "Can you look at the build ", count: 6)
+        var engine = engine(with: draft(beginning + "today", id: id))
+        let old = try XCTUnwrap(engine.chip(in: open, now: now))
+        XCTAssertNil(engine.receive(draft(beginning + "never", id: id), in: open, now: now))
+        let new = try XCTUnwrap(engine.chip(in: open, now: now))
+        XCTAssertEqual(old.snippet, new.snippet)
+        XCTAssertNotEqual(old, new)
+        XCTAssertNil(engine.insert(old, in: open, now: now))
+        XCTAssertEqual(engine.insert(new, in: open, now: now), beginning + "never")
+
+        // To Swift these two are the same string.
+        engine = self.engine(with: draft(beginning + "caf\u{E9}", id: id))
+        let composed = try XCTUnwrap(engine.chip(in: open, now: now))
+        XCTAssertNil(engine.receive(draft(beginning + "cafe\u{301}", id: id), in: open, now: now))
+        XCTAssertNil(engine.insert(composed, in: open, now: now))
+        // And back again: it is the version that counts, not what it says.
+        XCTAssertNil(engine.receive(draft(beginning + "caf\u{E9}", id: id), in: open, now: now))
+        XCTAssertNil(engine.insert(composed, in: open, now: now))
+    }
+
+    func testTheSameDraftSentTwiceKeepsItsChip() throws {
+        let sent = draft()
+        var engine = engine(with: sent)
+        let chip = try XCTUnwrap(engine.chip(in: open, now: now))
+        XCTAssertNil(engine.receive(sent, in: open, now: after(5)))
+        XCTAssertEqual(engine.insert(chip, in: open, now: after(6)), text)
+    }
+
     func testTheSnippetGivesNothingPrivateAway() throws {
         for private_ in ["Write to raj@yap.app about it", "Call +1 (415) 555-1234 today", "Look at https://yap.app/x today"] {
             var engine = engine(with: draft(private_))
@@ -165,8 +198,9 @@ final class YapContinueFromMacChipTests: XCTestCase {
             XCTAssertNil(chip.snippet)
             XCTAssertEqual(chip.characterCount, private_.count)
         }
-        var turned = engine(with: draft("hello \u{202E}there\nagain"))
-        XCTAssertEqual(turned.chip(in: open, now: now)?.snippet, "hello there again")
+        XCTAssertEqual(YapContinueFromMacChipEngine.snippet(of: "hello \u{202E}there\nagain", found: []), "hello there again")
+        var lines = engine(with: draft("love it ❤️\n👩‍👩‍👧\tagain"))
+        XCTAssertEqual(lines.chip(in: open, now: now)?.snippet, "love it ❤️ 👩‍👩‍👧 again")
         let sent = draft()
         var engine = engine(with: sent)
         let chip = try XCTUnwrap(engine.chip(in: open, now: now))

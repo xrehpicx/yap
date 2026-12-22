@@ -19,9 +19,10 @@ struct CodeWorkspaceScanner {
     ///   - openFiles: paths in it, the one in front first. One that leads out of it is left out.
     /// - Returns: the likeliest names first. Empty when there is no such folder.
     static func tokens(root: URL, openFiles: [String]) throws -> [CodeToken] {
-        guard let folder = try YapEditLearnPath.openFolder(YapEditLearnPath.names(of: root)) else { return [] }
+        let place = try YapEditLearnPath.names(of: root)
+        guard let folder = try YapEditLearnPath.openFolder(place) else { return [] }
         defer { close(folder) }
-        var tokens = branch(in: folder).map { [CodeToken($0, kind: .branch)] } ?? []
+        var tokens = branch(in: folder, at: place).map { [CodeToken($0, kind: .branch)] } ?? []
         var symbols: [String] = [], seen = Set<String>()
         for path in openFiles.prefix(maximumOpenFiles) {
             guard let source = source(path, in: folder) else { continue }
@@ -36,24 +37,52 @@ struct CodeWorkspaceScanner {
     // MARK: The branch
 
     /// `nil` when it is not a repository, or no branch is checked out.
-    private static func branch(in root: Int32) -> String? {
+    private static func branch(in root: Int32, at place: [String]) -> String? {
         if let git = open(".git", in: root, O_DIRECTORY) {
             defer { close(git) }
             return read("HEAD", in: git, limit: 4_096).flatMap(branchName)
         }
-        // In a worktree it is a file that says where the folder is.
-        guard let file = read(".git", in: root, limit: 4_096), let text = String(data: file, encoding: .utf8),
-              text.hasPrefix("gitdir: ") else { return nil }
-        let path = text.dropFirst("gitdir: ".count).trimmingCharacters(in: .newlines)
-        // Only to where git puts them: a repository from anywhere could name any folder.
-        // Looked at before it becomes a URL, which would leave a NUL at the end of it out.
-        guard path.utf8.first == UInt8(ascii: "/"), !path.utf8.contains(0),
-              !YapEditLearnPath.parts(path).contains(".."),
-              let names = try? YapEditLearnPath.names(of: URL(fileURLWithPath: path, isDirectory: true)),
-              names.count > 3, names[names.count - 2] == "worktrees",
-              let git = try? YapEditLearnPath.openFolder(names) else { return nil }
+        // In a worktree or a submodule it is a file that says where the folder is.
+        guard let path = read(".git", in: root, limit: 4_096).flatMap({ line($0, after: "gitdir: ") }),
+              let git = gitFolder(path, of: place) else { return nil }
         defer { close(git) }
         return read("HEAD", in: git, limit: 4_096).flatMap(branchName)
+    }
+
+    /// Opens the folder that a ".git" file names. The file came with the repository, which can be
+    /// anybody's, so what it says is not enough: the folder has to be in the workspace, or be a
+    /// worktree's in the ".git" of another one and name this workspace in turn. Git writes both.
+    private static func gitFolder(_ path: String, of place: [String]) -> Int32? {
+        let isWhole = path.utf8.first == UInt8(ascii: "/")
+        guard !YapEditLearnPath.parts(path).contains("..") else { return nil }
+        let names = isWhole ? self.names(path) : place + YapEditLearnPath.parts(path).filter { $0 != "." }
+        guard let names, let git = try? YapEditLearnPath.openFolder(names) else { return nil }
+        var info = stat()
+        let isInside = names.count > place.count && names.starts(with: place)
+        if fstat(git, &info) == 0, info.st_uid == getuid(), isInside || isWorktree(git, names, of: place) { return git }
+        close(git)
+        return nil
+    }
+
+    private static func isWorktree(_ git: Int32, _ names: [String], of place: [String]) -> Bool {
+        guard names.count > 3, names.suffix(3).starts(with: [".git", "worktrees"]),
+              let back = read("gitdir", in: git, limit: 4_096).flatMap({ line($0) }),
+              back.utf8.first == UInt8(ascii: "/"), back.utf8.last != UInt8(ascii: "/") else { return false }
+        // `place` was opened with no link on the way, so the same names are the same file.
+        return self.names(back) == place + [".git"]
+    }
+
+    private static func names(_ path: String) -> [String]? {
+        try? YapEditLearnPath.names(of: URL(fileURLWithPath: path))
+    }
+
+    /// The rest of the only line there is. Checked for a NUL here, because a URL leaves out one at
+    /// the end.
+    private static func line(_ data: Data, after prefix: String = "") -> String? {
+        guard var text = String(data: data, encoding: .utf8), text.utf8.starts(with: prefix.utf8) else { return nil }
+        text = String(decoding: text.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+        if text.utf8.last == 0x0A { text = String(decoding: text.utf8.dropLast(), as: UTF8.self) }
+        return text.isEmpty || text.utf8.contains(where: { $0 < 0x20 }) ? nil : text
     }
 
     static func branchName(fromHead head: Data) -> String? {
@@ -124,7 +153,7 @@ struct CodeWorkspaceScanner {
 
     // MARK: Files
 
-    private static let endings: Set<String> = [
+    static let endings: Set<String> = [
         "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "rb", "java", "kt", "c", "h", "m", "mm", "cpp",
         "hpp", "cs", "php", "lua", "zig", "vue", "svelte", "css", "scss", "html", "sql", "sh", "md", "json", "yml",
         "yaml", "toml", "graphql", "proto",

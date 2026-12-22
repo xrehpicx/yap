@@ -46,6 +46,10 @@ public struct YapContinueFromMacChip: Equatable, Sendable, Identifiable, CustomS
     public let snippet: String?
     public let characterCount: Int
     public let expiresAt: Date
+    /// Another one for every text that is taken in. Two versions of a draft can look the same
+    /// here, and a tap must insert the one that was shown. It is random and not made from the
+    /// text, which could be guessed from a hash.
+    let version: UUID
 
     public var description: String { "YapContinueFromMacChip(\(category.rawValue), \(characterCount) characters)" }
     public var debugDescription: String { description }
@@ -142,13 +146,16 @@ public struct YapContinueFromMacChipEngine: Sendable {
         let age = now.timeIntervalSince(draft.updatedAt)
         guard age.isFinite, age >= -Self.clockLead, age < freshness else { return .stale }
         if let waiting, waiting.draft.updatedAt > draft.updatedAt { return .outdated }
+        // The Mac sent the same again: the chip on screen stays good. By the bytes, because to
+        // Swift two spellings of "é" are equal.
+        if let waiting, waiting.draft == draft, waiting.draft.text.utf8.elementsEqual(draft.text.utf8) { return nil }
 
         // From here on an older version of the same draft must not be offered either.
         if waiting?.draft.id == draft.id { waiting = nil }
         guard !YapSensitiveText.isTooLong(draft.text, limit: Self.maximumBytes) else { return .tooLong }
         guard draft.text.contains(where: { $0.isLetter || $0.isNumber }) else { return .empty }
         let found = YapSensitiveText.scan(draft.text)
-        guard draft.category != .passwordManager, found.isDisjoint(with: .secrets),
+        guard draft.category != .passwordManager, found.isDisjoint(with: .blocking),
               !Self.hasControlCharacters(draft.text), !YapClipSecretScanner.findsSecret(in: draft.text) else {
             return .secret
         }
@@ -158,7 +165,8 @@ public struct YapContinueFromMacChipEngine: Sendable {
                 id: draft.id, category: draft.category, snippet: Self.snippet(of: draft.text, found: found),
                 characterCount: draft.text.count,
                 // A clock that is ahead does not make it last longer.
-                expiresAt: min(draft.updatedAt, now).addingTimeInterval(freshness)
+                expiresAt: min(draft.updatedAt, now).addingTimeInterval(freshness),
+                version: UUID()
             )
         )
         return nil
@@ -202,7 +210,7 @@ public struct YapContinueFromMacChipEngine: Sendable {
     public mutating func insert(
         _ chip: YapContinueFromMacChip, in context: YapContinueFromMacContext, now: Date
     ) -> String? {
-        // The same chip as is shown: the draft may have changed under the finger.
+        // The very version that is shown: the draft may have changed under the finger.
         guard self.chip(in: context, now: now) == chip, let text = waiting?.draft.text else { return nil }
         handled.insert(chip.id)
         waiting = nil

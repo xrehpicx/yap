@@ -78,6 +78,66 @@ final class CodeTokenGroundingTests: XCTestCase {
         ] { assertStays(text) }
     }
 
+    private let ordinary = [
+        CodeToken("HealthCareSystem"), CodeToken("HealthCare"), CodeToken("Health"), CodeToken("healthCareSystem2"),
+        CodeToken("StartDate"), CodeToken("usePolicy"), CodeToken("syncPhoneContacts"), CodeToken("PhoneSyncParity"),
+        CodeToken("CustomerSupportTeam"), CodeToken("Sources/OrderHistoryView.swift", kind: .file),
+        CodeToken("health-care-plan", kind: .branch)
+    ]
+
+    /// A name made of ordinary English is not enough: without a word that says it is code, these
+    /// are sentences.
+    func testOrdinaryPhrasesStayProse() {
+        for text in [
+            "We need a better health care system.", "health care system", "The health care system is broken", "Health care system reform",
+            "changes in health care system funding", "open health care system data to everyone", "call health care system leaders",
+            "a world class health care system", "the first class health care system we had", "I took a health care system class",
+            "how does the health care system function", "we import health care system data",
+            "they need a better health-care system", "healthcare system", "better health care for all", "a health class",
+            "the health care class was fun", "the health care system protocol", "the acceptable use policy",
+            "load API key",
+            "the health class was fun", "what type of health care system is it", "the health care system. Class was fun",
+            "ask the customer support team", "the customer support team component of the plan", "show me the order history view",
+            "the phone in use policy", "please sync phone contacts", "the variable start date of the loan", "health care system dot dot dot",
+            "health care system dot com", "a health care plan"
+        ] { assertStays(text, ordinary) }
+        for text in [
+            "how does the health care system function", "Congress may extend the health care system.", "the health care system method",
+            "we must implement the health care system", "a health care system property"
+        ] {
+            assertStays(text, ordinary)
+            assertStays(text, [CodeToken("healthCareSystem")])
+        }
+        XCTAssertEqual(ground("call the start date function", [CodeToken("startDate")]), "call the startDate function")
+    }
+
+    func testOrdinaryPhrasesBecomeCodeNextToCode() {
+        for (spoken, written) in [
+            ("open health care system dot swift", "open HealthCareSystem dot swift"),
+            ("open order history view dot swift", "open OrderHistoryView.swift"),
+            ("refactor the health care system struct", "refactor the HealthCareSystem struct"),
+            ("refactor the HealthCareSystem struct", "refactor the HealthCareSystem struct"),
+            ("in health care system class", "in HealthCareSystem class"),
+            ("rename the class health care system", "rename the class HealthCareSystem"),
+            ("struct health care system needs a test", "struct HealthCareSystem needs a test"),
+            ("add an enum health care system", "add an enum HealthCareSystem"),
+            ("implement the health care system protocol", "implement the HealthCareSystem protocol"),
+            ("refactor health care system", "refactor HealthCareSystem"),
+            ("we refactor the health care system now", "we refactor the HealthCareSystem now"),
+            ("import health care system.", "import HealthCareSystem."),
+            ("the type health care system", "the type HealthCareSystem"), ("app dot health care system", "app dot HealthCareSystem"),
+            ("open the order history view file", "open the OrderHistoryView file"),
+            ("switch to the health care plan branch", "switch to the health-care-plan branch"),
+            ("fix phone sync parity", "fix PhoneSyncParity")
+        ] { XCTAssertEqual(ground(spoken, ordinary), written) }
+    }
+
+    /// Without the list of English every word would look like a name.
+    func testWithoutAWordListOrdinaryPhrasesStay() {
+        let engine = CodeTokenGroundingEngine(index: CodeTokenIndex(ordinary), isCommonWord: { _ in false })
+        XCTAssertEqual(engine.ground("We need a better health care system.", gate: open), "We need a better health care system.")
+    }
+
     func testLiteralsAndAddressesStay() {
         for text in [
             "he said \"phone sync server\" to me", "he said “phone sync server” to me", "type `phone sync server` there",
@@ -119,6 +179,13 @@ final class CodeTokenGroundingTests: XCTestCase {
     func testAPasswordIsNotRewritten() {
         assertStays("the password is yap shared store")
         assertStays("pass\u{200B}word: yap shared store")
+        for text in [
+            "Authorization: bearer supabase", "authorization: Basic supabase", "Bearer supabase", "Basic supabase", "Token supabase",
+            "curl it with bearer supabase now", "the bearer token supabase works", "my token is supabase", "api key supabase",
+            "API-Key: supabase", "Autho\u{1B}rization: supabase", "Bear\u{301}er supabase", "pa\tssword: supabase", "pássword: supabase",
+            "O\u{1B}TP\u{1B}482910 supabase", "password supabase", "lun\u{1B}ch with supabase", "lun\u{200B}ch with supabase"
+        ] { assertStays(text) }
+        XCTAssertEqual(ground("love supabase ❤️ 👩‍👩‍👧"), "love Supabase ❤️ 👩‍👩‍👧")
     }
 
     func testTokensThatAreNoNamesAreLeftOut() {
@@ -177,18 +244,91 @@ final class CodeTokenGroundingTests: XCTestCase {
             "restart the PhoneSyncServer")
     }
 
+    /// A folder beside the workspace, as the repository of a worktree is.
+    private func makeOutside() throws -> URL {
+        let outside = root.deletingLastPathComponent().appendingPathComponent("yap-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: outside) }
+        return outside
+    }
+
+    @discardableResult
+    private func makeGitFolder(_ path: String, in folder: URL, pointsTo back: String?) throws -> String {
+        let git = folder.appendingPathComponent(path, isDirectory: true)
+        try FileManager.default.createDirectory(at: git, withIntermediateDirectories: true)
+        try Data("ref: refs/heads/feature/one\n".utf8).write(to: git.appendingPathComponent("HEAD"))
+        if let back { try Data("\(back)\n".utf8).write(to: git.appendingPathComponent("gitdir")) }
+        return git.path
+    }
+
     func testTheBranchOfAWorktree() throws {
-        try write("ref: refs/heads/feature/one\n", "main/.git/worktrees/wt/HEAD")
-        let plain = root.appendingPathComponent("main/.git/worktrees/wt").path
-        try write("gitdir: \(plain)\n", ".git")
-        XCTAssertEqual(try scan().first, "feature/one")
-        // Only where git puts them.
-        try write("ref: refs/heads/other\n", "elsewhere/HEAD")
-        for path in [
-            root.appendingPathComponent("elsewhere").path, "\(plain)/../wt", "main/.git/worktrees/wt", "\(plain)\0", ""
-        ] {
+        let outside = try makeOutside(), pointer = root.appendingPathComponent(".git").path
+        let git = try makeGitFolder("main/.git/worktrees/wt", in: outside, pointsTo: pointer)
+        try write("gitdir: \(git)\n", ".git")
+        XCTAssertEqual(try scan(), ["feature/one"])
+        // Git writes the real path, "/private/var".
+        try makeGitFolder("main/.git/worktrees/wt", in: outside, pointsTo: "/private" + pointer)
+        XCTAssertEqual(try scan(), pointer.hasPrefix("/var/") ? ["feature/one"] : [])
+    }
+
+    /// Any repository can name any folder. Only one that names this workspace in turn is read.
+    func testABranchOutsideIsOnlyReadWhenItPointsBack() throws {
+        let outside = try makeOutside(), pointer = root.appendingPathComponent(".git").path
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("wt"), withIntermediateDirectories: true)
+        try Data("gitdir: x\n".utf8).write(to: outside.appendingPathComponent("wt/.git"))
+        let git = try makeGitFolder("main/.git/worktrees/wt", in: outside, pointsTo: pointer)
+        func assertNoBranch(_ path: String, line: UInt = #line) throws {
             try write("gitdir: \(path)\n", ".git")
-            XCTAssertEqual(try scan(), [], path.debugDescription)
+            XCTAssertEqual(try scan(), [], path.debugDescription, line: line)
+        }
+        for path in [
+            "\(git)/../wt", "\(git)\0", "\(git)\nx", "", "/", "main/.git/worktrees/wt",
+            "../\(outside.lastPathComponent)/main/.git/worktrees/wt"
+        ] {
+            try assertNoBranch(path)
+        }
+        // The one from the review, and others that are not where git keeps a worktree.
+        try assertNoBranch(try makeGitFolder("other/worktrees/folder", in: outside, pointsTo: nil))
+        try assertNoBranch(try makeGitFolder("other/worktrees/folder", in: outside, pointsTo: pointer))
+        try assertNoBranch(try makeGitFolder("main/.git/worktrees/deep/er", in: outside, pointsTo: pointer))
+        try assertNoBranch(try makeGitFolder("main/.git", in: outside, pointsTo: pointer))
+        // It is the worktree of another folder, or does not say whose.
+        for back in [
+            nil, outside.appendingPathComponent("wt/.git").path, root.path, "\(pointer)/", "\(pointer)\0", "\(pointer)\nx", ".git", "",
+            root.appendingPathComponent("none/.git").path, root.appendingPathComponent("../\(root.lastPathComponent)/.git").path,
+            String(repeating: "/a", count: 4_000)
+        ] {
+            let other = try makeGitFolder("main/.git/worktrees/\(UUID().uuidString)", in: outside, pointsTo: back)
+            try assertNoBranch(other)
+        }
+        // Links on either way.
+        let files = FileManager.default
+        try files.createSymbolicLink(at: outside.appendingPathComponent("linked"), withDestinationURL: outside.appendingPathComponent("main"))
+        try assertNoBranch(outside.appendingPathComponent("linked/.git/worktrees/wt").path)
+        try files.createSymbolicLink(at: outside.appendingPathComponent("back"), withDestinationURL: root)
+        try assertNoBranch(try makeGitFolder(
+            "main/.git/worktrees/back", in: outside, pointsTo: outside.appendingPathComponent("back/.git").path))
+        for name in ["HEAD", "gitdir"] {
+            let folder = try makeGitFolder("main/.git/worktrees/\(name)", in: outside, pointsTo: pointer)
+            try files.moveItem(atPath: "\(folder)/\(name)", toPath: "\(folder)/real")
+            try files.createSymbolicLink(atPath: "\(folder)/\(name)", withDestinationPath: "real")
+            try assertNoBranch(folder)
+        }
+    }
+
+    /// A submodule, or a repository that keeps its folder under another name.
+    func testAGitFolderInsideTheWorkspaceIsRead() throws {
+        let git = try makeGitFolder(".store/git", in: root, pointsTo: nil)
+        for path in [git, ".store/git", "./.store/git"] {
+            try write("gitdir: \(path)\n", ".git")
+            XCTAssertEqual(try scan(), ["feature/one"], path)
+        }
+        let outside = try makeOutside()
+        try makeGitFolder("git", in: outside, pointsTo: nil)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        for path in ["link/git", "\(root.path)/link/git", "\(root.path)-other/git", root.path, "."] {
+            try write("gitdir: \(path)\n", ".git")
+            XCTAssertEqual(try scan(), [], path)
         }
     }
 
