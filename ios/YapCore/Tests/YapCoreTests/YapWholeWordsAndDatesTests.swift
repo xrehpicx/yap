@@ -306,7 +306,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
         XCTAssertFalse(background.contains("Task"))
 
         let model = try source("Yap/Services/YapDictationBridge.swift")
-        let lock = try slice(model, from: "private func applyPrivacyLockEffects(", to: "privacyLockChanged()")
+        let lock = try slice(model, from: "private func applyPrivacyLockEffects(", to: "if effects.stopsReadAloud")
         XCTAssertTrue(lock.contains("speechService.setPrivacyLocked(settings.privacyLockEnabled)"))
         XCTAssertTrue(model.contains("touchDownUptime: command.touchDownUptime"))
     }

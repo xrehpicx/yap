@@ -4177,13 +4177,13 @@ final class YapAppModel: ObservableObject {
 
     private func applyPrivacyLockEffects(_ effects: YapPrivacyLockEffects) {
         guard effects.changed else { return }
-        // The moment of audio a warm microphone keeps in memory is gone before anything else.
-        speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // First, and without the wait other changes are gathered up in: the setting is
         // already saved, and no widget is left showing what the lock now hides.
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
+        speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // A meeting being played stops here, whichever page it is on, and none plays until
         // the lock is off.
         YapMeetingPlaybackGate.shared.setLocked(effects.stopsMeetingPlayback)
