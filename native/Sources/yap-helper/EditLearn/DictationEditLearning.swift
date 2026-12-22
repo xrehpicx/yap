@@ -29,15 +29,19 @@ struct DictationEditLearning: Sendable {
     }
 
     /// Compares what was typed for the user with what they made of it. Any thread but the main
-    /// one: it may wait for the file.
+    /// one: it may wait for the file. `permit` is the one the edit was watched under.
     @discardableResult
-    func learn(dictated: String, committed: String, bundleID: String?) -> Int {
-        let corrections = YapEditToLearnEngine.compare(
-            dictated: dictated, committed: committed, gate: YapEditLearnGate(gate, bundleID: bundleID)
-        ).corrections
+    func learn(dictated: String, committed: String, bundleID: String?, permit: DictationLearningPermit? = nil) -> Int {
+        // Asked again by the store once it has the file: the wait for it may outlast a lock.
+        func now() -> YapEditLearnGate {
+            var now = YapEditLearnGate(gate, bundleID: bundleID)
+            if permit?.isValid == false { now.isPrivacyLocked = true }
+            return now
+        }
+        let corrections = YapEditToLearnEngine.compare(dictated: dictated, committed: committed, gate: now()).corrections
         guard !corrections.isEmpty else { return 0 }
         do {
-            let confirmed = try store.record(corrections, gate: YapEditLearnGate(gate, bundleID: bundleID))
+            let confirmed = try store.record(corrections, gate: now())
             if !confirmed.isEmpty { Log.info("edit-learn: \(confirmed.count) new word(s) to listen for") }
             return confirmed.count
         } catch {
@@ -58,6 +62,36 @@ struct DictationEditLearning: Sendable {
 
     func forgetAll() {
         do { try store.forgetAll() } catch { Log.info("edit-learn: vocabulary not forgotten, the file is in use") }
+    }
+}
+
+/// What an edit changed in the learned corrections.
+struct LearnedEditRecord {
+    var promoted: [LearnedEntry] = []
+    var pending: [LearnedEntry] = []
+    var demoted = 0
+
+    /// Nil, with `store` as it was, when `permit` is no longer valid: something locked after the
+    /// edit was read, even if it is unlocked again by now.
+    static func apply(
+        _ result: EditWatchResult, to store: inout LearnedStore, userVocabulary: Set<String>, permit: DictationLearningPermit
+    ) -> LearnedEditRecord? {
+        guard permit.isValid else { return nil }
+        var record = LearnedEditRecord()
+        for id in result.outcome.reverts where store.recordRevert(id: id, userVocabulary: userVocabulary) {
+            record.demoted += 1
+        }
+        for id in result.outcome.keeps { store.recordKeep(id: id) }
+        for correction in result.outcome.corrections {
+            guard let recorded = store.record(correction, bundleID: result.bundleID, userVocabulary: userVocabulary)
+            else { continue }
+            if recorded.promoted {
+                record.promoted.append(recorded.entry)
+            } else if recorded.entry.status == .pending {
+                record.pending.append(recorded.entry)
+            }
+        }
+        return record
     }
 }
 

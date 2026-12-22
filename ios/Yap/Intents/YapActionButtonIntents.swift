@@ -118,7 +118,7 @@ struct YapQuickCatchUpIntent: AppIntent {
 }
 
 /// "Get Latest Meeting Summary": the last meeting as text, for a shortcut to file away. Refused
-/// under Privacy Lock, which is asked before anything is read and again when it is ready.
+/// unless Privacy Lock is known to be off (`YapGetLatestMeetingSummary.markdown`).
 struct YapLatestMeetingSummaryIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Latest Meeting Summary"
     static let description = IntentDescription(
@@ -128,21 +128,10 @@ struct YapLatestMeetingSummaryIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let store = YapSharedStore.shared
-        let outcome = YapShortcutsGate.perform(
-            YapGetLatestMeetingSummary(), isPrivacyLocked: { store.loadSettings().privacyLockEnabled }
-        ) { _ in
-            guard let meeting = store.loadMeetings().filter({ $0.endedAt != nil }).max(by: { $0.startedAt < $1.startedAt }) else {
-                throw YapShortcutsRefusal.nothingFound
-            }
-            return YapMeetingNote(session: meeting, turns: store.loadTurns(), bookmarks: store.loadBookmarks(), summary: [])
-        }
-        switch outcome {
-        case .success(let note):
-            return .result(value: try YapMarkdownNoteExporter.markdown(
-                for: note, isPrivacyLocked: store.loadSettings().privacyLockEnabled
-            ))
-        case .refused(let reason): throw YapShortcutsIntentError(reason: reason)
+        do {
+            return .result(value: try YapGetLatestMeetingSummary().markdown(from: .shared))
+        } catch {
+            throw YapShortcutsIntentError(reason: error as? YapShortcutsRefusal ?? .failed)
         }
     }
 }

@@ -50,13 +50,16 @@ struct LiveMeetingView: View {
     /// "Knock Twice to Mark", switched on in the page's menu.
     @AppStorage(YapKnockToKeep.settingKey) private var marksOnKnock = false
     @State private var knocks = YapKnockToKeep()
+    @Environment(\.scenePhase) private var scenePhase
 
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
     }
 
     private var listensForKnocks: Bool {
-        marksOnKnock && model.activeMeeting != nil && !model.isMeetingPaused && !isPrivacyLocked
+        YapKnockListening.isAllowed(
+            isSwitchedOn: marksOnKnock, isRecording: model.activeMeeting != nil, isPaused: model.isMeetingPaused,
+            isPrivacyLocked: isPrivacyLocked, isSceneActive: scenePhase == .active)
     }
 
     private func listenForKnocks(_ isWanted: Bool) {

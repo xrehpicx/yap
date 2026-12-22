@@ -25,6 +25,19 @@ public extension YapAudioOutputRoute {
     }
 }
 
+// MARK: - Knock to Mark
+
+/// When the motion sensor may be read for a knock on the back of the iPhone.
+public enum YapKnockListening {
+    /// Only for a page that is in front: not while the app is inactive or in the background, where
+    /// the sensor would go on for as long as the meeting is recorded.
+    public static func isAllowed(
+        isSwitchedOn: Bool, isRecording: Bool, isPaused: Bool, isPrivacyLocked: Bool, isSceneActive: Bool
+    ) -> Bool {
+        isSwitchedOn && isRecording && !isPaused && !isPrivacyLocked && isSceneActive
+    }
+}
+
 // MARK: - Source Tape
 
 public extension YapSourceTapeSelection {

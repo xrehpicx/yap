@@ -68,7 +68,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             vaultShutter.setVaultLocked(config.ambientEncryptWithSecureEnclave)
             VoiceLearningPolicy.shared.setVaultOn(config.ambientEncryptWithSecureEnclave)
             tellAgentContextOfAmbientVault()
+            if config.ambientEncryptWithSecureEnclave, !oldValue.ambientEncryptWithSecureEnclave { dropPendingEdit() }
         }
+    }
+    /// The locks that come on without Ambient knowing: the vault and the Mac's own screen lock.
+    private let learningLocks = DictationLockCounter()
+
+    /// Something has just locked: an edit being watched is forgotten, also if it unlocks at once.
+    private func dropPendingEdit() {
+        learningLocks.noteLocked()
+        editObserver.cancel()
     }
     /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
     /// On until the config has been read, so nothing Ambient is taken before then.
@@ -225,7 +234,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Whether anything may be learned from dictation at this moment.
     private lazy var learningGate = DictationLearningGate(
         vaultOn: { [ambientVaultSwitch] in ambientVaultSwitch.isOn },
-        privacyMuted: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
+        privacyMuted: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe },
+        // Each only goes up, so their sum moves whenever either does.
+        lockCount: { [ambientController, learningLocks] in ambientController.privacyMuteCount + learningLocks.count })
     private lazy var pauseCadence = PauseCadence(isLocked: { [learningGate] in learningGate.isLocked })
     private lazy var benchVocabulary = BenchVocabularyEngine(isLocked: { [learningGate] in learningGate.isLocked })
     private lazy var editLearning = DictationEditLearning(gate: learningGate)
@@ -605,6 +616,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
+        // A locked screen, or another user's session in front, ends an edit watch without learning.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in self?.dropPendingEdit() }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.dropPendingEdit() }
         // System sleep: rooms hand off & finalize a local snapshot; solo meetings flush/seal chunks
         // cleanly and log `.systemSleep` without preventing macOS from sleeping.
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -4047,18 +4065,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let front = NSWorkspace.shared.frontmostApplication
         guard let pid = targetFocus?.pid ?? front?.processIdentifier,
             let bundleID = targetFocus?.bundleID ?? front?.bundleIdentifier,
-            bundleID != Bundle.main.bundleIdentifier
+            bundleID != Bundle.main.bundleIdentifier,
+            !LylaControlPrivacy.isPasswordManager(bundleID: bundleID),
+            // Void from the first lock on, so an edit watched before it is never learned after it.
+            let permit = learningGate.permit()
         else { return }
         // The element captured at key-up, when its app is still the one in front.
         let element = front?.processIdentifier == targetFocus?.pid ? targetFocus?.element : nil
         let request = EditWatchRequest(
             pastedText: text, rawBeforePolish: trace.rawBeforePolish, applied: trace.learned.applied,
-            watched: trace.learned.observed, pid: pid, bundleID: bundleID, element: element, debug: config.debug,
+            watched: trace.learned.observed, pid: pid, bundleID: bundleID, element: element, mayLearn: { permit.isValid },
             onCommitted: { [editLearning] dictated, committed in
-                editLearning.learn(dictated: dictated, committed: committed, bundleID: bundleID)
+                editLearning.learn(dictated: dictated, committed: committed, bundleID: bundleID, permit: permit)
             })
         editObserver.beginWatching(request) { [weak self] result in
-            self?.handleEditResult(result)
+            self?.handleEditResult(result, permit: permit)
         }
     }
 
@@ -4068,37 +4089,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         learnedPersistence.schedule(learnedStore)
     }
 
-    private func handleEditResult(_ result: EditWatchResult) {
+    private func handleEditResult(_ result: EditWatchResult, permit: DictationLearningPermit) {
         guard config.learnFromEdits else { return }
         let outcome = result.outcome
         let userVocabulary = Set(config.vocabulary.map { $0.lowercased() })
-        var promoted: [LearnedEntry] = []
-        var pendingEntries: [LearnedEntry] = []
-        var demoted = 0
-        for id in outcome.reverts where learnedStore.recordRevert(id: id, userVocabulary: userVocabulary) {
-            demoted += 1
+        guard let record = LearnedEditRecord.apply(
+            result, to: &learnedStore, userVocabulary: userVocabulary, permit: permit)
+        else {
+            Log.info("edit-learn: dropped (locked)")
+            return
         }
-        for id in outcome.keeps { learnedStore.recordKeep(id: id) }
         for correction in outcome.corrections {
             benchVocabulary.noteCorrection(wrong: correction.wrong, right: correction.right)
-            guard let recorded = learnedStore.record(correction, bundleID: result.bundleID, userVocabulary: userVocabulary)
-            else { continue }
-            if recorded.promoted {
-                promoted.append(recorded.entry)
-            } else if recorded.entry.status == .pending {
-                pendingEntries.append(recorded.entry)
-            }
         }
+        let (promoted, pendingEntries) = (record.promoted, record.pending)
         learnedDidChange()
         Log.info(
-            "edit-learn: promoted=\(promoted.count) pending=\(pendingEntries.count) demoted=\(demoted) "
+            "edit-learn: promoted=\(promoted.count) pending=\(pendingEntries.count) demoted=\(record.demoted) "
                 + "keeps=\(outcome.keeps.count) reverts=\(outcome.reverts.count)")
-        if config.debug {
-            for entry in promoted { Log.info("edit-learn: remembered \"\(entry.heard)\" → \"\(entry.intended)\"") }
-            for entry in pendingEntries {
-                Log.info("edit-learn: noted (\(entry.count)/\(entry.sightingsNeeded)) \"\(entry.heard)\" → \"\(entry.intended)\"")
-            }
-        }
         if let first = promoted.first {
             store?.hasUnseenLearned = true
             // Only once the watch has finished, and never over a take in progress.
@@ -5152,6 +5160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 // Privacy Mute coming on also drops a dictation clip that is still being encoded.
                 if snapshot.isPrivacyMuted, self.store?.ambientSnapshot.isPrivacyMuted != true {
                     DictationAudioStore.cancelPending()
+                    self.editObserver.cancel()
                 }
                 if self.store?.ambientSnapshot != snapshot {
                     self.store?.ambientSnapshot = snapshot

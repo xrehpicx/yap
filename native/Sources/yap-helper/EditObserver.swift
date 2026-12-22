@@ -45,7 +45,9 @@ struct EditWatchRequest {
     var pid: pid_t
     var bundleID: String
     var element: AXUIElement?
-    var debug = false
+    /// Asked before every read and again before anything is reported. Once it is false the watch is
+    /// dropped with what it had seen. It has to stay false after a lock has come and gone.
+    var mayLearn: @Sendable () -> Bool = { true }
     /// What was dictated and what became of it, when the two differ. Called on the observer's own
     /// queue. Never for a secure field: those are not read.
     var onCommitted: (@Sendable (_ dictated: String, _ committed: String) -> Void)?
@@ -61,8 +63,8 @@ struct EditWatchResult {
 /// diff and timer runs on the utility `yap.edit-observer` queue, and notifications arrive on a dedicated
 /// background run loop, so neither the main thread nor the hotkey → paste path ever waits on it.
 ///
-/// Privacy: only the one field Yap pasted into, never secure fields, for at most `maxWindow` seconds. Logs carry
-/// counts and reasons only; literal words are logged in debug mode alone.
+/// Privacy: only the one field Yap pasted into, never secure fields, for at most `maxWindow` seconds,
+/// and only while `mayLearn` says so. Logs carry counts and reasons only, never a word, in debug mode too.
 final class EditObserver: @unchecked Sendable {
     enum FinishReason: String, Sendable {
         case settled
@@ -135,6 +137,10 @@ final class EditObserver: @unchecked Sendable {
             if self.request != nil { flushOnQueue(.nextTake) }
             generation += 1
             let gen = generation
+            guard request.mayLearn() else {
+                miss("locked")
+                return
+            }
             self.request = request
             self.onResult = onResult
             startedAt = Date()
@@ -183,6 +189,10 @@ final class EditObserver: @unchecked Sendable {
 
     private func captureBaseline(attempt: Int, generation gen: Int) {
         guard let request, let session else { return }
+        guard request.mayLearn() else {
+            miss("locked")
+            return
+        }
         guard session.isTargetFrontmost() else {
             miss("app-switch")
             return
@@ -251,8 +261,16 @@ final class EditObserver: @unchecked Sendable {
         }
     }
 
+    /// Drops the watch, unreported, when something has locked since it began.
+    private func dropIfLocked() -> Bool {
+        guard let request, !request.mayLearn() else { return false }
+        Log.info("edit-learn: dropped (locked)")
+        reset()
+        return true
+    }
+
     private func readAndUpdate() {
-        guard let baseline, let session else { return }
+        guard let baseline, let session, !dropIfLocked() else { return }
         guard session.isTargetFrontmost() else {
             flushOnQueue(.appSwitch)
             return
@@ -293,7 +311,7 @@ final class EditObserver: @unchecked Sendable {
     }
 
     private func flushOnQueue(_ reason: FinishReason) {
-        guard request != nil else { return }
+        guard request != nil, !dropIfLocked() else { return }
         guard let baseline, let session else {
             miss("flushed-before-baseline")
             return
@@ -316,6 +334,8 @@ final class EditObserver: @unchecked Sendable {
             reset()
             return
         }
+        // Asked again: the last read may have waited on the other app.
+        guard !dropIfLocked() else { return }
         let callback = onResult
         let finalSpan = lastNonEmptySpan
         let elapsed = Date().timeIntervalSince(startedAt)
@@ -336,14 +356,15 @@ final class EditObserver: @unchecked Sendable {
             + "corrections=\(outcome.corrections.count) keeps=\(outcome.keeps.count) reverts=\(outcome.reverts.count)"
         if outcome.skippedPolish > 0 { line += " skipped-polish=\(outcome.skippedPolish)" }
         Log.info(line)
-        if request.debug {
-            for correction in outcome.corrections {
-                Log.info("edit-learn: \"\(correction.wrong)\" → \"\(correction.right)\" (\(correction.kind.rawValue))")
-            }
-        }
         guard !outcome.isEmpty, let callback else { return }
         let result = EditWatchResult(outcome: outcome, bundleID: request.bundleID, reason: reason)
-        callbackQueue.async { callback(result) }
+        callbackQueue.async {
+            guard request.mayLearn() else {
+                Log.info("edit-learn: dropped (locked)")
+                return
+            }
+            callback(result)
+        }
     }
 
     private func miss(_ reason: String) {

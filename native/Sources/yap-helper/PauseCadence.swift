@@ -20,11 +20,40 @@ struct DictationLearningGate: Sendable {
         PhoneSyncPasteTarget.sessionUnlocked(CGSessionCopyCurrentDictionary() as? [String: Any])
     }
     var secureInput: @Sendable () -> Bool = { IsSecureEventInputEnabled() }
+    /// How many times something has locked so far. It never goes down, so a lock that came on and
+    /// went off again between two questions still shows.
+    var lockCount: @Sendable () -> Int = { 0 }
 
     var isLocked: Bool {
         DictationLearningLock.isLocked(
             vaultOn: vaultOn(), privacyMuted: privacyMuted(), sessionUnlocked: sessionUnlocked(), secureInput: secureInput())
     }
+
+    /// Leave to learn from something that takes a while, such as an edit being watched. Nil while
+    /// anything is locked.
+    func permit() -> DictationLearningPermit? {
+        // Counted first: a lock that comes on between the two makes the permit void, not valid.
+        let count = lockCount()
+        return isLocked ? nil : DictationLearningPermit(gate: self, count: count)
+    }
+}
+
+/// Good until the first lock after it was given, and never again after that.
+struct DictationLearningPermit: Sendable {
+    fileprivate let gate: DictationLearningGate
+    fileprivate let count: Int
+
+    var isValid: Bool { !gate.isLocked && gate.lockCount() == count }
+}
+
+/// Counts the locks this Mac tells Yap about as they come on. Any thread.
+final class DictationLockCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int { lock.withLock { value } }
+
+    func noteLocked() { lock.withLock { value += 1 } }
 }
 
 /// Measures the pauses inside a take: silence with speech on both sides. The silence before the

@@ -203,6 +203,79 @@ final class YapPassE3PY2TrustSeamsEcosystemWiringTests: XCTestCase {
         XCTAssertFalse(YapParityPrivateStore.savedToPhotos)
     }
 
+    // MARK: Shortcuts, the latest meeting summary
+
+    private func withStore(_ body: (YapSharedStore, UserDefaults, URL) throws -> Void) throws {
+        let id = "e3-\(UUID().uuidString)"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        let meeting = YapMeetingSession(title: "Harbour plan", startedAt: start, endedAt: start.addingTimeInterval(600))
+        store.saveMeetings([meeting])
+        try body(store, defaults, folder)
+    }
+
+    func testMeetingSummaryShortcutNeedsPrivacyLockConfirmedOff() throws {
+        try withStore { store, defaults, _ in
+            func refusal() -> YapShortcutsRefusal? {
+                do { XCTFail("Gave \(try YapGetLatestMeetingSummary().markdown(from: store).count) characters"); return nil }
+                catch { return error as? YapShortcutsRefusal }
+            }
+            // No settings: `loadSettings` guesses that the lock is off, and that is not enough.
+            XCTAssertFalse(store.loadSettings().privacyLockEnabled)
+            XCTAssertFalse(store.isPrivacyLockConfirmedOff())
+            XCTAssertEqual(refusal(), .privacyLocked)
+
+            var settings = YapSettings()
+            settings.privacyLockEnabled = true
+            store.saveSettings(settings)
+            XCTAssertEqual(refusal(), .privacyLocked)
+
+            settings.privacyLockEnabled = false
+            store.saveSettings(settings)
+            XCTAssertTrue(store.isPrivacyLockConfirmedOff())
+            XCTAssertTrue(try YapGetLatestMeetingSummary().markdown(from: store).contains("Harbour plan"))
+
+            // One copy that cannot be read.
+            defaults.set(Data("{".utf8), forKey: "yap.shared.settings.v1")
+            XCTAssertFalse(store.isPrivacyLockConfirmedOff())
+            XCTAssertEqual(refusal(), .privacyLocked)
+        }
+    }
+
+    /// Asked before reading, after reading, and when the text is ready.
+    func testMeetingSummaryShortcutIsRefusedWhenTheLockComesOnMeanwhile() throws {
+        try withStore { store, _, _ in
+            for lockedAt in 1...3 {
+                var asked = 0
+                XCTAssertThrowsError(try YapGetLatestMeetingSummary().markdown(from: store) {
+                    asked += 1
+                    return asked >= lockedAt
+                }) { XCTAssertEqual($0 as? YapShortcutsRefusal, .privacyLocked) }
+            }
+            var asked = 0
+            XCTAssertNoThrow(try YapGetLatestMeetingSummary().markdown(from: store) { asked += 1; return false })
+            XCTAssertEqual(asked, 3)
+        }
+    }
+
+    // MARK: Knock to Mark
+
+    func testKnockListeningStopsUnlessThePageIsInFront() {
+        for bits in 0..<32 {
+            let on = (0..<5).map { bits & (1 << $0) != 0 }
+            XCTAssertEqual(
+                YapKnockListening.isAllowed(
+                    isSwitchedOn: on[0], isRecording: on[1], isPaused: on[2], isPrivacyLocked: on[3], isSceneActive: on[4]),
+                on == [true, true, false, false, true], "\(on)")
+        }
+    }
+
     // MARK: The app's side
 
     func testTheAppReachesEachEngine() throws {
@@ -217,7 +290,9 @@ final class YapPassE3PY2TrustSeamsEcosystemWiringTests: XCTestCase {
             ("Yap/Views/YapVisualMomentViews.swift", "YapReceiptSplitView(receipt:"),
             ("Yap/Views/LiveMeetingView.swift", "knocks.listen("),
             ("Yap/Services/YapDictationBridge.swift", "privacyShutter.acceptResponse("),
-            ("Yap/Intents/YapActionButtonIntents.swift", "YapShortcutsGate.perform("),
+            ("Yap/Intents/YapActionButtonIntents.swift", "YapGetLatestMeetingSummary().markdown(from: .shared)"),
+            ("Yap/Views/LiveMeetingView.swift", "isSceneActive: scenePhase == .active"),
+            ("Yap/Views/LiveMeetingView.swift", ".onChange(of: listensForKnocks, initial: true)"),
         ] { XCTAssertTrue(try source(file).contains(engine), "\(file): \(engine)") }
         XCTAssertFalse(try source("Yap/Services/YapEarTape.swift").contains("isProximityMonitoringEnabled"))
         XCTAssertTrue(try source("Yap/Views/YapWhisperBriefCard.swift").contains("if model.settings.privacyLockEnabled {\n                EmptyView()"))

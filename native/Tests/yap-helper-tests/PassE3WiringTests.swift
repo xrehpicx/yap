@@ -97,6 +97,178 @@ final class PassE3WiringTests: XCTestCase {
         XCTAssertEqual(learning.vocabulary(bundleID: nil), [])
     }
 
+    private func observer(_ session: FakeFieldSession, callbackQueue: DispatchQueue) -> EditObserver {
+        var timing = EditObserver.Timing()
+        timing.baselineDelays = [0]
+        (timing.poll, timing.settle) = (30, 30)
+        return EditObserver(timing: timing, callbackQueue: callbackQueue) { _ in session }
+    }
+
+    /// Runs `work` and returns everything `Log.info` wrote meanwhile.
+    private func capturingLog(_ work: () throws -> Void) throws -> String {
+        let url = tmp.appendingPathComponent("stderr-\(UUID().uuidString.prefix(8)).txt")
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        let saved = dup(STDERR_FILENO), descriptor = open(url.path, O_WRONLY | O_APPEND)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        dup2(descriptor, STDERR_FILENO)
+        close(descriptor)
+        defer {
+            dup2(saved, STDERR_FILENO)
+            close(saved)
+        }
+        try work()
+        // The log writes on its own queue, in order: once the marker is there, so is the rest.
+        let marker = "log-marker-\(UUID().uuidString)"
+        Log.info(marker)
+        for _ in 0..<500 {
+            let text = String(decoding: try Data(contentsOf: url), as: UTF8.self)
+            if text.contains(marker) { return text }
+            usleep(10_000)
+        }
+        XCTFail("the log never caught up")
+        return ""
+    }
+
+    /// One watched edit, from the paste to `learned.json`'s store, as the app runs it. `lock` is
+    /// called once the edit is typed, and `late` when its result is waiting for the main thread.
+    private func watchedEdit(
+        counter: DictationLockCounter, switches: Switches, lock: () -> Void = {}, late: () -> Void = {}
+    ) throws -> (reported: Bool, store: LearnedStore, words: [String], reads: Int) {
+        var gate = gate(switches)
+        gate.lockCount = { counter.count }
+        let permit = try XCTUnwrap(gate.permit())
+        let folder = tmp.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let learning = DictationEditLearning(gate: gate, directory: folder)
+        let results = DispatchQueue(label: "test.edit-results")
+        let session = FakeFieldSession(text: "please open the yap core package now")
+        let observer = observer(session, callbackQueue: results)
+        var reported = false, store = LearnedStore()
+        observer.beginWatching(EditWatchRequest(
+            pastedText: "please open the yap core package now", pid: 1, bundleID: "com.apple.Notes",
+            mayLearn: { permit.isValid },
+            onCommitted: { learning.learn(dictated: $0, committed: $1, bundleID: "com.apple.Notes", permit: permit) })
+        ) {
+            reported = true
+            _ = LearnedEditRecord.apply($0, to: &store, userVocabulary: [], permit: permit)
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !session.isObserving, Date() < deadline { usleep(2_000) }
+        XCTAssertTrue(session.isObserving)
+        session.text = "please open the YapCore package now"
+        let before = session.readCount
+        lock()
+        results.suspend()
+        observer.flush(reason: .nextTake)
+        observer.waitUntilIdle()
+        late()
+        results.resume()
+        results.sync {}
+        XCTAssertFalse(observer.isWatching)
+        XCTAssertTrue(session.stopped)
+        // What was kept, asked with everything open again.
+        (switches.vault, switches.muted, switches.unlocked, switches.secure) = (false, false, true, false)
+        return (reported, store, learning.vocabulary(bundleID: nil), session.readCount - before)
+    }
+
+    func testEditObserverDropsAnEditWhenSomethingLocksBeforeItIsLearned() throws {
+        let counter = DictationLockCounter(), switches = Switches()
+        let open = try watchedEdit(counter: counter, switches: switches)
+        XCTAssertTrue(open.reported)
+        XCTAssertEqual(open.store.entries.map(\.intended), ["YapCore"])
+        XCTAssertEqual(open.words, ["YapCore"])
+
+        let locks: [(String, () -> Void)] = [
+            ("vault", { switches.vault = true }), ("mute", { switches.muted = true }),
+            ("screen", { switches.unlocked = false }), ("password", { switches.secure = true }),
+            ("on and off again", { counter.noteLocked() }),
+        ]
+        for (name, lock) in locks {
+            let dropped = try watchedEdit(counter: counter, switches: switches, lock: lock)
+            XCTAssertFalse(dropped.reported, name)
+            XCTAssertEqual(dropped.store, LearnedStore(), name)
+            XCTAssertEqual(dropped.words, [], name)
+            XCTAssertEqual(dropped.reads, 0, "\(name): the field is not read once something is locked")
+
+            // The result is on its way to the main thread when the lock comes on.
+            let late = try watchedEdit(counter: counter, switches: switches, late: lock)
+            XCTAssertFalse(late.reported, name)
+            XCTAssertEqual(late.store, LearnedStore(), name)
+        }
+    }
+
+    func testNothingIsWatchedOrRecordedOnAVoidPermit() throws {
+        let counter = DictationLockCounter(), switches = Switches()
+        var gate = gate(switches)
+        gate.lockCount = { counter.count }
+        let permit = try XCTUnwrap(gate.permit())
+        let correction = LearnedCorrection(wrong: "yap core", right: "YapCore", kind: .spelling)
+        var outcome = EditOutcome()
+        outcome.corrections = [correction]
+        let result = EditWatchResult(outcome: outcome, bundleID: "com.apple.Notes", reason: .settled)
+        var store = LearnedStore()
+        switches.vault = true
+        XCTAssertNil(gate.permit())
+        XCTAssertNil(LearnedEditRecord.apply(result, to: &store, userVocabulary: [], permit: permit))
+        counter.noteLocked()
+        switches.vault = false
+        XCTAssertNil(LearnedEditRecord.apply(result, to: &store, userVocabulary: [], permit: permit), "Unlocked again")
+        XCTAssertEqual(store, LearnedStore())
+
+        let session = FakeFieldSession(text: "please open the yap core package now")
+        let observer = observer(session, callbackQueue: .global())
+        observer.beginWatching(EditWatchRequest(
+            pastedText: "please open the yap core package now", pid: 1, bundleID: "com.apple.Notes",
+            mayLearn: { permit.isValid })) { _ in XCTFail("Reported") }
+        observer.waitUntilIdle()
+        XCTAssertFalse(observer.isWatching)
+        XCTAssertEqual(session.readCount, 0)
+        XCTAssertNotNil(LearnedEditRecord.apply(result, to: &store, userVocabulary: [], permit: try XCTUnwrap(gate.permit())))
+    }
+
+    /// The count moves at the click, so a mute taken straight off again is seen by a watch.
+    func testAPrivacyMuteSwitchedOnAndOffVoidsAPermit() throws {
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+            storage: .init(
+                meetingsRoot: tmp, cuesURL: tmp.appendingPathComponent("cues.json"),
+                loopsURL: tmp.appendingPathComponent("loops.json")))
+        let gate = DictationLearningGate(
+            vaultOn: { false }, privacyMuted: { controller.isPrivacyMutedOrAboutToBe }, sessionUnlocked: { true },
+            secureInput: { false }, lockCount: { controller.privacyMuteCount })
+        let permit = try XCTUnwrap(gate.permit())
+        XCTAssertTrue(permit.isValid)
+        controller.setPrivacyMuted(true)
+        XCTAssertFalse(permit.isValid)
+        controller.setPrivacyMuted(false)
+        _ = controller.listeningNow()
+        XCTAssertFalse(gate.isLocked)
+        XCTAssertFalse(permit.isValid)
+        XCTAssertEqual(gate.permit()?.isValid, true)
+    }
+
+    func testEditObserverLogsNoWordOfAnEdit() throws {
+        let log = try capturingLog {
+            let counter = DictationLockCounter(), switches = Switches()
+            XCTAssertTrue(try watchedEdit(counter: counter, switches: switches).reported)
+            _ = try watchedEdit(counter: counter, switches: switches, lock: { switches.vault = true })
+        }
+        XCTAssertTrue(log.contains("edit-learn: finalized reason=next-take"))
+        XCTAssertTrue(log.contains("edit-learn: dropped (locked)"))
+        for line in log.split(separator: "\n") where line.contains("edit-learn") {
+            for word in ["YapCore", "yap core", "package", "→"] { XCTAssertFalse(line.contains(word), String(line)) }
+        }
+        // The app's own lines about a result are not run here.
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
+        for file in ["App.swift", "EditObserver.swift", "EditLearn/DictationEditLearning.swift"] {
+            let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+            for line in text.split(separator: "\n") where line.contains("Log.info(") && line.contains("edit-learn") {
+                for word in [".wrong", ".right", ".heard", ".intended"] { XCTAssertFalse(line.contains(word), "\(file): \(line)") }
+            }
+        }
+    }
+
     func testDictationIsGroundedInTheOpenRepositoryUntilSomethingLocks() throws {
         let home = tmp.appendingPathComponent("home"), repo = home.appendingPathComponent("work/app")
         try FileManager.default.createDirectory(at: repo.appendingPathComponent(".git"), withIntermediateDirectories: true)

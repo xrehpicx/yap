@@ -4,7 +4,7 @@ import YapCore
 
 /// Two taps on the back of the iPhone keep the moment, in the meeting that is being recorded.
 /// `YapKnockDetector` says what a knock is. Off until it is switched on in the meeting's menu,
-/// and motion is only read while the meeting's page is up.
+/// and motion is only read while the meeting's page is up and the app is in front.
 @MainActor
 final class YapKnockToKeep {
     static let settingKey = "yap.knock-to-keep"
