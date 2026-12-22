@@ -31,15 +31,46 @@ public struct YapVocabularyTerm: Equatable, Hashable, Sendable {
 /// `resetAllLearnedData` and `init` touch the disk.
 public final class YapPersonalKeyboardModel: @unchecked Sendable {
     /// The most of each kind that is kept.
+    ///
+    /// The defaults are also the most there can be. Whatever a limit is set to, it is brought
+    /// into its range, so no caller can make the model outgrow its size.
     public struct Limits: Equatable, Sendable {
-        public var unigrams = 10_000
-        public var bigrams = 25_000
-        public var trigrams = 15_000
-        public var swipeCorrections = 512
-        public var refusals = 1_000
-        public var emoji = 512
+        public static let unigramRange = 4...10_000
+        public static let bigramRange = 1...25_000
+        public static let trigramRange = 1...15_000
+        public static let swipeCorrectionRange = 1...512
+        public static let refusalRange = 1...1_000
+        public static let emojiRange = 1...512
 
-        public init() {}
+        public var unigrams: Int { didSet { unigrams = Self.clamp(unigrams, to: Self.unigramRange) } }
+        public var bigrams: Int { didSet { bigrams = Self.clamp(bigrams, to: Self.bigramRange) } }
+        public var trigrams: Int { didSet { trigrams = Self.clamp(trigrams, to: Self.trigramRange) } }
+        public var swipeCorrections: Int {
+            didSet { swipeCorrections = Self.clamp(swipeCorrections, to: Self.swipeCorrectionRange) }
+        }
+        public var refusals: Int { didSet { refusals = Self.clamp(refusals, to: Self.refusalRange) } }
+        public var emoji: Int { didSet { emoji = Self.clamp(emoji, to: Self.emojiRange) } }
+
+        public init(
+            unigrams: Int = unigramRange.upperBound,
+            bigrams: Int = bigramRange.upperBound,
+            trigrams: Int = trigramRange.upperBound,
+            swipeCorrections: Int = swipeCorrectionRange.upperBound,
+            refusals: Int = refusalRange.upperBound,
+            emoji: Int = emojiRange.upperBound
+        ) {
+            // Observers do not run in an initializer.
+            self.unigrams = Self.clamp(unigrams, to: Self.unigramRange)
+            self.bigrams = Self.clamp(bigrams, to: Self.bigramRange)
+            self.trigrams = Self.clamp(trigrams, to: Self.trigramRange)
+            self.swipeCorrections = Self.clamp(swipeCorrections, to: Self.swipeCorrectionRange)
+            self.refusals = Self.clamp(refusals, to: Self.refusalRange)
+            self.emoji = Self.clamp(emoji, to: Self.emojiRange)
+        }
+
+        private static func clamp(_ value: Int, to range: ClosedRange<Int>) -> Int {
+            min(max(value, range.lowerBound), range.upperBound)
+        }
     }
 
     /// How many refusals of its correction put a word on the allowlist.
@@ -91,6 +122,9 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
 
     // Guarded by `diskLock`.
     private var resetStamp: UInt64 = 0
+    /// A reset whose stamp could not be written. Until it is, the file is neither read nor
+    /// written here: what was to be forgotten may still be in it.
+    private var resetIsPending = false
     private var knownFile: FileIdentity?
 
     /// Reads the saved model, if there is one. A few milliseconds when it is full, so make
@@ -540,8 +574,8 @@ extension YapPersonalKeyboardModel: YapGlidePersonalizing {
 
 extension YapPersonalKeyboardModel {
     public enum StorageError: Error {
-        /// The file is there and cannot be read: the device has not been unlocked since it
-        /// started. Nothing is written over it.
+        /// The model or its reset stamp is there and cannot be read: the device has not been
+        /// unlocked since it started. Nothing is written over it.
         case unreadable
     }
 
@@ -631,9 +665,13 @@ extension YapPersonalKeyboardModel {
     /// A stamp is left behind so that another process with the old model in memory (the app
     /// and the keyboard each have their own) forgets it too, instead of writing it back.
     ///
-    /// - Returns: whether the file is gone. The memory is wiped either way, and a file that
-    ///   could not be deleted is not read again once the stamp is written.
-    @discardableResult
+    /// The stamp goes first. Without it the file is left where it is, because deleting it
+    /// would only look like a reset: the other process would write it back.
+    ///
+    /// - Returns: whether the reset is complete, with the stamp written and the file gone. On
+    ///   `false`, tell the user and offer to try again. This model's memory is wiped either
+    ///   way. If it was the stamp that failed, this model leaves the file alone and tries the
+    ///   reset again on each `refresh` and `flush`, for as long as it lives.
     public func resetAllLearnedData() -> Bool {
         diskLock.lock()
         defer { diskLock.unlock() }
@@ -642,21 +680,41 @@ extension YapPersonalKeyboardModel {
         hasUnsavedChanges = false
         resets += 1
         lock.unlock()
-        guard let storageURL, let stampURL else { return true }
-        resetStamp = max(resetStamp, readStamp()) &+ 1
-        try? prepareFolder(of: storageURL)
-        try? Data(String(resetStamp).utf8).write(
+        guard storageURL != nil else { return true }
+        resetIsPending = true
+        do {
+            try resetDisk()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Writes the stamp, and only then deletes the file. Call with `diskLock` held.
+    private func resetDisk() throws {
+        guard let storageURL, let stampURL else { return }
+        // A stamp that cannot be read may be higher than ours: one below it would be ignored.
+        let stamp = max(resetStamp, try readStamp()) &+ 1
+        try prepareFolder(of: storageURL)
+        try Data(String(stamp).utf8).write(
             to: stampURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
-        try? FileManager.default.removeItem(at: storageURL)
+        // From here the old file counts for nothing, even if it cannot be deleted.
+        resetStamp = stamp
+        resetIsPending = false
         knownFile = nil
-        return !FileManager.default.fileExists(atPath: storageURL.path)
+        do {
+            try FileManager.default.removeItem(at: storageURL)
+        } catch CocoaError.fileNoSuchFile {
+            // Nothing had been saved.
+        }
     }
 
     /// Call with `diskLock` held.
     private func catchUp() throws {
         guard let storageURL else { return }
-        let stamp = readStamp()
+        if resetIsPending { try resetDisk() }
+        let stamp = try readStamp()
         if stamp > resetStamp {
             resetStamp = stamp
             lock.lock()
@@ -685,9 +743,18 @@ extension YapPersonalKeyboardModel {
         }
     }
 
-    private func readStamp() -> UInt64 {
-        guard let stampURL, let data = try? Data(contentsOf: stampURL) else { return 0 }
-        return UInt64(String(decoding: data.prefix(32), as: UTF8.self)) ?? 0
+    /// Zero if there has been no reset. Throws if there is a stamp and it cannot be read:
+    /// taking that for "no reset" would let old data be written back.
+    private func readStamp() throws -> UInt64 {
+        guard let stampURL else { return 0 }
+        do {
+            let data = try Data(contentsOf: stampURL)
+            return UInt64(String(decoding: data.prefix(32), as: UTF8.self)) ?? 0
+        } catch CocoaError.fileReadNoSuchFile {
+            return 0
+        } catch {
+            throw StorageError.unreadable
+        }
     }
 
     private func prepareFolder(of url: URL) throws {

@@ -41,8 +41,11 @@ struct YapWeightTable<Key: FixedWidthInteger & UnsignedInteger & Sendable>: Equa
     private(set) var days: [UInt16] = []
     let capacity: Int
 
+    /// More than any table of the model holds: a backstop, whatever is asked for.
+    static var maximumCapacity: Int { 50_000 }
+
     init(capacity: Int) {
-        self.capacity = max(capacity, 1)
+        self.capacity = min(max(capacity, 1), Self.maximumCapacity)
     }
 
     /// Rebuilds a table read from disk. `nil` unless it is one this type could have written.
@@ -419,8 +422,11 @@ struct YapWeightedStrings: Equatable, Sendable {
     private(set) var entries: [String: Entry] = [:]
     let capacity: Int
 
+    /// More than any table of the model holds: a backstop, whatever is asked for.
+    static let maximumCapacity = 2_000
+
     init(capacity: Int) {
-        self.capacity = max(capacity, 1)
+        self.capacity = min(max(capacity, 1), Self.maximumCapacity)
     }
 
     static func pair(_ first: String, _ second: String) -> String {

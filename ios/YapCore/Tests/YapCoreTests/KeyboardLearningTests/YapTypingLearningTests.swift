@@ -88,7 +88,7 @@ final class YapTypingLearningTests: XCTestCase {
     func testAWordFinishedBeforeAResetIsNotLearnedAfterIt() {
         let harness = harness()
         harness.type("hello ")
-        model.resetAllLearnedData()
+        XCTAssertTrue(model.resetAllLearnedData())
         harness.coordinator.handleDisappear()
         XCTAssertEqual(model.counts.unigrams, 0)
     }
@@ -143,7 +143,7 @@ final class YapTypingLearningTests: XCTestCase {
     func testRubbingOutASwipeAndTypingTheWordTeachesIt() {
         // Once straight after the swipe, and once after a space.
         for typesSpaceFirst in [false, true] {
-            model.resetAllLearnedData()
+            XCTAssertTrue(model.resetAllLearnedData())
             let harness = harness("we ")
             swipe(["pit", "pot"], in: harness)
             if typesSpaceFirst {
@@ -240,7 +240,7 @@ final class YapTypingLearningTests: XCTestCase {
         harness.type("a ")
         XCTAssertEqual(model.thumbDrift.drift(for: "c").dx, 0.01, accuracy: 1e-6)
 
-        model.resetAllLearnedData()
+        XCTAssertTrue(model.resetAllLearnedData())
         type("teh", drifting: drift, in: harness)
         harness.space()
         harness.type("a ")

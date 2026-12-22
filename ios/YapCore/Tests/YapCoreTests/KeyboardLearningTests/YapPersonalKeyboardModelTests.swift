@@ -42,7 +42,15 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        for file in [url, stampURL] { try? setLocked(false, file) }
         try? FileManager.default.removeItem(at: folder)
+    }
+
+    private var stampURL: URL { url.appendingPathExtension("reset") }
+
+    /// A locked file can be read, but not replaced or deleted.
+    private func setLocked(_ locked: Bool, _ file: URL) throws {
+        try FileManager.default.setAttributes([.immutable: locked], ofItemAtPath: file.path)
     }
 
     private func makeModel(stored: Bool = false, limits: YapPersonalKeyboardModel.Limits = .init()) -> YapPersonalKeyboardModel {
@@ -229,12 +237,93 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         teach("hello world", to: keyboard, times: 2)
         try keyboard.flush()
         teach("one more word", to: keyboard)
-        app.resetAllLearnedData()
+        XCTAssertTrue(app.resetAllLearnedData())
         XCTAssertFalse(try keyboard.flush(), "what it knew from before the reset is not written back")
         XCTAssertEqual(keyboard.counts.unigrams, 0)
         teach("after the reset", to: keyboard)
         XCTAssertTrue(try keyboard.flush())
         XCTAssertEqual(makeModel(stored: true).counts.unigrams, 3)
+    }
+
+    func testAResetWhoseStampCannotBeWrittenFailsAndKeepsTheFile() throws {
+        let app = makeModel(stored: true)
+        XCTAssertTrue(app.resetAllLearnedData(), "leaves a stamp to lock")
+        let keyboard = makeModel(stored: true)
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        app.refresh()
+        XCTAssertEqual(app.counts.unigrams, 2)
+        teach("more secrets", to: keyboard)
+        let saved = try Data(contentsOf: url)
+
+        try setLocked(true, stampURL)
+        XCTAssertFalse(app.resetAllLearnedData())
+        XCTAssertEqual(try Data(contentsOf: url), saved, "deleting it would only look like a reset")
+        XCTAssertEqual(app.counts.unigrams, 0)
+
+        // The keyboard has not heard of the reset, and saves. The app does not read that back,
+        // nor write over it.
+        XCTAssertTrue(try keyboard.flush())
+        app.refresh()
+        XCTAssertEqual(app.counts.unigrams, 0)
+        teach("fresh", to: app)
+        XCTAssertThrowsError(try app.flush())
+        XCTAssertEqual(app.counts.unigrams, 1, "still there to be saved later")
+
+        // Once the stamp can be written, the reset completes by itself and holds everywhere.
+        try setLocked(false, stampURL)
+        teach("yet more", to: keyboard)
+        XCTAssertTrue(try app.flush())
+        XCTAssertFalse(try keyboard.flush())
+        XCTAssertEqual(makeModel(stored: true).frequentWords(limit: 9), [])
+        XCTAssertEqual(makeModel(stored: true).counts.unigrams, 1)
+        XCTAssertEqual(makeModel(stored: true).weight(of: "fresh"), 1, accuracy: 0.01)
+    }
+
+    func testAFailedResetCanBeTriedAgain() throws {
+        let model = makeModel(stored: true)
+        XCTAssertTrue(model.resetAllLearnedData())
+        teach("secret", to: model)
+        try model.flush()
+        try setLocked(true, stampURL)
+        XCTAssertFalse(model.resetAllLearnedData())
+        XCTAssertFalse(model.resetAllLearnedData())
+        try setLocked(false, stampURL)
+        XCTAssertTrue(model.resetAllLearnedData())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testAStampThatCannotBeReadIsNotTakenForNoReset() throws {
+        let model = makeModel(stored: true)
+        teach("secret", to: model)
+        try model.flush()
+        // A folder in its place can be neither read nor replaced.
+        try FileManager.default.createDirectory(at: stampURL, withIntermediateDirectories: false)
+        XCTAssertFalse(model.resetAllLearnedData())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        let other = makeModel(stored: true)
+        XCTAssertEqual(other.counts.unigrams, 0)
+        teach("word", to: other)
+        XCTAssertThrowsError(try other.flush()) { XCTAssertTrue($0 is YapPersonalKeyboardModel.StorageError) }
+    }
+
+    func testAResetThatCannotDeleteTheFileSaysSoAndTheFileCountsForNothing() throws {
+        let app = makeModel(stored: true)
+        let keyboard = makeModel(stored: true)
+        teach("secret words", to: keyboard, times: 2)
+        try keyboard.flush()
+        teach("more", to: keyboard)
+        try setLocked(true, url)
+        XCTAssertFalse(app.resetAllLearnedData())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(makeModel(stored: true).counts.unigrams, 0)
+        XCTAssertFalse(try keyboard.flush())
+        XCTAssertEqual(keyboard.counts.unigrams, 0)
+
+        try setLocked(false, url)
+        XCTAssertTrue(app.resetAllLearnedData())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
     // MARK: Disk
@@ -368,6 +457,58 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
         XCTAssertLessThan(size, 1_500_000)
         XCTAssertTrue(makeModel(stored: true).counts == counts)
         print("Personal model, full: \(counts), \(model.approximateByteCount) bytes in memory, \(size) on disk")
+    }
+
+    func testLimitsStayInRangeHoweverTheyAreSet() {
+        typealias Limits = YapPersonalKeyboardModel.Limits
+        let fields: [(name: String, path: WritableKeyPath<Limits, Int>, range: ClosedRange<Int>)] = [
+            ("unigrams", \.unigrams, 4...10_000), ("bigrams", \.bigrams, 1...25_000),
+            ("trigrams", \.trigrams, 1...15_000), ("swipes", \.swipeCorrections, 1...512),
+            ("refusals", \.refusals, 1...1_000), ("emoji", \.emoji, 1...512)
+        ]
+        for value in [Int.max, 1_000_000, 100, 0, -1, Int.min] {
+            let made = Limits(
+                unigrams: value, bigrams: value, trigrams: value, swipeCorrections: value, refusals: value, emoji: value
+            )
+            for (name, path, range) in fields {
+                let expected = min(max(value, range.lowerBound), range.upperBound)
+                XCTAssertEqual(made[keyPath: path], expected, "\(name) made with \(value)")
+                var set = Limits()
+                XCTAssertEqual(set[keyPath: path], range.upperBound, name)
+                set[keyPath: path] = value
+                XCTAssertEqual(set[keyPath: path], expected, "\(name) set to \(value)")
+            }
+        }
+    }
+
+    func testNoTableTakesAnUnboundedCapacity() {
+        for capacity in [Int.max, 0, -1, Int.min] {
+            let isLarge = capacity > 0
+            XCTAssertEqual(YapWeightTable<UInt32>(capacity: capacity).capacity, isLarge ? 50_000 : 1)
+            XCTAssertEqual(YapWeightTable<UInt64>(capacity: capacity).capacity, isLarge ? 50_000 : 1)
+            XCTAssertEqual(YapWeightedStrings(capacity: capacity).capacity, isLarge ? 2_000 : 1)
+            XCTAssertEqual(YapPersonalVocabulary(capacity: capacity).capacity, isLarge ? 60_000 : 4)
+        }
+    }
+
+    func testAModelWithExtremeLimitsStaysBoundedAndWorks() throws {
+        for value in [Int.max, 0, Int.min] {
+            let limits = YapPersonalKeyboardModel.Limits(
+                unigrams: value, bigrams: value, trigrams: value, swipeCorrections: value, refusals: value, emoji: value
+            )
+            let model = makeModel(stored: true, limits: limits)
+            for number in 0..<11_000 {
+                model.recordWord(word(number), previous: word(number / 2), beforePrevious: word(number / 3), isSensitiveField: false)
+            }
+            XCTAssertLessThanOrEqual(model.counts.unigrams, limits.unigrams)
+            XCTAssertLessThanOrEqual(model.counts.bigrams, limits.bigrams)
+            XCTAssertLessThanOrEqual(model.counts.trigrams, limits.trigrams)
+            XCTAssertGreaterThan(model.counts.unigrams, 0)
+            XCTAssertLessThan(model.approximateByteCount, 1_500_000)
+            try model.flush()
+            XCTAssertTrue(makeModel(stored: true, limits: limits).counts == model.counts)
+            XCTAssertTrue(model.resetAllLearnedData())
+        }
     }
 
     func testTheWordsThatCountLeastGoFirst() {

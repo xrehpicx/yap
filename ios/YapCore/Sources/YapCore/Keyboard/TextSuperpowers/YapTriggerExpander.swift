@@ -23,6 +23,7 @@ public struct YapTriggerExpander: Equatable, Sendable {
         public var text: String
     }
 
+    /// The most that are kept, the user's own and iOS's shortcuts together.
     public static let maximumTriggers = 200
     public static let maximumTriggerLength = 32
     public static let maximumExpansionLength = 2_000
@@ -38,26 +39,34 @@ public struct YapTriggerExpander: Equatable, Sendable {
     ///   - userTriggers: What the user set up, such as `;addr`. One that is empty, too long
     ///     or has a space in it is left out.
     ///   - shortcuts: iOS text replacements: `YapSupplementaryVocabulary.shortcuts`.
+    ///
+    /// Past `maximumTriggers` in all, the shortcuts are dropped before any of the user's own,
+    /// and within each the last in alphabetical order go first.
     public init(
         userTriggers: [String: String] = [:],
         shortcuts: [String: String] = [:],
         calendar: Calendar = .current,
         locale: Locale = .current
     ) {
-        var custom: [String: String] = [:]
-        for source in [shortcuts, userTriggers] {
-            let usable = source.filter {
-                !$0.key.isEmpty && $0.key.count <= Self.maximumTriggerLength
-                    && !$0.key.contains(where: \.isWhitespace)
-                    && !$0.value.isEmpty && $0.value.count <= Self.maximumExpansionLength
-            }
-            for key in usable.keys.sorted().prefix(Self.maximumTriggers) {
-                custom[key.lowercased()] = usable[key]
-            }
-        }
-        self.custom = custom
+        let own = Self.usable(userTriggers)
+        let merged = Self.usable(shortcuts).merging(own) { _, own in own }
+        let kept = own.keys.sorted() + merged.keys.filter { own[$0] == nil }.sorted()
+        custom = Dictionary(uniqueKeysWithValues: kept.prefix(Self.maximumTriggers).map { ($0, merged[$0] ?? "") })
         self.calendar = calendar
         self.locale = locale
+    }
+
+    /// The triggers that can be used, lowercased. Of two that differ only in case, the last
+    /// in order is kept, so the same triggers always give the same table.
+    private static func usable(_ source: [String: String]) -> [String: String] {
+        var usable: [String: String] = [:]
+        for (trigger, text) in source.sorted(by: { $0.key < $1.key })
+        where !trigger.isEmpty && trigger.count <= maximumTriggerLength
+            && !trigger.contains(where: \.isWhitespace)
+            && !text.isEmpty && text.count <= maximumExpansionLength {
+            usable[trigger.lowercased()] = text
+        }
+        return usable
     }
 
     /// What `trigger` stands for at `date`, whatever its case. `nil` if it is not one.

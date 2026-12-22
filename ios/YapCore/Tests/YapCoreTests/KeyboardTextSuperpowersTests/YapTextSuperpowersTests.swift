@@ -232,6 +232,43 @@ final class YapTextSuperpowersTests: XCTestCase {
         }
     }
 
+    func testTheUsersTriggersAndShortcutsShareOneLimit() throws {
+        let most = YapTriggerExpander.maximumTriggers
+        func table(_ prefix: String, _ count: Int, _ text: String) -> [String: String] {
+            Dictionary(uniqueKeysWithValues: (0..<count).map { (prefix + String(format: "%03d", $0), text) })
+        }
+        func kept(_ expander: YapTriggerExpander, _ keys: [String: String]) -> [String] {
+            keys.keys.filter { expander.expansion(of: $0) != nil }.sorted()
+        }
+
+        // Shortcuts sort before the user's own here, and still give way to them.
+        let own = table(";u", 150, "own")
+        let shortcuts = table("!s", 150, "ios")
+        let both = try expander(own, shortcuts: shortcuts)
+        XCTAssertEqual(kept(both, own).count, 150)
+        XCTAssertEqual(kept(both, shortcuts), Array(shortcuts.keys.sorted().prefix(most - 150)))
+
+        // More of either than fit, alone or together.
+        let manyOwn = table(";u", most + 50, "own")
+        let manyShortcuts = table("!s", most + 50, "ios")
+        let full = try expander(manyOwn, shortcuts: manyShortcuts)
+        XCTAssertEqual(kept(full, manyOwn), Array(manyOwn.keys.sorted().prefix(most)))
+        XCTAssertEqual(kept(full, manyShortcuts), [])
+        XCTAssertEqual(kept(try expander(shortcuts: manyShortcuts), manyShortcuts).count, most)
+        XCTAssertEqual(full, try expander(manyOwn, shortcuts: manyShortcuts), "the same every time")
+
+        // One in both, whatever its case, takes one place and has the user's text.
+        let shared = table(";U", most, "ios")
+        let overlapping = try expander(table(";u", most - 1, "own"), shortcuts: shared)
+        XCTAssertEqual(kept(overlapping, shared).count, most)
+        XCTAssertEqual(overlapping.expansion(of: ";u000"), "own")
+        XCTAssertEqual(overlapping.expansion(of: ";u199"), "ios")
+
+        // Ones that cannot be used take no place.
+        let unusable = Dictionary(uniqueKeysWithValues: (0..<most).map { ("! \($0)", "x") })
+        XCTAssertEqual(kept(try expander(unusable, shortcuts: shortcuts), shortcuts).count, 150)
+    }
+
     // MARK: Speed
 
     func testEveryEngineTakesUnderAMillisecond() {
