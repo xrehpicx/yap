@@ -6,6 +6,9 @@ import XCTest
 /// Seams, capitals, the steady suggestion bar, the held Delete, the Send guard, the ghosts and
 /// the haptics: `Keyboard/PolishCore`.
 final class YapKeyboardPolishCoreTests: XCTestCase {
+    /// Times no clock that counts from startup can show.
+    private let impossibleTimes: [TimeInterval] = [-1, -0.001, .nan, .infinity, -.infinity]
+
     // MARK: - Seams
 
     private func seam(
@@ -331,6 +334,59 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         XCTAssertEqual(gate.count, 0)
     }
 
+    func testABarStateNeedsATimeThatCanBe() {
+        var gate = YapSuggestionStabilityGate<String>()
+        for time in impossibleTimes { gate.record(["bad"], at: time) }
+        XCTAssertEqual(gate.count, 0)
+        gate.record(["a"], at: 1)
+        for time in impossibleTimes {
+            gate.record(["bad"], at: time)
+            XCTAssertNil(gate.resolveTap(slot: 0, touchDownTimestamp: time), "\(time)")
+        }
+        XCTAssertEqual(gate.count, 1)
+        XCTAssertEqual(gate.resolveTap(slot: 0, touchDownTimestamp: 2)?.suggestion, "a")
+    }
+
+    func testABarStateBehindTheLastCountsAsTheSameMoment() {
+        var gate = YapSuggestionStabilityGate<String>()
+        gate.record(["a"], at: 1)
+        gate.record(["b"], at: 5)
+        gate.record(["c"], at: 3)
+        XCTAssertEqual(gate.resolveTap(slot: 0, touchDownTimestamp: 4)?.suggestion, "a", "not from the past")
+        XCTAssertEqual(gate.resolveTap(slot: 0, touchDownTimestamp: 6)?.suggestion, "c", "and not lost")
+    }
+
+    func testAStateKeepsEightSlotsAtMost() {
+        var gate = YapSuggestionStabilityGate<Int>()
+        gate.record(Array(0..<10_000), at: 1)
+        XCTAssertEqual(gate.resolveTap(slot: 7, touchDownTimestamp: 2)?.suggestion, 7)
+        XCTAssertNil(gate.resolveTap(slot: 8, touchDownTimestamp: 2))
+        XCTAssertNil(gate.resolveTap(slot: 9_999, touchDownTimestamp: 2))
+        gate.record(Array(0..<9), at: 3)
+        XCTAssertEqual(gate.count, 1, "the slots that are kept did not change")
+    }
+
+    func testWhatHoldsTypedTextDoesNotPrintIt() {
+        var gate = YapSuggestionStabilityGate<String>()
+        gate.record(["secret"], at: 1)
+        var pacer = YapDeleteSeamPacer()
+        pacer.dictationLanded("my secret", at: 1)
+        pacer.pasteLanded("secret", before: "my ")
+        pacer.dictationLanded("my secret", at: 2)
+        let values: [Any] = [
+            gate, gate.resolveTap(slot: 0, touchDownTimestamp: 2)!, pacer,
+            pacer.deleteTapped(contextBefore: nil, at: 2)!,
+            YapCapsFix(replacement: "secret", kind: .doubleCapital, confidence: .apply, releasesCapsLock: false)
+        ]
+        for value in values {
+            var dumped = ""
+            dump(value, to: &dumped)
+            for text in ["\(value)", String(reflecting: value), dumped] {
+                XCTAssertFalse(text.contains("secret"), text)
+            }
+        }
+    }
+
     // MARK: - A held Delete
 
     /// Runs a held Delete to the end, and returns the text at each pause with its seam.
@@ -415,6 +471,30 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One. ", at: 1.61).deleteCount, 2)
     }
 
+    func testAHeldDeleteTakesNothingAtATimeThatCannotBe() {
+        var pacer = YapDeleteSeamPacer()
+        pacer.beginHold(contextBefore: "One. Two")
+        for time in impossibleTimes {
+            XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One. Two", at: time), YapDeletePacerStep(deleteCount: 0))
+        }
+        XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One. Two", at: 10).deleteCount, 3)
+        XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One. ", at: 10.2).pause ?? 0, 0.25, accuracy: 1e-9)
+
+        // Neither nonsense nor a clock that went back ends the pause early, or is felt again.
+        for time in impossibleTimes + [10.1, 3] {
+            let step = pacer.nextWordDelete(contextBefore: "One. ", at: time)
+            XCTAssertEqual(step.deleteCount, 0, "\(time)")
+            XCTAssertEqual(step.pause ?? 0, 0.25, accuracy: 1e-9, "\(time)")
+            XCTAssertEqual(step.seam, .sentenceEnd)
+            XCTAssertNil(step.hapticEvent)
+        }
+        XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One. ", at: 10.45).deleteCount, 2)
+        XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One", at: 10.3).deleteCount, 0)
+
+        pacer.beginHold(contextBefore: "One")
+        XCTAssertEqual(pacer.nextWordDelete(contextBefore: "One", at: 4).deleteCount, 3, "a new hold is not stuck")
+    }
+
     // MARK: - The first Delete after dictation
 
     private func warm(_ dictated: String, before: String = "", after elapsed: TimeInterval = 1) -> YapWarmDictationDelete? {
@@ -462,6 +542,52 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         XCTAssertEqual(pacer.deleteTapped(contextBefore: String(long.suffix(60)), at: 6.5)?.undoText, " word ")
     }
 
+    func testAWarmDeleteNeedsTimesThatCanBe() {
+        for time in impossibleTimes {
+            var pacer = YapDeleteSeamPacer()
+            pacer.dictationLanded("go home", at: time)
+            XCTAssertNil(pacer.deleteTapped(contextBefore: "go home", at: 1), "\(time)")
+            XCTAssertNil(pacer.deleteTapped(contextBefore: "go home", at: time), "\(time)")
+
+            pacer.dictationLanded("go home", at: 2)
+            XCTAssertNil(pacer.deleteTapped(contextBefore: "go home", at: time), "\(time)")
+            XCTAssertNil(pacer.deleteTapped(contextBefore: "go home", at: 3), "that was the first Delete")
+
+            pacer.dictationLanded("go home", at: 4)
+            pacer.dictationLanded("go away", at: time)
+            XCTAssertNil(pacer.deleteTapped(contextBefore: nil, at: 5), "the older dictation is not at the cursor")
+        }
+        var pacer = YapDeleteSeamPacer()
+        pacer.dictationLanded("go home", at: 10)
+        pacer.dictationLanded("go away", at: 9)
+        XCTAssertNil(pacer.deleteTapped(contextBefore: "go away", at: 11), "landed before what came before it")
+        pacer.reset()
+        pacer.dictationLanded("go home", at: 1)
+        XCTAssertNotNil(pacer.deleteTapped(contextBefore: "go home", at: 1), "another field, another clock")
+    }
+
+    func testOnlyTheLastDictatedWordIsKept() {
+        // One word that is too long, by characters or by bytes, is not kept either.
+        let limit = YapDeleteSeamPacer.warmWordLimit
+        XCTAssertEqual(warm(String(repeating: "a", count: limit))?.deleteCount, limit)
+        XCTAssertEqual(warm("so " + String(repeating: "a", count: limit - 1))?.deleteCount, limit)
+        XCTAssertNil(warm("so " + String(repeating: "a", count: limit)))
+        XCTAssertNil(warm(String(repeating: "a", count: 100_000)))
+        XCTAssertNil(warm("so a" + String(repeating: "\u{301}", count: 1_000)), "one character, two thousand bytes")
+
+        // The size of the state does not follow the size of the transcript.
+        let transcript = String(repeating: "private words ", count: 5_000) + "the end."
+        XCTAssertEqual(warm(transcript)?.undoText, " end.")
+        XCTAssertEqual(warm(transcript, before: "Hi. ")?.undoText, " end.")
+        var pacer = YapDeleteSeamPacer()
+        pacer.dictationLanded(transcript, at: 1)
+        XCTAssertEqual(pacer.warmDictation?.lastWord, " end.", "the only text there is")
+        XCTAssertEqual(pacer.warmDictation?.endLength, YapPolishTextPosition.length)
+        XCTAssertNil(pacer.deleteTapped(contextBefore: "other words, and then the end.", at: 2), "another text")
+        pacer.dictationLanded(transcript, at: 3)
+        XCTAssertNil(pacer.deleteTapped(contextBefore: "the end.", at: 4), "the rest is gone")
+    }
+
     // MARK: - Send guard
 
     func testSendGivesUpItsLeadingAndTopEdgesInTheMiddleOfAWord() {
@@ -490,6 +616,28 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         XCTAssertGreaterThan(tiny.height, 8)
     }
 
+    func testAFrameWithAnyPartThatIsNotANumberIsLeftAlone() {
+        func parts(_ rect: CGRect) -> [CGFloat] { [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height] }
+        let good: [CGFloat] = [300, 160, 90, 54]
+        for index in 0..<4 {
+            for bad in [CGFloat.nan, .infinity, -.infinity] {
+                var values = good
+                values[index] = bad
+                let frame = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+                let result = YapSendGuard.hitFrame(returnKeyType: .send, isMidWord: true, hitFrame: frame)
+                for (before, after) in zip(parts(frame), parts(result)) {
+                    XCTAssertTrue(before == after || (before.isNaN && after.isNaN), "\(frame) became \(result)")
+                }
+            }
+        }
+        for size in [CGSize(width: 0, height: 54), CGSize(width: 90, height: 0), CGSize(width: -90, height: 54)] {
+            let frame = CGRect(origin: CGPoint(x: 300, y: 160), size: size)
+            let result = YapSendGuard.hitFrame(returnKeyType: .send, isMidWord: true, hitFrame: frame)
+            XCTAssertEqual(result.origin, frame.origin)
+            XCTAssertEqual(result.size, frame.size)
+        }
+    }
+
     // MARK: - Slip or glide
 
     func testLessThanFourTenthsOfAKeyIsASlip() {
@@ -501,6 +649,18 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         let thereAndBack = [CGPoint(x: 10, y: 10), CGPoint(x: 40, y: 50), CGPoint(x: 11, y: 10)]
         XCTAssertEqual(YapTouchTravelPolicy.drift(of: thereAndBack), 50, accuracy: 1e-9)
         XCTAssertEqual(YapTouchTravelPolicy.drift(of: []), 0)
+    }
+
+    func testDriftPassesOverPointsThatAreNotPlaces() {
+        let bad = [CGPoint(x: CGFloat.nan, y: 0), CGPoint(x: 0, y: CGFloat.infinity), CGPoint(x: -CGFloat.infinity, y: 0)]
+        for point in bad {
+            XCTAssertEqual(YapTouchTravelPolicy.drift(of: [point]), 0)
+            XCTAssertEqual(YapTouchTravelPolicy.drift(of: [point, .zero, CGPoint(x: 3, y: 4)]), 5, accuracy: 1e-9)
+            XCTAssertEqual(YapTouchTravelPolicy.drift(of: [.zero, CGPoint(x: 3, y: 4), point]), 5, accuracy: 1e-9)
+            XCTAssertEqual(YapTouchTravelPolicy.drift(of: [.zero, point, CGPoint(x: 3, y: 4)]), 5, accuracy: 1e-9)
+        }
+        let huge = CGFloat.greatestFiniteMagnitude
+        XCTAssertTrue(YapTouchTravelPolicy.drift(of: [CGPoint(x: -huge, y: 0), CGPoint(x: huge, y: 0)]).isFinite)
     }
 
     func testASecondFingerTypesTheFirstKeyAtOnce() {
@@ -595,6 +755,32 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
                 XCTAssertTrue((0...0.28 + 1e-9).contains(opacity), "\(opacity)")
             }
         }
+    }
+
+    func testTheOpacityIsZeroAtATimeThatCannotBe() {
+        var (fadingOut, last) = typist(gap: 0.2)
+        var fadingIn = fadingOut
+        fadingIn.backspaceTapped(at: last + 0.1)
+        fadingIn.keyTapped(at: last + 0.2)
+        fadingOut.keyTapped(at: last + 3)
+        for tracker in [YapBlankThemeHesitationTracker(), fadingIn, fadingOut] {
+            var copy = tracker
+            for time in impossibleTimes {
+                XCTAssertEqual(tracker.opacity(at: time), 0, "\(time)")
+                XCTAssertNil(tracker.nextUpdate(after: time), "\(time)")
+                copy.keyTapped(at: time)
+                copy.backspaceTapped(at: time)
+            }
+            XCTAssertEqual(copy, tracker, "and nothing is remembered of it")
+        }
+    }
+
+    func testAKeyBehindTheLastCountsAsTheSameMoment() {
+        var (tracker, last) = typist(gap: 0.2)
+        tracker.keyTapped(at: 0.5)
+        XCTAssertEqual(tracker.medianGap ?? 0, 0.2, accuracy: 1e-9)
+        XCTAssertEqual(tracker.opacity(at: last + 0.85), 0, accuracy: 1e-9, "the hesitation is still counted from the last")
+        XCTAssertEqual(tracker.opacity(at: last + 5), 0.28, accuracy: 1e-9)
     }
 
     // MARK: - Haptics: the table
@@ -743,7 +929,7 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         var generator = SystemRandomNumberGenerator()
         var now = 0.0
         var played = -1.0
-        var owed: (token: UInt64, at: TimeInterval)?
+        var owed: (token: UUID, at: TimeInterval)?
         for _ in 0..<5000 {
             now += Double.random(in: 0.001...0.06, using: &generator)
             if let due = owed, due.at <= now {
@@ -817,6 +1003,29 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         XCTAssertNotNil(fast.command(for: .cursorTick, at: 3), "slowing down brings them back")
     }
 
+    func testNothingIsFeltAtATimeThatCannotBe() {
+        var engine = YapHapticChoreographyEngine()
+        XCTAssertNotNil(engine.command(for: .character("a"), at: 5))
+        let before = engine
+        for event in everyEvent {
+            for time in impossibleTimes + [4.9, 0] {
+                XCTAssertNil(engine.command(for: event, at: time), "\(event) at \(time)")
+            }
+        }
+        XCTAssertEqual(engine, before, "and nothing is remembered of it")
+        XCTAssertEqual(engine.command(for: .character("b"), at: 5.09)?.intensity ?? 0, 0.36, accuracy: 1e-9)
+        engine.reset()
+        XCTAssertNotNil(engine.command(for: .character("a"), at: 1), "another field, another clock")
+        XCTAssertEqual(YapHapticChoreographyEngine.velocityScale(interval: .nan), 1)
+    }
+
+    func testASilentEventMovesTheClockToo() {
+        var engine = YapHapticChoreographyEngine()
+        XCTAssertNil(engine.command(for: .glideStart, at: 5))
+        XCTAssertNil(engine.command(for: .character("a"), at: 4))
+        XCTAssertNotNil(engine.command(for: .character("a"), at: 5))
+    }
+
     // MARK: - Haptics: tells
 
     func testACorrectionIsTwoTicks() {
@@ -827,7 +1036,7 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         guard let followUp = command?.followUp else { return XCTFail("no second tick") }
         XCTAssertEqual(followUp.delayMs, 75)
         XCTAssertNil(engine.followUpDue(cancelToken: followUp.cancelToken, at: 1.05), "too early")
-        XCTAssertNil(engine.followUpDue(cancelToken: followUp.cancelToken + 1, at: 1.075))
+        XCTAssertNil(engine.followUpDue(cancelToken: UUID(), at: 1.075))
         XCTAssertEqual(
             engine.followUpDue(cancelToken: followUp.cancelToken, at: 1.075), YapHapticCommand(generator: .rigid, intensity: 0.6)
         )
@@ -857,6 +1066,44 @@ final class YapKeyboardPolishCoreTests: XCTestCase {
         engine.reset()
         XCTAssertNil(engine.followUpDue(cancelToken: fourth, at: 4.075))
         XCTAssertEqual(Set([token, second, third, fourth]).count, 4)
+    }
+
+    func testTheSecondTickNeedsATimeThatCanBe() {
+        var engine = YapHapticChoreographyEngine()
+        let token = engine.command(for: .spaceAutocorrected, at: 1)!.followUp!.cancelToken
+        for time in impossibleTimes + [0.9] {
+            XCTAssertNil(engine.followUpDue(cancelToken: token, at: time), "\(time)")
+        }
+        XCTAssertNotNil(engine.followUpDue(cancelToken: token, at: 1.075), "a bad reading does not use it up")
+
+        // An event later than the timer says it is.
+        let second = engine.command(for: .spaceAutocorrected, at: 2)!.followUp!.cancelToken
+        XCTAssertNil(engine.command(for: .glideCrossing, at: 2.09))
+        XCTAssertNil(engine.followUpDue(cancelToken: second, at: 2.08))
+
+        // A key that says it went down at no time at all did go down.
+        for time in impossibleTimes + [2.5] {
+            engine.reset()
+            let token = engine.command(for: .spaceAutocorrected, at: 3)!.followUp!.cancelToken
+            XCTAssertNil(engine.command(for: .character("a"), at: time))
+            XCTAssertNil(engine.followUpDue(cancelToken: token, at: 3.075), "\(time)")
+        }
+    }
+
+    func testNoTwoSecondTicksShareAToken() {
+        var tokens: Set<UUID> = []
+        var stale: UUID?
+        // A new engine for each theme, as the keyboard may make one.
+        for _ in 0..<20 {
+            var engine = YapHapticChoreographyEngine()
+            for index in 1...50 {
+                let token = engine.command(for: .spaceAutocorrected, at: Double(index))!.followUp!.cancelToken
+                XCTAssertTrue(tokens.insert(token).inserted)
+                if let stale { XCTAssertNil(engine.followUpDue(cancelToken: stale, at: Double(index) + 0.075)) }
+                stale = token
+            }
+        }
+        XCTAssertEqual(tokens.count, 1000)
     }
 
     func testANearMissTakesThePlaceOfTheSpaceTick() {

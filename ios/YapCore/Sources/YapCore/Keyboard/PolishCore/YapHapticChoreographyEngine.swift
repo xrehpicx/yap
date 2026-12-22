@@ -24,10 +24,11 @@ public struct YapHapticFollowUp: Equatable, Sendable {
     public var generator: YapHapticGeneratorKind
     public var intensity: Double
     /// Hand this back to `followUpDue` when the delay is over. It is refused by then if another
-    /// key went down in the meantime.
-    public var cancelToken: UInt64
+    /// key went down in the meantime. No two are ever the same, not even from two engines, so a
+    /// timer that outlives its engine cannot set off a tick of the next one.
+    public var cancelToken: UUID
 
-    public init(delayMs: Int, generator: YapHapticGeneratorKind, intensity: Double, cancelToken: UInt64) {
+    public init(delayMs: Int, generator: YapHapticGeneratorKind, intensity: Double, cancelToken: UUID) {
         self.delayMs = delayMs
         self.generator = generator
         self.intensity = YapHapticCommand.clamped(intensity)
@@ -273,11 +274,12 @@ public enum YapSpaceTell: String, CaseIterable, Sendable {
 
 // MARK: - Engine
 
-/// Decides what is felt, and when nothing is. The same calls always give the same commands: it
-/// reads no clock and plays nothing.
+/// Decides what is felt, and when nothing is. The same calls always give the same commands, but
+/// for the tokens: it reads no clock and plays nothing.
 ///
 /// Times are seconds on any clock that only goes forward, the same one for every call:
-/// `UITouch.timestamp` and `ProcessInfo.systemUptime` agree.
+/// `UITouch.timestamp` and `ProcessInfo.systemUptime` agree. A time that is negative, not finite
+/// or behind the last one is refused, and nothing is felt. `reset` starts the clock afresh.
 public struct YapHapticChoreographyEngine: Equatable, Sendable {
     /// No two ticks are closer together than this, or they smear into one.
     public static let minimumSpacing: TimeInterval = 0.045
@@ -302,7 +304,7 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
     private static let clockTolerance: TimeInterval = 1e-6
 
     private struct PendingFollowUp: Equatable, Sendable {
-        var token: UInt64
+        var token: UUID
         var dueAt: TimeInterval
         var generator: YapHapticGeneratorKind
         var intensity: Double
@@ -312,6 +314,8 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
     /// A sound pack is playing key sounds. Heard and felt together, less has to be felt.
     public var isSoundPackActive: Bool
 
+    /// The last event that was believed, felt or not.
+    private var lastEventAt: TimeInterval?
     private var lastPlayedAt: TimeInterval?
     private var lastKeyAt: TimeInterval?
     /// Walls already felt, until the finger moves away.
@@ -319,7 +323,6 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
     private var pending: PendingFollowUp?
     /// The movements of the last quarter second, felt or not.
     private var movements: [TimeInterval] = []
-    private var nextToken: UInt64 = 1
 
     public init(surface: YapHapticSurface = .standard, isSoundPackActive: Bool = false) {
         self.surface = surface
@@ -328,6 +331,7 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
 
     /// The keyboard went away, or another field came up. Tokens handed out before stay refused.
     public mutating func reset() {
+        lastEventAt = nil
         lastPlayedAt = nil
         lastKeyAt = nil
         walls = []
@@ -344,8 +348,11 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
     public mutating func command(
         for event: YapHapticEvent, at now: TimeInterval, isTouch: Bool = true
     ) -> YapHapticCommand? {
-        guard isTouch, now.isFinite, event != .keyUp else { return nil }
+        guard isTouch, event != .keyUp else { return nil }
+        // The key did go down, whatever time it says it was.
         if event.isTouchDown { pending = nil }
+        guard YapPolishClock.isValid(now, after: lastEventAt) else { return nil }
+        lastEventAt = now
 
         // Typing speed is that of the keys, felt or not.
         var scale = 1.0
@@ -383,10 +390,13 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
 
     /// The delay of a second tick is over.
     ///
-    /// - Returns: `nil` when another key went down in the meantime, or the tick is too late to
-    ///   be understood.
-    public mutating func followUpDue(cancelToken: UInt64, at now: TimeInterval) -> YapHapticCommand? {
-        guard let due = pending, due.token == cancelToken, now >= due.dueAt - Self.clockTolerance else { return nil }
+    /// - Returns: `nil` when another key went down in the meantime, the tick is too late to be
+    ///   understood, or the time is refused.
+    public mutating func followUpDue(cancelToken: UUID, at now: TimeInterval) -> YapHapticCommand? {
+        guard YapPolishClock.isValid(now, after: lastEventAt), let due = pending, due.token == cancelToken,
+              now >= due.dueAt - Self.clockTolerance
+        else { return nil }
+        lastEventAt = now
         pending = nil
         guard now <= due.dueAt + Self.followUpGrace, hasPassedFloor(at: now) else { return nil }
         lastPlayedAt = now
@@ -405,9 +415,8 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
 
     private mutating func scheduleFollowUp(at now: TimeInterval) -> YapHapticFollowUp {
         let followUp = YapHapticFollowUp(
-            delayMs: Self.autocorrectDelayMs, generator: .rigid, intensity: trimmed(0.6), cancelToken: nextToken
+            delayMs: Self.autocorrectDelayMs, generator: .rigid, intensity: trimmed(0.6), cancelToken: UUID()
         )
-        nextToken &+= 1
         pending = PendingFollowUp(
             token: followUp.cancelToken, dueAt: now + Double(followUp.delayMs) / 1000,
             generator: followUp.generator, intensity: followUp.intensity
@@ -436,6 +445,7 @@ public struct YapHapticChoreographyEngine: Equatable, Sendable {
     /// 1 for keys a quarter of a second apart or more, falling in a straight line to 0.6 at 90
     /// milliseconds.
     public static func velocityScale(interval: TimeInterval) -> Double {
+        guard !interval.isNaN else { return 1 }
         let progress = (interval - fastInterval) / (relaxedInterval - fastInterval)
         return fastTypingScale + (1 - fastTypingScale) * min(max(progress, 0), 1)
     }

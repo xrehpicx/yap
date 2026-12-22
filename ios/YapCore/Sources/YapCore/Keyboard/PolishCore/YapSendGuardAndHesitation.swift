@@ -17,17 +17,23 @@ public enum YapSendGuard {
     /// Only a Send key, only in the middle of a word. The key is drawn as before, and the strip
     /// it gives up goes to whichever key is nearest.
     ///
-    /// - Parameter hitFrame: The key's own hit frame, in a deck that runs from left to right.
+    /// - Parameter hitFrame: The key's own hit frame, in a deck that runs from left to right. One
+    ///   that is empty, or has a part that is not a finite number, comes back as it is.
     public static func hitFrame(returnKeyType: YapReturnKeyType, isMidWord: Bool, hitFrame: CGRect) -> CGRect {
-        guard returnKeyType == .send, isMidWord, !hitFrame.isNull, !hitFrame.isInfinite, !hitFrame.isEmpty else {
-            return hitFrame
-        }
-        let frame = hitFrame.standardized
-        let leading = min(frame.width * leadingFraction, maximumLeadingInset)
-        let top = min(frame.height * topFraction, maximumTopInset)
+        guard returnKeyType == .send, isMidWord, isUsable(hitFrame) else { return hitFrame }
+        let leading = min(hitFrame.size.width * leadingFraction, maximumLeadingInset)
+        let top = min(hitFrame.size.height * topFraction, maximumTopInset)
         return CGRect(
-            x: frame.minX + leading, y: frame.minY + top, width: frame.width - leading, height: frame.height - top
+            x: hitFrame.origin.x + leading, y: hitFrame.origin.y + top,
+            width: hitFrame.size.width - leading, height: hitFrame.size.height - top
         )
+    }
+
+    /// Each part is looked at by itself: `isEmpty` and `isInfinite` let NaN through. They are not
+    /// enough the other way round either, as every part of `CGRect.infinite` is finite.
+    private static func isUsable(_ rect: CGRect) -> Bool {
+        rect.origin.x.isFinite && rect.origin.y.isFinite && rect.size.width.isFinite && rect.size.height.isFinite
+            && rect.size.width > 0 && rect.size.height > 0 && !rect.isInfinite
     }
 }
 
@@ -53,10 +59,20 @@ public enum YapTouchTravelPolicy {
         return abs(drift) < slipFraction * keyPitch ? .tap : .glide
     }
 
-    /// The furthest `path` goes from where it starts.
+    /// The furthest `path` goes from where it starts. Always finite: a point that is not a place
+    /// is passed over, and so is a distance too large to be a number.
     public static func drift(of path: [CGPoint]) -> CGFloat {
-        guard let origin = path.first else { return 0 }
-        return path.reduce(0) { max($0, hypot($1.x - origin.x, $1.y - origin.y)) }
+        var origin: CGPoint?
+        var furthest: CGFloat = 0
+        for point in path where point.x.isFinite && point.y.isFinite {
+            guard let start = origin else {
+                origin = point
+                continue
+            }
+            let distance = hypot(point.x - start.x, point.y - start.y)
+            if distance.isFinite { furthest = max(furthest, distance) }
+        }
+        return furthest
     }
 
     /// A second finger came down. A first finger that is tapping has its key typed at once, so
@@ -71,7 +87,8 @@ public enum YapTouchTravelPolicy {
 /// On a theme with no letters: how clearly the letters show through when the user loses their
 /// way. Not at all while they type.
 ///
-/// Times are seconds on any clock that only goes forward, the same one for every call.
+/// Times are seconds on any clock that only goes forward, the same one for every call. One that is
+/// negative or not finite is ignored, and a key behind the last one counts as the same moment.
 public struct YapBlankThemeHesitationTracker: Equatable, Sendable {
     public static let maximumOpacity = 0.28
     /// No gap shorter than this is a hesitation, however fast the user types.
@@ -109,8 +126,9 @@ public struct YapBlankThemeHesitationTracker: Equatable, Sendable {
     }
 
     /// A key that types something went down.
-    public mutating func keyTapped(at now: TimeInterval) {
-        guard now.isFinite else { return }
+    public mutating func keyTapped(at time: TimeInterval) {
+        guard YapPolishClock.isValid(time) else { return }
+        let now = max(time, lastTapAt ?? time)
         let current = opacity(at: now)
         // The key typed in place of a deleted one is where help is wanted. Any other key means
         // the user has found their way.
@@ -127,8 +145,9 @@ public struct YapBlankThemeHesitationTracker: Equatable, Sendable {
     }
 
     /// Delete went down. It shows nothing by itself, and hides nothing that is showing.
-    public mutating func backspaceTapped(at now: TimeInterval) {
-        guard now.isFinite else { return }
+    public mutating func backspaceTapped(at time: TimeInterval) {
+        guard YapPolishClock.isValid(time) else { return }
+        let now = max(time, lastTapAt ?? time)
         if let revealAt, now > revealAt {
             ghosts = .fadingIn(from: opacity(at: now), since: now)
         }
@@ -143,8 +162,9 @@ public struct YapBlankThemeHesitationTracker: Equatable, Sendable {
         ghosts = .fadingOut(from: 0, since: 0)
     }
 
-    /// How clearly the letters show, from 0 to `maximumOpacity`.
+    /// How clearly the letters show, from 0 to `maximumOpacity`. 0 at a time that cannot be.
     public func opacity(at now: TimeInterval) -> Double {
+        guard YapPolishClock.isValid(now) else { return 0 }
         switch ghosts {
         case let .fadingIn(from, since):
             return from + (Self.maximumOpacity - from) * Self.eased(now - since, over: Self.fadeInDuration)
@@ -159,6 +179,7 @@ public struct YapBlankThemeHesitationTracker: Equatable, Sendable {
     /// hesitation would begin, `nil` when nothing changes until a key goes down. One timer is
     /// enough, and none runs while the keyboard is idle.
     public func nextUpdate(after now: TimeInterval) -> TimeInterval? {
+        guard YapPolishClock.isValid(now) else { return nil }
         switch ghosts {
         case let .fadingIn(_, since):
             return now < since + Self.fadeInDuration ? now : nil

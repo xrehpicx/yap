@@ -4,7 +4,7 @@ import Foundation
 // word typed with Caps Lock the wrong way round, and a capital put back after it was refused.
 
 /// A word with its capitals put right.
-public struct YapCapsFix: Equatable, Sendable {
+public struct YapCapsFix: Equatable, Sendable, YapRedactedDebugOutput {
     public enum Kind: String, Sendable {
         /// Shift was let go a letter too late: "THe".
         case doubleCapital
@@ -30,6 +30,10 @@ public struct YapCapsFix: Equatable, Sendable {
         self.kind = kind
         self.confidence = confidence
         self.releasesCapsLock = releasesCapsLock
+    }
+
+    public var redactedSummary: String {
+        "YapCapsFix(\(kind.rawValue), \(confidence.rawValue), releases Caps Lock: \(releasesCapsLock))"
     }
 }
 

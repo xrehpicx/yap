@@ -1,7 +1,8 @@
 import Foundation
 
 /// A tap on the suggestion bar, matched to what the bar showed when the thumb set out.
-public struct YapSuggestionTap<Suggestion: Equatable & Sendable>: Equatable, Sendable {
+public struct YapSuggestionTap<Suggestion: Equatable & Sendable>: Equatable, Sendable,
+    YapRedactedDebugOutput {
     public var suggestion: Suggestion
     /// The word the suggestion was made for, as the caller numbered it. When it is not the word
     /// at the cursor now, the suggestion must not replace that word.
@@ -13,6 +14,10 @@ public struct YapSuggestionTap<Suggestion: Equatable & Sendable>: Equatable, Sen
         self.suggestion = suggestion
         self.wordRevision = wordRevision
         self.wasHeldBack = wasHeldBack
+    }
+
+    public var redactedSummary: String {
+        "YapSuggestionTap(revision: \(wordRevision), held back: \(wasHeldBack))"
     }
 }
 
@@ -28,6 +33,8 @@ public struct YapSuggestionStabilityGate<Suggestion: Equatable & Sendable>: Send
     public static var stabilizationWindow: TimeInterval { 0.10 }
     /// How many states of the bar are kept.
     public static var capacity: Int { 8 }
+    /// How many slots of each state are kept. No bar shows more; what lies beyond is not tappable.
+    public static var slotLimit: Int { 8 }
     /// Two clock readings a window apart may subtract to a hair less.
     private static var clockTolerance: TimeInterval { 1e-6 }
 
@@ -46,11 +53,16 @@ public struct YapSuggestionStabilityGate<Suggestion: Equatable & Sendable>: Send
 
     /// The bar shows `slots` from `uptime` on. The same slots again are not a change, so fast
     /// typing that leaves the bar as it is does not push out what came before.
+    ///
+    /// A time that cannot be is refused. One a little behind the last state counts as the same
+    /// moment: the bar did change, and a state left out would answer taps with what is gone.
     public mutating func record(_ slots: [Suggestion?], wordRevision: Int = 0, at uptime: TimeInterval) {
-        guard uptime.isFinite else { return }
-        if let last = snapshots.last, last.slots == slots, last.wordRevision == wordRevision { return }
+        guard YapPolishClock.isValid(uptime) else { return }
+        let kept = slots.prefix(Self.slotLimit)
+        if let last = snapshots.last, last.wordRevision == wordRevision, last.slots.elementsEqual(kept) { return }
         let time = max(uptime, snapshots.last?.uptime ?? uptime)
-        snapshots.append(Snapshot(slots: slots, wordRevision: wordRevision, uptime: time))
+        // A copy of its own, so that the caller's longer array is not kept alive.
+        snapshots.append(Snapshot(slots: Array(kept), wordRevision: wordRevision, uptime: time))
         if snapshots.count > Self.capacity { snapshots.removeFirst() }
     }
 
@@ -59,9 +71,9 @@ public struct YapSuggestionStabilityGate<Suggestion: Equatable & Sendable>: Send
     /// A slot that was still empty when the thumb set out takes the first suggestion that
     /// filled it before the thumb landed: nothing was swapped. What came later never counts.
     ///
-    /// - Returns: `nil` when the slot was empty until the thumb landed.
+    /// - Returns: `nil` when the slot was empty until the thumb landed, or the time cannot be.
     public func resolveTap(slot: Int, touchDownTimestamp: TimeInterval) -> YapSuggestionTap<Suggestion>? {
-        guard slot >= 0, touchDownTimestamp.isFinite, !snapshots.isEmpty else { return nil }
+        guard slot >= 0, YapPolishClock.isValid(touchDownTimestamp), !snapshots.isEmpty else { return nil }
         let landed = touchDownTimestamp + Self.clockTolerance
         let setOut = landed - Self.stabilizationWindow
         // With nothing that old, the oldest state there is comes closest.
