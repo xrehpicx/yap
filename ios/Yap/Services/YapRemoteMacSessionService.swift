@@ -391,13 +391,24 @@ final class YapRemoteMacSessionService {
     }
 
     private func adopt(_ answered: [YapRemoteMacSession]) {
-        let found = pauseClock.settle(answered)
+        let found = pauseClock.settle(withoutHiddenWords(answered))
         let ids = Set(found.map(\.id))
         catchUpBullets = catchUpBullets.filter { ids.contains($0.key) }
         if let shown = catchUpSessionID, !ids.contains(shown) {
             catchUpSessionID = nil
         }
         replaceSessions(with: found)
+    }
+
+    /// What may be kept of `answered`. Privacy Lock is read now, not when the Macs were
+    /// asked: it may have come on while they answered.
+    private func withoutHiddenWords(_ answered: [YapRemoteMacSession]) -> [YapRemoteMacSession] {
+        let locked = store.loadPrivacyLockEnabled()
+        return answered.map { session in
+            var kept = session
+            kept.status = session.status.presented(privacyLocked: locked)
+            return kept
+        }
     }
 
     /// Keeps the newest answers, and says so only when something that is shown changed.
@@ -417,12 +428,10 @@ final class YapRemoteMacSessionService {
     func settingsChanged() {
         if store.loadPrivacyLockEnabled() {
             // Nothing that was said stays in memory under the lock.
-            sessions = sessions.map { session in
-                var locked = session
-                locked.status = session.status.redacted()
-                return locked
-            }
+            sessions = withoutHiddenWords(sessions)
             catchUpBullets = [:]
+            // Nor in what the poller would bring back if a Mac misses its next answer.
+            Task { [poller] in await poller.forgetWords() }
         }
         updateMacStatuses()
         reconcile()
@@ -582,7 +591,7 @@ final class YapRemoteMacSessionService {
             let answer = try await api.sendRemoteAction(action, to: mac, privacyLocked: store.loadPrivacyLockEnabled())
             board.noteAnswer(from: macID, now: Date())
             if let status = answer.status {
-                note(status, from: mac, keepsCatchUp: false)
+                await note(status, from: mac, keepsCatchUp: false)
             }
             updateMacStatuses()
             outcome = YapRemoteMacActionOutcome(answer: answer)
@@ -631,7 +640,7 @@ final class YapRemoteMacSessionService {
                 "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
             ])
             guard let status = answer.status else { return nil }
-            note(status, from: mac, keepsCatchUp: action == .catchUp)
+            await note(status, from: mac, keepsCatchUp: action == .catchUp)
             return status
         } catch {
             yapLog(.sync, "remote.action_failed", [
@@ -643,23 +652,27 @@ final class YapRemoteMacSessionService {
     }
 
     /// Takes in a status that came with an answer, between two looks.
-    private func note(_ status: YapRemoteMacStatus, from mac: YapPairedMac, keepsCatchUp: Bool) {
-        let session = YapRemoteMacSession(
+    ///
+    /// The poller is told as well: were the next look to go unanswered, it would otherwise
+    /// go by what the Mac was doing before the control.
+    private func note(_ status: YapRemoteMacStatus, from mac: YapPairedMac, keepsCatchUp: Bool) async {
+        // The words of Catch-Up are kept beside the session, not in it.
+        var session = YapRemoteMacSession(
             macID: mac.id,
             macName: status.macName.isEmpty ? mac.macName : status.macName,
             status: status
         )
+        session.status.catchUpBullets = []
+        await poller.note(session)
+        // From here on nothing waits, so Privacy Lock is as it is when the words are kept.
         if keepsCatchUp, status.hasActiveSession, !status.hidesWords(privacyLocked: store.loadPrivacyLockEnabled()) {
             catchUpBullets[session.id] = (status.catchUpBullets, status.catchUpWindowMinutes)
         }
         var next = sessions.filter { $0.macID != mac.id }
         if status.hasActiveSession {
-            // The words of Catch-Up are kept beside the session, not in it.
-            var kept = session
-            kept.status.catchUpBullets = []
-            next.append(kept)
+            next.append(session)
         }
-        replaceSessions(with: pauseClock.settle(next))
+        replaceSessions(with: pauseClock.settle(withoutHiddenWords(next)))
     }
 
     // MARK: - Quick Catch-Up From a Mac
