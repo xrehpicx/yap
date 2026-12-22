@@ -464,6 +464,9 @@ final class YapAppModel: ObservableObject {
         speechService.onDictationHoldsMicrophone = { [weak self] holds in
             self?.meetingStem.setDictating(holds)
         }
+        YapSoundEffects.shared.activateAudioSession = { [speech = speechService] claim, switchOn, completion in
+            speech.activatePreviewAudioSession(claim, switchOn: switchOn, completion: completion)
+        }
         YapSoundEffects.shared.deactivateAudioSession = { [speech = speechService] claim in
             speech.releaseAudioSession(claim)
         }
@@ -3764,13 +3767,17 @@ final class YapAppModel: ObservableObject {
         YapSoundEffects.shared.endPreviewSession()
     }
 
-    /// Resolves how a sound may be played without interrupting recording or playback.
+    /// Resolves how a sound may be played without interrupting recording, camera capture, or playback.
     private func soundRoute(isPreview: Bool) -> YapSoundRoute {
-        YapSoundRoute.resolve(
+        let hasOtherAudioOwner = speechService.isEngineWanted
+            || YapVisualCaptureService.shared.isMicrophoneInUse
+            || YapVisualCaptureService.shared.isCameraPresented
+            || YapAudioSessionClaims.shared.hasActiveExclusiveOwner
+        return YapSoundRoute.resolve(
             isEnabled: settings.soundEffectsEnabled,
             isSessionRunning: isMicrophoneRunning || speechService.isSpeakingCatchUp
                 || YapMeetingPlayback.isUsingAudioSession,
-            isMicrophoneWanted: speechService.isEngineWanted || YapVisualCaptureService.shared.isMicrophoneInUse,
+            isMicrophoneWanted: hasOtherAudioOwner,
             isPreview: isPreview
         )
     }

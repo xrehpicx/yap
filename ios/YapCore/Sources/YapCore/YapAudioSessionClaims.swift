@@ -22,12 +22,14 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
         fileprivate let number: UInt64
     }
 
-    /// Why a clip does not get the session.
+    /// Why a clip or Settings preview does not get the session.
     public enum Refusal: Error, Equatable {
         /// The microphone engine is running by now: the session is the recording's.
         case engineIsRunning
         /// Somebody has claimed the session since.
         case superseded
+        /// A non-preview owner (such as a camera clip or meeting playback) currently holds the session.
+        case ownedByAnother
     }
 
     /// The app has one audio session, and this goes with it.
@@ -35,11 +37,22 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
 
     private let lock = NSLock()
     private var latest: UInt64 = 0
+    /// The latest exclusive (non-preview) claim that has not yet been released or relinquished.
+    /// While set, Settings previews must neither supersede it nor reconfigure the audio session.
+    private var activeExclusiveClaim: UInt64?
     private var isSwitchingOff = false
     /// Who claimed the session while it was being switched off.
     private var waiting: [() -> Void] = []
 
     public init() {}
+
+    /// Whether a non-preview owner (such as camera clip capture or meeting playback) currently
+    /// holds an unreleased claim on the audio session.
+    public var hasActiveExclusiveOwner: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeExclusiveClaim != nil
+    }
 
     /// Claims the session. Every release of an earlier claim that has not been carried out
     /// yet comes to nothing. Made before the session is switched on. Waits for nothing, so it
@@ -48,6 +61,7 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         latest += 1
+        activeExclusiveClaim = latest
         return Claim(number: latest)
     }
 
@@ -63,11 +77,34 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         latest += 1
+        activeExclusiveClaim = latest
         let claim = Claim(number: latest)
         if isSwitchingOff {
             waiting.append { whenOff(claim) }
         }
         return (claim, isSwitchingOff)
+    }
+
+    /// Claims the session for an explicit Settings sound preview only when no non-preview owner
+    /// currently holds it. Returns `nil` without superseding the active owner when the session
+    /// is already owned by a camera clip or meeting playback.
+    public func claimPreview() -> Claim? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeExclusiveClaim == nil else { return nil }
+        latest += 1
+        return Claim(number: latest)
+    }
+
+    /// Marks `claim` as no longer holding the session without switching the session off (for
+    /// example, when a camera clip or meeting player hands the session over to a running
+    /// microphone recording).
+    public func relinquish(_ claim: Claim) {
+        lock.lock()
+        if activeExclusiveClaim == claim.number {
+            activeExclusiveClaim = nil
+        }
+        lock.unlock()
     }
 
     public func isCurrent(_ claim: Claim) -> Bool {
@@ -86,8 +123,36 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
     ) throws {
         try lane.wait {
             guard isCurrent(claim) else { throw Refusal.superseded }
-            guard !isEngineRunning() else { throw Refusal.engineIsRunning }
+            guard !isEngineRunning() else {
+                relinquish(claim)
+                throw Refusal.engineIsRunning
+            }
             try switchOn()
+        }
+    }
+
+    /// Switches the session on for a Settings preview `claim`, serialized on `lane` behind any
+    /// engine, camera clip, or release work. Atomically refuses without calling `switchOn` if an
+    /// exclusive owner holds the session, if `claim` has been superseded, or if the microphone
+    /// engine is running. Does not block the caller; `completion` runs on `lane`.
+    public func activatePreview(
+        _ claim: Claim,
+        on lane: YapEngineLane,
+        isEngineRunning: @escaping @Sendable () -> Bool,
+        switchOn: @escaping @Sendable () throws -> Void,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        lane.enqueue {
+            if let refusal = self.previewRefusal(for: claim, isEngineRunning: isEngineRunning()) {
+                completion(.failure(refusal))
+                return
+            }
+            do {
+                try switchOn()
+                completion(.success(()))
+            } catch {
+                completion(.failure(error))
+            }
         }
     }
 
@@ -99,11 +164,21 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
         isEngineRunning: @escaping () -> Bool,
         switchOff: @escaping () -> Void
     ) {
+        relinquish(claim)
         lane.enqueue {
             guard !isEngineRunning(), self.beginSwitchingOff(claim) else { return }
             switchOff()
             self.endSwitchingOff()
         }
+    }
+
+    private func previewRefusal(for claim: Claim, isEngineRunning: Bool) -> Refusal? {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeExclusiveClaim != nil { return .ownedByAnother }
+        if claim.number != latest { return .superseded }
+        if isEngineRunning { return .engineIsRunning }
+        return nil
     }
 
     /// In one go: whoever claims the session next either comes before this, and it is not

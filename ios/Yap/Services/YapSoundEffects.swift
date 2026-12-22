@@ -21,6 +21,17 @@ final class YapSoundEffects {
     /// How long a warm Settings preview session stays ready between rapid taps before releasing.
     private static let idleReleaseGraceSeconds: TimeInterval = 1.6
 
+    /// Switches the audio session on for a Settings preview, serialized on the audio queue behind
+    /// engine starts/stops, camera clip capture, and releases. Refuses atomically when the engine
+    /// is running or another owner holds the session. Wired by `YapAppModel`.
+    var activateAudioSession: @Sendable (
+        YapAudioSessionClaims.Claim,
+        @escaping @Sendable () throws -> Void,
+        @escaping @Sendable (Result<Void, Error>) -> Void
+    ) -> Void = { _, _, completion in
+        completion(.failure(YapAudioSessionClaims.Refusal.engineIsRunning))
+    }
+
     /// Switches the audio session off on the audio queue, only if our claim is still current.
     /// Wired by `YapAppModel` to `speechService.releaseAudioSession(_:)`.
     var deactivateAudioSession: @Sendable (YapAudioSessionClaims.Claim) -> Void = { _ in }
@@ -33,11 +44,12 @@ final class YapSoundEffects {
     /// When the sound being played is over, on the system's uptime clock.
     private var endsAt: TimeInterval = 0
 
-    /// Active Settings preview session claim, if we switched the session on.
+    /// Active Settings preview session claim, if we switched the session on (or are activating it).
     private var previewClaim: YapAudioSessionClaims.Claim?
     private var isPreviewSessionWarm = false
-    private var isWaitingForSessionOff = false
+    private var isActivatingPreviewSession = false
     private var pendingPreview: PendingPreview?
+    private var pendingWarmupPack: YapSoundPack?
     private var releaseTask: Task<Void, Never>?
     private var sequenceTask: Task<Void, Never>?
     private var hapticFollowUpTask: Task<Void, Never>?
@@ -58,6 +70,9 @@ final class YapSoundEffects {
                     self?.players.removeAll()
                     self?.coldPreviewPlayers.removeAll()
                     self?.isPreviewSessionWarm = false
+                    self?.isActivatingPreviewSession = false
+                    self?.pendingPreview = nil
+                    self?.pendingWarmupPack = nil
                 }
             }
         }
@@ -70,7 +85,8 @@ final class YapSoundEffects {
     }
 
     /// Pre-warms the Settings preview audio session when Sound Pack Studio appears so the very
-    /// first tap is crisp and zero-latency. Does nothing if a recording or playback is active.
+    /// first tap is crisp and zero-latency. Does nothing if a recording, camera clip, or playback
+    /// owns the audio session.
     func warmPreviewSession(for pack: YapSoundPack, route: YapSoundRoute) {
         guard route == .previewSession else { return }
         if isCurrentPreviewWarm {
@@ -78,23 +94,18 @@ final class YapSoundEffects {
             schedulePreviewRelease(after: 4.0)
             return
         }
-        releaseTask?.cancel()
-        releaseTask = nil
-        let (claim, mustWait) = YapAudioSessionClaims.shared.claim { [weak self] claim in
-            Task { @MainActor [weak self] in
-                self?.sessionSwitchedOffBeforeWarmup(claim, pack: pack)
-            }
-        }
-        previewClaim = claim
-        isPreviewSessionWarm = false
-        guard !mustWait else {
-            isWaitingForSessionOff = true
+        if isActivatingCurrentPreview {
+            pendingWarmupPack = pack
             return
         }
-        if activatePreviewSession(for: claim) {
-            _ = player(for: .press, in: pack, coldStart: false)?.prepareToPlay()
-            schedulePreviewRelease(after: 4.0)
-        }
+        releaseTask?.cancel()
+        releaseTask = nil
+        guard let claim = YapAudioSessionClaims.shared.claimPreview() else { return }
+        previewClaim = claim
+        isPreviewSessionWarm = false
+        isActivatingPreviewSession = true
+        pendingWarmupPack = pack
+        activatePreviewSession(for: claim)
     }
 
     /// Cancels any in-flight preview cadence and releases the Settings preview audio session once
@@ -102,8 +113,9 @@ final class YapSoundEffects {
     func endPreviewSession() {
         cancelPreviewSequence()
         pendingPreview = nil
-        isWaitingForSessionOff = false
+        pendingWarmupPack = nil
         guard previewClaim != nil else { return }
+        guard !isActivatingPreviewSession else { return }
         let wait = max(0.05, remaining)
         schedulePreviewRelease(after: wait)
     }
@@ -192,6 +204,13 @@ final class YapSoundEffects {
     private var isCurrentPreviewWarm: Bool {
         guard isPreviewSessionWarm, let claim = previewClaim else { return false }
         return YapAudioSessionClaims.shared.isCurrent(claim)
+            && !YapAudioSessionClaims.shared.hasActiveExclusiveOwner
+    }
+
+    private var isActivatingCurrentPreview: Bool {
+        guard isActivatingPreviewSession, let claim = previewClaim else { return false }
+        return YapAudioSessionClaims.shared.isCurrent(claim)
+            && !YapAudioSessionClaims.shared.hasActiveExclusiveOwner
     }
 
     private func playThroughPreviewSession(_ cue: YapSoundCue, in pack: YapSoundPack, playHaptic: Bool) -> Bool {
@@ -204,66 +223,73 @@ final class YapSoundEffects {
             return played
         }
 
-        let (claim, mustWait) = YapAudioSessionClaims.shared.claim { [weak self] claim in
-            Task { @MainActor [weak self] in
-                self?.previewSessionSwitchedOff(before: claim)
-            }
-        }
-        previewClaim = claim
-        isPreviewSessionWarm = false
-
-        guard !mustWait else {
-            isWaitingForSessionOff = true
+        if isActivatingCurrentPreview, let claim = previewClaim {
             pendingPreview = PendingPreview(cue: cue, pack: pack, claim: claim, playHaptic: playHaptic)
             return true
         }
 
-        guard activatePreviewSession(for: claim) else { return false }
-        let played = startPlayback(cue, in: pack, coldStart: true, playHaptic: playHaptic)
-        schedulePreviewRelease(after: max(Self.idleReleaseGraceSeconds, remaining + 0.5))
-        return played
+        guard let claim = YapAudioSessionClaims.shared.claimPreview() else { return false }
+        previewClaim = claim
+        isPreviewSessionWarm = false
+        isActivatingPreviewSession = true
+        pendingPreview = PendingPreview(cue: cue, pack: pack, claim: claim, playHaptic: playHaptic)
+        activatePreviewSession(for: claim)
+        return true
     }
 
-    private func sessionSwitchedOffBeforeWarmup(_ claim: YapAudioSessionClaims.Claim, pack: YapSoundPack) {
-        guard isWaitingForSessionOff, claim == previewClaim else { return }
-        isWaitingForSessionOff = false
-        guard YapAudioSessionClaims.shared.isCurrent(claim) else {
-            previewClaim = nil
-            return
-        }
-        if activatePreviewSession(for: claim) {
-            _ = player(for: .press, in: pack, coldStart: false)?.prepareToPlay()
-            schedulePreviewRelease(after: 4.0)
-        }
-    }
-
-    private func previewSessionSwitchedOff(before claim: YapAudioSessionClaims.Claim) {
-        guard isWaitingForSessionOff, claim == previewClaim else { return }
-        isWaitingForSessionOff = false
-        let pending = pendingPreview
-        pendingPreview = nil
-        guard YapAudioSessionClaims.shared.isCurrent(claim), let pending, pending.claim == claim else {
-            previewClaim = nil
-            return
-        }
-        guard activatePreviewSession(for: claim) else { return }
-        _ = startPlayback(pending.cue, in: pending.pack, coldStart: true, playHaptic: pending.playHaptic)
-        schedulePreviewRelease(after: max(Self.idleReleaseGraceSeconds, remaining + 0.5))
-    }
-
-    /// Configures `.playback` + `.mixWithOthers` and activates the session for `claim`.
-    private func activatePreviewSession(for claim: YapAudioSessionClaims.Claim) -> Bool {
-        let session = AVAudioSession.sharedInstance()
-        do {
+    /// Configures `.playback` + `.mixWithOthers` and activates the session for `claim` on the
+    /// serialized audio queue, atomically refusing if the microphone engine is running or another
+    /// owner (such as a camera clip or meeting playback) holds the session.
+    private func activatePreviewSession(for claim: YapAudioSessionClaims.Claim) {
+        activateAudioSession(claim, {
+            let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true, options: [])
+        }, { [weak self] result in
+            Task { @MainActor [weak self] in
+                self?.previewSessionActivationFinished(claim: claim, result: result)
+            }
+        })
+    }
+
+    private func previewSessionActivationFinished(
+        claim: YapAudioSessionClaims.Claim,
+        result: Result<Void, Error>
+    ) {
+        guard previewClaim == claim else { return }
+        isActivatingPreviewSession = false
+        let pending = pendingPreview
+        pendingPreview = nil
+        let warmupPack = pendingWarmupPack
+        pendingWarmupPack = nil
+
+        switch result {
+        case .success:
+            guard YapAudioSessionClaims.shared.isCurrent(claim),
+                  !YapAudioSessionClaims.shared.hasActiveExclusiveOwner else {
+                previewClaim = nil
+                isPreviewSessionWarm = false
+                return
+            }
             isPreviewSessionWarm = true
-            return true
-        } catch {
+            if let pending, pending.claim == claim {
+                _ = startPlayback(pending.cue, in: pending.pack, coldStart: true, playHaptic: pending.playHaptic)
+                schedulePreviewRelease(after: max(Self.idleReleaseGraceSeconds, remaining + 0.5))
+            } else if let warmupPack {
+                _ = player(for: .press, in: warmupPack, coldStart: false)?.prepareToPlay()
+                schedulePreviewRelease(after: 4.0)
+            } else {
+                schedulePreviewRelease(after: 0.05)
+            }
+        case .failure(let error):
             isPreviewSessionWarm = false
+            if error is YapAudioSessionClaims.Refusal {
+                // Refused before touching AVAudioSession; leave the active owner untouched.
+                previewClaim = nil
+                return
+            }
             yapLog(.audio, "sound.preview_session_refused", ["code": YapDiagnosticLog.code(for: error)])
             releasePreviewClaim()
-            return false
         }
     }
 
@@ -281,8 +307,9 @@ final class YapSoundEffects {
         releaseTask?.cancel()
         releaseTask = nil
         isPreviewSessionWarm = false
-        isWaitingForSessionOff = false
+        isActivatingPreviewSession = false
         pendingPreview = nil
+        pendingWarmupPack = nil
         guard let claim = previewClaim else { return }
         previewClaim = nil
         deactivateAudioSession(claim)

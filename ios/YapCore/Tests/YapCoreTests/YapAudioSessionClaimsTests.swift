@@ -383,4 +383,54 @@ final class YapAudioSessionClaimsTests: XCTestCase, @unchecked Sendable {
             "playback.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }"
         ))
     }
+
+    func testPreviewActivationRefusesWhenEngineIsRunningOrExclusiveClaimIsActive() async throws {
+        let clip = try startClip(1)
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+        XCTAssertNil(claims.claimPreview())
+
+        release(clip, clip: 1)
+        await drainLane()
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
+
+        audio.isEngineRunning = true
+        let blocked = try XCTUnwrap(claims.claimPreview())
+        let refused = expectation(description: "engine running refuses preview")
+        let audio = audio
+        claims.activatePreview(
+            blocked,
+            on: lane,
+            isEngineRunning: { audio.isEngineRunning },
+            switchOn: { audio.set(true, by: 99) },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTAssertEqual(error as? YapAudioSessionClaims.Refusal, .engineIsRunning)
+                } else {
+                    XCTFail("Expected engineIsRunning refusal")
+                }
+                refused.fulfill()
+            }
+        )
+        await fulfillment(of: [refused], timeout: 5)
+        XCTAssertEqual(audio.log, ["on 1", "off 1"])
+
+        audio.isEngineRunning = false
+        let allowed = try XCTUnwrap(claims.claimPreview())
+        let activated = expectation(description: "preview activates when idle")
+        claims.activatePreview(
+            allowed,
+            on: lane,
+            isEngineRunning: { audio.isEngineRunning },
+            switchOn: { audio.set(true, by: 100) },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTFail("Unexpected preview failure: \(error)")
+                }
+                activated.fulfill()
+            }
+        )
+        await fulfillment(of: [activated], timeout: 5)
+        XCTAssertEqual(audio.log, ["on 1", "off 1", "on 100"])
+        XCTAssertTrue(audio.isActive)
+    }
 }

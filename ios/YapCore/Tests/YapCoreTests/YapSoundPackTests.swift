@@ -259,12 +259,17 @@ final class YapSoundPackTests: XCTestCase {
         XCTAssertTrue(player.contains("setCategory(.playback, mode: .default, options: [.mixWithOthers])"))
         XCTAssertTrue(player.contains("setActive(true"))
         XCTAssertFalse(player.contains("setActive(false"), "Deactivation must go through YapAudioSessionClaims on the audio queue")
-        XCTAssertTrue(player.contains("YapAudioSessionClaims.shared.claim"))
+        XCTAssertTrue(player.contains("YapAudioSessionClaims.shared.claimPreview()"))
+        XCTAssertTrue(player.contains("activateAudioSession(claim,"))
         XCTAssertTrue(player.contains("deactivateAudioSession(claim)"))
 
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(bridge.contains("YapSoundEffects.shared.activateAudioSession = { [speech = speechService] claim, switchOn, completion in"))
+        XCTAssertTrue(bridge.contains("speech.activatePreviewAudioSession(claim, switchOn: switchOn, completion: completion)"))
         XCTAssertTrue(bridge.contains("YapSoundEffects.shared.deactivateAudioSession = { [speech = speechService] claim in"))
         XCTAssertTrue(bridge.contains("speech.releaseAudioSession(claim)"))
+        XCTAssertTrue(bridge.contains("YapAudioSessionClaims.shared.hasActiveExclusiveOwner"))
+        XCTAssertTrue(bridge.contains("YapVisualCaptureService.shared.isCameraPresented"))
 
         let imports = try source("YapCore/Sources/YapCore/YapSoundPack.swift")
             .components(separatedBy: .newlines).filter { $0.hasPrefix("import ") }
@@ -276,14 +281,14 @@ final class YapSoundPackTests: XCTestCase {
 
     /// Rapid Settings preview taps claim and supersede earlier releases without ever turning off
     /// the session while a newer tap or recording owns it.
-    func testRapidPreviewClaimsSupersedeEarlierReleasesCleanly() async {
+    func testRapidPreviewClaimsSupersedeEarlierReleasesCleanly() async throws {
         let lane = YapEngineLane(label: "sound-preview-claims-test")
         let claims = YapAudioSessionClaims()
         var deactivations: [Int] = []
         let lock = NSLock()
 
-        let first = claims.claim()
-        let second = claims.claim()
+        let first = try XCTUnwrap(claims.claimPreview())
+        let second = try XCTUnwrap(claims.claimPreview())
         claims.release(first, on: lane, isEngineRunning: { false }) {
             lock.lock(); deactivations.append(1); lock.unlock()
         }
@@ -303,6 +308,140 @@ final class YapSoundPackTests: XCTestCase {
         }
         await lane.value {}
         XCTAssertEqual(deactivations, [3])
+    }
+
+    /// Settings preview must never reconfigure or supersede the audio session while camera video
+    /// clip capture (or any other exclusive owner) holds the claim, and must succeed cleanly once
+    /// that owner releases.
+    func testPreviewRefusesReconfigurationWhileCameraClipOwnsSessionAndSucceedsAfterRelease() async throws {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            private var switchOnCount = 0
+
+            func record(_ event: String) {
+                lock.lock()
+                items.append(event)
+                lock.unlock()
+            }
+
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+
+            func noteSwitchOn() {
+                lock.lock()
+                switchOnCount += 1
+                lock.unlock()
+            }
+
+            var switchOnCalls: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return switchOnCount
+            }
+        }
+
+        let lane = YapEngineLane(label: "sound-preview-camera-guard-test")
+        let claims = YapAudioSessionClaims()
+        let recorder = Recorder()
+
+        // 1. Camera video clip claims and activates `.playAndRecord`.
+        let cameraClaim = claims.claim()
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+        let cameraActivated = expectation(description: "camera activated")
+        DispatchQueue.global().async {
+            do {
+                try claims.activate(cameraClaim, on: lane, isEngineRunning: { false }) {
+                    recorder.record("camera:on")
+                }
+            } catch {
+                XCTFail("Camera activation unexpectedly failed: \(error)")
+            }
+            cameraActivated.fulfill()
+        }
+        await fulfillment(of: [cameraActivated], timeout: 5)
+        XCTAssertEqual(recorder.snapshot(), ["camera:on"])
+
+        // 2. While camera owns the session, preview claim is refused without superseding camera.
+        XCTAssertNil(claims.claimPreview())
+        XCTAssertTrue(claims.isCurrent(cameraClaim))
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+
+        // 3. Even if a preview claimed just before camera claimed, its queued activation on `lane`
+        //    refuses atomically without invoking `switchOn`.
+        let racingLane = YapEngineLane(label: "sound-preview-race-test")
+        let racingClaims = YapAudioSessionClaims()
+        let blocker = DispatchSemaphore(value: 0)
+        racingLane.enqueue { blocker.wait() }
+        let racingPreview = try XCTUnwrap(racingClaims.claimPreview())
+        let previewRefused = expectation(description: "racing preview refused")
+        racingClaims.activatePreview(
+            racingPreview,
+            on: racingLane,
+            isEngineRunning: { false },
+            switchOn: {
+                recorder.noteSwitchOn()
+            },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTAssertEqual(error as? YapAudioSessionClaims.Refusal, .ownedByAnother)
+                } else {
+                    XCTFail("Preview activation should have been refused while camera holds claim")
+                }
+                previewRefused.fulfill()
+            }
+        )
+        // Camera claims before the lane runs the preview activation.
+        let racingCamera = racingClaims.claim()
+        XCTAssertTrue(racingClaims.hasActiveExclusiveOwner)
+        blocker.signal()
+        await fulfillment(of: [previewRefused], timeout: 5)
+        XCTAssertEqual(recorder.switchOnCalls, 0, "Preview must never reconfigure AVAudioSession under camera claim")
+        XCTAssertTrue(racingClaims.isCurrent(racingCamera))
+
+        // 4. Once the camera clip releases, preview claim and activation succeed cleanly.
+        claims.release(cameraClaim, on: lane, isEngineRunning: { false }) {
+            recorder.record("camera:off")
+        }
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
+        await lane.value {}
+        XCTAssertEqual(recorder.snapshot(), ["camera:on", "camera:off"])
+
+        let previewClaim = try XCTUnwrap(claims.claimPreview())
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
+        let previewActivated = expectation(description: "preview activated after camera release")
+        claims.activatePreview(
+            previewClaim,
+            on: lane,
+            isEngineRunning: { false },
+            switchOn: { recorder.record("preview:on") },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTFail("Preview activation should succeed after camera release: \(error)")
+                }
+                previewActivated.fulfill()
+            }
+        )
+        await fulfillment(of: [previewActivated], timeout: 5)
+        XCTAssertEqual(recorder.snapshot(), ["camera:on", "camera:off", "preview:on"])
+
+        // 5. If another camera clip starts while the preview is warm, the preview's deferred
+        //    release becomes a no-op and never tears down the camera's session.
+        let nextCamera = claims.claim()
+        XCTAssertTrue(claims.hasActiveExclusiveOwner)
+        claims.release(previewClaim, on: lane, isEngineRunning: { false }) {
+            recorder.record("preview:off")
+        }
+        await lane.value {}
+        XCTAssertEqual(recorder.snapshot(), ["camera:on", "camera:off", "preview:on"])
+        XCTAssertTrue(claims.isCurrent(nextCamera))
+
+        // Relinquishing on hand-off to a recording clears exclusive ownership cleanly.
+        claims.relinquish(nextCamera)
+        XCTAssertFalse(claims.hasActiveExclusiveOwner)
     }
 
     // MARK: Measuring
