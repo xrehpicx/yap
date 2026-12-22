@@ -653,6 +653,116 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
     }
 
+    /// Review 4: a link far above the file. `sub` itself is a real folder.
+    func testVoicesAreNotKeptAnywhereBehindALink() throws {
+        let decoy = try voices(optedIn: true, "outside/sub")
+        try decoy.confirm(name: "Maya", embedding: axis(0))
+        let outside = folder.appendingPathComponent("outside"), target = decoy.fileURL.deletingLastPathComponent()
+        let before = try contents(target)
+        let sandbox = folder.appendingPathComponent("sandbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let link = sandbox.appendingPathComponent("link"), dangling = sandbox.appendingPathComponent("dangling")
+        let nowhere = folder.appendingPathComponent("nowhere")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: nowhere)
+
+        func check(_ store: YapVoiceprintStore, _ line: UInt = #line) throws {
+            XCTAssertEqual(store.storageProblem, .storageCorrupt, line: line)
+            XCTAssertTrue(store.profiles(privacyLockEnabled: false).isEmpty, line: line)
+            XCTAssertEqual(store.match(axis(0), privacyLockEnabled: false), .unlabeled(.storageUnavailable), line: line)
+            let changes: [() throws -> Void] = [
+                { try store.reset() }, { try store.optIn() }, { try store.optOut() }, { try store.deleteAll() },
+                { try store.confirm(name: "Alex", embedding: self.axis(1)) }, { try store.merge(remote: []) },
+                { try store.rename(id: "x", to: "Sam") },
+            ]
+            for change in changes {
+                XCTAssertThrowsError(try change(), line: line) { XCTAssertEqual($0 as? YapVoiceprintError, .storageCorrupt, line: line) }
+            }
+            XCTAssertEqual(try contents(target), before, line: line)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), ["sub"], line: line)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path), line: line)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), outside.path, line: line)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: dangling.path), nowhere.path, line: line)
+        }
+        for start in [link, dangling] {
+            try check(YapVoiceprintStore(directory: start.appendingPathComponent("sub", isDirectory: true)))
+            // Folders that would have to be made on the other side.
+            try check(YapVoiceprintStore(directory: start.appendingPathComponent("new/deeper", isDirectory: true)))
+        }
+
+        // Swapped for a link after it was read.
+        let open = try voices(optedIn: true, "above/sub")
+        try open.confirm(name: "Alex", embedding: axis(1))
+        let above = folder.appendingPathComponent("above")
+        try FileManager.default.moveItem(at: above, to: folder.appendingPathComponent("aside"))
+        try FileManager.default.createSymbolicLink(at: above, withDestinationURL: outside)
+        try check(open)
+    }
+
+    /// Review 4: only the system's own two links are written out.
+    func testOnlyTheSystemsOwnLinksAreWrittenOut() throws {
+        for (path, resolved) in [
+            ("/var", "/private/var"), ("/var/a/b", "/private/var/a/b"), ("/tmp", "/private/tmp"), ("/tmp/a", "/private/tmp/a"),
+            ("/varfoo", "/varfoo"), ("/varfoo/a", "/varfoo/a"), ("/tmpfoo", "/tmpfoo"), ("/tmpfoo/a", "/tmpfoo/a"),
+            ("/data/var", "/data/var"), ("/data/tmp/a", "/data/tmp/a"), ("/private/var/a", "/private/var/a"), ("/a..b/..c", "/a..b/..c"),
+        ] {
+            XCTAssertEqual(YapPrivatePath.resolved(path), resolved)
+        }
+        for path in ["", "a/b", "/a/../b", "/..", "/var/..", "/a/..", "/a\0/b"] {
+            XCTAssertNil(YapPrivatePath.resolved(path), path)
+        }
+
+        // The paths apps are given, and the same ones written out.
+        let name = "yap-ondevice-\(UUID().uuidString)"
+        let temporary = FileManager.default.temporaryDirectory.path
+        XCTAssertTrue(temporary.hasPrefix("/var/"), temporary)
+        for root in ["/tmp", "/private/tmp", temporary, "/private" + temporary] {
+            let place = URL(fileURLWithPath: root).appendingPathComponent(name)
+            defer { try? FileManager.default.removeItem(at: place) }
+            let store = YapVoiceprintStore(directory: place.appendingPathComponent("a/b", isDirectory: true))
+            try store.optIn()
+            try store.confirm(name: "Maya", embedding: axis(0))
+            let reread = YapVoiceprintStore(directory: store.fileURL.deletingLastPathComponent())
+            XCTAssertEqual(reread.profiles(privacyLockEnabled: false).map(\.displayName), ["Maya"], root)
+            XCTAssertNoThrow(try reread.reset(), root)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path), root)
+            let vault = YapStickerCutoutVault(containerURL: place)
+            let sticker = try vault.add(pngData: png(), now: now)
+            XCTAssertEqual(vault.pngData(for: sticker.id, privacyLockEnabled: false), png(), root)
+        }
+
+        // Back up again, also where that leads to a folder of its own.
+        let store = YapVoiceprintStore(directory: URL(string: "file://\(folder.path)/a/../b/")!)
+        XCTAssertThrowsError(try store.optIn()) { XCTAssertEqual($0 as? YapVoiceprintError, .storageUnavailable) }
+        XCTAssertThrowsError(try store.reset())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("b").path))
+    }
+
+    /// What `Data.write` and `FileManager` did for the file is still done.
+    func testTheVoicesFileIsPrivateAndNoDraftOfItStays() throws {
+        let store = try voices()
+        let place = store.fileURL.deletingLastPathComponent()
+        let values = try URL(fileURLWithPath: place.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+        let file = open(store.fileURL.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(file, 0)
+        defer { close(file) }
+        var info = stat()
+        XCTAssertEqual(fstat(file, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+        let protection = fcntl(file, F_GETPROTECTIONCLASS)
+        XCTAssertTrue(protection == 3 || protection == -1, "\(protection)")
+
+        // A write that was cut short left a voice behind.
+        let draft = place.appendingPathComponent("voiceprints.json.\(UUID().uuidString).tmp")
+        for change in [{ try store.confirm(name: "Maya", embedding: self.axis(0)) }, { try store.deleteAll() }, { try store.reset() }] as [() throws -> Void] {
+            try Data("x".utf8).write(to: draft)
+            try Data("x".utf8).write(to: place.appendingPathComponent("other.tmp"))
+            try change()
+            XCTAssertEqual(Set(try contents(place).keys).subtracting(["voiceprints.json"]), ["other.tmp"])
+        }
+    }
+
     // MARK: - Sound highlights
 
     private func frame(_ start: TimeInterval, _ probabilities: [String: Float]) -> YapAcousticFrame {
@@ -1256,6 +1366,59 @@ final class YapOnDeviceModelsTests: XCTestCase {
         try check(open)
         try FileManager.default.removeItem(at: open.directory)
         XCTAssertNoThrow(try open.add(pngData: png(), now: now))
+    }
+
+    /// Review 4: a link far above the vault.
+    func testStickersAreNotKeptAnywhereBehindALink() throws {
+        let outside = folder.appendingPathComponent("outside"), nowhere = folder.appendingPathComponent("nowhere")
+        let real = YapStickerCutoutVault(containerURL: outside.appendingPathComponent("sub"))
+        let sticker = try real.add(pngData: png(), caption: "Otter", now: now)
+        let before = try contents(real.directory)
+        let link = folder.appendingPathComponent("link"), dangling = folder.appendingPathComponent("dangling")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: nowhere)
+        for container in [link.appendingPathComponent("sub"), link.appendingPathComponent("new/deeper"), dangling.appendingPathComponent("sub")] {
+            let vault = YapStickerCutoutVault(containerURL: container)
+            XCTAssertTrue(vault.stickers(privacyLockEnabled: false).isEmpty)
+            XCTAssertNil(vault.pngData(for: sticker.id, privacyLockEnabled: false))
+            XCTAssertNil(vault.fileURL(filename: sticker.filename))
+            XCTAssertFalse(vault.delete(sticker.id))
+            let changes: [() throws -> Void] = [
+                { try vault.add(pngData: self.png(), now: self.now) }, { try vault.markUsed(sticker.id) },
+                { try vault.setCaption("x", tag: nil, for: sticker.id) }, { try vault.deleteAll() },
+            ]
+            for change in changes {
+                XCTAssertThrowsError(try change()) { XCTAssertEqual($0 as? YapStickerVaultError, .storageUnavailable) }
+            }
+            XCTAssertEqual(try contents(real.directory), before)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), ["sub"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
+        }
+    }
+
+    /// The app and the keyboard each have a vault on the same folder.
+    func testTwoVaultsWritingAtOnceLeaveWholeRecordsAndNoDrafts() throws {
+        let vaults = [YapStickerCutoutVault(containerURL: folder), YapStickerCutoutVault(containerURL: folder)]
+        let sticker = try vaults[0].add(pngData: png(), caption: "Otter", now: now)
+        DispatchQueue.concurrentPerform(iterations: 60) { index in
+            do {
+                try vaults[index % 2].markUsed(sticker.id, now: self.now.addingTimeInterval(Double(index)))
+            } catch {
+                XCTFail("\(index): \(error)")
+            }
+            XCTAssertEqual(vaults[index % 2].stickers(privacyLockEnabled: false).map(\.caption), ["Otter"])
+        }
+        XCTAssertEqual(try contents(vaults[0].directory).count, 2)
+
+        // What a write that was cut short left behind goes with the next sticker, once it is old.
+        let draft = vaults[0].directory.appendingPathComponent("\(sticker.id.uuidString).json.\(UUID().uuidString).tmp")
+        try Data("x".utf8).write(to: draft)
+        let written = Date()
+        try vaults[0].add(pngData: png(), now: written)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: draft.path))
+        try vaults[0].add(pngData: png(), now: written.addingTimeInterval(9_000))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draft.path))
+        XCTAssertEqual(vaults[0].stickers(privacyLockEnabled: false).count, 3)
     }
 
     func testSearchCaptionsAndDeleting() throws {

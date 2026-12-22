@@ -1,24 +1,212 @@
 import Foundation
 
-/// What is at a path in Yap's container, a link not followed. The stores ask before they read,
-/// write or delete anything: a folder that was swapped for a link would lead them to somebody
-/// else's files.
+/// A path in Yap's container, written the way the kernel takes it when no link is allowed.
 enum YapPrivatePath {
-    enum Kind: Equatable, Sendable {
-        case missing, file, folder, link
-        /// Something else, or there is no telling.
-        case other
+    /// The system's own two links, `/var` and `/tmp`, are written out: the paths it gives to
+    /// apps begin with them. Nothing else is changed, not `/varfoo` and not `/data/var`. `nil`
+    /// for a path that goes back up ("..") or is not a whole one.
+    static func resolved(_ path: String) -> String? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0),
+              !path.split(separator: "/").contains("..") else { return nil }
+        let isLinked = ["/var", "/tmp"].contains { path == $0 || path.hasPrefix($0 + "/") }
+        return isLinked ? "/private" + path : path
+    }
+}
+
+/// An open folder of Yap's own. It was reached without a link anywhere on the way, also far
+/// above it, and everything after that is done by name in the open folder. A path could lead
+/// to somebody else's files by then; the open folder stays the one that was checked.
+final class YapPrivateFolder {
+    enum Problem: Error, Equatable, Sendable {
+        /// There is a link where a folder or file of Yap's should be.
+        case link
+        /// Something else is there, or it cannot be used now.
+        case unusable
     }
 
-    static func kind(of url: URL) -> Kind {
-        // Without a "/" or "/." at the end, which would lead through a link.
+    struct File: Equatable, Sendable {
+        var bytes: Int
+        var modified: Date
+    }
+
+    private static let draftSuffix = ".tmp"
+    /// The kernel's number for `FileProtectionType.completeUntilFirstUserAuthentication`.
+    private static let protectionClass: Int32 = 3
+
+    private let descriptor: Int32
+
+    private init(_ descriptor: Int32) { self.descriptor = descriptor }
+
+    deinit { close(descriptor) }
+
+    // MARK: Opening
+
+    /// `nil` when there is no such folder and it was not to be made.
+    static func open(_ url: URL, creating: Bool = false) throws -> YapPrivateFolder? {
+        guard url.isFileURL, var path = YapPrivatePath.resolved(url.absoluteURL.path) else { throw Problem.unusable }
+        var missing: [String] = []
+        while true {
+            // The kernel refuses a link in any part of the path (`_ANY`), in one step. Opening
+            // the folders one by one from the top would not do: an app may not open those
+            // above its container.
+            if let found = try call(orNil: ENOENT, { Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }) {
+                return try missing.reversed().reduce(YapPrivateFolder(found)) { try $0.makeFolder($1) }
+            }
+            guard creating, path != "/" else { return nil }
+            missing.append((path as NSString).lastPathComponent)
+            path = (path as NSString).deletingLastPathComponent
+        }
+    }
+
+    /// Makes a folder in this one, unless it is there by now, and opens it.
+    private func makeFolder(_ name: String) throws -> YapPrivateFolder {
+        try Self.call(orNil: EEXIST) { mkdirat(descriptor, name, 0o700) }
+        guard let made = try folder(name) else { throw Problem.unusable }
+        return made
+    }
+
+    /// Opens a folder in this one. `nil` when there is none.
+    func folder(_ name: String) throws -> YapPrivateFolder? {
+        try Self.call(orNil: ENOENT) {
+            openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }.map(YapPrivateFolder.init)
+    }
+
+    /// A C call that gives -1 when it fails, made again when a signal cut it short.
+    @discardableResult
+    private static func call(_ body: () -> Int32) throws -> Int32 {
+        while true {
+            let result = body()
+            if result >= 0 { return result }
+            if errno != EINTR { throw errno == ELOOP ? Problem.link : Problem.unusable }
+        }
+    }
+
+    /// `nil` when it fails for that reason.
+    @discardableResult
+    private static func call(orNil reason: Int32, _ body: () -> Int32) throws -> Int32? {
+        var isExpected = false
+        do {
+            return try call {
+                let result = body()
+                isExpected = result < 0 && errno == reason
+                return result
+            }
+        } catch {
+            if isExpected { return nil }
+            throw error
+        }
+    }
+
+    // MARK: Files
+
+    /// The file of that name, `nil` when there is none. Throws when it is not a plain file.
+    func file(_ name: String) throws -> File? {
         var info = stat()
-        guard lstat(url.standardizedFileURL.path, &info) == 0 else { return errno == ENOENT ? .missing : .other }
+        guard try Self.call(orNil: ENOENT, { fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) }) != nil else { return nil }
+        return try Self.file(info)
+    }
+
+    private static func file(_ info: stat) throws -> File {
         switch info.st_mode & S_IFMT {
-        case S_IFREG: return .file
-        case S_IFDIR: return .folder
-        case S_IFLNK: return .link
-        default: return .other
+        case S_IFREG: break
+        case S_IFLNK: throw Problem.link
+        default: throw Problem.unusable
+        }
+        let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        return File(bytes: Int(info.st_size), modified: Date(timeIntervalSince1970: modified))
+    }
+
+    /// What is in a file, `nil` when there is none.
+    func read(_ name: String) throws -> Data? {
+        guard let opened = try Self.call(orNil: ENOENT, {
+            openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }) else { return nil }
+        defer { close(opened) }
+        // Asked of the open file, so it is the one that is read.
+        var info = stat()
+        try Self.call { fstat(opened, &info) }
+        _ = try Self.file(info)
+        return try FileHandle(fileDescriptor: opened, closeOnDealloc: false).readToEnd() ?? Data()
+    }
+
+    /// Writes a file in one piece: the new one takes the old one's place when it is complete.
+    /// Throws when something that is not a plain file has the name.
+    func write(_ data: Data, to name: String) throws {
+        _ = try file(name)
+        // A name of its own: the app and the keyboard may write at the same time.
+        let draft = "\(name).\(UUID().uuidString)\(Self.draftSuffix)"
+        let opened = try Self.call {
+            openat(descriptor, draft, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        defer { close(opened) }
+        do {
+            // Before there is anything in it. A disk without protection classes is not an iPhone's.
+            guard fcntl(opened, F_SETPROTECTIONCLASS, Self.protectionClass) == 0 || errno == ENOTSUP || errno == ENOTTY else {
+                throw Problem.unusable
+            }
+            try FileHandle(fileDescriptor: opened, closeOnDealloc: false).write(contentsOf: data)
+            try Self.call { fsync(opened) }
+            _ = try file(name)
+            try Self.call { renameat(descriptor, draft, descriptor, name) }
+        } catch {
+            try? remove(draft)
+            throw error
+        }
+    }
+
+    /// Removes a file, or a link and not what it leads to. Never a folder.
+    func remove(_ name: String) throws {
+        try Self.call(orNil: ENOENT) { unlinkat(descriptor, name, 0) }
+    }
+
+    /// Removes what writes of a file that were cut short left behind. One that is still under
+    /// way elsewhere then fails, and changes nothing.
+    func removeDrafts(of name: String) throws {
+        for draft in try names() where draft.hasPrefix(name + ".") && draft.hasSuffix(Self.draftSuffix) {
+            let id = draft.dropFirst(name.count + 1).dropLast(Self.draftSuffix.count)
+            if UUID(uuidString: String(id)) != nil { try remove(draft) }
+        }
+    }
+
+    // MARK: The folder
+
+    /// The names of everything in it.
+    func names() throws -> [String] {
+        // Opened again: the place reached in the list belongs to the open folder.
+        let opened = try Self.call { openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        guard let list = fdopendir(opened) else {
+            close(opened)
+            throw Problem.unusable
+        }
+        defer { closedir(list) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(list) else {
+                guard errno == 0 else { throw Problem.unusable }
+                return names
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name != ".", name != ".." { names.append(name) }
+        }
+    }
+
+    /// Removes a folder in this one, which has to be empty.
+    func removeEmptyFolder(_ name: String) throws {
+        try Self.call(orNil: ENOENT) { unlinkat(descriptor, name, AT_REMOVEDIR) }
+    }
+
+    /// Keeps the folder and all that is in it out of backups. What
+    /// `URLResourceValues.isExcludedFromBackup` does, which only takes a path.
+    func excludeFromBackup() throws {
+        let mark = try PropertyListSerialization.data(fromPropertyList: "com.apple.backupd", format: .binary, options: 0)
+        try Self.call {
+            mark.withUnsafeBytes {
+                fsetxattr(descriptor, "com.apple.metadata:com_apple_backup_excludeItem", $0.baseAddress, $0.count, 0, 0)
+            }
         }
     }
 }

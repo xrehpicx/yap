@@ -440,8 +440,8 @@ public enum YapVoiceprintError: Error, Equatable, Sendable {
     case storageUnavailable
     /// The file is there and is not one this store wrote whole: it is damaged, or a link to
     /// somewhere else. It is left as it is, and nothing is learned or changed, until
-    /// `reset()`. When the file or its folder is a link, `reset()` throws this too and leaves
-    /// the link: this store did not make it.
+    /// `reset()`. When the file or any folder on the way to it is a link, `reset()` throws
+    /// this too and leaves the link: this store did not make it.
     case storageCorrupt
 }
 
@@ -524,25 +524,18 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         }
     }
 
-    /// Deletes the file, damaged or not but never a link, and starts over: nobody is known and the user is not
-    /// opted in. Only for when the user says so. Who had been deleted is forgotten as well,
-    /// so a later sync can bring them back.
+    /// Deletes the file, damaged or not but never a link, and starts over: nobody is known and
+    /// the user is not opted in. Only for when the user says so. Who had been deleted is
+    /// forgotten as well, so a later sync can bring them back.
     public func reset() throws {
         try lock.withLock {
-            switch try fileKind() {
-            case .missing:
-                loaded = State()
-                return
-            case .file: break
-            // Whether or not it leads anywhere.
-            case .link: throw YapVoiceprintError.storageCorrupt
-            // A folder is nothing this store made, and may have anything in it.
-            case .folder, .other: throw YapVoiceprintError.storageUnavailable
-            }
-            do {
-                try FileManager.default.removeItem(at: fileURL)
-            } catch {
-                throw YapVoiceprintError.storageUnavailable
+            try Self.reportingProblems {
+                if let folder = try YapPrivateFolder.open(directory) {
+                    // Only a plain file is one this store made.
+                    let isThere = try folder.file(Self.fileName) != nil
+                    try folder.removeDrafts(of: Self.fileName)
+                    if isThere { try folder.remove(Self.fileName) }
+                }
             }
             loaded = State()
         }
@@ -860,23 +853,16 @@ public final class YapVoiceprintStore: @unchecked Sendable {
 
     private var directory: URL { fileURL.deletingLastPathComponent() }
 
-    /// What is at `fileURL`. Throws when its folder is not a real one.
-    private func fileKind() throws -> YapPrivatePath.Kind {
-        switch YapPrivatePath.kind(of: directory) {
-        case .folder: return YapPrivatePath.kind(of: fileURL)
-        case .missing: return .missing
-        case .link: throw YapVoiceprintError.storageCorrupt
-        case .file, .other: throw YapVoiceprintError.storageUnavailable
-        }
-    }
-
-    /// Whether there is a file. Throws when what is there is not one this store may use.
-    private func hasFile() throws -> Bool {
-        switch try fileKind() {
-        case .missing: return false
-        case .file: return true
-        case .link: throw YapVoiceprintError.storageCorrupt
-        case .folder, .other: throw YapVoiceprintError.storageUnavailable
+    /// Runs `body`, and throws what went wrong on disk as an error of this store.
+    private static func reportingProblems<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch let error as YapVoiceprintError {
+            throw error
+        } catch YapPrivateFolder.Problem.link {
+            throw YapVoiceprintError.storageCorrupt
+        } catch {
+            throw YapVoiceprintError.storageUnavailable
         }
     }
 
@@ -885,16 +871,18 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     /// throws, and is tried again the next time: taking that for "nobody" would write an empty
     /// file over everybody.
     private func state() throws -> State {
-        let isThere = try hasFile()
-        if let loaded { return loaded }
-        var state = State()
-        if isThere {
-            guard let data = try? Data(contentsOf: fileURL) else { throw YapVoiceprintError.storageUnavailable }
-            guard let read = try? JSONDecoder().decode(State.self, from: data) else { throw YapVoiceprintError.storageCorrupt }
-            state = read
+        try Self.reportingProblems {
+            let folder = try YapPrivateFolder.open(directory)
+            _ = try folder?.file(Self.fileName)
+            if let loaded { return loaded }
+            var state = State()
+            if let data = try folder?.read(Self.fileName) {
+                guard let read = try? JSONDecoder().decode(State.self, from: data) else { throw YapVoiceprintError.storageCorrupt }
+                state = read
+            }
+            loaded = state
+            return state
         }
-        loaded = state
-        return state
     }
 
     /// Changes the state and the file together: when the file cannot be written, or `body`
@@ -907,31 +895,19 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             let value = try body(&after)
             Self.nameEverybody(in: &after)
             guard after != before else { return value }
-            do {
-                try write(after)
-            } catch {
-                throw error as? YapVoiceprintError ?? .storageUnavailable
-            }
+            try Self.reportingProblems { try write(after) }
             loaded = after
             return value
         }
     }
 
     private func write(_ state: State) throws {
-        _ = try hasFile()
-        var directory = directory
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-        )
-        // Making a folder is content with a link to one.
-        _ = try hasFile()
-        // On the folder: an atomic write replaces the file, and what was set on it.
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? directory.setResourceValues(values)
-        try JSONEncoder().encode(state).write(
-            to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        )
+        let data = try JSONEncoder().encode(state)
+        guard let folder = try YapPrivateFolder.open(directory, creating: true) else { throw YapPrivateFolder.Problem.unusable }
+        // They hold voices too, perhaps of somebody who is being deleted.
+        try folder.removeDrafts(of: Self.fileName)
+        // On the folder: a write replaces the file, and what was set on it.
+        try? folder.excludeFromBackup()
+        try folder.write(data, to: Self.fileName)
     }
 }

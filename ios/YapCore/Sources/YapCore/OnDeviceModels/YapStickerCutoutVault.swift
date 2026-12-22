@@ -204,60 +204,44 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
 
     // MARK: Files
 
-    /// The folder is a real one. Through a link the vault reads, writes and deletes nothing.
-    private var hasFolder: Bool { YapPrivatePath.kind(of: directory) == .folder }
-
-    /// Throws when something else is where the folder goes.
-    private func checkFolder() throws {
-        guard [.folder, .missing].contains(YapPrivatePath.kind(of: directory)) else { throw YapStickerVaultError.storageUnavailable }
+    /// The open folder, `nil` when there is none yet. Throws when it is not a real one, or a
+    /// folder on the way to it is a link: then the vault reads, writes and deletes nothing.
+    private func openFolder() throws -> YapPrivateFolder? {
+        do { return try YapPrivateFolder.open(directory) } catch { throw YapStickerVaultError.storageUnavailable }
     }
 
     /// Where a sticker's PNG is. `nil` for any name that is not a sticker's, such as one
-    /// that leads out of the folder, and when the folder is a link.
+    /// that leads out of the folder, and when the PNG or a folder on the way to it is a link.
+    /// That is looked at now and not when the file is opened, so prefer `pngData(for:)`.
     public func fileURL(filename: String) -> URL? {
-        guard YapStickerCutout.isValidFilename(filename), (try? checkFolder()) != nil else { return nil }
+        guard YapStickerCutout.isValidFilename(filename) else { return nil }
+        do { _ = try openFolder()?.file(filename) } catch { return nil }
         return directory.appendingPathComponent(filename, isDirectory: false)
     }
 
-    private func imageURL(_ id: UUID) -> URL {
-        directory.appendingPathComponent(YapStickerCutout.filename(for: id), isDirectory: false)
-    }
-
-    private func recordURL(_ id: UUID) -> URL {
-        directory.appendingPathComponent("\(id.uuidString).json", isDirectory: false)
-    }
-
-    /// How big a file is on disk. `nil` when it is not a file of ours: not there, or a link
-    /// to somebody else's, or in a folder that is one.
-    private func fileSize(_ url: URL) -> Int? {
-        guard hasFolder, let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
-        return (attributes[.size] as? NSNumber)?.intValue
-    }
+    private static func recordName(_ id: UUID) -> String { "\(id.uuidString).json" }
 
     // MARK: Reading
 
     /// The stickers for the drawer, the last used first. None while Privacy Lock is on.
     public func stickers(matching query: String = "", privacyLockEnabled: Bool) -> [YapStickerCutout] {
         guard !privacyLockEnabled else { return [] }
-        return lock.withLock { records() }.filter { $0.matches(query) }
+        return lock.withLock { () -> [YapStickerCutout] in
+            guard let folder = try? openFolder() else { return [] }
+            return records(in: folder)
+        }.filter { $0.matches(query) }
     }
 
     /// The PNG, or `nil` when there is none or Privacy Lock is on.
     public func pngData(for id: UUID, privacyLockEnabled: Bool) -> Data? {
-        guard !privacyLockEnabled, fileSize(imageURL(id)) != nil, let data = try? Data(contentsOf: imageURL(id)),
+        guard !privacyLockEnabled, let data = try? openFolder()?.read(YapStickerCutout.filename(for: id)),
               YapPNGHeader.size(of: data) != nil else { return nil }
         return data
     }
 
-    /// The names of all files in the folder.
-    private func names() -> [String] {
-        hasFolder ? (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] : []
-    }
-
-    private func records() -> [YapStickerCutout] {
-        names().compactMap { name -> YapStickerCutout? in
-            YapStickerCutout.id(ofFilename: name).flatMap(record)
+    private func records(in folder: YapPrivateFolder) -> [YapStickerCutout] {
+        ((try? folder.names()) ?? []).compactMap { name -> YapStickerCutout? in
+            YapStickerCutout.id(ofFilename: name).flatMap { record($0, in: folder) }
         }.sorted {
             if $0.lastUsedAt != $1.lastUsedAt { return $0.lastUsedAt > $1.lastUsedAt }
             if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
@@ -266,10 +250,10 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
     }
 
     /// The record of a sticker whose PNG is there, with that PNG's real size.
-    private func record(_ id: UUID) -> YapStickerCutout? {
-        guard let size = fileSize(imageURL(id)), fileSize(recordURL(id)) != nil, let data = try? Data(contentsOf: recordURL(id)),
+    private func record(_ id: UUID, in folder: YapPrivateFolder) -> YapStickerCutout? {
+        guard let picture = try? folder.file(YapStickerCutout.filename(for: id)), let data = try? folder.read(Self.recordName(id)),
               var sticker = try? JSONDecoder().decode(YapStickerCutout.self, from: data), sticker.id == id else { return nil }
-        sticker.byteCount = size
+        sticker.byteCount = picture.bytes
         return sticker
     }
 
@@ -290,20 +274,19 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
             pixelWidth: size.width, pixelHeight: size.height, byteCount: pngData.count
         )
         return try lock.withLock {
-            do {
-                try checkFolder()
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                // Making a folder is content with a link to one.
-                try checkFolder()
-                // The picture first, so a record never points at one that is not there.
-                try pngData.write(to: imageURL(sticker.id), options: Self.writing)
-                try write(sticker)
-            } catch {
-                removeFiles(sticker.id)
+            guard let folder = try? YapPrivateFolder.open(directory, creating: true) else {
                 throw YapStickerVaultError.storageUnavailable
             }
-            guard makeRoom(keeping: sticker.id, now: now) else {
-                removeFiles(sticker.id)
+            do {
+                // The picture first, so a record never points at one that is not there.
+                try folder.write(pngData, to: sticker.filename)
+                try write(sticker, in: folder)
+            } catch {
+                removeFiles(sticker.id, in: folder)
+                throw YapStickerVaultError.storageUnavailable
+            }
+            guard makeRoom(in: folder, keeping: sticker.id, now: now) else {
+                removeFiles(sticker.id, in: folder)
                 throw YapStickerVaultError.storageUnavailable
             }
             return sticker
@@ -326,68 +309,73 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
     @discardableResult
     public func delete(_ id: UUID) -> Bool {
         lock.withLock {
-            guard (try? checkFolder()) != nil else { return false }
-            removeFiles(id)
-            return !FileManager.default.fileExists(atPath: imageURL(id).path)
-                && !FileManager.default.fileExists(atPath: recordURL(id).path)
+            do {
+                guard let folder = try openFolder() else { return true }
+                removeFiles(id, in: folder)
+                return try folder.file(YapStickerCutout.filename(for: id)) == nil && folder.file(Self.recordName(id)) == nil
+            } catch {
+                return false
+            }
         }
     }
 
     public func deleteAll() throws {
         try lock.withLock {
-            try checkFolder()
-            guard hasFolder else { return }
-            do { try FileManager.default.removeItem(at: directory) } catch { throw YapStickerVaultError.storageUnavailable }
+            do {
+                guard let container = try YapPrivateFolder.open(directory.deletingLastPathComponent()),
+                      let folder = try container.folder(Self.directoryName) else { return }
+                // All that can go goes. When something could not, the folder is not empty.
+                for name in try folder.names() { try? folder.remove(name) }
+                try container.removeEmptyFolder(Self.directoryName)
+            } catch {
+                throw YapStickerVaultError.storageUnavailable
+            }
         }
     }
 
-    private static let writing: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-
-    private func write(_ sticker: YapStickerCutout) throws {
-        try checkFolder()
-        try JSONEncoder().encode(sticker).write(to: recordURL(sticker.id), options: Self.writing)
+    private func write(_ sticker: YapStickerCutout, in folder: YapPrivateFolder) throws {
+        try folder.write(JSONEncoder().encode(sticker), to: Self.recordName(sticker.id))
     }
 
     private func update(_ id: UUID, _ change: (inout YapStickerCutout) -> Void) throws {
         try lock.withLock {
-            try checkFolder()
-            guard var sticker = record(id) else { throw YapStickerVaultError.unknownSticker }
+            guard let folder = try openFolder(), var sticker = record(id, in: folder) else { throw YapStickerVaultError.unknownSticker }
             change(&sticker)
-            do { try write(sticker) } catch { throw YapStickerVaultError.storageUnavailable }
+            do { try write(sticker, in: folder) } catch { throw YapStickerVaultError.storageUnavailable }
         }
     }
 
-    private func removeFiles(_ id: UUID) {
-        guard hasFolder else { return }
+    private func removeFiles(_ id: UUID, in folder: YapPrivateFolder) {
         // The record first: a picture without one is not shown.
-        try? FileManager.default.removeItem(at: recordURL(id))
-        try? FileManager.default.removeItem(at: imageURL(id))
+        try? folder.remove(Self.recordName(id))
+        try? folder.remove(YapStickerCutout.filename(for: id))
     }
 
     /// Brings the vault within its limits, by what is on disk. `false` when that did not work.
-    private func makeRoom(keeping newest: UUID, now: Date) -> Bool {
-        let all = records()
+    private func makeRoom(in folder: YapPrivateFolder, keeping newest: UUID, now: Date) -> Bool {
+        guard let names = try? folder.names() else { return false }
+        let all = records(in: folder)
         // Half a sticker, from a save or a delete that was cut short, or one whose record is
         // damaged. It goes when it is old or too big to be a sticker. Until then it takes room.
         let known = Set(all.map(\.id))
         var bytes = 0
-        for name in names() {
-            guard let id = UUID(uuidString: (name as NSString).deletingPathExtension), !known.contains(id) else { continue }
-            let url = directory.appendingPathComponent(name, isDirectory: false)
-            let size = fileSize(url) ?? 0
-            let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-            if size > limits.stickerBytes || modified.map({ now.timeIntervalSince($0) > Self.orphanAge }) ?? false {
-                try? FileManager.default.removeItem(at: url)
+        for name in names {
+            // The name of a file that is still being written begins with the id as well.
+            guard let id = UUID(uuidString: String(name.prefix(36))),
+                  !known.contains(id) || ![YapStickerCutout.filename(for: id), Self.recordName(id)].contains(name),
+                  let file = try? folder.file(name) else { continue }
+            if file.bytes > limits.stickerBytes || now.timeIntervalSince(file.modified) > Self.orphanAge {
+                try? folder.remove(name)
             }
-            bytes += fileSize(url) ?? 0
+            bytes += (try? folder.file(name))?.bytes ?? 0
         }
         var count = 0
         // The new one is counted first, whatever the clock said when the others were used.
         for sticker in all.filter({ $0.id == newest }) + all.filter({ $0.id != newest }) {
             if sticker.id != newest, count >= limits.count || bytes + sticker.byteCount > limits.totalBytes {
-                removeFiles(sticker.id)
+                removeFiles(sticker.id, in: folder)
                 // Gone, or still taking its room.
-                bytes += fileSize(imageURL(sticker.id)) ?? 0
+                bytes += (try? folder.file(sticker.filename))?.bytes ?? 0
             } else {
                 count += 1
                 bytes += sticker.byteCount
