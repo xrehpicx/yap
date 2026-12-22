@@ -50,11 +50,6 @@ struct YapLiveMeetingHead: View {
         isPaused ? "Paused" : "Recording"
     }
 
-    /// Red while it records, amber while it is paused.
-    private var lamp: Color {
-        isPaused ? YapDeckInk.amber : YapDeckInk.red
-    }
-
     private var speakerLine: String? {
         guard let speakers, speakers > 0 else { return nil }
         return speakers == 1 ? "1 speaker" : "\(speakers) speakers"
@@ -81,7 +76,7 @@ struct YapLiveMeetingHead: View {
                 inner: wordsHeard(elapsed: elapsed)
             ) {
                 VStack(spacing: 3) {
-                    YapDeckLED(deck: deck, color: lamp)
+                    YapDeckStatusLight(deck: deck, isRecording: true, isHeld: isPaused)
                     YapDeckLegend(YapEditorialFormat.clock(elapsed), size: size > 170 ? 19 : 16, color: YapDeckInk.keyInkDark, weight: .medium)
                     if isPaused {
                         YapDeckLegend(status, size: 11, color: Color(hex: 0x5A5A58))
@@ -109,7 +104,7 @@ struct YapLiveMeetingHead: View {
         YapDeckOLED(radius: 18) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 7) {
-                    YapDeckLED(deck: deck, color: lamp)
+                    YapDeckStatusLight(deck: deck, isRecording: true, isHeld: isPaused)
                     YapDeckLegend(status, size: 13, color: YapDeckInk.glass.opacity(0.72))
                     Spacer(minLength: 6)
                     if let speakerLine {
@@ -155,7 +150,7 @@ struct YapLiveMeetingHead: View {
             }
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 7) {
-                    YapDeckLED(deck: deck, color: lamp, size: 6)
+                    YapDeckStatusLight(deck: deck, isRecording: true, isHeld: isPaused, size: 6)
                     YapDeckLegend(status, size: 13, color: deck.ink)
                     if let speakerLine {
                         YapDeckLegend(speakerLine, size: 13, color: deck.ink3, weight: .regular)
@@ -184,7 +179,7 @@ struct YapLiveMeetingCompactHead: View {
     var body: some View {
         YapDeckOLED(radius: 10) {
             HStack(spacing: 9) {
-                YapDeckLED(deck: deck, color: isPaused ? YapDeckInk.amber : YapDeckInk.red)
+                YapDeckStatusLight(deck: deck, isRecording: true, isHeld: isPaused)
                 TimelineView(YapDeckTick.second) { context in
                     YapDeckLegend(
                         YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0),

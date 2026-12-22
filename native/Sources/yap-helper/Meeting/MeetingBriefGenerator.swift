@@ -362,7 +362,7 @@ enum MeetingBriefGenerator {
     ) async -> MeetingBrief? {
         guard isAvailable,
             let excerpt = MeetingTitleGenerator.buildContextExcerpt(
-                doc: doc, notes: notes, maxChars: maxExcerptChars)
+                doc: doc.namingEveryoneInOverlaps(), notes: notes, maxChars: maxExcerptChars)
         else { return nil }
         guard await MeetingTitleServerLease.shared.acquire(keepServerWarm: keepServerWarm) else { return nil }
         let raw = await SpeechRewriter.shared.complete(

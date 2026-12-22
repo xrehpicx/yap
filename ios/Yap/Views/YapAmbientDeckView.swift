@@ -216,6 +216,18 @@ struct YapAmbientDeckData {
 // MARK: - Deck
 
 /// The Ambient deck in the chosen housing.
+extension YapAmbientDeckData {
+    /// The status light for what the deck shows, on this iPhone or on a paired Mac.
+    func light(_ deck: YapDeck, size: CGFloat = 5) -> YapDeckStatusLight {
+        var isMeeting = false
+        if case .meeting = phase { isMeeting = true }
+        return YapDeckStatusLight(
+            deck: deck, isRecording: isMeeting, isListening: !isMeeting && phase.isOn, isHeld: phase.isOn && !phase.isLive,
+            isOnMac: mac != nil || streamingMac != nil, size: size
+        )
+    }
+}
+
 struct YapAmbientDeckView: View {
     /// The height of the screen the deck is the first of.
     let viewportHeight: CGFloat
@@ -775,7 +787,7 @@ private struct YapAmbientMonolithDeck: View {
                 ) {
                     VStack(spacing: 4) {
                         if data.phase.isOn {
-                            YapDeckLED(deck: deck, color: data.phase.isLive ? YapDeckInk.orange : YapDeckInk.amber, size: 5)
+                            data.light(deck, size: 5)
                         }
                         YapDeckLegend(data.statusWord, size: platter > 260 ? 13 : 11, color: YapDeckInk.keyInkDark, weight: .semibold)
                         if data.phase.isOn {
@@ -897,7 +909,7 @@ private struct YapAmbientTEDeck: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
                 if data.phase.isOn {
-                    YapDeckLED(deck: deck, color: data.phase.isLive ? YapDeckInk.orange : YapDeckInk.amber)
+                    data.light(deck)
                 }
                 YapDeckLegend(data.statusWord, size: 13, color: YapDeckInk.glass.opacity(0.72))
                     .accessibilityIdentifier("ambient_deck_status")

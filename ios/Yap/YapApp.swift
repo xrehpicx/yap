@@ -9,6 +9,7 @@ struct YapApp: App {
     init() {
         // Background task handlers have to be registered before launch finishes.
         YapBackgroundTaskManager.shared.registerHandlers()
+        YapScreenAwakeCoordinator.answerForPlayback()
         // The Action Button can launch Yap in the background, with no window: the model
         // has to exist before the intent's `perform()` asks it to start recording.
         YapIntentRouter.shared.attach(YapAppModel.shared)

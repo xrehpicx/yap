@@ -102,6 +102,28 @@ public struct YapGetLatestMeetingSummary: YapShortcutsAction {
     public static let returnsWords = true
 
     public init() {}
+
+    /// The last meeting that has ended, as text. Refused unless the saved settings say that Privacy
+    /// Lock is off: settings that are missing or cannot be read count as locked. That is asked before
+    /// a meeting is read, after, and once more when the text is ready.
+    public func markdown(from store: YapSharedStore) throws -> String {
+        try markdown(from: store, isPrivacyLocked: { !store.isPrivacyLockConfirmedOff() })
+    }
+
+    func markdown(from store: YapSharedStore, isPrivacyLocked: () -> Bool) throws -> String {
+        let outcome = YapShortcutsGate.perform(self, isPrivacyLocked: isPrivacyLocked) { _ in
+            guard let meeting = store.loadMeetings().filter({ $0.endedAt != nil }).max(by: { $0.startedAt < $1.startedAt })
+            else { throw YapShortcutsRefusal.nothingFound }
+            return YapMeetingNote(session: meeting, turns: store.loadTurns(), bookmarks: store.loadBookmarks(), summary: [])
+        }
+        switch outcome {
+        case .refused(let reason): throw reason
+        case .success(let note):
+            let text = try YapMarkdownNoteExporter.markdown(for: note, isPrivacyLocked: false)
+            guard !isPrivacyLocked() else { throw YapShortcutsRefusal.privacyLocked }
+            return text
+        }
+    }
 }
 
 public struct YapSearchAmbientTimeline: YapShortcutsAction {

@@ -100,6 +100,35 @@ final class YapScreenAwakeCoordinator {
         refresh()
     }
 
+    // MARK: At the Ear
+
+    /// The meeting being played wants the sensor (`YapMeetingPlayback`).
+    private var isPlaybackAsking = false
+    /// Pages with a quote that is waiting to be held to the ear (`YapEarTape`).
+    private var earWaits: Set<UUID> = []
+
+    var isSensorOn: Bool { UIDevice.current.isProximityMonitoringEnabled }
+
+    func waitForEar(_ id: UUID, _ isWaiting: Bool) {
+        if isWaiting { earWaits.insert(id) } else { earWaits.remove(id) }
+        refresh()
+    }
+
+    /// From here on the player asks for the sensor here, where everybody else's wish for it is
+    /// known: letting go of it, the player would otherwise switch it off under them.
+    ///
+    /// Called as Yap launches, before there is a `UIApplication`: `shared` is only made when a
+    /// meeting first plays.
+    static func answerForPlayback() {
+        YapMeetingPlayback.sensor = YapProximitySensor(
+            setEnabled: { isWanted in
+                YapScreenAwakeCoordinator.shared.isPlaybackAsking = isWanted
+                YapScreenAwakeCoordinator.shared.refresh()
+            },
+            isNear: { UIDevice.current.proximityState }
+        )
+    }
+
     // MARK: Deciding
 
     private var isRecording: Bool { claims.values.contains(where: \.isRecording) }
@@ -116,7 +145,7 @@ final class YapScreenAwakeCoordinator {
             UIDevice.current.isBatteryMonitoringEnabled = true
         }
         let power = UIDevice.current.batteryState
-        apply(YapScreenAwakePolicy.decide(
+        var decision = YapScreenAwakePolicy.decide(
             isRecordingMeetingOrVideo: isRecording,
             isCharging: power == .charging || power == .full,
             gravityZ: gravityZ,
@@ -124,7 +153,12 @@ final class YapScreenAwakeCoordinator {
             isCameraActive: isCameraActive,
             isFilming: isFilming,
             appActivity: activity
-        ))
+        )
+        decision.enableProximityDimming = YapScreenAwakePolicy.usesSensor(
+            decision: decision, isPlaybackAsking: isPlaybackAsking, isTapeWaiting: !earWaits.isEmpty,
+            isRecording: isRecording, appActivity: activity
+        )
+        apply(decision)
     }
 
     private func apply(_ decision: YapScreenAwakeDecision) {

@@ -107,6 +107,8 @@ private struct MeetingsLibraryView: View {
                             .accessibilityIdentifier("meetings_status_message")
                     }
 
+                    YapWhisperBriefCard()
+
                     if let remote = model.remoteMacSession {
                         YapRemoteMacSessionCard(session: remote)
                             .padding(.top, 14)

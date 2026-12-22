@@ -580,7 +580,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             ? known.flatMap { PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: $0) } : nil
         let info = PhoneSyncConnectionInfo(localHost: local, port: port, tailscaleHost: known?.tailscale)
         // A whole take, a piece of a stream or the end of one: the recognizer or the LLM is asked.
-        let isCompute = PhoneSyncComputeRoute.isWork(request.path)
+        let isCompute = PhoneSyncComputeRoute.isWork(request.path) || PhoneSyncParityExtraRoute.isServed(request.path)
         // Watching or steering this Mac's session: someone is looking at an iPhone, waiting.
         let isRemote = PhoneSyncRemoteRoute.isRemote(request.path)
         // A catch-up recognizes what Ambient has not transcribed yet and then asks the LLM, so

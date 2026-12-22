@@ -292,7 +292,9 @@ public final class YapDiagnosticLog: @unchecked Sendable {
                     break scan
                 }
                 if let line = String(data: lineData, encoding: .utf8), !line.isEmpty {
-                    lines.append(line)
+                    // Leaving this iPhone. `sanitize` keeps words out of the log; this is for a
+                    // code or a key that got past it, or was written by an older Yap.
+                    lines.append(YapPrivacyScrubber.scrubDiagnostic(line))
                     bytes += size
                 }
                 offset = newline + 1

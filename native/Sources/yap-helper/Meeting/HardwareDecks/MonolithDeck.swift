@@ -162,7 +162,7 @@ struct MonolithPlatter: View {
                 .fill(LinearGradient(colors: [Color.white, Color(deckHex: 0xE8E8E5)], startPoint: .top, endPoint: .bottom))
                 .frame(width: 112, height: 112)
             VStack(spacing: 3) {
-                DeckLED(deck: .monolithLight, color: content.lamp, on: content.status != .off, size: 5)
+                DeckStatusLight(deck: .monolithLight, input: content.ledInput, size: 5, previewNow: content.previewNow)
                     .padding(.bottom, 3)
                 Text(content.clock(at: now))
                     .font(.deckUI(content.elapsed(at: now) >= 3600 ? 19 : 23, .medium).monospacedDigit())

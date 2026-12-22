@@ -398,6 +398,9 @@ final class YapAppModel: ObservableObject {
     /// Numbers Catch-Up summaries, so one that comes back after Privacy Lock was switched
     /// on, or the window changed, is dropped.
     private var summaryTickets = YapSummaryTickets()
+    /// Privacy Lock with a memory: what a model or a Mac was asked for before the lock came on is
+    /// not used after it went off again. An iPhone has no vault.
+    let privacyShutter = YapPrivacyShutter(isVaultLocked: false)
     /// What the widgets show that the sync manager and the camera keep: the Vibes, where
     /// voice is processed, the paired computers and the photos.
     private var widgetObservations = Set<AnyCancellable>()
@@ -436,6 +439,7 @@ final class YapAppModel: ObservableObject {
             privacyLockEnabled: loadedSettings.privacyLockEnabled
         )
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
+        privacyShutter.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
@@ -2765,6 +2769,12 @@ final class YapAppModel: ObservableObject {
         YapHaptics.light()
     }
 
+    /// Cover number `variant`, which has just been kept.
+    func useMeetingCover(id: String, variant: Int) {
+        meetingAnnotations = store.setMeetingCover(id: id, YapMeetingCoverChoice(variant: variant))
+        YapHaptics.light()
+    }
+
     /// "Use Photo as Cover": a whiteboard or a slide taken during the meeting.
     func useMeetingPhotoAsCover(id: String, photoID: UUID) {
         var choice = meetingAnnotations.covers[id] ?? YapMeetingCoverChoice()
@@ -3101,10 +3111,12 @@ final class YapAppModel: ObservableObject {
     /// A paired Mac's title, then Apple Intelligence's, then one made of the meeting's own
     /// words. With Privacy Lock on no Mac is asked: nothing that was said leaves this iPhone.
     private func title(for said: [YapTranscriptTurn], meeting id: UUID) async -> (String, YapMeetingTitleSource)? {
+        let ticket = privacyShutter.beginRequest()
         // A long meeting is a lot of words, and not the main thread's to go through.
         let excerpt = await Task.detached(priority: .utility) { YapMeetingTitle.excerpt(said) }.value
         guard !Task.isCancelled else { return nil }
-        if let answer = await macTitle(for: excerpt, meeting: id), let title = await Self.accepted(answer, for: said) {
+        if let answer = await macTitle(for: excerpt, meeting: id),
+           let answer = privacyShutter.acceptResponse(ticket: ticket, value: answer), let title = await Self.accepted(answer, for: said) {
             return (title, .mac)
         }
         guard !Task.isCancelled else { return nil }
@@ -4545,6 +4557,7 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.

@@ -266,9 +266,26 @@ public enum YapDictationRewriter {
         let hints = request.hints.map { (heard: $0.heard, intended: $0.intended) }
         switch validate(input: request.input, output: cleaned, formattingRaw: formattingRaw, hints: hints) {
         case .accept:
+            // Last, and for every model: numbers, links, paths, versions and every "not" stay.
+            if let broken = protectedTokenRejection(input: request.input, output: cleaned) { return .rejected(broken) }
             return .accepted(cleaned)
         case .reject(let reason):
             return .rejected(reason)
+        }
+    }
+
+    /// Why `YapProtectedTokenRewriteGuard` keeps the original, as a code without any of its words.
+    static func protectedTokenRejection(input: String, output: String) -> String? {
+        switch YapProtectedTokenRewriteGuard.validateRewrite(original: input, candidate: output).rejection {
+        case nil: return nil
+        case .polarityChanged: return "guard_polarity"
+        case .numberChanged: return "guard_number"
+        case .dayChanged: return "guard_day"
+        case .protectedTokenChanged(let kind): return "guard_token_\(kind.rawValue)"
+        case .linkIntroduced: return "guard_link_introduced"
+        case .unrelatedWords: return "guard_unrelated_words"
+        case .emptied: return "guard_emptied"
+        case .tooLong: return "guard_too_long"
         }
     }
 
