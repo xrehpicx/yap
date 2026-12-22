@@ -445,6 +445,118 @@ final class YapSettingsFailClosedTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: movie)
         XCTAssertThrowsError(try store.withSubfolder("clips") { try $0.copyIn(fileAt: link.path, as: "b.mov") })
         XCTAssertEqual(try tree(folder.appendingPathComponent("clips")).count, 1)
+
+        // And copied out, over nothing that is there and through no link.
+        try store.withSubfolder("clips") { clips in
+            XCTAssertTrue(try clips.copyOut("a.mov", to: clips, as: "c.mov", sharingBytes: false))
+            XCTAssertFalse(try clips.copyOut("gone.mov", to: clips, as: "d.mov", sharingBytes: false))
+            XCTAssertEqual(symlinkat(movie.path, clips.descriptor, "link.mov"), 0)
+            for sharing in [true, false] {
+                XCTAssertThrowsError(try clips.copyOut("a.mov", to: clips, as: "c.mov", sharingBytes: sharing))
+                XCTAssertThrowsError(try clips.copyOut("a.mov", to: clips, as: "link.mov", sharingBytes: sharing))
+                XCTAssertThrowsError(try clips.copyOut("link.mov", to: clips, as: "d.mov", sharingBytes: sharing))
+            }
+            try clips.remove("link.mov")
+        }
+        XCTAssertEqual(try tree(folder.appendingPathComponent("clips")),
+                       ["a.mov": Data("movie".utf8), "c.mov": Data("movie".utf8)])
+    }
+
+    /// What is played and shared is a copy of the file Yap keeps, and never of what a link in
+    /// its place, or in place of a folder above it, leads to.
+    func testOnlyAPhotoOrClipOfYapsOwnIsStaged() throws {
+        let files = FileManager.default
+        let temporary = folder.appendingPathExtension("temporary")
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try files.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        defer { for url in [temporary, elsewhere] { try? files.removeItem(at: url) } }
+        func staged() throws -> [String: Data] {
+            let copies = temporary.appendingPathComponent(YapStagedMoment.directoryName)
+            return files.fileExists(atPath: copies.path) ? try tree(copies) : [:]
+        }
+        let photo = try savePictures()
+        let clip = newClip()
+        let bytes = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let movie = try newMovie()
+        try bytes.write(to: movie)
+        XCTAssertTrue(store.addVisualMoment(clip, posterJPEG: Data([7]), movieAt: movie))
+
+        for (moment, kept, content) in [
+            (clip, try XCTUnwrap(store.visualMomentVideoURL(for: clip)), bytes),
+            (photo, try XCTUnwrap(store.visualMomentImageURL(for: photo)), Data([8])),
+        ] {
+            // A copy with the same bytes and the same kind of name, apart from the original.
+            var copy = try XCTUnwrap(store.stageVisualMoment(moment, inTemporary: temporary)) as YapStagedMoment?
+            let url = try XCTUnwrap(copy?.url)
+            XCTAssertEqual(try Data(contentsOf: url), content)
+            XCTAssertEqual(url.pathExtension, kept.pathExtension)
+            XCTAssertTrue(url.path.hasPrefix(temporary.path))
+            let second = try XCTUnwrap(store.stageVisualMoment(moment, inTemporary: temporary))
+            XCTAssertNotEqual(second.url, url)
+            second.remove()
+            XCTAssertFalse(files.fileExists(atPath: second.url.path))
+            XCTAssertTrue(files.fileExists(atPath: url.path), "each has its own")
+            // Gone once nobody has it, and what Yap keeps is not.
+            copy = nil
+            XCTAssertEqual(try staged(), [:])
+            XCTAssertEqual(try Data(contentsOf: kept), content)
+
+            // The file, its folder and Yap's folder, each with a link in its place that leads
+            // to one that can be read.
+            for original in [kept, store.visualMomentsDirectory, folder!] {
+                let target = elsewhere.appendingPathComponent(original.lastPathComponent)
+                try files.moveItem(at: original, to: target)
+                try files.createSymbolicLink(at: original, withDestinationURL: target)
+                XCTAssertEqual(try Data(contentsOf: kept), content, "the link leads to it")
+                XCTAssertNil(store.stageVisualMoment(moment, inTemporary: temporary), original.lastPathComponent)
+                XCTAssertEqual(try staged(), [:], original.lastPathComponent)
+                try files.removeItem(at: original)
+                try files.moveItem(at: target, to: original)
+            }
+
+            // Neither a folder nor a pipe, which must not be waited for, nor nothing at all.
+            try files.removeItem(at: kept)
+            XCTAssertNil(store.stageVisualMoment(moment, inTemporary: temporary))
+            try files.createDirectory(at: kept, withIntermediateDirectories: false)
+            XCTAssertNil(store.stageVisualMoment(moment, inTemporary: temporary))
+            try files.removeItem(at: kept)
+            XCTAssertEqual(mkfifo(kept.path, 0o600), 0)
+            XCTAssertNil(store.stageVisualMoment(moment, inTemporary: temporary))
+            XCTAssertEqual(try staged(), [:])
+            try files.removeItem(at: kept)
+            try content.write(to: kept)
+        }
+
+        // What Yap had when it was ended goes at the next launch, and nothing else does.
+        let left = try XCTUnwrap(store.stageVisualMoment(clip, inTemporary: temporary))
+        try Data("other".utf8).write(to: temporary.appendingPathComponent("other"))
+        YapStagedMoment.removeLeftovers(inTemporary: temporary)
+        XCTAssertFalse(files.fileExists(atPath: left.url.path))
+        XCTAssertEqual(try tree(temporary), ["other": Data("other".utf8)])
+    }
+
+    /// The page of a photo or a clip hands a player or a share sheet its copy and nothing else.
+    func testThePageOfAPhotoPlaysAndSharesOnlyTheCopy() throws {
+        let ios = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let page = try String(contentsOf: ios.appendingPathComponent("Yap/Views/YapVisualMomentViews.swift"), encoding: .utf8)
+        XCTAssertTrue(page.contains("ShareLink(item: staged.url)"))
+        XCTAssertEqual(page.components(separatedBy: "ShareLink(").count, 2)
+        XCTAssertTrue(page.contains("copy.map { AVPlayer(url: $0.url) }"))
+        XCTAssertEqual(page.components(separatedBy: "AVPlayer(").count, 2)
+        // The copy goes with the page, and when the lock comes on.
+        for start in [".onChange(of: isPrivacyLocked, initial: true)", ".onDisappear {"] {
+            let block = try XCTUnwrap(page.components(separatedBy: start).last?.components(separatedBy: "\n        }").first)
+            XCTAssertTrue(block.contains("dropStagedCopy()"), start)
+            XCTAssertTrue(block.contains("player = nil"), start)
+        }
+        for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(
+            at: ios.appendingPathComponent("Yap"), includingPropertiesForKeys: nil)) where url.pathExtension == "swift" {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            for path in ["visualMomentVideoURL", "visualMomentImageURL", "visualMomentsDirectory"] {
+                XCTAssertFalse(text.contains(path), "\(url.lastPathComponent): \(path)")
+            }
+        }
     }
 
     /// Nothing in the store's own files or its extensions goes by path to what is in its folder.

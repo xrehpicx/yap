@@ -76,6 +76,7 @@ final class YapVisualCaptureService: ObservableObject {
     func attach(to app: YapAppModel) {
         self.app = app
         subscriptions.removeAll()
+        YapStagedMoment.removeLeftovers()
         mediaSync.isAutoSyncEnabled = { [weak app] in
             app?.settings.autoSyncEnabled ?? true
         }

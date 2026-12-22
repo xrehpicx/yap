@@ -245,19 +245,49 @@ struct YapDrawerDirectory {
     /// `nil` when there is no such file. Throws `oversized` before any of a file that is
     /// longer than `maximumBytes` is read.
     func data(of name: String, maximumBytes: Int) throws -> Data? {
+        guard let (file, size) = try openFile(name) else { return nil }
+        defer { close(file) }
+        guard size <= maximumBytes else { throw YapDrawerStorageError.oversized }
+        return try Self.bytes(of: file, maximumBytes: maximumBytes)
+    }
+
+    /// The file `name`, open, and its size. `nil` when there is none, and `unreadable` when it
+    /// is a link or anything else that is not a file. The caller closes it.
+    private func openFile(_ name: String) throws -> (descriptor: Int32, size: off_t)? {
         // O_NONBLOCK: a pipe in the file's place would be waited for.
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else {
             if errno == ENOENT { return nil }
             throw YapDrawerStorageError.unreadable
         }
-        defer { close(file) }
         var info = stat()
         guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            close(file)
             throw YapDrawerStorageError.unreadable
         }
-        guard info.st_size <= maximumBytes else { throw YapDrawerStorageError.oversized }
-        return try Self.bytes(of: file, maximumBytes: maximumBytes)
+        return (file, info.st_size)
+    }
+
+    /// Copies the file `name` to a new file in another open folder, from the file that was
+    /// opened and looked at here. Returns `false` when there is none. A failed copy leaves
+    /// nothing behind.
+    func copyOut(
+        _ name: String, to folder: YapDrawerDirectory, as copy: String, sharingBytes: Bool = true
+    ) throws -> Bool {
+        guard let (source, _) = try openFile(name) else { return false }
+        defer { close(source) }
+        // On the same disk the two share their bytes: a long clip is there at once, and takes
+        // no more room.
+        if sharingBytes, fclonefileat(source, folder.descriptor, copy, 0) == 0 { return true }
+        let file = openat(folder.descriptor, copy, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw YapDrawerStorageError.notSaved }
+        let isCopied = fcopyfile(source, file, nil, copyfile_flags_t(COPYFILE_DATA)) == 0
+        close(file)
+        guard isCopied else {
+            unlinkat(folder.descriptor, copy, 0)
+            throw YapDrawerStorageError.notSaved
+        }
+        return true
     }
 
     /// Reads to the end, and no more than one byte past `maximumBytes`: the file can have

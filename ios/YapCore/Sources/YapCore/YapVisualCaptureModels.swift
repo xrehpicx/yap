@@ -761,13 +761,14 @@ public extension YapSharedStore {
         containerURL.appendingPathComponent(Self.visualMomentsDirectoryName, isDirectory: true)
     }
 
-    /// The file a photo is in. `nil` for a name that is not a photo's.
-    func visualMomentImageURL(filename: String) -> URL? {
+    /// The file a photo is in. `nil` for a name that is not a photo's. Not for the app: what
+    /// opens a file by its path follows a link in its place (`stageVisualMoment`).
+    internal func visualMomentImageURL(filename: String) -> URL? {
         guard YapVisualMoment.isValidImageFilename(filename) else { return nil }
         return visualMomentsDirectory.appendingPathComponent(filename, isDirectory: false)
     }
 
-    func visualMomentImageURL(for moment: YapVisualMoment) -> URL? {
+    internal func visualMomentImageURL(for moment: YapVisualMoment) -> URL? {
         visualMomentImageURL(filename: moment.imageFilename)
     }
 
@@ -794,15 +795,29 @@ public extension YapSharedStore {
     static let visualVideoLimit = 24
     static let visualVideoByteLimit = 2 * 1024 * 1024 * 1024
 
-    /// The file a clip is in. `nil` for a name that is not a clip's.
-    func visualMomentVideoURL(filename: String) -> URL? {
+    /// The file a clip is in. `nil` for a name that is not a clip's. Not for the app either.
+    internal func visualMomentVideoURL(filename: String) -> URL? {
         guard YapVisualVideo.isValidFilename(filename) else { return nil }
         return visualMomentsDirectory.appendingPathComponent(filename, isDirectory: false)
     }
 
     /// The clip of a video moment. `nil` for a photo.
-    func visualMomentVideoURL(for moment: YapVisualMoment) -> URL? {
+    internal func visualMomentVideoURL(for moment: YapVisualMoment) -> URL? {
         moment.video.flatMap { visualMomentVideoURL(filename: $0.filename) }
+    }
+
+    /// A copy of the clip, or of the photo when it is not one, to play or to share. `nil` when
+    /// there is no such file, and when it, its folder or Yap's folder is a link.
+    func stageVisualMoment(
+        _ moment: YapVisualMoment, inTemporary temporary: URL = FileManager.default.temporaryDirectory
+    ) -> YapStagedMoment? {
+        let name = moment.video?.filename ?? moment.imageFilename
+        guard moment.isVideo ? YapVisualVideo.isValidFilename(name) : YapVisualMoment.isValidImageFilename(name) else {
+            return nil
+        }
+        return (try? withSubfolder(Self.visualMomentsDirectoryName) {
+            try YapStagedMoment(copying: name, from: $0, inTemporary: temporary)
+        }) ?? nil
     }
 
     /// Saves a clip, its poster frame and its record. The movie at `movieURL` is moved into

@@ -284,6 +284,9 @@ struct YapVisualMomentDetailView: View {
     @State private var captionDraft = ""
     /// Plays the clip, when this is one.
     @State private var player: AVPlayer?
+    /// What is played and shared: a copy, and never the file Yap keeps. It is deleted with
+    /// this page.
+    @State private var staged: YapStagedMoment?
 
     /// Wherever it was opened from, nothing of the photo or the clip is here under the lock.
     private var isPrivacyLocked: Bool {
@@ -322,6 +325,7 @@ struct YapVisualMomentDetailView: View {
             // A clip being played stops, and neither it nor the picture is held on to.
             player?.pause()
             player = nil
+            dropStagedCopy()
             image = nil
             isEditingCaption = false
             captionDraft = ""
@@ -332,8 +336,26 @@ struct YapVisualMomentDetailView: View {
                 visual.finishVoiceCaption()
             }
             player?.pause()
+            player = nil
+            dropStagedCopy()
         }
         .accessibilityIdentifier("visual_detail_view")
+    }
+
+    /// Copies the clip or the photo for as long as this page is shown.
+    private func stage(_ moment: YapVisualMoment) async {
+        let store = model.store
+        let copy = await Task.detached(priority: .userInitiated) { store.stageVisualMoment(moment) }.value
+        // Closed or locked in the meantime: the copy goes as it is let go of here.
+        guard !Task.isCancelled, !isPrivacyLocked else { return }
+        dropStagedCopy()
+        staged = copy
+        player = moment.isVideo ? copy.map { AVPlayer(url: $0.url) } : nil
+    }
+
+    private func dropStagedCopy() {
+        staged?.remove()
+        staged = nil
     }
 
     private func content(_ moment: YapVisualMoment) -> some View {
@@ -438,8 +460,8 @@ struct YapVisualMomentDetailView: View {
             }
 
             Section {
-                if let url = model.store.visualMomentVideoURL(for: moment) ?? model.store.visualMomentImageURL(for: moment) {
-                    ShareLink(item: url) {
+                if let staged {
+                    ShareLink(item: staged.url) {
                         YapRowLabel(moment.isVideo ? "Share Clip" : "Share Photo", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -457,6 +479,9 @@ struct YapVisualMomentDetailView: View {
             image = await YapVisualImageLoader.shared.image(
                 filename: moment.imageFilename, maxPixel: YapVisualImageProcessor.maxLongEdge
             )
+        }
+        .task(id: moment.filenames) {
+            await stage(moment)
         }
         .confirmationDialog(moment.isVideo ? "Delete Clip?" : "Delete Photo?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button(moment.isVideo ? "Delete Clip" : "Delete Photo", role: .destructive) {
@@ -481,7 +506,7 @@ struct YapVisualMomentDetailView: View {
     @ViewBuilder
     private func photo(_ moment: YapVisualMoment) -> some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        if let video = moment.video, let url = model.store.visualMomentVideoURL(for: moment) {
+        if let video = moment.video, let player {
             // The clip itself, with the system's own controls.
             VideoPlayer(player: player)
                 .aspectRatio(
@@ -492,11 +517,6 @@ struct YapVisualMomentDetailView: View {
                 .frame(maxWidth: .infinity)
                 .frame(maxHeight: 460)
                 .clipShape(shape)
-                .onAppear {
-                    if player == nil {
-                        player = AVPlayer(url: url)
-                    }
-                }
                 .accessibilityLabel("\(moment.displayLabel), \(video.durationLabel)")
                 .accessibilityIdentifier("visual_detail_video")
         } else if let image {
