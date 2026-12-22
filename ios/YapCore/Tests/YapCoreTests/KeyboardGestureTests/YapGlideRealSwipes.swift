@@ -23,8 +23,8 @@ import Foundation
 /// Swipes real people made on their own phones, to hold the glide decoder to.
 ///
 /// From the swipe.futo.org recordings (https://huggingface.co/datasets/futo-org/swipe.futo.org),
-/// Copyright (c) 2025 FUTO, MIT License; see `NOTICE`. By people whose swipes were not used to
-/// fit the decoder: up to three of each word that is asked about by name, and 160 more drawn at
+/// Copyright (c) 2025 FUTO, MIT License; see `NOTICE`. By people whose swipes the
+/// decoder's weights were not fitted to: up to three of each word that is asked about by name, and 160 more drawn at
 /// random from about 31,000, whatever the decoder makes of them.
 ///
 /// One a line: the word that was asked for, the word before it in its sentence, and the path.

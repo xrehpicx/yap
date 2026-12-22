@@ -96,8 +96,8 @@ public protocol YapGlidePersonalizing: Sendable {
 /// what the word before it leads to, settle what the geometry leaves open.
 ///
 /// The weights were fitted to 15,000 swipes real people made on their phones (the MIT
-/// licensed swipe.futo.org recordings) and checked on 33,000 by others. See
-/// `YapGlideRealSwipeTests`.
+/// licensed swipe.futo.org recordings) and checked on 23,000 by other people. A few hundred
+/// of those are in the tests, as `YapGlideRealSwipes`.
 ///
 /// Pure arithmetic on a few kilobytes of scratch memory: no model, no file, no thread of
 /// its own. A decode takes well under a millisecond in a release build.
