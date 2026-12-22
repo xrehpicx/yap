@@ -520,7 +520,8 @@ enum PhoneSyncText {
     }
 
     /// Text fit to type into another app: no control characters apart from newline and tab (an
-    /// escape sequence must never reach a terminal), Unix line endings, no blank edges.
+    /// escape sequence must never reach a terminal), Unix line endings, no blank edges. A control
+    /// character that is whitespace, such as a vertical tab, becomes a space: words stay apart.
     static func pasteable(_ raw: String) -> String {
         var scalars = String.UnicodeScalarView()
         var afterReturn = false
@@ -533,6 +534,8 @@ enum PhoneSyncText {
                 if !wasReturn { scalars.append(scalar) }
             } else if scalar == "\t" || scalar.properties.generalCategory != .control {
                 scalars.append(scalar)
+            } else if scalar.properties.isWhitespace {
+                scalars.append(" ")
             }
         }
         return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2029,6 +2032,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var compute = PhoneSyncComputeHost()
         /// The meeting or Ambient session on this Mac, for an iPhone to watch and steer.
         var remote = PhoneSyncRemoteHost()
+        /// What is selected on this Mac, for Reach. Until the app supplies the real thing there
+        /// is nothing to read.
+        var selectionEnvironment: PhoneSyncSelectionEnvironment = .nowhere
         /// A paired iPhone's resource samples were just kept, so Settings → Resources can
         /// show them.
         var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
@@ -2189,6 +2195,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             return await remoteAction(request)
+        case PhoneSyncRemoteRoute.selection:
+            guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await remoteSelection()
         default:
             // `DELETE /v1/media/<id>`: a photo taken back after Undo or Delete on the iPhone.
             if PhoneSyncMedia.isItemPath(request.path) {
@@ -2550,7 +2562,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncTelemetry.path,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
              PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
-             PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action:
+             PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection:
             return true
         default:
             return path.hasPrefix(PhoneSyncArtwork.pathPrefix) || PhoneSyncMedia.isItemPath(path)

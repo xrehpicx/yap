@@ -1928,6 +1928,7 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(PhoneSyncText.pasteable("  Hello there \n"), "Hello there")
         XCTAssertEqual(PhoneSyncText.pasteable("one\r\ntwo\rthree\nfour"), "one\ntwo\nthree\nfour")
         XCTAssertEqual(PhoneSyncText.pasteable("a\tb"), "a\tb")
+        XCTAssertEqual(PhoneSyncText.pasteable("\u{B}a\u{B}b\u{C}c\u{85}d\u{C}"), "a b c d", "words are not joined")
         XCTAssertEqual(
             PhoneSyncText.pasteable("rm -rf\u{1B}[2J \u{07}now\u{00}\u{7F}"), "rm -rf[2J now",
             "escape and other control characters never reach a terminal")

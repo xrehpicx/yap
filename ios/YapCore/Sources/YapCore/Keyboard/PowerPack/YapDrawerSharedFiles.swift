@@ -1,0 +1,61 @@
+import Foundation
+
+/// What the drawers read of a `YapSharedStore`'s own files. The store puts its defaults, or
+/// an older copy in `UserDefaults`, in the place of a file it cannot read. That is right for
+/// settings and wrong here: Privacy Lock would be off for as long as they cannot be read.
+///
+/// So these are read from the files alone, and a file that cannot be read, is too large or
+/// makes no sense is an error. Nothing is written.
+struct YapDrawerSharedFiles {
+    /// Far more than Yap writes, and little enough for the keyboard to hold.
+    static let maximumBytes = 4 * 1_024 * 1_024
+
+    // As `YapSharedStore` names them.
+    static let settingsName = "yap.shared.settings.v1.json"
+    static let historyName = "yap.shared.history.v1.json"
+    static let syncStateName = "yap.shared.syncState.v1.json"
+
+    let store: YapSharedStore
+
+    /// The settings, and `nil` with Privacy Lock on or when there is no telling whether it is.
+    func unlockedSettings() -> YapSettings? {
+        do {
+            if let settings = try value(YapSettings.self, in: Self.settingsName) {
+                return settings.privacyLockEnabled ? nil : settings
+            }
+        } catch {
+            return nil
+        }
+        // Never saved, or saved when the disk would not take the file: the store knows then
+        // whether Privacy Lock is on. No more than that is taken from its copy.
+        return store.loadPrivacyLockEnabled() ? nil : YapSettings()
+    }
+
+    var isPrivacyLocked: Bool { unlockedSettings() == nil }
+
+    /// Empty when nothing was dictated yet.
+    func history() throws -> [YapDictationItem] {
+        try value([YapDictationItem].self, in: Self.historyName) ?? []
+    }
+
+    /// Only a name to show, so `nil` when it cannot be read. `loadSyncState` would write a
+    /// new state in the place of one it cannot read.
+    func macName() -> String? {
+        struct State: Decodable { var macName: String? }
+        return ((try? value(State.self, in: Self.syncStateName)) ?? nil)?.macName
+    }
+
+    private func value<Value: Decodable>(_ type: Value.Type, in name: String) throws -> Value? {
+        guard let folder = try YapDrawerFolder.descriptor(of: store.containerURL) else { return nil }
+        defer { close(folder) }
+        let directory = YapDrawerDirectory(descriptor: folder, protector: .disk)
+        guard let data = try directory.data(of: name, maximumBytes: Self.maximumBytes) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            throw YapDrawerStorageError.corrupt
+        }
+    }
+}

@@ -27,7 +27,7 @@ import YapCore
 
 /// Writes the audio of the meeting being recorded to its file.
 ///
-/// `append` is called on the audio thread with every buffer the capture takes in. It only
+/// `append` is called on the capture's own queue with every buffer the capture takes in. It only
 /// copies the samples; the file is written on a queue of its own, so the microphone never
 /// waits for the disk.
 final class YapMeetingAudioRecorder: @unchecked Sendable {
@@ -36,7 +36,7 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.meeting-audio", qos: .utility)
     private let lock = NSLock()
     private let store: @Sendable () -> YapMeetingAudioStore?
-    /// The meeting whose audio is being kept. Read on the audio thread. Not one whose
+    /// The meeting whose audio is being kept. Read as audio comes in. Not one whose
     /// audio could not be: it is given up as soon as that is known.
     private var recording: UUID?
     // Everything below is only touched on `queue`.
@@ -106,7 +106,7 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
         }
     }
 
-    /// One buffer of 16 kHz audio that the capture took in for `meeting`. On the audio thread.
+    /// One buffer of 16 kHz audio that the capture took in for `meeting`. On the capture's own queue.
     func append(_ samples: UnsafeBufferPointer<Float>, meeting: UUID?) {
         guard let meeting, !samples.isEmpty else { return }
         lock.lock()

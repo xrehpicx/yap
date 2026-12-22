@@ -484,6 +484,104 @@ enum ScreenContext {
             .replacingOccurrences(of: "\u{00A0}", with: " ")
     }
 
+    /// One element's answers, so that how a selection is read can be tested without another app.
+    struct SelectionReader {
+        typealias Answer = (error: AXError, value: CFTypeRef?)
+        var attribute: (String) -> Answer
+        var parameterized: (String, CFTypeRef) -> Answer
+
+        /// Asks `element` itself. No one answer may take longer than `timeout`, and none is waited
+        /// for once `budget` seconds have gone by.
+        static func live(_ element: AXUIElement, timeout: Float = 0.35, budget: TimeInterval = 0.7) -> SelectionReader {
+            AXUIElementSetMessagingTimeout(element, timeout)
+            let deadline = ProcessInfo.processInfo.systemUptime + budget
+            func ask(_ copy: (inout CFTypeRef?) -> AXError) -> Answer {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { return (.cannotComplete, nil) }
+                var value: CFTypeRef?
+                let error = copy(&value)
+                return (error, error == .success ? value : nil)
+            }
+            return SelectionReader(
+                attribute: { name in ask { AXUIElementCopyAttributeValue(element, name as CFString, &$0) } },
+                parameterized: { name, parameter in
+                    ask { AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &$0) }
+                })
+        }
+    }
+
+    /// The start of a selection. `clipped` when more than `text` was selected.
+    struct SelectionPrefix: Equatable, Sendable {
+        var text: String
+        var clipped: Bool
+    }
+
+    /// The app failed to answer, or the element is a password field: whether there is a selection, or
+    /// whether it may be read, is not known.
+    struct SelectionUnreadable: Error {}
+
+    /// A selection that can only be read whole is read only if it is known to be no longer than this.
+    static let maxWholeSelection = 100_000
+
+    /// The first `maxLength` UTF-16 units selected in one element, untrimmed; nil when nothing is.
+    /// The range is asked for first, so a selection of any size costs no more than its start. An
+    /// element that cannot read part of its selection is asked for all of it only once it has said how
+    /// much that can be; one that will not say is not read. The next way to the text is tried only when
+    /// the element does not have the one before it: a question that failed ends it, by throwing.
+    static func selectedPrefix(_ reader: SelectionReader, maxLength: Int) throws -> SelectionPrefix? {
+        /// The answer, or nil when the element has no such thing.
+        func found(_ answer: SelectionReader.Answer) throws -> CFTypeRef? {
+            switch answer.error {
+            case .success where answer.value != nil: return answer.value
+            case .noValue, .attributeUnsupported, .parameterizedAttributeUnsupported, .notImplemented: return nil
+            default: throw SelectionUnreadable()
+            }
+        }
+
+        // Never read password / secure fields, nor one that may be: the question failed.
+        let subrole = reader.attribute(kAXSubroleAttribute)
+        guard isAnswered(subrole), subrole.value as? String != "AXSecureTextField" else { throw SelectionUnreadable() }
+
+        /// Whether text of this length may be read whole. One that is not known may not.
+        func isReadable(_ length: SelectionReader.Answer) throws -> Bool {
+            guard let length = try found(length) as? Int else { return false }
+            return length > 0 && length <= maxWholeSelection
+        }
+
+        var range = CFRange(location: 0, length: 0)
+        if let value = try found(reader.attribute(kAXSelectedTextRangeAttribute)), CFGetTypeID(value) == AXValueGetTypeID(),
+            AXValueGetValue(value as! AXValue, .cfRange, &range)
+        {
+            guard range.length > 0 else { return nil }
+            var start = CFRange(location: range.location, length: min(range.length, maxLength))
+            if range.location >= 0, let parameter = AXValueCreate(.cfRange, &start) {
+                let read = try found(reader.parameterized(kAXStringForRangeParameterizedAttribute, parameter))
+                if let text = read as? String, !text.isEmpty {
+                    return prefix(of: text, maxLength: maxLength, clipped: range.length > maxLength)
+                }
+            }
+            guard range.length <= maxWholeSelection else { return nil }
+        }
+
+        // Web pages describe a selection by markers, which can say how long it is.
+        if let markerRange = try found(reader.attribute("AXSelectedTextMarkerRange")) {
+            guard try isReadable(reader.parameterized("AXLengthForTextMarkerRange", markerRange)) else { return nil }
+            let marked = try found(reader.parameterized("AXStringForTextMarkerRange", markerRange))
+            if let text = marked as? String, !text.isEmpty { return prefix(of: text, maxLength: maxLength) }
+        }
+
+        // Nothing says how long this selection is, but it cannot be longer than all the text there.
+        guard try isReadable(reader.attribute(kAXNumberOfCharactersAttribute)) else { return nil }
+        guard let text = try found(reader.attribute(kAXSelectedTextAttribute)) as? String, !text.isEmpty else { return nil }
+        return prefix(of: text, maxLength: maxLength)
+    }
+
+    private static func prefix(of text: String, maxLength: Int, clipped: Bool = false) -> SelectionPrefix {
+        let units = text as NSString
+        guard units.length > maxLength else { return SelectionPrefix(text: text, clipped: clipped) }
+        return SelectionPrefix(text: units.substring(to: maxLength), clipped: true)
+    }
+
+    /// All that is selected in this one element, however long. Trimmed; nil when nothing is.
     private static func selectedText(from element: AXUIElement) -> String? {
         // Never read password / secure fields.
         if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return nil }
@@ -743,18 +841,39 @@ enum ScreenContext {
 
     /// Several attributes in one round trip to the other app. Missing ones are nil.
     static func attributes(_ element: AXUIElement, _ names: [String]) -> [Any?] {
+        answers(element, names).map(\.value)
+    }
+
+    /// The same, each with why it is missing. When the app does not answer at all, that is why for
+    /// every one of them.
+    static func answers(_ element: AXUIElement, _ names: [String]) -> [SelectionReader.Answer] {
         var values: CFArray?
-        guard
-            AXUIElementCopyMultipleAttributeValues(element, names as CFArray, AXCopyMultipleAttributeOptions(), &values)
-                == .success,
-            let array = values as? [Any]
-        else { return Array(repeating: nil, count: names.count) }
-        return array.map { value in
+        let error = AXUIElementCopyMultipleAttributeValues(
+            element, names as CFArray, AXCopyMultipleAttributeOptions(), &values)
+        guard error == .success, let array = values as? [Any], array.count == names.count else {
+            return Array(repeating: (error == .success ? .failure : error, nil), count: names.count)
+        }
+        return array.map { item in
+            let value = item as CFTypeRef
             // Missing attributes come back as AXValues holding an error.
-            if CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
-                return nil
+            guard CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError else {
+                return (.success, value)
             }
-            return value
+            var missing = AXError.failure
+            guard AXValueGetValue(value as! AXValue, .axError, &missing), missing != .success else {
+                return (.failure, nil)
+            }
+            return (missing, nil)
+        }
+    }
+
+    /// Whether the app said what the attribute is, or that there is none. Anything else, such as a
+    /// question that timed out, leaves it unknown.
+    static func isAnswered(_ answer: SelectionReader.Answer) -> Bool {
+        switch answer.error {
+        case .success: return answer.value != nil
+        case .noValue, .attributeUnsupported: return true
+        default: return false
         }
     }
 
