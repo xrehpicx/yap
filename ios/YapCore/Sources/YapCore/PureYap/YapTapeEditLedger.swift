@@ -111,8 +111,9 @@ public enum YapTapeLedgerError: Error, Equatable, Sendable {
     case notFound
     /// Times, text or a clip id the ledger does not take.
     case invalid
-    /// The file cannot be read or written now: the iPhone is locked, or the disk is full.
-    /// What is on disk is left alone.
+    /// The file cannot be read or written now (the iPhone is locked, or the disk is full), or
+    /// it is not one this store may touch: a symbolic link, on the way to it or in its place,
+    /// or something larger than the store ever writes. What is on disk is left alone.
     case unavailable
 }
 
@@ -147,7 +148,9 @@ struct YapTapeEditLedger: Codable, Equatable {
         deletedClips = try c.decode([String].self, forKey: .deletedClips)
         deletedEdits = try c.decode([UUID].self, forKey: .deletedEdits)
         // One damaged edit costs that edit, not the ledger.
-        edits = try c.decode([Lossy].self, forKey: .edits).compactMap(\.edit).filter(\.isSound)
+        edits = Array(try c.decode([Lossy].self, forKey: .edits).compactMap(\.edit).filter(\.isSound).suffix(Self.maxEdits))
+        // More than the ledger ever writes. Letting some go voids every ticket.
+        forgetOldestTombstones()
     }
 
     private struct Lossy: Decodable {
@@ -257,19 +260,25 @@ struct YapTapeEditLedger: Codable, Equatable {
 /// memory in between: there is no old copy that could bring a deleted edit back.
 ///
 /// The file lock is held for one small read and write, never across an `await`.
+///
+/// No symbolic link is followed, to the folder, the ledger or its lock. With one in the way
+/// every call throws `unavailable`, and what it points to is not read, written or deleted.
 public final class YapTapeEditLedgerStore: @unchecked Sendable {
     static let maxFileBytes = 2 * 1024 * 1024
-    static let writingOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
+    private static let fileName = "tape-edits.json"
+    private static let lockName = "tape-edits.lock"
+    /// Always the same name, written holding the lock: a write that was cut short leaves no
+    /// more than this behind, and a reset takes it along.
+    private static let temporaryName = fileName + ".tmp"
 
-    let fileURL: URL
-    private let lockURL: URL
+    let directory: URL
+    var fileURL: URL { directory.appendingPathComponent(Self.fileName) }
     private let locks: @Sendable () -> YapTapeLocks
     private let threadLock = NSLock()
 
     /// - Parameter locks: asked before every read and write, and again when the file is held.
     public init(directory: URL, locks: @escaping @Sendable () -> YapTapeLocks) {
-        self.fileURL = directory.appendingPathComponent("tape-edits.json")
-        self.lockURL = directory.appendingPathComponent("tape-edits.lock")
+        self.directory = directory
         self.locks = locks
     }
 
@@ -339,7 +348,7 @@ public final class YapTapeEditLedgerStore: @unchecked Sendable {
 
     // Deleting works with the locks on: they hide what was said, they do not protect it
     // from being deleted. While the iPhone itself is locked the file cannot be read, and
-    // these throw `unavailable`: try again once it is unlocked. `reset()` always works.
+    // these throw `unavailable`: try again once it is unlocked. `reset()` does not need that.
 
     public func delete(_ id: UUID, now: Date = Date()) throws {
         try change(now: now, needsOpenLocks: false) { $0.delete(id) }
@@ -352,10 +361,12 @@ public final class YapTapeEditLedgerStore: @unchecked Sendable {
 
     /// Everything goes. The next ledger gets a stamp of its own, so work under way is void.
     /// Works on a file that cannot be read, on a full disk and while the iPhone is locked.
+    /// Throws when a link is in the file's place: the edits may be where it points, so it
+    /// cannot be said that they are gone.
     public func reset() throws {
-        try holdingFile {
-            guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-            do { try FileManager.default.removeItem(at: fileURL) } catch { throw YapTapeLedgerError.unavailable }
+        try holdingFile { folder in
+            try folder.remove(Self.temporaryName)
+            try folder.remove(Self.fileName)
         }
     }
 
@@ -363,7 +374,7 @@ public final class YapTapeEditLedgerStore: @unchecked Sendable {
 
     private func read() throws -> YapTapeEditLedger {
         guard locks().isOpen else { throw YapTapeLedgerError.locked }
-        let ledger = try holdingFile { try load() ?? YapTapeEditLedger() }
+        let ledger = try holdingFile { try load(from: $0) ?? YapTapeEditLedger() }
         guard locks().isOpen else { throw YapTapeLedgerError.locked }
         return ledger
     }
@@ -373,55 +384,45 @@ public final class YapTapeEditLedgerStore: @unchecked Sendable {
         now: Date, needsOpenLocks: Bool = true, _ body: (inout YapTapeEditLedger) throws -> T
     ) throws -> T {
         guard !needsOpenLocks || locks().isOpen else { throw YapTapeLedgerError.locked }
-        return try holdingFile {
-            let old = try load()
+        return try holdingFile { folder in
+            let old = try load(from: folder)
             var ledger = old ?? YapTapeEditLedger()
             let result = try body(&ledger)
             ledger.trim(now: now)
             guard !needsOpenLocks || locks().isOpen else { throw YapTapeLedgerError.locked }
-            if ledger != old { try write(ledger) }
+            if ledger != old { try write(ledger, to: folder) }
             return result
         }
     }
 
-    /// `nil` when there is no ledger yet, or what is there is not one.
-    private func load() throws -> YapTapeEditLedger? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int) ?? nil
-        // Not written by this store. Its edits cannot be trusted, and it must not fill memory.
-        if let size, size > Self.maxFileBytes { return nil }
-        // Unreadable is not empty: writing now would throw away what is there.
-        guard let data = try? Data(contentsOf: fileURL) else { throw YapTapeLedgerError.unavailable }
+    /// `nil` when there is no ledger yet, or what is there is not one. Throws when it cannot
+    /// be read. Unreadable is not empty: writing then would throw away what is there.
+    private func load(from folder: YapNoFollowFolder) throws -> YapTapeEditLedger? {
+        guard let data = try folder.contents(of: Self.fileName, maxBytes: Self.maxFileBytes) else { return nil }
         return try? JSONDecoder().decode(YapTapeEditLedger.self, from: data)
     }
 
-    private func write(_ ledger: YapTapeEditLedger) throws {
+    private func write(_ ledger: YapTapeEditLedger, to folder: YapNoFollowFolder) throws {
         var ledger = ledger
-        do {
-            var data = try JSONEncoder().encode(ledger)
-            while data.count > Self.maxFileBytes, !ledger.edits.isEmpty {
-                ledger.dropOldestHalf()
-                data = try JSONEncoder().encode(ledger)
-            }
-            try data.write(to: fileURL, options: Self.writingOptions)
-        } catch {
-            throw YapTapeLedgerError.unavailable
+        guard var data = try? JSONEncoder().encode(ledger) else { throw YapTapeLedgerError.invalid }
+        while data.count > Self.maxFileBytes, !ledger.edits.isEmpty {
+            ledger.dropOldestHalf()
+            guard let smaller = try? JSONEncoder().encode(ledger) else { throw YapTapeLedgerError.invalid }
+            data = smaller
         }
+        try folder.replace(
+            Self.fileName, with: data, maxBytes: Self.maxFileBytes, temporaryName: Self.temporaryName,
+            protectionClass: YapNoFollowFolder.completeUnlessOpen)
     }
 
-    private func holdingFile<T>(_ body: () throws -> T) throws -> T {
+    private func holdingFile<T>(_ body: (YapNoFollowFolder) throws -> T) throws -> T {
         threadLock.lock()
         defer { threadLock.unlock() }
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // The lock file is empty, and has to open while the iPhone is locked: deleting works then.
-        let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw YapTapeLedgerError.unavailable }
-        defer { close(descriptor) }
-        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.none], ofItemAtPath: lockURL.path)
-        while flock(descriptor, LOCK_EX) != 0 {
-            guard errno == EINTR else { throw YapTapeLedgerError.unavailable }
+        do {
+            let folder = try YapNoFollowFolder(directory, creating: true)
+            return try folder.holdingLock(Self.lockName) { try body(folder) }
+        } catch is YapNoFollowFolder.Failure {
+            throw YapTapeLedgerError.unavailable
         }
-        defer { flock(descriptor, LOCK_UN) }
-        return try body()
     }
 }

@@ -60,6 +60,8 @@ public struct YapPromiseEvidence: Codable, Equatable, Sendable {
     /// Where it was said. `nil` for an action nobody said out loud, and once that recording
     /// is deleted.
     public internal(set) var source: YapSourceTapeClip?
+
+    static let maxIDBytes = 64
 }
 
 public struct YapPromise: Codable, Equatable, Identifiable, Sendable {
@@ -86,12 +88,73 @@ public struct YapPromise: Codable, Equatable, Identifiable, Sendable {
     var rejectedEvidence: [String]
 
     public var isOpen: Bool { state == .open }
+
+    static let maxRejectedEvidence = 20
+    /// More than a sentence that is listened to can give any of the texts.
+    static let maxTextBytes = 4 * YapPromiseFilter.maxSentenceLength
+}
+
+extension YapPromise {
+    /// Read back from disk it is checked again: a file can be damaged, or made up.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        text = try c.decode(String.self, forKey: .text)
+        recipient = try c.decodeIfPresent(String.self, forKey: .recipient)
+        deliverable = try c.decodeIfPresent(String.self, forKey: .deliverable)
+        due = try c.decodeIfPresent(String.self, forKey: .due)
+        spokenAt = try c.decode(Date.self, forKey: .spokenAt)
+        source = try c.decode(YapSourceTapeClip.self, forKey: .source)
+        state = try c.decode(State.self, forKey: .state)
+        verb = try c.decode(String.self, forKey: .verb)
+        deliverableWords = Set(try c.decodeNewest(String.self, forKey: .deliverableWords, max: YapPromiseFilter.maxSentenceLength))
+        rejectedEvidence = try c.decodeNewest(String.self, forKey: .rejectedEvidence, max: Self.maxRejectedEvidence)
+
+        var evidence = rejectedEvidence
+        var dates = [spokenAt]
+        if case .closed(let closedAt, let anchor) = state {
+            evidence.append(anchor.id)
+            dates.append(closedAt)
+        }
+        let optional: [String?] = [text, recipient, deliverable, due, deliverableWords.joined()]
+        let texts = optional.compactMap { $0 }
+        guard id.utf8.count <= YapPromiseEvidence.maxIDBytes, YapPromiseFilter.verbs.contains(verb),
+              evidence.allSatisfy({ $0.utf8.count <= YapPromiseEvidence.maxIDBytes }),
+              texts.allSatisfy({ $0.utf8.count <= Self.maxTextBytes }),
+              dates.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath, debugDescription: "Not a promise"))
+        }
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// The last `max` of a list. What comes before them is skipped, not read, and one that is
+    /// damaged costs that one, not the list.
+    func decodeNewest<T: Decodable>(_ type: T.Type, forKey key: Key, max: Int) throws -> [T] {
+        var list = try nestedUnkeyedContainer(forKey: key)
+        for _ in 0..<Swift.max(0, (list.count ?? 0) - max) { _ = try list.decode(Skipped.self) }
+        var out: [T] = []
+        while !list.isAtEnd {
+            if let value = try list.decode(Lossy<T>.self).value { out.append(value) }
+        }
+        return Array(out.suffix(max))
+    }
+}
+
+private struct Skipped: Decodable {
+    init(from decoder: Decoder) throws {}
+}
+
+private struct Lossy<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws { value = try? T(from: decoder) }
 }
 
 // MARK: - The Engine
 
-/// Holds the promises. A value: the app keeps it and saves it. Every change is made here,
-/// so nothing gets in while a lock is on and nothing forgotten comes back.
+/// Holds the promises. A value: the app keeps it, and saves it with `serialized()` and
+/// `init(serialized:)`. Every change is made here, so nothing gets in while a lock is on and
+/// nothing forgotten comes back.
 public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
     public struct Change: Equatable, Sendable {
         public var opened: [String] = []
@@ -101,7 +164,8 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
 
     static let maxPromises = 200
     static let maxRemembered = 500
-    static let maxRejectedEvidence = 20
+    /// No more than this is saved, or read.
+    public static let maxSerializedBytes = 2 * 1024 * 1024
     /// Talk by someone else over this much of a promise makes it cross-talk. Less is an
     /// "mhm", or two turns that touch.
     static let crossTalkSeconds = 0.5
@@ -113,6 +177,41 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
     private var forgottenRecordings: [String] = []
 
     public init() {}
+
+    // MARK: Saving
+
+    /// Holds no more than an engine that was never saved, whatever is in the file.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dismissed = try c.decodeNewest(String.self, forKey: .dismissed, max: Self.maxRemembered)
+            .filter { $0.utf8.count <= YapPromiseEvidence.maxIDBytes }
+        forgottenRecordings = try c.decodeNewest(String.self, forKey: .forgottenRecordings, max: Self.maxRemembered)
+            .filter(YapSourceTapeClip.isRecordingID)
+        // What was let go stays gone, also when the file has it.
+        let gone = Set(dismissed), goneRecordings = Set(forgottenRecordings)
+        stored = try c.decodeNewest(YapPromise.self, forKey: .stored, max: Self.maxPromises)
+            .filter { !gone.contains($0.id) && !goneRecordings.contains($0.source.recordingID) }
+    }
+
+    /// Reads what `serialized()` made. More than `maxSerializedBytes` is refused before any of
+    /// it is decoded, so ask for the file's size before loading it.
+    public init(serialized data: Data) throws {
+        guard data.count <= Self.maxSerializedBytes else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Too large to be saved promises"))
+        }
+        self = try JSONDecoder().decode(Self.self, from: data)
+    }
+
+    /// Never more than `init(serialized:)` takes: the oldest promises go first.
+    public func serialized() throws -> Data {
+        var copy = self
+        var data = try JSONEncoder().encode(copy)
+        while data.count > Self.maxSerializedBytes, !copy.stored.isEmpty {
+            copy.stored.removeFirst((copy.stored.count + 1) / 2)
+            data = try JSONEncoder().encode(copy)
+        }
+        return data
+    }
 
     /// The promises, oldest first. None while a lock is on.
     public func promises(locks: YapTapeLocks) -> [YapPromise] {
@@ -133,7 +232,7 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
     ) -> Change {
         guard locks.isOpen else { return Change() }
         let sound = turns
-            .filter { $0.spokenAt.timeIntervalSinceReferenceDate.isFinite && !$0.recordingID.isEmpty
+            .filter { $0.spokenAt.timeIntervalSinceReferenceDate.isFinite && YapSourceTapeClip.isRecordingID($0.recordingID)
                 && !forgottenRecordings.contains($0.recordingID) }
             .sorted { $0.spokenAt < $1.spokenAt }
         let names = Array(Set(sound.filter { !$0.isUser }.map(\.speaker)))
@@ -150,7 +249,7 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
     public mutating func ingest(_ action: YapResolvedAction, locks: YapTapeLocks) -> Change {
         guard locks.isOpen, action.resolvedAt.timeIntervalSinceReferenceDate.isFinite else { return Change() }
         var change = Change()
-        for sentence in YapPromiseFilter.sentences(in: action.text) {
+        for sentence in YapPromiseFilter.sentences(in: action.text) where !sentence.isTakenBack {
             for done in YapPromiseCompletion.completions(inSentence: sentence.text, knownNames: []) {
                 close(
                     by: done, at: action.resolvedAt,
@@ -181,7 +280,7 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
         func date(of span: YapTapeSpan) -> Date {
             turn.spokenAt.addingTimeInterval(span.startSeconds - turn.span.startSeconds)
         }
-        for sentence in YapPromiseFilter.sentences(in: turn.text) {
+        for sentence in YapPromiseFilter.sentences(in: turn.text) where !sentence.isTakenBack {
             for done in YapPromiseCompletion.completions(inSentence: sentence.text, knownNames: names) {
                 guard let said = span(offset: sentence.utf16Offset + done.utf16Offset, length: done.utf16Length),
                       !isCrossTalk(said, in: turn, others: others) else { continue }
@@ -251,7 +350,7 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
               case .closed(_, let evidence) = stored[index].state else { return false }
         stored[index].state = .open
         stored[index].rejectedEvidence.append(evidence.id)
-        stored[index].rejectedEvidence = Array(stored[index].rejectedEvidence.suffix(Self.maxRejectedEvidence))
+        stored[index].rejectedEvidence = Array(stored[index].rejectedEvidence.suffix(YapPromise.maxRejectedEvidence))
         return true
     }
 
@@ -276,7 +375,7 @@ public struct YapSelfClosingPromiseEngine: Codable, Equatable, Sendable {
             evidence.source = nil
             stored[index].state = .closed(closedAt: date, evidenceAnchor: evidence)
         }
-        guard !forgottenRecordings.contains(recordingID) else { return }
+        guard YapSourceTapeClip.isRecordingID(recordingID), !forgottenRecordings.contains(recordingID) else { return }
         forgottenRecordings = Array((forgottenRecordings + [recordingID]).suffix(Self.maxRemembered))
     }
 
@@ -413,14 +512,41 @@ struct YapPromiseCompletion: Equatable {
     )
     private static let firstPersonRegex = regex(#"\b(?:i|we|i['’](?:ve|m)|we['’](?:ve|re)|i\s+(?:have|am)|we\s+have)\s+(?:(?:just|already|finally|also|now|actually|all|both|literally)\s+)*$"#)
     private static let thirdPersonRegex = regex(#"\b(?:he|she|they|someone|somebody|everyone)\b"#)
-    private static let undoneAfterRegex = regex(#"\b(?:not\s+yet|just\s+kidding|never\s*mind|by\s+mistake|almost|(?:to|with)\s+the\s+wrong|(?:bounced|failed)\b)"#)
+    /// Anywhere in the sentence, any of these means it did not happen, went wrong, or is not
+    /// known for sure. A promise that stays open costs a tap. One that is closed by mistake
+    /// is a promise nobody keeps, so when in doubt nothing closes.
+    private static let doubtRegex = regex(
+        [
+            // Not.
+            #"n['’]t\b"#,
+            #"\b(?:not|never|neither|nor|none|nobody|without|almost|cannot|unable|yet)\b"#,
+            #"\b(?:did|have|has|had|was|were|is|are|do|does|wo|ca|could|would|should)nt\b"#,
+            #"\S\s+(?:no|nope|nah)\b(?!\s+(?:problem|worries|rush|need))"#,
+            // Not for sure.
+            #"\b(?:maybe|perhaps|probably|possibly|presumably|supposedly|apparently|allegedly|hopefully|unsure|uncertain|doubt|kinda|sorta|might)\b"#,
+            #"\bi\s+(?:think|thought|guess|believe|suppose|assume|hope|imagine|wish)\b"#,
+            #"\b(?:pretty|fairly|almost|reasonably|kind\s+of|sort\s+of|half)\s+sure\b"#,
+            #"\b(?:kind|sort)\s+of\b"#,
+            #"\b(?:may|could|should|would|must)(?:\s+have|['’]ve)\b"#,
+            #"\bas\s+far\s+as\s+i\b|\bif\s+i\s+(?:remember|recall)\b|\bor\s+(?:did|was|have|is)\s+(?:i|it|that)\b"#,
+            // Taken back.
+            #"\b(?:kidding|joking|i\s+lied|on\s+second\s+thought|my\s+mistake|by\s+(?:mistake|accident)|accidentally)\b"#,
+            #"\bwrong\b"#,
+            #"\b(?:scratch|strike|forget|ignore|disregard|cancel|take)\s+(?:that|it)\b"#,
+            #",\s*(?:wait|hang\s+on|hold\s+on)\b|\bwait\s*(?:$|[,.!…])"#,
+            // Went wrong.
+            #"\b(?:fail(?:s|ed)?|bounc(?:e|es|ed|ing)|undeliver(?:ed|able)|reject(?:ed|s)|declined|blocked|crashed|errored|(?:got|with)\s+an\s+error|got\s+(?:lost|stuck)|cancell?ed|reverted|undone|undid|unsent|recalled|retracted|rolled\s+back|fell\s+through|timed\s+out|came\s+(?:right\s+)?back|went\s+to\s+(?:spam|junk)|it\s+broke|pending|still\s+\w+ing)\b"#,
+        ].joined(separator: "|")
+    )
     private static let clauseRegex = regex(#"\s*,?\s+(?:but|though|although|however)\s+"#)
     private static let pointsBackRegex = regex(#"^\s*(?:over\s+)?(?:it|that|this|them|those|these)\b"#)
 
     static func completions(inSentence sentence: String, knownNames: [String]) -> [YapPromiseCompletion] {
         let ns = sentence as NSString
-        guard ns.length <= YapPromiseFilter.maxSentenceLength, !YapPromiseFilter.isQuestion(sentence) else { return [] }
-        // "I didn't call him, but I sent the deck": each side stands for itself.
+        // Of the whole sentence: "I'm not sure, but I sent the deck" has the doubt in another
+        // clause than the deed.
+        guard YapPromiseFilter.isSpeech(sentence), !YapPromiseFilter.isQuestion(sentence),
+              !YapPromiseFilter.matches(doubtRegex, sentence) else { return [] }
         var clauses: [NSRange] = []
         var start = 0
         for match in clauseRegex.matches(in: sentence, range: NSRange(location: 0, length: ns.length)) {
@@ -440,7 +566,6 @@ struct YapPromiseCompletion: Equatable {
     private static func completions(inClause clause: String, knownNames: [String]) -> [YapPromiseCompletion] {
         let ns = clause as NSString
         let whole = NSRange(location: 0, length: ns.length)
-        guard !YapPromiseFilter.matches(undoneAfterRegex, clause) else { return [] }
 
         if let match = passiveRegex.firstMatch(in: clause, range: whole) {
             let verbRange = match.range(at: 2)

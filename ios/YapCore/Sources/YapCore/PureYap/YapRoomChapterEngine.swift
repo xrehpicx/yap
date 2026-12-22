@@ -16,6 +16,7 @@ public struct YapSourceTapeClip: Codable, Equatable, Hashable, Sendable {
     }
 
     public static let lengthSeconds: Double = 5
+    static let maxRecordingIDBytes = 256
     /// A saved duration is often rounded: a moment this far past it is still the last one.
     static let endTolerance: Double = 1
 
@@ -35,7 +36,7 @@ public struct YapSourceTapeClip: Codable, Equatable, Hashable, Sendable {
         recordingID: String, offset: Double, anchoring: Anchoring = .centered, totalDuration: Double? = nil
     ) {
         let total = totalDuration ?? YapTapeTime.maxTimelineSeconds
-        guard !recordingID.isEmpty, YapTapeTime.isValid(offset), YapTapeTime.isValid(total), total > 0,
+        guard Self.isRecordingID(recordingID), YapTapeTime.isValid(offset), YapTapeTime.isValid(total), total > 0,
               offset <= total + Self.endTolerance else { return nil }
         let wanted = anchoring == .centered ? offset - Self.lengthSeconds / 2 : offset
         let start = max(0, min(wanted, total - Self.lengthSeconds))
@@ -50,11 +51,15 @@ public struct YapSourceTapeClip: Codable, Equatable, Hashable, Sendable {
         recordingID = try c.decode(String.self, forKey: .recordingID)
         offsetSeconds = try c.decode(Double.self, forKey: .offsetSeconds)
         span = try c.decode(YapTapeSpan.self, forKey: .span)
-        guard !recordingID.isEmpty, YapTapeTime.isValid(offsetSeconds),
+        guard Self.isRecordingID(recordingID), YapTapeTime.isValid(offsetSeconds),
               span.durationSeconds <= Self.lengthSeconds + 0.001,
               offsetSeconds >= span.startSeconds - 0.001, offsetSeconds <= span.endSeconds + 0.001 else {
             throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath, debugDescription: "Not a source clip"))
         }
+    }
+
+    static func isRecordingID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= maxRecordingIDBytes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -120,20 +125,44 @@ public struct YapTopicShift: Equatable, Sendable {
 
 /// One line of a chapter's summary, and the audio it came from.
 public struct YapChapterHighlight: Codable, Equatable, Identifiable, Sendable {
+    static let maxTextBytes = 2_000
+
     public let id: UUID
-    public var text: String
+    public let text: String
     public let source: YapSourceTapeClip
 
-    public init(id: UUID = UUID(), text: String, source: YapSourceTapeClip) {
+    /// `nil` for a text that is longer than a line of a summary can be.
+    public init?(id: UUID = UUID(), text: String, source: YapSourceTapeClip) {
+        guard text.utf8.count <= Self.maxTextBytes else { return nil }
         self.id = id
         self.text = text
         self.source = source
     }
+
+    /// Checked like a new one: a file can be damaged.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let highlight = YapChapterHighlight(
+            id: try c.decode(UUID.self, forKey: .id),
+            text: try c.decode(String.self, forKey: .text),
+            source: try c.decode(YapSourceTapeClip.self, forKey: .source)
+        ) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath, debugDescription: "Not a highlight"))
+        }
+        self = highlight
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, source
+    }
 }
 
 public struct YapRoomChapter: Codable, Equatable, Identifiable, Sendable {
+    static let maxTitleBytes = 500
+    static let maxHighlights = 400
+
     public let id: UUID
-    public var title: String
+    public let title: String
     public internal(set) var startSeconds: Double
     public internal(set) var endSeconds: Double
     /// What the start of the chapter was snapped to. `nil` when nothing was near enough.
@@ -143,10 +172,15 @@ public struct YapRoomChapter: Codable, Equatable, Identifiable, Sendable {
     /// In the order they were said.
     public internal(set) var highlights: [YapChapterHighlight]
 
-    public init(
+    /// `nil` when the times are not two moments of a recording in order (NaN, infinite,
+    /// negative, inverted, past the longest recording there is), when the title is too long,
+    /// or when there are too many highlights.
+    public init?(
         id: UUID = UUID(), title: String, startSeconds: Double, endSeconds: Double,
         snappedTo: YapRoomCue.Kind? = nil, isUserPlaced: Bool = false, highlights: [YapChapterHighlight] = []
     ) {
+        guard YapTapeTime.isValid(startSeconds), YapTapeTime.isValid(endSeconds), startSeconds <= endSeconds,
+              title.utf8.count <= Self.maxTitleBytes, highlights.count <= Self.maxHighlights else { return nil }
         self.id = id
         self.title = title
         self.startSeconds = startSeconds
@@ -155,8 +189,48 @@ public struct YapRoomChapter: Codable, Equatable, Identifiable, Sendable {
         self.isUserPlaced = isUserPlaced
         self.highlights = highlights
     }
+
+    /// Checked like a new one: a file can be damaged.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func broken(_ what: String) -> DecodingError {
+            .dataCorrupted(.init(codingPath: c.codingPath, debugDescription: what))
+        }
+        // Counted before they are read.
+        if let count = try c.nestedUnkeyedContainer(forKey: .highlights).count, count > Self.maxHighlights {
+            throw broken("Too many highlights")
+        }
+        guard let chapter = YapRoomChapter(
+            id: try c.decode(UUID.self, forKey: .id),
+            title: try c.decode(String.self, forKey: .title),
+            startSeconds: try c.decode(Double.self, forKey: .startSeconds),
+            endSeconds: try c.decode(Double.self, forKey: .endSeconds),
+            snappedTo: try c.decodeIfPresent(YapRoomCue.Kind.self, forKey: .snappedTo),
+            isUserPlaced: try c.decode(Bool.self, forKey: .isUserPlaced),
+            highlights: try c.decode([YapChapterHighlight].self, forKey: .highlights)
+        ) else { throw broken("Not a chapter") }
+        self = chapter
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, startSeconds, endSeconds, snappedTo, isUserPlaced, highlights
+    }
+
+    /// As much of a title as a chapter can have.
+    static func fitting(_ title: String) -> String {
+        guard title.utf8.count > maxTitleBytes else { return title }
+        var out = "", bytes = 0
+        for character in title {
+            bytes += character.utf8.count
+            guard bytes <= maxTitleBytes else { break }
+            out.append(character)
+        }
+        return out
+    }
 }
 
+/// Makes the chapters and keeps them. Everything here takes the locks: with one on, or not
+/// known to be off, no chapter, title or highlight comes out.
 public enum YapRoomChapterEngine {
     public static let minSilenceSeconds: Double = 3.5
     public static let defaultSnapRadius: Double = 8
@@ -164,15 +238,15 @@ public enum YapRoomChapterEngine {
     /// Two songs this close together are one stretch of music.
     static let musicGapSeconds: Double = 2
     static let maxChapters = 200
-    static let maxHighlights = 400
+    static let maxHighlights = YapRoomChapter.maxHighlights
 
     // MARK: Hearing the Room
 
     /// The pauses between the stretches of speech, and before the first and after the last.
     public static func silences(
-        betweenSpeech speech: [YapTapeSpan], totalDuration: Double, minimum: Double = minSilenceSeconds
+        betweenSpeech speech: [YapTapeSpan], totalDuration: Double, minimum: Double = minSilenceSeconds, locks: YapTapeLocks
     ) -> [YapRoomCue] {
-        guard YapTapeTime.isValid(totalDuration), minimum.isFinite else { return [] }
+        guard locks.isOpen, YapTapeTime.isValid(totalDuration), minimum.isFinite else { return [] }
         var cues: [YapRoomCue] = []
         var quietSince = 0.0
         func add(until end: Double) {
@@ -189,7 +263,8 @@ public enum YapRoomChapterEngine {
     }
 
     /// Where the music came on and where it went off.
-    public static func musicTransitions(_ music: [YapTapeSpan]) -> [YapRoomCue] {
+    public static func musicTransitions(_ music: [YapTapeSpan], locks: YapTapeLocks) -> [YapRoomCue] {
+        guard locks.isOpen else { return [] }
         var merged: [(start: Double, end: Double)] = []
         for span in music.sorted(by: { $0.startSeconds < $1.startSeconds }) {
             if let last = merged.last, span.startSeconds - last.end <= musicGapSeconds {
@@ -218,16 +293,17 @@ public enum YapRoomChapterEngine {
     }
 
     /// Chapters from the first second to the last, without holes. A topic shift too close to
-    /// the chapter before it, or to the end, does not get one of its own.
+    /// the chapter before it, or to the end, does not get one of its own. None while locked.
     public static func chapters(
         shifts: [YapTopicShift],
         cues: [YapRoomCue],
         totalDuration: Double,
         openingTitle: String = "",
         minChapterDuration: Double = defaultMinChapterDuration,
-        snapRadius: Double = defaultSnapRadius
+        snapRadius: Double = defaultSnapRadius,
+        locks: YapTapeLocks
     ) -> [YapRoomChapter] {
-        guard YapTapeTime.isValid(totalDuration), totalDuration > 0,
+        guard locks.isOpen, YapTapeTime.isValid(totalDuration), totalDuration > 0,
               minChapterDuration.isFinite, minChapterDuration >= 0 else { return [] }
         var starts: [(seconds: Double, title: String, kind: YapRoomCue.Kind?)] = [(0, openingTitle, nil)]
         let sound = shifts
@@ -247,9 +323,9 @@ public enum YapRoomChapterEngine {
                   starts.count < maxChapters else { continue }
             starts.append((seconds, shift.title, snapped?.kind))
         }
-        return starts.enumerated().map { index, start in
+        return starts.enumerated().compactMap { index, start in
             YapRoomChapter(
-                title: start.title,
+                title: YapRoomChapter.fitting(start.title),
                 startSeconds: start.seconds,
                 endSeconds: index + 1 < starts.count ? starts[index + 1].seconds : totalDuration,
                 snappedTo: start.kind
@@ -257,9 +333,11 @@ public enum YapRoomChapterEngine {
         }
     }
 
-    /// Files each highlight under the chapter its moment is in.
-    public static func filing(_ highlights: [YapChapterHighlight], into chapters: [YapRoomChapter]) -> [YapRoomChapter] {
-        guard !chapters.isEmpty else { return [] }
+    /// Files each highlight under the chapter its moment is in. Nothing comes back while locked.
+    public static func filing(
+        _ highlights: [YapChapterHighlight], into chapters: [YapRoomChapter], locks: YapTapeLocks
+    ) -> [YapRoomChapter] {
+        guard locks.isOpen, !chapters.isEmpty else { return [] }
         var out = chapters
         for index in out.indices { out[index].highlights = [] }
         for highlight in highlights.sorted(by: { $0.source.offsetSeconds < $1.source.offsetSeconds }).prefix(maxHighlights) {
@@ -277,13 +355,13 @@ public extension Array where Element == YapRoomChapter {
     /// shares with the chapter before it. Dragged too far it stops where one of the two would
     /// get shorter than `minChapterDuration`. Highlights go to the chapter they are now in.
     ///
-    /// `nil`, and nothing moves, for the first chapter (it starts at 0), a number that is
-    /// not a time, chapters that do not fit `[0, totalDuration]`, and two chapters that are
+    /// `nil`, and nothing moves, while locked, for the first chapter (it starts at 0), a number
+    /// that is not a time, chapters that do not fit `[0, totalDuration]`, and two chapters that are
     /// together too short to both keep the minimum.
     func movingBoundary(
-        chapterIndex: Int, to seconds: Double, minChapterDuration: Double, totalDuration: Double
+        chapterIndex: Int, to seconds: Double, minChapterDuration: Double, totalDuration: Double, locks: YapTapeLocks
     ) -> [YapRoomChapter]? {
-        guard chapterIndex > 0, chapterIndex < count, seconds.isFinite,
+        guard locks.isOpen, chapterIndex > 0, chapterIndex < count, seconds.isFinite,
               minChapterDuration.isFinite, minChapterDuration > 0,
               isOnTimeline(totalDuration) else { return nil }
         let lowest = self[chapterIndex - 1].startSeconds + minChapterDuration
@@ -298,16 +376,21 @@ public extension Array where Element == YapRoomChapter {
         let both = self[chapterIndex - 1].highlights + self[chapterIndex].highlights
         out[chapterIndex - 1].highlights = both.filter { $0.source.offsetSeconds < boundary }
         out[chapterIndex].highlights = both.filter { $0.source.offsetSeconds >= boundary }
+        // More than a chapter can be saved with.
+        guard out[(chapterIndex - 1)...chapterIndex].allSatisfy({ $0.highlights.count <= YapRoomChapter.maxHighlights }) else {
+            return nil
+        }
         return out
     }
 
     /// `movingBoundary`, in place. Returns whether the drag was taken.
     @discardableResult
     mutating func moveBoundary(
-        chapterIndex: Int, to seconds: Double, minChapterDuration: Double, totalDuration: Double
+        chapterIndex: Int, to seconds: Double, minChapterDuration: Double, totalDuration: Double, locks: YapTapeLocks
     ) -> Bool {
         guard let moved = movingBoundary(
-            chapterIndex: chapterIndex, to: seconds, minChapterDuration: minChapterDuration, totalDuration: totalDuration
+            chapterIndex: chapterIndex, to: seconds, minChapterDuration: minChapterDuration, totalDuration: totalDuration,
+            locks: locks
         ) else { return false }
         self = moved
         return true

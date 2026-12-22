@@ -726,10 +726,12 @@ enum AmbientOpenLoopStore {
     // MARK: Commitment phrasing
 
     private static let leadPattern =
-        #"(?:i['’]ll|i\s+will|i['’]m\s+(?:going\s+to|gonna)|i\s+am\s+(?:going\s+to|gonna)|i\s+can(?=\s+(?:send|share|email)\b)|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)"#
+        #"(?:i['’]ll|i\s+will|i['’]m\s+(?:going\s+to|gonna)|i\s+am\s+(?:going\s+to|gonna)|i\s+can(?=\s+(?:"#
+            + YapPromiseFilter.pattern(for: YapPromiseFilter.sendingVerbs) + #")\b)|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)"#
     private static let softenerPattern = #"(?:(?:just|quickly|also|probably|definitely|actually|really|maybe|then|personally|go\s+ahead\s+and|make\s+sure\s+to)\s+)*"#
-    private static let verbPattern =
-        #"(?:send|share|check|email|message|ping|text|review|update|fix|ship|schedule|book|call|follow\s+up|look\s+into|add|push|deploy|create|prepare|write|reply|confirm|order|pay|buy|pick\s+up|drop\s+off|finish|merge|test|set\s+up|clean\s+up|reach\s+out|get\s+back)"#
+    /// The filter's own verbs. With a list of its own here, a promise the filter kept
+    /// ("I'll forward the invoice to Alex") could be lost again on its way to a task.
+    private static let verbPattern = "(?:" + YapPromiseFilter.pattern(for: YapPromiseFilter.verbs) + ")"
 
     private static let commitmentRegex = try? NSRegularExpression(
         pattern: #"\b"# + leadPattern + #"\s+"# + softenerPattern + "(" + verbPattern + #")\b"#,
@@ -814,7 +816,7 @@ enum AmbientOpenLoopStore {
         }
         task = trimDanglingTail(task.trimmingCharacters(in: CharacterSet(charactersIn: ".! ")))
         let body = words(in: task).dropFirst(verbCount).filter { !fillerWords.contains($0) }
-        let inquiry = lower.hasPrefix("check ") || lower.hasPrefix("confirm ")
+        let inquiry = ["check ", "confirm ", "ask ", "look into ", "test "].contains(where: lower.hasPrefix)
         guard let last = body.last, body.count <= 16, task.count <= 120,
               !["as", "because", "how", "where", "when", "which", "what", "until", "from", "about"].contains(last),
               !last.hasSuffix("’s"), !last.hasSuffix("'s"),
@@ -1045,7 +1047,7 @@ enum AmbientOpenLoopStore {
 
     static func loadDismissedKeys(for url: URL = defaultURL) -> Set<String> {
         lock.lock(); defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: dismissedURL(for: url)),
+        guard let data = contents(of: dismissedURL(for: url)),
               let keys = try? JSONDecoder().decode([String].self, from: data)
         else { return [] }
         return Set(keys)
@@ -1054,19 +1056,18 @@ enum AmbientOpenLoopStore {
     private static func saveDismissedKeys(_ keys: Set<String>, for url: URL) {
         let target = dismissedURL(for: url)
         if keys.isEmpty {
-            try? FileManager.default.removeItem(at: target)
+            try? YapNoFollowFolder(target.deletingLastPathComponent(), creating: false).remove(target.lastPathComponent)
             return
         }
-        try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Bounded: keep the newest-sorted 500 keys (dismissals are rare).
         let bounded = Array(keys.sorted().suffix(500))
         guard let data = try? JSONEncoder().encode(bounded) else { return }
-        try? data.write(to: target, options: .atomic)
+        replace(target, with: data)
     }
 
     static func load(from url: URL = defaultURL) -> [AmbientOpenLoop] {
         lock.lock(); defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: url),
+        guard let data = contents(of: url),
               let decoded = try? JSONDecoder().decode([AmbientOpenLoop].self, from: data)
         else { return [] }
         return sanitized(decoded)
@@ -1074,11 +1075,44 @@ enum AmbientOpenLoopStore {
 
     static func save(_ items: [AmbientOpenLoop], to url: URL = defaultURL) {
         lock.lock(); defer { lock.unlock() }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? enc.encode(items) else { return }
-        try? data.write(to: url, options: .atomic)
+        replace(url, with: data)
+    }
+
+    /// Far more than 120 loops with their context, or 500 keys, take. A larger file is not one
+    /// of ours: it is not read, and not written over.
+    static let maxFileBytes = 4 * 1024 * 1024
+
+    /// `nil` when there is no file, and when it is not one to trust: behind a symbolic link
+    /// (its own, or that of any folder above it), not a plain file, or too large.
+    private static func contents(of url: URL) -> Data? {
+        try? YapNoFollowFolder(url.deletingLastPathComponent(), creating: false)
+            .contents(of: url.lastPathComponent, maxBytes: maxFileBytes)
+    }
+
+    /// `false` when there is a file, or a link, that `contents(of:)` will not read.
+    private static func isMissingOrReadable(_ url: URL) -> Bool {
+        do {
+            _ = try YapNoFollowFolder(url.deletingLastPathComponent(), creating: false)
+                .contents(of: url.lastPathComponent, maxBytes: maxFileBytes)
+            return true
+        } catch {
+            return error as? YapNoFollowFolder.Failure == .missing
+        }
+    }
+
+    /// Whole or not at all. Leaves alone what `contents(of:)` would not read.
+    private static func replace(_ url: URL, with data: Data) {
+        let name = url.lastPathComponent
+        do {
+            // `yap loops` can write while the app does: each prepares its own file.
+            try YapNoFollowFolder(url.deletingLastPathComponent(), creating: true)
+                .replace(name, with: data, maxBytes: maxFileBytes, temporaryName: ".\(name).\(UUID().uuidString)")
+        } catch {
+            Log.info("open loops were not saved: \(error)")
+        }
     }
 
     /// Adds the commitments found in `document`. A loop already stored keeps its state and
@@ -1092,7 +1126,9 @@ enum AmbientOpenLoopStore {
     ) -> [AmbientOpenLoop] {
         let extracted = extract(from: document, youAliases: youAliases)
         lock.lock(); defer { lock.unlock() }
-        guard !extracted.isEmpty else { return load(from: url) }
+        // Without knowing what was dismissed, adding a loop could bring one of those back.
+        guard !extracted.isEmpty, isMissingOrReadable(url), isMissingOrReadable(dismissedURL(for: url))
+        else { return load(from: url) }
         var existing = load(from: url)
         let dismissed = Set(loadDismissedKeys(for: url).map(canonicalKey(fromStoredKey:)))
         var seen = Set(existing.map { canonicalKey(sessionId: $0.sessionId, text: $0.text) })

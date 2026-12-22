@@ -265,10 +265,11 @@ final class YapTapeEditLedgerTests: XCTestCase {
 
     func testTheFileIsProtected() throws {
         _ = try recorded(edit())
-        XCTAssertTrue(YapTapeEditLedgerStore.writingOptions.contains(.completeFileProtectionUnlessOpen))
-        XCTAssertTrue(YapTapeEditLedgerStore.writingOptions.contains(.atomic))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".tmp") })
+        let attributes = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
         // The Mac the tests run on does not have to support protection classes.
-        if let kind = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)[.protectionKey] as? FileProtectionType {
+        if let kind = attributes[.protectionKey] as? FileProtectionType {
             XCTAssertEqual(kind, .completeUnlessOpen)
         }
     }
@@ -288,6 +289,17 @@ final class YapTapeEditLedgerTests: XCTestCase {
         // The ticket has to hold until the edit is recorded.
         try store.record(good, ticket: store.ticket(now: noon), now: noon)
         XCTAssertEqual(try store.tap(good.id), good)
+    }
+
+    func testAFileWithTooManyTombstonesIsCutAndVoidsItsTickets() throws {
+        let ticket = try store.ticket(now: noon)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: store.fileURL)) as? [String: Any])
+        json["deletedClips"] = (0..<2_000).map { "clip-\($0)" }
+        let data = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertEqual(
+            try JSONDecoder().decode(YapTapeEditLedger.self, from: data).deletedClips.count, YapTapeEditLedger.maxTombstones)
+        try data.write(to: store.fileURL)
+        assertThrows(.superseded) { try self.store.record(self.edit(clip: "clip-0"), ticket: ticket, now: noon) }
     }
 
     func testAFileThatCannotBeReadIsLeftAlone() throws {
@@ -311,6 +323,162 @@ final class YapTapeEditLedgerTests: XCTestCase {
             try? stores[index % 3].record(self.edit(raw: "r\(index)"), ticket: ticket, now: noon)
         }
         XCTAssertEqual(try store.edits(inClip: "clip-1").count, 30)
+    }
+}
+
+// MARK: - No Link Is Followed
+
+final class YapTapeEditLedgerLinkTests: XCTestCase {
+    private let manager = FileManager.default
+    private var root: URL!
+    private var folder: URL { root.appendingPathComponent("tape") }
+    private var outside: URL { root.appendingPathComponent("outside") }
+
+    override func setUpWithError() throws {
+        root = manager.temporaryDirectory.appendingPathComponent("yap-links-\(UUID().uuidString)")
+        try manager.createDirectory(at: outside, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        try? manager.removeItem(at: root)
+    }
+
+    private func store(in directory: URL) -> YapTapeEditLedgerStore {
+        YapTapeEditLedgerStore(directory: directory) { open }
+    }
+
+    private func link(_ url: URL, to target: URL) throws {
+        try manager.createSymbolicLink(at: url, withDestinationURL: target)
+    }
+
+    /// Every call that touches the file.
+    private func assertRefused(_ store: YapTapeEditLedgerStore, line: UInt = #line) {
+        let calls: [(String, () throws -> Void)] = [
+            ("read", { _ = try store.edits(inClip: "clip-1") }),
+            ("ticket", { _ = try store.ticket(now: noon) }),
+            ("delete", { try store.delete(UUID(), now: noon) }),
+            ("deleteClip", { try store.deleteClip("clip-1", now: noon) }),
+            ("reset", { try store.reset() }),
+        ]
+        for (name, call) in calls {
+            XCTAssertThrowsError(try call(), name, line: line) {
+                XCTAssertEqual($0 as? YapTapeLedgerError, .unavailable, name, line: line)
+            }
+        }
+    }
+
+    /// A ledger outside that would be read, changed or deleted if a link to it were followed.
+    private func makeOutsideLedger() throws -> Data {
+        let victim = store(in: outside)
+        let edit = try XCTUnwrap(YapTapeEdit(
+            sourceClipID: "clip-1", startSeconds: 0, endSeconds: 1, rawHeardText: "a", finalText: "b", createdAt: noon))
+        try victim.record(edit, ticket: victim.ticket(now: noon), now: noon)
+        return try Data(contentsOf: victim.fileURL)
+    }
+
+    func testALedgerThatIsALinkIsRefused() throws {
+        let before = try makeOutsideLedger()
+        let target = outside.appendingPathComponent("tape-edits.json")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let linked = store(in: folder)
+        try link(linked.fileURL, to: target)
+        assertRefused(linked)
+        XCTAssertEqual(try Data(contentsOf: target), before)
+    }
+
+    func testALedgerThatIsADanglingLinkIsRefused() throws {
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let linked = store(in: folder), target = outside.appendingPathComponent("new.json")
+        try link(linked.fileURL, to: target)
+        assertRefused(linked)
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+    }
+
+    func testALockThatIsALinkIsRefused() throws {
+        for exists in [true, false] {
+            let directory = root.appendingPathComponent("lock-\(exists)"), target = outside.appendingPathComponent("lock-\(exists)")
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            if exists { try Data("mine".utf8).write(to: target) }
+            try link(directory.appendingPathComponent("tape-edits.lock"), to: target)
+            assertRefused(store(in: directory))
+            XCTAssertEqual(try? Data(contentsOf: target), exists ? Data("mine".utf8) : nil)
+        }
+    }
+
+    func testAPreparedFileThatIsALinkIsNotWrittenInto() throws {
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = outside.appendingPathComponent("prepared")
+        try link(folder.appendingPathComponent("tape-edits.json.tmp"), to: target)
+        XCTAssertThrowsError(try store(in: folder).ticket(now: noon))
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+    }
+
+    func testALinkAnywhereAboveTheLedgerIsRefused() throws {
+        let before = try makeOutsideLedger()
+        try link(folder, to: outside)
+        assertRefused(store(in: folder))
+        // One further up, with the folder itself real, and one with it still to be made.
+        try manager.createDirectory(at: outside.appendingPathComponent("deep"), withIntermediateDirectories: true)
+        assertRefused(store(in: folder.appendingPathComponent("deep")))
+        assertRefused(store(in: folder.appendingPathComponent("new")))
+        let dangling = root.appendingPathComponent("dangling")
+        try link(dangling, to: root.appendingPathComponent("nowhere"))
+        assertRefused(store(in: dangling))
+        assertRefused(store(in: dangling.appendingPathComponent("new")))
+
+        XCTAssertEqual(try Data(contentsOf: outside.appendingPathComponent("tape-edits.json")), before)
+        XCTAssertFalse(manager.fileExists(atPath: outside.appendingPathComponent("new").path))
+        XCTAssertFalse(manager.fileExists(atPath: root.appendingPathComponent("nowhere").path))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: outside.appendingPathComponent("deep").path), [])
+    }
+
+    func testOnlyAPlainFileOfASaneSizeIsRead() throws {
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let store = store(in: folder)
+        XCTAssertEqual(mkfifo(store.fileURL.path, 0o600), 0)
+        assertRefused(store)
+        try manager.removeItem(at: store.fileURL)
+        try manager.createDirectory(at: store.fileURL, withIntermediateDirectories: false)
+        assertRefused(store)
+        try manager.removeItem(at: store.fileURL)
+
+        let large = Data(repeating: 0x20, count: YapTapeEditLedgerStore.maxFileBytes + 1)
+        try large.write(to: store.fileURL)
+        XCTAssertThrowsError(try store.ticket(now: noon))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL).count, large.count, "not written over")
+        try store.reset()
+        XCTAssertNoThrow(try store.ticket(now: noon))
+    }
+
+    func testOnlyTheSystemsOwnLinksAreRewritten() {
+        func path(_ path: String) -> String? { YapNoFollowFolder.checkedPath(URL(fileURLWithPath: path, isDirectory: true)) }
+        XCTAssertEqual(path("/var/a/b"), "/private/var/a/b")
+        XCTAssertEqual(path("/tmp"), "/private/tmp")
+        XCTAssertEqual(path("/varfoo/a"), "/varfoo/a")
+        XCTAssertEqual(path("/tmpfoo"), "/tmpfoo")
+        XCTAssertEqual(path("/Users/var/a"), "/Users/var/a")
+        XCTAssertEqual(path("/private/var/a"), "/private/var/a")
+        XCTAssertNil(YapNoFollowFolder.checkedPath(URL(string: "file:///var/a/../b")!))
+        XCTAssertNil(YapNoFollowFolder.checkedPath(URL(string: "https://example.com/a")!))
+    }
+
+    func testManyMakingTheLockAtOnceAllGetIt() throws {
+        for round in 0..<20 {
+            let directory = root.appendingPathComponent("race-\(round)")
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let failures = Failures()
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                do { _ = try self.store(in: directory).ticket(now: noon) } catch { failures.add(error) }
+            }
+            XCTAssertEqual(failures.count, 0)
+        }
+    }
+
+    private final class Failures: @unchecked Sendable {
+        private let lock = NSLock()
+        private var errors: [Error] = []
+        func add(_ error: Error) { lock.withLock { errors.append(error) } }
+        var count: Int { lock.withLock { errors.count } }
     }
 }
 
@@ -383,6 +551,97 @@ final class YapPromiseFilterTests: XCTestCase {
             "I need to send the deck to Alex", "I should send the deck to Alex", "Remind me to call Alex", "I have to pay rent today",
         ] {
             XCTAssertEqual(YapPromiseFilter.promises(in: spoken), [], spoken)
+        }
+    }
+
+    func testAHedgeAnywhereMakesItNoPromise() {
+        for spoken in [
+            "Maybe, I'll send the deck to Alex.", "Maybe I'll send the deck to Alex.", "I'll send the deck to Alex, maybe.",
+            "I'll send the deck to Alex maybe tomorrow.", "I'll send the deck, probably, to Alex.",
+            "I'll send the deck to Alex tomorrow, probably.", "Perhaps, tomorrow, I'll send the deck to Alex.",
+            "I'll send the deck to Alex, I think.", "I guess I'll send the deck to Alex.", "I'm not sure, but I'll send the deck to Alex.",
+            "I'll send the deck to Alex, hopefully.", "I'll send the deck to Alex. Maybe.", "Maybe. I'll send the deck to Alex.",
+        ] {
+            XCTAssertEqual(YapPromiseFilter.promises(in: spoken), [], spoken)
+        }
+    }
+
+    func testAPromiseThatIsCalledOffIsNone() {
+        for tail in [
+            ", but I won't.", " but I won't.", ", but I will not.", ", but I can't.", ", but I'm not going to.", ", actually never mind.",
+            ", actually no.", ", actually, no.", ", actually I won't.", ", never mind.", ", cancel that.", ", scratch that.",
+            ", forget it.", ", no wait, cancel that.", ", or not.", ", actually not.", ", not really.", ", just kidding.",
+            ", on second thought no.", ", then again I won't.", ", I won't.", ", but I changed my mind.",
+            ", but I'm not going to.", ", but don't count on it.", ", but I don't think I will.", ". Wait, no.",
+            ", but we won't.", ", but I'm not.", ", I can't.", ", I won't do it.", ", I can't today.",
+            ". Actually, no.", ". Never mind.", "... no, cancel that.", ". But I won't.", ". Scratch that.",
+        ] {
+            XCTAssertEqual(YapPromiseFilter.promises(in: "I'll send the deck to Alex" + tail), [], tail)
+        }
+        // What is called off is what came before it.
+        XCTAssertEqual(
+            YapPromiseFilter.promises(in: "I'll call Sam, actually never mind, I'll send the deck to Alex.").map(\.recipient), ["Alex"])
+    }
+
+    func testWhatOnlyLooksLikeAHedgeKeepsThePromise() {
+        for spoken in [
+            "I'll send the deck to Alex, but not the invoice.", "I'll send the deck to Alex, no problem.",
+            "No, I'll send the deck to Alex.", "I'll send the deck to Alex. No worries.",
+            "I'll send the deck to Alex. I didn't call Sam.",
+            "I'll send the deck to Alex, but I don't have the numbers yet.", "I'll send the deck to Alex. Wait, what time is it?",
+            "I'll send the deck to Alex, no matter what.", "I'll review the draft tonight, I think it's close.",
+        ] {
+            _ = only(spoken)
+        }
+    }
+
+    func testSentencesEndWhereTheyDid() {
+        func texts(_ text: String) -> [String] { YapPromiseFilter.sentences(in: text).map(\.text) }
+        XCTAssertEqual(texts("One.  Two!? (Three.) v1.2 at yap.app\nFour"), ["One.", "Two!?", "(Three.)", "v1.2 at yap.app", "Four"])
+        XCTAssertEqual(texts("He said \u{201C}go.\u{201D} We went"), ["He said \u{201C}go.\u{201D}", "We went"])
+        XCTAssertEqual(texts(" \n . ?! \n"), [])
+        let text = "Nice 👍🏽 deck.  Next one."
+        let second = YapPromiseFilter.sentences(in: text)[1]
+        XCTAssertEqual((text as NSString).substring(from: second.utf16Offset), "Next one.")
+    }
+
+    /// The CPU time of this thread, so that a busy Mac does not count. The best of a few runs.
+    private func milliseconds(runs: Int = 5, _ body: () -> Void) -> Double {
+        (0..<runs).map { _ in
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            body()
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
+        }.min()!
+    }
+
+    func testRepeatedPunctuationTakesNoTime() {
+        for unit in [".", "!", "?", ".\"", "\u{201D}", ")", ".)", "...x", "\n", " ", ". "] {
+            for count in [2_000, 20_000] {
+                let run = String(repeating: unit, count: count / unit.utf16.count - 1)
+                // With a letter right behind it the run ends no sentence. That is the slow one.
+                for text in [run, run + "x"] {
+                    let spent = milliseconds { _ = YapPromiseFilter.promises(in: text) }
+                    XCTAssertLessThan(spent, 5, "\(count) units of \(unit.debugDescription), then \(text.suffix(1))")
+                }
+            }
+        }
+    }
+
+    /// Inside one sentence, where the patterns run. Each fills the longest turn there is.
+    func testNothingInsideASentenceTakesLong() {
+        for (opening, unit) in [
+            ("I'll send", " "), ("I'll send ", " ,"), ("I sent", " "), ("I'll send the deck to Alex", " and"), ("", "the "), ("", "i "),
+            ("", "I'll send "), ("", "sent "), ("", "i just "), ("", "but "), ("", "oh "), ("the ", "a"), ("I'll send to ", "Aa "),
+        ] {
+            let sentence = opening + String(repeating: unit, count: 560 / unit.utf16.count) + " x. "
+            let text = String(repeating: sentence, count: 20_000 / sentence.utf16.count)
+            let spent = milliseconds(runs: 1) {
+                for sentence in YapPromiseFilter.sentences(in: text) {
+                    _ = YapPromiseFilter.promises(inSentence: sentence.text)
+                    _ = YapPromiseCompletion.completions(inSentence: sentence.text, knownNames: [])
+                }
+            }
+            XCTAssertLessThan(spent, 2_000, (opening + unit).debugDescription)
         }
     }
 
@@ -483,7 +742,6 @@ final class YapSelfClosingPromiseEngineTests: XCTestCase {
             ("I'll send the deck to Alex.", "Okay, I shared the deck."),
             ("I'll send the deck to Alex.", "I've already sent it to Alex."),
             ("I'll send the deck to Alex.", "The deck has been sent to Alex."),
-            ("I'll send the deck to Alex.", "I didn't call him, but I sent the deck."),
             ("I'll pay the invoice tomorrow.", "Done with the invoice."),
             ("I'll pay the invoice tomorrow.", "The invoice is done."),
             ("I'm going to merge Build 12 tonight.", "Merged Build 12."),
@@ -510,6 +768,112 @@ final class YapSelfClosingPromiseEngineTests: XCTestCase {
         ] {
             XCTAssertFalse(isClosed(by: said, after: promise), "\(promise) / \(said)")
         }
+    }
+
+    func testAnythingInDoubtClosesNothing() {
+        let deck = "I'll send the deck to Alex."
+        XCTAssertTrue(isClosed(by: "I sent the deck to Alex.", after: deck))
+        for said in [
+            "I sent the deck to Alex, or maybe I didn't.", "I'm not sure, but I sent the deck to Alex.",
+            "I sent the deck to Alex, I think.", "I sent the deck to Alex, actually no.", "I sent the deck to Alex, but it failed.",
+            "I sent the deck to Alex, but it bounced.", "I sent the deck to Alex, not really.",
+            // The same, said another way.
+            "Maybe I sent the deck to Alex.", "I think I sent the deck to Alex.", "I sent the deck to Alex, probably.",
+            "I sent the deck to Alex, but it didn't go through.", "I sent the deck to Alex, but he never got it.",
+            "I sent the deck to Alex, wait, no.", "I sent the deck to Alex, just kidding.", "I sent the deck to Alex by mistake.",
+            "I sent the wrong deck to Alex.", "I might have sent the deck to Alex.", "I sent the deck to Alex, if I remember right.",
+            "The deck was sent to Alex, but it bounced.", "The deck was sent to Alex, I think.",
+            // Nothing says which of the two the "didn't" is about, so nothing closes.
+            "I didn't call him, but I sent the deck.",
+            // In a sentence of its own.
+            "I sent the deck to Alex. Actually, no.", "I sent the deck to Alex. Or maybe I didn't.", "I sent the deck to Alex... I think.",
+            "I sent the deck to Alex. It bounced.", "I sent the deck to Alex. But it failed.", "I sent the deck to Alex. Not really.",
+        ] {
+            XCTAssertFalse(isClosed(by: said, after: deck), said)
+        }
+        for said in [
+            "No, I sent the deck to Alex.", "I sent the deck to Alex, no problem.", "I sent the deck to Alex. I didn't call Sam.",
+            "I sent the deck to Alex, but let me know if you want it too.",
+        ] {
+            XCTAssertTrue(isClosed(by: said, after: deck), said)
+        }
+    }
+
+    func testAnActionThatFailedClosesNothing() {
+        engine.ingest([turn("I'm going to merge Build 12 tonight.")], locks: open)
+        for text in ["Merged Build 12, but it was reverted", "Merged Build 12. It failed."] {
+            let action = YapResolvedAction(id: text, text: text, resolvedAt: noon.addingTimeInterval(7_200))
+            XCTAssertTrue(engine.ingest(action, locks: open).isEmpty, text)
+        }
+    }
+
+    // MARK: Reading It Back
+
+    private func json(_ engine: YapSelfClosingPromiseEngine) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(engine)) as? [String: Any])
+    }
+
+    private func read(_ json: [String: Any]) throws -> YapSelfClosingPromiseEngine {
+        try JSONDecoder().decode(YapSelfClosingPromiseEngine.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    func testAMadeUpFileCannotHoldMoreThanTheEngineDoes() throws {
+        engine.ingest([turn("I'll send the deck to Alex.")], locks: open)
+        var hostile = try json(engine)
+        let promise = try XCTUnwrap((hostile["stored"] as? [[String: Any]])?.first)
+        hostile["stored"] = (0..<201).map { index -> [String: Any] in
+            var copy = promise
+            copy["id"] = "promise-\(index)"
+            copy["rejectedEvidence"] = (0..<25).map { "evidence-\($0)" }
+            return copy
+        }
+        hostile["dismissed"] = (0..<700).map { "dismissed-\($0)" }
+        hostile["forgottenRecordings"] = (0..<700).map { "gone-\($0)" }
+        let held = try json(read(hostile))
+        let stored = try XCTUnwrap(held["stored"] as? [[String: Any]])
+        XCTAssertEqual(stored.count, YapSelfClosingPromiseEngine.maxPromises)
+        XCTAssertEqual(stored.last?["id"] as? String, "promise-200", "the newest are the ones that stay")
+        XCTAssertEqual((stored[0]["rejectedEvidence"] as? [String])?.count, YapPromise.maxRejectedEvidence)
+        XCTAssertEqual((stored[0]["rejectedEvidence"] as? [String])?.last, "evidence-24")
+        XCTAssertEqual((held["dismissed"] as? [String])?.count, YapSelfClosingPromiseEngine.maxRemembered)
+        XCTAssertEqual((held["forgottenRecordings"] as? [String])?.last, "gone-699")
+        XCTAssertEqual((held["forgottenRecordings"] as? [String])?.count, YapSelfClosingPromiseEngine.maxRemembered)
+    }
+
+    func testWhatWasLetGoStaysGoneWhenTheFileHasIt() throws {
+        engine.ingest([turn("I'll send the deck to Alex."), turn("I'll fix the build tonight.", in: "rec-2", minutesLater: 1)], locks: open)
+        var file = try json(engine)
+        file["forgottenRecordings"] = ["rec-1"]
+        XCTAssertEqual(try read(file).promises(locks: open).map(\.verb), ["fix"])
+        file["dismissed"] = [engine.promises(locks: open)[1].id]
+        XCTAssertEqual(try read(file).promises(locks: open), [])
+    }
+
+    func testADamagedPromiseCostsThatPromise() throws {
+        engine.ingest([turn("I'll send the deck to Alex. I'll book the flight tomorrow.", seconds: 8)], locks: open)
+        let good = try json(engine)
+        let promises = try XCTUnwrap(good["stored"] as? [[String: Any]])
+        let long = String(repeating: "a", count: 10_000)
+        for (key, value) in [("text", long), ("id", long), ("verb", "explode"), ("recipient", long), ("rejectedEvidence", [long]), ("spokenAt", "x")] as [(String, Any)] {
+            var damaged = good, first = promises[0]
+            first[key] = value
+            damaged["stored"] = [first, promises[1]]
+            let kept = try read(damaged).promises(locks: open)
+            if key == "rejectedEvidence" {
+                XCTAssertLessThanOrEqual(kept.count, 2)
+            } else {
+                XCTAssertEqual(kept.map(\.verb), ["book"], key)
+            }
+        }
+    }
+
+    func testTooLargeAFileIsRefusedBeforeItIsRead() throws {
+        engine.ingest([turn("I'll send the deck to Alex.")], locks: open)
+        let data = try engine.serialized()
+        XCTAssertEqual(try YapSelfClosingPromiseEngine(serialized: data), engine)
+        // Good JSON all the same: only its size is wrong.
+        let padded = data + Data(repeating: 0x20, count: YapSelfClosingPromiseEngine.maxSerializedBytes)
+        XCTAssertThrowsError(try YapSelfClosingPromiseEngine(serialized: padded))
     }
 
     func testSomebodyElseOrAnEarlierTurnClosesNothing() {
@@ -717,12 +1081,12 @@ final class YapRoomChapterEngineTests: XCTestCase {
 
     private func chapters(_ starts: [Double], total: Double) -> [YapRoomChapter] {
         zip(starts, starts.dropFirst() + [total]).enumerated().map {
-            YapRoomChapter(title: "\($0)", startSeconds: $1.0, endSeconds: $1.1)
+            YapRoomChapter(title: "\($0)", startSeconds: $1.0, endSeconds: $1.1)!
         }
     }
 
     private func highlight(_ text: String, at offset: Double, total: Double = 300) -> YapChapterHighlight {
-        YapChapterHighlight(text: text, source: YapSourceTapeClip(recordingID: "rec", offset: offset, totalDuration: total)!)
+        YapChapterHighlight(text: text, source: YapSourceTapeClip(recordingID: "rec", offset: offset, totalDuration: total)!)!
     }
 
     // MARK: Source Tape
@@ -755,16 +1119,16 @@ final class YapRoomChapterEngineTests: XCTestCase {
 
     func testSilencesAreThePausesBetweenSpeech() {
         let speech = [span(20, 40), span(4, 10), span(12, 19), span(41, 50)]
-        let found = YapRoomChapterEngine.silences(betweenSpeech: speech, totalDuration: 60)
+        let found = YapRoomChapterEngine.silences(betweenSpeech: speech, totalDuration: 60, locks: open)
         XCTAssertEqual(found.map(\.span), [span(0, 4), span(50, 60)])
         XCTAssertNil(YapRoomCue(kind: .silence, startSeconds: 0, endSeconds: 3.4))
         XCTAssertNotNil(YapRoomCue(kind: .silence, startSeconds: 0, endSeconds: 3.5))
         XCTAssertNil(YapRoomCue(kind: .knock, startSeconds: .nan, endSeconds: 1))
-        XCTAssertEqual(YapRoomChapterEngine.silences(betweenSpeech: [], totalDuration: .nan), [])
+        XCTAssertEqual(YapRoomChapterEngine.silences(betweenSpeech: [], totalDuration: .nan, locks: open), [])
     }
 
     func testMusicComesOnOnceAndGoesOffOnce() {
-        let cues = YapRoomChapterEngine.musicTransitions([span(60, 90), span(10, 30), span(31, 50)])
+        let cues = YapRoomChapterEngine.musicTransitions([span(60, 90), span(10, 30), span(31, 50)], locks: open)
         XCTAssertEqual(cues.map(\.kind), [.musicOn, .musicOff, .musicOn, .musicOff])
         XCTAssertEqual(cues.map(\.span.startSeconds), [10, 50, 60, 90])
     }
@@ -791,14 +1155,14 @@ final class YapRoomChapterEngineTests: XCTestCase {
             YapTopicShift(atSeconds: .nan, title: "Broken"), YapTopicShift(atSeconds: 500, title: "Outside"),
         ]
         let made = YapRoomChapterEngine.chapters(
-            shifts: shifts, cues: [cue(.silence, 96, 103)], totalDuration: 300, openingTitle: "Intro")
+            shifts: shifts, cues: [cue(.silence, 96, 103)], totalDuration: 300, openingTitle: "Intro", locks: open)
         XCTAssertEqual(made.map(\.title), ["Intro", "Hiring", "Budget"])
         XCTAssertEqual(made.map(\.startSeconds), [0, 103, 200])
         XCTAssertEqual(made.map(\.endSeconds), [103, 200, 300])
         XCTAssertEqual(made.map(\.snappedTo), [nil, .silence, nil])
-        XCTAssertEqual(YapRoomChapterEngine.chapters(shifts: [], cues: [], totalDuration: 12).map(\.endSeconds), [12])
+        XCTAssertEqual(YapRoomChapterEngine.chapters(shifts: [], cues: [], totalDuration: 12, locks: open).map(\.endSeconds), [12])
         for total in [0, -1, Double.nan, .infinity] {
-            XCTAssertEqual(YapRoomChapterEngine.chapters(shifts: shifts, cues: [], totalDuration: total), [])
+            XCTAssertEqual(YapRoomChapterEngine.chapters(shifts: shifts, cues: [], totalDuration: total, locks: open), [])
         }
     }
 
@@ -807,7 +1171,7 @@ final class YapRoomChapterEngineTests: XCTestCase {
     func testDraggingStopsWhereAChapterWouldGetTooShort() {
         let before = chapters([0, 100, 200], total: 300)
         func drag(_ index: Int, to seconds: Double) -> [Double]? {
-            before.movingBoundary(chapterIndex: index, to: seconds, minChapterDuration: 30, totalDuration: 300)?.map(\.startSeconds)
+            before.movingBoundary(chapterIndex: index, to: seconds, minChapterDuration: 30, totalDuration: 300, locks: open)?.map(\.startSeconds)
         }
         XCTAssertEqual(drag(1, to: 120), [0, 120, 200])
         XCTAssertEqual(drag(1, to: -500), [0, 30, 200])
@@ -819,25 +1183,97 @@ final class YapRoomChapterEngineTests: XCTestCase {
 
     func testDraggingIsRefusedWhenItCannotEndWell() {
         var tight = chapters([0, 20], total: 40)
-        XCTAssertFalse(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: 30, totalDuration: 40))
-        XCTAssertFalse(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: .nan, totalDuration: 40))
-        XCTAssertFalse(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: 5, totalDuration: 30), "past the end")
+        XCTAssertFalse(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: 30, totalDuration: 40, locks: open))
+        XCTAssertFalse(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: .nan, totalDuration: 40, locks: open))
+        XCTAssertFalse(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: 5, totalDuration: 30, locks: open), "past the end")
         XCTAssertEqual(tight.map(\.startSeconds), [0, 20])
-        XCTAssertTrue(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: 5, totalDuration: 40))
+        XCTAssertTrue(tight.moveBoundary(chapterIndex: 1, to: 25, minChapterDuration: 5, totalDuration: 40, locks: open))
         XCTAssertEqual(tight.map(\.endSeconds), [25, 40])
         XCTAssertTrue(tight[1].isUserPlaced)
         var gap = chapters([0, 20], total: 40)
         gap[0].endSeconds = 15
-        XCTAssertFalse(gap.moveBoundary(chapterIndex: 1, to: 18, minChapterDuration: 5, totalDuration: 40))
+        XCTAssertFalse(gap.moveBoundary(chapterIndex: 1, to: 18, minChapterDuration: 5, totalDuration: 40, locks: open))
     }
 
     func testHighlightsStayWithTheirMoment() {
         let lines = [highlight("late", at: 250), highlight("early", at: 10), highlight("middle", at: 90)]
-        let filed = YapRoomChapterEngine.filing(lines, into: chapters([0, 100], total: 300))
+        let filed = YapRoomChapterEngine.filing(lines, into: chapters([0, 100], total: 300), locks: open)
         XCTAssertEqual(filed.map { $0.highlights.map(\.text) }, [["early", "middle"], ["late"]])
-        let moved = filed.movingBoundary(chapterIndex: 1, to: 80, minChapterDuration: 30, totalDuration: 300)
+        let moved = filed.movingBoundary(chapterIndex: 1, to: 80, minChapterDuration: 30, totalDuration: 300, locks: open)
         XCTAssertEqual(moved?.map { $0.highlights.map(\.text) }, [["early"], ["middle", "late"]])
         XCTAssertEqual(moved?[1].highlights.first?.source, lines[2].source, "the clip does not move")
-        XCTAssertEqual(YapRoomChapterEngine.filing(lines, into: []), [])
+        XCTAssertEqual(YapRoomChapterEngine.filing(lines, into: [], locks: open), [])
+    }
+
+    // MARK: Locks
+
+    func testLockedThereAreNoChaptersTitlesOrHighlights() {
+        let made = chapters([0, 100], total: 300), line = highlight("the budget is 4 million", at: 50)
+        XCTAssertFalse(YapRoomChapterEngine.filing([line], into: made, locks: open).isEmpty)
+        for locks in closed + [YapTapeLocks(privacyLocked: nil, vaultLocked: nil)] {
+            XCTAssertEqual(
+                YapRoomChapterEngine.chapters(
+                    shifts: [YapTopicShift(atSeconds: 100, title: "Hiring")], cues: [cue(.knock, 99, 100)], totalDuration: 300,
+                    openingTitle: "Intro", locks: locks), [])
+            XCTAssertEqual(YapRoomChapterEngine.filing([line], into: made, locks: locks), [])
+            XCTAssertEqual(YapRoomChapterEngine.silences(betweenSpeech: [], totalDuration: 60, locks: locks), [])
+            XCTAssertEqual(YapRoomChapterEngine.musicTransitions([span(1, 9)], locks: locks), [])
+            var dragged = made
+            XCTAssertNil(made.movingBoundary(chapterIndex: 1, to: 80, minChapterDuration: 30, totalDuration: 300, locks: locks))
+            XCTAssertFalse(dragged.moveBoundary(chapterIndex: 1, to: 80, minChapterDuration: 30, totalDuration: 300, locks: locks))
+            XCTAssertEqual(dragged, made)
+        }
+    }
+
+    // MARK: Broken Values
+
+    func testAChapterWithBrokenTimesOrTooMuchInItCannotBeMade() {
+        func make(_ start: Double, _ end: Double, title: String = "a", highlights: [YapChapterHighlight] = []) -> YapRoomChapter? {
+            YapRoomChapter(title: title, startSeconds: start, endSeconds: end, highlights: highlights)
+        }
+        XCTAssertNotNil(make(0, 10))
+        XCTAssertNotNil(make(10, 10))
+        for (start, end) in [
+            (Double.nan, 1), (0, .nan), (-.infinity, 1), (0, .infinity), (-1, 1), (2, 1), (0, 90_000), (90_000, 90_001),
+        ] as [(Double, Double)] {
+            XCTAssertNil(make(start, end), "\(start)...\(end)")
+        }
+        XCTAssertNil(make(0, 10, title: String(repeating: "a", count: YapRoomChapter.maxTitleBytes + 1)))
+        let line = highlight("a", at: 5)
+        XCTAssertNotNil(make(0, 10, highlights: Array(repeating: line, count: YapRoomChapter.maxHighlights)))
+        XCTAssertNil(make(0, 10, highlights: Array(repeating: line, count: YapRoomChapter.maxHighlights + 1)))
+        XCTAssertNil(YapChapterHighlight(text: String(repeating: "a", count: YapChapterHighlight.maxTextBytes + 1), source: line.source))
+        XCTAssertNil(YapSourceTapeClip(recordingID: String(repeating: "a", count: 257), offset: 1))
+    }
+
+    func testASavedChapterIsCheckedWhenItIsRead() throws {
+        let chapter = YapRoomChapterEngine.filing([highlight("a", at: 5)], into: chapters([0], total: 300), locks: open)[0]
+        let good = try JSONEncoder().encode(chapter)
+        XCTAssertEqual(try JSONDecoder().decode(YapRoomChapter.self, from: good), chapter)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: good) as? [String: Any])
+        let line = try XCTUnwrap((json["highlights"] as? [[String: Any]])?.first)
+        var longLine = line
+        longLine["text"] = String(repeating: "a", count: YapChapterHighlight.maxTextBytes + 1)
+        for (key, value) in [
+            ("startSeconds", -1), ("startSeconds", 301), ("startSeconds", "nan"), ("endSeconds", 90_000), ("endSeconds", "inf"),
+            ("title", String(repeating: "a", count: YapRoomChapter.maxTitleBytes + 1)),
+            ("highlights", Array(repeating: line, count: YapRoomChapter.maxHighlights + 1)), ("highlights", [longLine]),
+        ] as [(String, Any)] {
+            var broken = json
+            broken[key] = value
+            let decoder = JSONDecoder()
+            decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+                positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+            XCTAssertThrowsError(
+                try decoder.decode(YapRoomChapter.self, from: JSONSerialization.data(withJSONObject: broken)), key)
+        }
+    }
+
+    func testALongTitleIsCutToFit() {
+        let made = YapRoomChapterEngine.chapters(
+            shifts: [], cues: [], totalDuration: 60, openingTitle: String(repeating: "👍🏽", count: 1_000), locks: open)
+        XCTAssertEqual(made.count, 1)
+        XCTAssertLessThanOrEqual(made[0].title.utf8.count, YapRoomChapter.maxTitleBytes)
+        XCTAssertTrue(made[0].title.allSatisfy { $0 == "👍🏽" })
     }
 }

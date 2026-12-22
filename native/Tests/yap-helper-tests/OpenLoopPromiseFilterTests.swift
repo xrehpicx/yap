@@ -34,14 +34,31 @@ final class OpenLoopPromiseFilterTests: XCTestCase {
         AmbientOpenLoopStore.extract(from: document(segments)).map(\.text)
     }
 
-    func testTheTwoCopiesOfTheFilterAreTheSame() throws {
+    func testTheTwoCopiesOfEachSharedFileAreTheSame() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let mac = root.appendingPathComponent("native/Sources/yap-helper/PureYap/YapPromiseFilter.swift")
-        let phone = root.appendingPathComponent("ios/YapCore/Sources/YapCore/PureYap/YapPromiseFilter.swift")
-        XCTAssertEqual(
-            try String(contentsOf: mac, encoding: .utf8), try String(contentsOf: phone, encoding: .utf8),
-            "change one, copy it over the other")
+        for name in ["YapPromiseFilter.swift", "YapNoFollowFolder.swift"] {
+            let mac = root.appendingPathComponent("native/Sources/yap-helper/PureYap/\(name)")
+            let phone = root.appendingPathComponent("ios/YapCore/Sources/YapCore/PureYap/\(name)")
+            XCTAssertEqual(
+                try String(contentsOf: mac, encoding: .utf8), try String(contentsOf: phone, encoding: .utf8),
+                "\(name): change one, copy it over the other")
+        }
+    }
+
+    /// The extractor turns what the filter kept into a task. It must know every verb the filter does.
+    func testEveryVerbOfTheFilterBecomesALoop() {
+        XCTAssertEqual(loops(said("I'll forward the invoice to Alex.")), ["Forward the invoice to Alex"])
+        XCTAssertGreaterThan(YapPromiseFilter.verbs.count, 40)
+        for verb in YapPromiseFilter.verbs.sorted() {
+            let task = verb.prefix(1).uppercased() + verb.dropFirst() + " the invoice to Alex"
+            XCTAssertEqual(loops(said("I'll \(verb) the invoice to Alex.")), [task], verb)
+        }
+        for verb in YapPromiseFilter.sendingVerbs.sorted() {
+            let task = verb.prefix(1).uppercased() + verb.dropFirst() + " the invoice to Alex"
+            XCTAssertEqual(loops(said("I can \(verb) the invoice to Alex.")), [task], verb)
+        }
+        XCTAssertEqual(loops(said("I'll ask Alex if the deck is ready.")), ["Ask Alex if the deck is ready"])
     }
 
     func testKeepsPromisesWithAPersonADateOrADeliverable() {
@@ -71,7 +88,9 @@ final class OpenLoopPromiseFilterTests: XCTestCase {
             "Should I send the deck to Alex?", "If I get time I'll send the deck to Alex.",
             "Maybe I'll send the deck to Alex tomorrow.", "I'll maybe book the flight tomorrow.",
             "I'll send the deck to Alex if they ask.", "I don't think I'll finish the report tomorrow.",
-            "I'll send the deck to Alex tomorrow, actually no.",
+            "I'll send the deck to Alex tomorrow, actually no.", "Maybe, I'll send the deck to Alex.",
+            "I'll send the deck to Alex, maybe.", "I'll send the deck to Alex, but I won't.",
+            "I'll send the deck to Alex, actually never mind.", "I'll send the deck to Alex, cancel that.",
             // Somebody else's words.
             "He'll send the deck to Alex tomorrow.", "Alex will send the invoice tomorrow.",
             "She said I'll send the deck to Alex tomorrow.", "They're like I'll fix the build tonight.",
@@ -123,5 +142,113 @@ final class OpenLoopPromiseFilterTests: XCTestCase {
         XCTAssertEqual(AmbientOpenLoopStore.load(from: url).map(\.text), ["Check the printer", "Call the bank"])
         AmbientOpenLoopStore.ingest(document: document([said("I'll order lunch.")]), in: url)
         XCTAssertEqual(AmbientOpenLoopStore.load(from: url).map(\.id), ["a", "b"])
+    }
+}
+
+// MARK: - The Saved Loops
+
+/// No link is followed and nothing oversized is read, to the loops or the dismissed keys.
+final class OpenLoopStoreSafetyTests: XCTestCase {
+    private let manager = FileManager.default
+    private var root: URL!
+    private var folder: URL { root.appendingPathComponent("ambient") }
+    private var outside: URL { root.appendingPathComponent("outside") }
+    private var loop: AmbientOpenLoop {
+        AmbientOpenLoop(
+            id: "a", text: "Send the deck to Alex", withSpeaker: nil, sessionId: "s", sessionTitle: "Ambient", timestampSeconds: 5,
+            createdAt: "2026-12-18T10:00:00Z", completed: false)
+    }
+
+    override func setUpWithError() throws {
+        root = manager.temporaryDirectory.appendingPathComponent("yap-loop-links-\(UUID().uuidString)")
+        for url in [folder, outside] { try manager.createDirectory(at: url, withIntermediateDirectories: true) }
+    }
+
+    override func tearDown() {
+        try? manager.removeItem(at: root)
+    }
+
+    func testSavesInAFolderThatIsStillToBeMadeAndLeavesNothingElse() throws {
+        let url = root.appendingPathComponent("new/deeper/loops.json")
+        AmbientOpenLoopStore.save([loop], to: url)
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [loop])
+        AmbientOpenLoopStore.delete(id: "a", in: url)
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
+        XCTAssertEqual(AmbientOpenLoopStore.loadDismissedKeys(for: url), ["s::send the deck to alex"])
+        XCTAssertEqual(
+            Set(try manager.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)), ["loops.json", "loops.dismissed.json"])
+        AmbientOpenLoopStore.prune(sessionIds: ["s"], in: url)
+        XCTAssertFalse(manager.fileExists(atPath: AmbientOpenLoopStore.dismissedURL(for: url).path))
+    }
+
+    func testLoopsBehindALinkAreNeitherReadNorWritten() throws {
+        let target = outside.appendingPathComponent("loops.json"), url = folder.appendingPathComponent("loops.json")
+        AmbientOpenLoopStore.save([loop], to: target)
+        let before = try Data(contentsOf: target)
+        try manager.createSymbolicLink(at: url, withDestinationURL: target)
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
+        AmbientOpenLoopStore.save([], to: url)
+        XCTAssertEqual(try Data(contentsOf: target), before)
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: url.path), target.path)
+
+        // Through a folder that is a link.
+        let linked = root.appendingPathComponent("linked")
+        try manager.createSymbolicLink(at: linked, withDestinationURL: outside)
+        let through = linked.appendingPathComponent("loops.json")
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: through), [])
+        AmbientOpenLoopStore.save([], to: through)
+        AmbientOpenLoopStore.save([loop], to: linked.appendingPathComponent("new/loops.json"))
+        XCTAssertEqual(try Data(contentsOf: target), before)
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: outside.path), ["loops.json"])
+    }
+
+    func testADanglingLinkIsNotWrittenThrough() throws {
+        let target = outside.appendingPathComponent("new.json"), url = folder.appendingPathComponent("loops.json")
+        try manager.createSymbolicLink(at: url, withDestinationURL: target)
+        AmbientOpenLoopStore.save([loop], to: url)
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: url.path), target.path)
+    }
+
+    func testDismissedKeysBehindALinkAreLeftAlone() throws {
+        let url = folder.appendingPathComponent("loops.json"), target = outside.appendingPathComponent("keys.json")
+        let before = Data(#"["s::send the deck to alex"]"#.utf8)
+        try before.write(to: target)
+        AmbientOpenLoopStore.save([loop], to: url)
+        try manager.createSymbolicLink(at: AmbientOpenLoopStore.dismissedURL(for: url), withDestinationURL: target)
+        XCTAssertEqual(AmbientOpenLoopStore.loadDismissedKeys(for: url), [])
+        AmbientOpenLoopStore.delete(id: "a", in: url)
+        // Heard again, it could be one that was dismissed: nobody can tell, so it is not added.
+        let heard = MeetingTranscriptDocument(
+            id: "s", title: "Ambient", createdAt: "2026-12-18T10:00:00Z", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true)],
+            segments: [MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 5, end: 9, text: "I'll send the deck to Alex.")])
+        XCTAssertEqual(AmbientOpenLoopStore.ingest(document: heard, in: url), [])
+        AmbientOpenLoopStore.prune(sessionIds: ["s"], in: url)
+        XCTAssertEqual(try Data(contentsOf: target), before)
+        try manager.removeItem(at: AmbientOpenLoopStore.dismissedURL(for: url))
+        XCTAssertEqual(AmbientOpenLoopStore.ingest(document: heard, in: url).map(\.text), ["Send the deck to Alex"])
+    }
+
+    func testAFileThatIsTooLargeIsNeitherReadNorWrittenOver() throws {
+        let url = folder.appendingPathComponent("loops.json")
+        // Good JSON, so only its size can be what stops it.
+        let large = try JSONEncoder().encode([loop]) + Data(repeating: 0x20, count: AmbientOpenLoopStore.maxFileBytes)
+        try large.write(to: url)
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
+        AmbientOpenLoopStore.save([loop], to: url)
+        XCTAssertEqual(try Data(contentsOf: url).count, large.count)
+
+        let keys = AmbientOpenLoopStore.dismissedURL(for: url)
+        try (Data(#"["a::b"]"#.utf8) + Data(repeating: 0x20, count: AmbientOpenLoopStore.maxFileBytes)).write(to: keys)
+        XCTAssertEqual(AmbientOpenLoopStore.loadDismissedKeys(for: url), [])
+    }
+
+    func testAPipeInItsPlaceHoldsNothingUp() {
+        let url = folder.appendingPathComponent("loops.json")
+        XCTAssertEqual(mkfifo(url.path, 0o600), 0)
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
+        AmbientOpenLoopStore.save([loop], to: url)
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
     }
 }
