@@ -154,13 +154,26 @@ struct YapDrawerFolder: Sendable {
         // By its bytes, as the system does: to Swift a "/" with an accent after it is another
         // character, and what is on both sides of it one name.
         func parts(_ path: String) -> [String] { path.utf8.split(separator: 0x2F).map { String(Substring($0)) } }
-        // The path as it was given too: making it absolute can take a `..` out of it.
-        let given = parts(url.relativePath)
-        var names = parts(url.absoluteURL.path).filter { $0 != "." }
-        guard url.isFileURL, !given.contains(".."), !names.contains(".."),
-              // C would take the path to end there.
-              !names.contains(where: { $0.utf8.contains(0) }) else { throw YapDrawerStorageError.unreadable }
-        if let first = names.first, first == "var" || first == "tmp" { names.insert("private", at: 0) }
+        guard url.isFileURL else { throw YapDrawerStorageError.unreadable }
+        // As it was given, and what it is relative to: making it absolute can take a `..` out
+        // of either. Decoded, because `path` leaves a NUL as "%00" and a "/" as "%2F".
+        for given in sequence(first: url, next: \.baseURL) {
+            guard let text = given.relativeString.removingPercentEncoding, !text.utf8.contains(0),
+                  !parts(text).contains("..") else { throw YapDrawerStorageError.unreadable }
+        }
+        let absolute = url.absoluteURL
+        let path = absolute.path(percentEncoded: false)
+        var names = parts(path)
+        // C would take the path to end at a NUL. Where `path` says something else, the rest
+        // of Yap would go to another folder than this.
+        guard !path.utf8.contains(0), names == parts(absolute.path), !names.contains("..") else {
+            throw YapDrawerStorageError.unreadable
+        }
+        names.removeAll { $0 == "." }
+        // No names at all is the top of the disk, which is also what a path that is not text
+        // comes out as.
+        guard let first = names.first else { throw YapDrawerStorageError.unreadable }
+        if first == "var" || first == "tmp" { names.insert("private", at: 0) }
         return names
     }
 

@@ -82,9 +82,10 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
     }
 
     private func assertThrows<Result>(
-        _ expected: YapDrawerStorageError, _ body: @autoclosure () throws -> Result, line: UInt = #line
+        _ expected: YapDrawerStorageError, _ body: @autoclosure () throws -> Result, _ message: String = "",
+        line: UInt = #line
     ) {
-        XCTAssertThrowsError(try body(), line: line) { error in
+        XCTAssertThrowsError(try body(), message, line: line) { error in
             switch error {
             case YapClipboardHistoryError.storage(let reason), YapCustomStickerError.storage(let reason):
                 XCTAssertEqual(reason, expected, line: line)
@@ -351,6 +352,50 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
             assertThrows(.unreadable, try list(in: url).update(default: []) { $0 = ["a"] })
         }
         XCTAssertEqual(try names(in: outside), [])
+    }
+
+    /// `URL.path` gives a NUL as "%00", so looking for one there finds nothing.
+    func testAPathWithANULInItIsRefused() throws {
+        let top = URL(fileURLWithPath: "/tmp/")
+        for url in [
+            URL(fileURLWithPath: "/tmp/\0foo"), URL(string: "file:///tmp/%00foo")!,
+            URL(string: "file:///tmp/foo%00")!, URL(string: "file:///tmp/foo%00/a")!,
+            URL(fileURLWithPath: "/\0"), top.appendingPathComponent("a\0b"),
+            URL(fileURLWithPath: "a\0b", relativeTo: top), URL(string: "%00a", relativeTo: top)!,
+            URL(fileURLWithPath: "a", relativeTo: URL(fileURLWithPath: "/tmp/\0b/"))
+        ] {
+            assertThrows(.unreadable, try YapDrawerFolder.names(of: url), url.absoluteString)
+        }
+        // And nothing is made for one, under any name.
+        for url in [URL(fileURLWithPath: folder.path + "/\0new"), URL(string: "file://\(folder.path)/%00new")!] {
+            assertThrows(.unreadable, try list(in: url).update(default: []) { $0 = ["a"] })
+            assertThrows(.unreadable, try list(in: url).load())
+        }
+        XCTAssertEqual(try names(in: folder), [])
+        // A folder that is really called "%00foo" has no NUL in its name.
+        for url in [URL(fileURLWithPath: "/tmp/%00foo"), URL(string: "file:///tmp/%2500foo")!] {
+            XCTAssertEqual(try YapDrawerFolder.names(of: url), ["private", "tmp", "%00foo"])
+        }
+    }
+
+    func testAPathThatHidesWhereItLeadsIsRefused() throws {
+        let base = URL(string: "file:///tmp/x/../b/")!
+        for url in [
+            URL(fileURLWithPath: "/tmp/../\u{301}escape"), URL(string: "file:///tmp/../%CC%81escape")!,
+            // A "/" that `path` leaves encoded, and a `..` that is gone from the absolute path.
+            URL(string: "file:///tmp/a%2F..%2Fb")!, URL(string: "file:///tmp/a%2Fb")!,
+            URL(string: "a", relativeTo: base)!, URL(fileURLWithPath: "a", relativeTo: base),
+            // Not UTF-8: `path` is empty, which would be the top of the disk.
+            URL(string: "file:///tmp/%FFfoo")!, URL(string: "file:///tmp/%FF%00foo")!, URL(fileURLWithPath: "/"),
+            URL(string: "file:///.")!
+        ] {
+            assertThrows(.unreadable, try YapDrawerFolder.names(of: url), url.absoluteString)
+        }
+        let plain = "/data/Application Support/e\u{301}#?%/a"
+        XCTAssertEqual(
+            try YapDrawerFolder.names(of: URL(fileURLWithPath: plain)).map { Array($0.utf8) },
+            plain.split(separator: "/").map { Array($0.utf8) }
+        )
     }
 
     func testALinkInAFilesPlaceIsNotFollowed() throws {
