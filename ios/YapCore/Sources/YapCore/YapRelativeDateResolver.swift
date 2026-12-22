@@ -45,26 +45,34 @@ public enum YapRelativeDateResolver {
         let whole = NSRange(location: 0, length: source.length)
         let matches = expression.matches(in: text, range: whole)
         guard !matches.isEmpty else { return text }
-        let fixed = fixedExpressions.matches(in: text, range: whole).map(\.range)
-        let code = YapCodeScanner(text)
-        let result = NSMutableString(string: text)
-        // From the end, so that the ranges before it stay right.
-        for match in matches.reversed() {
-            let words = source.substring(with: match.range)
-            let before = source.substring(to: match.range.location)
-            let after = source.substring(from: NSMaxRange(match.range))
-            guard !fixed.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
-                  !isInAddress(words, between: before, and: after), !code.isCode(at: match.range),
+        // All of it is read once, here. For each match there is only what is next to it.
+        let units = YapTextUnits(text)
+        let fixed = YapTextRanges(fixedExpressions.matches(in: text, range: whole).map(\.range))
+        let addresses = YapTextRanges(addresses(in: units))
+        let code = YapCodeScanner(text, units: units)
+        var phrases: [Meaning: String?] = [:]
+        var result = ""
+        var end = 0
+        for match in matches.map(\.range) {
+            let words = source.substring(with: match)
+            guard !fixed.intersects(match), !addresses.intersects(match), !code.isCode(at: match),
                   let letterCase = LetterCase(of: words),
-                  letterCase != .capitalized || startsSentence(after: before),
+                  letterCase != .capitalized || startsSentence(at: match.location, in: units),
                   // In capitals it is the film as often as the day.
-                  let meaning = Meaning(words), letterCase != .upper || abs(meaning.dayOffset) < 2,
-                  let day = calendar.date(byAdding: .day, value: meaning.dayOffset, to: saidOn),
-                  let resolved = phrase(for: day, part: meaning.part, now: now, calendar: calendar, locale: locale)
+                  let meaning = Meaning(words), letterCase != .upper || abs(meaning.dayOffset) < 2
             else { continue }
-            result.replaceCharacters(in: match.range, with: letterCase.apply(to: resolved, locale: locale))
+            if phrases[meaning] == nil {
+                let day = calendar.date(byAdding: .day, value: meaning.dayOffset, to: saidOn)
+                phrases[meaning] = .some(day.flatMap {
+                    phrase(for: $0, part: meaning.part, now: now, calendar: calendar, locale: locale)
+                })
+            }
+            guard let known = phrases[meaning], let resolved = known else { continue }
+            result += source.substring(with: NSRange(location: end, length: match.location - end))
+            result += letterCase.apply(to: resolved, locale: locale)
+            end = NSMaxRange(match)
         }
-        return result as String
+        return result + source.substring(from: end)
     }
 
     /// A dictation's text as it is handed over: typed, copied or sent. Not what is stored.
@@ -94,7 +102,7 @@ public enum YapRelativeDateResolver {
     // MARK: - Reading
 
     /// The day a phrase means, counted from the day it was said, and the part of that day.
-    private struct Meaning {
+    private struct Meaning: Hashable {
         var dayOffset: Int
         var part: String?
 
@@ -143,10 +151,12 @@ public enum YapRelativeDateResolver {
     }()
 
     /// "Tomorrow" in the middle of a sentence is part of a name.
-    private static func startsSentence(after before: String) -> Bool {
-        for character in before.reversed() {
-            if character.isNewline || ".!?…:".contains(character) { return true }
-            if character.isLetter || character.isNumber { return false }
+    private static func startsSentence(at location: Int, in text: YapTextUnits) -> Bool {
+        var index = location
+        while index > 0 {
+            if text.isLineBreak(index - 1) || ".!?…:".unicodeScalars.contains(text[index - 1]) { return true }
+            if text[index - 1] != "_", text.isNamePart(before: index) { return false }
+            index -= 1
         }
         return true
     }
@@ -168,24 +178,38 @@ public enum YapRelativeDateResolver {
         )
     }()
 
-    /// Whether the words are a piece of a link, an address or a file name: of anything up to
-    /// the nearest spaces that no sentence has in it. Changing that breaks it. Code that has
-    /// spaces in it is for `YapCodeScanner`.
-    private static func isInAddress(_ words: String, between before: String, and after: String) -> Bool {
-        let head = String(before.reversed().prefix { !$0.isWhitespace }.reversed())
-        let tail = String(after.prefix { !$0.isWhitespace })
-        // Punctuation a sentence puts around a word says nothing about the word.
-        let opening = CharacterSet(charactersIn: "\"'“”‘’«»([<*_~…—–-¿¡")
-        let closing = CharacterSet(charactersIn: "\"'“”‘’«»)]>*_~…—–-.,;:!?")
-        var token = Substring(head + words + tail)
-        while let character = token.unicodeScalars.first, opening.contains(character) {
-            token = token.dropFirst()
+    /// Punctuation a sentence puts around a word, which says nothing about the word.
+    private static let opening = Set("\"'“”‘’«»([<*_~…—–-¿¡".unicodeScalars)
+    private static let closing = Set("\"'“”‘’«»)]>*_~…—–-.,;:!?".unicodeScalars)
+    private static let addressMarks = "/\\?&=#@%:;|<>{}[($_~^+"
+    private static let addressCharacters = Set(addressMarks.unicodeScalars)
+
+    /// Links, addresses and file names: anything from one space to the next with something in
+    /// it that no sentence has. Changing a word of that breaks it. Code that has spaces in it
+    /// is for `YapCodeScanner`.
+    private static func addresses(in text: YapTextUnits) -> [NSRange] {
+        // Most texts have no address in them, and finding that out is quick.
+        guard text.contains(anyOf: addressMarks) || text.contains(anyOf: ".") else { return [] }
+        var result: [NSRange] = []
+        var index = 0
+        while index < text.count {
+            guard !text.isSpace(index) else {
+                index += 1
+                continue
+            }
+            let location = index
+            while index < text.count, !text.isSpace(index) { index += 1 }
+            var start = location
+            var end = index
+            while start < end, opening.contains(text[start]) { start += 1 }
+            while start < end, closing.contains(text[end - 1]) { end -= 1 }
+            let isWeb = end - start >= 4 && text[start + 3] == "."
+                && (start..<start + 3).allSatisfy { text[$0] == "w" || text[$0] == "W" }
+            if isWeb || (start..<end).contains(where: { addressCharacters.contains(text[$0]) }) {
+                result.append(NSRange(location: location, length: index - location))
+            }
         }
-        while let character = token.unicodeScalars.last, closing.contains(character) {
-            token = token.dropLast()
-        }
-        if token.contains(where: { "/\\?&=#@%:;|<>{}[($_~^+".contains($0) }) { return true }
-        return token.lowercased().hasPrefix("www.")
+        return result
     }
 
     // MARK: - Writing

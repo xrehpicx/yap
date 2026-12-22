@@ -737,7 +737,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
     }
 
     func testNothingOfItIsWrittenOrLoggedAndYapCoreStaysOnFoundation() throws {
-        for file in ["YapAudioPreRollRingBuffer", "YapAudioTapQueue", "YapRelativeDateResolver", "YapCodeScanner"] {
+        for file in ["YapAudioPreRollRingBuffer", "YapAudioTapQueue", "YapRelativeDateResolver", "YapCodeScanner", "YapTextUnits"] {
             let text = try source("YapCore/Sources/YapCore/\(file).swift")
             let imports = text.components(separatedBy: "\n").filter { $0.hasPrefix("import ") }
             XCTAssertEqual(imports, ["import Foundation"], file)
@@ -949,6 +949,54 @@ final class YapRelativeDateResolverTests: XCTestCase {
             _ = try resolve(String(repeating: piece, count: 5_000) + " tomorrow")
             let seconds = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1_000_000_000
             XCTAssertLessThan(seconds, 5, piece)
+        }
+    }
+
+    /// What it takes of this thread's own time, which other work on the Mac does not add to.
+    /// The best of a few, as a busy Mac slows that down too. One that is far off is not tried
+    /// again: it used to take more than a minute.
+    private func milliseconds(within limit: Double, _ body: () throws -> Void) rethrows -> Double {
+        var best = Double.infinity
+        for _ in 0..<10 where best >= limit {
+            let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            try body()
+            best = min(best, Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1_000_000)
+            if best > limit * 20 { break }
+        }
+        return best
+    }
+
+    func testFiveThousandTomorrowsInOneLineAreResolvedAtOnce() throws {
+        let text = String(repeating: "tomorrow ", count: 5_000)
+        var result = ""
+        let time = try milliseconds(within: 100) { result = try resolve(text) }
+        print("5,000 tomorrows: \(time) ms")
+        XCTAssertTrue(result == String(repeating: "Tuesday ", count: 5_000))
+        XCTAssertLessThan(time, 100)
+    }
+
+    /// Each has a word to look at 5,000 times, in a line that gives every check something to
+    /// read. None may read the line again for each.
+    func testFiveThousandDaysAmongCodeAreResolvedAtOnceToo() throws {
+        for (piece, expected) in [
+            ("tomorrow,", "Tuesday,"),
+            ("Tomorrow. ", "Tuesday. "),
+            ("tomorrow\n", "Tuesday\n"),
+            ("no tomorrow ", "no tomorrow "),
+            ("`tomorrow` ", "`tomorrow` "),
+            ("[so tomorrow ", "[so Tuesday "),
+            ("[so tomorrow] ", "[so Tuesday] "),
+            ("f(tomorrow) ", "f(tomorrow) "),
+            ("tomorrow          ", "Tuesday          "),
+            ("a/tomorrow ", "a/tomorrow "),
+            ("{return tomorrow ? a ", "{return Tuesday ? a "),
+            ("if (tomorrow ", "if (Tuesday "),
+            ("```\ntomorrow\n```\n", "```\ntomorrow\n```\n")
+        ] {
+            var result = ""
+            let time = try milliseconds(within: 500) { result = try resolve(String(repeating: piece, count: 5_000)) }
+            XCTAssertTrue(result == String(repeating: expected, count: 5_000), piece)
+            XCTAssertLessThan(time, 500, piece)
         }
     }
 
