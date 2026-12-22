@@ -2144,6 +2144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             },
             compute: phoneSyncComputeHost(),
             remote: phoneSyncRemoteHost(),
+            selectionEnvironment: .live(),
             // Settings → Resources shows an iPhone's samples as they come in.
             phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
         )

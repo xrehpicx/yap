@@ -160,7 +160,7 @@ extension PhoneSyncPasteEnvironment {
 }
 
 /// Reads the focused element through the accessibility API. Main thread only.
-private final class PhoneSyncPasteProbe: @unchecked Sendable {
+final class PhoneSyncPasteProbe: @unchecked Sendable {
     /// How long a Chromium or Electron app gets to build its accessibility tree after first
     /// being asked for it.
     private static let settleWindow: CFTimeInterval = 0.6
@@ -169,6 +169,12 @@ private final class PhoneSyncPasteProbe: @unchecked Sendable {
     private var firstAsked: [pid_t: CFAbsoluteTime] = [:]
 
     func focusedElement(front: PhoneSyncPasteApp) -> PhoneSyncPasteElement? {
+        focus(front: front)?.description
+    }
+
+    /// The focused element and what it says about itself. `element` is nil while an app that was
+    /// only just asked to describe itself has not said what is focused.
+    func focus(front: PhoneSyncPasteApp) -> (element: AXUIElement?, description: PhoneSyncPasteElement)? {
         var result = PhoneSyncPasteElement()
         let frontApp = NSRunningApplication(processIdentifier: front.pid)
         result.inWebEngine = frontApp.map(ScreenContext.isElectronOrChromium) ?? false
@@ -177,7 +183,7 @@ private final class PhoneSyncPasteProbe: @unchecked Sendable {
             ScreenContext.enableElectronAccessibility(pid: front.pid)
             result.settling = isSettling(front.pid)
         }
-        guard let element = Self.focused(front) else { return result.settling ? result : nil }
+        guard let element = Self.focused(front) else { return result.settling ? (nil, result) : nil }
         AXUIElementSetMessagingTimeout(element, Self.messagingTimeout)
 
         var pids = [front.pid]
@@ -207,7 +213,7 @@ private final class PhoneSyncPasteProbe: @unchecked Sendable {
         result.secureInput = PhoneSyncPasteTarget.holdsSecureInput(
             pids, session: CGSessionCopyCurrentDictionary() as? [String: Any],
             secureInputEnabled: IsSecureEventInputEnabled())
-        return result
+        return (element, result)
     }
 
     /// True for a short while after the first time an app is looked at.

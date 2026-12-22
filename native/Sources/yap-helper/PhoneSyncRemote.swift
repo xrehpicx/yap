@@ -5,15 +5,17 @@ import Foundation
 // and ask what was just said.
 // What was said is the one thing here worth keeping to this Mac: while the Ambient Vault is on,
 // no line and no catch-up leaves it, and nothing that would read one is even asked.
+// Reach, which hands over the text selected on this Mac, is in `PhoneSyncSelection.swift`.
 
 // MARK: - Wire types (shared with the iPhone's `YapPeerSyncClient`)
 
 enum PhoneSyncRemoteRoute {
     static let status = "/v1/remote/status"
     static let action = "/v1/remote/action"
+    static let selection = "/v1/remote/selection"
 
     static func isRemote(_ path: String) -> Bool {
-        path == status || path == action
+        path == status || path == action || path == selection
     }
 }
 
