@@ -198,6 +198,150 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         }
     }
 
+    /// The lock goes on and off again in Yap while the save waits, and this keyboard hears of
+    /// neither: by the time anyone asks, it is off as it was.
+    func testACopyThatWaitsIsNotReadAfterALockThatCameAndWent() async throws {
+        for drawer in [YapKeyboardDrawer.clipboard, .stickers] {
+            let gate = Gate()
+            let model = YapKeyboardDrawerModel(store: store, worker: { gate.add($0) })
+            model.show(drawer)
+            gate.open()
+            await turn()
+            let wasRead = Flag()
+            func ask() {
+                if drawer == .clipboard {
+                    model.saveCopied(types: []) { wasRead.set(); return "see you at noon" }
+                } else {
+                    model.addSticker(types: []) { wasRead.set(); return .text("see you at noon") }
+                }
+            }
+            ask()
+            setLock(true)
+            setLock(false)
+            gate.open()
+            await turn()
+            XCTAssertFalse(wasRead.isSet, "\(drawer)")
+            XCTAssertNil(model.open, "\(drawer)")
+            XCTAssertNil(model.note, "\(drawer)")
+            XCTAssertFalse(model.isPrivacyLocked, "it is off again: \(drawer)")
+            XCTAssertTrue(YapClipboardHistoryStore(store: store).items().isEmpty)
+            XCTAssertTrue(YapCustomStickerStore(store: store).stickers().isEmpty)
+            // What is asked for from now on is kept, and other settings being saved is no lock.
+            model.show(drawer)
+            ask()
+            setLock(false)
+            gate.open()
+            await turn()
+            XCTAssertTrue(wasRead.isSet, "\(drawer)")
+            XCTAssertEqual(model.note, drawer == .clipboard ? "Saved" : "Added")
+            try YapClipboardHistoryStore(store: store).clearAll()
+        }
+    }
+
+    /// The same while iOS asks the user about the copy: it was read, and is not kept.
+    func testACopyThatWasBeingReadIsDroppedAfterALockThatCameAndWent() async throws {
+        let store = try XCTUnwrap(store)
+        let onAndOff: @Sendable () -> Void = {
+            store.saveSettings(YapSettings(privacyLockEnabled: true))
+            store.saveSettings(YapSettings(privacyLockEnabled: false))
+        }
+        for drawer in [YapKeyboardDrawer.clipboard, .stickers] {
+            let model = YapKeyboardDrawerModel(store: store)
+            model.show(drawer)
+            if drawer == .clipboard {
+                model.saveCopied(types: []) { onAndOff(); return "see you at noon" }
+            } else {
+                model.addSticker(types: []) { onAndOff(); return .text("see you at noon") }
+            }
+            await settle { model.open == nil }
+            XCTAssertFalse(model.isPrivacyLocked)
+            XCTAssertTrue(YapClipboardHistoryStore(store: store).items().isEmpty)
+            XCTAssertTrue(YapCustomStickerStore(store: store).stickers().isEmpty)
+        }
+    }
+
+    func testACopyThatWaitsIsNotReadOnceTheSettingsAreDamaged() async throws {
+        let gate = Gate()
+        let model = YapKeyboardDrawerModel(store: store, worker: { gate.add($0) })
+        model.show(.clipboard)
+        let wasRead = Flag()
+        model.saveCopied(types: []) { wasRead.set(); return "see you at noon" }
+        try Data("{".utf8).write(to: folder.appendingPathComponent(YapDrawerSharedFiles.settingsName))
+        gate.open()
+        await turn()
+        XCTAssertFalse(wasRead.isSet)
+        XCTAssertTrue(model.isPrivacyLocked)
+    }
+
+    // MARK: The Count Of Privacy Locks
+
+    private var generation: UInt64 { store.loadSettings().privacyLockGeneration }
+
+    func testTheKeyboardLockGenerationOnlyGoesUp() throws {
+        XCTAssertEqual(generation, 0)
+        let stale = store.loadSettings()
+        setLock(true)
+        XCTAssertEqual(generation, 1)
+        store.saveSettings(stale)
+        XCTAssertEqual(generation, 1, "an older copy does not take it back")
+        var ahead = stale
+        ahead.privacyLockGeneration = 7
+        store.saveSettings(ahead)
+        XCTAssertEqual(generation, 7)
+        setLock(true)
+        setLock(false)
+        XCTAssertEqual(generation, 8)
+        XCTAssertEqual(store.savedPrivacyLock(), .off(generation: 8))
+        ahead.privacyLockGeneration = .max
+        ahead.privacyLockEnabled = true
+        store.saveSettings(ahead)
+        XCTAssertEqual(generation, .max, "and does not run over")
+    }
+
+    func testTheKeyboardLockGenerationOutlivesDamagedSettings() throws {
+        for _ in 0..<5 { setLock(true) }
+        setLock(false)
+        XCTAssertEqual(generation, 5)
+        let file = folder.appendingPathComponent(YapDrawerSharedFiles.settingsName)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        // The copy in the defaults still has it, and what the file had cannot be told.
+        for damagesBoth in [false, true] {
+            let before = generation
+            try Data("{".utf8).write(to: file)
+            if damagesBoth { defaults.set(Data("x".utf8), forKey: "yap.shared.settings.v1") }
+            XCTAssertNil(YapDrawerSharedFiles(store: store).unlockedGeneration())
+            setLock(true)
+            setLock(false)
+            XCTAssertGreaterThan(generation, before, "both: \(damagesBoth)")
+        }
+    }
+
+    func testSettingsFromBeforeTheKeyboardLockGenerationReadAsZero() throws {
+        let old = try JSONDecoder().decode(YapSettings.self, from: Data(#"{"privacyLockEnabled":true}"#.utf8))
+        XCTAssertTrue(old.privacyLockEnabled)
+        XCTAssertEqual(old.privacyLockGeneration, 0)
+        let odd = try JSONDecoder().decode(YapSettings.self, from: Data(#"{"privacyLockGeneration":"x","macCompanionPort":9}"#.utf8))
+        XCTAssertEqual(odd.privacyLockGeneration, 0)
+        XCTAssertEqual(odd.macCompanionPort, 9)
+    }
+
+    /// Two stores share no lock in memory, as Yap and the keyboard do not. Every lock counts.
+    func testNoKeyboardLockGenerationIsLostWhenTwoStoresSaveAtOnce() throws {
+        let stores = try (0..<2).map { _ in
+            let store = YapSharedStore(
+                customContainerURL: folder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)),
+                enableDarwinNotifications: false
+            )
+            // However busy this Mac is.
+            store.settingsLockWait = 60
+            return store
+        }
+        DispatchQueue.concurrentPerform(iterations: 40) { index in
+            stores[index % 2].saveSettings(YapSettings(privacyLockEnabled: index % 4 < 2))
+        }
+        XCTAssertEqual(generation, 20)
+    }
+
     /// iOS asks the user before it hands over what was copied, and the lock goes on meanwhile.
     func testACopyThatWasBeingReadIsDroppedWhenTheLockGoesOn() async throws {
         let store = try XCTUnwrap(store)

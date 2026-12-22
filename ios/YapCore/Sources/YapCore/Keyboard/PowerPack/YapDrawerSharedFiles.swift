@@ -33,6 +33,18 @@ struct YapDrawerSharedFiles {
 
     var isPrivacyLocked: Bool { unlockedSettings() == nil }
 
+    /// How often Privacy Lock was on so far, while it is off. `nil` when it is on or there is
+    /// no telling. The same answer twice means that it was not on in between either.
+    func unlockedGeneration() -> UInt64? {
+        guard !isPrivacyLocked else { return nil }
+        // Asked last, and of every copy there is: this one read is both answers.
+        switch store.savedPrivacyLock() {
+        case .neverSaved: return 0
+        case .off(let generation): return generation
+        case .onOrUnknown: return nil
+        }
+    }
+
     /// Empty when nothing was dictated yet.
     func history() throws -> [YapDictationItem] {
         try value([YapDictationItem].self, in: Self.historyName) ?? []

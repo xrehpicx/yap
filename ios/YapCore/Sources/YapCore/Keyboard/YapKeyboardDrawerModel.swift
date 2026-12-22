@@ -216,7 +216,8 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// Takes something from the pasteboard. `job` waits its turn, and Privacy Lock may go on
     /// while it does: it is not started then, so nothing is read, and what it returns is
     /// dropped when the lock went on while it ran. The saved settings are asked, and this
-    /// keyboard, whichever hears of it first.
+    /// keyboard, whichever hears of it first. Both count how often it went on, so that a lock
+    /// that is off again by the time anyone asks is not missed.
     ///
     /// - Parameter job: is given the same question, to ask once it has read and at every step
     ///   of saving. `nil` from it means that the answer was no.
@@ -225,15 +226,19 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         finish: @escaping @MainActor (YapKeyboardDrawerModel, Value) -> Void
     ) {
         let (tickets, asked) = (tickets, tickets.now)
+        let settings = YapDrawerSharedFiles(store: store)
+        guard let generation = settings.unlockedGeneration() else { return setPrivacyLocked(true) }
         let isAllowed: @Sendable () -> Bool = {
-            tickets.isUnlocked(since: asked) && !YapDrawerSharedFiles(store: store).isPrivacyLocked
+            tickets.isUnlocked(since: asked) && settings.unlockedGeneration() == generation
         }
         run({ () -> Value? in
             guard isAllowed(), let value = job(isAllowed), isAllowed() else { return nil }
             return value
         }) { model, value in
-            guard let value else { return model.setPrivacyLocked(true) }
-            finish(model, value)
+            if let value { return finish(model, value) }
+            // As if this keyboard had heard of it: the drawer goes. It may be over already.
+            model.setPrivacyLocked(true)
+            if settings.unlockedGeneration() != nil { model.setPrivacyLocked(false) }
         }
     }
 

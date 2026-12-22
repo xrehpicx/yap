@@ -567,6 +567,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var formatting: YapFormattingConfig
     public var defaultCatchUpWindow: YapCatchUpWindow
     public var privacyLockEnabled: Bool
+    /// Goes up each time settings are saved with Privacy Lock on, and never down. Work that
+    /// waited asks for it: the lock may have gone on and off again meanwhile. Only
+    /// `YapSharedStore.saveSettings` counts, whatever a copy that is saved says here.
+    public internal(set) var privacyLockGeneration: UInt64 = 0
     public var ambientListeningEnabled: Bool
     /// Manual Tailscale / LAN host for Mac Sync. Empty when only Bonjour is used.
     public var macCompanionHost: String
@@ -723,6 +727,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         formatting = try c.decodeIfPresent(YapFormattingConfig.self, forKey: .formatting) ?? d.formatting
         defaultCatchUpWindow = try c.decodeIfPresent(YapCatchUpWindow.self, forKey: .defaultCatchUpWindow) ?? d.defaultCatchUpWindow
         privacyLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .privacyLockEnabled) ?? d.privacyLockEnabled
+        // Settings from before it was counted have none.
+        privacyLockGeneration = (try? c.decodeIfPresent(UInt64.self, forKey: .privacyLockGeneration)) ?? 0
         ambientListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientListeningEnabled) ?? d.ambientListeningEnabled
         let host = try c.decodeIfPresent(String.self, forKey: .macCompanionHost) ?? d.macCompanionHost
         // The first iOS build shipped a placeholder host; treat it as "not set".
