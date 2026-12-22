@@ -490,7 +490,8 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     ///
     /// The strip under every keyboard, with Globe and the microphone in it, is the system's
     /// and cannot be painted: whatever Yap lays behind its keys ends right above it. So a
-    /// tray is never a slab that stops there: it has always faded away by the bottom edge.
+    /// tray is not a slab that stops there, unless the user has asked for one: it has faded
+    /// away by the bottom edge.
     /// Over glass of its own kind, light on light or dark on dark, it is no more than a tint
     /// to begin with. Over glass of the other kind the bar's lettering needs all of the tray
     /// under it, and the tray is opaque from there down to the last row of keys, whose caps
@@ -502,12 +503,19 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     /// - Parameters:
     ///   - hostIsDark: the glass behind the keyboard is dark.
     ///   - solid: less transparency or more contrast was asked for.
-    public func trayTreatment(hostIsDark: Bool, solid: Bool) -> YapKeyboardTrayTreatment {
+    ///   - blendsWithDock: "Blend with Bottom Dock" is on. Off, a theme's tray is all of its
+    ///     color, whatever the glass, and ends in a crisp edge at the system's strip. The
+    ///     glass themes have no tray to show, on glass of their own kind.
+    public func trayTreatment(
+        hostIsDark: Bool, solid: Bool, blendsWithDock: Bool = true
+    ) -> YapKeyboardTrayTreatment {
         guard let tray else {
             // A glass theme held to the appearance the glass is not in brings its own.
             guard isDark != hostIsDark else { return .none }
-            return .plate(trayBackdrop, foot: hidesKeycaps ? YapKeyboardTrayTreatment.bareFoot : YapKeyboardTrayTreatment.bottomFeather)
+            let foot = hidesKeycaps ? YapKeyboardTrayTreatment.bareFoot : YapKeyboardTrayTreatment.bottomFeather
+            return .plate(trayBackdrop, foot: blendsWithDock ? foot : 0)
         }
+        guard blendsWithDock else { return .plate(tray.opacity(1), foot: 0) }
         if solid || trayIsDark != hostIsDark {
             return .plate(tray.opacity(1), foot: YapKeyboardTrayTreatment.bottomFeather)
         }
@@ -516,8 +524,8 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
 
     /// What a key stands on, as it is seen: the tray's tint over the system's glass of its
     /// own kind, or the tray itself where that is a plate.
-    public func seenBackdrop(hostIsDark: Bool, solid: Bool) -> YapThemeColor {
-        switch trayTreatment(hostIsDark: hostIsDark, solid: solid) {
+    public func seenBackdrop(hostIsDark: Bool, solid: Bool, blendsWithDock: Bool = true) -> YapThemeColor {
+        switch trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock) {
         case .none: return Self.systemBackdrop(isDark: hostIsDark)
         case .veil(let tint): return tint.composited(over: Self.systemBackdrop(isDark: hostIsDark))
         case .plate(let color, _): return color
@@ -527,10 +535,10 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     /// The same theme with its tray as it is seen, for what is written straight on it: the
     /// bar and the voice keyboard's captions. Quiet text is then as quiet as it can be on
     /// what is really behind it.
-    public func seated(hostIsDark: Bool, solid: Bool) -> YapKeyboardThemeVariant {
+    public func seated(hostIsDark: Bool, solid: Bool, blendsWithDock: Bool = true) -> YapKeyboardThemeVariant {
         guard tray != nil else { return self }
         var seated = self
-        seated.tray = seenBackdrop(hostIsDark: hostIsDark, solid: solid)
+        seated.tray = seenBackdrop(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)
         return seated
     }
 
@@ -689,7 +697,8 @@ public enum YapKeyboardTrayTreatment: Hashable, Sendable {
     /// A tint of the glass that has faded to nothing at the top edge and the bottom one.
     case veil(YapThemeColor)
     /// The tray itself, opaque behind everything that is written on it, and faded out behind
-    /// the last row of keys, over its last `foot` points.
+    /// the last row of keys, over its last `foot` points. With no foot it is whole right down
+    /// to the bottom edge.
     case plate(YapThemeColor, foot: Double)
 
     /// How much of the tray's color a veil has where it is strongest.
@@ -742,6 +751,7 @@ public enum YapKeyboardTrayTreatment: Hashable, Sendable {
             return (t, t * t * (3 - 2 * t))
         }
         let rise = ramp.map { Stop(location: $0.0 * top, strength: $0.1) }
+        guard foot > 0 else { return rise + [Stop(location: 1, strength: 1)] }
         let fall = ramp.reversed().map { Stop(location: 1 - $0.0 * bottom, strength: $0.1) }
         return rise + fall
     }

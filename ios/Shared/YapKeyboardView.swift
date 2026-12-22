@@ -668,7 +668,9 @@ public struct YapKeyboardView: View {
     private var palette: YapKeyboardPalette {
         YapKeyboardPalette.resolve(
             // What is written on the bar is measured on what is seen behind it.
-            themeVariant.seated(hostIsDark: glassIsDark, solid: asksForSolid),
+            themeVariant.seated(
+                hostIsDark: glassIsDark, solid: asksForSolid, blendsWithDock: typing.settings.blendWithBottomDock
+            ),
             increaseContrast: colorSchemeContrast == .increased,
             translucent: sitsOnSystemGlass
         )

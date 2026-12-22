@@ -1032,6 +1032,100 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertLessThanOrEqual(YapKeyboardTrayTreatment.plateTopFeather, 14)
     }
 
+    /// "Blend with Bottom Dock" is on until it is switched off, and is kept like the theme.
+    func testBlendWithBottomDockIsOnByDefaultAndRoundTrips() throws {
+        XCTAssertTrue(YapKeyboardPreferences.default.blendWithBottomDock)
+        XCTAssertTrue(YapKeyboardRuntimeSettings.default.blendWithBottomDock)
+        let decoder = JSONDecoder()
+        // Saved before there was a switch, or with something in it that is not one.
+        for saved in ["{}", #"{"themeID":"nordicSlate"}"#, #"{"blendWithBottomDock":"no"}"#] {
+            XCTAssertTrue(try decoder.decode(YapKeyboardPreferences.self, from: json(saved)).blendWithBottomDock, saved)
+        }
+
+        // Switched off in the app, read by the keyboard in its own process.
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-dock-tests-\(UUID().uuidString)", isDirectory: true)
+        let suite = "com.yap-dictate.tests.dock.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let app = YapSharedStore(customContainerURL: folder, customDefaults: defaults)
+        let keyboard = YapSharedStore(customContainerURL: folder, customDefaults: defaults)
+        XCTAssertTrue(keyboard.loadKeyboardPreferences().blendWithBottomDock)
+        for isOn in [false, true] {
+            app.updateKeyboardPreferences { $0.blendWithBottomDock = isOn }
+            let loaded = keyboard.loadKeyboardPreferences()
+            XCTAssertEqual(loaded.blendWithBottomDock, isOn)
+            XCTAssertEqual(YapKeyboardRuntimeSettings(preferences: loaded).blendWithBottomDock, isOn)
+            XCTAssertEqual(loaded.isAtDefaults, isOn)
+            XCTAssertTrue(loaded.resettingSettings().blendWithBottomDock)
+        }
+    }
+
+    /// Off, a theme's background is all of its color, down to a crisp edge at the bottom.
+    /// On, it is what it is without the switch.
+    func testBlendWithBottomDockOffPaintsTheWholeBackgroundToTheEdge() {
+        for variant in everyVariant {
+            for hostIsDark in [false, true] {
+                for solid in [false, true] {
+                    let name = "\(variant.themeID.rawValue) \(variant.isDark) on \(hostIsDark), solid \(solid)"
+                    let blended = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: true)
+                    XCTAssertEqual(blended, variant.trayTreatment(hostIsDark: hostIsDark, solid: solid), name)
+
+                    let crisp = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: false)
+                    guard variant.tray != nil || variant.isDark != hostIsDark else {
+                        XCTAssertEqual(crisp, .none, "\(name): the system's own glass has no background to show")
+                        continue
+                    }
+                    XCTAssertEqual(crisp, .plate(variant.trayBackdrop, foot: 0), name)
+                    XCTAssertEqual(crisp.color?.alpha, 1, name)
+                    XCTAssertEqual(
+                        variant.seenBackdrop(hostIsDark: hostIsDark, solid: solid, blendsWithDock: false),
+                        variant.trayBackdrop, name
+                    )
+                    for height in [236.0, 252, 162, 30, 10] {
+                        let stops = crisp.stops(height: height)
+                        // Whole from under the top edge's fade to the very last point.
+                        XCTAssertEqual(stops.first?.strength, 0, name)
+                        XCTAssertEqual(stops.last, .init(location: 1, strength: 1), name)
+                        XCTAssertEqual(stops.map(\.location), stops.map(\.location).sorted(), name)
+                        XCTAssertEqual(stops.map(\.strength), stops.map(\.strength).sorted(), "\(name): it never fades again")
+                    }
+                    // The bar over it is measured on that color, and still reads.
+                    let seated = variant.seated(hostIsDark: hostIsDark, solid: solid, blendsWithDock: false)
+                    for ink in [
+                        seated.trayLabel(increaseContrast: false),
+                        seated.traySecondaryLabel(increaseContrast: false),
+                        seated.candidateLabel(increaseContrast: false)
+                    ] where !variant.themeID.isGlass {
+                        XCTAssertGreaterThanOrEqual(
+                            ink.compositedContrast(on: variant.trayBackdrop), YapKeyboardLegibility.text, name
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// The switch sits under the theme in Settings, and the keys, the bar and the picker's
+    /// preview all go by it.
+    func testBlendWithBottomDockIsWiredFromSettingsToTheKeyboard() throws {
+        let settings = code(try source("Yap/Views/KeyboardSettingsView.swift"))
+        let section = try XCTUnwrap(settings.range(of: "private var themeSection: some View {"))
+        let end = try XCTUnwrap(settings[section.upperBound...].range(of: "\n    }\n"))
+        XCTAssertTrue(settings[section.upperBound..<end.lowerBound].contains(
+            "toggle(\"Blend with Bottom Dock\", \\.blendWithBottomDock, id: \"blend_dock\")"
+        ))
+        let deck = code(try source("Shared/Keyboard/YapKeyDeckSurfaceView.swift"))
+        XCTAssertEqual(count(of: "blendsWithDock: session.settings.blendWithBottomDock", in: deck), 2)
+        let view = code(try source("Shared/YapKeyboardView.swift"))
+        XCTAssertTrue(view.contains("blendsWithDock: typing.settings.blendWithBottomDock"))
+        let picker = code(try source("Yap/Views/KeyboardThemePickerView.swift"))
+        XCTAssertEqual(count(of: "blendsWithDock: prefs.blendWithBottomDock", in: picker), 2)
+    }
+
     /// What is written on the bar is measured on what is seen behind it: the tray's tint
     /// over the glass, not the tray alone.
     func testTheBarReadsOverEveryGlass() {
@@ -1187,7 +1281,7 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(palette.contains("guard theme != .systemGlass else { return system }"))
         // Accessibility: an opaque tray, a line round every cap and legends at full strength.
         XCTAssertTrue(palette.contains("let solid = accessibility.reduceTransparency || contrast"))
-        XCTAssertEqual(count(of: "palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid)", in: palette), 2)
+        XCTAssertEqual(count(of: "palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)", in: palette), 2)
         XCTAssertTrue(palette.contains("variant.functionLegendOpacity(increaseContrast: contrast)"))
         // Every legend and Blank's home marks come from the theme, where they are measured.
         XCTAssertTrue(palette.contains("UIColor(finish.legend(increaseContrast: contrast))"))
@@ -1214,7 +1308,7 @@ final class YapKeyboardThemeTests: XCTestCase {
 
         // The SwiftUI bar and voice keyboard take their colors from the same theme.
         let view = code(try source("Shared/YapKeyboardView.swift"))
-        XCTAssertTrue(view.contains("themeVariant.seated(hostIsDark: glassIsDark, solid: asksForSolid),"))
+        XCTAssertTrue(view.contains("hostIsDark: glassIsDark, solid: asksForSolid, blendsWithDock: typing.settings.blendWithBottomDock"))
         XCTAssertTrue(view.contains("increaseContrast: colorSchemeContrast == .increased,"))
         // System Glass alone is let through to the system's glass, as the letter keys are.
         XCTAssertTrue(view.contains("translucent: sitsOnSystemGlass"))
@@ -1459,8 +1553,8 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(picker.contains("private let renderer = YapKeycapRenderer()"))
         XCTAssertTrue(picker.contains("YapKeyboardSurfacePalette.resolve("))
         XCTAssertTrue(picker.contains("renderer.render(snapshot, state: YapKeycapRenderState("))
-        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, style: .keyboard)"))
-        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: theme, isDark: showsDark, style: .swatch)"))
+        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .keyboard)"))
+        XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: theme, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .swatch)"))
         // The swatch shows the home keys (Blank's marks) and the top row (the numerals).
         XCTAssertTrue(picker.contains("letters(\"qwerty\", in: 0, from: 0)"))
         XCTAssertTrue(picker.contains("letters(\"fghj\", in: 1, from: 1)"))

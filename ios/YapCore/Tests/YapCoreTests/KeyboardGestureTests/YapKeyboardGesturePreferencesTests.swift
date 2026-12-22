@@ -13,8 +13,8 @@ final class YapKeyboardGesturePreferencesTests: XCTestCase {
         XCTAssertTrue(YapKeyboardPreferences.default.gboardGestures)
         XCTAssertTrue(YapKeyboardRuntimeSettings.default.glideTyping)
         XCTAssertTrue(YapKeyboardRuntimeSettings.default.gboardGestures)
-        // The 21 of Build 10, these two, and the theme and its appearance.
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 25)
+        // The 21 of Build 10, these two, the theme, its appearance and its dock switch.
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 26)
     }
 
     func testPreferencesSavedBeforeTheGesturesExistedHaveBothOn() throws {

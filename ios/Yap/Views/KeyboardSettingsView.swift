@@ -186,6 +186,7 @@ struct KeyboardSettingsView: View {
     // MARK: - Theme
 
     /// The theme the keys wear, with a chip of its colors: the way into the theme picker.
+    /// Under it, whether its background fades out above the system's strip.
     private var themeSection: some View {
         Section {
             NavigationLink(value: YapSettingsRoute.keyboardThemes) {
@@ -208,8 +209,10 @@ struct KeyboardSettingsView: View {
                 }
             }
             .accessibilityIdentifier("keyboard_theme_row")
+
+            toggle("Blend with Bottom Dock", \.blendWithBottomDock, id: "blend_dock")
         } footer: {
-            Text("Sixteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote)")
+            Text("Sixteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote) Blend with Bottom Dock fades the theme’s background into the system’s strip under the keys. Turn it off for a solid background with a crisp edge.")
         }
     }
 

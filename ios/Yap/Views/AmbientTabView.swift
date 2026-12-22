@@ -8,8 +8,8 @@ private struct AmbientLinkRequest: Equatable {
     var reset: Int
 }
 
-/// The Ambient tab, where Yap opens: the deck that says what is being heard right now,
-/// and under it one day of what was heard, as a timeline.
+/// The Ambient tab: the deck that says what is being heard right now, and under it one day
+/// of what was heard, as a timeline. Meetings is the first tab, and the one Yap opens on.
 ///
 ///   Deck         the first screen: the platter or the screen of the housing chosen in
 ///                Settings, the newest line, the newest photo, and Record, Mark, Camera,

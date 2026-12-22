@@ -123,6 +123,9 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// Whether that theme follows the field between its Light and its Dark, or is held to
     /// one of them.
     public var themeAppearance: YapKeyboardThemeAppearance
+    /// "Blend with Bottom Dock": the theme's background fades out above the system's strip
+    /// with Globe and the microphone. Off, it is solid down to a crisp edge there.
+    public var blendWithBottomDock: Bool
 
     // MARK: - Dictionary Reset
 
@@ -134,7 +137,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees. The two that follow the
     /// dictionary reset are not.
-    public static let userConfigurableCount = 25
+    public static let userConfigurableCount = 26
 
     public init(
         autoCapitalization: Bool = true,
@@ -162,6 +165,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         autoReturnToLetters: Bool = true,
         themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
         themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance,
+        blendWithBottomDock: Bool = true,
         dictionaryResetGeneration: Int = 0,
         dictionaryResetAt: Date? = nil
     ) {
@@ -190,6 +194,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.autoReturnToLetters = autoReturnToLetters
         self.themeID = themeID
         self.themeAppearance = themeAppearance
+        self.blendWithBottomDock = blendWithBottomDock
         self.dictionaryResetGeneration = dictionaryResetGeneration
         self.dictionaryResetAt = dictionaryResetAt
     }
@@ -234,6 +239,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         themeID = (try? c.decodeIfPresent(YapKeyboardThemeID.self, forKey: .themeID)) ?? d.themeID
         themeAppearance = (try? c.decodeIfPresent(YapKeyboardThemeAppearance.self, forKey: .themeAppearance))
             ?? d.themeAppearance
+        // Added in Build 12: on for everyone who has never seen the switch.
+        blendWithBottomDock = flag(.blendWithBottomDock, d.blendWithBottomDock)
         dictionaryResetGeneration = max(
             0,
             (try? c.decodeIfPresent(Int.self, forKey: .dictionaryResetGeneration)) ?? d.dictionaryResetGeneration

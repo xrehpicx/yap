@@ -142,7 +142,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             overSystemBackdrop: true,
             accessibility: .current,
             theme: session.settings.themeID,
-            themeAppearance: session.settings.themeAppearance
+            themeAppearance: session.settings.themeAppearance,
+            blendsWithDock: session.settings.blendWithBottomDock
         )
         super.init(frame: .zero)
 
@@ -338,7 +339,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             overSystemBackdrop: isOverSystemBackdrop,
             accessibility: .current,
             theme: session.settings.themeID,
-            themeAppearance: session.settings.themeAppearance
+            themeAppearance: session.settings.themeAppearance,
+            blendsWithDock: session.settings.blendWithBottomDock
         )
         guard resolved != palette else { return }
         palette = resolved

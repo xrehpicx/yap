@@ -153,7 +153,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
 /// One gradient layer, whose stops are worked out when the keyboard changes size or theme
 /// and never while typing. Its own alpha is the fade: no mask, so nothing is drawn
 /// offscreen, and nothing of it is left at the bottom edge for the system's strip with
-/// Globe and the microphone to end against.
+/// Globe and the microphone to end against, unless "Blend with Bottom Dock" is off.
 @MainActor
 public final class YapKeyboardTrayView: UIView {
     public override class var layerClass: AnyClass { CAGradientLayer.self }

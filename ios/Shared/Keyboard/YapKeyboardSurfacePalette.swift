@@ -248,6 +248,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
     ///   - theme: the look chosen in Settings → Keyboard → Theme.
     ///   - themeAppearance: `.automatic` follows `appearance`; `.light` and `.dark` hold
     ///     the theme there whatever the field and the system say.
+    ///   - blendsWithDock: "Blend with Bottom Dock": the tray fades out above the system's
+    ///     strip under the keyboard, or ends there in a crisp edge.
     public static func resolve(
         appearance: YapKeyboardAppearanceMode,
         fallbackIsDark: Bool,
@@ -255,7 +257,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
         accessibility: YapKeyboardAccessibility,
         isGlassEra: Bool = YapKeyboardSurfacePalette.runsGlassEra,
         theme: YapKeyboardThemeID = .systemGlass,
-        themeAppearance: YapKeyboardThemeAppearance = .automatic
+        themeAppearance: YapKeyboardThemeAppearance = .automatic,
+        blendsWithDock: Bool = true
     ) -> YapKeyboardSurfacePalette {
         let dark = themeAppearance.isDark(field: appearance, fallbackIsDark: fallbackIsDark)
         // Held to the appearance the material behind is not in: dark keys on a light
@@ -265,6 +268,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
             dark: dark,
             overSystemBackdrop: overSystemBackdrop,
             isHeldAgainstBackdrop: isHeldAgainstBackdrop,
+            blendsWithDock: blendsWithDock,
             accessibility: accessibility,
             isGlassEra: isGlassEra
         )
@@ -275,6 +279,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
                 variant,
                 from: system,
                 hostIsDark: appearance.isDark(fallbackIsDark: fallbackIsDark),
+                blendsWithDock: blendsWithDock,
                 accessibility: accessibility
             )
         }
@@ -282,6 +287,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
             variant,
             from: system,
             hostIsDark: appearance.isDark(fallbackIsDark: fallbackIsDark),
+            blendsWithDock: blendsWithDock,
             accessibility: accessibility
         )
     }
@@ -291,6 +297,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         dark: Bool,
         overSystemBackdrop: Bool,
         isHeldAgainstBackdrop: Bool,
+        blendsWithDock: Bool,
         accessibility: YapKeyboardAccessibility,
         isGlassEra: Bool
     ) -> YapKeyboardSurfacePalette {
@@ -316,7 +323,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
         // The material is the other appearance's, so the keyboard brings its own.
         palette.tray = palette.theme.trayTreatment(
             hostIsDark: isHeldAgainstBackdrop ? !dark : dark,
-            solid: accessibility.reduceTransparency || accessibility.increaseContrast
+            solid: accessibility.reduceTransparency || accessibility.increaseContrast,
+            blendsWithDock: blendsWithDock
         )
         return palette
     }
@@ -327,6 +335,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         _ variant: YapKeyboardThemeVariant,
         from system: YapKeyboardSurfacePalette,
         hostIsDark: Bool,
+        blendsWithDock: Bool,
         accessibility: YapKeyboardAccessibility
     ) -> YapKeyboardSurfacePalette {
         let contrast = accessibility.increaseContrast
@@ -344,7 +353,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         // Let through, except for someone who has asked for less of that, or for more
         // contrast. The same fills in the sandbox, which has the glass's color behind it.
         let solid = accessibility.reduceTransparency || contrast
-        palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid)
+        palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)
         let pressed = solid ? UIColor(variant.alpha.pressedFill) : (dark ? glass.darkPressed : glass.lightPressed)
         let rest: UIColor
         if variant.hidesKeycaps {
@@ -387,6 +396,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         _ variant: YapKeyboardThemeVariant,
         from system: YapKeyboardSurfacePalette,
         hostIsDark: Bool,
+        blendsWithDock: Bool,
         accessibility: YapKeyboardAccessibility
     ) -> YapKeyboardSurfacePalette {
         let contrast = accessibility.increaseContrast
@@ -410,8 +420,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.theme = variant
         palette.isDark = variant.isDark
         palette.surfaceStyle = variant.surface
-        palette.sandboxBackdrop = UIColor(variant.seenBackdrop(hostIsDark: hostIsDark, solid: solid))
-        palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid)
+        palette.sandboxBackdrop = UIColor(variant.seenBackdrop(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock))
+        palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)
 
         palette.keyFill = UIColor(alpha.fill)
         palette.keyPressedFill = UIColor(alpha.pressedFill)

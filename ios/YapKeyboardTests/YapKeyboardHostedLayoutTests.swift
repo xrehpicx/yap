@@ -1725,6 +1725,30 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         }
     }
 
+    /// "Blend with Bottom Dock", switched while the keyboard is up: the tray's last row of
+    /// pixels goes from nothing to the theme's whole color, and back.
+    func testBlendWithBottomDockChangesTheTraysBottomEdgeWhileUp() throws {
+        save(theme: .nordicSlate, appearance: .automatic)
+        let host = makeHost()
+        host.layOut(width: 402)
+        let surface = try XCTUnwrap(host.surface)
+        let tray = try XCTUnwrap(surface.view.subviews.compactMap { $0 as? YapKeyboardTrayView }.first)
+        func bottomAlpha() throws -> CGFloat {
+            let gradient = try XCTUnwrap(tray.layer as? CAGradientLayer)
+            let last = try XCTUnwrap(gradient.colors?.last)
+            XCTAssertEqual(gradient.locations?.last?.doubleValue, 1)
+            return (last as! CGColor).alpha
+        }
+        XCTAssertEqual(try bottomAlpha(), 0, accuracy: 0.001)
+        var settings = surface.session.settings
+        settings.blendWithBottomDock = false
+        surface.session.settings = settings
+        XCTAssertEqual(try bottomAlpha(), 1, accuracy: 0.001)
+        settings.blendWithBottomDock = true
+        surface.session.settings = settings
+        XCTAssertEqual(try bottomAlpha(), 0, accuracy: 0.001)
+    }
+
     /// Increase Contrast gives both blank glass themes an outline round every key, in Light
     /// and in Dark, and Reduce Motion takes the fade away.
     func testTheBlankGlassThemesKeepToAccessibility() throws {
