@@ -164,9 +164,9 @@ struct YapTextingStyleState: Codable, Equatable, Sendable {
 
     /// Made anew with every reset, so a process still holding what was there before can tell.
     var lineage = UUID()
-    /// The `YapStyleResetStamp` it was saved under. A file from before the last reset is
-    /// never read, even one that was being written as the reset came.
-    var resetGeneration: UInt64 = 0
+    /// The `YapStyleResetStamp` it was saved under, `nil` for none. A file saved under any
+    /// other than the last is never read.
+    var resetID: UUID?
     /// How often each form of a pair is typed: "cuz" and "because" alike.
     private(set) var forms: [String: YapStyleWeight] = [:]
     /// Shorthand of the user's own, and what it stands for as it is shown.
@@ -501,7 +501,7 @@ struct YapTextingStyleState: Codable, Equatable, Sendable {
     // MARK: Disk
 
     private enum CodingKeys: String, CodingKey {
-        case lineage, resetGeneration = "reset", forms, learnedPairs = "pairs", keptWords = "kept", fingerprints = "style", openers
+        case lineage, resetID = "reset", forms, learnedPairs = "pairs", keptWords = "kept", fingerprints = "style", openers
         case reactions, voiceTerms = "voice", swipe, swipeTunes = "tunes", burst, days
     }
 
@@ -511,7 +511,8 @@ struct YapTextingStyleState: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         typealias Weights = [String: YapStyleWeight]
         lineage = (try? c.decode(UUID.self, forKey: .lineage)) ?? UUID()
-        resetGeneration = (try? c.decode(UInt64.self, forKey: .resetGeneration)) ?? 0
+        // One that cannot be read is not the same as none: it fits no stamp.
+        resetID = c.contains(.resetID) ? (try? c.decode(UUID.self, forKey: .resetID)) ?? UUID() : nil
         learnedPairs = (try? c.decode([String: String].self, forKey: .learnedPairs)) ?? [:]
         forms = (try? c.decode(Weights.self, forKey: .forms)) ?? [:]
         keptWords = (try? c.decode(Weights.self, forKey: .keptWords)) ?? [:]
