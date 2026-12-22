@@ -289,6 +289,11 @@ struct Config: Codable, Equatable {
     /// Clean noisy-room audio with LocalVQE before diarization and transcription (stored audio is
     /// never modified). Enabled by default; runs once the LocalVQE model is downloaded.
     var meetingDenoiseBeforeTranscribe = true
+    /// Leave music and song lyrics out of meeting and Ambient transcripts. On for everyone,
+    /// including configs written before this existed; the recording itself keeps the music.
+    var meetingMusicSuppression = true
+    /// Move a meeting to a better microphone by itself, during a pause.
+    var meetingAutoMicSwitch = true
     /// Speaker embedder for cross-slice speaker stitching: "auto" (CAM++ when downloaded, else
     /// WeSpeaker), "campplus", or "wespeaker". Saved Voice IDs always stay WeSpeaker.
     var meetingSpeakerEmbedder = "auto"
@@ -490,6 +495,9 @@ struct Config: Codable, Equatable {
         meetingEmotionHeatmap = decode(Bool.self, forKey: .meetingEmotionHeatmap, default: meetingEmotionHeatmap)
         meetingDenoiseBeforeTranscribe = decode(
             Bool.self, forKey: .meetingDenoiseBeforeTranscribe, default: meetingDenoiseBeforeTranscribe)
+        meetingMusicSuppression = decode(
+            Bool.self, forKey: .meetingMusicSuppression, default: meetingMusicSuppression)
+        meetingAutoMicSwitch = decode(Bool.self, forKey: .meetingAutoMicSwitch, default: meetingAutoMicSwitch)
         meetingSpeakerEmbedder = MeetingSpeakerEmbedderChoice(
             configValue: decode(String.self, forKey: .meetingSpeakerEmbedder, default: meetingSpeakerEmbedder)
         ).rawValue

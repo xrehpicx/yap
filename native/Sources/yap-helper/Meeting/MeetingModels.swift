@@ -77,6 +77,9 @@ struct MeetingWord: Codable, Equatable, Sendable {
     var channel: MeetingChannel
     var isOverlap: Bool
     var language: String?
+    /// Who else was talking over this word, when known. Only set on overlapped words; absent in
+    /// older transcripts. Read it through `attribution`.
+    var overlapWith: [String]?
 
     init(
         text: String,
@@ -86,7 +89,8 @@ struct MeetingWord: Codable, Equatable, Sendable {
         speakerId: String = "SPEAKER_00",
         channel: MeetingChannel = .mixed,
         isOverlap: Bool = false,
-        language: String? = nil
+        language: String? = nil,
+        overlapWith: [String]? = nil
     ) {
         self.text = text
         self.start = start
@@ -96,6 +100,7 @@ struct MeetingWord: Codable, Equatable, Sendable {
         self.channel = channel
         self.isOverlap = isOverlap
         self.language = language
+        self.overlapWith = overlapWith
     }
 }
 
@@ -557,6 +562,8 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     /// Prevents sessions with deleted audio or low-confidence/unclassifiable turns from staying
     /// stuck forever in Vibes' "N meetings haven't been read yet — Scan now" banner.
     var moodScanVersion: Int?
+    /// Moments when Yap moved to a better microphone on its own. nil when it never did.
+    var micSwitches: [MicSwitchMark]?
 
     static let currentAmbientClockVersion = 2
     static let currentMoodScanVersion = 1
@@ -601,7 +608,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
-        case speakerSuggestions, speakerMatchDecisions, moodScanVersion
+        case speakerSuggestions, speakerMatchDecisions, moodScanVersion, micSwitches
     }
 
     init(from decoder: Decoder) throws {
@@ -632,6 +639,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         let decisions = (try? c.decodeIfPresent([String: SpeakerMatchDecision].self, forKey: .speakerMatchDecisions)) ?? nil
         speakerMatchDecisions = decisions?.isEmpty == false ? decisions : nil
         moodScanVersion = try? c.decodeIfPresent(Int.self, forKey: .moodScanVersion)
+        micSwitches = (try? c.decodeIfPresent([MicSwitchMark].self, forKey: .micSwitches)) ?? nil
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still
@@ -695,7 +703,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         guard hasAtMostOneSpeaker else { return }
         for i in segments.indices {
             segments[i].isOverlap = false
-            for w in segments[i].words.indices { segments[i].words[w].isOverlap = false }
+            for w in segments[i].words.indices { segments[i].words[w].clearOverlap() }
         }
         metrics.overlapWordRatio = 0
     }
@@ -1085,6 +1093,7 @@ enum MeetingManifestEvent: Codable, Equatable, Sendable {
     case pauseEvent(MeetingPauseEvent)
     case systemSleep(wallTime: String, sessionSeconds: Double)
     case systemWake(wallTime: String, sessionSeconds: Double, sleepDurationSeconds: Double)
+    case micSwitched(MicSwitchMark)
 }
 
 // MARK: - Formatting & Memory Helpers
@@ -1946,6 +1955,11 @@ enum MeetingStore {
             }
             for i in doc.segments.indices where doc.segments[i].speakerId == targetId {
                 doc.segments[i].speakerLabel = clean
+            }
+            for i in doc.segments.indices {
+                for w in doc.segments[i].words.indices {
+                    doc.segments[i].words[w].relabelOverlap { $0 == speakerId ? targetId : $0 }
+                }
             }
         } else {
             doc.speakerRenames[speakerId] = clean

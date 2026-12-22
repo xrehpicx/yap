@@ -2926,6 +2926,9 @@ struct HomeNotetakerView: View {
                                         case .pause(let ev):
                                             pauseAuditRow(ev)
                                                 .id(block.id)
+                                        case .micSwitch(let mark):
+                                            micSwitchRow(mark)
+                                                .id(block.id)
                                         }
                                     }
                                 }
@@ -4652,12 +4655,14 @@ struct HomeNotetakerView: View {
         case single(MeetingSegment)
         case overlap(id: String, segments: [MeetingSegment])
         case pause(MeetingPauseEvent)
+        case micSwitch(MicSwitchMark)
 
         var id: String {
             switch self {
             case .single(let seg): return seg.id
             case .overlap(let id, _): return id
             case .pause(let ev): return "pause-\(ev.id)"
+            case .micSwitch(let mark): return mark.id
             }
         }
 
@@ -4666,6 +4671,7 @@ struct HomeNotetakerView: View {
             case .single(let seg): return seg.start
             case .overlap(_, let segs): return segs.first?.start ?? 0
             case .pause(let ev): return ev.pausedAtSessionSeconds
+            case .micSwitch(let mark): return mark.atSessionSeconds
             }
         }
     }
@@ -4675,7 +4681,8 @@ struct HomeNotetakerView: View {
     /// and interleaves any pause/resume audit markers chronologically.
     nonisolated private static func groupTranscriptBlocks(
         _ segments: [MeetingSegment],
-        pauseEvents: [MeetingPauseEvent] = []
+        pauseEvents: [MeetingPauseEvent] = [],
+        micSwitches: [MicSwitchMark] = []
     ) -> [TranscriptDisplayBlock] {
         var blocks: [TranscriptDisplayBlock] = []
         var i = 0
@@ -4703,18 +4710,37 @@ struct HomeNotetakerView: View {
             }
             i = j
         }
-        guard !pauseEvents.isEmpty else { return blocks }
+        guard !pauseEvents.isEmpty || !micSwitches.isEmpty else { return blocks }
         var combined: [(time: Double, order: Int, block: TranscriptDisplayBlock)] = blocks.enumerated().map {
             ($1.sortTime, $0 * 2, $1)
         }
         for (idx, ev) in pauseEvents.enumerated() {
             combined.append((ev.pausedAtSessionSeconds, idx * 2 + 1, .pause(ev)))
         }
+        for (idx, mark) in micSwitches.enumerated() {
+            combined.append((mark.atSessionSeconds, idx * 2 + 1, .micSwitch(mark)))
+        }
         combined.sort {
             if abs($0.time - $1.time) > 1e-4 { return $0.time < $1.time }
             return $0.order < $1.order
         }
         return combined.map(\.block)
+    }
+
+    /// One small line, no button and nothing to dismiss.
+    private func micSwitchRow(_ mark: MicSwitchMark) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "mic")
+                .font(.system(size: 8.5, weight: .medium))
+            Text("\(MeetingFormatting.clock(mark.atSessionSeconds)) · \(mark.microphone)")
+                .font(.system(size: 9.5).monospacedDigit())
+                .lineLimit(1)
+        }
+        .foregroundStyle(.tertiary)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Switched to \(mark.microphone) at \(MeetingFormatting.clock(mark.atSessionSeconds))")
+        .help("Yap moved to this microphone in a pause because it hears you better")
     }
 
     private func pauseAuditRow(_ ev: MeetingPauseEvent) -> some View {
@@ -4802,7 +4828,9 @@ struct HomeNotetakerView: View {
             return true
         }
         let visiblePauseEvents = (query.isEmpty && speakerFilter == nil) ? doc.pauseEvents : []
-        let displayBlocks = Self.groupTranscriptBlocks(filteredSegments, pauseEvents: visiblePauseEvents)
+        let visibleMicSwitches = (query.isEmpty && speakerFilter == nil) ? doc.micSwitches ?? [] : []
+        let displayBlocks = Self.groupTranscriptBlocks(
+            filteredSegments, pauseEvents: visiblePauseEvents, micSwitches: visibleMicSwitches)
         var blockIdForSegment: [String: String] = [:]
         blockIdForSegment.reserveCapacity(filteredSegments.count)
         for block in displayBlocks {
@@ -4810,7 +4838,7 @@ struct HomeNotetakerView: View {
             case .single(let seg): blockIdForSegment[seg.id] = block.id
             case .overlap(let id, let group):
                 for seg in group { blockIdForSegment[seg.id] = id }
-            case .pause:
+            case .pause, .micSwitch:
                 break
             }
         }

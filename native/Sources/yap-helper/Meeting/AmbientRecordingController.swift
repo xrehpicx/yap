@@ -223,7 +223,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastHALCallbackCount: UInt64 = 0
     private var halStallTicks: Int = 0
 
-    private let gateMic = TwoStageSpeechGate()
+    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.load(.ambient))
     private let gateSys = TwoStageSpeechGate()
     private var sileroManager: VadManager?
     private var sileroLoading = false
@@ -1912,6 +1912,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         onAssistantReset?()
+        if let voice = gateMic.voice { PersonalVoiceFloorStore.save(voice, .ambient) }
         drainTimer?.cancel()
         drainTimer = nil
         housekeepingTimer?.cancel()
@@ -2076,8 +2077,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 sysChunk = nil
             }
 
-            levelMeter.note(micChunk)
             let dMic = gateMic.analyzeDSP(micChunk)
+            levelMeter.note(micChunk, voice: gateMic.voice, noiseRMS: gateMic.noiseRMS)
             let dSys = sysChunk.map { gateSys.analyzeDSP($0) }
             processChunkLocked(
                 micChunk: micChunk, sysChunk: sysChunk,
@@ -4105,8 +4106,15 @@ final class AmbientLevelMeter: @unchecked Sendable {
         return rms.isFinite ? min(1, max(0, rms * 8)) : 0
     }
 
-    func note(_ chunk: [Float], at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        let next = Self.level(of: chunk)
+    /// With `voice`, this person's ordinary speech reads near the middle however quiet it is.
+    func note(
+        _ chunk: [Float], voice: PersonalVoiceFloorTracker? = nil, noiseRMS: Float = 0,
+        at now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        var next = Self.level(of: chunk)
+        if let voice, next < 1 {
+            next = voice.meterLevel(rms: next / PersonalVoiceFloorTracker.meterScale, noiseRMS: noiseRMS)
+        }
         lock.lock()
         // Rises at once, falls gently, so a meter does not flicker between syllables.
         level = max(next, level * 0.7)

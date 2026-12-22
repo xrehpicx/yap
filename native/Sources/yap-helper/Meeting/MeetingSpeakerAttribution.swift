@@ -177,7 +177,7 @@ enum MeetingSpeakerAttribution {
 
         let N = words.count
         var emissions = [[Double]](repeating: [Double](repeating: 0, count: S), count: N)
-        var overlapFlags = [Bool](repeating: false, count: N)
+        var activeSpeakers = [[Int]](repeating: [], count: N)
         var backchannelFlags = [Bool](repeating: false, count: N)
 
         for i in 0..<N {
@@ -188,8 +188,7 @@ enum MeetingSpeakerAttribution {
             let peakP = matrix.peakProbabilities(start: wStart, end: wEnd)
 
             // Detect simultaneous active speakers for overlap reporting.
-            let activeCount = meanP.filter { $0 >= config.overlapThreshold }.count
-            overlapFlags[i] = activeCount >= 2
+            activeSpeakers[i] = meanP.indices.filter { meanP[$0] >= config.overlapThreshold }
 
             let isBC = isBackchannel(w, config: config)
             backchannelFlags[i] = isBC
@@ -280,7 +279,10 @@ enum MeetingSpeakerAttribution {
         var result = words
         for i in 0..<N {
             result[i].speakerId = matrix.speakerIDs[assigned[i]]
-            result[i].isOverlap = overlapFlags[i]
+            result[i].clearOverlap()
+            if activeSpeakers[i].count >= 2 {
+                result[i].markOverlap(with: activeSpeakers[i].map { matrix.speakerIDs[$0] })
+            }
         }
         return result
     }
@@ -336,8 +338,8 @@ enum MeetingSpeakerAttribution {
                 let wj = fused[j]
                 if wj.start >= wi.end { break }
                 if wi.speakerId != wj.speakerId {
-                    fused[i].isOverlap = true
-                    fused[j].isOverlap = true
+                    fused[i].markOverlap(with: [fused[j].speakerId])
+                    fused[j].markOverlap(with: [fused[i].speakerId])
                 }
             }
         }
@@ -465,7 +467,7 @@ enum MeetingSpeakerAttribution {
         for t in ordered.indices {
             for (i, w) in ordered[t].words.enumerated() where keep[t][i] {
                 var copy = w
-                copy.isOverlap = false
+                copy.clearOverlap()
                 fused.append(copy)
             }
         }
@@ -478,8 +480,8 @@ enum MeetingSpeakerAttribution {
             var j = i + 1
             while j < fused.count, fused[j].start < fused[i].end {
                 if fused[i].speakerId != fused[j].speakerId {
-                    fused[i].isOverlap = true
-                    fused[j].isOverlap = true
+                    fused[i].markOverlap(with: [fused[j].speakerId])
+                    fused[j].markOverlap(with: [fused[i].speakerId])
                 }
                 j += 1
             }

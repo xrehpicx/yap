@@ -299,6 +299,50 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         return (events, Array(top.prefix(8)))
     }
 
+    private static let speechRawLabels: Set<String> = [
+        "Speech", "Male speech", "Male speech, man speaking", "Female speech",
+        "Female speech, woman speaking", "Child speech", "Child speech, kid speaking", "Conversation",
+        "Narration", "Narration, monologue", "Speech synthesizer",
+    ]
+    private static let musicRawLabels: Set<String> = [
+        "Music", "Singing", "Song", "Choir", "Chant", "Vocal music", "A capella", "Male singing",
+        "Female singing", "Child singing", "Synthetic singing", "Rapping", "Humming",
+    ]
+
+    /// Judges every half-overlapped 2.55 s window as "music with nobody talking" or not. Nil when
+    /// the model is not installed. Windows too short, too quiet or unreadable count as not music.
+    func musicVerdicts(samples16k: [Float]) -> [MusicSuppressor.Verdict]? {
+        guard isAvailable, ensureLoaded(), let model, !labels.isEmpty else { return nil }
+        let speechIdx = labels.indices.filter { Self.speechRawLabels.contains(labels[$0]) }
+        let musicIdx = labels.indices.filter { Self.musicRawLabels.contains(labels[$0]) }
+        guard !speechIdx.isEmpty, !musicIdx.isEmpty else { return nil }
+        var out: [MusicSuppressor.Verdict] = []
+        var offset = 0
+        while offset < samples16k.count {
+            let end = min(samples16k.count, offset + Self.windowSamples)
+            var isMusic = false
+            var rms: Float = 0
+            samples16k.withUnsafeBufferPointer {
+                vDSP_rmsqv($0.baseAddress! + offset, 1, &rms, vDSP_Length(end - offset))
+            }
+            // Quiet windows are turned up to -30 dB first. The model hears less speech in quiet audio,
+            // and someone across the room would otherwise be taken for part of the music.
+            let gain = min(40, max(1, 0.0316 / max(rms, 1e-6)))
+            if end - offset >= Self.sampleRate, rms.isFinite, rms >= 0.0008,
+               let probs = predictWindow(
+                samples16k[offset..<end].map { $0 * gain }, offset: 0, count: end - offset, model: model)
+            {
+                let speech = speechIdx.reduce(Float(0)) { $1 < probs.count ? max($0, probs[$1]) : $0 }
+                let music = musicIdx.reduce(Float(0)) { $1 < probs.count ? max($0, probs[$1]) : $0 }
+                isMusic = MusicSuppressor.isMusicOnly(speech: speech, music: music)
+            }
+            out.append(.init(start: offset, end: end, isMusicOnly: isMusic))
+            if end == samples16k.count { break }
+            offset += Self.hopSamples
+        }
+        return out
+    }
+
     /// Detects non-voice acoustic events across 16 kHz mono audio and merges adjacent hits into
     /// clean timestamped `MeetingSoundEvent` spans.
     func detect(

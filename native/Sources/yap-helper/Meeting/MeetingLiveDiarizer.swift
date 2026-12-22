@@ -1178,6 +1178,8 @@ final class LiveMeetingPreviewEngine {
         var asrComputeUnits: MLComputeUnits = .cpuAndGPU
         var enableDiarization: Bool = true
         var enableVoiceID: Bool = true
+        /// Keep song lyrics out of live captions.
+        var suppressMusic: Bool = false
         var voiceprintsRoot: URL = MeetingStore.rootDirectory
     }
 
@@ -1196,6 +1198,8 @@ final class LiveMeetingPreviewEngine {
     private var embedManager: OfflineDiarizerManager?
     private var identityTracker: LiveSpeakerIdentityTracker
     private let stabilizer = LiveSegmentStabilizer()
+    private let micMusicGate = LiveMusicGate()
+    private let systemMusicGate = LiveMusicGate()
 
     // Per-channel rolling 16 kHz audio ring (kept bounded to last 20 s = 1.28 MB/ch).
     private var diarizedAudioRing: [Float] = []
@@ -1304,6 +1308,8 @@ final class LiveMeetingPreviewEngine {
 
     func reset() {
         diarizerStream?.reset()
+        micMusicGate.reset()
+        systemMusicGate.reset()
         let profiles = config.enableVoiceID
             ? SpeakerVoiceprintStore.load(root: config.voiceprintsRoot)
             : []
@@ -1339,6 +1345,9 @@ final class LiveMeetingPreviewEngine {
         systemAudioForBleed: [Float]? = nil
     ) async -> ProcessReply {
         guard !samples16k.isEmpty else { return ProcessReply(diarizerActive: diarizerStream != nil) }
+        let samples16k = config.suppressMusic
+            ? (channel == .mic ? micMusicGate : systemMusicGate).process(samples16k)
+            : samples16k
         var reply = ProcessReply(diarizerActive: diarizerStream != nil)
         let nowSec = chunkStartSeconds + Double(samples16k.count) / 16_000.0
 
@@ -1579,6 +1588,8 @@ final class LiveMeetingPreviewEngine {
             var out = orig
             out.speakerId = identityTracker.canonicalClusterId(for: attr.speakerId)
             out.isOverlap = attr.isOverlap
+            out.overlapWith = attr.overlapWith
+            out.relabelOverlap { identityTracker.canonicalClusterId(for: $0) }
             return out
         }
     }

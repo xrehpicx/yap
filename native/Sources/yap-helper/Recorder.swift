@@ -88,6 +88,18 @@ final class Recorder {
     /// (which set the relative threshold) stay comparable.
     private var vadSumSq: Float = 0
     private var vadCount = 0
+    /// What the click gate has made of the open window so far.
+    private var vadHeardClick = false
+    private var vadHeardSound = false
+    private var clickGate = KeystrokeTransientGate()
+    /// A loud window that could still be a key click. Counted as speech, at the time it was heard,
+    /// once the gate says it was not (within 35 ms).
+    private var undecidedLoud: (
+        endSample: Int, endSeconds: Double, uptime: TimeInterval, rms: Float, click: Bool, sound: Bool)?
+    /// Samples given to the click gate in this take.
+    private var clickGateSamples = 0
+    /// How loudly this person talks, carried from take to take.
+    private var voice = PersonalVoiceFloorTracker()
     /// Optional real-time chunk callback invoked on the audio tap thread `(monoSamples, sampleRate)`.
     private var chunkHandler: (([Float], Double) -> Void)?
 
@@ -112,6 +124,7 @@ final class Recorder {
     /// alone: it restores no device buffer size and watches no input device.
     init(attachToAudioSystem: Bool = true) {
         guard attachToAudioSystem else { return }
+        voice = PersonalVoiceFloorStore.load(.dictation)
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
         // A prepared engine is bound to the input device it was built for.
         var address = AudioObjectPropertyAddress(
@@ -284,7 +297,9 @@ final class Recorder {
         samples.removeAll(keepingCapacity: false)
         currentLevel = 0
         waveformBuffer.reset()
+        let learned = voice
         lock.unlock()
+        PersonalVoiceFloorStore.save(learned, .dictation)
         return all
     }
 
@@ -323,6 +338,11 @@ final class Recorder {
         lastBufferUptime = 0
         vadSumSq = 0
         vadCount = 0
+        vadHeardClick = false
+        vadHeardSound = false
+        undecidedLoud = nil
+        clickGateSamples = 0
+        clickGate.reset()
         recordingEndHostTime = nil
         lock.unlock()
     }
@@ -511,6 +531,15 @@ final class Recorder {
         ingestMono(mono, sampleRate: buffer.format.sampleRate)
     }
 
+    private func noteSpeechLocked(endSeconds: Double, uptime: TimeInterval, rms: Float) {
+        // A click never gets here, so it cannot raise the bar for the words after it.
+        peakRMS = max(peakRMS, rms)
+        if observedFrames > 5 { voice.observe(speechRMS: rms, seconds: 0.02) }
+        heardSpeech = true
+        lastSpeechUptime = max(lastSpeechUptime, uptime)
+        loudEndSeconds = max(loudEndSeconds, endSeconds)
+    }
+
     /// Internal, not private, so tests can feed a take without a microphone.
     func ingestMono(_ mono: [Float], sampleRate rate: Double) {
         guard !mono.isEmpty else { return }
@@ -523,14 +552,30 @@ final class Recorder {
         samples.append(contentsOf: mono)
         ingestedSeconds += Double(mono.count) / max(1, rate)
         lastBufferUptime = ProcessInfo.processInfo.systemUptime
-        // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
-        currentLevel = min(1, rms * 8)
+        // This person's ordinary speech reads near the middle of the meter, however quiet it is.
+        currentLevel = voice.meterLevel(rms: rms, noiseRMS: noiseFloorRMS)
         let activeNoiseFloor = noiseFloorRMS
         mono.withUnsafeBufferPointer { ptr in
             waveformBuffer.ingest(samples: ptr, sampleRate: rate, noiseFloor: activeNoiseFloor)
         }
         vadSumSq += rms * rms * Float(mono.count)
         vadCount += mono.count
+        clickGateSamples += mono.count
+        mono.withUnsafeBufferPointer { ptr in
+            clickGate.push(ptr.baseAddress!, count: ptr.count, sampleRate: rate) { heard in
+                if heard.kind == .click { vadHeardClick = true }
+                if heard.kind == .sound { vadHeardSound = true }
+                guard var loud = undecidedLoud else { return }
+                if heard.kind == .click { loud.click = true }
+                if heard.kind == .sound { loud.sound = true }
+                // Settled only once the gate has ruled on every sample of that window.
+                let settled = heard.start + heard.count >= loud.endSample
+                undecidedLoud = settled ? nil : loud
+                if settled, loud.sound || !loud.click {
+                    noteSpeechLocked(endSeconds: loud.endSeconds, uptime: loud.uptime, rms: loud.rms)
+                }
+            }
+        }
         // Check even the open partial window against the noise-floor acceptance threshold so
         // soft post-pause speech or trailing consonants advance `loudEndSeconds` immediately.
         let acceptFloor = Self.acceptanceThreshold(noiseFloor: noiseFloorRMS)
@@ -539,20 +584,34 @@ final class Recorder {
         }
         if vadCount >= Int(rate * 0.02) {
             let windowRMS = (vadSumSq / Float(vadCount)).squareRoot()
+            let hadSound = vadHeardSound
+            let isClick = vadHeardClick && !hadSound
+            // Most of what made this window loud arrived too late in it for a verdict.
+            let isUndecided = clickGate.undecidedSumSquares > vadSumSq * 0.5
             vadSumSq = 0
             vadCount = 0
+            vadHeardClick = false
+            vadHeardSound = false
             observedFrames += 1
             if observedFrames <= 5 {
                 noiseFloorRMS = min(noiseFloorRMS, windowRMS)
             } else if windowRMS < noiseFloorRMS * 2.0 {
                 noiseFloorRMS = noiseFloorRMS * 0.9 + windowRMS * 0.1
             }
-            if windowRMS > peakRMS { peakRMS = windowRMS }
-            let threshold = Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS)
+            // One loud word must not hide the quiet ones after it. Never under the standard minimum,
+            // or room noise could hold a hands-free take open.
+            let threshold = max(0.004, voice.onsetThreshold(
+                standard: Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS),
+                noiseRMS: noiseFloorRMS))
             if windowRMS >= threshold {
-                heardSpeech = true
-                lastSpeechUptime = ProcessInfo.processInfo.systemUptime
-                loudEndSeconds = ingestedSeconds
+                if isUndecided {
+                    undecidedLoud = (
+                        clickGateSamples, ingestedSeconds, ProcessInfo.processInfo.systemUptime, windowRMS,
+                        isClick || undecidedLoud?.click == true, hadSound || undecidedLoud?.sound == true)
+                } else if !isClick {
+                    noteSpeechLocked(
+                        endSeconds: ingestedSeconds, uptime: ProcessInfo.processInfo.systemUptime, rms: windowRMS)
+                }
             } else if windowRMS >= Self.acceptanceThreshold(noiseFloor: noiseFloorRMS) {
                 loudEndSeconds = ingestedSeconds
             }

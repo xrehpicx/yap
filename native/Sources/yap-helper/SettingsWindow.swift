@@ -6334,6 +6334,16 @@ private struct SettingsView: View {
                 enhancementModelRow(.localVqe, title: "Noise cleanup model")
             }
 
+            Toggle(isOn: binding(\.meetingMusicSuppression)) {
+                Text("Leave music out of transcripts")
+                Text("Skips stretches where only music or singing is playing, in meetings and Ambient. Your recording keeps the music.")
+            }
+
+            Toggle(isOn: binding(\.meetingAutoMicSwitch)) {
+                Text("Move to a better microphone automatically")
+                Text("If yours sounds poor during a meeting, Yap switches in a pause and marks the spot in the transcript. A microphone you pick yourself stays.")
+            }
+
             Picker(selection: Binding(
                 get: { MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) },
                 set: { choice in

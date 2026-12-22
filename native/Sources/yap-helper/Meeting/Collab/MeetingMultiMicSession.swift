@@ -166,7 +166,7 @@ struct MeetingCollabSessionLayout {
                 peerChunks[pid, default: [:]][rec.channel, default: []].append(rec)
             case .pauseEvent(let ev):
                 rawPauseEvents.append(ev)
-            case .gap, .hostHandoff, .systemSleep, .systemWake:
+            case .gap, .hostHandoff, .systemSleep, .systemWake, .micSwitched:
                 break
             }
         }

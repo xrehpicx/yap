@@ -217,6 +217,7 @@ extension MeetingStore {
             var mergedSegments: [MeetingSegment] = []
             var mergedSoundEvents: [MeetingSoundEvent] = []
             var mergedPauseEvents: [MeetingPauseEvent] = []
+            var mergedMicSwitches: [MicSwitchMark] = []
             var mergedMoments: [MeetingMoment] = []
             var noteSections: [(title: String, body: String)] = []
 
@@ -354,6 +355,11 @@ extension MeetingStore {
                         copy.start = max(0, w.start + offset)
                         copy.end = max(copy.start, w.end + offset)
                         copy.speakerId = target.id
+                        // Someone heard only underneath another voice has no entry to map to.
+                        copy.overlapWith = Set((w.overlapWith ?? []).compactMap { id in
+                            speakerMap[id].map { unified[$0].id }
+                        }).subtracting([target.id]).sorted()
+                        if copy.overlapWith?.isEmpty == true { copy.overlapWith = nil }
                         return copy
                     }
                     mergedSegments.append(MeetingSegment(
@@ -394,6 +400,11 @@ extension MeetingStore {
                         resumedAtSessionSeconds: ev.resumedAtSessionSeconds.map { max(0, $0 + offset) },
                         resumedAt: ev.resumedAt
                     ))
+                }
+
+                for mark in part.doc.micSwitches ?? [] {
+                    mergedMicSwitches.append(MicSwitchMark(
+                        atSessionSeconds: max(0, mark.atSessionSeconds + offset), microphone: mark.microphone))
                 }
 
                 for m in part.moments {
@@ -486,7 +497,7 @@ extension MeetingStore {
             let firstCreatedAt = parts.first?.doc.createdAt ?? created.createdAt
             let lastEndedAt = parts.last?.doc.endedAt ?? parts.last?.doc.createdAt ?? created.createdAt
 
-            let mergedDoc = MeetingTranscriptDocument(
+            var mergedDoc = MeetingTranscriptDocument(
                 id: created.id,
                 title: resolvedTitle,
                 createdAt: firstCreatedAt,
@@ -502,6 +513,7 @@ extension MeetingStore {
                 speakerRenames: mergedRenames,
                 collab: nil
             )
+            if !mergedMicSwitches.isEmpty { mergedDoc.micSwitches = mergedMicSwitches }
 
             let combinedNotes: String
             if noteSections.count <= 1 {
