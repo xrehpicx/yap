@@ -776,6 +776,61 @@ final class YapTextingStyleProfileTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
     }
 
+    func testALinkInPlaceOfTheFolderStopsEverything() throws {
+        func contents(of folder: URL) throws -> [String: Data] {
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            return try Dictionary(uniqueKeysWithValues: names.map {
+                ($0, try Data(contentsOf: folder.appendingPathComponent($0)))
+            })
+        }
+        enum Decoy: CaseIterable { case missing, empty, withProfile }
+        for decoy in Decoy.allCases {
+            let root = try makeFileURL().deletingLastPathComponent()
+            let target = root.appendingPathComponent("decoy", isDirectory: true)
+            if decoy != .missing {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            }
+            if decoy == .withProfile {
+                // All there is to find: a stamp, a lock and a profile that fits them.
+                let other = YapTextingStyleProfile(
+                    fileURL: target.appendingPathComponent(YapTextingStyleProfile.fileName), gate: .open, now: start
+                )
+                XCTAssertTrue(other.resetAll())
+                type("cuz", times: 3, into: other)
+                XCTAssertTrue(other.save(now: start))
+            }
+            let before = decoy == .missing ? nil : try contents(of: target)
+            XCTAssertEqual(before?.count, [.missing: nil, .empty: 0, .withProfile: 3][decoy] ?? nil)
+            let folder = root.appendingPathComponent("folder", isDirectory: true)
+            try FileManager.default.createSymbolicLink(
+                atPath: folder.path, withDestinationPath: target.path
+            )
+
+            let url = folder.appendingPathComponent(YapTextingStyleProfile.fileName)
+            let profile = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+            XCTAssertNil(profile.preferredForm(for: "because", now: start), "\(decoy)")
+            type("hv", times: 3, into: profile)
+            XCTAssertFalse(profile.syncWithDisk(now: start), "\(decoy)")
+            XCTAssertFalse(profile.save(now: start), "\(decoy)")
+            XCTAssertTrue(profile.hasUnsavedChanges)
+            XCTAssertFalse(profile.resetAll(), "\(decoy)")
+            // Nor by the reset that is still owed.
+            type("plz", times: 3, into: profile)
+            XCTAssertFalse(profile.save(now: start), "\(decoy)")
+
+            XCTAssertEqual(decoy == .missing ? nil : try contents(of: target), before, "\(decoy)")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: target.path), decoy != .missing)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: folder.path), target.path)
+
+            // With the link gone the folder is made, and it all works again.
+            try FileManager.default.removeItem(at: folder)
+            XCTAssertTrue(profile.resetAll())
+            type("cuz", times: 3, into: profile)
+            XCTAssertTrue(profile.save(now: start))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
     func testAMalformedStampStopsEverythingUntilAReset() throws {
         let id = UUID().uuidString
         let malformed = ["", "0", "1", "one", id.lowercased(), id + "\n", " " + id, String(id.dropLast()), id + id]

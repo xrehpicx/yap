@@ -6,6 +6,9 @@ import Foundation
 ///
 /// The file is never deleted: a process waiting on the old one and a process that opened a new
 /// one would both have the lock.
+///
+/// Everything done with the files goes through here, so this is also where their folder is
+/// checked: with a link in its place there is no lock, and nothing is read or written.
 struct YapStyleFileLock {
     let url: URL
 
@@ -29,13 +32,14 @@ struct YapStyleFileLock {
 
     /// Read-only is enough to lock it. A link in its place is not followed.
     private func descriptor() -> Int32? {
+        guard let folder = folderDescriptor() else { return nil }
+        defer { close(folder) }
+        // Looked for in the folder that was checked, whatever has its name by now.
+        let name = url.lastPathComponent
         let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-        var file = open(url.path, flags)
+        var file = openat(folder, name, flags)
         if file < 0, errno == ENOENT {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
-            )
-            file = open(url.path, flags | O_CREAT, 0o600)
+            file = openat(folder, name, flags | O_CREAT, 0o600)
             if file >= 0 {
                 // As the profile, so that it can be opened whenever the profile can.
                 try? FileManager.default.setAttributes(
@@ -44,5 +48,21 @@ struct YapStyleFileLock {
             }
         }
         return file < 0 ? nil : file
+    }
+
+    /// The folder that the lock, the stamp and the profile are in, made if there is none.
+    /// `nil` when a link is in its place, even one to a folder: `O_NOFOLLOW` on a file looks
+    /// only at the last part of its path, so all three would end up where the link leads.
+    /// Links further up are fine, as `/var` is one.
+    private func folderDescriptor() -> Int32? {
+        let url = url.deletingLastPathComponent()
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var folder = open(url.path, flags)
+        // Only where the name is free: a link to a folder that is gone is not ENOENT.
+        if folder < 0, errno == ENOENT {
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            folder = open(url.path, flags)
+        }
+        return folder < 0 ? nil : folder
     }
 }
