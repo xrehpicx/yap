@@ -1873,6 +1873,67 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertNil(failure)
     }
 
+    // MARK: - The second read of an Ambient clip the Mac found nothing in
+
+    private let traffic = YapSoundReading(
+        sounds: [YapDetectedSound(tag: .traffic, confidence: 0.7)], mayHoldSpeech: false)
+
+    func testTrafficTheMacFoundNoWordsInIsNotReadAgain() async {
+        let mac = Mac0185(pieces: [:])
+        let (outcome, _, _) = await streamUtterance(to: mac, mode: .ambient, sessionId: "road")
+        XCTAssertEqual(outcome.hearing, .nothing)
+        XCTAssertFalse(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic))
+        // Rain on the same road is still a road with nobody on it.
+        let wet = YapSoundReading(sounds: traffic.sounds + [YapDetectedSound(tag: .weather, confidence: 0.5)], mayHoldSpeech: false)
+        XCTAssertFalse(outcome.hearing.needsLocalRead(isMeeting: false, sounds: wet))
+        // A meeting is always checked: words are why it is recorded.
+        XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: true, sounds: traffic))
+    }
+
+    func testAnEmptyAnswerIsStillCheckedHereWithoutTrafficOrWithAVoiceInIt() {
+        let nothing = YapMacHearing.nothing
+        // No tags at all, whether the tagger ruled speech out or is not in this build.
+        XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: YapSoundReading(sounds: [], mayHoldSpeech: false)))
+        XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: YapSoundReading()))
+        for tag in YapSoundTag.allCases where tag != .traffic {
+            let other = YapSoundReading(sounds: [YapDetectedSound(tag: tag, confidence: 0.9)], mayHoldSpeech: false)
+            XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: other), tag.rawValue)
+        }
+        // Traffic, and somebody may be talking over it.
+        let talking = YapSoundReading(sounds: traffic.sounds, mayHoldSpeech: true)
+        XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: talking))
+        // Traffic, and a sound only a person makes.
+        for tag in [YapSoundTag.laughter, .cough, .crying, .crowd] {
+            let person = YapSoundReading(sounds: traffic.sounds + [YapDetectedSound(tag: tag, confidence: 0.4)], mayHoldSpeech: false)
+            XCTAssertTrue(nothing.needsLocalRead(isMeeting: false, sounds: person), tag.rawValue)
+        }
+    }
+
+    func testAMacThatDidNotReadTheClipAlwaysLeavesItToThisIPhoneTrafficOrNot() async {
+        for step in [Mac0185.Step.chunk(0), .chunk(1), .finish] {
+            let mac = Mac0185(pieces: [:], busyAt: step)
+            let (outcome, _, _) = await streamUtterance(to: mac, mode: .ambient, sessionId: "busy-road")
+            XCTAssertEqual(outcome.hearing, .unread, "\(step)")
+            XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic), "\(step)")
+        }
+        for failure in [YapComputeFailure.busy, .timeout, .badResponse] {
+            let outcome = YapThinClientStream.Outcome.fallBack(samples: [], failure: failure)
+            XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic), "\(failure)")
+        }
+        XCTAssertEqual(YapThinClientStream.Outcome.cancelled.hearing, .unread)
+        // Words are words, whatever drove past.
+        XCTAssertFalse(YapMacHearing.words("hello").needsLocalRead(isMeeting: false, sounds: traffic))
+    }
+
+    func testTheTaggerRulesSpeechOutOnlyWhenEverySpeechClassIsUnlikely() {
+        let labels = ["Speech", "Male speech", "Whispering", "Car", "Silence"]
+        XCTAssertFalse(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.02, 0.01, 0.8, 0.1], labels: labels))
+        XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.25, 0.02, 0.01, 0.8, 0.1], labels: labels))
+        XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.3, 0.01, 0.8, 0.1], labels: labels))
+        XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.02, 0.4, 0.8, 0.1], labels: labels))
+        XCTAssertFalse(YapSoundEventRules.mayHoldSpeech(probs: [], labels: labels))
+    }
+
     func testABusyMac0185StillCancelsAndFallsBackWhateverItHadAlreadySaid() async {
         // The Mac's owner starts dictating there after the first piece was answered.
         for mode in [YapComputeStreamMode.ambient, .meeting] {
@@ -2147,23 +2208,27 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
         // Ambient and meetings: each finished utterance is offered to the Mac first, and
         // the same utterance is read here when the Mac does not answer with text.
-        let transcribe = block(in: speech, from: "private func transcribe(_ utterance: YapUtterance, preferred: YapSpeechEngine, isMeeting: Bool) async -> String? {")
+        let transcribe = block(in: speech, from: "private func transcribe(\n        _ utterance: YapUtterance,")
         let macFirst = try XCTUnwrap(transcribe.range(of: "await transcribeOnPairedMac(utterance, isMeeting: isMeeting)"))
         let local = try XCTUnwrap(transcribe.range(of: "await transcribeWithParakeet(utterance.samples"))
         XCTAssertLessThan(macFirst.lowerBound, local.lowerBound)
         XCTAssertTrue(transcribe.contains("return await YapUtteranceRecognizer.transcribe(utterance)"))
-        let onMac = block(in: speech, from: "private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> String? {")
+        let onMac = block(in: speech, from: "private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> YapMacHearing {")
         XCTAssertTrue(onMac.contains("compute.openStream(isMeeting ? .meeting : .ambient)"))
         XCTAssertTrue(onMac.contains("return await stream.finish(applyPolish: false)"))
         XCTAssertTrue(onMac.contains("compute.streamEnded(handle.macID, failure)"))
-        XCTAssertTrue(onMac.contains("return nil"))
-        // What the Mac heard is what its pieces said (`heardByMac`), not `finish`'s
-        // `rawText`, which macOS 0.1.85 leaves empty for Ambient and meetings. With no word
-        // from the Mac at all the answer is `nil`, and the same utterance is read here.
-        XCTAssertTrue(onMac.contains("let heard = outcome?.heardByMac"))
+        XCTAssertTrue(onMac.contains("return .unread"))
+        // What the Mac heard is what its pieces said (`hearing`), not `finish`'s `rawText`,
+        // which macOS 0.1.85 leaves empty for Ambient and meetings. With no word from the Mac
+        // at all the same utterance is read here, unless it was traffic and nobody.
+        XCTAssertTrue(onMac.contains("let heard = YapThinClientStream.Outcome.text(answer).hearing"))
         XCTAssertTrue(onMac.contains("return heard"))
         XCTAssertFalse(onMac.contains("answer.rawText"), "the Mac's words were thrown away here")
-        XCTAssertTrue(transcribe.contains("if let heardByMac = await transcribeOnPairedMac(utterance, isMeeting: isMeeting) {\n            return heardByMac\n        }"))
+        XCTAssertTrue(transcribe.contains("if case .words(let heardByMac) = onMac {\n            return heardByMac\n        }"))
+        let skip = try XCTUnwrap(transcribe.range(of: "guard onMac.needsLocalRead(isMeeting: isMeeting, sounds: sounds) else {"))
+        XCTAssertLessThan(skip.lowerBound, local.lowerBound)
+        // The sound tagger is waited for only when the Mac read the utterance and found nothing.
+        XCTAssertTrue(transcribe.contains("if onMac == .nothing {\n            let sounds = await listening.value"))
 
         // The Ambient tab says where the audio goes from the moment listening starts, and
         // makes no claim about the connection that is not true of it: Yap Sync is not

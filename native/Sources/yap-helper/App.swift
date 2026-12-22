@@ -2181,6 +2181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return PhoneSyncPolishOutput(text: job.text) }
                 let localPolish = await MainActor.run { self.config.localPolish }
                 return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            },
+            prewarmPolish: { [weak self] in
+                // A dictation begun here since the iPhone's first piece has this Mac to itself.
+                guard let self, await MainActor.run(body: { self.config.localPolish && self.phase.isIdle })
+                else { return }
+                await PhoneSyncComputePipeline.prewarmEngine()
             }
         )
     }

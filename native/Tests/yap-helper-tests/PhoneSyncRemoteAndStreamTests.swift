@@ -71,6 +71,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             var cancellations = 0
             /// A step that cannot be cut short, as the recognizer is halfway through a take.
             var stubborn: TimeInterval = 0
+            /// How often the local LLM was started ahead of a take.
+            var prewarms = 0
+            /// Starting it takes until this is false again.
+            var prewarmHangs = false
         }
 
         private let lock = NSLock()
@@ -130,6 +134,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                             llmModel: "Gemma 4 E2B (MLX)", polishApplied: state.polishApplied, asrMs: 40, neuralMs: 9,
                             polishMs: 120)
                     }
+                },
+                prewarmPolish: {
+                    self.with { $0.prewarms += 1 }
+                    while self.with({ $0.prewarmHangs }) { try? await Task.sleep(nanoseconds: 2_000_000) }
                 },
                 busyWait: busyWait,
                 temporaryDirectory: temporaryDirectory)
@@ -2084,6 +2092,85 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(rig.engine.streams.count, 1, "refused, so the stream is still there to finish")
         try await equal(try await finish(rig, token: token, session: "LANG", ["language": "en"]).status, 200)
         XCTAssertEqual(rig.engine.streams.count, 0)
+    }
+
+    // MARK: The local LLM, ahead of a take and after it
+
+    func testADictationStreamStartsTheLLMOnceWithoutWaitingForIt() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        // A cold engine that is not ready until the test says so: every piece, and the end of
+        // the take, are answered all the same.
+        rig.compute.with { $0.prewarmHangs = true }
+        defer { rig.compute.with { $0.prewarmHangs = false } }
+        try await equal(try await chunk(rig, token: token, seq: 0, isSpeech: false).status, 200)
+        try await waitFor("the LLM is started with the first piece") { rig.compute.with { $0.prewarms == 1 } }
+        try await equal(try await chunk(rig, token: token, seq: 1).status, 200)
+        try await equal(try await chunk(rig, token: token, seq: 1).status, 200, "sent twice")
+        try await equal(try await finish(rig, token: token).status, 200)
+        XCTAssertEqual(rig.compute.with { $0.prewarms }, 1, "once a take, not once a piece")
+
+        // The next take asks again: the engine may have gone back to sleep since.
+        try await equal(try await chunk(rig, token: token, session: "S-2", seq: 0, isSpeech: false).status, 200)
+        try await waitFor("started for the next take") { rig.compute.with { $0.prewarms == 2 } }
+    }
+
+    func testTheLLMIsNotStartedForAStreamItWillNotPolishOrOverADictationHere() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        // Only a dictation is polished.
+        for mode in ["ambient", "meeting"] {
+            try await equal(try await chunk(rig, token: token, session: mode, seq: 0, mode: mode).status, 200, mode)
+            _ = try await finish(rig, token: token, session: mode, mode: mode)
+        }
+        // "Local AI Polish" is off.
+        rig.app.config.localPolish = false
+        try await equal(try await chunk(rig, token: token, session: "OFF", seq: 0, isSpeech: false).status, 200)
+        _ = try await cancel(rig, token: token, session: "OFF")
+        rig.app.config.localPolish = true
+        // This Mac is dictating when the piece arrives, or begins to while it is decoded.
+        rig.compute.with { $0.dictating = true }
+        try await equal(try await chunk(rig, token: token, session: "BUSY", seq: 0).status, 503)
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictationAsks = 0
+            state.dictatingFromAsk = 3
+        }
+        try await equal(try await chunk(rig, token: token, session: "LATE", seq: 0).status, 503)
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictatingFromAsk = nil
+        }
+        // A take that may start it is the last thing to happen, so one start is all there was.
+        try await equal(try await chunk(rig, token: token, session: "YES", seq: 0, isSpeech: false).status, 200)
+        try await waitFor("started for the one that may") { rig.compute.with { $0.prewarms > 0 } }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(rig.compute.with { $0.prewarms }, 1)
+    }
+
+    func testATakeTooShortToPolishNeverWaitsForTheLLM() async {
+        final class Waits: @unchecked Sendable {
+            private let lock = NSLock()
+            private var asked: [TimeInterval] = []
+            var all: [TimeInterval] { lock.withLock { asked } }
+            func add(_ wait: TimeInterval) { lock.withLock { asked.append(wait) } }
+        }
+        let waits = Waits()
+        func polish(_ text: String) async -> String {
+            await PhoneSyncComputePipeline.polish(text, style: .standard, wait: 7) { wait in
+                waits.add(wait)
+                return false
+            }
+        }
+        let long = Array(repeating: "word", count: DictationRewriter.maximumPolishWords + 1).joined(separator: " ")
+        for text in ["", "It just works.", "Yes.", "one two three four", long] {
+            await equal(await polish(text), text)
+        }
+        XCTAssertEqual(waits.all, [], "nothing here is polished, so nothing is waited for")
+        // Five words are polished, so a cold engine is waited for, and the text survives one
+        // that never comes up.
+        await equal(await polish("one two three four five"), "one two three four five")
+        XCTAssertEqual(waits.all, [7])
     }
 
     func testAPieceSentTwiceIsAcknowledgedAndIgnored() async throws {

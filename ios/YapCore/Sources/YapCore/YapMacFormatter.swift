@@ -260,11 +260,45 @@ public enum YapMacFormatter {
             let line = text[..<range.lowerBound].split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
             var ending = ""
             if let last = line.last, last.isLetter || last.isNumber {
-                ending = line.split(separator: " ").count <= 3 ? "," : "."
+                if line.split(separator: " ").count <= 3 {
+                    ending = ","
+                } else if text[range.lowerBound..<kind.lowerBound].contains(".") || !endsOpen(String(line)) {
+                    // A period that was there before the command stays, whatever word it follows.
+                    ending = "."
+                }
             }
             text.replaceSubrange(range, with: ending + breakText)
         }
         return text
+    }
+
+    // MARK: - Unfinished phrases
+
+    /// Words that leave a phrase hanging when it stops on them: "I can just talk and then".
+    /// Kept in step with `Formatter.openEndWords` on the Mac.
+    private static let openEndWords: Set<String> = [
+        "and", "or", "but", "so", "then", "because", "like", "if", "when", "while", "that", "which",
+        "with", "to", "for", "of", "at", "in", "on", "about", "as", "than", "whether", "although",
+        "though", "unless", "until", "since", "before", "after", "from", "into", "onto",
+    ]
+
+    /// The speaker stopped mid-thought: the last word is one of `openEndWords`, and nothing
+    /// after it ends the sentence. A comma or a dash does not; a period, a question mark or a
+    /// closing quote does, and so does the period of an abbreviation ("etc.").
+    static func endsOpen(_ text: String) -> Bool {
+        var rest = text[...]
+        while let last = rest.last, last.isWhitespace || ",;-–—".contains(last) { rest.removeLast() }
+        guard let word = rest.split(whereSeparator: \.isWhitespace).last else { return false }
+        return openEndWords.contains(word.drop { "\"'“‘([".contains($0) }.lowercased())
+    }
+
+    /// `edited` without a closing period the speaker never said: when `original` stops
+    /// mid-thought and the edit stops on such a word too, the phrase stays open.
+    static func keepingOpenEnd(_ edited: String, of original: String) -> String {
+        guard endsOpen(original) else { return edited }
+        var open = edited[...]
+        while let last = open.last, last.isWhitespace || last == "." || last == "…" { open.removeLast() }
+        return endsOpen(String(open)) ? String(open) : edited
     }
 
     // MARK: - Disfluencies

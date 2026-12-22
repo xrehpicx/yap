@@ -261,7 +261,8 @@ public enum YapDictationRewriter {
         response: String,
         formattingRaw: Bool = false
     ) -> Resolution {
-        let cleaned = stripDelimiters(response, original: request.input)
+        let cleaned = YapMacFormatter.keepingOpenEnd(
+            stripDelimiters(response, original: request.input), of: request.input)
         let hints = request.hints.map { (heard: $0.heard, intended: $0.intended) }
         switch validate(input: request.input, output: cleaned, formattingRaw: formattingRaw, hints: hints) {
         case .accept:

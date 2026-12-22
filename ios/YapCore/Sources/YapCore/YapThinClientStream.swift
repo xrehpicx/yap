@@ -396,14 +396,45 @@ public actor YapThinClientStream {
     }
 }
 
+/// What came of offering one utterance of Ambient Listening or a meeting to a paired Mac.
+public enum YapMacHearing: Equatable, Sendable {
+    /// The Mac's words, trimmed. Never empty.
+    case words(String)
+    /// The Mac answered every request, and there was not a word in any answer.
+    case nothing
+    /// The Mac did not read it: none was in reach, or it was busy, too slow or gone.
+    case unread
+
+    /// Whether this iPhone reads the utterance itself.
+    ///
+    /// Always when the Mac did not read it. When the Mac found nothing, a second read is a
+    /// check on that, since the voice detector heard something. The one case that skips it is
+    /// an Ambient clip of traffic with nobody in it (`YapSoundReading.isTrafficAlone`): two
+    /// models agree by then, and the second read only costs battery. A meeting always gets it.
+    public func needsLocalRead(isMeeting: Bool, sounds: YapSoundReading) -> Bool {
+        switch self {
+        case .words: return false
+        case .unread: return true
+        case .nothing: return isMeeting || !sounds.isTrafficAlone
+        }
+    }
+}
+
 public extension YapThinClientStream.Outcome {
+    /// What the Mac made of the utterance, with "it heard nothing" and "it did not read it"
+    /// told apart.
+    var hearing: YapMacHearing {
+        guard case .text = self else { return .unread }
+        return heardByMac.map(YapMacHearing.words) ?? .nothing
+    }
+
     /// The Mac's words for an utterance of Ambient Listening or a meeting, trimmed.
     ///
     /// `nil` means this iPhone reads the audio itself, for one of two reasons. The Mac let
     /// go (`.fallBack`: `503 busy`, a timeout, the network, an answer that cannot be read)
     /// or the stream was cancelled. Or the Mac answered and there is not a word in it,
     /// neither in `finish` nor in any piece: that is not taken on trust for audio the voice
-    /// detector heard speech in.
+    /// detector heard speech in, with the one exception `YapMacHearing.needsLocalRead` makes.
     var heardByMac: String? {
         guard case .text(let answer) = self else { return nil }
         let words = answer.finalText.trimmingCharacters(in: .whitespacesAndNewlines)

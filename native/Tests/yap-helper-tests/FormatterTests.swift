@@ -1160,4 +1160,26 @@ extension FormatterTests {
             Formatter.formatInlineCode("Run yap logs to inspect DisfluencyCleaner.", screenCodeTokens: ["yap logs", "DisfluencyCleaner"]),
             "Run `yap logs` to inspect `DisfluencyCleaner`.")
     }
+
+    func testAnUnfinishedPhraseStaysOpen() {
+        for open in ["I can just talk and then", "We try dictation, it will like"] {
+            assertFormats(open, open)
+            XCTAssertTrue(Formatter.endsOpen(open), open)
+            XCTAssertEqual(Formatter.keepingOpenEnd(open + ".", of: open), open)
+        }
+        for open in ["we ship it AND", "and then, ", "it depends on whether"] {
+            XCTAssertTrue(Formatter.endsOpen(open), open)
+        }
+        for closed in [
+            "", "This is insane", "Turn it on.", "Is it on?", "pens, paper, etc.", "we shipped the android", "the sign-on",
+            "he said \"and\"", "open main.swift",
+        ] {
+            XCTAssertFalse(Formatter.endsOpen(closed), closed)
+            XCTAssertEqual(Formatter.keepingOpenEnd(closed + ".", of: closed), closed + ".", closed)
+        }
+        // Spoken line breaks close a finished line, and leave an unfinished one as it is.
+        assertFormats("I can just talk and then new line we ship it", "I can just talk and then\nWe ship it")
+        assertFormats("Please turn the lights on. New line. We ship it.", "Please turn the lights on.\nWe ship it.")
+        assertFormats("the release slipped again new line we ship it", "The release slipped again.\nWe ship it")
+    }
 }

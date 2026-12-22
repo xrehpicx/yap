@@ -78,17 +78,24 @@ final class YapSoundEventDetector: @unchecked Sendable {
         _ = ensureLoaded()
     }
 
-    /// The sounds in one utterance of 16 kHz mono audio, strongest first. Each half-overlapped
-    /// 2.55 s window is classified; a window too quiet to hold anything is skipped.
+    /// The sounds in one utterance of 16 kHz mono audio, strongest first.
     func detect(samples16k: [Float]) -> [YapDetectedSound] {
-        guard !samples16k.isEmpty, ensureLoaded() else { return [] }
+        listen(samples16k: samples16k).sounds
+    }
+
+    /// The sounds in one utterance of 16 kHz mono audio, and whether somebody may be talking in
+    /// it. Each half-overlapped 2.55 s window is classified; a window too quiet to hold anything
+    /// is skipped. Without the model, or when it fails on a window, speech is not ruled out.
+    func listen(samples16k: [Float]) -> YapSoundReading {
+        guard !samples16k.isEmpty, ensureLoaded() else { return YapSoundReading() }
         lock.lock()
         let model = self.model
         let labels = self.labels
         lock.unlock()
-        guard let model, !labels.isEmpty else { return [] }
+        guard let model, !labels.isEmpty else { return YapSoundReading() }
 
         var windows: [[YapDetectedSound]] = []
+        var mayHoldSpeech = false
         for offset in YapSoundEventRules.windowOffsets(sampleCount: samples16k.count) {
             let count = min(samples16k.count - offset, YapSoundEventRules.windowSamples)
             var rms: Float = 0
@@ -99,13 +106,17 @@ final class YapSoundEventDetector: @unchecked Sendable {
                 vDSP_maxmgv(base + offset, 1, &peak, vDSP_Length(count))
             }
             guard YapSoundEventRules.isAudible(rms: rms, peak: peak) else { continue }
-            guard let probs = predictWindow(samples16k, offset: offset, count: count, model: model) else { continue }
+            guard let probs = predictWindow(samples16k, offset: offset, count: count, model: model) else {
+                mayHoldSpeech = true
+                continue
+            }
+            mayHoldSpeech = mayHoldSpeech || YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels)
             let sounds = YapSoundEventRules.sounds(probs: probs, labels: labels)
             if !sounds.isEmpty {
                 windows.append(sounds)
             }
         }
-        return YapSoundEventRules.merge(windows)
+        return YapSoundReading(sounds: YapSoundEventRules.merge(windows), mayHoldSpeech: mayHoldSpeech)
     }
 
     // MARK: - Core ML Inference & Loading

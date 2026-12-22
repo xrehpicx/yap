@@ -293,6 +293,11 @@ public struct YapTextFormatter: Sendable {
             return trimmed + "?"
         }
 
+        // "I can just talk and then": the speaker stopped mid-thought, so nothing closes it.
+        if YapMacFormatter.endsOpen(trimmed) {
+            return trimmed
+        }
+
         // Only add a period if there are at least 3 words (avoid over-punctuating single-word inputs).
         let words = trimmed.split(whereSeparator: { $0.isWhitespace })
         if words.count >= 3 {

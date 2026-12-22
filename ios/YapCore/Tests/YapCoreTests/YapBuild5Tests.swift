@@ -504,6 +504,49 @@ final class YapBuild5Tests: XCTestCase {
         XCTAssertEqual(YapMoodTag.energetic.displayLabel, "Energetic")
     }
 
+    // MARK: - Unfinished phrases
+
+    func testAnUnfinishedPhraseIsNotClosedWithAPeriod() {
+        let formatter = YapTextFormatter()
+        XCTAssertEqual(formatter.format("I can just talk and then"), "I can just talk and then")
+        XCTAssertEqual(formatter.format("We try dictation, it will like"), "We try dictation, it will like")
+        XCTAssertEqual(formatter.format("we should ship it BECAUSE"), "We should ship it BECAUSE")
+        // Finished sentences still get their closing mark.
+        XCTAssertEqual(formatter.format("This is insane"), "This is insane.")
+        XCTAssertEqual(formatter.format("we shipped the new android"), "We shipped the new android.")
+        XCTAssertEqual(formatter.format("what is this for"), "What is this for?")
+        // What the speaker or the recognizer closed stays closed.
+        XCTAssertEqual(formatter.format("Turn the lights on."), "Turn the lights on.")
+        XCTAssertEqual(formatter.format("we need pens, paper, etc."), "We need pens, paper, etc.")
+    }
+
+    func testAnUnfinishedLineBeforeASpokenLineBreakStaysOpen() {
+        XCTAssertEqual(
+            YapMacFormatter.format("I can just talk and then new line we ship it"), "I can just talk and then\nWe ship it")
+        XCTAssertEqual(
+            YapMacFormatter.format("Please turn the lights on. New line. We ship it."),
+            "Please turn the lights on.\nWe ship it.")
+        XCTAssertEqual(
+            YapMacFormatter.format("the release slipped again new line we ship it"),
+            "The release slipped again.\nWe ship it")
+    }
+
+    func testThePolishDoesNotCloseAnUnfinishedPhrase() async {
+        func polished(_ raw: String, answer: String) async -> String {
+            let stages = YapDictationStages(rewrite: { _ in .text(answer) })
+            return await YapDictationPipeline.run(raw, options: YapDictationOptions(), stages: stages).text
+        }
+        var text = await polished("I can just talk and then", answer: "I can just talk and then.")
+        XCTAssertEqual(text, "I can just talk and then")
+        text = await polished("We try dictation, it will like", answer: "We try dictation, it will like...")
+        XCTAssertEqual(text, "We try dictation, it will like")
+        text = await polished("I think that this is insane", answer: "I think that this is insane.")
+        XCTAssertEqual(text, "I think that this is insane.")
+        // A question the model recognized is a question.
+        text = await polished("so tell me what it looks like", answer: "So tell me, what does it look like?")
+        XCTAssertFalse(text.hasSuffix("."))
+    }
+
     // MARK: - Sound events
 
     func testSoundRulesPickCuratedSoundsAndIgnoreSpeech() {

@@ -17,6 +17,30 @@ public struct YapDetectedSound: Equatable, Sendable {
     }
 }
 
+/// What the tagger made of one utterance.
+public struct YapSoundReading: Equatable, Sendable {
+    /// The sounds worth showing, strongest first.
+    public var sounds: [YapDetectedSound]
+    /// Somebody may be talking in there. The tagger never reports speech as a sound, so this
+    /// is said apart. True too when part of the audio could not be read.
+    public var mayHoldSpeech: Bool
+
+    public init(sounds: [YapDetectedSound] = [], mayHoldSpeech: Bool = true) {
+        self.sounds = sounds
+        self.mayHoldSpeech = mayHoldSpeech
+    }
+
+    /// Sounds a person makes. Whoever laughs or coughs beside a road may be talking there too.
+    private static let voices: Set<YapSoundTag> = [.laughter, .applause, .cough, .sneeze, .sigh, .crying, .crowd]
+
+    /// A road, and no sign of anybody: traffic was heard, and neither speech nor any other
+    /// sound a person makes.
+    public var isTrafficAlone: Bool {
+        let tags = Set(sounds.map(\.tag))
+        return !mayHoldSpeech && tags.contains(.traffic) && tags.isDisjoint(with: Self.voices)
+    }
+}
+
 public enum YapSoundEventRules {
     public static let sampleRate = 16_000
     /// 2.55 s (256 mel frames at a 10 ms hop): what the model takes in one go.
@@ -198,6 +222,23 @@ public enum YapSoundEventRules {
         }
         return map
     }()
+
+    /// How likely speech has to be before a window may hold some. Well under what "clearly
+    /// talking" takes: a voice behind an engine scores low, and missing one costs words.
+    public static let speechThreshold: Float = 0.20
+
+    /// Whether one window of class probabilities leaves room for somebody talking.
+    public static func mayHoldSpeech(probs: [Float], labels: [String]) -> Bool {
+        zip(probs, labels).contains { prob, label in
+            prob >= speechThreshold && speechLabels.contains(label)
+        }
+    }
+
+    /// The tagger's classes for a voice saying something, as its `labels.json` names them.
+    private static let speechLabels: Set<String> = [
+        "Speech", "Male speech", "Female speech", "Child speech", "Conversation", "Narration", "Babbling",
+        "Speech synthesizer", "Whispering", "Shout", "Yell", "Bellow", "Screaming", "Children shouting",
+    ]
 
     /// The most distinct sounds reported for one 2.55 s window.
     public static let maxSoundsPerWindow = 2

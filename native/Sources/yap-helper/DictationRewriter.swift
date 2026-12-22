@@ -80,6 +80,16 @@ enum DictationRewriter {
     /// Minimum word count to invoke the LLM when deterministic formatting has already run.
     /// Short 1–4 word utterances stay at 0 ms overhead unless formatting raw speech.
     static let minimumPolishWords = 5
+    /// Keeps pathological huge monologues bounded for a 4096-token context window.
+    static let maximumPolishWords = 450
+
+    /// Whether `polish` would ask the LLM about `text` at all. Cheap, and asks no engine: a caller
+    /// that would wait for a cold one looks here first.
+    static func shouldPolish(_ text: String, formattingRaw: Bool = false) -> Bool {
+        let count = extractWords(text).count
+        guard formattingRaw || count >= minimumPolishWords else { return false }
+        return count <= maximumPolishWords
+    }
 
     static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
 
@@ -187,16 +197,8 @@ enum DictationRewriter {
         logsRejectedWords: Bool = true
     ) async -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return text }
-
+        guard !trimmed.isEmpty, shouldPolish(trimmed, formattingRaw: formattingRaw) else { return text }
         let inputWords = extractWords(trimmed)
-        if !formattingRaw && inputWords.count < minimumPolishWords {
-            return text
-        }
-        // Keep pathological huge monologues bounded for a 4096-token context window.
-        if inputWords.count > 450 {
-            return text
-        }
 
         // Never block the dictation hot path waiting on a cold llama-server startup or Metal compile.
         // If not already warm, kick off background warm-up and return baseline formatted text immediately.
@@ -243,7 +245,7 @@ enum DictationRewriter {
         hints: [(heard: String, intended: String)] = []
     ) -> (text: String, verdict: Verdict) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleaned = stripDelimiters(response, original: trimmed)
+        let cleaned = Formatter.keepingOpenEnd(stripDelimiters(response, original: trimmed), of: trimmed)
         let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: hints)
         return (verdict == .accept ? cleaned : text, verdict)
     }
