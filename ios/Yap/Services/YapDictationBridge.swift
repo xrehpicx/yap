@@ -2826,6 +2826,14 @@ final class YapAppModel: ObservableObject {
         }
     }
 
+    /// Every gap goes, and so does what has gone by of one that still holds: it would
+    /// otherwise be written down whole once it is over.
+    private func forgetTimelineGaps() {
+        store.clearTimelineGaps()
+        timelineGaps = []
+        gapRecorder.restart(at: Date())
+    }
+
     /// Pauses the meeting's clock for something other than its Pause button, or lifts
     /// that pause: a dictation (`.dictation`), or iOS taking the microphone for a call
     /// (`.interruption`). The capture itself is paused by whoever took the microphone.
@@ -3393,8 +3401,7 @@ final class YapAppModel: ObservableObject {
         store.clearBookmarks()
         sample.bookmarks.forEach(store.appendBookmark)
         bookmarks = store.loadBookmarks()
-        store.clearTimelineGaps()
-        timelineGaps = []
+        forgetTimelineGaps()
         sampleMacMeetings = sample.macMeetings
         YapWidgetReloader.shared.note(.bookmarksChanged)
         recapEngine.clearCache()
@@ -3407,7 +3414,7 @@ final class YapAppModel: ObservableObject {
     func clearAmbientTurns() {
         store.clearTurns()
         store.clearBookmarks()
-        store.clearTimelineGaps()
+        forgetTimelineGaps()
         // What was said goes, and so does the sound of it, from any player that has it open
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()
@@ -3415,7 +3422,6 @@ final class YapAppModel: ObservableObject {
         store.forgetPlaybackPlaces()
         turns = []
         bookmarks = []
-        timelineGaps = []
         sampleMacMeetings = []
         recapEngine.clearCache()
         refreshCatchUp()

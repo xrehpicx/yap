@@ -199,6 +199,126 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertTrue(trail.recent(at: start, in: core).isEmpty)
     }
 
+    // MARK: - Audio That Waited
+
+    /// What `YapAmbientCaptureBox` does with a backlog, on a clock of the test's own: buffers of
+    /// a tenth of a second go through the queue, each said from `saidAt` and there `delay` after
+    /// its end, and nobody looks at any of it before `now`.
+    private struct Backlog {
+        var core = YapAmbientCaptureCore()
+        var timeline = YapCaptureTimeline()
+        var trail = YapUtteranceTrail()
+        let queue = YapAudioTapQueue()
+
+        init() {
+            core.begin()
+            queue.open()
+        }
+
+        func write(_ samples: [Float], saidAt: TimeInterval, delay: TimeInterval = 0, isTimed: Bool = true) {
+            for index in 0..<(samples.count / 1600) {
+                let piece = Array(samples[(index * 1600)..<((index + 1) * 1600)])
+                let said = saidAt + Double(index) * 0.1
+                XCTAssertTrue(queue.write(
+                    piece, count: piece.count, uptime: isTimed ? said : nil, arrivedAt: said + 0.1 + delay))
+            }
+        }
+
+        /// `zero` of the test's clock is `start` on the wall.
+        mutating func drain(zero start: Date) -> [YapUtterance] {
+            var finished: [YapAmbientCaptureCore.Captured] = []
+            queue.take { samples, packet in
+                let latest = packet.arrivedAt - Double(packet.count) / 16_000
+                timeline.note(at: core.nextSampleTime, saidAt: packet.uptime, noLaterThan: latest)
+                finished += core.append(samples)
+            }
+            for captured in finished {
+                let uptime = timeline.uptime(at: captured.utterance.startOffset) ?? .nan
+                trail.note(captured.utterance, meetingId: nil, startedAt: start.addingTimeInterval(uptime))
+            }
+            return finished.map(\.utterance)
+        }
+    }
+
+    func testAMarkFindsTheStartOfSpeechThatWaitedInABacklog() throws {
+        // The timer is held up. A second of speech and two and a half of quiet wait for Mark,
+        // which puts the thought at 0 s: counted from when it is cut, it began at 1.3 s.
+        for (isTimed, delay) in [(true, 0.0), (false, 0.0), (true, 0.2)] {
+            var backlog = Backlog()
+            backlog.write(speech(1) + silence(2.5), saidAt: 0, delay: delay, isTimed: isTimed)
+            XCTAssertEqual(backlog.drain(zero: start).count, 1)
+
+            let now = start.addingTimeInterval(3.5 + delay)
+            let recent = backlog.trail.recent(at: now, in: backlog.core)
+            XCTAssertEqual(recent.count, 1)
+            XCTAssertEqual(try XCTUnwrap(recent.first).startedAt.timeIntervalSince(start), 0, accuracy: 0.01)
+            let mark = YapMarkSnapper.snap(
+                tapOffsetSeconds: 4.5 + delay,
+                utteranceWindows: YapMarkSnapper.windows(recent, inAmbientSince: start.addingTimeInterval(-1))
+            )
+            XCTAssertEqual(mark.offsetSeconds, 1, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(mark.startedAt).timeIntervalSince(start), 0, accuracy: 0.01)
+        }
+    }
+
+    func testEverySentenceOfABacklogKeepsItsOwnTime() {
+        var backlog = Backlog()
+        backlog.write(speech(1) + silence(2), saidAt: 0)
+        // A pause of five minutes: the audio runs on, the time does not.
+        backlog.write(speech(1) + silence(2), saidAt: 303)
+        let said = backlog.drain(zero: start)
+        XCTAssertEqual(said.map(\.startOffset), [0, 2.7])
+        let starts = backlog.trail.recent(at: start, in: backlog.core).map { $0.startedAt.timeIntervalSince(start) }
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertEqual(starts[0], 0, accuracy: 0.01)
+        // The quiet kept in front of it is from before the pause.
+        XCTAssertEqual(starts[1], 2.7, accuracy: 0.01)
+        XCTAssertEqual(backlog.timeline.uptime(at: 3) ?? 0, 303, accuracy: 0.01)
+    }
+
+    func testTimelineTakesTheTimeTheAudioWasSaidAt() {
+        var timeline = YapCaptureTimeline()
+        XCTAssertNil(timeline.uptime(at: 0))
+        // No time stamps, and all of it handed over at 3: the last of it was said at 3 at the
+        // latest, and so the first of it at 0.
+        for index in 0..<30 {
+            timeline.note(at: Double(index) * 0.1, saidAt: nil, noLaterThan: 2.9)
+        }
+        XCTAssertEqual(timeline.uptime(at: 0) ?? -1, 0, accuracy: 0.001)
+
+        // Later than it can have been, or from another age: not what the time stamp says.
+        for stamp in [50.0, 3.0] {
+            timeline.reset()
+            timeline.note(at: 0, saidAt: stamp, noLaterThan: 10)
+            XCTAssertEqual(timeline.uptime(at: 1), 11)
+        }
+
+        // A microphone whose clock is off by a ten-thousandth, for three hours.
+        for rate in [0.9999, 1.0001] {
+            timeline.reset()
+            for second in 0..<10_800 {
+                timeline.note(at: Double(second), saidAt: Double(second) * rate, noLaterThan: Double(second) * rate)
+            }
+            XCTAssertEqual(timeline.uptime(at: 10_799) ?? 0, 10_799 * rate, accuracy: 0.06)
+        }
+        timeline.reset()
+        XCTAssertNil(timeline.uptime(at: 0))
+    }
+
+    func testTheCaptureDatesUtterancesByTheirAudio() throws {
+        let box = try source("Yap/Services/YapAmbientCapture.swift")
+        let drain = try XCTUnwrap(box.components(separatedBy: "    private func drain() {").last?
+            .components(separatedBy: "\n    }\n").first)
+        let noted = try XCTUnwrap(drain.range(of: "timeline.note("))
+        let appended = try XCTUnwrap(drain.range(of: "core.append("))
+        let delivered = try XCTUnwrap(drain.range(of: "deliver(captured, to: continuation)"))
+        XCTAssertLessThan(noted.lowerBound, appended.lowerBound)
+        XCTAssertLessThan(appended.lowerBound, delivered.lowerBound)
+        XCTAssertTrue(box.contains("startedAt: date(at: captured.utterance.startOffset)"))
+        XCTAssertTrue(box.contains("currentStartedAt: core.currentUtteranceStart.flatMap(date(at:))"))
+        XCTAssertFalse(box.contains("silenceToFlush"), "how long the quiet ran is in the audio")
+    }
+
     // MARK: - The Bookmark
 
     func testBookmarkKeepsTheRawTap() throws {
@@ -426,6 +546,62 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertEqual(call?.duration, 300)
         // Long enough to be shown, which ten seconds were not.
         XCTAssertEqual(YapTimelineGapSpan.coalesced([call].compactMap { $0 }).map(\.label), ["On a call · 5 min"])
+    }
+
+    func testClearingTheTimelineForgetsAPauseThatStillHolds() {
+        // For what is left of the pause after the clear, and how long a gap that leaves.
+        for (rest, shown) in [(1.0, [TimeInterval]()), (30, [30])] {
+            let store = makeStore()
+            let meeting = UUID()
+            var recorder = YapTimelineGapRecorder()
+            func at(_ offset: Double, _ reasons: Set<YapRecordingPauseReason>) {
+                let ended = recorder.update(
+                    isCapturing: true, sessionId: meeting, reasons: reasons, at: start.addingTimeInterval(offset))
+                if let ended { store.appendTimelineGap(ended) }
+            }
+            at(0, [.user])
+            // Still seen to hold, by whatever else changed in the meantime.
+            at(15, [.user, .interruption])
+            store.clearTimelineGaps()
+            recorder.restart(at: start.addingTimeInterval(20))
+            XCTAssertEqual(recorder.currentReason, .user)
+            at(20 + rest, [])
+
+            let gaps = store.loadTimelineGaps()
+            XCTAssertEqual(gaps.map(\.duration), shown)
+            for gap in gaps {
+                XCTAssertEqual(gap.startDate, start.addingTimeInterval(20))
+                XCTAssertEqual(gap.sessionId, meeting)
+            }
+        }
+    }
+
+    func testClearingTheTimelineWithNothingPausedBeginsNoGap() {
+        var recorder = YapTimelineGapRecorder()
+        recorder.restart(at: start)
+        XCTAssertEqual(recorder, YapTimelineGapRecorder())
+        XCTAssertNil(recorder.update(isCapturing: true, sessionId: nil, reasons: [], at: start.addingTimeInterval(60)))
+
+        // The clock was set back since the pause began: nothing of it is left either.
+        XCTAssertNil(recorder.update(isCapturing: true, sessionId: nil, reasons: [.user], at: start.addingTimeInterval(4000)))
+        recorder.restart(at: start.addingTimeInterval(100))
+        let ended = recorder.update(isCapturing: true, sessionId: nil, reasons: [], at: start.addingTimeInterval(101))
+        XCTAssertEqual(ended?.startDate, start.addingTimeInterval(100))
+        XCTAssertEqual(ended?.duration, 1)
+    }
+
+    func testEveryWayToClearTheGapsForgetsTheOneThatHolds() throws {
+        let bridge = try source("Yap/Services/YapDictationBridge.swift")
+        func body(_ function: String) throws -> String {
+            try XCTUnwrap(bridge.components(separatedBy: function).last?.components(separatedBy: "\n    }\n").first)
+        }
+        let forget = try body("private func forgetTimelineGaps() {")
+        XCTAssertTrue(forget.contains("store.clearTimelineGaps()"))
+        XCTAssertTrue(forget.contains("gapRecorder.restart(at: Date())"))
+        // Nobody clears them past it.
+        XCTAssertEqual(bridge.components(separatedBy: "clearTimelineGaps()").count - 1, 1)
+        XCTAssertTrue(try body("    func clearAmbientTurns() {").contains("forgetTimelineGaps()"))
+        XCTAssertTrue(try body("    func seedSampleConversation() {").contains("forgetTimelineGaps()"))
     }
 
     func testShortGapsInARowAddUpInTheStore() {

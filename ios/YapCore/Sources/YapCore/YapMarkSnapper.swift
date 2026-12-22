@@ -175,7 +175,14 @@ public struct YapUtteranceTrail: Equatable, Sendable {
     }
 
     /// The latest utterances, oldest first, with the one still being said at the end.
-    public func recent(at now: Date, in core: YapAmbientCaptureCore) -> [YapRecentUtterance] {
+    ///
+    /// - Parameter currentStartedAt: when that one began, if it is known. Counted back from
+    ///   `now` otherwise.
+    public func recent(
+        at now: Date,
+        in core: YapAmbientCaptureCore,
+        currentStartedAt: Date? = nil
+    ) -> [YapRecentUtterance] {
         let streamTime = core.streamTime
         var recent = entries.map { entry in
             YapRecentUtterance(
@@ -191,7 +198,7 @@ public struct YapUtteranceTrail: Equatable, Sendable {
             let running = max(0, streamTime - start)
             recent.append(YapRecentUtterance(
                 meetingId: core.meetingId,
-                startedAt: now.addingTimeInterval(-running),
+                startedAt: currentStartedAt ?? now.addingTimeInterval(-running),
                 recordedSecondsSinceStart: running
             ))
         }

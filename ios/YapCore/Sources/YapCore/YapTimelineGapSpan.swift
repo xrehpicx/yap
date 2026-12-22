@@ -137,6 +137,13 @@ public struct YapTimelineGapRecorder: Equatable, Sendable {
         open?.reason
     }
 
+    /// The timeline is being cleared. What has gone by of a gap that still holds goes with
+    /// it: the gap begins again `now`, and ends as one that began here.
+    public mutating func restart(at now: Date) {
+        open?.startDate = now
+        open?.lastSeen = now
+    }
+
     /// - Parameters:
     ///   - isCapturing: a meeting or Ambient Listening is on, paused or not.
     ///   - sessionId: the meeting being recorded; `nil` for Ambient Listening.

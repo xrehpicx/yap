@@ -182,6 +182,11 @@ public struct YapAmbientCaptureCore: Sendable {
         segmenter.streamTime
     }
 
+    /// Where in that audio the next sample goes.
+    public var nextSampleTime: TimeInterval {
+        segmenter.nextSampleTime
+    }
+
     /// Where in that audio the utterance being said right now began; `nil` in a silence.
     public var currentUtteranceStart: TimeInterval? {
         gate.isOpen ? segmenter.currentUtteranceStart : nil

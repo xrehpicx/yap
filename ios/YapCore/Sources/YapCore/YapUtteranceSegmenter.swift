@@ -139,6 +139,12 @@ public struct YapUtteranceSegmenter: Sendable {
         Double(processedSamples) / config.sampleRate
     }
 
+    /// Where in the stream the next sample goes. Ahead of `streamTime` by what does not fill
+    /// a frame yet.
+    public var nextSampleTime: TimeInterval {
+        Double(processedSamples + partialFrame.count) / config.sampleRate
+    }
+
     /// Seconds into the stream at which the utterance being said began. `nil` while idle,
     /// and until there is enough speech in it to be one: a finger landing on the iPhone is
     /// loud for a moment too.
