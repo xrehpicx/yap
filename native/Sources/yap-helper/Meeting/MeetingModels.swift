@@ -1675,6 +1675,19 @@ enum MeetingStore {
         sysSamples: [Float]? = nil,
         forceRegenerate: Bool = false
     ) -> URL? {
+        ensurePlaybackAudio(
+            in: sessionDir, mic: micSamples.map(MeetingAudioTrack.init(samples:)),
+            sys: sysSamples.map(MeetingAudioTrack.init(samples:)), forceRegenerate: forceRegenerate)
+    }
+
+    /// The same for tracks that may be on disk, mixed and encoded a chunk at a time.
+    @discardableResult
+    static func ensurePlaybackAudio(
+        in sessionDir: URL,
+        mic: MeetingAudioTrack?,
+        sys: MeetingAudioTrack?,
+        forceRegenerate: Bool = false
+    ) -> URL? {
         let fm = FileManager.default
         let m4aURL = sessionDir.appendingPathComponent("audio.m4a")
         let wavURL = sessionDir.appendingPathComponent("audio.wav")
@@ -1702,17 +1715,21 @@ enum MeetingStore {
             return MeetingMultiMicFusion.writePlaybackAudio(in: sessionDir) ?? existingPlaybackURL
         }
 
-        let rawMic = micSamples ?? MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
-        let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
-        let sys = sysSamples ?? MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
-
-        let mixed = mixForPlayback(mic: mic, sys: sys)
-        guard !mixed.isEmpty else { return existingPlaybackURL }
+        guard let rawMic = try? mic ?? MeetingStorageTier.openChannel(.mic, in: sessionDir),
+              let sys = try? sys ?? MeetingStorageTier.openChannel(.system, in: sessionDir),
+              let micGain = try? MeetingBleedGate.quietMicGain(rawMic)
+        else {
+            // The recording cannot be read. When a fresh file was asked for, the old one must not pass
+            // for it: the archiver would go on to delete the recording.
+            return forceRegenerate ? nil : existingPlaybackURL
+        }
+        guard !rawMic.isEmpty || !sys.isEmpty else { return existingPlaybackURL }
+        let mic = rawMic.scaled(by: micGain)
 
         // Prefer compact AAC .m4a (universal macOS playback, ~6x smaller than PCM WAV).
         let tmpM4A = sessionDir.appendingPathComponent("audio.m4a.tmp")
         try? fm.removeItem(at: tmpM4A)
-        if writeAACPlaybackFile(samples16k: mixed, to: tmpM4A) {
+        if writeAACPlaybackFile(mic: mic, sys: sys, to: tmpM4A) {
             try? fm.removeItem(at: m4aURL)
             try? fm.removeItem(at: wavURL)
             if (try? fm.moveItem(at: tmpM4A, to: m4aURL)) != nil {
@@ -1724,8 +1741,9 @@ enum MeetingStore {
         // Fallback to PCM16 WAV if AAC encoding fails for any reason.
         let tmpWAV = sessionDir.appendingPathComponent("audio.wav.tmp")
         try? fm.removeItem(at: tmpWAV)
-        if let wav = try? PCM16WAVFile(creating: tmpWAV, sampleRate: 16_000) {
-            try? wav.append(floats: mixed)
+        if let wav = try? PCM16WAVFile(creating: tmpWAV, sampleRate: 16_000),
+           (try? forEachPlaybackChunk(mic: mic, sys: sys) { try wav.append(floats: $0) }) != nil
+        {
             wav.close(sync: true)
             try? fm.removeItem(at: wavURL)
             try? fm.removeItem(at: m4aURL)
@@ -1867,7 +1885,24 @@ enum MeetingStore {
         return out
     }
 
-    private static func writeAACPlaybackFile(samples16k: [Float], to url: URL) -> Bool {
+    /// `mixForPlayback` over two whole tracks, a chunk at a time.
+    private static func forEachPlaybackChunk(
+        mic: MeetingAudioTrack, sys: MeetingAudioTrack, _ body: ([Float]) throws -> Void
+    ) throws {
+        let total = max(mic.count, sys.count)
+        for start in stride(from: 0, to: total, by: MeetingAudioTrack.chunkFrames) {
+            let range = start..<min(total, start + MeetingAudioTrack.chunkFrames)
+            // A channel that has ended is silent from there on, which is not the same as having none.
+            func part(_ track: MeetingAudioTrack) throws -> [Float] {
+                guard !track.isEmpty else { return [] }
+                let samples = try track.read(range)
+                return samples + [Float](repeating: 0, count: range.count - samples.count)
+            }
+            try body(mixForPlayback(mic: part(mic), sys: part(sys)))
+        }
+    }
+
+    private static func writeAACPlaybackFile(mic: MeetingAudioTrack, sys: MeetingAudioTrack, to url: URL) -> Bool {
         guard let pcmFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 16_000,
@@ -1887,21 +1922,14 @@ enum MeetingStore {
                 commonFormat: .pcmFormatFloat32,
                 interleaved: false
             )
-            let chunkFrames = 65_536
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
+            guard let buffer = AVAudioPCMBuffer(
+                pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(MeetingAudioTrack.chunkFrames)),
                   let dst = buffer.floatChannelData?[0]
             else { return false }
-
-            var offset = 0
-            while offset < samples16k.count {
-                let n = min(chunkFrames, samples16k.count - offset)
-                buffer.frameLength = AVAudioFrameCount(n)
-                samples16k.withUnsafeBufferPointer { src in
-                    guard let base = src.baseAddress else { return }
-                    dst.update(from: base.advanced(by: offset), count: n)
-                }
+            try forEachPlaybackChunk(mic: mic, sys: sys) { mixed in
+                buffer.frameLength = AVAudioFrameCount(mixed.count)
+                mixed.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: $0.count) }
                 try outFile.write(from: buffer)
-                offset += n
             }
             return true
         } catch {

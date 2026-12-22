@@ -98,8 +98,14 @@ final class Recorder {
         endSample: Int, endSeconds: Double, uptime: TimeInterval, rms: Float, click: Bool, sound: Bool)?
     /// Samples given to the click gate in this take.
     private var clickGateSamples = 0
-    /// How loudly this person talks, carried from take to take.
+    /// How loudly this person talks: what is remembered, and what this take has made of it so far. Only
+    /// a take that was finished, with no lock on at any point in it, becomes part of what is remembered.
+    private var rememberedVoice = PersonalVoiceFloorTracker()
     private var voice = PersonalVoiceFloorTracker()
+    /// Whether this take may teach Yap anything: no lock was on when it began, and none came on since.
+    private var isLearningVoice = false
+    private let voiceStore: PersonalVoiceFloorStore?
+    private let voicePolicy: VoiceLearningPolicy
     private var takeStartUptime: TimeInterval = 0
     /// Optional real-time chunk callback invoked on the audio tap thread `(monoSamples, sampleRate)`.
     private var chunkHandler: (([Float], Double) -> Void)?
@@ -122,10 +128,20 @@ final class Recorder {
     }
 
     /// `attachToAudioSystem: false` gives tests a recorder that takes audio from `ingestMono`
-    /// alone: it restores no device buffer size and watches no input device.
-    init(attachToAudioSystem: Bool = true) {
+    /// alone: it restores no device buffer size and watches no input device, and remembers voice levels
+    /// only in the `voiceStore` it is given. `learnsVoice: false` is for recording somebody else.
+    init(
+        attachToAudioSystem: Bool = true, learnsVoice: Bool = true, voiceStore: PersonalVoiceFloorStore? = nil,
+        voicePolicy: VoiceLearningPolicy = .shared
+    ) {
+        self.voiceStore = learnsVoice ? voiceStore ?? (attachToAudioSystem ? .shared : nil) : nil
+        self.voicePolicy = voicePolicy
+        rememberedVoice = self.voiceStore?.load(.dictation) ?? PersonalVoiceFloorTracker()
+        voice = rememberedVoice
+        if self.voiceStore != nil {
+            voicePolicy.whenLocked(self) { [weak self] in self?.forgetTakesVoice() }
+        }
         guard attachToAudioSystem else { return }
-        voice = PersonalVoiceFloorStore.load(.dictation)
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
         // A prepared engine is bound to the input device it was built for.
         var address = AudioObjectPropertyAddress(
@@ -272,7 +288,8 @@ final class Recorder {
         try startAVAudioEngine()
     }
 
-    /// Stops capturing and immediately discards the audio buffer without resampling.
+    /// Stops capturing and immediately discards the audio buffer without resampling, and with it what
+    /// the take said about the voice.
     func discard() {
         stopCapture()
         lock.lock()
@@ -280,6 +297,7 @@ final class Recorder {
         samples.removeAll(keepingCapacity: false)
         currentLevel = 0
         waveformBuffer.reset()
+        voice = rememberedVoice
         lock.unlock()
     }
 
@@ -287,7 +305,12 @@ final class Recorder {
     func stopRaw() -> [(samples: [Float], sampleRate: Double)] {
         guard isRecording else { return [] }
         stopCapture()
+        return finishTake()
+    }
 
+    /// Hands over the audio of a take whose capture has stopped, and settles what it said about the
+    /// voice. Internal, not private, so tests can finish a take without a microphone.
+    func finishTake() -> [(samples: [Float], sampleRate: Double)] {
         lock.lock()
         var all = segments
         if !samples.isEmpty {
@@ -300,11 +323,15 @@ final class Recorder {
         waveformBuffer.reset()
         let learned = voice
         let heardSince = takeStartUptime
+        voice = rememberedVoice
         lock.unlock()
-        let kept = PersonalVoiceFloorStore.settle(learned, .dictation, heardSince: heardSince)
-        lock.lock()
-        voice = kept
-        lock.unlock()
+        if let voiceStore {
+            let kept = voiceStore.settle(learned, .dictation, heardSince: heardSince, policy: voicePolicy)
+            lock.lock()
+            rememberedVoice = kept
+            voice = kept
+            lock.unlock()
+        }
         return all
     }
 
@@ -327,13 +354,27 @@ final class Recorder {
 
     // MARK: - Capture Lifecycle
 
-    private func resetTakeState() {
+    /// A lock came on during the take: what the take said about the voice goes at once.
+    private func forgetTakesVoice() {
         lock.lock()
+        isLearningVoice = false
+        voice = rememberedVoice
+        lock.unlock()
+    }
+
+    /// Internal, not private, so tests can begin a take without a microphone.
+    func resetTakeState() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let mayLearn = voiceStore != nil && voicePolicy.mayPersist(heardSince: now)
+        lock.lock()
+        isLearningVoice = mayLearn
+        // Whatever is left of a take that was never finished must not be settled with this one.
+        voice = rememberedVoice
         segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: true)
         currentLevel = 0
         waveformBuffer.reset()
-        takeStartUptime = ProcessInfo.processInfo.systemUptime
+        takeStartUptime = now
         heardSpeech = false
         lastSpeechUptime = 0
         noiseFloorRMS = .infinity
@@ -540,7 +581,7 @@ final class Recorder {
     private func noteSpeechLocked(endSeconds: Double, uptime: TimeInterval, rms: Float) {
         // A click never gets here, so it cannot raise the bar for the words after it.
         peakRMS = max(peakRMS, rms)
-        if observedFrames > 5 { voice.observe(speechRMS: rms, seconds: 0.02) }
+        if isLearningVoice, observedFrames > 5 { voice.observe(speechRMS: rms, seconds: 0.02) }
         heardSpeech = true
         lastSpeechUptime = max(lastSpeechUptime, uptime)
         loudEndSeconds = max(loudEndSeconds, endSeconds)

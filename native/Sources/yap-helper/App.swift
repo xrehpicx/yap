@@ -6547,7 +6547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.nearbyAmbientQuickVoiceCheckState = .failed(problem)
             return
         }
-        let rec = Recorder()
+        let rec = Recorder(learnsVoice: false)
         rec.keepsPrepared = false
         do {
             try rec.start()
@@ -6668,7 +6668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func startVoiceSampleRecorder(for target: VoiceSampleTarget, duration: TimeInterval = 10) -> Bool {
-        let rec = Recorder()
+        let rec = Recorder(learnsVoice: false)
         rec.keepsPrepared = false
         do {
             try rec.start()

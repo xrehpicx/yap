@@ -2028,9 +2028,21 @@ enum MeetingASRRunner {
         padSeconds: Double = 0.3,
         skipping: [Range<Int>] = []
     ) -> (activeSeconds: Double, spans: [(startSample: Int, endSample: Int)]) {
-        guard !samples.isEmpty else { return (0, []) }
+        (try? activeAudioSpans(
+            in: MeetingAudioTrack(samples: samples), thresholdRMS: thresholdRMS, mergeGapSeconds: mergeGapSeconds,
+            padSeconds: padSeconds, skipping: skipping)) ?? (activeSeconds: 0, spans: [])
+    }
+
+    /// The same for a track that may be on disk, a chunk at a time.
+    static func activeAudioSpans(
+        in track: MeetingAudioTrack,
+        thresholdRMS: Float = 0.008,
+        mergeGapSeconds: Double = 0.8,
+        padSeconds: Double = 0.3,
+        skipping: [Range<Int>] = []
+    ) throws -> (activeSeconds: Double, spans: [(startSample: Int, endSample: Int)]) {
         let frame = 320 // 20 ms at 16 kHz
-        let n = samples.count / frame
+        let n = track.count / frame
         guard n > 0 else { return (0, []) }
 
         let padFrames = max(0, Int((padSeconds / 0.02).rounded()))
@@ -2041,13 +2053,13 @@ enum MeetingASRRunner {
         var curStart: Int? = nil
         var nextSkip = 0
 
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            for f in 0..<n {
+        try track.forEachChunk(in: 0..<(n * frame), frames: frame * 200) { chunk, start in
+            let first = start / frame
+            for f in first..<(first + chunk.count / frame) {
                 var rms: Float = 0
                 while nextSkip < skipping.count, skipping[nextSkip].upperBound <= f * frame { nextSkip += 1 }
                 let isSkipped = nextSkip < skipping.count && skipping[nextSkip].lowerBound < (f + 1) * frame
-                if !isSkipped { vDSP_rmsqv(base + f * frame, 1, &rms, vDSP_Length(frame)) }
+                if !isSkipped { vDSP_rmsqv(chunk.baseAddress! + (f - first) * frame, 1, &rms, vDSP_Length(frame)) }
                 if rms >= thresholdRMS {
                     activeFrames += 1
                     if curStart == nil { curStart = f }
@@ -2072,7 +2084,7 @@ enum MeetingASRRunner {
                 merged.append((s, e))
             }
         }
-        var spans = merged.map { (startSample: $0.start * frame, endSample: min(samples.count, $0.end * frame)) }
+        var spans = merged.map { (startSample: $0.start * frame, endSample: min(track.count, $0.end * frame)) }
         if !skipping.isEmpty {
             // Padding and merged gaps can reach back into what was skipped.
             spans = MusicSuppressor.subtracting(skipping, from: spans.map { $0.startSample..<$0.endSample })
@@ -2090,7 +2102,19 @@ enum MeetingASRRunner {
         maxProbeSeconds: Double = 25.0,
         skipping: [Range<Int>] = []
     ) -> (activeSeconds: Double, probeSamples: [Float]) {
-        let (activeSec, spans) = activeAudioSpans(samples, thresholdRMS: thresholdRMS, skipping: skipping)
+        (try? buildSystemSpeechProbeBuffer(
+            in: MeetingAudioTrack(samples: samples), thresholdRMS: thresholdRMS, maxProbeSeconds: maxProbeSeconds,
+            skipping: skipping)) ?? (activeSeconds: 0, probeSamples: [])
+    }
+
+    /// The same for a track that may be on disk. Only the probe itself is kept in memory.
+    static func buildSystemSpeechProbeBuffer(
+        in track: MeetingAudioTrack,
+        thresholdRMS: Float = 0.008,
+        maxProbeSeconds: Double = 25.0,
+        skipping: [Range<Int>] = []
+    ) throws -> (activeSeconds: Double, probeSamples: [Float]) {
+        let (activeSec, spans) = try activeAudioSpans(in: track, thresholdRMS: thresholdRMS, skipping: skipping)
         guard activeSec >= 0.4, !spans.isEmpty else { return (activeSec, []) }
 
         let maxSamples = max(sr, Int((maxProbeSeconds * Double(sr)).rounded()))
@@ -2103,7 +2127,7 @@ enum MeetingASRRunner {
         if totalSpanSamples <= maxSamples {
             for (idx, span) in spans.enumerated() {
                 if idx > 0 { probe.append(contentsOf: sep) }
-                probe.append(contentsOf: samples[span.startSample..<span.endSample])
+                try probe.append(contentsOf: track.read(span.startSample..<span.endSample))
             }
         } else {
             // Sample up to 5 evenly-spaced 5 s windows across the active spans (start -> end).
@@ -2125,7 +2149,7 @@ enum MeetingASRRunner {
                     let s1 = min(span.endSample, s0 + slotSamples)
                     if s1 > s0 {
                         if !probe.isEmpty { probe.append(contentsOf: sep) }
-                        probe.append(contentsOf: samples[s0..<s1])
+                        try probe.append(contentsOf: track.read(s0..<s1))
                     }
                     targetIdx += 1
                 }
@@ -2140,13 +2164,13 @@ enum MeetingASRRunner {
     /// (preventing isolated macOS chimes, music, or SFX in an in-person room recording from
     /// disabling microphone multi-speaker diarization).
     static func systemTrackHasRemoteSpeech(
-        sysSamples: [Float],
+        sys: MeetingAudioTrack,
         engine: MeetingASREngineID,
         computeUnits: MLComputeUnits,
         musicOnly: [Range<Int>] = []
-    ) async -> Bool {
+    ) async throws -> Bool {
         // Lyrics are words too: a song must not pass for somebody on a call.
-        let (activeSec, probe) = buildSystemSpeechProbeBuffer(sysSamples, thresholdRMS: 0.008, skipping: musicOnly)
+        let (activeSec, probe) = try buildSystemSpeechProbeBuffer(in: sys, thresholdRMS: 0.008, skipping: musicOnly)
         guard activeSec >= 0.4, !probe.isEmpty else { return false }
         let coreEngine: MeetingASREngineID = engine.isNativeCoreML ? engine : .fluidPro
         do {
@@ -2159,7 +2183,7 @@ enum MeetingASRRunner {
             let meaningfulWords = res.words.filter { w in
                 w.text.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
             }
-            let minWords = (Double(sysSamples.count) / Double(sr)) < 10.0 ? 1 : 2
+            let minWords = sys.durationSeconds < 10.0 ? 1 : 2
             return meaningfulWords.count >= minWords
         } catch {
             // If probe ASR fails unexpectedly, fall back conservatively to active duration check
@@ -2801,7 +2825,8 @@ enum MeetingFinalizer {
 
     /// Where only music is playing on each track, or nothing when music suppression is off.
     static func musicOnlyRanges(
-        mic: [Float], sys: [Float], options: Options, progress: (@Sendable (String) -> Void)? = nil
+        mic: MeetingAudioTrack, sys: MeetingAudioTrack, options: Options,
+        progress: (@Sendable (String) -> Void)? = nil
     ) -> MusicRanges {
         guard options.suppressMusic else { return ([], []) }
         progress?("Listening for background music…")
@@ -2825,7 +2850,9 @@ enum MeetingFinalizer {
         mic: [Float], sys: [Float], dualChannel: Bool, options: Options, music: MusicRanges? = nil,
         progress: (@Sendable (String) -> Void)? = nil
     ) async -> (mic: [Float], sys: [Float]) {
-        let music = music ?? musicOnlyRanges(mic: mic, sys: sys, options: options, progress: progress)
+        let music = music ?? musicOnlyRanges(
+            mic: MeetingAudioTrack(samples: mic), sys: MeetingAudioTrack(samples: sys), options: options,
+            progress: progress)
         var out = (mic: options.quietKeystrokes ? KeystrokeTransientGate.quietingIsolatedClicks(in: mic) : mic, sys: sys)
         if options.denoiseBeforeTranscribe,
            let cleaned = await denoiseForTranscription(
@@ -3331,6 +3358,7 @@ enum MeetingFinalizer {
         at sessionDir: URL,
         options: Options = Options(),
         allowMultiMicRouting: Bool = true,
+        sliceTranscriber: MeetingLongSessionFinalizer.SliceTranscriber? = nil,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
@@ -3451,49 +3479,55 @@ enum MeetingFinalizer {
             return try await processMultiMicSession(at: sessionDir, options: resolvedOpts, progress: progress)
         }
 
-        // Load 16 kHz mono samples from hot WAV chunks, or transparently decode Tier 2 `.m4a`
-        // archives if the user is re-transcribing a previously archived meeting.
-        let micSamples = MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
-        let sysSamples = MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
+        // Open 16 kHz mono audio from hot WAV chunks, or from the Tier 2 `.m4a` archives if the user is
+        // re-transcribing a previously archived meeting. A long session is only ever read in parts:
+        // everything below takes the tracks, never the samples.
+        var micAudio = try MeetingStorageTier.openChannel(.mic, in: sessionDir)
+        var sysAudio = try MeetingStorageTier.openChannel(.system, in: sessionDir)
 
         var doc: MeetingTranscriptDocument
-        let sysHasSpeech = !sysSamples.isEmpty
-            && MeetingASRRunner.activeAudioSpans(sysSamples, thresholdRMS: 0.008).activeSeconds >= 0.4
-        let totalDurSec = Double(max(micSamples.count, sysSamples.count)) / 16_000.0
+        let totalDurSec = max(micAudio.durationSeconds, sysAudio.durationSeconds)
 
         // Music, key clicks and LocalVQE: diarization and ASR read the cleaned audio, while sound tagging
         // and the archived recording keep the original. Long sessions clean each bounded slice
-        // instead, so memory never holds a second copy of a multi-hour recording.
+        // instead, so memory never holds a multi-hour recording.
         let useBoundedSlicing = resolvedOpts.enableBoundedSlicing
             && totalDurSec > MeetingLongSessionFinalizer.rollingThresholdSeconds
-        var procMic = micSamples
-        var procSys = sysSamples
+        if !useBoundedSlicing {
+            micAudio = MeetingAudioTrack(samples: try micAudio.readAll())
+            sysAudio = MeetingAudioTrack(samples: try sysAudio.readAll())
+        }
+        let sysHasSpeech = try MeetingASRRunner.activeAudioSpans(in: sysAudio, thresholdRMS: 0.008).activeSeconds >= 0.4
+        // The cleaned audio of a short session. Empty for a long one.
+        var procMic: [Float] = []
+        var procSys: [Float] = []
         if !useBoundedSlicing {
             (procMic, procSys) = await prepareForTranscription(
-                mic: micSamples, sys: sysSamples, dualChannel: captureMode == .dualChannel && sysHasSpeech,
+                mic: try micAudio.readAll(), sys: try sysAudio.readAll(),
+                dualChannel: captureMode == .dualChannel && sysHasSpeech,
                 options: resolvedOpts, progress: progress)
         }
 
         if useBoundedSlicing {
             doc = try await MeetingLongSessionFinalizer.processBounded(
                 id: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
-                micSamples: procMic, sysSamples: procSys,
+                mic: micAudio, sys: sysAudio,
                 micSourceURL: micDir, sysSourceURL: sysDir,
                 micAnchors: micAnchors, sysAnchors: sysAnchors,
                 excludedSpans: dictationSpans, captureMode: captureMode,
-                options: resolvedOpts, progress: progress)
-        } else if captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
+                options: resolvedOpts, transcriber: sliceTranscriber, progress: progress)
+        } else if captureMode == .dualChannel && !micAudio.isEmpty && sysHasSpeech {
             doc = try await processDualChannelSamples(
                 id: sessionID, title: title,
                 micSamples: procMic, sysSamples: procSys,
                 micSourceURL: micDir, sysSourceURL: sysDir,
                 micAnchors: micAnchors, sysAnchors: sysAnchors,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
-        } else if !micSamples.isEmpty {
+        } else if !micAudio.isEmpty {
             doc = try await processSingleChannelSamples(
                 id: sessionID, title: title, samples: procMic, audioSourceURL: micDir,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
-        } else if !sysSamples.isEmpty {
+        } else if !sysAudio.isEmpty {
             doc = try await processSingleChannelSamples(
                 id: sessionID, title: title, samples: procSys, audioSourceURL: sysDir,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
@@ -3617,24 +3651,24 @@ enum MeetingFinalizer {
             progress?("Tagging background sounds & audio events…")
             let micMapper = MeetingTimelineMapper(anchors: micAnchors)
             let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
-            if doc.captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
+            if doc.captureMode == .dualChannel && !micAudio.isEmpty && sysHasSpeech {
                 doc.soundEvents = MeetingSoundEventDetector.shared.detectDualChannel(
-                    micSamples: micSamples,
-                    sysSamples: sysSamples,
+                    mic: micAudio,
+                    sys: sysAudio,
                     micMapper: micMapper,
                     sysMapper: sysMapper,
                     excludedSpans: dictationSpans
                 )
-            } else if !micSamples.isEmpty {
+            } else if !micAudio.isEmpty {
                 doc.soundEvents = MeetingSoundEventDetector.shared.detect(
-                    samples16k: micSamples,
+                    in: micAudio,
                     channel: .mic,
                     mapper: micMapper,
                     excludedSpans: dictationSpans
                 )
-            } else if !sysSamples.isEmpty {
+            } else if !sysAudio.isEmpty {
                 doc.soundEvents = MeetingSoundEventDetector.shared.detect(
-                    samples16k: sysSamples,
+                    in: sysAudio,
                     channel: .system,
                     mapper: sysMapper
                 )
@@ -3648,7 +3682,10 @@ enum MeetingFinalizer {
             if MeetingEmotionAnalyzer.isModelCached {
                 progress?("Reading the room…")
                 doc.segments = await MeetingEmotionAnalyzer.shared.annotate(
-                    segments: doc.segments, mic: procMic, sys: procSys, progress: progress)
+                    segments: doc.segments,
+                    mic: useBoundedSlicing ? micAudio : MeetingAudioTrack(samples: procMic),
+                    sys: useBoundedSlicing ? sysAudio : MeetingAudioTrack(samples: procSys),
+                    progress: progress)
                 doc.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
                 enriched = true
             } else {
@@ -3672,12 +3709,13 @@ enum MeetingFinalizer {
                 progress?("Compressing & archiving meeting audio…")
                 MeetingStorageTier.archiveToCompactTier(
                     in: sessionDir,
-                    micSamples: micSamples,
-                    sysSamples: sysSamples,
+                    mic: micAudio,
+                    sys: sysAudio,
                     deleteRawWAVs: resolvedOpts.archiveToCompactTier
                 )
-            } else if WaveformCache.load(in: sessionDir) == nil, !micSamples.isEmpty || !sysSamples.isEmpty {
-                let wf = WaveformCache.compute(mic: micSamples, sys: sysSamples)
+            } else if WaveformCache.load(in: sessionDir) == nil,
+                      let wf = try? WaveformCache.compute(mic: micAudio, sys: sysAudio)
+            {
                 WaveformCache.save(wf, in: sessionDir)
             }
         }

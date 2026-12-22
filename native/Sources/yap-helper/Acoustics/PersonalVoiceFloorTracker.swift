@@ -21,6 +21,9 @@ struct PersonalVoiceFloorTracker: Codable, Equatable, Sendable {
     static let maxLearnedSeconds: Float = 600
     /// What a saved level may be. Anything else was not written by `observe`.
     static let storedRange: ClosedRange<Float> = -90 ... 0
+    /// What `observe` can arrive at.
+    private static let quietRange: ClosedRange<Float> = -52 ... -10
+    private static let typicalRange: ClosedRange<Float> = -52 ... -6
 
     init() {}
 
@@ -38,6 +41,17 @@ struct PersonalVoiceFloorTracker: Codable, Equatable, Sendable {
             throw DecodingError.dataCorrupted(.init(
                 codingPath: decoder.codingPath, debugDescription: "voice level out of range"))
         }
+        self = bounded
+    }
+
+    /// The same levels, within what can be learned. A level that is not a number starts over.
+    var bounded: PersonalVoiceFloorTracker {
+        guard quietDB.isFinite, typicalDB.isFinite, learnedSeconds.isFinite else { return PersonalVoiceFloorTracker() }
+        var levels = self
+        levels.quietDB = min(Self.quietRange.upperBound, max(Self.quietRange.lowerBound, quietDB))
+        levels.typicalDB = min(Self.typicalRange.upperBound, max(levels.quietDB, typicalDB))
+        levels.learnedSeconds = min(Self.maxLearnedSeconds, max(0, learnedSeconds))
+        return levels
     }
 
     /// The quiet end of this person's speech, always within `floorRange`.
@@ -51,9 +65,8 @@ struct PersonalVoiceFloorTracker: Codable, Equatable, Sendable {
         let step = min(seconds, 0.1) * max(3, 60 / (1 + learnedSeconds * 1.5))
         quietDB += db > quietDB ? step * 0.15 : -step * 0.85
         typicalDB += db > typicalDB ? step * 0.5 : -step * 0.5
-        quietDB = min(-10, max(-52, quietDB))
-        typicalDB = min(-6, max(quietDB, typicalDB))
-        learnedSeconds = min(Self.maxLearnedSeconds, learnedSeconds + min(seconds, 0.1))
+        learnedSeconds += min(seconds, 0.1)
+        self = bounded
     }
 
     /// The level above which sound counts as this person talking. Never above `standard` (the
@@ -110,22 +123,36 @@ final class VoiceLearningPolicy: @unchecked Sendable {
     private var isMuted: Bool?
     private var isVaultOn: Bool?
     private var openSince: TimeInterval?
+    private struct Listener {
+        weak var owner: AnyObject?
+        var locked: () -> Void
+    }
+    private var listeners: [Listener] = []
+
+    /// Calls `locked` whenever a lock comes on, for as long as `owner` lives. Not for an audio thread.
+    func whenLocked(_ owner: AnyObject, _ locked: @escaping () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        listeners.removeAll { $0.owner == nil }
+        listeners.append(Listener(owner: owner, locked: locked))
+    }
 
     /// Ambient's Privacy Mute, which is this Mac's Privacy Lock.
     func setPrivacyMuted(_ muted: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        lock.lock(); defer { lock.unlock() }
-        isMuted = muted
-        update(now)
+        update(now) { isMuted = muted }
     }
 
     func setVaultOn(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        lock.lock(); defer { lock.unlock() }
-        isVaultOn = on
-        update(now)
+        update(now) { isVaultOn = on }
     }
 
-    private func update(_ now: TimeInterval) {
+    private func update(_ now: TimeInterval, _ change: () -> Void) {
+        lock.lock()
+        change()
+        let wasOpen = openSince != nil
         openSince = isMuted == false && isVaultOn == false ? openSince ?? now : nil
+        let told = wasOpen && openSince == nil ? listeners : []
+        lock.unlock()
+        for listener in told where listener.owner != nil { listener.locked() }
     }
 
     /// Whether what was heard from `start` (system uptime) until now may be kept: no lock is on, and
@@ -138,38 +165,88 @@ final class VoiceLearningPolicy: @unchecked Sendable {
 
 /// Remembers the learned levels between launches: a handful of decibel figures, no audio.
 /// Kept apart per use, because a desk mic and a room do not hear the same person equally loudly.
-enum PersonalVoiceFloorStore {
-    enum Use: String { case dictation, meeting, ambient }
+///
+/// One small JSON file for each use, in a folder of its own (see `PrivateFolder`). Files are written on
+/// a queue, so ending a dictation never waits for the disk.
+final class PersonalVoiceFloorStore: @unchecked Sendable {
+    enum Use: String, CaseIterable, Sendable { case dictation, meeting, ambient }
+
+    static let shared = PersonalVoiceFloorStore()
+    static let defaultDirectory = Paths.support.appendingPathComponent("voice-levels", isDirectory: true)
 
     /// Three numbers and their names. Anything longer is not ours and is not parsed.
     static let maxStoredBytes = 256
 
-    static func load(
-        _ use: Use, from defaults: UserDefaults = .standard,
-        underTest: Bool = TestDataGuard.isRunningUnderXCTest
-    ) -> PersonalVoiceFloorTracker {
-        guard !(underTest && defaults === UserDefaults.standard),
-              let data = defaults.data(forKey: key(use)), data.count <= maxStoredBytes,
-              let saved = try? JSONDecoder().decode(PersonalVoiceFloorTracker.self, from: data)
-        else { return PersonalVoiceFloorTracker() }
-        return saved
+    let directory: URL
+    private let lockWait: TimeInterval
+    private let queue = DispatchQueue(label: "yap.voice-levels", qos: .utility)
+    private let lock = NSLock()
+    /// What is in the files, or about to be. Only levels that were allowed to be kept get here.
+    private var known: [Use: PersonalVoiceFloorTracker] = [:]
+
+    init(directory: URL = PersonalVoiceFloorStore.defaultDirectory, lockWait: TimeInterval = 0.5) {
+        self.directory = directory
+        self.lockWait = lockWait
+    }
+
+    func load(_ use: Use) -> PersonalVoiceFloorTracker {
+        lock.lock(); defer { lock.unlock() }
+        if let known = known[use] { return known }
+        let found = (try? read(use)) ?? PersonalVoiceFloorTracker()
+        known[use] = found
+        return found
     }
 
     /// Ends a stretch of listening and returns the levels to go on with: `learned` when it may be
     /// kept, or else what was remembered before, so nothing heard under a lock is written later.
-    static func settle(
+    func settle(
         _ learned: PersonalVoiceFloorTracker, _ use: Use, heardSince start: TimeInterval,
-        to defaults: UserDefaults = .standard, policy: VoiceLearningPolicy = .shared,
-        underTest: Bool = TestDataGuard.isRunningUnderXCTest
+        policy: VoiceLearningPolicy = .shared
     ) -> PersonalVoiceFloorTracker {
-        guard policy.mayPersist(heardSince: start) else { return load(use, from: defaults, underTest: underTest) }
-        if !(underTest && defaults === UserDefaults.standard), learned.learnedSeconds > 2,
-           let data = try? JSONEncoder().encode(learned)
-        {
-            defaults.set(data, forKey: key(use))
+        let before = load(use)
+        guard policy.mayPersist(heardSince: start) else { return before }
+        let learned = learned.bounded
+        guard learned.learnedSeconds > 2, learned != before else { return learned }
+        lock.lock()
+        known[use] = learned
+        lock.unlock()
+        queue.async { [self] in
+            // Asked again when the file is about to take its place: a lock may have come on since.
+            let isKept = (try? write(learned, use) { policy.mayPersist(heardSince: start) }) ?? false
+            guard !isKept, !policy.mayPersist(heardSince: start) else { return }
+            lock.lock()
+            if known[use] == learned { known[use] = before }
+            lock.unlock()
         }
         return learned
     }
 
-    private static func key(_ use: Use) -> String { "yap.acoustics.voiceFloor.\(use.rawValue)" }
+    /// Waits until everything settled so far is in its file.
+    func flush() { queue.sync {} }
+
+    // MARK: Files
+
+    static func fileName(_ use: Use) -> String { "\(use.rawValue).json" }
+
+    /// A test must never read or change the levels of whoever runs it.
+    private var isOffLimits: Bool { TestDataGuard.refusesToTouch(directory) }
+
+    /// Nil when nothing was saved. Throws when what is there cannot be trusted.
+    func read(_ use: Use) throws -> PersonalVoiceFloorTracker? {
+        guard !isOffLimits, let folder = try PrivateFolder.open(directory, creating: false),
+              let data = try folder.read(Self.fileName(use), maxBytes: Self.maxStoredBytes) else { return nil }
+        return try JSONDecoder().decode(PersonalVoiceFloorTracker.self, from: data)
+    }
+
+    /// Whether the file was written.
+    @discardableResult
+    func write(_ levels: PersonalVoiceFloorTracker, _ use: Use, isWanted: () -> Bool = { true }) throws -> Bool {
+        guard !isOffLimits, isWanted() else { return false }
+        let data = try JSONEncoder().encode(levels.bounded)
+        guard data.count <= Self.maxStoredBytes, let folder = try PrivateFolder.open(directory, creating: true)
+        else { return false }
+        return try folder.withLock(waiting: lockWait) {
+            try folder.write(data, to: Self.fileName(use), isWanted: isWanted)
+        }
+    }
 }

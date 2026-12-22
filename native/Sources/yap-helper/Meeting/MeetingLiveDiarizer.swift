@@ -599,7 +599,9 @@ final class LiveSpeakerIdentityTracker {
         probStartSeconds: Double,
         frameDurationSeconds: Double = 0.01
     ) -> [(slot: Int, samples: [Float], spanStartSeconds: Double)] {
-        guard frameCount > 0, numSpeakers > 0, probabilities.count >= frameCount * numSpeakers else {
+        guard frameCount > 0, numSpeakers > 0, probabilities.count >= frameCount * numSpeakers,
+              frameDurationSeconds.isFinite, frameDurationSeconds >= SpeakerProbabilityMatrix.minFrameSeconds
+        else {
             return []
         }
 

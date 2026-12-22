@@ -336,16 +336,23 @@ enum MusicSuppressor {
     static func musicOnlyRanges(
         in samples: [Float], classifier: MeetingSoundEventDetector? = .shared, patience: Patience? = nil
     ) -> [Range<Int>] {
-        guard samples.count >= 16_000 else { return [] }
-        let verdicts: [Verdict]
         if let classifier {
-            verdicts = classifier.musicVerdicts(
-                samples16k: samples,
-                patience: patience ?? .recording(seconds: Double(samples.count) / 16_000)) ?? []
-        } else {
-            verdicts = toneVerdicts(in: samples)
+            return musicOnlyRanges(in: MeetingAudioTrack(samples: samples), classifier: classifier, patience: patience)
         }
-        return musicOnlyRanges(verdicts).compactMap { r in
+        return samples.count >= 16_000 ? withAttackGrace(toneVerdicts(in: samples)) : []
+    }
+
+    /// The same for a track that may be on disk, one window at a time.
+    static func musicOnlyRanges(
+        in track: MeetingAudioTrack, classifier: MeetingSoundEventDetector, patience: Patience? = nil
+    ) -> [Range<Int>] {
+        guard track.count >= 16_000 else { return [] }
+        return withAttackGrace(
+            classifier.musicVerdicts(in: track, patience: patience ?? .recording(seconds: track.durationSeconds)) ?? [])
+    }
+
+    private static func withAttackGrace(_ verdicts: [Verdict]) -> [Range<Int>] {
+        musicOnlyRanges(verdicts).compactMap { r in
             r.count > attackGraceSamples ? r.lowerBound..<(r.upperBound - attackGraceSamples) : nil
         }
     }

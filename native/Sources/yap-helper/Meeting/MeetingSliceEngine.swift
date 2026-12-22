@@ -1661,14 +1661,20 @@ enum MeetingLongSessionFinalizer {
         return windows
     }
 
-    /// Runs bounded-slice finalization over `micSamples` / `sysSamples` when duration exceeds 12 min.
+    /// Turns the audio of one slice into a transcript, with times counted from the start of the slice.
+    /// Yap's models do it unless a test passes something else.
+    typealias SliceTranscriber = @Sendable (SliceWindow, _ mic: [Float], _ sys: [Float]) async throws
+        -> MeetingTranscriptDocument
+
+    /// Runs bounded-slice finalization when duration exceeds 12 min. Of the recording itself, memory
+    /// holds one slice at a time, however long the session was.
     static func processBounded(
         id: String,
         title: String,
         createdAt: String,
         endedAt: String?,
-        micSamples: [Float],
-        sysSamples: [Float],
+        mic: MeetingAudioTrack,
+        sys: MeetingAudioTrack,
         micSourceURL: URL,
         sysSourceURL: URL,
         micAnchors: [MeetingTimeAnchor],
@@ -1676,23 +1682,24 @@ enum MeetingLongSessionFinalizer {
         excludedSpans: [(start: Double, end: Double)],
         captureMode: MeetingCaptureMode,
         options: MeetingFinalizer.Options,
+        transcriber: SliceTranscriber? = nil,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let totalStart = Date()
         let sr = 16_000.0
-        let totalSamples = max(micSamples.count, sysSamples.count)
+        let totalSamples = max(mic.count, sys.count)
         let totalDuration = Double(totalSamples) / sr
         let windows = planWindows(totalDurationSeconds: totalDuration)
 
         let micMapper = MeetingTimelineMapper(anchors: micAnchors)
         let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
         // Judged once over the whole recording: a slice edge would cost each side its context.
-        let music = MeetingFinalizer.musicOnlyRanges(mic: micSamples, sys: sysSamples, options: options, progress: progress)
+        let music = MeetingFinalizer.musicOnlyRanges(mic: mic, sys: sys, options: options, progress: progress)
         let isDual: Bool
-        if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+        if captureMode == .dualChannel && !mic.isEmpty && !sys.isEmpty {
             progress?("Checking system audio for remote speakers…")
-            isDual = await MeetingASRRunner.systemTrackHasRemoteSpeech(
-                sysSamples: sysSamples,
+            isDual = try await MeetingASRRunner.systemTrackHasRemoteSpeech(
+                sys: sys,
                 engine: options.asrEngine,
                 computeUnits: options.computeUnits,
                 musicOnly: music.sys
@@ -1724,8 +1731,8 @@ enum MeetingLongSessionFinalizer {
             }
 
             let sliceDoc: MeetingTranscriptDocument
-            var mSlice = s0 < micSamples.count ? Array(micSamples[s0..<min(s1, micSamples.count)]) : []
-            var sysSlice = s0 < sysSamples.count ? Array(sysSamples[s0..<min(s1, sysSamples.count)]) : []
+            var mSlice = try mic.read(s0..<s1)
+            var sysSlice = try sys.read(s0..<s1)
             func local(_ ranges: [Range<Int>]) -> [Range<Int>] {
                 ranges.compactMap { r in
                     let lo = max(r.lowerBound, s0), hi = min(r.upperBound, s1)
@@ -1735,7 +1742,9 @@ enum MeetingLongSessionFinalizer {
             (mSlice, sysSlice) = await MeetingFinalizer.prepareForTranscription(
                 mic: mSlice, sys: sysSlice, dualChannel: isDual, options: options,
                 music: (local(music.mic), local(music.sys)), progress: progress)
-            if isDual {
+            if let transcriber {
+                sliceDoc = try await transcriber(win, mSlice, sysSlice)
+            } else if isDual {
                 // Shift anchors into slice-local coordinates for accurate drift alignment.
                 let sliceMicAnchors = sliceAnchors(from: micMapper, startSample: Int64(s0), endSample: Int64(s1), startSec: win.startSeconds)
                 let sliceSysAnchors = sliceAnchors(from: sysMapper, startSample: Int64(s0), endSample: Int64(s1), startSec: win.startSeconds)
@@ -1747,8 +1756,8 @@ enum MeetingLongSessionFinalizer {
                     excludedSpans: sliceExcluded, options: options,
                     fallbackToSingleMicWhenRemoteSilent: false)
             } else {
-                let srcURL = !micSamples.isEmpty ? micSourceURL : sysSourceURL
-                let slice = !micSamples.isEmpty ? mSlice : sysSlice
+                let srcURL = !mic.isEmpty ? micSourceURL : sysSourceURL
+                let slice = !mic.isEmpty ? mSlice : sysSlice
                 sliceDoc = try await MeetingFinalizer.processSingleChannelSamples(
                     id: "\(id)-s\(win.index)", title: title,
                     samples: slice, audioSourceURL: srcURL,
@@ -1760,7 +1769,7 @@ enum MeetingLongSessionFinalizer {
                 auxEmbeddings = await MeetingSpeakerEmbedder.shared.campPlusEmbeddings(
                     segments: sliceDoc.segments,
                     speakerIds: sliceDoc.speakers.map(\.id),
-                    mic: isDual || !micSamples.isEmpty ? mSlice : [],
+                    mic: isDual || !mic.isEmpty ? mSlice : [],
                     sys: sysSlice)
             }
             stitcher.ingestSlice(

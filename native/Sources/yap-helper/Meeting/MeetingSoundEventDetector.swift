@@ -320,21 +320,31 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
     /// there is no answer to rely on: the model is not installed or would not load, or it ran out of
     /// `patience`. Windows too short, too quiet or unreadable count as not music.
     func musicVerdicts(
-        samples16k: [Float], patience: MusicSuppressor.Patience
+        in track: MeetingAudioTrack, patience: MusicSuppressor.Patience
     ) -> [MusicSuppressor.Verdict]? {
         guard isAvailable else { return nil }
         return musicWork.run(stallSeconds: patience.stallSeconds, totalSeconds: patience.totalSeconds) { [self] run in
             guard ensureLoaded(), let model, run.step() else { return nil }
-            return Self.musicVerdicts(samples16k: samples16k, labels: labels, isWanted: run.step) { window in
+            return Self.musicVerdicts(in: track, labels: labels, isWanted: run.step) { window in
                 predictWindow(window, offset: 0, count: window.count, model: model)
             }
         }
     }
 
-    /// The judging itself, with the model passed in. `isWanted` is asked after every window; nil when
-    /// it says no.
+    func musicVerdicts(samples16k: [Float], patience: MusicSuppressor.Patience) -> [MusicSuppressor.Verdict]? {
+        musicVerdicts(in: MeetingAudioTrack(samples: samples16k), patience: patience)
+    }
+
     static func musicVerdicts(
-        samples16k: [Float], labels: [String], isWanted: () -> Bool = { true },
+        samples16k: [Float], labels: [String], classify: ([Float]) -> [Float]?
+    ) -> [MusicSuppressor.Verdict]? {
+        musicVerdicts(in: MeetingAudioTrack(samples: samples16k), labels: labels, classify: classify)
+    }
+
+    /// The judging itself, with the model passed in. Reads one window at a time. `isWanted` is asked
+    /// after every window; nil when it says no, or when the audio cannot be read.
+    static func musicVerdicts(
+        in track: MeetingAudioTrack, labels: [String], isWanted: () -> Bool = { true },
         classify: ([Float]) -> [Float]?
     ) -> [MusicSuppressor.Verdict]? {
         let speechIdx = labels.indices.filter { speechRawLabels.contains(labels[$0]) }
@@ -342,18 +352,17 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         guard !speechIdx.isEmpty, !musicIdx.isEmpty else { return nil }
         var out: [MusicSuppressor.Verdict] = []
         var offset = 0
-        while offset < samples16k.count {
-            let end = min(samples16k.count, offset + windowSamples)
+        while offset < track.count {
+            let end = min(track.count, offset + windowSamples)
+            guard let window = try? track.read(offset..<end) else { return nil }
             var isMusic = false
             var rms: Float = 0
-            samples16k.withUnsafeBufferPointer {
-                vDSP_rmsqv($0.baseAddress! + offset, 1, &rms, vDSP_Length(end - offset))
-            }
+            vDSP_rmsqv(window, 1, &rms, vDSP_Length(window.count))
             // Quiet windows are turned up to -30 dB first. The model hears less speech in quiet audio,
             // and someone across the room would otherwise be taken for part of the music.
             let gain = min(40, max(1, 0.0316 / max(rms, 1e-6)))
             if end - offset >= sampleRate, rms.isFinite, rms >= 0.0008,
-               let probs = classify(samples16k[offset..<end].map { $0 * gain }),
+               let probs = classify(window.map { $0 * gain }),
                isReadable(probs, classes: labels.count)
             {
                 let speech = speechIdx.reduce(Float(0)) { max($0, probs[$1]) }
@@ -362,7 +371,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
             }
             out.append(.init(start: offset, end: end, isMusicOnly: isMusic))
             guard isWanted() else { return nil }
-            if end == samples16k.count { break }
+            if end == track.count { break }
             offset += hopSamples
         }
         return out
@@ -381,11 +390,22 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         mapper: MeetingTimelineMapper? = nil,
         excludedSpans: [(start: Double, end: Double)] = []
     ) -> [MeetingSoundEvent] {
-        guard !samples16k.isEmpty, ensureLoaded(), let model, !labels.isEmpty else {
+        detect(
+            in: MeetingAudioTrack(samples: samples16k), channel: channel, mapper: mapper, excludedSpans: excludedSpans)
+    }
+
+    /// The same for a track that may be on disk, one window at a time.
+    func detect(
+        in track: MeetingAudioTrack,
+        channel: MeetingChannel,
+        mapper: MeetingTimelineMapper? = nil,
+        excludedSpans: [(start: Double, end: Double)] = []
+    ) -> [MeetingSoundEvent] {
+        guard !track.isEmpty, ensureLoaded(), let model, !labels.isEmpty else {
             return []
         }
 
-        let total = samples16k.count
+        let total = track.count
         let win = Self.windowSamples
         let hop = Self.hopSamples
         var rawHits: [(label: String, category: String, start: Double, end: Double, confidence: Double)] = []
@@ -397,13 +417,11 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
             // Skip tiny tail fragments (< 0.4 s) and pure silence (check both RMS and peak so brief
             // transients like sneezes, coughs, and door knocks inside a quiet 2.55 s window pass).
             if count >= Int(0.4 * Double(Self.sampleRate)) {
+                guard let window = try? track.read(offset..<endIdx) else { break }
                 var rms: Float = 0
                 var peak: Float = 0
-                samples16k.withUnsafeBufferPointer { buf in
-                    let base = buf.baseAddress! + offset
-                    vDSP_rmsqv(base, 1, &rms, vDSP_Length(count))
-                    vDSP_maxmgv(base, 1, &peak, vDSP_Length(count))
-                }
+                vDSP_rmsqv(window, 1, &rms, vDSP_Length(count))
+                vDSP_maxmgv(window, 1, &peak, vDSP_Length(count))
                 if rms >= 0.0015 || peak >= 0.015 {
                     let nominalStart = Double(offset) / Double(Self.sampleRate)
                     let nominalEnd = Double(endIdx) / Double(Self.sampleRate)
@@ -411,7 +429,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
                     let t1 = mapper?.sessionTime(forNominalSeconds: nominalEnd) ?? nominalEnd
                     let mid = 0.5 * (t0 + t1)
                     let isExcluded = excludedSpans.contains { mid >= $0.start && mid <= $0.end }
-                    if !isExcluded, let probs = predictWindow(samples16k, offset: offset, count: count, model: model) {
+                    if !isExcluded, let probs = predictWindow(window, offset: 0, count: count, model: model) {
                         let windowHits = Self.extractWindowEvents(
                             probs: probs,
                             labels: labels,
@@ -438,8 +456,20 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         sysMapper: MeetingTimelineMapper? = nil,
         excludedSpans: [(start: Double, end: Double)] = []
     ) -> [MeetingSoundEvent] {
-        let micEvents = detect(samples16k: micSamples, channel: .mic, mapper: micMapper, excludedSpans: excludedSpans)
-        let sysEvents = detect(samples16k: sysSamples, channel: .system, mapper: sysMapper, excludedSpans: [])
+        detectDualChannel(
+            mic: MeetingAudioTrack(samples: micSamples), sys: MeetingAudioTrack(samples: sysSamples),
+            micMapper: micMapper, sysMapper: sysMapper, excludedSpans: excludedSpans)
+    }
+
+    func detectDualChannel(
+        mic: MeetingAudioTrack,
+        sys: MeetingAudioTrack,
+        micMapper: MeetingTimelineMapper? = nil,
+        sysMapper: MeetingTimelineMapper? = nil,
+        excludedSpans: [(start: Double, end: Double)] = []
+    ) -> [MeetingSoundEvent] {
+        let micEvents = detect(in: mic, channel: .mic, mapper: micMapper, excludedSpans: excludedSpans)
+        let sysEvents = detect(in: sys, channel: .system, mapper: sysMapper, excludedSpans: [])
         return Self.deduplicateAcrossChannels(micEvents + sysEvents)
     }
 

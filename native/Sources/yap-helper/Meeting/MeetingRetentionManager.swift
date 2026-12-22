@@ -37,6 +37,21 @@ struct WaveformCache: Codable, Equatable, Sendable {
         return WaveformCache(binCount: binCount, mic: micBins, sys: sysBins, mixed: mixedBins)
     }
 
+    /// The same from tracks that may be on disk, a chunk at a time.
+    static func compute(
+        mic: MeetingAudioTrack, sys: MeetingAudioTrack, binCount: Int = MeetingAudioPlayer.defaultWaveformBinCount
+    ) throws -> WaveformCache {
+        func bins(_ track: MeetingAudioTrack) throws -> [Float] {
+            guard !track.isEmpty else { return [] }
+            var envelope = MeetingStreamingWaveformAccumulator(binCount: binCount, expectedTotalFrames: Int64(track.count))
+            try track.forEachChunk { chunk, _ in envelope.append(Array(chunk)) }
+            return envelope.finalize()
+        }
+        let micBins = try bins(mic), sysBins = try bins(sys)
+        let mixed = micBins.isEmpty || sysBins.isEmpty ? micBins + sysBins : zip(micBins, sysBins).map { max($0, $1) }
+        return WaveformCache(binCount: binCount, mic: micBins, sys: sysBins, mixed: mixed)
+    }
+
     static func compute(fromPlaybackURL url: URL, binCount: Int = MeetingAudioPlayer.defaultWaveformBinCount) -> WaveformCache? {
         let bins = MeetingAudioPlayer.computeWaveformEnvelope(from: url, binCount: binCount)
         guard !bins.isEmpty else { return nil }
@@ -76,7 +91,13 @@ enum MeetingStorageTier {
     /// Encodes 16 kHz mono Float samples to compact AAC-LC `.m4a` atomically.
     @discardableResult
     static func writeCompactAAC(samples16k: [Float], to destinationURL: URL, bitRate: Int = compactBitRate) -> Bool {
-        guard !samples16k.isEmpty else { return false }
+        writeCompactAAC(track: MeetingAudioTrack(samples: samples16k), to: destinationURL, bitRate: bitRate)
+    }
+
+    /// The same for a track that may be on disk, a chunk at a time.
+    @discardableResult
+    static func writeCompactAAC(track: MeetingAudioTrack, to destinationURL: URL, bitRate: Int = compactBitRate) -> Bool {
+        guard !track.isEmpty else { return false }
         guard let pcmFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 16_000,
@@ -110,16 +131,10 @@ enum MeetingStorageTier {
                     try? fm.removeItem(at: tmpURL)
                     return false
                 }
-                var offset = 0
-                while offset < samples16k.count {
-                    let n = min(chunkFrames, samples16k.count - offset)
-                    buffer.frameLength = AVAudioFrameCount(n)
-                    samples16k.withUnsafeBufferPointer { src in
-                        guard let base = src.baseAddress else { return }
-                        dst.update(from: base.advanced(by: offset), count: n)
-                    }
+                try track.forEachChunk(frames: chunkFrames) { chunk, _ in
+                    buffer.frameLength = AVAudioFrameCount(chunk.count)
+                    dst.update(from: chunk.baseAddress!, count: chunk.count)
                     try outFile.write(from: buffer)
-                    offset += n
                 }
             }
             guard let attrs = try? fm.attributesOfItem(atPath: tmpURL.path),
@@ -177,9 +192,20 @@ enum MeetingStorageTier {
     /// reserves exact output capacity once to avoid 2–3× geometric growth spikes, and treats a
     /// trailing AAC/CAF `file.length` overshoot error after decoded frames as clean EOF.
     static func decodeAudioFileTo16kMono(at url: URL, chunkFrames: Int = 65_536) throws -> [Float] {
+        var samples: [Float] = []
+        let estimated = (audioDurationSeconds(of: url) ?? 0) * 16_000
+        if estimated > 0, estimated <= 1_000_000_000 { samples.reserveCapacity(Int(estimated.rounded(.up)) + 4096) }
+        try decodeAudioFileTo16kMono(at: url, chunkFrames: chunkFrames) { samples.append(contentsOf: $0) }
+        return samples
+    }
+
+    /// The same, handing over each piece as it is decoded and keeping none of them.
+    static func decodeAudioFileTo16kMono(
+        at url: URL, chunkFrames: Int = 65_536, onChunk: (UnsafeBufferPointer<Float>) throws -> Void
+    ) throws {
         let file = try AVAudioFile(forReading: url)
         let inputFormat = file.processingFormat
-        guard inputFormat.sampleRate > 0 else { return [] }
+        guard inputFormat.sampleRate > 0 else { return }
         let targetRate: Double = 16_000
         guard let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -187,23 +213,16 @@ enum MeetingStorageTier {
             channels: 1,
             interleaved: false
         ) else {
-            return []
+            return
         }
 
         let boundedChunk = AVAudioFrameCount(max(4096, min(chunkFrames, 262_144)))
         guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: boundedChunk) else {
-            return []
+            return
         }
 
         let ratio = targetRate / inputFormat.sampleRate
         let totalLength = file.length
-        var samples: [Float] = []
-        if totalLength > 0 {
-            let estimated = Int((Double(totalLength) * ratio).rounded(.up))
-            if estimated > 0 && estimated <= 1_000_000_000 {
-                samples.reserveCapacity(estimated + 4096)
-            }
-        }
 
         var readAny = false
         let readChunk: () throws -> Bool = {
@@ -242,25 +261,26 @@ enum MeetingStorageTier {
             && inputFormat.commonFormat == .pcmFormatFloat32
             && !inputFormat.isInterleaved
         {
-            guard let ch = inputBuffer.floatChannelData?[0] else { return [] }
+            guard let ch = inputBuffer.floatChannelData?[0] else { return }
             while try readChunk() {
-                samples.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(inputBuffer.frameLength)))
+                try onChunk(UnsafeBufferPointer(start: ch, count: Int(inputBuffer.frameLength)))
             }
-            return samples
+            return
         }
 
         // General path: chunked AVAudioConverter to 16 kHz mono Float32.
         guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            return try AudioConverter().resampleAudioFile(url)
+            return try AudioConverter().resampleAudioFile(url).withUnsafeBufferPointer(onChunk)
         }
         converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
         let outCap = AVAudioFrameCount((Double(boundedChunk) * ratio).rounded(.up)) + 4096
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outCap),
               let outCh = outputBuffer.floatChannelData?[0]
         else {
-            return []
+            return
         }
 
+        var hasOutput = false
         var ended = false
         var readError: Error?
         let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
@@ -287,7 +307,7 @@ enum MeetingStorageTier {
             let status = converter.convert(to: outputBuffer, error: &convError, withInputFrom: inputBlock)
             if let readError { throw readError }
             if status == .error {
-                if readAny && !samples.isEmpty { break }
+                if readAny && hasOutput { break }
                 throw convError ?? NSError(
                     domain: "Yap",
                     code: 43,
@@ -295,29 +315,51 @@ enum MeetingStorageTier {
                 )
             }
             if outputBuffer.frameLength > 0 {
-                samples.append(contentsOf: UnsafeBufferPointer(start: outCh, count: Int(outputBuffer.frameLength)))
+                hasOutput = true
+                try onChunk(UnsafeBufferPointer(start: outCh, count: Int(outputBuffer.frameLength)))
             }
             if status == .endOfStream { break }
         }
-        return samples
     }
 
     /// Loads 16 kHz mono Float samples for `channel` from hot WAV chunks if present, transparently
     /// falling back to Tier 2 compact `.m4a` (`mic.m4a` / `sys.m4a`) or `audio.m4a` so
     /// re-transcribe works even after raw WAV deletion.
     static func loadChannelSamples(channel: MeetingChannel, in sessionDir: URL) -> [Float] {
+        firstAudio(
+            of: channel, in: sessionDir,
+            wavFiles: { try? PCM16WAVFile.loadChunksDirectly(in: $0) },
+            audioFile: { try? decodeAudioFileTo16kMono(at: $0) },
+            isEmpty: \.isEmpty) ?? []
+    }
+
+    /// The same audio without loading it. Throws when there is audio that cannot be read or
+    /// unpacked, which must not pass for a recording with nothing in it.
+    static func openChannel(_ channel: MeetingChannel, in sessionDir: URL) throws -> MeetingAudioTrack {
+        try firstAudio(
+            of: channel, in: sessionDir,
+            wavFiles: { try MeetingAudioTrack(wavFilesIn: $0) },
+            audioFile: { try MeetingAudioTrack.decoding($0) },
+            isEmpty: \.isEmpty) ?? MeetingAudioTrack(samples: [])
+    }
+
+    /// The first place that has audio for `channel`, opened with `wavFiles` or `audioFile`.
+    private static func firstAudio<Audio>(
+        of channel: MeetingChannel, in sessionDir: URL,
+        wavFiles: (URL) throws -> Audio?, audioFile: (URL) throws -> Audio?, isEmpty: (Audio) -> Bool
+    ) rethrows -> Audio? {
         let fm = FileManager.default
         // For a peer-imported room package, `audio.m4a` IS the host's full room mix; never let
         // lingering local partial `mic/`/`sys/` WAV chunks override it during re-transcription.
         if CollabSessionState.load(in: sessionDir)?.phase == .packageImported,
            hasUsablePlaybackAudio(in: sessionDir)
         {
-            guard channel != .system else { return [] }
+            guard channel != .system else { return nil }
             for name in ["audio.m4a", "audio.wav"] {
                 let playback = sessionDir.appendingPathComponent(name)
                 if fm.fileExists(atPath: playback.path),
-                   let decoded = try? decodeAudioFileTo16kMono(at: playback),
-                   !decoded.isEmpty
+                   let decoded = try audioFile(playback),
+                   !isEmpty(decoded)
                 {
                     return decoded
                 }
@@ -326,13 +368,13 @@ enum MeetingStorageTier {
 
         let sub = channel == .system ? "sys" : "mic"
         let wavDir = sessionDir.appendingPathComponent(sub, isDirectory: true)
-        if let raw = try? PCM16WAVFile.loadChunksDirectly(in: wavDir), !raw.isEmpty {
+        if let raw = try wavFiles(wavDir), !isEmpty(raw) {
             return raw
         }
         let archiveURL = sessionDir.appendingPathComponent(channel == .system ? sysArchiveName : micArchiveName)
         if fm.fileExists(atPath: archiveURL.path),
-           let decoded = try? decodeAudioFileTo16kMono(at: archiveURL),
-           !decoded.isEmpty
+           let decoded = try audioFile(archiveURL),
+           !isEmpty(decoded)
         {
             return decoded
         }
@@ -345,15 +387,15 @@ enum MeetingStorageTier {
                 for name in ["audio.m4a", "audio.wav"] {
                     let playback = sessionDir.appendingPathComponent(name)
                     if fm.fileExists(atPath: playback.path),
-                       let decoded = try? decodeAudioFileTo16kMono(at: playback),
-                       !decoded.isEmpty
+                       let decoded = try audioFile(playback),
+                       !isEmpty(decoded)
                     {
                         return decoded
                     }
                 }
             }
         }
-        return []
+        return nil
     }
 
     /// Streams sorted 16 kHz PCM16 WAV chunks in `directory` (optionally mixed with a second
@@ -448,16 +490,29 @@ enum MeetingStorageTier {
         sysSamples: [Float],
         deleteRawWAVs: Bool = true
     ) {
+        archiveToCompactTier(
+            in: sessionDir, mic: MeetingAudioTrack(samples: micSamples), sys: MeetingAudioTrack(samples: sysSamples),
+            deleteRawWAVs: deleteRawWAVs)
+    }
+
+    /// The same for tracks that may be on disk, a chunk at a time. Audio that cannot be read is never
+    /// taken for silence: its archive is not written, so the WAV files stay.
+    static func archiveToCompactTier(
+        in sessionDir: URL,
+        mic: MeetingAudioTrack,
+        sys: MeetingAudioTrack,
+        deleteRawWAVs: Bool = true
+    ) {
         let fm = FileManager.default
         guard !MeetingStore.isSessionLocked(sessionDir) else { return }
 
         // Normalize abnormally quiet mic captures (e.g. call-app AGC ducking) before archiving
         // and mixing playback audio so your voice is balanced against remote system audio.
-        let (micSamples, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(micSamples)
+        guard let micGain = try? MeetingBleedGate.quietMicGain(mic) else { return }
+        let mic = mic.scaled(by: micGain)
 
-        // 1. Precompute & save waveform.json while samples are in memory (~4 KB).
-        if !micSamples.isEmpty || !sysSamples.isEmpty {
-            let wf = WaveformCache.compute(mic: micSamples, sys: sysSamples)
+        // 1. Precompute & save waveform.json (~4 KB).
+        if let wf = try? WaveformCache.compute(mic: mic, sys: sys) {
             WaveformCache.save(wf, in: sessionDir)
         }
 
@@ -465,27 +520,21 @@ enum MeetingStorageTier {
         // sessions so future re-finalization / bleed gating keeps separate mic & sys tracks.
         // Single-mic sessions skip the duplicate `mic.m4a` encode and keep only `audio.m4a`
         // (2× faster archival and 50% less disk space).
-        let isSingleMicOnly = !micSamples.isEmpty && sysSamples.isEmpty
-        var micArchived = micSamples.isEmpty
-        if !micSamples.isEmpty && !isSingleMicOnly {
-            micArchived = writeCompactAAC(
-                samples16k: micSamples,
-                to: sessionDir.appendingPathComponent(micArchiveName)
-            )
+        let isSingleMicOnly = !mic.isEmpty && sys.isEmpty
+        var micArchived = mic.isEmpty
+        if !mic.isEmpty && !isSingleMicOnly {
+            micArchived = writeCompactAAC(track: mic, to: sessionDir.appendingPathComponent(micArchiveName))
         }
-        var sysArchived = sysSamples.isEmpty
-        if !sysSamples.isEmpty {
-            sysArchived = writeCompactAAC(
-                samples16k: sysSamples,
-                to: sessionDir.appendingPathComponent(sysArchiveName)
-            )
+        var sysArchived = sys.isEmpty
+        if !sys.isEmpty {
+            sysArchived = writeCompactAAC(track: sys, to: sessionDir.appendingPathComponent(sysArchiveName))
         }
 
         // 3. Ensure mixed playback audio (`audio.m4a`) exists.
         let playbackURL = MeetingStore.ensurePlaybackAudio(
             in: sessionDir,
-            micSamples: micSamples,
-            sysSamples: sysSamples,
+            mic: mic,
+            sys: sys,
             forceRegenerate: true
         )
         if isSingleMicOnly {

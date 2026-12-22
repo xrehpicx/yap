@@ -224,7 +224,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var halStallTicks: Int = 0
 
     private var micOpenedUptime: TimeInterval = 0
-    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.load(.ambient))
+    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.shared.load(.ambient))
     private let gateSys = TwoStageSpeechGate()
     private var sileroManager: VadManager?
     private var sileroLoading = false
@@ -1917,7 +1917,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         onAssistantReset?()
-        if let voice = gateMic.voice { gateMic.voice = PersonalVoiceFloorStore.settle(voice, .ambient, heardSince: micOpenedUptime) }
+        if let voice = gateMic.voice { gateMic.voice = PersonalVoiceFloorStore.shared.settle(voice, .ambient, heardSince: micOpenedUptime) }
         drainTimer?.cancel()
         drainTimer = nil
         housekeepingTimer?.cancel()

@@ -10,10 +10,18 @@ struct SpeakerProbabilityMatrix: Sendable {
     /// Flattened `[frame * numSpeakers + speaker]` probabilities in `[0, 1]`.
     let probabilities: [Float]
 
+    /// No diarizer gives an answer more often than this. Below it, dividing a time by the frame length
+    /// can give a number too large to be a position.
+    static let minFrameSeconds = 1e-3
+    /// Two days at 10 ms, and 256 MB for all speakers together.
+    static let maxFrameCount = 17_280_000
+    static let maxCellCount = 64_000_000
+
     var numSpeakers: Int { speakerIDs.count }
     /// Whole frames only, and none when the frame length cannot place them in time.
     var numFrames: Int {
-        guard numSpeakers > 0, frameDurationSeconds.isFinite, frameDurationSeconds > 0 else { return 0 }
+        guard numSpeakers > 0, frameDurationSeconds.isFinite, frameDurationSeconds >= Self.minFrameSeconds
+        else { return 0 }
         return probabilities.count / numSpeakers
     }
 
@@ -26,6 +34,8 @@ struct SpeakerProbabilityMatrix: Sendable {
 
     /// Converts hard speaker segments (e.g. from `OfflineDiarizerManager`) into a smooth probability
     /// matrix with soft linear edge ramps so Viterbi attribution still sees boundary uncertainty.
+    /// Frames are `frameDurationSeconds` long, or longer when that is under `minFrameSeconds` or would
+    /// give more than `maxFrameCount` of them.
     static func fromSegments(
         _ segments: [(speakerId: String, start: Double, end: Double)],
         frameDurationSeconds: Double = 0.01,
@@ -48,15 +58,18 @@ struct SpeakerProbabilityMatrix: Sendable {
         guard !ids.isEmpty, maxEnd > 0, frameDurationSeconds.isFinite, frameDurationSeconds > 0 else {
             return SpeakerProbabilityMatrix(speakerIDs: [], frameDurationSeconds: frameDurationSeconds, probabilities: [])
         }
-        let numFrames = Int(ceil(maxEnd / frameDurationSeconds)) + 2
         let S = ids.count
+        let frameLimit = max(1, min(maxFrameCount, maxCellCount / S))
+        let frameDurationSeconds = max(frameDurationSeconds, minFrameSeconds, maxEnd / Double(frameLimit))
+        // Every position below is checked before it becomes an `Int`.
+        let numFrames = SafeSampleIndex.clamp(ceil(maxEnd / frameDurationSeconds), limit: frameLimit) + 2
         var probs = [Float](repeating: 0, count: numFrames * S)
-        let rampFrames = max(0, Int((edgeRampSeconds / frameDurationSeconds).rounded()))
+        let rampFrames = SafeSampleIndex.clamp((edgeRampSeconds / frameDurationSeconds).rounded(), limit: numFrames)
 
         for seg in segments where seg.end > seg.start {
             guard let sIdx = idToIdx[seg.speakerId] else { continue }
-            let lo = max(0, Int(floor(seg.start / frameDurationSeconds)))
-            let hi = min(numFrames - 1, Int(ceil(seg.end / frameDurationSeconds)))
+            let lo = SafeSampleIndex.clamp(floor(seg.start / frameDurationSeconds), limit: numFrames - 1)
+            let hi = SafeSampleIndex.clamp(ceil(seg.end / frameDurationSeconds), limit: numFrames - 1)
             guard hi >= lo else { continue }
             for f in lo...hi {
                 probs[f * S + sIdx] = max(probs[f * S + sIdx], 0.95)

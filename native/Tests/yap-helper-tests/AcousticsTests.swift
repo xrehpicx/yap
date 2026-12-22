@@ -492,71 +492,290 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         XCTAssertTrue(t.meterLevel(rms: 0.02, noiseRMS: .infinity).isFinite)
     }
 
-    private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
-        let suite = "yap.voice.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        try body(defaults)
+    // MARK: What is remembered
+
+    /// A folder of the test's own, with no link on the way to it.
+    private func temporaryFolder() throws -> URL {
+        let made = FileManager.default.temporaryDirectory.appendingPathComponent("yap-voice-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: made) }
+        let real = try XCTUnwrap(realpath(made.path, nil))
+        defer { free(real) }
+        return URL(fileURLWithPath: String(cString: real), isDirectory: true)
     }
 
-    private let key = "yap.acoustics.voiceFloor.meeting"
+    private func openPolicy() -> VoiceLearningPolicy {
+        let policy = VoiceLearningPolicy()
+        policy.setPrivacyMuted(false, now: 1)
+        policy.setVaultOn(false, now: 1)
+        return policy
+    }
+
+    private func mode(_ url: URL) throws -> Int {
+        try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int)
+    }
 
     func testIsRememberedBetweenLaunches() throws {
-        try withDefaults { defaults in
-            let policy = VoiceLearningPolicy()
-            policy.setPrivacyMuted(false, now: 1)
-            policy.setVaultOn(false, now: 1)
-            let t = learned(-36)
-            XCTAssertEqual(PersonalVoiceFloorStore.settle(t, .meeting, heardSince: 2, to: defaults, policy: policy), t)
-            XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults).typicalDB, t.typicalDB, accuracy: 0.01)
-            XCTAssertEqual(PersonalVoiceFloorStore.load(.dictation, from: defaults), PersonalVoiceFloorTracker())
-        }
+        let folder = try temporaryFolder().appendingPathComponent("a/voice-levels", isDirectory: true)
+        let store = PersonalVoiceFloorStore(directory: folder)
+        let t = learned(-36)
+        XCTAssertEqual(store.settle(t, .meeting, heardSince: 2, policy: openPolicy()), t)
+        store.flush()
+        let next = PersonalVoiceFloorStore(directory: folder)
+        XCTAssertEqual(next.load(.meeting).typicalDB, t.typicalDB, accuracy: 0.01)
+        XCTAssertEqual(next.load(.meeting).learnedSeconds, t.learnedSeconds, accuracy: 0.01)
+        XCTAssertEqual(next.load(.dictation), PersonalVoiceFloorTracker(), "each use has its own")
+        XCTAssertEqual(try mode(folder), 0o700)
+        XCTAssertEqual(try mode(folder.appendingPathComponent("meeting.json")), 0o600)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), [".lock", "meeting.json"],
+            "no unfinished file stays")
     }
 
     func testNothingIsWrittenUnderALockOrBeforeTheLocksAreKnown() throws {
-        try withDefaults { defaults in
-            func settle(_ since: TimeInterval, _ set: (VoiceLearningPolicy) -> Void) -> PersonalVoiceFloorTracker {
-                let policy = VoiceLearningPolicy()
-                set(policy)
-                return PersonalVoiceFloorStore.settle(learned(-36), .meeting, heardSince: since, to: defaults, policy: policy)
-            }
-            let locked: [(String, (VoiceLearningPolicy) -> Void)] = [
-                ("nothing known", { _ in }),
-                ("vault unknown", { $0.setPrivacyMuted(false, now: 1) }),
-                ("mute unknown", { $0.setVaultOn(false, now: 1) }),
-                ("muted", { $0.setVaultOn(false, now: 1); $0.setPrivacyMuted(true, now: 1) }),
-                ("vault on", { $0.setPrivacyMuted(false, now: 1); $0.setVaultOn(true, now: 1) }),
-                ("muted for a while in the middle", {
-                    $0.setVaultOn(false, now: 1)
-                    $0.setPrivacyMuted(false, now: 1)
-                    $0.setPrivacyMuted(true, now: 20)
-                    $0.setPrivacyMuted(false, now: 30)
-                }),
-            ]
-            for (name, set) in locked {
-                XCTAssertEqual(settle(10, set), PersonalVoiceFloorTracker(), "\(name): what was heard is forgotten")
-                XCTAssertNil(defaults.data(forKey: key), name)
-            }
+        let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
+        let locked: [(String, (VoiceLearningPolicy) -> Void)] = [
+            ("nothing known", { _ in }),
+            ("vault unknown", { $0.setPrivacyMuted(false, now: 1) }),
+            ("mute unknown", { $0.setVaultOn(false, now: 1) }),
+            ("muted", { $0.setVaultOn(false, now: 1); $0.setPrivacyMuted(true, now: 1) }),
+            ("vault on", { $0.setPrivacyMuted(false, now: 1); $0.setVaultOn(true, now: 1) }),
+            ("muted for a while in the middle", {
+                $0.setVaultOn(false, now: 1)
+                $0.setPrivacyMuted(false, now: 1)
+                $0.setPrivacyMuted(true, now: 20)
+                $0.setPrivacyMuted(false, now: 30)
+            }),
+        ]
+        for (name, set) in locked {
+            let policy = VoiceLearningPolicy()
+            set(policy)
+            let store = PersonalVoiceFloorStore(directory: folder)
+            XCTAssertEqual(
+                store.settle(learned(-36), .meeting, heardSince: 10, policy: policy), PersonalVoiceFloorTracker(),
+                "\(name): what was heard is forgotten")
+            store.flush()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), name)
         }
         XCTAssertFalse(VoiceLearningPolicy().mayPersist(heardSince: .infinity))
     }
 
+    func testALockThatComesOnBeforeTheFileIsInPlaceKeepsItOut() throws {
+        let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
+        let store = PersonalVoiceFloorStore(directory: folder)
+        var asked = 0
+        // Wanted when the write begins, and no longer when all is written but the name.
+        XCTAssertFalse(try store.write(learned(-36), .meeting) { asked += 1; return asked == 1 })
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [".lock"])
+    }
+
+    // MARK: Takes
+
+    private func say(_ db: Float, seconds: Double, to recorder: Recorder) {
+        let x = Synth.noise(seconds: 0.5, db: -62, sampleRate: 48_000) + Synth.mix(
+            Synth.speech(seconds: seconds, db: db, sampleRate: 48_000),
+            Synth.noise(seconds: seconds, db: -62, sampleRate: 48_000))
+        for o in stride(from: 0, to: x.count - 1_024, by: 1_024) {
+            recorder.ingestMono(Array(x[o..<(o + 1_024)]), sampleRate: 48_000)
+        }
+    }
+
+    private func savedDictation(_ folder: URL) -> PersonalVoiceFloorTracker? {
+        try? PersonalVoiceFloorStore(directory: folder).read(.dictation)
+    }
+
+    func testACancelledMutedTakeIsNotSettledWithTheNextOne() throws {
+        let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
+        let store = PersonalVoiceFloorStore(directory: folder)
+        let policy = openPolicy()
+        let recorder = Recorder(attachToAudioSystem: false, voiceStore: store, voicePolicy: policy)
+        policy.setPrivacyMuted(true)
+        recorder.resetTakeState()
+        say(-36, seconds: 8, to: recorder)
+        XCTAssertTrue(recorder.speechMarker.heard)
+        recorder.discard()
+        policy.setPrivacyMuted(false)
+        recorder.resetTakeState()
+        XCTAssertTrue(recorder.finishTake().isEmpty)
+        store.flush()
+        XCTAssertNil(savedDictation(folder))
+        XCTAssertEqual(store.load(.dictation), PersonalVoiceFloorTracker())
+    }
+
+    func testOnlyAFinishedTakeWithNoLockInItIsRemembered() throws {
+        // What happens to the first take, and whether it may be remembered.
+        let ends: [(name: String, isKept: Bool, act: (Recorder, VoiceLearningPolicy) -> Void)] = [
+            ("finished", true, { r, _ in _ = r.finishTake() }),
+            ("cancelled", false, { r, _ in r.discard() }),
+            ("never ended", false, { _, _ in }),
+            ("muted and unmuted, then finished", false, { r, p in
+                p.setPrivacyMuted(true)
+                p.setPrivacyMuted(false)
+                _ = r.finishTake()
+            }),
+            ("vault on and off, then cancelled", false, { r, p in
+                p.setVaultOn(true)
+                p.setVaultOn(false)
+                r.discard()
+            }),
+        ]
+        for end in ends {
+            let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
+            let store = PersonalVoiceFloorStore(directory: folder)
+            let policy = openPolicy()
+            let recorder = Recorder(attachToAudioSystem: false, voiceStore: store, voicePolicy: policy)
+            recorder.resetTakeState()
+            say(-36, seconds: 8, to: recorder)
+            end.act(recorder, policy)
+            recorder.resetTakeState()
+            _ = recorder.finishTake()
+            store.flush()
+            XCTAssertEqual(savedDictation(folder) != nil, end.isKept, end.name)
+        }
+    }
+
+    func testSomebodyElsesVoiceSampleTeachesNothing() throws {
+        let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
+        let store = PersonalVoiceFloorStore(directory: folder)
+        let recorder = Recorder(
+            attachToAudioSystem: false, learnsVoice: false, voiceStore: store, voicePolicy: openPolicy())
+        recorder.resetTakeState()
+        say(-20, seconds: 8, to: recorder)
+        _ = recorder.finishTake()
+        store.flush()
+        XCTAssertNil(savedDictation(folder))
+    }
+
+    // MARK: The file
+
     func testDamagedSavedLevelsAreIgnored() throws {
         func json(_ q: String, _ t: String, _ n: String) -> String { #"{"quietDB":\#(q),"typicalDB":\#(t),"learnedSeconds":\#(n)}"# }
-        try withDefaults { defaults in
-            defaults.set(Data(json("-40", "-30", "12").utf8), forKey: key)
-            XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults).quietDB, -40)
-            for bad in [
-                json("-91", "-30", "12"), json("-40", "0.5", "12"), json("-40", "3e30", "12"), json("-20", "-30", "12"),
-                json("-40", "-30", "-1"), json("-40", "-30", "601"), json("1e999", "-30", "1"), json("null", "-30", "1"),
-                #"{"quietDB":-40}"#, "", "[]", json("-40", "-30", "12") + String(repeating: " ", count: 300),
-            ] {
-                defaults.set(Data(bad.utf8), forKey: key)
-                XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults), PersonalVoiceFloorTracker(), bad)
-            }
-            defaults.set("text", forKey: key)
-            XCTAssertEqual(PersonalVoiceFloorStore.load(.meeting, from: defaults), PersonalVoiceFloorTracker())
+        let folder = try temporaryFolder()
+        let file = folder.appendingPathComponent("meeting.json")
+        func loaded(_ text: String) throws -> PersonalVoiceFloorTracker {
+            try Data(text.utf8).write(to: file)
+            return PersonalVoiceFloorStore(directory: folder).load(.meeting)
         }
+        XCTAssertEqual(try loaded(json("-40", "-30", "12")).quietDB, -40)
+        for bad in [
+            json("-91", "-30", "12"), json("-40", "0.5", "12"), json("-40", "3e30", "12"), json("-20", "-30", "12"),
+            json("-40", "-30", "-1"), json("-40", "-30", "601"), json("1e999", "-30", "1"), json("null", "-30", "1"),
+            #"{"quietDB":-40}"#, "", "[]", json("-40", "-30", "12") + String(repeating: " ", count: 300),
+        ] {
+            XCTAssertEqual(try loaded(bad), PersonalVoiceFloorTracker(), bad)
+        }
+        // Possible, but not something Yap could have learned.
+        let far = try loaded(json("-88", "-1", "600"))
+        XCTAssertEqual(far.quietDB, -52)
+        XCTAssertEqual(far.typicalDB, -6)
+    }
+
+    func testALinkIsNeverFollowed() throws {
+        let fm = FileManager.default
+        let root = try temporaryFolder()
+        let victim = root.appendingPathComponent("victim.json")
+        let text = Data(#"{"quietDB":-40,"typicalDB":-30,"learnedSeconds":12}"#.utf8)
+        try text.write(to: victim)
+        let elsewhere = root.appendingPathComponent("elsewhere", isDirectory: true)
+        try fm.createDirectory(at: elsewhere.appendingPathComponent("inside"), withIntermediateDirectories: true)
+        try text.write(to: elsewhere.appendingPathComponent("inside/meeting.json"))
+
+        // The file itself, the lock, the folder, and a folder above it.
+        let folder = root.appendingPathComponent("voice-levels", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("meeting.json"), withDestinationURL: victim)
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("dangling.json"), withDestinationURL: root.appendingPathComponent("none"))
+        let locked = root.appendingPathComponent("locked", isDirectory: true)
+        try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: locked.appendingPathComponent(".lock"), withDestinationURL: victim)
+        let link = root.appendingPathComponent("link", isDirectory: true)
+        try fm.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+
+        for place in [folder, locked, link, link.appendingPathComponent("inside", isDirectory: true),
+                      link.appendingPathComponent("new", isDirectory: true)] {
+            let store = PersonalVoiceFloorStore(directory: place)
+            XCTAssertThrowsError(try store.write(learned(-36), .meeting), place.path) {
+                XCTAssertEqual($0 as? PrivateFolder.Problem, .notPlain, place.path)
+            }
+            if place != locked {
+                XCTAssertThrowsError(try store.read(.meeting), place.path)
+            }
+            XCTAssertEqual(store.load(.meeting), PersonalVoiceFloorTracker(), place.path)
+        }
+        XCTAssertEqual(try Data(contentsOf: victim), text)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: elsewhere.path), ["inside"], "nothing made behind the link")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: elsewhere.appendingPathComponent("inside").path), ["meeting.json"])
+    }
+
+    func testAnAddressThatLeadsElsewhereIsRefused() throws {
+        let root = try temporaryFolder()
+        let base = root.absoluteString
+        let refused: [(String, URL?)] = [
+            ("..", URL(string: base + "a/../voice")),
+            ("encoded ..", URL(string: base + "a/%2E%2e/voice")),
+            ("combining mark after the slash", URL(string: base + "a/../%CC%81voice")),
+            ("the same, as a path", URL(fileURLWithPath: root.path + "/a/../\u{0301}voice")),
+            ("NUL", URL(string: base + "voice%00/x")),
+            ("encoded slash", URL(string: base + "a%2Fvoice")),
+            ("encoded slash with ..", URL(string: base + "a%2F..%2Fvoice")),
+            ("not UTF-8", URL(string: base + "voice%FF")),
+            (".. in the base", URL(string: "voice", relativeTo: URL(string: base + "a/../"))),
+            ("NUL in the base", URL(string: "voice", relativeTo: URL(string: base + "a%00/"))),
+            ("encoded slash in the base", URL(string: "voice", relativeTo: URL(string: base + "a%2Fb/"))),
+            ("not UTF-8 in the base", URL(string: "voice", relativeTo: URL(string: base + "a%FF/"))),
+            (".. against a base", URL(string: "../voice", relativeTo: URL(string: base + "a/"))),
+            ("not a file", URL(string: "https://example.com/voice")),
+            ("a base that is not a file", URL(string: "voice", relativeTo: URL(string: "https://example.com/"))),
+            ("another computer", URL(string: "file://server/voice")),
+            ("a query", URL(string: base + "voice?x")),
+            ("the top of the disk", URL(string: "file:///")),
+        ]
+        for (name, url) in refused {
+            let url = try XCTUnwrap(url, name)
+            XCTAssertThrowsError(try PrivateFolder.names(of: url), name) {
+                XCTAssertEqual($0 as? PrivateFolder.Problem, .badAddress, name)
+            }
+            let store = PersonalVoiceFloorStore(directory: url)
+            XCTAssertThrowsError(try store.write(learned(-36), .meeting), name)
+            XCTAssertThrowsError(try store.read(.meeting), name)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [], "nothing was made")
+
+        // Ordinary addresses, one of them with a combining mark that belongs to a name.
+        XCTAssertEqual(try PrivateFolder.names(of: URL(fileURLWithPath: "/var/a b/Jose\u{0301}")).first, "private")
+        XCTAssertEqual(try PrivateFolder.names(of: URL(fileURLWithPath: "/data/..a/b..")), ["data", "..a", "b.."])
+        XCTAssertEqual(
+            try PrivateFolder.names(of: XCTUnwrap(URL(string: "b", relativeTo: URL(fileURLWithPath: "/a/", isDirectory: true)))),
+            ["a", "b"])
+        XCTAssertNoThrow(try PrivateFolder.names(of: PersonalVoiceFloorStore.defaultDirectory))
+    }
+
+    func testALockSomebodyElseKeepsIsNotWaitedForForever() throws {
+        let folder = try temporaryFolder()
+        let holder = open(folder.appendingPathComponent(".lock").path, O_RDWR | O_CREAT, 0o600)
+        defer { close(holder) }
+        XCTAssertEqual(flock(holder, LOCK_EX), 0)
+        let store = PersonalVoiceFloorStore(directory: folder, lockWait: 0.1)
+        let began = Date()
+        XCTAssertThrowsError(try store.write(learned(-36), .meeting)) {
+            XCTAssertEqual($0 as? PrivateFolder.Problem, .busy)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 10)
+        XCTAssertNil(try store.read(.meeting))
+        flock(holder, LOCK_UN)
+        XCTAssertTrue(try store.write(learned(-36), .meeting))
+    }
+
+    func testManyWritersLeaveOneWholeFile() throws {
+        let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
+        let levels = (0..<16).map { learned(-40 + Float($0), seconds: 5) }
+        DispatchQueue.concurrentPerform(iterations: 16) { i in
+            _ = try? PersonalVoiceFloorStore(directory: folder, lockWait: 30).write(levels[i], .ambient)
+        }
+        let saved = try XCTUnwrap(PersonalVoiceFloorStore(directory: folder).read(.ambient))
+        XCTAssertTrue(levels.contains { abs($0.typicalDB - saved.typicalDB) < 0.001 })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), [".lock", "ambient.json"])
     }
 }
 
@@ -797,6 +1016,34 @@ final class OverlapAttributionTests: XCTestCase {
         XCTAssertEqual(DoubleTalkDetector.refine(word, matrix: empty, audio: audio), word)
         let built = SpeakerProbabilityMatrix.fromSegments([("A", 0, 1), ("B", .nan, 2), ("C", 0, .infinity), ("D", -5, 0.5)])
         XCTAssertEqual(built.speakerIDs, ["A", "D"])
+    }
+
+    func testTinyFramesAndHugeTimesNeverTrap() {
+        for dt in [1e-300, 5e-324, 1e-12, 1e-4] {
+            let m = SpeakerProbabilityMatrix.fromSegments([("A", 0, 1)], frameDurationSeconds: dt)
+            XCTAssertEqual(m.frameDurationSeconds, SpeakerProbabilityMatrix.minFrameSeconds)
+            XCTAssertEqual(m.numFrames, 1_002)
+            XCTAssertEqual(m.meanProbabilities(start: 0.2, end: 0.8).first ?? 0, 0.95, accuracy: 1e-3)
+            // A matrix that was made by hand with such frames has none that can be placed.
+            let raw = SpeakerProbabilityMatrix(speakerIDs: ["A"], frameDurationSeconds: dt, probabilities: [1, 1])
+            XCTAssertEqual(raw.numFrames, 0)
+            XCTAssertEqual(raw.peakProbabilities(start: 0, end: 1e300), [])
+        }
+        for dt in [0, -1, -1e-300, .nan, .infinity, -.infinity] {
+            XCTAssertEqual(SpeakerProbabilityMatrix.fromSegments([("A", 0, 1)], frameDurationSeconds: dt).numFrames, 0)
+        }
+        // Times past any recording give longer frames, not more of them than fit in memory.
+        for (start, end, dt) in [(604_700.0, 1e300, 1e-300), (604_700, 1e18, 0.01), (1e300, 1e301, 1e-300), (-1e300, 1, 1e-300)] {
+            let m = SpeakerProbabilityMatrix.fromSegments([("A", start, end), ("B", 1, 2)], frameDurationSeconds: dt)
+            XCTAssertLessThanOrEqual(m.numFrames, SpeakerProbabilityMatrix.maxFrameCount + 2)
+            XCTAssertGreaterThan(m.meanProbabilities(start: 1.2, end: 1.8).last ?? 0, 0.5)
+        }
+        for ramp in [1e300, .infinity, .nan, -1] {
+            XCTAssertGreaterThan(SpeakerProbabilityMatrix.fromSegments([("A", 0, 1)], edgeRampSeconds: ramp).numFrames, 100)
+        }
+        let ordinary = SpeakerProbabilityMatrix.fromSegments([("A", 0.5, 1.5)])
+        XCTAssertEqual(ordinary.frameDurationSeconds, 0.01)
+        XCTAssertEqual(ordinary.numFrames, 152)
     }
 
     func testMergingVoicesClearsTheTurnsMarkOnlyWhenItsWordsExplainedIt() {
