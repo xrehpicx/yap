@@ -26,7 +26,8 @@ final class TwoStageSpeechGate: @unchecked Sendable {
     private var noiseFloor: Float = 0.0025
     private var stage1CooldownSeconds: Double = 0
     private var vadStreamState: VadStreamState = VadStreamState.initial()
-    /// How this person talks, learned from their speech. Nil for audio that is not a microphone.
+    /// How loudly people talk at this microphone, learned as they do and only for as long as it is open:
+    /// they need not be the user. Nil for audio that is not a microphone.
     var voice: PersonalVoiceFloorTracker?
     private var clicks = KeystrokeTransientGate()
     private var clickPosition = 0

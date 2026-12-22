@@ -511,9 +511,9 @@ extension MeetingFinalizer {
                         progress: progress
                     )
                 }
-                let archivedMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+                let archivedMic = try MeetingStorageTier.openChannel(.mic, in: sessionDir).readAll()
                 let archivedSys = archivedMic.isEmpty
-                    ? MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
+                    ? try MeetingStorageTier.openChannel(.system, in: sessionDir).readAll()
                     : []
                 let archivedSamples = !archivedMic.isEmpty ? archivedMic : archivedSys
                 if !archivedSamples.isEmpty {

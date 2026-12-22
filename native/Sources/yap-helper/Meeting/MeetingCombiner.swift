@@ -175,7 +175,7 @@ extension MeetingStore {
                 let offsetSec = totalDurationSec
                 partOffsets.append(offsetSec)
 
-                let samples = loadCombinedAudioSamples(in: part.dir)
+                let samples = try loadCombinedAudioSamples(in: part.dir)
                 if !samples.isEmpty {
                     // If an earlier part had no audio on disk, pad silence so this part lands at its
                     // exact timeline offset in the combined playback file.
@@ -564,7 +564,8 @@ extension MeetingStore {
 
     // MARK: - Helpers
 
-    private static func loadCombinedAudioSamples(in sessionDir: URL) -> [Float] {
+    /// Throws when there is a recording that cannot be read: the parts may be deleted once combined.
+    private static func loadCombinedAudioSamples(in sessionDir: URL) throws -> [Float] {
         if let playbackURL = ensurePlaybackAudio(in: sessionDir) {
             if playbackURL.pathExtension.lowercased() == "wav",
                let floats = try? PCM16WAVFile.readFloats(from: playbackURL), !floats.isEmpty
@@ -575,8 +576,8 @@ extension MeetingStore {
                 return floats
             }
         }
-        let mic = (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("mic", isDirectory: true))) ?? []
-        let sys = (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("sys", isDirectory: true))) ?? []
+        let mic = try PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("mic", isDirectory: true))
+        let sys = try PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("sys", isDirectory: true))
         return mixForPlayback(mic: mic, sys: sys)
     }
 

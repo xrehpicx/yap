@@ -95,7 +95,7 @@ final class AmbientEpisodeSpool {
             let fm = FileManager.default
             var frameCursor: Int64 = 0
             for url in chunks {
-                PCM16WAVFile.repairHeaderIfNeeded(at: url, sampleRate: Int(sampleRate))
+                PCM16WAVFile.repairHeaderIfNeeded(at: url)
                 guard var samples = try? PCM16WAVFile.readFloats(from: url), !samples.isEmpty else { continue }
                 let chunkStartSec = Double(frameCursor) / sampleRate
                 let chunkEndSec = Double(frameCursor + Int64(samples.count)) / sampleRate
@@ -281,11 +281,14 @@ enum AmbientEpisodeArchiver {
         let fm = FileManager.default
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
         let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
-        for dir in [micDir, sysDir] {
-            for url in wavFiles(in: dir) { PCM16WAVFile.repairHeaderIfNeeded(at: url) }
+        // A channel that cannot be read is not one without audio: nothing is archived without it, so the
+        // spool stays. Opening them repairs what a crash left.
+        guard let hasMic = try? MeetingAudioTrack(wavFilesIn: micDir).map({ _ in true }) ?? false,
+              let hasSys = try? MeetingAudioTrack(wavFilesIn: sysDir).map({ _ in true }) ?? false
+        else {
+            Log.info("ambient: a recording could not be read, so it was not archived")
+            return false
         }
-        let hasMic = !wavFiles(in: micDir).isEmpty
-        let hasSys = !wavFiles(in: sysDir).isEmpty
         guard hasMic || hasSys else { return false }
 
         let playback = sessionDir.appendingPathComponent("audio.m4a")

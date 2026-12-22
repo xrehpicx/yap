@@ -223,8 +223,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastHALCallbackCount: UInt64 = 0
     private var halStallTicks: Int = 0
 
-    private var micOpenedUptime: TimeInterval = 0
-    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.shared.load(.ambient))
+    /// Starts from how the user talks and follows whoever is in the room, so its levels are never saved.
+    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.shared.load())
     private let gateSys = TwoStageSpeechGate()
     private var sileroManager: VadManager?
     private var sileroLoading = false
@@ -1882,7 +1882,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     private func startMicCaptureLocked(deviceID: AudioDeviceID?) {
-        micOpenedUptime = ProcessInfo.processInfo.systemUptime
+        gateMic.voice = PersonalVoiceFloorStore.shared.load()
         // Prefer lightweight direct AUHAL capture (4096-frame IO buffer + zero-alloc SIMD raw pre-gate
         // -> ~11.7 hw wakeups/s and zero worker wakeups in a quiet room!).
         let hal = AmbientHALCapture(preferredInputDeviceID: deviceID, desiredBufferFrames: 4096)
@@ -1917,7 +1917,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         onAssistantReset?()
-        if let voice = gateMic.voice { gateMic.voice = PersonalVoiceFloorStore.shared.settle(voice, .ambient, heardSince: micOpenedUptime) }
+        // What the room sounded like goes with the capture.
+        gateMic.voice = PersonalVoiceFloorStore.shared.load()
         drainTimer?.cancel()
         drainTimer = nil
         housekeepingTimer?.cancel()

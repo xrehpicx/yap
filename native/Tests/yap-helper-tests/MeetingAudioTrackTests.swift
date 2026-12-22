@@ -108,16 +108,201 @@ final class MeetingAudioTrackTests: XCTestCase {
             try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
                 .filter { $0.hasPrefix("yap-audio-") }
         }
-        let track = try XCTUnwrap(try MeetingAudioTrack.decoding(url, maxInMemorySeconds: 0))
+        let track = try MeetingAudioTrack.decoding(url, maxInMemorySeconds: 0)
         XCTAssertEqual(try leftovers(), [], "the unpacked file has no name")
         XCTAssertEqual(track.count, all.count)
         for range in [0..<5_000, 100_000..<170_000, (all.count - 10)..<all.count] {
             for (x, y) in zip(try track.read(range), all[range]) { XCTAssertEqual(x, y, accuracy: 1.0 / 32_768) }
         }
-        XCTAssertEqual(try MeetingAudioTrack.decoding(url)?.readAll(), all, "a short one is simply decoded")
+        XCTAssertEqual(try MeetingAudioTrack.decoding(url).readAll(), all, "a short one is simply decoded")
         let broken = url.deletingLastPathComponent().appendingPathComponent("broken.m4a")
         try Data("not audio".utf8).write(to: broken)
-        XCTAssertNil(try MeetingAudioTrack.decoding(broken))
+        XCTAssertThrowsError(try MeetingAudioTrack.decoding(broken))
+
+        // A file that keeps its name must not be filled.
+        var isCut = true
+        XCTAssertNoThrow(try MeetingAudioTrack.decoding(url, maxInMemorySeconds: 0) { path in
+            defer { isCut = false }
+            if isCut { errno = EINTR; return -1 }
+            return unlink(path)
+        }, "a signal is no failure")
+        var named = ""
+        XCTAssertThrowsError(try MeetingAudioTrack.decoding(url, maxInMemorySeconds: 0) { path in
+            named = path
+            errno = EPERM
+            return -1
+        }) {
+            guard case MeetingAudioTrack.Failure.cannotUnpackPrivately = $0 else { return XCTFail("\($0)") }
+        }
+        XCTAssertTrue(named.contains("yap-audio-"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: named))
+    }
+
+    func testAFileThatIsNotARecordingIsNeitherReadNorChanged() throws {
+        let root = try temporaryFolder()
+        let good = root.appendingPathComponent("good", isDirectory: true)
+        try write(noise(4_000, peak: 0.5), to: good, lengths: [])
+        let recording = try Data(contentsOf: good.appendingPathComponent("000000.wav"))
+        // A recording that would be repaired, were it in its own place, and a file that is none.
+        let unfinished = PCM16WAVFile.makeHeader(dataBytes: 0, sampleRate: 16_000) + recording.dropFirst(44) + Data([1])
+        let other = Data(repeating: 0x58, count: 201)
+        let cases: [(name: String, bytes: Data, place: (URL, URL) throws -> Void)] = [
+            ("link to another file", other, { try FileManager.default.createSymbolicLink(at: $1, withDestinationURL: $0) }),
+            ("link to a recording", unfinished, { try FileManager.default.createSymbolicLink(at: $1, withDestinationURL: $0) }),
+            ("second name of another file", other, { try FileManager.default.linkItem(at: $0, to: $1) }),
+            ("second name of a recording", unfinished, { try FileManager.default.linkItem(at: $0, to: $1) }),
+            ("not a recording", other, { try FileManager.default.moveItem(at: $0, to: $1) }),
+            ("a recording that lost its end", recording.dropLast(100), { try FileManager.default.moveItem(at: $0, to: $1) }),
+        ]
+        for (i, c) in cases.enumerated() {
+            let victim = root.appendingPathComponent("victim-\(i)")
+            let mic = root.appendingPathComponent("mic-\(i)", isDirectory: true)
+            try c.bytes.write(to: victim)
+            try write(noise(2_000, peak: 0.5), to: mic, lengths: [])
+            let wav = mic.appendingPathComponent("000001.wav")
+            try c.place(victim, wav)
+            XCTAssertThrowsError(try MeetingAudioTrack(wavFilesIn: mic), c.name)
+            XCTAssertThrowsError(try PCM16WAVFile.loadChunksDirectly(in: mic), c.name)
+            XCTAssertFalse(PCM16WAVFile.repairHeaderIfNeeded(at: wav), c.name)
+            XCTAssertEqual(try Data(contentsOf: wav), c.bytes, c.name)
+        }
+        // A pipe is not waited for, and a folder that is a link is not gone into.
+        let piped = root.appendingPathComponent("piped", isDirectory: true)
+        try FileManager.default.createDirectory(at: piped, withIntermediateDirectories: true)
+        XCTAssertEqual(mkfifo(piped.appendingPathComponent("000000.wav").path, 0o600), 0)
+        XCTAssertThrowsError(try MeetingAudioTrack(wavFilesIn: piped))
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: good)
+        XCTAssertThrowsError(try MeetingAudioTrack(wavFilesIn: link))
+
+        // Swapped for a link after it was opened.
+        let track = try XCTUnwrap(try MeetingAudioTrack(wavFilesIn: good))
+        let wav = good.appendingPathComponent("000000.wav")
+        let moved = root.appendingPathComponent("moved.wav")
+        try FileManager.default.moveItem(at: wav, to: moved)
+        try FileManager.default.createSymbolicLink(at: wav, withDestinationURL: moved)
+        XCTAssertThrowsError(try track.readAll())
+    }
+
+    func testARecordingYapWasKilledOverIsRepaired() throws {
+        let folder = try temporaryFolder()
+        try write(noise(4_000, peak: 0.5), to: folder, lengths: [])
+        let wav = folder.appendingPathComponent("000000.wav")
+        let whole = try Data(contentsOf: wav)
+        try (PCM16WAVFile.makeHeader(dataBytes: 0, sampleRate: 16_000) + whole.dropFirst(44) + Data([1])).write(to: wav)
+        // Killed before anything was written, and not done being rewritten.
+        try Data().write(to: folder.appendingPathComponent("000001.wav"))
+        try Data("x".utf8).write(to: folder.appendingPathComponent(".000000.wav.scrub.tmp.wav"))
+        XCTAssertEqual(try MeetingAudioTrack(wavFilesIn: folder)?.count, 4_000)
+        XCTAssertEqual(try Data(contentsOf: wav), whole)
+        XCTAssertFalse(PCM16WAVFile.repairHeaderIfNeeded(at: wav), "nothing left to do")
+    }
+
+    func testAChannelThatCannotBeOpenedStopsTheSession() async throws {
+        let session = try temporaryFolder()
+        let mic = session.appendingPathComponent("mic", isDirectory: true)
+        let sys = session.appendingPathComponent("sys", isDirectory: true)
+        try write(talk(seconds: 3, peak: 0.3), to: mic, lengths: [16_000, 16_000])
+        try write(talk(seconds: 3, peak: 0.3), to: sys, lengths: [16_000, 16_000])
+        try Data("{}".utf8).write(to: session.appendingPathComponent("transcript.json"))
+        func setMode(_ mode: Int, _ url: URL) throws {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+        }
+        defer { try? setMode(0o700, sys) }
+        // Closed altogether, only its names readable, and its names not readable.
+        for mode in [0, 0o400, 0o300] {
+            try setMode(mode, sys)
+            XCTAssertThrowsError(try MeetingAudioTrack(wavFilesIn: sys), "\(mode)")
+            XCTAssertThrowsError(try MeetingStorageTier.openChannel(.system, in: session), "\(mode)")
+            XCTAssertNoThrow(try MeetingStorageTier.openChannel(.mic, in: session))
+            do {
+                _ = try await MeetingFinalizer.finalizeSession(at: session, options: .init())
+                XCTFail("finished with one channel: \(mode)")
+            } catch MeetingAudioTrack.Failure.unreadable {}
+            XCTAssertFalse(AmbientEpisodeArchiver.archiveSpool(in: session, gain: 1, waveform: nil))
+            XCTAssertFalse(MeetingStorageTier.writeCompactAAC(
+                streamingFromWAVChunksIn: mic, mixingWith: sys, to: session.appendingPathComponent("audio.m4a")))
+        }
+        try setMode(0o700, sys)
+        for channel in [mic, sys] {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: channel.path).count, 3)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.appendingPathComponent("audio.m4a").path))
+
+        // Once both can be read, both are archived whole, and only then deleted.
+        XCTAssertTrue(AmbientEpisodeArchiver.archiveSpool(in: session, gain: 1, waveform: nil))
+        for name in ["mic.m4a", "sys.m4a", "audio.m4a"] {
+            let samples = try MeetingAudioTrack.decoding(session.appendingPathComponent(name)).readAll()
+            XCTAssertEqual(Double(samples.count), 48_000, accuracy: 2_500, name)
+            XCTAssertGreaterThan(Self.rms(samples[...]), 0.05, name)
+        }
+        for channel in [mic, sys] {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: channel.path), [])
+        }
+    }
+
+    func testARecordingThatFailsHalfWayIsNotTakenForAWholeOne() throws {
+        let folder = try temporaryFolder()
+        let sound = talk(seconds: 60, peak: 0.3)
+        func make(_ name: String, _ settings: [String: Any]) throws -> URL {
+            let url = folder.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: url)
+            let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_000))
+            for start in stride(from: 0, to: sound.count, by: 16_000) {
+                buffer.frameLength = 16_000
+                buffer.floatChannelData![0].update(from: Array(sound[start..<(start + 16_000)]), count: 16_000)
+                try file.write(from: buffer)
+            }
+            return url
+        }
+        func aac(_ rate: Double) -> [String: Any] {
+            [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32_000]
+        }
+        func pcm(_ rate: Double) -> [String: Any] {
+            [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
+             AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
+        }
+        func keep(_ share: Double, of url: URL) throws {
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            try file.truncate(atOffset: UInt64(Double(try file.seekToEnd()) * share))
+        }
+        // At 24 kHz it goes through a converter as well.
+        for (name, settings) in [
+            ("a.m4a", aac(16_000)), ("a.caf", aac(16_000)), ("a.wav", pcm(16_000)), ("b.m4a", aac(24_000)), ("b.wav", pcm(24_000)),
+        ] {
+            let url = try make(name, settings)
+            var whole = 0
+            try MeetingStorageTier.decodeAudioFileTo16kMono(at: url) { whole += $0.count }
+            let rate = try XCTUnwrap(settings[AVSampleRateKey] as? Double)
+            XCTAssertEqual(Double(whole), 960_000 * 16_000 / rate, accuracy: 2_500, name)
+            for share in [0.5, 0.97] {
+                let url = try make(name, settings)
+                var heard = 0
+                XCTAssertThrowsError(try MeetingStorageTier.decodeAudioFileTo16kMono(at: url) { chunk in
+                    if heard == 0 { try keep(share, of: url) }
+                    heard += chunk.count
+                }, "\(name) cut to \(share)")
+                XCTAssertGreaterThan(heard, 0, name)
+            }
+        }
+        let cut = try make("cut.caf", aac(16_000))
+        try keep(0.6, of: cut)
+        XCTAssertThrowsError(try MeetingAudioTrack.decoding(cut))
+        XCTAssertThrowsError(try MeetingAudioTrack.decoding(cut, maxInMemorySeconds: 0))
+
+        // A length that was only an estimate, a little too long, is not a failure.
+        let long = try make("long.caf", aac(16_000))
+        let count = try MeetingStorageTier.decodeAudioFileTo16kMono(at: long).count
+        var bytes = try Data(contentsOf: long)
+        // The number of valid frames: after the chunk's name, its size and the number of packets.
+        let at = try XCTUnwrap(bytes.range(of: Data("pakt".utf8))).upperBound + 16
+        let frames = bytes[at..<(at + 8)].reduce(Int64(0)) { $0 << 8 | Int64($1) } + 1_500
+        for i in 0..<8 { bytes[at + i] = UInt8(truncatingIfNeeded: frames >> Int64(56 - 8 * i)) }
+        try bytes.write(to: long)
+        XCTAssertGreaterThan(try AVAudioFile(forReading: long).length, Int64(count) + 1_000)
+        XCTAssertGreaterThanOrEqual(try MeetingAudioTrack.decoding(long).count, count)
     }
 
     func testAudioThatCannotBeReadIsNeverTakenForSilence() throws {

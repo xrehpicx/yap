@@ -2713,30 +2713,89 @@ final class PCM16WAVFile {
         return header
     }
 
-    /// Repairs a WAV file whose header still says 0 data bytes (e.g. after `SIGKILL`) and
-    /// truncates any dangling odd byte so frames remain 16-bit aligned.
-    @discardableResult
-    static func repairHeaderIfNeeded(at url: URL, sampleRate: Int = 16_000) -> Bool {
-        guard let handle = try? FileHandle(forUpdating: url) else { return false }
-        defer { try? handle.close() }
-        guard let size = try? handle.seekToEnd(), size >= UInt64(headerSize) else { return false }
-        let rawPayload = size - UInt64(headerSize)
-        let alignedPayload = rawPayload - (rawPayload % UInt64(bytesPerSample))
-        let alignedSize = UInt64(headerSize) + alignedPayload
-        if alignedSize != size {
-            try? handle.truncate(atOffset: alignedSize)
+    /// A recording on disk, as it was found.
+    struct Recording: Sendable {
+        let frames: Int
+        let device: dev_t
+        let inode: ino_t
+        let wasRepaired: Bool
+    }
+
+    /// Opens `name` in an open folder. Throws unless it is a plain file of this user's with no second
+    /// name: a link or a shared file may be something else entirely, which must not be read as
+    /// sound, and above all not repaired. The caller closes it.
+    static func openPlain(_ name: String, in folder: Int32, flags: Int32 = O_RDONLY) throws -> (file: Int32, info: stat) {
+        var file: Int32
+        // Non-blocking: a pipe in its place would be waited for.
+        repeat { file = openat(folder, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) } while file < 0 && errno == EINTR
+        guard file >= 0 else { throw MeetingAudioTrack.Failure.unreadable(name) }
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_uid == geteuid()
+        else {
+            Darwin.close(file)
+            throw MeetingAudioTrack.Failure.unreadable(name)
         }
-        _ = try? handle.seek(toOffset: 40)
-        let existingBytesData = (try? handle.read(upToCount: 4)) ?? Data()
-        let existingDataBytes: UInt32 = existingBytesData.count == 4
-            ? existingBytesData.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
-            : 0
-        let actualDataBytes = UInt32(min(UInt64(UInt32.max - 36), alignedPayload))
-        guard existingDataBytes != actualDataBytes else { return false }
-        _ = try? handle.seek(toOffset: 0)
-        try? handle.write(contentsOf: makeHeader(dataBytes: actualDataBytes, sampleRate: sampleRate))
-        try? handle.synchronize()
-        return true
+        return (file, info)
+    }
+
+    /// Looks at one recording, and repairs the header of one that was never closed (Yap was killed):
+    /// it gives fewer bytes than there are, and half a sample may follow the last whole one.
+    ///
+    /// Throws for what cannot be read, was not written by this class, or has lost its end. An empty
+    /// file is one Yap was killed over before it wrote anything.
+    static func examine(_ name: String, in folder: Int32) throws -> Recording {
+        let (file, info) = try openPlain(name, in: folder)
+        defer { Darwin.close(file) }
+        func recording(_ frames: Int, wasRepaired: Bool = false) -> Recording {
+            Recording(frames: frames, device: info.st_dev, inode: info.st_ino, wasRepaired: wasRepaired)
+        }
+        guard info.st_size > 0 else { return recording(0) }
+        let there = Int(info.st_size) - headerSize
+        guard let given = dataBytesInHeader(of: file), given <= there else {
+            throw MeetingAudioTrack.Failure.unreadable(name)
+        }
+        let frames = there / bytesPerSample
+        let whole = frames * bytesPerSample
+        let size = UInt32(min(Int(UInt32.max - 36), whole))
+        guard given != Int(size) || whole != there else { return recording(frames) }
+        // The sound can be read either way, so a header that cannot be written is no failure.
+        guard let (out, now) = try? openPlain(name, in: folder, flags: O_RDWR) else { return recording(frames) }
+        defer { Darwin.close(out) }
+        guard now.st_dev == info.st_dev, now.st_ino == info.st_ino else {
+            throw MeetingAudioTrack.Failure.unreadable(name)
+        }
+        // It is still being written, and will get its header when it is closed.
+        guard now.st_size == info.st_size else { return recording(frames) }
+        if whole != there { ftruncate(out, off_t(headerSize + whole)) }
+        guard given != Int(size) else { return recording(frames) }
+        // Only the two sizes: the rest of the header was right.
+        let isWritten = [(UInt32(36) + size, 4), (size, 40)].allSatisfy { value, offset in
+            var value = value.littleEndian
+            return pwrite(out, &value, 4, off_t(offset)) == 4
+        }
+        fsync(out)
+        return recording(frames, wasRepaired: isWritten)
+    }
+
+    /// How many bytes of samples the header says there are. Nil when it is not one `makeHeader` makes.
+    private static func dataBytesInHeader(of file: Int32) -> Int? {
+        var header = [UInt8](repeating: 0, count: headerSize)
+        guard pread(file, &header, headerSize, 0) == headerSize else { return nil }
+        var expected = [UInt8](makeHeader(dataBytes: 0, sampleRate: 0))
+        // The two sizes, and the rates, are what they are.
+        for i in [4..<8, 24..<32, 40..<44].joined() { expected[i] = header[i] }
+        guard header == expected else { return nil }
+        return header[40..<44].reversed().reduce(0) { $0 << 8 | Int($1) }
+    }
+
+    /// Repairs the header of a recording that was never closed (see `examine`). Whether it had to.
+    /// Leaves alone anything that is not a recording of Yap's.
+    @discardableResult
+    static func repairHeaderIfNeeded(at url: URL) -> Bool {
+        let folder = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { return false }
+        defer { Darwin.close(folder) }
+        return (try? examine(url.lastPathComponent, in: folder))?.wasRepaired ?? false
     }
 
     /// Reads Float32 samples in `[-1, 1]` from a 16-bit mono WAV file.
@@ -2763,60 +2822,11 @@ final class PCM16WAVFile {
         return out
     }
 
-    /// Reads all sorted 16 kHz mono PCM16 WAV chunks in `directory` directly into a single
-    /// preallocated `[Float]` buffer — avoiding temporary concatenated WAV files and `AudioConverter`
-    /// double-buffering (fixes peak memory and SIGTERM temp-file leaks on 90-minute meetings).
+    /// Reads all sorted 16 kHz mono PCM16 WAV chunks in `directory` into one `[Float]`. Empty when there
+    /// are none; throws when there is one that cannot be read. A long recording is better opened as
+    /// a `MeetingAudioTrack`.
     static func loadChunksDirectly(in directory: URL) throws -> [Float] {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
-        else { return [] }
-        let chunks = entries
-            .filter { $0.pathExtension.lowercased() == "wav" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard !chunks.isEmpty else { return [] }
-
-        var chunkCounts: [(URL, Int)] = []
-        chunkCounts.reserveCapacity(chunks.count)
-        var totalFrames = 0
-        for chunk in chunks {
-            repairHeaderIfNeeded(at: chunk)
-            let attrs = try fm.attributesOfItem(atPath: chunk.path)
-            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
-            guard size > headerSize else { continue }
-            let frames = (size - headerSize) / bytesPerSample
-            guard frames > 0 else { continue }
-            chunkCounts.append((chunk, frames))
-            totalFrames += frames
-        }
-        guard totalFrames > 0 else { return [] }
-
-        var out = [Float](repeating: 0, count: totalFrames)
-        var scale: Float = 1.0 / 32768.0
-        var writeOffset = 0
-        for (chunk, expectedFrames) in chunkCounts {
-            let handle = try FileHandle(forReadingFrom: chunk)
-            defer { try? handle.close() }
-            try handle.seek(toOffset: UInt64(headerSize))
-            guard let data = try handle.read(upToCount: expectedFrames * bytesPerSample), !data.isEmpty else {
-                continue
-            }
-            let count = min(expectedFrames, data.count / bytesPerSample)
-            guard count > 0, writeOffset + count <= totalFrames else { continue }
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
-                out.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    let dstSlice = dstBase.advanced(by: writeOffset)
-                    vDSP_vflt16(base, 1, dstSlice, 1, vDSP_Length(count))
-                    vDSP_vsmul(dstSlice, 1, &scale, dstSlice, 1, vDSP_Length(count))
-                }
-            }
-            writeOffset += count
-        }
-        if writeOffset < totalFrames {
-            out.removeLast(totalFrames - writeOffset)
-        }
-        return out
+        try MeetingAudioTrack(wavFilesIn: directory)?.readAll() ?? []
     }
 }
 

@@ -1026,9 +1026,9 @@ final class MeetingRecorder: @unchecked Sendable {
         var lastAnchorSessionSec: Double = -10
         var lastHostTime: UInt64 = 0
         var level: Float = 0
-        /// Microphone only: how this person talks, for the meter.
-        var heard = VoiceLevelAnalyzer(voice: PersonalVoiceFloorStore.shared.load(.meeting))
-        let heardSince = ProcessInfo.processInfo.systemUptime
+        /// Microphone only: how loudly people talk here, for the meter. Starts from how the user talks
+        /// and follows whoever is in the room, so it is never saved.
+        var heard = VoiceLevelAnalyzer(voice: PersonalVoiceFloorStore.shared.load())
 
         init(
             channel: MeetingChannel,
@@ -1820,9 +1820,6 @@ final class MeetingRecorder: @unchecked Sendable {
                 }
             } else {
                 self.drainOnce(sessionDir: dir, sessionSeconds: duration)
-            }
-            if let mic = self.micWriter {
-                _ = PersonalVoiceFloorStore.shared.settle(mic.heard.voice, .meeting, heardSince: mic.heardSince)
             }
             self.micWriter?.flushAndClose(sessionDir: dir, sessionSeconds: duration)
             self.sysWriter?.flushAndClose(sessionDir: dir, sessionSeconds: duration)

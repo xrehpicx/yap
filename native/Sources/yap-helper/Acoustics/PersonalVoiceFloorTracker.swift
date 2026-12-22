@@ -163,16 +163,24 @@ final class VoiceLearningPolicy: @unchecked Sendable {
     }
 }
 
-/// Remembers the learned levels between launches: a handful of decibel figures, no audio.
-/// Kept apart per use, because a desk mic and a room do not hear the same person equally loudly.
+/// Remembers how loudly the user talks between launches: a handful of decibel figures, no audio.
 ///
-/// One small JSON file for each use, in a folder of its own (see `PrivateFolder`). Files are written on
-/// a queue, so ending a dictation never waits for the disk.
+/// Only `Recorder` adds to it, because only a dictation is known to be the user. A meeting or Ambient
+/// microphone hears everybody in the room, so those start from these levels and never save any.
+///
+/// One small JSON file in a folder of its own (see `PrivateFolder`). It is written on a queue, so ending
+/// a dictation never waits for the disk.
 final class PersonalVoiceFloorStore: @unchecked Sendable {
-    enum Use: String, CaseIterable, Sendable { case dictation, meeting, ambient }
+    /// Levels to go on from. When the generation has changed since, levels that were given out were
+    /// taken back, and whatever was learned on top of them has to go too.
+    struct Baseline: Equatable {
+        var levels = PersonalVoiceFloorTracker()
+        var generation = 0
+    }
 
     static let shared = PersonalVoiceFloorStore()
     static let defaultDirectory = Paths.support.appendingPathComponent("voice-levels", isDirectory: true)
+    static let fileName = "dictation.json"
 
     /// Three numbers and their names. Anything longer is not ours and is not parsed.
     static let maxStoredBytes = 256
@@ -181,42 +189,73 @@ final class PersonalVoiceFloorStore: @unchecked Sendable {
     private let lockWait: TimeInterval
     private let queue = DispatchQueue(label: "yap.voice-levels", qos: .utility)
     private let lock = NSLock()
-    /// What is in the files, or about to be. Only levels that were allowed to be kept get here.
-    private var known: [Use: PersonalVoiceFloorTracker] = [:]
+    /// What is in the file. Nil until it is read, and again after a write that did not happen.
+    private var saved: PersonalVoiceFloorTracker?
+    /// Learned, and not in the file yet. Good only for as long as it may be kept.
+    private struct Pending {
+        let id: Int
+        let levels: PersonalVoiceFloorTracker
+        let isAllowed: () -> Bool
+    }
+    private var pending: Pending?
+    private var lastID = 0
+    private var generation = 0
 
     init(directory: URL = PersonalVoiceFloorStore.defaultDirectory, lockWait: TimeInterval = 0.5) {
         self.directory = directory
         self.lockWait = lockWait
     }
 
-    func load(_ use: Use) -> PersonalVoiceFloorTracker {
+    /// What is remembered right now. Asks the policy each time, so nothing that a lock has ruled out
+    /// is ever given out, whether or not its write has been tried yet.
+    func baseline() -> Baseline {
         lock.lock(); defer { lock.unlock() }
-        if let known = known[use] { return known }
-        let found = (try? read(use)) ?? PersonalVoiceFloorTracker()
-        known[use] = found
-        return found
+        return currentBaseline()
     }
 
-    /// Ends a stretch of listening and returns the levels to go on with: `learned` when it may be
-    /// kept, or else what was remembered before, so nothing heard under a lock is written later.
+    func load() -> PersonalVoiceFloorTracker { baseline().levels }
+
+    /// Call with the lock held.
+    private func currentBaseline() -> Baseline {
+        if let pending, !pending.isAllowed() { takeBackPending() }
+        if let pending { return Baseline(levels: pending.levels, generation: generation) }
+        let levels = saved ?? (try? read()) ?? PersonalVoiceFloorTracker()
+        saved = levels
+        return Baseline(levels: levels, generation: generation)
+    }
+
+    /// Call with the lock held.
+    private func takeBackPending() {
+        pending = nil
+        saved = nil
+        generation += 1
+    }
+
+    /// Ends a take: `learned`, built on the baseline of `generation`, is remembered if it may be kept
+    /// and that baseline still stands. Returns the levels to go on with.
+    @discardableResult
     func settle(
-        _ learned: PersonalVoiceFloorTracker, _ use: Use, heardSince start: TimeInterval,
+        _ learned: PersonalVoiceFloorTracker, generation: Int? = nil, heardSince start: TimeInterval,
         policy: VoiceLearningPolicy = .shared
     ) -> PersonalVoiceFloorTracker {
-        let before = load(use)
-        guard policy.mayPersist(heardSince: start) else { return before }
+        let isAllowed = { policy.mayPersist(heardSince: start) }
         let learned = learned.bounded
-        guard learned.learnedSeconds > 2, learned != before else { return learned }
-        lock.lock()
-        known[use] = learned
-        lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        let before = currentBaseline()
+        guard isAllowed(), generation ?? before.generation == before.generation, learned != before.levels
+        else { return before.levels }
+        lastID += 1
+        let id = lastID
+        pending = Pending(id: id, levels: learned, isAllowed: isAllowed)
+        // Too little to be worth a file yet. The next take adds to it.
+        guard learned.learnedSeconds > 2 else { return learned }
         queue.async { [self] in
             // Asked again when the file is about to take its place: a lock may have come on since.
-            let isKept = (try? write(learned, use) { policy.mayPersist(heardSince: start) }) ?? false
-            guard !isKept, !policy.mayPersist(heardSince: start) else { return }
-            lock.lock()
-            if known[use] == learned { known[use] = before }
-            lock.unlock()
+            let isKept = (try? write(learned, isWanted: isAllowed)) ?? false
+            lock.lock(); defer { lock.unlock() }
+            if isKept { saved = learned }
+            guard pending?.id == id else { return }
+            if isKept { pending = nil } else { takeBackPending() }
         }
         return learned
     }
@@ -224,29 +263,27 @@ final class PersonalVoiceFloorStore: @unchecked Sendable {
     /// Waits until everything settled so far is in its file.
     func flush() { queue.sync {} }
 
-    // MARK: Files
-
-    static func fileName(_ use: Use) -> String { "\(use.rawValue).json" }
+    // MARK: The file
 
     /// A test must never read or change the levels of whoever runs it.
     private var isOffLimits: Bool { TestDataGuard.refusesToTouch(directory) }
 
     /// Nil when nothing was saved. Throws when what is there cannot be trusted.
-    func read(_ use: Use) throws -> PersonalVoiceFloorTracker? {
+    func read() throws -> PersonalVoiceFloorTracker? {
         guard !isOffLimits, let folder = try PrivateFolder.open(directory, creating: false),
-              let data = try folder.read(Self.fileName(use), maxBytes: Self.maxStoredBytes) else { return nil }
+              let data = try folder.read(Self.fileName, maxBytes: Self.maxStoredBytes) else { return nil }
         return try JSONDecoder().decode(PersonalVoiceFloorTracker.self, from: data)
     }
 
     /// Whether the file was written.
     @discardableResult
-    func write(_ levels: PersonalVoiceFloorTracker, _ use: Use, isWanted: () -> Bool = { true }) throws -> Bool {
+    func write(_ levels: PersonalVoiceFloorTracker, isWanted: () -> Bool = { true }) throws -> Bool {
         guard !isOffLimits, isWanted() else { return false }
         let data = try JSONEncoder().encode(levels.bounded)
         guard data.count <= Self.maxStoredBytes, let folder = try PrivateFolder.open(directory, creating: true)
         else { return false }
         return try folder.withLock(waiting: lockWait) {
-            try folder.write(data, to: Self.fileName(use), isWanted: isWanted)
+            try folder.write(data, to: Self.fileName, isWanted: isWanted)
         }
     }
 }

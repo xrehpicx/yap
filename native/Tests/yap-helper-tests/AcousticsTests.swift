@@ -519,16 +519,15 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         let folder = try temporaryFolder().appendingPathComponent("a/voice-levels", isDirectory: true)
         let store = PersonalVoiceFloorStore(directory: folder)
         let t = learned(-36)
-        XCTAssertEqual(store.settle(t, .meeting, heardSince: 2, policy: openPolicy()), t)
+        XCTAssertEqual(store.settle(t, heardSince: 2, policy: openPolicy()), t)
         store.flush()
         let next = PersonalVoiceFloorStore(directory: folder)
-        XCTAssertEqual(next.load(.meeting).typicalDB, t.typicalDB, accuracy: 0.01)
-        XCTAssertEqual(next.load(.meeting).learnedSeconds, t.learnedSeconds, accuracy: 0.01)
-        XCTAssertEqual(next.load(.dictation), PersonalVoiceFloorTracker(), "each use has its own")
+        XCTAssertEqual(next.load().typicalDB, t.typicalDB, accuracy: 0.01)
+        XCTAssertEqual(next.load().learnedSeconds, t.learnedSeconds, accuracy: 0.01)
         XCTAssertEqual(try mode(folder), 0o700)
-        XCTAssertEqual(try mode(folder.appendingPathComponent("meeting.json")), 0o600)
+        XCTAssertEqual(try mode(folder.appendingPathComponent("dictation.json")), 0o600)
         XCTAssertEqual(
-            try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), [".lock", "meeting.json"],
+            try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), [".lock", "dictation.json"],
             "no unfinished file stays")
     }
 
@@ -552,7 +551,7 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
             set(policy)
             let store = PersonalVoiceFloorStore(directory: folder)
             XCTAssertEqual(
-                store.settle(learned(-36), .meeting, heardSince: 10, policy: policy), PersonalVoiceFloorTracker(),
+                store.settle(learned(-36), heardSince: 10, policy: policy), PersonalVoiceFloorTracker(),
                 "\(name): what was heard is forgotten")
             store.flush()
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), name)
@@ -565,7 +564,7 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         let store = PersonalVoiceFloorStore(directory: folder)
         var asked = 0
         // Wanted when the write begins, and no longer when all is written but the name.
-        XCTAssertFalse(try store.write(learned(-36), .meeting) { asked += 1; return asked == 1 })
+        XCTAssertFalse(try store.write(learned(-36)) { asked += 1; return asked == 1 })
         XCTAssertEqual(asked, 2)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [".lock"])
     }
@@ -582,7 +581,7 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
     }
 
     private func savedDictation(_ folder: URL) -> PersonalVoiceFloorTracker? {
-        try? PersonalVoiceFloorStore(directory: folder).read(.dictation)
+        try? PersonalVoiceFloorStore(directory: folder).read()
     }
 
     func testACancelledMutedTakeIsNotSettledWithTheNextOne() throws {
@@ -600,7 +599,7 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         XCTAssertTrue(recorder.finishTake().isEmpty)
         store.flush()
         XCTAssertNil(savedDictation(folder))
-        XCTAssertEqual(store.load(.dictation), PersonalVoiceFloorTracker())
+        XCTAssertEqual(store.load(), PersonalVoiceFloorTracker())
     }
 
     func testOnlyAFinishedTakeWithNoLockInItIsRemembered() throws {
@@ -635,6 +634,91 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         }
     }
 
+    /// Everything a take taught goes when its file could not be written, whichever moment that is found out.
+    func testLevelsThatWereTakenBackAreNotSavedByTheNextTake() throws {
+        for isMuted in [true, false] {
+            for hasNextBegun in [true, false] {
+                let name = "muted \(isMuted), next take begun \(hasNextBegun)"
+                let folder = try temporaryFolder()
+                let holder = heldLock(in: folder)
+                defer { close(holder) }
+                let store = PersonalVoiceFloorStore(directory: folder, lockWait: isMuted ? 60 : 0.3)
+                let policy = openPolicy()
+                let recorder = Recorder(attachToAudioSystem: false, voiceStore: store, voicePolicy: policy)
+                recorder.resetTakeState()
+                say(-36, seconds: 8, to: recorder)
+                _ = recorder.finishTake()
+                XCTAssertGreaterThan(store.load().learnedSeconds, 2, "\(name): good until it cannot be kept")
+                if hasNextBegun { recorder.resetTakeState() }
+                if isMuted {
+                    policy.setPrivacyMuted(true)
+                    XCTAssertEqual(store.load(), PersonalVoiceFloorTracker(), "\(name): gone at once")
+                    flock(holder, LOCK_UN)
+                }
+                store.flush()
+                flock(holder, LOCK_UN)
+                policy.setPrivacyMuted(false)
+                if !hasNextBegun { recorder.resetTakeState() }
+                _ = recorder.finishTake()
+                store.flush()
+                XCTAssertNil(savedDictation(folder), name)
+                XCTAssertEqual(store.load(), PersonalVoiceFloorTracker(), name)
+
+                // And learning goes on as before.
+                recorder.resetTakeState()
+                say(-36, seconds: 8, to: recorder)
+                _ = recorder.finishTake()
+                store.flush()
+                XCTAssertGreaterThan(try XCTUnwrap(savedDictation(folder), name).learnedSeconds, 2, name)
+            }
+        }
+    }
+
+    func testALockTakesBackOnlyWhatIsNotInTheFile() throws {
+        let folder = try temporaryFolder()
+        let store = PersonalVoiceFloorStore(directory: folder)
+        let policy = openPolicy()
+        let first = learned(-36)
+        store.settle(first, heardSince: 2, policy: policy)
+        store.flush()
+        let holder = open(folder.appendingPathComponent(".lock").path, O_RDWR)
+        defer { close(holder) }
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0)
+        store.settle(learned(-20), heardSince: 3, policy: policy)
+        policy.setPrivacyMuted(true)
+        XCTAssertEqual(store.load().typicalDB, first.typicalDB, accuracy: 0.01)
+    }
+
+    /// A room is full of other people, so what a meeting or Ambient hears is never kept as the user's.
+    func testARoomTeachesNothingAboutTheUser() throws {
+        // As open as it gets: only the code itself can keep the room out.
+        VoiceLearningPolicy.shared.setPrivacyMuted(false)
+        VoiceLearningPolicy.shared.setVaultOn(false)
+        defer { VoiceLearningPolicy.shared.setPrivacyMuted(true) }
+        let before = PersonalVoiceFloorStore.shared.baseline()
+        let folder = try temporaryFolder()
+        let writer = MeetingRecorder.ChannelWriter(channel: .mic, directory: folder.appendingPathComponent("mic"))
+        let talk = Synth.mix(Synth.speech(seconds: 10, db: -18), Synth.noise(seconds: 10, db: -62))
+        for o in stride(from: 0, to: talk.count - 1_600, by: 1_600) {
+            try writer.append(
+                samples16k: Array(talk[o..<(o + 1_600)]), firstHostTime: 0, anchorSessionSeconds: Double(o) / 16_000,
+                sessionDir: folder)
+        }
+        XCTAssertGreaterThan(writer.heard.voice.learnedSeconds, 2, "the meter follows the room")
+        writer.flushAndClose(sessionDir: folder, sessionSeconds: 10)
+        PersonalVoiceFloorStore.shared.flush()
+        XCTAssertEqual(PersonalVoiceFloorStore.shared.baseline(), before)
+
+        // Nothing but a dictation has a way to say when it was heard, which is what saving asks for.
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/yap-helper").standardizedFileURL
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        let savers = files.compactMap { $0 as? URL }.filter {
+            $0.pathExtension == "swift" && ((try? String(contentsOf: $0, encoding: .utf8))?.contains("heardSince:") ?? false)
+        }
+        XCTAssertEqual(savers.map(\.lastPathComponent).sorted(), ["PersonalVoiceFloorTracker.swift", "Recorder.swift"])
+    }
+
     func testSomebodyElsesVoiceSampleTeachesNothing() throws {
         let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
         let store = PersonalVoiceFloorStore(directory: folder)
@@ -652,10 +736,10 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
     func testDamagedSavedLevelsAreIgnored() throws {
         func json(_ q: String, _ t: String, _ n: String) -> String { #"{"quietDB":\#(q),"typicalDB":\#(t),"learnedSeconds":\#(n)}"# }
         let folder = try temporaryFolder()
-        let file = folder.appendingPathComponent("meeting.json")
+        let file = folder.appendingPathComponent("dictation.json")
         func loaded(_ text: String) throws -> PersonalVoiceFloorTracker {
             try Data(text.utf8).write(to: file)
-            return PersonalVoiceFloorStore(directory: folder).load(.meeting)
+            return PersonalVoiceFloorStore(directory: folder).load()
         }
         XCTAssertEqual(try loaded(json("-40", "-30", "12")).quietDB, -40)
         for bad in [
@@ -679,12 +763,12 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         try text.write(to: victim)
         let elsewhere = root.appendingPathComponent("elsewhere", isDirectory: true)
         try fm.createDirectory(at: elsewhere.appendingPathComponent("inside"), withIntermediateDirectories: true)
-        try text.write(to: elsewhere.appendingPathComponent("inside/meeting.json"))
+        try text.write(to: elsewhere.appendingPathComponent("inside/dictation.json"))
 
         // The file itself, the lock, the folder, and a folder above it.
         let folder = root.appendingPathComponent("voice-levels", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        try fm.createSymbolicLink(at: folder.appendingPathComponent("meeting.json"), withDestinationURL: victim)
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("dictation.json"), withDestinationURL: victim)
         try fm.createSymbolicLink(at: folder.appendingPathComponent("dangling.json"), withDestinationURL: root.appendingPathComponent("none"))
         let locked = root.appendingPathComponent("locked", isDirectory: true)
         try fm.createDirectory(at: locked, withIntermediateDirectories: true)
@@ -695,17 +779,17 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         for place in [folder, locked, link, link.appendingPathComponent("inside", isDirectory: true),
                       link.appendingPathComponent("new", isDirectory: true)] {
             let store = PersonalVoiceFloorStore(directory: place)
-            XCTAssertThrowsError(try store.write(learned(-36), .meeting), place.path) {
+            XCTAssertThrowsError(try store.write(learned(-36)), place.path) {
                 XCTAssertEqual($0 as? PrivateFolder.Problem, .notPlain, place.path)
             }
             if place != locked {
-                XCTAssertThrowsError(try store.read(.meeting), place.path)
+                XCTAssertThrowsError(try store.read(), place.path)
             }
-            XCTAssertEqual(store.load(.meeting), PersonalVoiceFloorTracker(), place.path)
+            XCTAssertEqual(store.load(), PersonalVoiceFloorTracker(), place.path)
         }
         XCTAssertEqual(try Data(contentsOf: victim), text)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: elsewhere.path), ["inside"], "nothing made behind the link")
-        XCTAssertEqual(try fm.contentsOfDirectory(atPath: elsewhere.appendingPathComponent("inside").path), ["meeting.json"])
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: elsewhere.appendingPathComponent("inside").path), ["dictation.json"])
     }
 
     func testAnAddressThatLeadsElsewhereIsRefused() throws {
@@ -724,6 +808,13 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
             ("NUL in the base", URL(string: "voice", relativeTo: URL(string: base + "a%00/"))),
             ("encoded slash in the base", URL(string: "voice", relativeTo: URL(string: base + "a%2Fb/"))),
             ("not UTF-8 in the base", URL(string: "voice", relativeTo: URL(string: base + "a%FF/"))),
+            ("accented ..", URL(string: base + "%CC%81../voice")),
+            ("accented .", URL(string: base + "%CC%81./voice")),
+            ("one dot and a joiner", URL(string: base + ".%E2%80%8D./voice")),
+            ("a space of no width before ..", URL(string: base + "a/%E2%80%8B..")),
+            ("a mark after .", URL(string: base + ".%EF%B8%8F/voice")),
+            ("an enclosing mark on ..", URL(string: base + "..%E2%83%9D/voice")),
+            ("accented .. in the base", URL(string: "voice", relativeTo: URL(string: base + "%CC%81../"))),
             (".. against a base", URL(string: "../voice", relativeTo: URL(string: base + "a/"))),
             ("not a file", URL(string: "https://example.com/voice")),
             ("a base that is not a file", URL(string: "voice", relativeTo: URL(string: "https://example.com/"))),
@@ -737,8 +828,8 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
                 XCTAssertEqual($0 as? PrivateFolder.Problem, .badAddress, name)
             }
             let store = PersonalVoiceFloorStore(directory: url)
-            XCTAssertThrowsError(try store.write(learned(-36), .meeting), name)
-            XCTAssertThrowsError(try store.read(.meeting), name)
+            XCTAssertThrowsError(try store.write(learned(-36)), name)
+            XCTAssertThrowsError(try store.read(), name)
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [], "nothing was made")
 
@@ -749,6 +840,15 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
             try PrivateFolder.names(of: XCTUnwrap(URL(string: "b", relativeTo: URL(fileURLWithPath: "/a/", isDirectory: true)))),
             ["a", "b"])
         XCTAssertNoThrow(try PrivateFolder.names(of: PersonalVoiceFloorStore.defaultDirectory))
+
+        // The names of files are held to the same rule.
+        let folder = try XCTUnwrap(PrivateFolder.open(root, creating: false))
+        for name in ["", ".", "..", "a/b", "a\0b", "\u{0301}..", ".\u{200D}.", "../\u{0301}x"] {
+            XCTAssertThrowsError(try folder.read(name, maxBytes: 1), name.debugDescription)
+            XCTAssertThrowsError(try folder.write(Data(), to: name), name.debugDescription)
+            XCTAssertThrowsError(try folder.withLock(name, waiting: 1) {}, name.debugDescription)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
     }
 
     func testALockSomebodyElseKeepsIsNotWaitedForForever() throws {
@@ -758,24 +858,99 @@ final class PersonalVoiceFloorTrackerTests: XCTestCase {
         XCTAssertEqual(flock(holder, LOCK_EX), 0)
         let store = PersonalVoiceFloorStore(directory: folder, lockWait: 0.1)
         let began = Date()
-        XCTAssertThrowsError(try store.write(learned(-36), .meeting)) {
+        XCTAssertThrowsError(try store.write(learned(-36))) {
             XCTAssertEqual($0 as? PrivateFolder.Problem, .busy)
         }
         XCTAssertLessThan(Date().timeIntervalSince(began), 10)
-        XCTAssertNil(try store.read(.meeting))
+        XCTAssertNil(try store.read())
         flock(holder, LOCK_UN)
-        XCTAssertTrue(try store.write(learned(-36), .meeting))
+        XCTAssertTrue(try store.write(learned(-36)))
+    }
+
+    /// A `.lock` in `folder` that somebody else holds.
+    private func heldLock(in folder: URL) -> Int32 {
+        let holder = open(folder.appendingPathComponent(".lock").path, O_RDWR | O_CREAT | O_EXCL, 0o600)
+        XCTAssertGreaterThanOrEqual(holder, 0)
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0)
+        return holder
+    }
+
+    func testALockFileThatIsReplacedWhileWaitingLetsNobodyIn() throws {
+        for isNewOneHeld in [true, false] {
+            let place = try temporaryFolder()
+            let folder = try XCTUnwrap(PrivateFolder.open(place, creating: false))
+            let first = heldLock(in: place)
+            var second: Int32 = -1
+            defer { close(first); if second >= 0 { close(second) } }
+            // The clock is asked once for the end, and then each time the lock was not free.
+            var asked = 0
+            var now: TimeInterval = 0
+            func clock() -> TimeInterval {
+                asked += 1
+                now += 0.01
+                if asked == 2 {
+                    let path = place.appendingPathComponent(".lock").path
+                    XCTAssertEqual(rename(path, place.appendingPathComponent("old").path), 0)
+                    second = heldLock(in: place)
+                    if !isNewOneHeld { flock(second, LOCK_UN) }
+                    flock(first, LOCK_UN)
+                }
+                return now
+            }
+            var isIn = false
+            func enter() throws { try folder.withLock(waiting: 0.2, clock: clock) { isIn = true } }
+            if isNewOneHeld {
+                XCTAssertThrowsError(try enter()) { XCTAssertEqual($0 as? PrivateFolder.Problem, .busy) }
+                XCTAssertGreaterThan(now, 0.2, "waited for the new one, by the same deadline")
+            } else {
+                try enter()
+            }
+            XCTAssertEqual(isIn, !isNewOneHeld)
+        }
+    }
+
+    func testALockThatComesTooLateIsGivenBack() throws {
+        let place = try temporaryFolder()
+        let folder = try XCTUnwrap(PrivateFolder.open(place, creating: false))
+        let holder = heldLock(in: place)
+        defer { close(holder) }
+        var times: [TimeInterval] = [0, 0.0005, 0.004]
+        XCTAssertThrowsError(try folder.withLock(waiting: 0.001, clock: {
+            // Let go just before the deadline, and noticed after it.
+            if times.count == 2 { flock(holder, LOCK_UN) }
+            return times.count > 1 ? times.removeFirst() : times[0]
+        }) { XCTFail("too late") }) { XCTAssertEqual($0 as? PrivateFolder.Problem, .busy) }
+        XCTAssertEqual(times, [0.004])
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0, "nobody kept it")
+    }
+
+    func testALockFileThatIsSomethingElseIsRefused() throws {
+        let fm = FileManager.default
+        for kind in ["a second name", "not empty", "a folder", "a pipe"] {
+            let place = try temporaryFolder()
+            let path = place.appendingPathComponent(".lock").path
+            switch kind {
+            case "a second name":
+                XCTAssertTrue(fm.createFile(atPath: path, contents: nil))
+                XCTAssertEqual(link(path, place.appendingPathComponent("other").path), 0)
+            case "not empty": XCTAssertTrue(fm.createFile(atPath: path, contents: Data("x".utf8)))
+            case "a folder": XCTAssertEqual(mkdir(path, 0o700), 0)
+            default: XCTAssertEqual(mkfifo(path, 0o600), 0)
+            }
+            let folder = try XCTUnwrap(PrivateFolder.open(place, creating: false))
+            XCTAssertThrowsError(try folder.withLock(waiting: 1) { XCTFail(kind) }, kind)
+        }
     }
 
     func testManyWritersLeaveOneWholeFile() throws {
         let folder = try temporaryFolder().appendingPathComponent("voice-levels", isDirectory: true)
         let levels = (0..<16).map { learned(-40 + Float($0), seconds: 5) }
         DispatchQueue.concurrentPerform(iterations: 16) { i in
-            _ = try? PersonalVoiceFloorStore(directory: folder, lockWait: 30).write(levels[i], .ambient)
+            _ = try? PersonalVoiceFloorStore(directory: folder, lockWait: 30).write(levels[i])
         }
-        let saved = try XCTUnwrap(PersonalVoiceFloorStore(directory: folder).read(.ambient))
+        let saved = try XCTUnwrap(PersonalVoiceFloorStore(directory: folder).read())
         XCTAssertTrue(levels.contains { abs($0.typicalDB - saved.typicalDB) < 0.001 })
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), [".lock", "ambient.json"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), [".lock", "dictation.json"])
     }
 }
 

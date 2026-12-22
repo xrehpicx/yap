@@ -189,8 +189,8 @@ enum MeetingStorageTier {
     /// 16 kHz mono Float32 samples in safe bounded chunks (`65_536` frames per `AVAudioPCMBuffer`).
     ///
     /// Safe for 8+ hour (`500M+` frame) recordings: never allocates a giant `AVAudioPCMBuffer`,
-    /// reserves exact output capacity once to avoid 2–3× geometric growth spikes, and treats a
-    /// trailing AAC/CAF `file.length` overshoot error after decoded frames as clean EOF.
+    /// reserves exact output capacity once to avoid 2–3× geometric growth spikes. Throws when it cannot
+    /// decode to the end, so half a recording never passes for all of it.
     static func decodeAudioFileTo16kMono(at url: URL, chunkFrames: Int = 65_536) throws -> [Float] {
         var samples: [Float] = []
         let estimated = (audioDurationSeconds(of: url) ?? 0) * 16_000
@@ -199,13 +199,18 @@ enum MeetingStorageTier {
         return samples
     }
 
+    /// How far past its last packet a compressed file may say it goes on: AAC's lead-in (2,112 frames)
+    /// and what is missing from the last packet, rounded up to whole packets.
+    static let lengthOvershootFrames: AVAudioFramePosition = 4_096
+
     /// The same, handing over each piece as it is decoded and keeping none of them.
     static func decodeAudioFileTo16kMono(
         at url: URL, chunkFrames: Int = 65_536, onChunk: (UnsafeBufferPointer<Float>) throws -> Void
     ) throws {
         let file = try AVAudioFile(forReading: url)
         let inputFormat = file.processingFormat
-        guard inputFormat.sampleRate > 0 else { return }
+        let unreadable = MeetingAudioTrack.Failure.unreadable(url.lastPathComponent)
+        guard inputFormat.sampleRate > 0 else { throw unreadable }
         let targetRate: Double = 16_000
         guard let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -213,16 +218,19 @@ enum MeetingStorageTier {
             channels: 1,
             interleaved: false
         ) else {
-            return
+            throw unreadable
         }
 
         let boundedChunk = AVAudioFrameCount(max(4096, min(chunkFrames, 262_144)))
         guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: boundedChunk) else {
-            return
+            throw unreadable
         }
 
         let ratio = targetRate / inputFormat.sampleRate
         let totalLength = file.length
+
+        // The length of a compressed file can be an estimate. Uncompressed ones say exactly.
+        let overshoot = file.fileFormat.streamDescription.pointee.mFramesPerPacket == 1 ? 0 : lengthOvershootFrames
 
         var readAny = false
         let readChunk: () throws -> Bool = {
@@ -240,17 +248,16 @@ enum MeetingStorageTier {
             do {
                 try file.read(into: inputBuffer, frameCount: toRead)
             } catch {
-                // Packetized formats (AAC in MP4 or CAF) can report an estimated `file.length`
-                // past the last decodable packet; once audio has already been decoded, treat a
-                // trailing read error as EOF instead of discarding the whole recording.
-                if readAny {
-                    let remaining = totalLength > 0 ? max(0, totalLength - file.framePosition) : 0
-                    Log.info("meeting storage: audio decode hit early EOF on \(url.lastPathComponent) (\(remaining) est. frames remaining): \(error.localizedDescription)")
-                    return false
-                }
-                throw error
+                // With a length past the last packet, everything there is has been decoded by now and
+                // only the overshoot is left. Anywhere else the recording itself cannot be read: a
+                // file cut short fails with the same error, so only the place tells them apart.
+                guard readAny, totalLength > 0, totalLength - file.framePosition <= overshoot else { throw error }
+                return false
             }
-            guard inputBuffer.frameLength > 0 else { return false }
+            guard inputBuffer.frameLength > 0 else {
+                guard totalLength - file.framePosition <= overshoot else { throw unreadable }
+                return false
+            }
             readAny = true
             return true
         }
@@ -261,7 +268,7 @@ enum MeetingStorageTier {
             && inputFormat.commonFormat == .pcmFormatFloat32
             && !inputFormat.isInterleaved
         {
-            guard let ch = inputBuffer.floatChannelData?[0] else { return }
+            guard let ch = inputBuffer.floatChannelData?[0] else { throw unreadable }
             while try readChunk() {
                 try onChunk(UnsafeBufferPointer(start: ch, count: Int(inputBuffer.frameLength)))
             }
@@ -277,10 +284,9 @@ enum MeetingStorageTier {
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outCap),
               let outCh = outputBuffer.floatChannelData?[0]
         else {
-            return
+            throw unreadable
         }
 
-        var hasOutput = false
         var ended = false
         var readError: Error?
         let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
@@ -307,7 +313,6 @@ enum MeetingStorageTier {
             let status = converter.convert(to: outputBuffer, error: &convError, withInputFrom: inputBlock)
             if let readError { throw readError }
             if status == .error {
-                if readAny && hasOutput { break }
                 throw convError ?? NSError(
                     domain: "Yap",
                     code: 43,
@@ -315,7 +320,6 @@ enum MeetingStorageTier {
                 )
             }
             if outputBuffer.frameLength > 0 {
-                hasOutput = true
                 try onChunk(UnsafeBufferPointer(start: outCh, count: Int(outputBuffer.frameLength)))
             }
             if status == .endOfStream { break }
@@ -410,9 +414,16 @@ enum MeetingStorageTier {
         gain: Float = 1.0,
         bitRate: Int = compactBitRate
     ) -> Bool {
-        let primary = PCM16ChunkStreamReader(directory: directory)
-        let secondary = secondDirectory.map { PCM16ChunkStreamReader(directory: $0) }
-        guard primary.totalFrames > 0 || (secondary?.totalFrames ?? 0) > 0 else { return false }
+        let nothing = MeetingAudioTrack(samples: [])
+        // Audio that cannot be read is never left out: the caller deletes the recording afterwards.
+        guard let primary = try? MeetingAudioTrack(wavFilesIn: directory) ?? nothing,
+              let secondary = try? secondDirectory.map({ try MeetingAudioTrack(wavFilesIn: $0) ?? nothing }) ?? nothing
+        else {
+            Log.info("meeting storage: a recording could not be read, so it was not archived")
+            return false
+        }
+        let total = max(primary.count, secondary.count)
+        guard total > 0 else { return false }
         guard let pcmFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
         else { return false }
@@ -438,18 +449,15 @@ enum MeetingStorageTier {
                     try? fm.removeItem(at: tmpURL)
                     return false
                 }
-                var a = [Float](repeating: 0, count: chunkFrames)
-                var b = [Float](repeating: 0, count: chunkFrames)
-                while true {
-                    let na = primary.read(into: &a, maxFrames: chunkFrames)
-                    let nb = secondary?.read(into: &b, maxFrames: chunkFrames) ?? 0
-                    let n = max(na, nb)
-                    guard n > 0 else { break }
+                for start in stride(from: 0, to: total, by: chunkFrames) {
+                    let n = min(chunkFrames, total - start)
+                    let a = try primary.read(start..<(start + n))
+                    let b = try secondary.read(start..<(start + n))
                     for i in 0..<n {
-                        let m = i < na ? a[i] * gain : 0
+                        let m = i < a.count ? a[i] * gain : 0
                         let v: Float
-                        if secondary != nil {
-                            let sv = i < nb ? b[i] : 0
+                        if secondDirectory != nil {
+                            let sv = i < b.count ? b[i] : 0
                             v = (m + sv) * 0.85
                         } else {
                             v = m
@@ -792,73 +800,5 @@ enum MeetingRetentionManager {
         if mb >= 1.0 { return String(format: "%.1f MB", mb) }
         let kb = Double(bytes) / 1024.0
         return String(format: "%.0f KB", max(0, kb))
-    }
-}
-
-
-// MARK: - Streaming PCM16 WAV chunk reader
-
-/// Reads sorted `*.wav` 16 kHz mono PCM16 chunks in a directory sequentially, a bounded buffer at
-/// a time. Frame counts come from file sizes, so a chunk still being written (header not yet
-/// finalized) reads correctly.
-final class PCM16ChunkStreamReader {
-    private var files: [(url: URL, frames: Int)] = []
-    private var fileIndex = 0
-    private var handle: FileHandle?
-    private var remainingInFile = 0
-    private var scratch = Data()
-    let totalFrames: Int
-
-    init(directory: URL) {
-        let fm = FileManager.default
-        let entries = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        var list: [(URL, Int)] = []
-        for url in entries.filter({ $0.pathExtension.lowercased() == "wav" })
-            .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-        {
-            let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
-            let frames = max(0, size - PCM16WAVFile.headerSize) / PCM16WAVFile.bytesPerSample
-            if frames > 0 { list.append((url, frames)) }
-        }
-        files = list
-        totalFrames = list.reduce(0) { $0 + $1.1 }
-    }
-
-    deinit { try? handle?.close() }
-
-    /// Fills up to `maxFrames` samples into `out` (which must hold `maxFrames`); returns the count.
-    func read(into out: inout [Float], maxFrames: Int) -> Int {
-        var written = 0
-        while written < maxFrames {
-            if handle == nil || remainingInFile == 0 {
-                try? handle?.close()
-                handle = nil
-                guard fileIndex < files.count else { break }
-                let f = files[fileIndex]
-                fileIndex += 1
-                guard let h = try? FileHandle(forReadingFrom: f.url) else { continue }
-                try? h.seek(toOffset: UInt64(PCM16WAVFile.headerSize))
-                handle = h
-                remainingInFile = f.frames
-            }
-            let want = min(maxFrames - written, remainingInFile)
-            guard let h = handle, let data = try? h.read(upToCount: want * PCM16WAVFile.bytesPerSample),
-                  !data.isEmpty
-            else {
-                remainingInFile = 0
-                continue
-            }
-            let n = data.count / PCM16WAVFile.bytesPerSample
-            data.withUnsafeBytes { raw in
-                let samples = raw.bindMemory(to: Int16.self)
-                for i in 0..<n {
-                    out[written + i] = Float(Int16(littleEndian: samples[i])) / 32768.0
-                }
-            }
-            written += n
-            remainingInFile -= n
-            if n < want { remainingInFile = 0 }
-        }
-        return written
     }
 }

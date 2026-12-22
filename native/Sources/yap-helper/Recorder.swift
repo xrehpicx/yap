@@ -98,10 +98,11 @@ final class Recorder {
         endSample: Int, endSeconds: Double, uptime: TimeInterval, rms: Float, click: Bool, sound: Bool)?
     /// Samples given to the click gate in this take.
     private var clickGateSamples = 0
-    /// How loudly this person talks: what is remembered, and what this take has made of it so far. Only
-    /// a take that was finished, with no lock on at any point in it, becomes part of what is remembered.
-    private var rememberedVoice = PersonalVoiceFloorTracker()
+    /// How loudly this person talks: what was remembered when the take began, and what the take has made
+    /// of it so far. What is remembered is `voiceStore`'s alone and no copy is kept, because it can
+    /// take levels back. Only a take that was finished, with no lock on at any point in it, adds to it.
     private var voice = PersonalVoiceFloorTracker()
+    private var voiceGeneration = 0
     /// Whether this take may teach Yap anything: no lock was on when it began, and none came on since.
     private var isLearningVoice = false
     private let voiceStore: PersonalVoiceFloorStore?
@@ -136,10 +137,9 @@ final class Recorder {
     ) {
         self.voiceStore = learnsVoice ? voiceStore ?? (attachToAudioSystem ? .shared : nil) : nil
         self.voicePolicy = voicePolicy
-        rememberedVoice = self.voiceStore?.load(.dictation) ?? PersonalVoiceFloorTracker()
-        voice = rememberedVoice
+        reloadVoice()
         if self.voiceStore != nil {
-            voicePolicy.whenLocked(self) { [weak self] in self?.forgetTakesVoice() }
+            voicePolicy.whenLocked(self) { [weak self] in self?.reloadVoice() }
         }
         guard attachToAudioSystem else { return }
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
@@ -297,8 +297,8 @@ final class Recorder {
         samples.removeAll(keepingCapacity: false)
         currentLevel = 0
         waveformBuffer.reset()
-        voice = rememberedVoice
         lock.unlock()
+        reloadVoice()
     }
 
     /// Stops capturing and returns raw sample-rate segments so resampling can run off the main thread.
@@ -322,16 +322,14 @@ final class Recorder {
         currentLevel = 0
         waveformBuffer.reset()
         let learned = voice
+        let generation = voiceGeneration
         let heardSince = takeStartUptime
-        voice = rememberedVoice
+        let hasLearned = isLearningVoice
         lock.unlock()
-        if let voiceStore {
-            let kept = voiceStore.settle(learned, .dictation, heardSince: heardSince, policy: voicePolicy)
-            lock.lock()
-            rememberedVoice = kept
-            voice = kept
-            lock.unlock()
+        if hasLearned {
+            voiceStore?.settle(learned, generation: generation, heardSince: heardSince, policy: voicePolicy)
         }
+        reloadVoice()
         return all
     }
 
@@ -354,22 +352,25 @@ final class Recorder {
 
     // MARK: - Capture Lifecycle
 
-    /// A lock came on during the take: what the take said about the voice goes at once.
-    private func forgetTakesVoice() {
+    /// Goes back to what is remembered, and learns nothing more until the next take begins. For the end
+    /// of a take, and at once when a lock comes on.
+    private func reloadVoice() {
+        let base = voiceStore?.baseline() ?? .init()
         lock.lock()
         isLearningVoice = false
-        voice = rememberedVoice
+        voice = base.levels
+        voiceGeneration = base.generation
         lock.unlock()
     }
 
     /// Internal, not private, so tests can begin a take without a microphone.
     func resetTakeState() {
         let now = ProcessInfo.processInfo.systemUptime
+        // Whatever is left of a take that was never finished must not be settled with this one.
+        reloadVoice()
         let mayLearn = voiceStore != nil && voicePolicy.mayPersist(heardSince: now)
         lock.lock()
         isLearningVoice = mayLearn
-        // Whatever is left of a take that was never finished must not be settled with this one.
-        voice = rememberedVoice
         segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: true)
         currentLevel = 0

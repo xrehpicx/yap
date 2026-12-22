@@ -48,8 +48,8 @@ final class PrivateFolder {
 
     private static let slash = UInt8(ascii: "/")
 
-    /// The names in a percent-encoded path. Refuses "..", a NUL, a slash that was written as "%2F", and
-    /// bytes that are not UTF-8.
+    /// The names in a percent-encoded path. Refuses "..", a NUL, a slash that was written as "%2F",
+    /// bytes that are not UTF-8, and dots in disguise.
     private static func pathNames(_ encoded: String) throws -> [String] {
         let bytes = Array(encoded.utf8)
         var names: [[UInt8]] = [[]]
@@ -71,9 +71,34 @@ final class PrivateFolder {
             names[names.count - 1].append(byte)
         }
         return try names.filter { !$0.isEmpty }.map {
-            guard let name = String(bytes: $0, encoding: .utf8), name != ".." else { throw Problem.badAddress }
+            guard let name = String(bytes: $0, encoding: .utf8), !leadsUp(name) else { throw Problem.badAddress }
             return name
         }
+    }
+
+    /// Whether a name is "..", or "." or ".." with accents or invisible characters on it. The kernel
+    /// takes those for ordinary names, but nobody names a folder so, and code that drops the marks
+    /// would see the dots. A plain "." stays where it is and is allowed.
+    private static func leadsUp(_ name: String) -> Bool {
+        let bare = name.unicodeScalars.filter { !isMark($0) }
+        return bare.elementsEqual("..".unicodeScalars) || (bare.elementsEqual(".".unicodeScalars) && name.utf8.count > 1)
+    }
+
+    /// Drawn on or joined to the character before it, or not drawn at all.
+    private static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark, .format: true
+        default:
+            scalar.properties.isGraphemeExtend || scalar.properties.isEmojiModifier
+                || scalar.properties.isDefaultIgnorableCodePoint
+        }
+    }
+
+    /// The name of a file in the folder: one name, which stays in it.
+    private static func checked(_ name: String) throws -> String {
+        guard !name.isEmpty, name != ".", !leadsUp(name), !name.utf8.contains(slash), !name.utf8.contains(0)
+        else { throw Problem.badAddress }
+        return name
     }
 
     private static func hexValue(_ byte: UInt8) -> UInt8? {
@@ -108,7 +133,7 @@ final class PrivateFolder {
         let folder = PrivateFolder(descriptor)
         var info = stat()
         try call { fstat(descriptor, &info) }
-        guard info.st_uid == getuid() else { throw Problem.notPlain }
+        guard info.st_uid == geteuid() else { throw Problem.notPlain }
         if info.st_mode & 0o7777 != 0o700 { try call { fchmod(descriptor, 0o700) } }
         return folder
     }
@@ -137,12 +162,13 @@ final class PrivateFolder {
 
     /// What is in a file, nil when there is none.
     func read(_ name: String, maxBytes: Int) throws -> Data? {
+        let name = try Self.checked(name)
         // Non-blocking: a pipe in its place would be waited for.
         guard let file = try Self.call(orNil: ENOENT, {
             openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         }) else { return nil }
         defer { close(file) }
-        guard try Self.plainSize(file) <= maxBytes else { throw Problem.tooLarge }
+        guard try Self.plainInfo(file).st_size <= maxBytes else { throw Problem.tooLarge }
         // It may have grown since.
         let data = try FileHandle(fileDescriptor: file, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
         guard data.count <= maxBytes else { throw Problem.tooLarge }
@@ -154,6 +180,7 @@ final class PrivateFolder {
     /// Returns whether it did.
     @discardableResult
     func write(_ data: Data, to name: String, isWanted: () -> Bool = { true }) throws -> Bool {
+        let name = try Self.checked(name)
         var info = stat()
         if try Self.call(orNil: ENOENT, { fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) }) != nil {
             guard info.st_mode & S_IFMT == S_IFREG else { throw Problem.notPlain }
@@ -181,33 +208,56 @@ final class PrivateFolder {
         }
     }
 
-    private static func plainSize(_ file: Int32) throws -> Int {
+    /// About an open file, which has to be a plain one of this user's that has no second name. It has
+    /// none at all when it was replaced after it was opened.
+    private static func plainInfo(_ file: Int32) throws -> stat {
         var info = stat()
         try call { fstat(file, &info) }
-        guard info.st_mode & S_IFMT == S_IFREG else { throw Problem.notPlain }
-        return Int(info.st_size)
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink <= 1
+        else { throw Problem.notPlain }
+        return info
     }
 
     // MARK: The lock
 
-    /// Runs `body` while nobody else has the lock, in this process or another. Gives up with `busy`
-    /// after `seconds`.
-    func withLock<T>(_ name: String = ".lock", waiting seconds: TimeInterval, _ body: () throws -> T) throws -> T {
-        let file = try openLock(name)
+    /// Runs `body` while nobody else has the lock, in this process or another. Throws `busy` when it did
+    /// not get it within `seconds`, even if it got it a moment later. `clock` only ever goes forward.
+    func withLock<T>(
+        _ name: String = ".lock", waiting seconds: TimeInterval,
+        clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, _ body: () throws -> T
+    ) throws -> T {
+        let file = try lock(Self.checked(name), by: clock() + seconds, clock)
         // Closing it lets go of the lock.
         defer { close(file) }
-        _ = try Self.plainSize(file)
-        let end = ProcessInfo.processInfo.systemUptime + seconds
-        while flock(file, LOCK_EX | LOCK_NB) != 0 {
-            switch errno {
-            case EINTR: continue
-            case EWOULDBLOCK:
-                guard ProcessInfo.processInfo.systemUptime < end else { throw Problem.busy }
-                usleep(10_000)
-            case let code: throw Problem.system(code)
+        return try body()
+    }
+
+    /// The lock file, open and locked.
+    private func lock(_ name: String, by end: TimeInterval, _ clock: () -> TimeInterval) throws -> Int32 {
+        while true {
+            let file = try openLock(name)
+            var isLocked = false
+            defer { if !isLocked { close(file) } }
+            let opened = try Self.plainInfo(file)
+            // Nothing is ever written to it, so one that holds something is another kind of file.
+            guard opened.st_size == 0 else { throw Problem.notPlain }
+            while flock(file, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                guard code == EWOULDBLOCK || code == EINTR else { throw Problem.system(code) }
+                let left = end - clock()
+                guard left > 0 else { throw Problem.busy }
+                usleep(UInt32(min(0.01, left) * 1_000_000))
+            }
+            // Somebody may have put another file in its place, and others would lock that one.
+            var current = stat()
+            let isThere = try Self.call(orNil: ENOENT) { fstatat(descriptor, name, &current, AT_SYMLINK_NOFOLLOW) } != nil
+            guard clock() <= end else { throw Problem.busy }
+            if isThere, current.st_dev == opened.st_dev, current.st_ino == opened.st_ino {
+                guard current.st_nlink == 1 else { throw Problem.notPlain }
+                isLocked = true
+                return file
             }
         }
-        return try body()
     }
 
     private func openLock(_ name: String) throws -> Int32 {

@@ -13,23 +13,27 @@ struct MeetingAudioTrack: Sendable {
         case unreadable(String)
         /// An archived recording could not be unpacked to a temporary file.
         case noRoomToUnpack
+        /// The temporary file for it could not be hidden from everything else on this Mac.
+        case cannotUnpackPrivately
 
         var errorDescription: String? {
             switch self {
             case .unreadable(let name): "The recording could not be read (\(name))."
             case .noRoomToUnpack: "There is not enough free disk space to open this recording."
+            case .cannotUnpackPrivately: "This recording could not be unpacked privately."
             }
         }
     }
 
     private struct Piece: Sendable {
-        let url: URL
+        let name: String
         let start: Int
-        let frames: Int
+        let file: PCM16WAVFile.Recording
+        var end: Int { start + file.frames }
     }
 
-    /// 16-bit samples in a file that has no name any more, so nothing is left behind when Yap quits.
-    private final class Scratch: Sendable {
+    /// Something held open for as long as the track is in use.
+    private final class Opened: Sendable {
         let descriptor: Int32
         init(descriptor: Int32) { self.descriptor = descriptor }
         deinit { close(descriptor) }
@@ -37,8 +41,10 @@ struct MeetingAudioTrack: Sendable {
 
     private enum Source: Sendable {
         case memory([Float])
-        case wavFiles([Piece])
-        case scratch(Scratch)
+        /// The files of one folder, which stays the one that was opened whatever happens to its name.
+        case wavFiles([Piece], in: Opened)
+        /// 16-bit samples in a file that has no name any more, so nothing is left behind when Yap quits.
+        case scratch(Opened)
     }
 
     static let sampleRate = 16_000
@@ -66,52 +72,79 @@ struct MeetingAudioTrack: Sendable {
         self.source = source
     }
 
-    /// The sorted 16-bit mono `*.wav` files of one channel, end to end. Nil when there is no audio in
-    /// `directory`. Throws when there is some that cannot be read: a channel taken for empty would be
-    /// archived as such, and its files deleted. Repairs headers a crash left unfinished.
+    /// The sorted 16-bit mono `*.wav` files of one channel, end to end. Nil when there is no such folder
+    /// or no audio in it. Throws when there is some that cannot be read: a channel taken for empty
+    /// would be archived as such, and its files deleted. Repairs headers a crash left unfinished.
     init?(wavFilesIn directory: URL) throws {
-        let fm = FileManager.default
-        let files = ((try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension.lowercased() == "wav" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw Failure.unreadable(directory.lastPathComponent)
+        }
+        let folder = Opened(descriptor: descriptor)
+        guard let names = Self.names(in: descriptor) else { throw Failure.unreadable(directory.lastPathComponent) }
         var pieces: [Piece] = []
         var total = 0
-        for url in files {
-            PCM16WAVFile.repairHeaderIfNeeded(at: url)
-            guard let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
-                  fm.isReadableFile(atPath: url.path) else { throw Failure.unreadable(url.lastPathComponent) }
-            let frames = max(0, size.intValue - PCM16WAVFile.headerSize) / PCM16WAVFile.bytesPerSample
-            guard frames > 0 else { continue }
-            pieces.append(Piece(url: url, start: total, frames: frames))
-            total += frames
+        // Yap hides what it has not finished writing.
+        for name in names.sorted() where !name.hasPrefix(".") && (name as NSString).pathExtension.lowercased() == "wav" {
+            let file = try PCM16WAVFile.examine(name, in: descriptor)
+            guard file.frames > 0 else { continue }
+            pieces.append(Piece(name: name, start: total, file: file))
+            total += file.frames
         }
         guard total > 0 else { return nil }
-        self.init(count: total, source: .wavFiles(pieces))
+        self.init(count: total, source: .wavFiles(pieces, in: folder))
+    }
+
+    /// Everything in an open folder, or nil when it could not be gone through to the end.
+    private static func names(in folder: Int32) -> [String]? {
+        let copy = openat(folder, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard copy >= 0 else { return nil }
+        guard let stream = fdopendir(copy) else {
+            close(copy)
+            return nil
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else { return errno == 0 ? names : nil }
+            names.append(withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: $0.pointee)) { String(cString: $0) }
+            })
+        }
     }
 
     /// A compressed or imported audio file. A long one is unpacked once, a chunk at a time, to 16-bit
     /// samples on disk (115 MB an hour): a finished recording is gone through several times, and in
     /// parts, and decoding it anew each time would take far longer.
-    /// Nil when it holds no audio that can be decoded.
-    static func decoding(_ url: URL, maxInMemorySeconds: Double = maxDecodedInMemorySeconds) throws -> MeetingAudioTrack? {
-        guard let seconds = MeetingStorageTier.audioDurationSeconds(of: url) else { return nil }
-        if seconds > 0, seconds <= maxInMemorySeconds {
-            guard let samples = try? MeetingStorageTier.decodeAudioFileTo16kMono(at: url), !samples.isEmpty else { return nil }
-            return MeetingAudioTrack(samples: samples)
-        }
-        let scratch = try makeScratch()
-        var total = 0
+    /// Throws when it cannot be decoded to its end, or there is nothing in it: Yap keeps no empty ones.
+    static func decoding(
+        _ url: URL, maxInMemorySeconds: Double = maxDecodedInMemorySeconds,
+        unlink: (String) -> Int32 = { Darwin.unlink($0) }
+    ) throws -> MeetingAudioTrack {
+        let unreadable = Failure.unreadable(url.lastPathComponent)
+        guard let seconds = MeetingStorageTier.audioDurationSeconds(of: url) else { throw unreadable }
         do {
+            if seconds > 0, seconds <= maxInMemorySeconds {
+                let samples = try MeetingStorageTier.decodeAudioFileTo16kMono(at: url)
+                guard !samples.isEmpty else { throw unreadable }
+                return MeetingAudioTrack(samples: samples)
+            }
+            let scratch = try makeScratch(unlink)
+            var total = 0
             try MeetingStorageTier.decodeAudioFileTo16kMono(at: url) { chunk in
                 try append(chunk, to: scratch.descriptor)
                 total += chunk.count
             }
+            guard total > 0 else { throw unreadable }
+            return MeetingAudioTrack(count: total, source: .scratch(scratch))
         } catch let failure as Failure {
             throw failure
         } catch {
-            return nil
+            Log.info("meeting storage: could not decode \(url.lastPathComponent): \(error.localizedDescription)")
+            throw unreadable
         }
-        return total > 0 ? MeetingAudioTrack(count: total, source: .scratch(scratch)) : nil
     }
 
     /// The same audio, louder or quieter.
@@ -172,16 +205,18 @@ struct MeetingAudioTrack: Sendable {
             samples.withUnsafeBufferPointer { out.update(from: $0.baseAddress! + start, count: n) }
         case .scratch(let file):
             try Self.readPCM16(file.descriptor, byteOffset: start * 2, into: out, count: n, name: "unpacked audio")
-        case .wavFiles(let pieces):
-            for piece in pieces where piece.start < start + n && piece.start + piece.frames > start {
-                let lo = max(start, piece.start), hi = min(start + n, piece.start + piece.frames)
+        case .wavFiles(let pieces, let folder):
+            for piece in pieces where piece.start < start + n && piece.end > start {
+                let lo = max(start, piece.start), hi = min(start + n, piece.end)
                 // Opened for each read: a long call has more files than a process may hold open.
-                let descriptor = open(piece.url.path, O_RDONLY | O_CLOEXEC)
-                guard descriptor >= 0 else { throw Failure.unreadable(piece.url.lastPathComponent) }
-                defer { close(descriptor) }
+                let (file, info) = try PCM16WAVFile.openPlain(piece.name, in: folder.descriptor)
+                defer { close(file) }
+                guard info.st_dev == piece.file.device, info.st_ino == piece.file.inode else {
+                    throw Failure.unreadable(piece.name)
+                }
                 try Self.readPCM16(
-                    descriptor, byteOffset: PCM16WAVFile.headerSize + (lo - piece.start) * 2,
-                    into: out + (lo - start), count: hi - lo, name: piece.url.lastPathComponent)
+                    file, byteOffset: PCM16WAVFile.headerSize + (lo - piece.start) * 2,
+                    into: out + (lo - start), count: hi - lo, name: piece.name)
             }
         }
         if gain != 1 {
@@ -217,12 +252,20 @@ struct MeetingAudioTrack: Sendable {
 
     // MARK: Unpacking
 
-    private static func makeScratch() throws -> Scratch {
+    private static func makeScratch(_ unlink: (String) -> Int32) throws -> Opened {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("yap-audio-\(UUID().uuidString)")
         let descriptor = open(url.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw Failure.noRoomToUnpack }
-        unlink(url.path)
-        return Scratch(descriptor: descriptor)
+        let file = Opened(descriptor: descriptor)
+        var result: Int32
+        repeat { result = unlink(url.path) } while result != 0 && errno == EINTR
+        guard result == 0 else {
+            // With a name, the sound of a meeting would be left behind for anything to find. The file is
+            // still empty here.
+            try? FileManager.default.removeItem(at: url)
+            throw Failure.cannotUnpackPrivately
+        }
+        return file
     }
 
     private static func append(_ chunk: UnsafeBufferPointer<Float>, to descriptor: Int32) throws {
