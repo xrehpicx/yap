@@ -433,13 +433,14 @@ final class YapKeyboardTactileCraftTests: XCTestCase {
         deck.redo()
         XCTAssertEqual(deck.text, typed)
 
-        // Too much by itself: exactly at the limit is kept, one byte more is let go.
-        typeOn(String(repeating: "c", count: limit))
+        // Too much by itself: exactly at the limit is kept, one byte more is let go. The 64
+        // characters the text before it is told by, all "é", count too.
+        typeOn(String(repeating: "c", count: limit - 128))
         XCTAssertEqual(deck.tape.retainedBytes, limit)
         XCTAssertTrue(deck.tape.checkpoints.isEmpty)
         XCTAssertTrue(deck.tape.canUndo)
         typeOn("d")
-        XCTAssertEqual(deck.tape.retainedBytes, 0)
+        XCTAssertEqual(deck.tape.retainedBytes, 64)
         XCTAssertFalse(deck.tape.canUndo)
         let kept = deck.text
         XCTAssertEqual(deck.undo(), .unchanged)
@@ -460,8 +461,8 @@ final class YapKeyboardTactileCraftTests: XCTestCase {
     func testDeletingOnAndOnStaysWithinTheByteLimit() {
         let limit = YapTapeJournalEngine.maximumRetainedBytes
         let chunk = String(repeating: "x", count: 100_000)
-        let deck = Deck("Start. " + String(repeating: chunk, count: 5))
-        for _ in 0..<5 {
+        let deck = Deck("Start. " + String(repeating: chunk, count: 4))
+        for _ in 0..<4 {
             deck.bridge.setText(String(deck.text.dropLast(chunk.count)))
             deck.tape.noteTyping(deleted: chunk, inserted: "")
             XCTAssertLessThanOrEqual(deck.tape.retainedBytes, limit)
@@ -469,6 +470,119 @@ final class YapKeyboardTactileCraftTests: XCTestCase {
         XCTAssertEqual(deck.tape.retainedBytes, 0)
         XCTAssertEqual(deck.undo(), .unchanged)
         XCTAssertEqual(deck.text, "Start. ")
+    }
+
+    /// 440 KB in one character.
+    private let overloaded = "e" + String(repeating: "\u{301}", count: 220_000)
+
+    func testOneCharacterWithEndlessMarksStaysWithinTheByteLimit() {
+        let limit = YapTapeJournalEngine.maximumRetainedBytes
+        XCTAssertEqual(overloaded.count, 1)
+        let deck = Deck("Before " + overloaded)
+        XCTAssertEqual(deck.tape.retainedBytes, 0)
+        deck.type("a")
+        XCTAssertEqual(deck.tape.retainedBytes, 1)
+        XCTAssertFalse(String(reflecting: deck.tape).contains("\u{301}"))
+
+        // What cannot be told is refused, and nothing is touched: also with the field emptied.
+        let typed = deck.text
+        XCTAssertNotEqual(deck.undo(), .hostDiverged)
+        XCTAssertEqual(deck.text, "Before " + overloaded)
+        XCTAssertEqual(deck.redo(), .hostDiverged)
+        XCTAssertEqual(deck.text, "Before " + overloaded)
+        deck.bridge.setText("")
+        XCTAssertEqual(deck.redo(), .hostDiverged)
+        XCTAssertEqual(deck.text, "")
+        deck.bridge.setText(typed)
+
+        // Every way in: typed, pasted, and as the text a checkpoint is told by.
+        for round in 0..<2 {
+            deck.type(overloaded)
+            XCTAssertLessThanOrEqual(deck.tape.retainedBytes, limit)
+            deck.put(.paste, overloaded)
+            XCTAssertLessThanOrEqual(deck.tape.retainedBytes, limit)
+            deck.put(.dictation, "Part \(round). ")
+            XCTAssertLessThanOrEqual(deck.tape.retainedBytes, limit)
+        }
+        for checkpoint in deck.tape.checkpoints {
+            XCTAssertLessThanOrEqual(checkpoint.tailContext.utf8.count, 256)
+        }
+    }
+
+    func testTheTextCheckpointsAreToldByIsCountedAndCutAtWholeCharacters() {
+        let family = "👨‍👩‍👧‍👦"
+        let size = family.utf8.count
+        let deck = Deck(String(repeating: family, count: 100))
+        let start = deck.text
+        XCTAssertEqual(deck.tape.retainedBytes, 256 / size * size)
+        for _ in 0..<3 { deck.put(.dictation, family) }
+        XCTAssertEqual(deck.tape.checkpoints.map(\.tailContext.count), [256 / size, 256 / size, 256 / size])
+        XCTAssertEqual(deck.tape.retainedBytes, 4 * (256 / size * size) + 3 * size)
+        let whole = deck.text
+        deck.move(to: 0)
+        XCTAssertEqual(deck.text, start)
+        deck.move(to: 3)
+        XCTAssertEqual(deck.text, whole)
+    }
+
+    func testRedoWorksAfterDeletingMoreThanTheLimit() {
+        let count = 400_001
+        XCTAssertGreaterThan(count, YapTapeJournalEngine.maximumRetainedBytes)
+        // At once, and on and on: what is deleted after the limit was reached can be undone.
+        let deletions: [(sizes: [Int], undone: String)] = [
+            ([count], "Start. "),
+            (Array(repeating: 1_000, count: 400) + [1], "Start. x"),
+        ]
+        for (sizes, undone) in deletions {
+            for syncs in [false, true] {
+                let deck = Deck("Start. " + String(repeating: "x", count: count))
+                deck.bridge.setText("Start. ")
+                for size in sizes {
+                    deck.tape.noteTyping(deleted: String(repeating: "x", count: size), inserted: "")
+                    XCTAssertLessThanOrEqual(deck.tape.retainedBytes, YapTapeJournalEngine.maximumRetainedBytes)
+                }
+                if syncs { deck.tape.sync(deck.field) }
+
+                deck.type("more")
+                for _ in 0..<2 {
+                    XCTAssertNotEqual(deck.undo(), .hostDiverged)
+                    XCTAssertEqual(deck.text, undone)
+                    XCTAssertNotEqual(deck.redo(), .hostDiverged)
+                    XCTAssertEqual(deck.text, "Start. more")
+                }
+                deck.undo()
+                deck.bridge.setText("Changed. ")
+                XCTAssertEqual(deck.redo(), .hostDiverged)
+                XCTAssertEqual(deck.text, "Changed. ")
+            }
+        }
+    }
+
+    func testWhatIsLeftAfterALongDeletionIsLearnedForEveryCheckpoint() {
+        // Over the limit, then typing and a dictation: two checkpoints made at once.
+        let long = String(repeating: "x", count: YapTapeJournalEngine.maximumRetainedBytes + 1)
+        let dropped = Deck("Start. " + long)
+        dropped.bridge.setText("Start. ")
+        dropped.tape.noteTyping(deleted: long, inserted: "")
+        dropped.type("more")
+        dropped.put(.dictation, " words")
+
+        // Within it, but further back than the journal remembers the text.
+        let kept = Deck("Start. " + String(repeating: "y", count: 100))
+        kept.backspace(100)
+        kept.put(.dictation, "Spoken. ")
+
+        let states = [
+            (dropped, ["Start. ", "Start. more", "Start. more words"]),
+            (kept, ["Start. " + String(repeating: "y", count: 100), "Start. ", "Start. Spoken. "]),
+        ]
+        for (deck, texts) in states {
+            XCTAssertEqual(deck.tape.checkpoints.count, 2)
+            for index in [1, 0, 1, 2, 0, 2] {
+                XCTAssertNotEqual(deck.move(to: index), .hostDiverged)
+                XCTAssertEqual(deck.text, texts[index])
+            }
+        }
     }
 
     func testTheButtonsGoFiveStepsBackAndAllTheWayForward() {

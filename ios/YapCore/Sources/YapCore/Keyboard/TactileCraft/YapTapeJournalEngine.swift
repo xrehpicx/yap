@@ -60,7 +60,8 @@ public struct YapTapeCheckpoint: Equatable, Identifiable, Sendable {
     /// Counts up through a journal and is never used twice in it.
     public let id: Int
     public let kind: YapTapeCheckpointKind
-    /// The end of the text before the cursor at this checkpoint.
+    /// The end of the text before the cursor at this checkpoint: at most 64 characters and
+    /// 256 UTF-8 bytes. Empty when the last character is larger than that by itself.
     public let tailContext: String
     /// What the change put in.
     public let deltaText: String
@@ -118,8 +119,9 @@ public struct YapTapeScrubTarget: Equatable, Sendable {
 /// less, as some do after a very long dictation, reads as diverged.
 public struct YapTapeJournalEngine: Sendable {
     public static let maximumCheckpoints = 40
-    /// UTF-8 bytes of changes kept in all, in the checkpoints and typed since, so a few huge
-    /// pastes do not fill the extension's memory. The oldest checkpoints go first.
+    /// UTF-8 bytes of text kept in all, so a few huge pastes do not fill the extension's
+    /// memory: the changes in the checkpoints and typed since, and the text each is told by.
+    /// The oldest checkpoints go first.
     public static let maximumRetainedBytes = 400_000
     /// How many checkpoints back from the newest the Undo button goes.
     public static let buttonStepLimit = 5
@@ -178,6 +180,16 @@ public struct YapTapeJournalEngine: Sendable {
     /// - Returns: whether a journal is kept here.
     @discardableResult
     public mutating func sync(_ field: YapTapeField) -> Bool {
+        guard follow(field) else { return false }
+        // After a drop the journal may not know what is left. With nothing to undo or redo
+        // yet, it can take the field's word for it.
+        if entries.isEmpty, pending.isEmpty, base?.isUnknown == true {
+            base = Tail(reported: field.contextBeforeInput ?? "")
+        }
+        return true
+    }
+
+    private mutating func follow(_ field: YapTapeField) -> Bool {
         guard let identifier = field.documentIdentifier, !field.isSensitive else {
             reset()
             return false
@@ -232,7 +244,8 @@ public struct YapTapeJournalEngine: Sendable {
     ) -> YapTapeCheckpoint? {
         let own = Edit(removed: deleted, inserted: inserted)
         let isFirstSight = base == nil || documentIdentifier != field.documentIdentifier
-        guard sync(field) else { return nil }
+        // Not `sync`: the field has this change in it already.
+        guard follow(field) else { return nil }
         if isFirstSight { return startOver(with: own, kind, in: field) }
 
         if kind != .sentence, kind != .typing, !own.isEmpty, !pending.isEmpty,
@@ -245,6 +258,7 @@ public struct YapTapeJournalEngine: Sendable {
         guard base != nil else { return startOver(with: own, kind, in: field) }
         guard !pending.isEmpty else { return nil }
         guard let tail = tailAfterPending(in: field) else { return startOver(with: own, kind, in: field) }
+        learnTails(from: field)
         return seal(kind, tail: tail)
     }
 
@@ -262,7 +276,10 @@ public struct YapTapeJournalEngine: Sendable {
     private mutating func seal(_ kind: YapTapeCheckpointKind, tail: Tail) -> YapTapeCheckpoint? {
         let edit = pending
         pending = Edit()
-        guard edit.removed != edit.inserted else { return nil }
+        guard edit.removed != edit.inserted else {
+            keepWithinLimits()
+            return nil
+        }
 
         if kind == .swipeBurst, let last = entries.last, last.kind == .swipeBurst,
            let joined = last.edit.followed(by: edit) {
@@ -279,7 +296,7 @@ public struct YapTapeJournalEngine: Sendable {
 
     /// What `maximumRetainedBytes` limits.
     var retainedBytes: Int {
-        entries.reduce(pending.byteCount) { $0 + $1.edit.byteCount }
+        entries.reduce(pending.byteCount + (base?.byteCount ?? 0)) { $0 + $1.edit.byteCount + $1.tail.byteCount }
     }
 
     /// Lets go of the oldest checkpoints, and of what is pending only when it is too much by
@@ -288,7 +305,8 @@ public struct YapTapeJournalEngine: Sendable {
         var bytes = retainedBytes
         while let oldest = entries.first,
               entries.count > Self.maximumCheckpoints || bytes > Self.maximumRetainedBytes {
-            bytes -= oldest.edit.byteCount
+            // Its tail stays, as the new base.
+            bytes -= oldest.edit.byteCount + (base?.byteCount ?? 0)
             base = oldest.tail
             entries.removeFirst()
             currentIndex -= 1
@@ -329,6 +347,29 @@ public struct YapTapeJournalEngine: Sendable {
             return nil
         }
         return context.count > expected.text.count ? Tail(reported: context) : expected
+    }
+
+    /// Deleting further back than a tail reaches leaves one with little or nothing in it, and
+    /// the way back to it could not be checked. Once the field is seen to have `pending` in
+    /// it, taking the changes out again shows what was there. Call it right before `seal`.
+    private mutating func learnTails(from field: YapTapeField) {
+        var text = field.contextBeforeInput ?? ""
+        var edit = pending
+        var index = currentIndex
+        while let known = tail(at: index), !known.isWhole, known.text.count < Tail.limit,
+              YapTextClass.ends(text, with: edit.inserted) {
+            text = text.dropLast(edit.inserted.count) + edit.removed
+            let seen = Tail(reported: text)
+            guard seen != known, known.isUnknown || seen.text.count > known.text.count,
+                  YapTextClass.ends(seen.text, with: known.text) else { return }
+            guard index > 0 else {
+                base = seen
+                return
+            }
+            index -= 1
+            entries[index].tail = seen
+            edit = entries[index].edit
+        }
     }
 
     private func tail(at index: Int) -> Tail? {
@@ -424,6 +465,7 @@ public struct YapTapeJournalEngine: Sendable {
             startOver(from: Tail(reported: field.contextBeforeInput ?? ""))
             return false
         }
+        learnTails(from: field)
         _ = seal(.typing, tail: tail)
         return true
     }
@@ -442,12 +484,15 @@ private extension YapTapeJournalEngine {
         var reversed: Edit { Edit(removed: inserted, inserted: removed) }
 
         /// The two as one. `nil` when `next` removes something this one did not leave there.
+        ///
+        /// This runs on every key. Joining `String`s copies bytes; joining a `Substring` to
+        /// one counts all its characters first.
         func followed(by next: Edit) -> Edit? {
             if YapTextClass.ends(inserted, with: next.removed) {
-                return Edit(removed: removed, inserted: inserted.dropLast(next.removed.count) + next.inserted)
+                return Edit(removed: removed, inserted: String(inserted.dropLast(next.removed.count)) + next.inserted)
             }
             if YapTextClass.ends(next.removed, with: inserted) {
-                return Edit(removed: next.removed.dropLast(inserted.count) + removed, inserted: next.inserted)
+                return Edit(removed: String(next.removed.dropLast(inserted.count)) + removed, inserted: next.inserted)
             }
             return nil
         }
@@ -456,16 +501,38 @@ private extension YapTapeJournalEngine {
     /// The last of the text before the cursor, as evidence that it is still the same text.
     struct Tail: Equatable, Sendable {
         static let limit = 64
+        /// One character can carry any number of combining marks, so characters alone bound
+        /// nothing.
+        static let byteLimit = 256
         /// A host may show less than the tail, but not less than this.
         static let minimumEvidence = 8
 
         var text: String
         /// There was nothing before `text`, as far as the host showed.
         var isWhole: Bool
+        /// The last character is over `byteLimit` by itself. There is text, but nothing kept
+        /// to tell it by, so no context matches.
+        var isUnreadable: Bool
 
+        /// Nothing is known of the text: it may be empty or not.
+        var isUnknown: Bool { text.isEmpty && !isWhole }
+        var byteCount: Int { text.utf8.count }
+
+        /// Keeps whole characters from the end, up to both limits.
         init(text: String, isWhole: Bool) {
-            self.text = String(text.suffix(Self.limit))
-            self.isWhole = isWhole && text.count <= Self.limit
+            var start = text.endIndex
+            var characters = 0
+            var bytes = 0
+            while start > text.startIndex, characters < Self.limit {
+                let previous = text.index(before: start)
+                bytes += text[previous..<start].utf8.count
+                guard bytes <= Self.byteLimit else { break }
+                characters += 1
+                start = previous
+            }
+            self.text = String(text[start...])
+            self.isWhole = isWhole && start == text.startIndex
+            isUnreadable = characters == 0 && !text.isEmpty
         }
 
         init(reported context: String) {
@@ -482,6 +549,7 @@ private extension YapTapeJournalEngine {
         }
 
         func isBeforeCursor(in context: String) -> Bool {
+            guard !isUnreadable else { return false }
             if context.count > text.count {
                 return !isWhole && !text.isEmpty && context.hasSuffix(text)
             }
