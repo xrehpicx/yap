@@ -357,17 +357,27 @@ public final class YapSharedStore: @unchecked Sendable {
     private enum SettingsFile {
         /// There is none: nothing was saved yet.
         case missing
-        /// There is one, or there is no telling, and it cannot be read.
+        /// There is one, or there is no telling, and it cannot be read. A link counts as one,
+        /// wherever it leads.
         case unreadable
         case data(Data)
     }
 
     private func settingsFile() -> SettingsFile {
-        let url = fileURL(for: .settings)
-        var info = stat()
-        // Not followed: a link to nowhere is there, too.
-        guard lstat(url.path, &info) == 0 else { return errno == ENOENT ? .missing : .unreadable }
-        return (try? Data(contentsOf: url)).map(SettingsFile.data) ?? .unreadable
+        // Opened first, and looked at and read by what was opened: nothing can be put in its
+        // place in between. Neither Yap's folder nor the file may be a link.
+        let folder = open(containerURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { return errno == ENOENT ? .missing : .unreadable }
+        defer { close(folder) }
+        do {
+            // As the drawers read it, but of any size: a plain file, or an error. `nil` when
+            // there is none. One less than the largest number, as the reader adds one to it.
+            let data = try YapDrawerDirectory(descriptor: folder, protector: .disk)
+                .data(of: fileURL(for: .settings).lastPathComponent, maximumBytes: .max - 1)
+            return data.map(SettingsFile.data) ?? .missing
+        } catch {
+            return .unreadable
+        }
     }
 
     private func decodeSettings(_ data: Data) -> YapSettings? {

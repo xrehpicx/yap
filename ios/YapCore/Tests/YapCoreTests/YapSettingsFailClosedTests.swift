@@ -104,13 +104,55 @@ final class YapSettingsFailClosedTests: XCTestCase {
         assertLocked("a closed folder, with an unlocked copy in the defaults")
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
 
-        // A link to nowhere, and a folder in its place.
-        try FileManager.default.removeItem(at: file)
-        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: folder.appendingPathComponent("gone"))
-        assertLocked("a link to nowhere")
+        // A folder in its place, and a pipe, which must not be waited for.
         try FileManager.default.removeItem(at: file)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         assertLocked("a folder")
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(mkfifo(file.path, 0o600), 0)
+        assertLocked("a pipe")
+    }
+
+    /// What a link leads to is not what Yap saved, even when it can be read and says unlocked.
+    func testALinkInPlaceOfTheSettingsIsLocked() throws {
+        let good = try saved(locked: false)
+        let elsewhere = folder.appendingPathComponent("elsewhere.json")
+        try good.write(to: elsewhere)
+        for (why, target) in [("a link to unlocked settings", elsewhere),
+                              ("a link to nowhere", folder.appendingPathComponent("gone"))] {
+            for mirror in [nil, good] {
+                try FileManager.default.removeItem(at: file)
+                try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+                defaults.set(mirror, forKey: Self.key)
+                assertLocked(why)
+            }
+        }
+
+        // Saving puts a file in place of the link, and leaves what it led to alone.
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: elsewhere)
+        store.saveSoundEffectsEnabled(false)
+        XCTAssertThrowsError(try FileManager.default.destinationOfSymbolicLink(atPath: file.path), "still a link")
+        XCTAssertEqual(try Data(contentsOf: elsewhere), good)
+        assertLocked("saved over a link")
+        _ = try saved(locked: false)
+        XCTAssertFalse(store.loadPrivacyLockEnabled(), "and off once the user turns it off")
+    }
+
+    func testALinkInPlaceOfTheFolderIsLocked() throws {
+        let good = try saved(locked: false)
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try FileManager.default.moveItem(at: folder, to: elsewhere)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        for (why, target) in [("a folder that is a link to unlocked settings", elsewhere),
+                              ("a folder that is a link to nowhere", folder.appendingPathExtension("gone"))] {
+            for mirror in [nil, good] {
+                try? FileManager.default.removeItem(at: folder)
+                try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: target)
+                defaults.set(mirror, forKey: Self.key)
+                assertLocked(why)
+            }
+        }
     }
 
     /// Every other setting is saved by reading them all, changing one and saving them again.
