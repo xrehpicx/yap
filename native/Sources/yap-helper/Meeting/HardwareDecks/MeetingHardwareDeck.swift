@@ -6,6 +6,8 @@ import SwiftUI
 struct MeetingDeckContent: Equatable {
     var elapsed: Double = 0
     var isPaused = false
+    /// The user's own microphone is muted. Call audio is still recorded.
+    var isMicMuted = false
     /// Microphone and call audio on separate tracks, or the room through one microphone.
     var dualChannel = true
     /// The last few turns heard, oldest first.
@@ -19,11 +21,12 @@ struct MeetingDeckContent: Equatable {
     var stopLabel = "Stop"
     var stopHelp = "Stop recording"
 
-    var statusLabel: String { isPaused ? "Paused" : "Recording" }
+    var statusLabel: String { isPaused ? "Paused" : (isMicMuted ? "Mic Muted" : "Recording") }
 
     /// What VoiceOver reads for the clock.
     var spoken: String {
         var parts = ["\(DeckClock.elapsed(elapsed)) elapsed", dualChannel ? "Mac microphone and call audio" : "Room microphone"]
+        if isMicMuted { parts.append("your microphone is muted") }
         if speakers > 0 { parts.append("\(speakers) \(speakers == 1 ? "speaker" : "speakers")") }
         return parts.joined(separator: ", ")
     }
@@ -294,6 +297,7 @@ struct LiveMeetingDeckColumn: View {
         var content = MeetingDeckContent()
         content.elapsed = store.meetingElapsedSeconds
         content.isPaused = store.isMeetingPaused
+        content.isMicMuted = store.isMeetingMicMuted
         content.dualChannel = store.meetingActiveCaptureMode == .dualChannel
         content.marks = store.activeMeetingMoments.count
         content.cameraSnaps = mine.filter { $0.source == .cameraPhoto || $0.source == .cameraVideo }.count

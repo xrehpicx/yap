@@ -353,6 +353,10 @@ struct MeetingDetailView: View {
         }
         .onAppear {
             playback.load(meeting: entry.session?.id, startedAt: data.start, span: data.timeline.span)
+            playback.turns = data.timeline.turns
+        }
+        .onChange(of: data.timeline.turns) { _, turns in
+            playback.turns = turns
         }
         .onChange(of: data.timeline.span) { _, span in
             playback.load(meeting: entry.session?.id, startedAt: data.start, span: span)

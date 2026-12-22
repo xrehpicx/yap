@@ -4078,6 +4078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.isTranscribing, transcribing)
             publish(\.isRecordingMeeting, meetingController.isRecording)
             publish(\.isMeetingPaused, meetingController.isPaused)
+            publish(\.isMeetingMicMuted, meetingController.isCollabMuted)
             publish(\.isFinalizingMeeting, meetingController.isFinalizing)
             publish(\.activeMeetingId, meetingController.activeSessionID)
             publish(\.finalizingMeetingIds, meetingController.pendingFinalizingSessionIds)
