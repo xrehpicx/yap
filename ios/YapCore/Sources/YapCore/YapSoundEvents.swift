@@ -21,8 +21,10 @@ public struct YapDetectedSound: Equatable, Sendable {
 public struct YapSoundReading: Equatable, Sendable {
     /// The sounds worth showing, strongest first.
     public var sounds: [YapDetectedSound]
-    /// Somebody may be talking in there. The tagger never reports speech as a sound, so this
-    /// is said apart. True too when part of the audio could not be read.
+    /// Somebody may be talking in there: speech, or any other sound a person makes, was at all
+    /// likely (`YapSoundEventRules.mayHoldSpeech`). Said apart from `sounds`, which never
+    /// reports speech and keeps only the strongest few. True too when part of the audio could
+    /// not be read.
     public var mayHoldSpeech: Bool
 
     public init(sounds: [YapDetectedSound] = [], mayHoldSpeech: Bool = true) {
@@ -31,7 +33,7 @@ public struct YapSoundReading: Equatable, Sendable {
     }
 
     /// Sounds a person makes. Whoever laughs or coughs beside a road may be talking there too.
-    private static let voices: Set<YapSoundTag> = [.laughter, .applause, .cough, .sneeze, .sigh, .crying, .crowd]
+    fileprivate static let voices: Set<YapSoundTag> = [.laughter, .applause, .cough, .sneeze, .sigh, .crying, .crowd]
 
     /// A road, and no sign of anybody: traffic was heard, and neither speech nor any other
     /// sound a person makes.
@@ -232,12 +234,15 @@ public enum YapSoundEventRules {
     /// Speech is ruled out only by an answer that can be trusted: one probability for every
     /// label, each a number from 0 to 1, with speech among the labels and unlikely.
     /// Anything else (none, too few, `NaN`, infinite) leaves room for it.
+    ///
+    /// So does any other sound a person makes. Every class is looked at here, not the few
+    /// `sounds` keeps: loud traffic and rain would push a crowd off that list.
     public static func mayHoldSpeech(probs: [Float], labels: [String]) -> Bool {
         guard !probs.isEmpty, probs.count == labels.count,
               probs.allSatisfy({ $0.isFinite && (0...1).contains($0) })
         else { return true }
-        let speech = zip(probs, labels).filter { speechLabels.contains($1) }
-        return speech.isEmpty || speech.contains { prob, _ in prob >= speechThreshold }
+        guard labels.contains(where: speechLabels.contains) else { return true }
+        return zip(probs, labels).contains { $0 >= speechThreshold && humanLabels.contains($1) }
     }
 
     /// The tagger's classes for a voice saying something, as its `labels.json` names them.
@@ -245,6 +250,19 @@ public enum YapSoundEventRules {
         "Speech", "Male speech", "Female speech", "Child speech", "Conversation", "Narration", "Babbling",
         "Speech synthesizer", "Whispering", "Shout", "Yell", "Bellow", "Screaming", "Children shouting",
     ]
+
+    /// Every class for a sound a person makes: speech, the classes behind the tags in
+    /// `YapSoundReading.voices`, and the voices no tag stands for or that count as music.
+    /// Footsteps are left out: they are most often the wearer's own.
+    private static let humanLabels: Set<String> = curatedRules
+        .filter { YapSoundReading.voices.contains($0.tag) }
+        .reduce(into: speechLabels) { $0.formUnion($1.rawLabels) }
+        .union([
+            "Whoop", "Battle cry", "Singing", "Choir", "Yodeling", "Chant", "Mantra",
+            "Male singing", "Female singing", "Child singing", "Synthetic singing", "Rapping",
+            "Humming", "Whistling", "Groan", "Grunt", "Breathing", "Wheeze", "Snoring", "Pant",
+            "Snort", "Sniff",
+        ])
 
     /// The most distinct sounds reported for one 2.55 s window.
     public static let maxSoundsPerWindow = 2

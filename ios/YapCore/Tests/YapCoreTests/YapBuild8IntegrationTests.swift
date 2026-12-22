@@ -1933,6 +1933,37 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.02, 0.4, 0.8, 0.1], labels: labels))
     }
 
+    /// Only the two strongest tags of a window are kept, so loud traffic and rain push a third
+    /// off the list. A person there still has to be heard.
+    func testAPersonBehindLouderTrafficAndRainIsNeverTrafficAlone() {
+        func reading(_ windows: [(third: String, prob: Float)]) -> YapSoundReading {
+            let read = windows.map { window -> (sounds: [YapDetectedSound], mayHoldSpeech: Bool) in
+                let labels = ["Speech", "Car", "Rain", window.third]
+                let probs: [Float] = [0.02, 0.90, 0.80, window.prob]
+                return (YapSoundEventRules.sounds(probs: probs, labels: labels),
+                        YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels))
+            }
+            return YapSoundReading(
+                sounds: YapSoundEventRules.merge(read.map(\.sounds)), mayHoldSpeech: read.contains(where: \.mayHoldSpeech))
+        }
+        let crowd = reading([("Crowd", 0.50)])
+        XCTAssertEqual(crowd.sounds.map(\.tag), [.traffic, .weather], "the crowd is not among the tags shown")
+        XCTAssertFalse(crowd.isTrafficAlone)
+        XCTAssertTrue(YapMacHearing.nothing.needsLocalRead(isMeeting: false, sounds: crowd))
+
+        for person in ["Male speech", "Conversation", "Shout", "Chatter", "Hubbub", "Children playing", "Laughter",
+                       "Giggle", "Cheering", "Applause", "Cough", "Crying", "Sigh", "Singing", "Female singing",
+                       "Rapping", "Humming", "Breathing"] {
+            XCTAssertFalse(reading([(person, 0.35)]).isTrafficAlone, person)
+        }
+        // One window with somebody in it is enough, wherever it falls in the clip.
+        XCTAssertFalse(reading([("Crowd", 0.01), ("Crowd", 0.50), ("Crowd", 0.01)]).isTrafficAlone)
+
+        // Nobody there: still a road, and not read twice.
+        XCTAssertTrue(reading([("Crowd", 0.05)]).isTrafficAlone)
+        XCTAssertTrue(reading([("Truck", 0.50)]).isTrafficAlone)
+    }
+
     func testProbabilitiesThatCannotBeTrustedNeverRuleSpeechOut() {
         let labels = ["Speech", "Male speech", "Car"]
         func skips(_ probs: [Float], _ labels: [String]) -> Bool {
