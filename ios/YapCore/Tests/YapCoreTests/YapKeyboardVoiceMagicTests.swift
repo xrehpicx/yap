@@ -267,6 +267,54 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
         XCTAssertEqual(merge(spoken.reversed(), events.reversed(), names: ["Siobhan"]), merged)
     }
 
+    func testDuetTakesATapDeliveredTwiceOnce() {
+        let spoken = tokens("send it to before Friday")
+        let literal = YapDuetTapEvent(.literalRun("GX-4417"), at: 101.02)
+        let comma = YapDuetTapEvent(.punctuation(","), at: 101.52)
+        // Another tap at the same moment does not hide the repeat.
+        XCTAssertEqual(merge(spoken, [literal, comma, literal, comma]).text, merge(spoken, [literal, comma]).text)
+        XCTAssertEqual(merge(tokens("is it Friday"), [
+            .init(.punctuation("?"), at: 101.12), .init(.literalRun("x"), at: 101.121), .init(.punctuation("?"), at: 101.125)
+        ]).text, "is it Friday? x")
+        // One clause is taken back, not two.
+        let clauses = tokens("see you Friday") + tokens("or not", from: 102.5)
+        let back = YapDuetTapEvent(.backspacePhrase, at: 104)
+        XCTAssertEqual(merge(clauses, [back, back]).text, "see you Friday")
+        let early = YapDuetTapEvent(.shiftCapitalize, at: 200)
+        XCTAssertEqual(merge(spoken, [early, early]).unresolvedEvents, [early])
+
+        // Tapped twice, or two different things at once, is not a repeat.
+        XCTAssertEqual(merge(clauses, [back, .init(.backspacePhrase, at: 104.1)]).text, "")
+        XCTAssertEqual(merge(tokens("no"), [.init(.punctuation("!"), at: 101), .init(.punctuation("!"), at: 101.08)]).pieces.count, 3)
+        XCTAssertEqual(merge([], [.init(.literalRun("A1"), at: 1), .init(.literalRun("B2"), at: 1)]).text, "A1 B2")
+    }
+
+    func testDuetTakesAWordDeliveredTwiceOnce() {
+        let spoken = tokens("send it to Priya")
+        XCTAssertEqual(merge(spoken + spoken, []), merge(spoken, []))
+
+        // The surer of two, with what either thought it might be, whichever came first.
+        var guess = spoken[3]
+        guess.text = "priya."
+        guess.confidence = 0.4
+        guess.startUptime += 0.004
+        guess.alternates = ["Pria"]
+        for words in [spoken + [guess], [guess] + spoken] {
+            let merged = merge(words, [])
+            XCTAssertEqual(merged.text, "send it to Priya")
+            XCTAssertEqual(merged.spokenTokens.last?.alternates, ["Pria"])
+        }
+        // As sure of both: still the same text either way round.
+        guess.confidence = spoken[3].confidence
+        XCTAssertEqual(merge(spoken + [guess], []).text, merge([guess] + spoken, []).text)
+
+        // Said twice, and another word over the same time, are not repeats.
+        XCTAssertEqual(merge(tokens("no no it had had time"), []).text, "no no it had had time")
+        var other = spoken[3]
+        other.text = "Maya"
+        XCTAssertEqual(merge(spoken + [other], []).spokenTokens.count, 5)
+    }
+
     func testFirstLetterFindsTheContact() throws {
         let spoken = tokens("ask Shivon's brother", confidence: 0.6)
         let contacts = ["Siobhan Murphy", "Sharon", "Steven", "Priya"]
@@ -343,11 +391,57 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
 
     func testSecondHearingFindsTheAudioOfAWord() throws {
         let found = try XCTUnwrap(match(YapSecondHearingEngine(), "dinner with Shivon", " at the pier"))
-        XCTAssertEqual(found.audioSlice.dictationID, dictationID)
-        XCTAssertEqual(found.audioSlice.startSec, 1.3, accuracy: 1e-6)
-        XCTAssertEqual(found.audioSlice.endSec, 1.6, accuracy: 1e-6)
-        XCTAssertEqual(found.audioSlice.padded(by: 2).startSec, 0)
-        XCTAssertEqual(found.audioSlice.padded(by: 2).endSec, 3.6, accuracy: 1e-6)
+        let slice = try XCTUnwrap(found.audioSlice)
+        XCTAssertEqual(slice.dictationID, dictationID)
+        XCTAssertEqual(slice.startSec, 1.3, accuracy: 1e-6)
+        XCTAssertEqual(slice.endSec, 1.6, accuracy: 1e-6)
+        XCTAssertEqual(slice.padded(by: 2).startSec, 0)
+        XCTAssertEqual(slice.padded(by: 2).endSec, 3.6, accuracy: 1e-6)
+    }
+
+    func testHearItRefusesTimesThatCannotBePlayed() throws {
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+        func decode(_ start: String, _ end: String) throws -> YapHearItSlice {
+            let json = #"{"dictationID":"\#(dictationID.uuidString)","startSec":\#(start),"endSec":\#(end)}"#
+            return try decoder.decode(YapHearItSlice.self, from: Data(json.utf8))
+        }
+        for (start, end) in [
+            (Double.nan, 1), (0, .nan), (.infinity, .infinity), (0, .infinity), (-.infinity, 1), (-0.1, 1), (-2, -1), (2, 1)
+        ] {
+            XCTAssertNil(YapHearItSlice(dictationID: dictationID, startSec: start, endSec: end), "\(start) \(end)")
+            func json(_ value: Double) -> String { value.isFinite ? "\(value)" : "\"\(value)\"" }
+            XCTAssertThrowsError(try decode(json(start), json(end)), "\(start) \(end)") { error in
+                guard case DecodingError.dataCorrupted = error else { return XCTFail("\(error)") }
+            }
+        }
+        let slice = try XCTUnwrap(YapHearItSlice(dictationID: dictationID, startSec: 1, endSec: 1.5))
+        XCTAssertEqual(try decode("1", "1.5"), slice)
+        XCTAssertEqual(try decoder.decode(YapHearItSlice.self, from: JSONEncoder().encode(slice)), slice)
+        XCTAssertNotNil(YapHearItSlice(dictationID: dictationID, startSec: 0, endSec: 0))
+
+        for padding in [-5, -0.3, 0, .nan, .infinity, -.infinity] {
+            XCTAssertEqual(slice.padded(by: padding), slice, "\(padding)")
+        }
+        let most = try XCTUnwrap(YapHearItSlice(dictationID: dictationID, startSec: 1, endSec: .greatestFiniteMagnitude))
+        for padded in [slice.padded(), slice.padded(by: 1e300), most.padded(by: .greatestFiniteMagnitude)] {
+            XCTAssertTrue(padded.startSec >= 0 && padded.startSec <= padded.endSec && padded.endSec.isFinite)
+        }
+    }
+
+    func testSecondHearingHasNoAudioForAWordWithoutATime() throws {
+        let engine = YapSecondHearingEngine()
+        for (start, end) in [(2.0, 1.0), (-1, 1), (.nan, 1), (0, .infinity)] {
+            let words = evidence(engine).words.map { word in
+                YapDictatedWord(token: word.token, startSec: start, endSec: end, runnerUps: word.runnerUps, isUncertain: word.isUncertain)
+            }
+            let found = try XCTUnwrap(engine.match(
+                in: YapLastDictationEvidence(createdAt: now, words: words), documentContextBeforeInput: "dinner with Shivon at the pier",
+                isPrivacyLocked: false, isSensitiveField: false, now: now
+            ))
+            XCTAssertNil(found.audioSlice, "\(start) \(end)")
+            XCTAssertEqual(found.runnerUps.map(\.text), ["peer", "beer"])
+        }
     }
 
     func testSecondHearingReplacesTheWordTheCaretIsIn() throws {
@@ -460,8 +554,119 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path), "saved while locked")
 
         XCTAssertTrue(store.save(kept, isPrivacyLocked: false, now: now))
-        YapVoiceMagicStorage.clearAll(containerURL: folder)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+        XCTAssertTrue(YapVoiceMagicStorage.clearAll(containerURL: folder))
+        // The stamps stay, and there is nothing in them but that.
+        let left = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        XCTAssertEqual(left.count, 3)
+        for file in left {
+            XCTAssertEqual(file.pathExtension, "stamp")
+            XCTAssertNotNil(UUID(uuidString: try String(contentsOf: file, encoding: .utf8)))
+        }
+    }
+
+    // MARK: - Clearing
+
+    private func reachStore() -> YapVoiceMagicStore<YapReachSelectionPayload> { .init(containerURL: folder) }
+
+    private var selection: YapReachSelectionPayload {
+        YapReachSelectionPayload(text: "hello", sourceMacName: "Studio", capturedAt: now)
+    }
+
+    func testAClearedSnapshotStaysUnreadableWhenItsFileComesBack() throws {
+        let store = reachStore()
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        let old = try Data(contentsOf: store.fileURL)
+        XCTAssertTrue(YapVoiceMagicStorage.clearAll(containerURL: folder))
+
+        // As a write that was under way when the lock came on would leave it.
+        try old.write(to: store.fileURL)
+        XCTAssertNil(store.load(isPrivacyLocked: false, now: now))
+        XCTAssertTrue(store.clear())
+        try old.write(to: store.fileURL)
+        XCTAssertNil(store.load(isPrivacyLocked: false, now: now))
+
+        // The next one is read as ever, and clearing one kind leaves the others.
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        XCTAssertTrue(YapVoiceMagicStore<YapLastDictationEvidence>(containerURL: folder).clear())
+        XCTAssertEqual(store.load(isPrivacyLocked: false, now: now), selection)
+    }
+
+    func testNothingIsReadWithoutAGoodStamp() throws {
+        let store = reachStore()
+        for damaged in [Data(), Data("7".utf8), Data([0xFF, 0xFE])] {
+            XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+            let old = try Data(contentsOf: store.fileURL)
+            try damaged.write(to: store.stampURL)
+            XCTAssertNil(store.load(isPrivacyLocked: false, now: now))
+            // An error for a save, which leaves neither the new one nor the old one.
+            XCTAssertFalse(store.save(selection, isPrivacyLocked: false, now: now))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path))
+            try old.write(to: store.fileURL)
+            XCTAssertNil(store.load(isPrivacyLocked: false, now: now))
+
+            try damaged.write(to: store.stampURL)
+            XCTAssertTrue(store.clear(), "a new stamp takes its place")
+        }
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        try FileManager.default.removeItem(at: store.stampURL)
+        XCTAssertNil(store.load(isPrivacyLocked: false, now: now), "no stamp")
+    }
+
+    func testTheFirstSaveCannotUndoAClear() throws {
+        let store = reachStore()
+        // Cleared just after the save found no stamp.
+        XCTAssertTrue(store.clear())
+        let cleared = try Data(contentsOf: store.stampURL)
+        XCTAssertThrowsError(try store.makeFirstStamp())
+        XCTAssertEqual(try Data(contentsOf: store.stampURL), cleared)
+    }
+
+    func testClearSaysWhenTheStampCannotBeWritten() throws {
+        let store = reachStore()
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        // A folder that is not empty cannot be written over.
+        try FileManager.default.removeItem(at: store.stampURL)
+        try FileManager.default.createDirectory(at: store.stampURL.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+        XCTAssertFalse(store.clear())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path), "deleted all the same")
+        XCTAssertFalse(store.save(selection, isPrivacyLocked: false, now: now))
+
+        // The others are cleared even so.
+        let evidenceStore = YapVoiceMagicStore<YapLastDictationEvidence>(containerURL: folder)
+        XCTAssertTrue(evidenceStore.save(evidence(YapSecondHearingEngine()), isPrivacyLocked: false, now: now))
+        XCTAssertFalse(YapVoiceMagicStorage.clearAll(containerURL: folder))
+        XCTAssertNil(evidenceStore.load(isPrivacyLocked: false, now: now))
+    }
+
+    func testClearSaysWhenTheFileCannotBeDeleted() throws {
+        let store = reachStore()
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        let files = FileManager.default
+        // Neither a new stamp nor a deletion is possible in here.
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        XCTAssertFalse(store.clear())
+        XCTAssertFalse(YapVoiceMagicStorage.clearAll(containerURL: folder))
+        XCTAssertNil(store.load(isPrivacyLocked: true, now: now))
+        XCTAssertNil(store.load(isPrivacyLocked: false, now: now), "after the lock goes off")
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), Data(), "emptied")
+
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertTrue(store.clear())
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        XCTAssertEqual(store.load(isPrivacyLocked: false, now: now), selection)
+    }
+
+    func testASnapshotThatCannotBeDeletedIsStillCleared() throws {
+        let store = reachStore()
+        XCTAssertTrue(store.save(selection, isPrivacyLocked: false, now: now))
+        let files = FileManager.default
+        // The stamp can be replaced, but this file can be neither deleted nor emptied.
+        try files.setAttributes([.immutable: true], ofItemAtPath: store.fileURL.path)
+        defer { try? files.setAttributes([.immutable: false], ofItemAtPath: store.fileURL.path) }
+        XCTAssertFalse(store.clear())
+        XCTAssertFalse(try Data(contentsOf: store.fileURL).isEmpty)
+        XCTAssertNil(store.load(isPrivacyLocked: false, now: now))
     }
 
     func testEvidenceOfALongDictationStaysSmall() throws {
@@ -621,14 +826,23 @@ final class YapKeyboardVoiceMagicTests: XCTestCase {
         XCTAssertTrue(payload.isExpired(now: now.addingTimeInterval(120)))
         XCTAssertFalse(payload.isExpired(now: now.addingTimeInterval(-5)), "the Mac's clock is a little ahead")
         XCTAssertTrue(payload.isExpired(now: now.addingTimeInterval(-300)))
-        XCTAssertNil(payload.visiblePayload(isPrivacyLocked: false, now: now.addingTimeInterval(121)))
+        XCTAssertNil(payload.visiblePayload(isPrivacyLocked: false, isSensitiveField: false, now: now.addingTimeInterval(121)))
+    }
+
+    func testReachPayloadIsHiddenInASensitiveField() {
+        XCTAssertNotNil(selection.visiblePayload(isPrivacyLocked: false, isSensitiveField: false, now: now))
+        XCTAssertNil(selection.visiblePayload(isPrivacyLocked: false, isSensitiveField: true, now: now))
+        XCTAssertNil(selection.visiblePayload(isPrivacyLocked: true, isSensitiveField: true, now: now))
     }
 
     func testReachPayloadIsHiddenByPrivacyLock() {
         let payload = YapReachSelectionPayload(text: "hello", sourceMacName: "Studio", capturedAt: now)
-        XCTAssertEqual(payload.visiblePayload(isPrivacyLocked: false, now: now), payload)
-        XCTAssertNil(payload.visiblePayload(isPrivacyLocked: true, now: now))
-        XCTAssertNil(YapReachSelectionPayload(text: " \n", sourceMacName: "Studio", capturedAt: now).visiblePayload(isPrivacyLocked: false, now: now))
+        XCTAssertEqual(payload.visiblePayload(isPrivacyLocked: false, isSensitiveField: false, now: now), payload)
+        XCTAssertNil(payload.visiblePayload(isPrivacyLocked: true, isSensitiveField: false, now: now))
+        XCTAssertNil(
+            YapReachSelectionPayload(text: " \n", sourceMacName: "Studio", capturedAt: now)
+                .visiblePayload(isPrivacyLocked: false, isSensitiveField: false, now: now)
+        )
         let store = YapVoiceMagicStore<YapReachSelectionPayload>(containerURL: folder)
         XCTAssertTrue(store.save(payload, isPrivacyLocked: false, now: now))
         XCTAssertEqual(store.load(isPrivacyLocked: false, now: now), payload)

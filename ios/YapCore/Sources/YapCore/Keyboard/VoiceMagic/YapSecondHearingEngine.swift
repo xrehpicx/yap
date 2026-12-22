@@ -2,22 +2,47 @@ import Foundation
 
 /// A stretch of the last dictation's audio, for "Hear It". The audio itself never leaves the
 /// Yap app: the keyboard sends this and the app plays that much of it.
+///
+/// There is no slice with times that cannot be played, made here or decoded: both are finite,
+/// neither is before the recording starts, and the end is not before the start.
 public struct YapHearItSlice: Codable, Equatable, Sendable {
     /// The dictation it is of. The app plays nothing when it holds another one.
-    public var dictationID: UUID
+    public let dictationID: UUID
     /// Seconds from the start of the recording.
-    public var startSec: TimeInterval
-    public var endSec: TimeInterval
+    public let startSec: TimeInterval
+    public let endSec: TimeInterval
 
-    public init(dictationID: UUID, startSec: TimeInterval, endSec: TimeInterval) {
+    /// `nil` when the times cannot be played.
+    public init?(dictationID: UUID, startSec: TimeInterval, endSec: TimeInterval) {
+        guard startSec.isFinite, endSec.isFinite, startSec >= 0, endSec >= startSec else { return nil }
         self.dictationID = dictationID
         self.startSec = startSec
         self.endSec = endSec
     }
 
-    /// With a little of what is on either side, so that a word is not clipped.
+    private enum CodingKeys: String, CodingKey {
+        case dictationID, startSec, endSec
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guard let slice = YapHearItSlice(
+            dictationID: try values.decode(UUID.self, forKey: .dictationID),
+            startSec: try values.decode(TimeInterval.self, forKey: .startSec),
+            endSec: try values.decode(TimeInterval.self, forKey: .endSec)
+        ) else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath, debugDescription: "Not a stretch of a recording"
+            ))
+        }
+        self = slice
+    }
+
+    /// With a little of what is on either side, so that a word is not clipped. It only ever
+    /// grows: padding that is negative or not finite adds nothing.
     public func padded(by seconds: TimeInterval = 0.12) -> YapHearItSlice {
-        YapHearItSlice(dictationID: dictationID, startSec: max(0, startSec - seconds), endSec: endSec + seconds)
+        let padding = seconds.isFinite ? max(seconds, 0) : 0
+        return YapHearItSlice(dictationID: dictationID, startSec: max(startSec - padding, 0), endSec: endSec + padding) ?? self
     }
 }
 
@@ -115,7 +140,8 @@ public struct YapSecondHearingMatch: Equatable, Sendable {
     public var isUncertain: Bool
     /// Written as they would go in, the likeliest first.
     public var runnerUps: [YapAcousticRunnerUp]
-    public var audioSlice: YapHearItSlice
+    /// For Hear It. `nil` when it is not known where in the recording the word is.
+    public var audioSlice: YapHearItSlice?
 
     var utf16FromCursorToEnd: Int
 

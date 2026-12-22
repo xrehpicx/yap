@@ -67,10 +67,11 @@ public struct YapReachSelectionPayload: YapVoiceMagicSnapshot, Equatable {
         return age >= ttlSeconds || age < -Self.clockTolerance
     }
 
-    /// This payload when it may be shown and inserted: not with Privacy Lock on, not once it
-    /// has expired, and not when there is nothing in it.
-    public func visiblePayload(isPrivacyLocked: Bool, now: Date) -> YapReachSelectionPayload? {
-        guard !isPrivacyLocked, !isExpired(now: now), text.contains(where: { !$0.isWhitespace }) else { return nil }
+    /// This payload when it may be shown and inserted: not with Privacy Lock on, not in a
+    /// sensitive field, not once it has expired, and not when there is nothing in it.
+    public func visiblePayload(isPrivacyLocked: Bool, isSensitiveField: Bool, now: Date) -> YapReachSelectionPayload? {
+        guard !isPrivacyLocked, !isSensitiveField, !isExpired(now: now),
+              text.contains(where: { !$0.isWhitespace }) else { return nil }
         return self
     }
 

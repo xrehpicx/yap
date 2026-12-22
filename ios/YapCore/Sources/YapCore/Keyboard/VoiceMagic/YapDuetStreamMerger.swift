@@ -111,14 +111,14 @@ public struct YapDuetStreamMerger: Sendable {
     }
 
     public func merge(tokens: [YapTimedSpeechToken], events: [YapDuetTapEvent]) -> YapDuetMergeResult {
-        var words = tokens
+        var words = Self.withoutRepeats(tokens
             .filter { token in token.text.contains { !$0.isWhitespace } }
             .enumerated()
             .sorted { ($0.element.startUptime, $0.offset) < ($1.element.startUptime, $1.offset) }
-            .map(\.element)
-        let taps = events.enumerated()
+            .map(\.element))
+        let taps = Self.withoutRepeats(events.enumerated()
             .sorted { ($0.element.uptime, $0.offset) < ($1.element.uptime, $1.offset) }
-            .map(\.element)
+            .map(\.element))
 
         // What changes a word goes first, a first letter before a capital.
         var unresolved: [YapDuetTapEvent] = []
@@ -151,6 +151,59 @@ public struct YapDuetStreamMerger: Sendable {
             if index < words.count { assembly.add(words[index], isCapitalized: capitalized.contains(index)) }
         }
         return YapDuetMergeResult(pieces: assembly.pieces, text: Self.text(of: assembly.pieces), unresolvedEvents: unresolved)
+    }
+
+    // MARK: Repeats
+
+    /// The same thing this close together is one thing delivered twice. No finger and no voice
+    /// repeats itself so fast.
+    static let repeatTolerance: TimeInterval = 0.01
+
+    /// - Parameter taps: in order of time.
+    private static func withoutRepeats(_ taps: [YapDuetTapEvent]) -> [YapDuetTapEvent] {
+        var kept: [YapDuetTapEvent] = []
+        for tap in taps {
+            let isRepeat = kept.reversed()
+                .prefix { tap.uptime - $0.uptime <= repeatTolerance }
+                .contains { $0.kind == tap.kind }
+            if !isRepeat { kept.append(tap) }
+        }
+        return kept
+    }
+
+    /// A word heard twice over the same stretch of time is kept once, as the recognizer was
+    /// surest of it. One said twice has two times, and both stay.
+    ///
+    /// - Parameter words: in order of time.
+    private static func withoutRepeats(_ words: [YapTimedSpeechToken]) -> [YapTimedSpeechToken] {
+        var kept: [(token: YapTimedSpeechToken, sound: String)] = []
+        for word in words {
+            let sound = sound(of: word)
+            var index = kept.count - 1
+            while index >= 0, word.startUptime - kept[index].token.startUptime <= repeatTolerance {
+                if kept[index].sound == sound, abs(word.endUptime - kept[index].token.endUptime) <= repeatTolerance { break }
+                index -= 1
+            }
+            guard index >= 0, word.startUptime - kept[index].token.startUptime <= repeatTolerance else {
+                kept.append((word, sound))
+                continue
+            }
+            let earlier = kept[index].token
+            // The text settles a tie, so that the order they came in does not.
+            let isSurer = (word.confidence, word.text.count, word.text) > (earlier.confidence, earlier.text.count, earlier.text)
+            let (surer, other) = isSurer ? (word, earlier) : (earlier, word)
+            kept[index].token.text = surer.text
+            kept[index].token.confidence = surer.confidence
+            kept[index].token.alternates = surer.alternates + other.alternates.filter { !surer.alternates.contains($0) }
+        }
+        return kept.map(\.token)
+    }
+
+    /// The word without its capitals and punctuation, or the mark when it is only that.
+    private static func sound(of token: YapTimedSpeechToken) -> String {
+        let words = YapVoiceMagicText.words(in: token.text)
+        return words.isEmpty
+            ? token.text.trimmingCharacters(in: .whitespacesAndNewlines) : words.map(\.normalized).joined(separator: " ")
     }
 
     // MARK: Time
