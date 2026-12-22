@@ -147,6 +147,9 @@ public enum YapOneRoomDeduplicator {
     /// stands for as long as the turn it points to is here, so what is shown does not change
     /// back and forth as the clock estimate moves, and linking twice changes nothing.
     ///
+    /// Turns linked in a circle say nothing about which of them to show. The circle is taken
+    /// apart and all of them stay shown this time; the next pass matches them like any others.
+    ///
     /// - Parameter macClockOffset: the Mac's clock minus this iPhone's, from
     ///   `YapPeerClockSkewEstimator`.
     public static func linking(
@@ -155,6 +158,8 @@ public enum YapOneRoomDeduplicator {
     ) -> [YapTranscriptTurn] {
         var result = turns
         let indexByID = Dictionary(turns.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let circular = turnsLinkedInACircle(turns, indexByID: indexByID)
 
         // Links that no longer hold are taken off, so the turn can be matched again.
         for (index, turn) in turns.enumerated() {
@@ -188,11 +193,13 @@ public enum YapOneRoomDeduplicator {
             claimed[target, default: []].append(alignment(of: reading(index).words, in: reading(target).words).range)
         }
 
-        let macSpans = macTurns.map { (index: $0, span: span(of: turns[$0], shiftedBy: -offset)) }
+        let macSpans = SpanIndex(macTurns.filter { result[$0].duplicateOfTurnID == nil }.map {
+            (index: $0, span: span(of: turns[$0], shiftedBy: -offset))
+        })
         var pairs: [Pair] = []
         for phone in phoneTurns where result[phone].duplicateOfTurnID == nil {
             let heard = span(of: turns[phone], shiftedBy: 0)
-            for (mac, span) in macSpans where result[mac].duplicateOfTurnID == nil {
+            for (mac, span) in macSpans.candidates(near: heard, within: timeTolerance) {
                 guard max(heard.lowerBound, span.lowerBound) - min(heard.upperBound, span.upperBound) <= timeTolerance,
                       let similarity = similarity(reading(phone), reading(mac)) else { continue }
                 pairs.append(Pair(
@@ -215,7 +222,7 @@ public enum YapOneRoomDeduplicator {
             let copy = macIsClearer ? pair.phone : pair.mac
             // A link always points at a turn that is shown, never at another copy.
             guard result[shown].duplicateOfTurnID == nil, result[copy].duplicateOfTurnID == nil,
-                  claimed[copy] == nil else { continue }
+                  claimed[copy] == nil, !circular.contains(copy) else { continue }
             let part = alignment(of: reading(copy).words, in: reading(shown).words).range
             guard !(claimed[shown] ?? []).contains(where: { overlaps($0, part) }) else { continue }
             claimed[shown, default: []].append(part)
@@ -224,7 +231,69 @@ public enum YapOneRoomDeduplicator {
         return result
     }
 
+    /// The turns whose links lead back to themselves. One that only leads into a circle is
+    /// not part of it.
+    private static func turnsLinkedInACircle(_ turns: [YapTranscriptTurn], indexByID: [UUID: Int]) -> Set<Int> {
+        var circular: Set<Int> = []
+        // Which walk came by each turn first. No turn is walked over twice.
+        var walk = [Int?](repeating: nil, count: turns.count)
+        for start in turns.indices where walk[start] == nil {
+            var path: [Int] = []
+            var next: Int? = start
+            while let index = next, walk[index] == nil {
+                walk[index] = start
+                path.append(index)
+                next = turns[index].duplicateOfTurnID.flatMap { indexByID[$0] }
+            }
+            if let met = next, walk[met] == start, let entry = path.firstIndex(of: met) {
+                circular.formUnion(path[entry...])
+            }
+        }
+        return circular
+    }
+
     // MARK: Matching
+
+    /// Turns in the order they were said, to find those near a moment without going through
+    /// all of them.
+    struct SpanIndex {
+        typealias Entry = (index: Int, span: ClosedRange<TimeInterval>)
+
+        private let entries: [Entry]
+        /// The latest end among the entries up to and including each one. Unlike the ends
+        /// themselves it never goes down, so it can be searched, and a long turn that is
+        /// still going on is not missed.
+        private let latestEnds: [TimeInterval]
+
+        init(_ entries: [Entry]) {
+            self.entries = entries.sorted { $0.span.lowerBound < $1.span.lowerBound }
+            var latest = -TimeInterval.infinity
+            latestEnds = self.entries.map { entry in
+                latest = max(latest, entry.span.upperBound)
+                return latest
+            }
+        }
+
+        /// Every entry no further than `tolerance` from `span`, and few others: only those
+        /// said while a longer one near `span` was going on.
+        func candidates(near span: ClosedRange<TimeInterval>, within tolerance: TimeInterval) -> ArraySlice<Entry> {
+            // Rounding must not cost a match at the very edge; the caller checks each one.
+            let slack = tolerance + 0.001
+            let first = Self.partition(latestEnds.count) { latestEnds[$0] >= span.lowerBound - slack }
+            let end = Self.partition(entries.count) { entries[$0].span.lowerBound > span.upperBound + slack }
+            return first < end ? entries[first..<end] : []
+        }
+
+        /// The first position from which `holds` is true, when it is false before and true after.
+        private static func partition(_ count: Int, _ holds: (Int) -> Bool) -> Int {
+            var (low, high) = (0, count)
+            while low < high {
+                let middle = (low + high) / 2
+                if holds(middle) { high = middle } else { low = middle + 1 }
+            }
+            return low
+        }
+    }
 
     private struct Pair {
         let phone: Int

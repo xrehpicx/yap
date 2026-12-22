@@ -254,7 +254,7 @@ public final class YapSharedStore: @unchecked Sendable {
     ///
     /// The other device's version of a deleted sentence goes with it, or what the user just
     /// deleted would come back in other words. One that is part of a meeting recorded here
-    /// stays: it is in that meeting's transcript, which was not deleted.
+    /// stays, as a turn of its own: it is in that meeting's transcript, which was not deleted.
     public func deleteTurns(ids: [UUID]) {
         guard !ids.isEmpty else { return }
         var removing = Set(ids)
@@ -264,7 +264,12 @@ public final class YapSharedStore: @unchecked Sendable {
             return removing.contains(original) && !removing.contains(turn.id)
         }.map(\.id)
         removing.formUnion(copies)
-        saveTurns(turns.filter { !removing.contains($0.id) })
+        saveTurns(turns.compactMap { turn in
+            guard !removing.contains(turn.id) else { return nil }
+            var kept = turn
+            if let original = kept.duplicateOfTurnID, removing.contains(original) { kept.duplicateOfTurnID = nil }
+            return kept
+        })
         rememberDeletedTurns(ids + copies)
     }
 

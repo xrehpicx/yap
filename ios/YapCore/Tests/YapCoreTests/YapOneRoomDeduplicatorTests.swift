@@ -247,6 +247,38 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
         XCTAssertTrue(YapOneRoomDeduplicator.linking([a, b]).allSatisfy { $0.duplicateOfTurnID == nil })
     }
 
+    func testTurnsLinkedInACircleAllStayShownOnceItIsRepaired() {
+        let text = "We should ship the new keyboard on Friday."
+        var phone = turn(text, at: 0)
+        let mac = turn(text, at: 0, mac: true, copyOf: phone.id)
+        phone.duplicateOfTurnID = mac.id
+        for turns in [[phone, mac], [mac, phone]] {
+            let repaired = YapOneRoomDeduplicator.linking(turns)
+            XCTAssertEqual(repaired.map(\.duplicateOfTurnID), [nil, nil])
+            XCTAssertEqual(repaired.withoutOneRoomDuplicates.map(\.id), turns.map(\.id))
+            // Only the pass that repairs them leaves them be: they are ordinary turns after it.
+            XCTAssertEqual(YapOneRoomDeduplicator.linking(repaired).withoutOneRoomDuplicates.map(\.id), [mac.id])
+        }
+    }
+
+    func testOnlyTheTurnsInTheCircleAreHeldBack() {
+        let text = "We should ship the new keyboard on Friday."
+        // Three in a circle, and one linked to itself.
+        var a = turn(text, at: 0)
+        let b = turn(text, at: 0, mac: true, copyOf: a.id)
+        let c = turn(text, at: 0, copyOf: b.id)
+        a.duplicateOfTurnID = c.id
+        var alone = turn("Send the draft to the design team tonight.", at: 60)
+        alone.duplicateOfTurnID = alone.id
+        let itsCopy = turn("Send the draft to the design team tonight.", at: 60, mac: true)
+        // This one leads into a circle without being in it, so it is matched as usual.
+        let outside = turn("The budget review moved to Tuesday afternoon.", at: 120, copyOf: a.id)
+        let original = turn("The budget review moved to Tuesday afternoon.", at: 120, mac: true)
+
+        let linked = YapOneRoomDeduplicator.linking([outside, a, b, c, alone, itsCopy, original])
+        XCTAssertEqual(linked.map(\.duplicateOfTurnID), [original.id, nil, nil, nil, nil, nil, nil])
+    }
+
     func testTurnsWithoutAUsableTimeAreLeftAlone() {
         let odd = [Double.nan, .infinity].map {
             YapTranscriptTurn(speaker: "A", text: "We should ship the keyboard on Friday.", timestamp: Date(timeIntervalSince1970: $0))
@@ -283,6 +315,66 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
                 XCTAssertGreaterThan(copy.text.split(separator: " ").count, YapOneRoomDeduplicator.shortReplyWordLimit)
             }
         }
+    }
+
+    // MARK: - Long timelines
+
+    /// Counts what is compared as well as timing it: a count is the same on a busy machine.
+    func testFourThousandTurnsAreMatchedWithoutComparingThemAll() {
+        let topics = ["keyboard", "budget", "calendar", "printer", "garden", "invoice", "airport", "website"]
+        var turns: [YapTranscriptTurn] = []
+        for index in 0..<2_000 {
+            let text = "Please review the \(topics[index % topics.count]) proposal number \(index) before lunch."
+            turns.append(turn(text, at: Double(index) * 8))
+            turns.append(turn(text, at: Double(index) * 8 + 2.5, mac: true))
+        }
+        // The order they come in must not matter.
+        var random = SplitMix(state: 7)
+        turns.shuffle(using: &random)
+
+        let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let linked = YapOneRoomDeduplicator.linking(turns, macClockOffset: 2)
+        let seconds = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1e9
+        XCTAssertLessThan(seconds, 10, "processor time, of which it takes a small part")
+        XCTAssertEqual(linked.count, 4_000)
+        XCTAssertEqual(linked.withoutOneRoomDuplicates.count, 2_000)
+
+        let index = YapOneRoomDeduplicator.SpanIndex((0..<2_000).map { (index: $0, span: Double($0) * 8...Double($0) * 8 + 3) })
+        let compared = (0..<2_000).reduce(0) { count, position in
+            let start = Double(position) * 8
+            return count + index.candidates(near: start...start + 3, within: YapOneRoomDeduplicator.timeTolerance).count
+        }
+        XCTAssertEqual(compared, 2_000, "each with the one near it, not 4,000,000 pairs")
+    }
+
+    /// The search finds exactly what looking at every turn would, long turns included.
+    func testTheTimeWindowMissesNothing() {
+        var random = SplitMix(state: 11)
+        let tolerance = YapOneRoomDeduplicator.timeTolerance
+        func span() -> ClosedRange<TimeInterval> {
+            let start = base + Double.random(in: 0...300, using: &random)
+            let length = Int.random(in: 0..<10, using: &random) == 0 ? 90.0 : 4.0
+            return start...(start + Double.random(in: 0...length, using: &random))
+        }
+        func isNear(_ a: ClosedRange<TimeInterval>, _ b: ClosedRange<TimeInterval>) -> Bool {
+            max(a.lowerBound, b.lowerBound) - min(a.upperBound, b.upperBound) <= tolerance
+        }
+        for _ in 0..<100 {
+            let entries = (0..<Int.random(in: 0...60, using: &random)).map { (index: $0, span: span()) }
+            let index = YapOneRoomDeduplicator.SpanIndex(entries)
+            for _ in 0..<20 {
+                let heard = span()
+                let found = index.candidates(near: heard, within: tolerance).filter { isNear($0.span, heard) }.map(\.index)
+                XCTAssertEqual(found.sorted(), entries.filter { isNear($0.span, heard) }.map(\.index))
+            }
+        }
+        // Said while a long turn was going on, with others in between.
+        let long = "The budget review moved to Tuesday afternoon, and " + (0..<60).map { "item\($0)" }.joined(separator: " ")
+            + ", and after that Priya will present the hiring plan."
+        let whole = turn(long, at: 0, mac: true)
+        let between = (1..<6).map { turn("Something else entirely, part \($0) of it.", at: Double($0) * 3, mac: true) }
+        let late = turn("After that Priya will present the hiring plan.", at: 26)
+        XCTAssertEqual(YapOneRoomDeduplicator.linking([whole] + between + [late]).last?.duplicateOfTurnID, whole.id)
     }
 
     private struct SplitMix: RandomNumberGenerator {
@@ -414,8 +506,9 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
         XCTAssertEqual(Set(store.loadSyncState().deletedTurnIds ?? []), [phone.id, mac.id])
 
         // A meeting's own transcript does not lose a line with the Mac's version of it.
+        XCTAssertEqual(store.loadTurns().first { $0.id == recorded.id }?.duplicateOfTurnID, macMeeting.id)
         store.deleteTurns(ids: [macMeeting.id])
-        XCTAssertEqual(store.loadTurns().map(\.id), [recorded.id])
+        XCTAssertEqual(store.loadTurns(), [recorded], "kept as it was recorded, and linked to nothing")
         XCTAssertEqual(store.loadTurns().withoutOneRoomDuplicates.map(\.id), [recorded.id])
     }
 }
