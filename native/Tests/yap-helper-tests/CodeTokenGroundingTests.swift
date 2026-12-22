@@ -252,6 +252,28 @@ final class CodeTokenGroundingTests: XCTestCase {
         XCTAssertEqual(engine.ground(long, gate: open), long)
     }
 
+    /// One long word, and after it many that hang together: what stands before such a run is looked
+    /// at once and not again for each of them.
+    func testTheTimeGrowsWithTheLengthOnly() {
+        // One that takes the square of it takes very long.
+        continueAfterFailure = false
+        let engine = CodeTokenGroundingEngine(index: CodeTokenIndex(workspace))
+        for (head, piece) in [
+            ("a", "x+"), ("a", "x-"), ("a", "x="), ("a", "x,"), ("a", "x "), ("a+", "x+"), ("a ", "x+"), ("e\u{301}", "x+"),
+            ("a", "supabase+"), ("is ", "x+"), ("token-", "x+")
+        ] {
+            func seconds(_ bytes: Int) -> Double {
+                let text = String(repeating: head, count: bytes / 2 / head.utf8.count) + " "
+                    + String(repeating: piece, count: bytes / 2 / piece.utf8.count)
+                XCTAssertFalse(YapEditLearnSensitivity.isTooLong(text))
+                return (0..<3).map { _ in work { _ = engine.ground(text, gate: open) } }.min() ?? 0
+            }
+            // Sixteen times the text. The square of that would be 256 times the work.
+            let limit = YapEditLearnSensitivity.maximumBytes / 4
+            XCTAssertLessThan(seconds(limit), 64 * seconds(limit / 16), "\(head.debugDescription) \(piece.debugDescription)")
+        }
+    }
+
     // MARK: The workspace
 
     private func write(_ text: String, _ path: String) throws {

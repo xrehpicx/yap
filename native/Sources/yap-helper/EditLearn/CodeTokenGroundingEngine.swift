@@ -191,6 +191,7 @@ private struct Pass {
     let isCommonWord: (String) -> Bool
     private var words: [Word] = []
     private var common: [String: Bool] = [:]
+    private var afterLabel: [Int: Bool] = [:]
 
     init(bytes: [UInt8], index: CodeTokenIndex, isCommonWord: @escaping (String) -> Bool) {
         self.bytes = bytes
@@ -385,12 +386,19 @@ private struct Pass {
     }
 
     /// "Token supabase", "my api key is supabase", and all of "API-Key abc-supabase+abc".
-    private func mayBeKey(_ start: Int) -> Bool {
-        func word(_ index: Int) -> String {
-            index < 0 ? "" : YapEditLearnPlainText.folded(String(decoding: bytes[words[index].range], as: UTF8.self))
+    private mutating func mayBeKey(_ start: Int) -> Bool {
+        isAfterLabel(start) || words[start].chunk < start && isAfterLabel(words[start].chunk)
+    }
+
+    /// Found out once for each word. All of "x+x+x+…" asks it of the same one, and the words
+    /// before that can be as long as the text.
+    private mutating func isAfterLabel(_ index: Int) -> Bool {
+        if let known = afterLabel[index] { return known }
+        let answer = YapEditLearnScanner.announcesKey(index - 1) { place in
+            place < 0 ? "" : YapEditLearnPlainText.folded(String(decoding: bytes[words[place].range], as: UTF8.self))
         }
-        return YapEditLearnScanner.announcesKey(start - 1, word)
-            || words[start].chunk < start && YapEditLearnScanner.announcesKey(words[start].chunk - 1, word)
+        afterLabel[index] = answer
+        return answer
     }
 
     /// Whether the name was said, and not just the words it is made of.

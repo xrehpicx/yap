@@ -289,6 +289,31 @@ final class YapEditToLearnTests: XCTestCase {
         XCTAssertEqual(YapEditLearnSensitivity.scan(String(repeating: "a", count: limit + 1)), .tooLong)
     }
 
+    /// One long word, and after it many that hang together or are labels.
+    func testTheTimeGrowsWithTheLengthOnly() {
+        for (head, piece) in [
+            ("a", "x+"), ("a", "x-"), ("a", "x="), ("a", "x "), ("a+", "x+"), ("e\u{301}", "x+"), ("a", "token "), ("a", "token:"),
+            ("a", "is "), ("token ", "x+")
+        ] {
+            func text(_ bytes: Int) -> String {
+                String(repeating: head, count: bytes / 2 / head.utf8.count) + " "
+                    + String(repeating: piece, count: bytes / 2 / piece.utf8.count)
+            }
+            func seconds(_ body: () -> Void) -> Double { (0..<3).map { _ in work(body) }.min() ?? 0 }
+            // Sixteen times the text. The square of that would be 256 times the work.
+            let limit = YapEditLearnSensitivity.maximumBytes - 16
+            let long = text(limit), short = text(limit / 16), name = "\(head.debugDescription) \(piece.debugDescription)"
+            XCTAssertFalse(YapEditLearnSensitivity.isTooLong(long + " clod"))
+            XCTAssertLessThan(
+                seconds { _ = YapEditLearnSensitivity.scan(long) }, 64 * seconds { _ = YapEditLearnSensitivity.scan(short) }, name
+            )
+            XCTAssertLessThan(
+                seconds { _ = self.compare(long + " clod", long + " Claude") },
+                64 * seconds { _ = self.compare(short + " clod", short + " Claude") }, name
+            )
+        }
+    }
+
     func testTheDiffFindsTheSmallestChange() throws {
         func diff(_ old: String, _ new: String) -> [YapEditToLearnEngine.Change]? {
             YapEditToLearnEngine.changes(from: old.map(String.init), to: new.map(String.init))
