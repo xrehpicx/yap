@@ -42,6 +42,9 @@ extension YapDictationFeedItem: CustomStringConvertible, CustomDebugStringConver
 public struct YapKeyboardDictationFeed: Equatable, Sendable {
     /// Dictations and snippets together.
     public static let maximumCount = 25
+    /// How many of each are looked at, from the front. Yap keeps 200 dictations, the newest
+    /// first: a list that is longer than this is not one it wrote.
+    static let maximumScanned = 1_000
     /// How many of those are held for snippets when there are more dictations than fit.
     public static let reservedForSnippets = 8
 
@@ -57,22 +60,26 @@ public struct YapKeyboardDictationFeed: Equatable, Sendable {
     public var isEmpty: Bool { dictations.isEmpty && snippets.isEmpty }
 
     /// The feed of a store. With Privacy Lock on it is empty, and nothing that was said is
-    /// read from disk to find that out.
+    /// read from disk to find that out. It is empty as well when the settings or the
+    /// dictations cannot be read, make no sense or are larger than Yap writes them: an older
+    /// copy is never shown in their place.
     ///
     /// Reads and decodes files, so not on the main thread.
     public static func load(from store: YapSharedStore, limit: Int = maximumCount) -> YapKeyboardDictationFeed {
-        let settings = store.loadSettings()
-        guard !settings.privacyLockEnabled else { return .empty }
+        let files = YapDrawerSharedFiles(store: store)
+        guard let settings = files.unlockedSettings(), let dictations = try? files.history() else { return .empty }
         return make(
-            dictations: store.loadHistory(),
+            dictations: dictations,
             snippets: settings.snippets,
-            macName: store.loadSyncState().macName,
+            macName: files.macName(),
             isPrivacyLocked: false,
             limit: limit
         )
     }
 
     /// - Parameters:
+    ///   - dictations: the newest first, as Yap keeps them. No more than the first
+    ///     `maximumScanned` are looked at, and as many snippets.
     ///   - macName: the name dictations from the Mac are listed under. Yap Sync does not say
     ///     which Mac one is from, so it is that of the Mac Yap syncs with.
     ///   - limit: no more than `maximumCount`, whatever is asked for.
@@ -86,10 +93,10 @@ public struct YapKeyboardDictationFeed: Equatable, Sendable {
         let limit = min(max(limit, 0), maximumCount)
         guard !isPrivacyLocked, limit > 0 else { return .empty }
 
-        let usable = snippets
+        let usable = snippets.prefix(maximumScanned)
             .filter { !$0.isDeleted && !isBlank($0.expansion) }
             .sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
-        let spoken = dictations
+        let spoken = dictations.prefix(maximumScanned)
             .filter { !isBlank($0.formattedText) || !isBlank($0.rawText) }
             .sorted { $0.createdAt > $1.createdAt }
 

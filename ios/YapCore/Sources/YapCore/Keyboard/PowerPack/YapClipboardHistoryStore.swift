@@ -106,7 +106,7 @@ public struct YapClipboardHistoryStore: Sendable {
 
     /// The clipboard history of a shared store, behind its Privacy Lock.
     public init(store: YapSharedStore) {
-        self.init(containerURL: store.containerURL) { store.loadPrivacyLockEnabled() }
+        self.init(containerURL: store.containerURL) { YapDrawerSharedFiles(store: store).isPrivacyLocked }
     }
 
     /// - Parameter isPrivacyLocked: asked again every time, so a lock that was just turned
@@ -115,11 +115,14 @@ public struct YapClipboardHistoryStore: Sendable {
         self.init(containerURL: containerURL, protector: .disk, isPrivacyLocked: isPrivacyLocked)
     }
 
-    init(containerURL: URL, protector: YapFileProtector, isPrivacyLocked: @escaping @Sendable () -> Bool) {
+    init(containerURL: URL, protector: YapDrawerProtector, isPrivacyLocked: @escaping @Sendable () -> Bool) {
         // In a folder of its own, which is kept out of backups: what was copied stays here.
         file = YapProtectedJSONFile(
-            url: containerURL.appendingPathComponent("KeyboardClipboard/history.json"),
-            protector: protector, isExcludedFromBackup: true
+            folder: YapDrawerFolder(
+                root: containerURL, name: "KeyboardClipboard", protector: protector, isExcludedFromBackup: true
+            ),
+            // Thirty of the longest texts, with every other character escaped.
+            name: "history.json", maximumBytes: 4 * 1_024 * 1_024
         )
         self.isPrivacyLocked = isPrivacyLocked
     }
@@ -128,12 +131,18 @@ public struct YapClipboardHistoryStore: Sendable {
 
     // MARK: Reading
 
-    /// Pinned first, and the newest first in each. Empty with Privacy Lock on.
+    /// Pinned first, and the newest first in each. Empty with Privacy Lock on, and when they
+    /// cannot be read.
     public func items(now: Date = Date()) -> [YapClipboardItem] {
-        guard !isPrivacyLocked(), var archive = (try? file.load()) ?? nil else { return [] }
-        archive.removeExpired(now: now)
-        archive.arrange()
-        return archive.items
+        guard !isPrivacyLocked() else { return [] }
+        let items = try? file.load { stored -> [YapClipboardItem] in
+            guard !isPrivacyLocked() else { return [] }
+            var archive = stored
+            archive.removeExpired(now: now)
+            archive.arrange()
+            return archive.items
+        }
+        return (items ?? nil) ?? []
     }
 
     /// How long an item that is not pinned is kept. `nil`, the default, is until 30 newer
@@ -160,19 +169,28 @@ public struct YapClipboardHistoryStore: Sendable {
             return .skipped(reason)
         }
         var item = YapClipboardItem(text: text, capturedAt: now)
-        try update(now: now) { archive in
-            if let index = archive.items.firstIndex(where: { $0.text == text }) {
-                item = archive.items.remove(at: index)
-                item.capturedAt = now
+        do {
+            try update(now: now) { archive in
+                try requireUnlocked()
+                Self.insert(&item, into: &archive, now: now)
             }
-            // Room is made here, so that a clock set back cannot push out the new one.
-            while archive.items.count >= Self.maximumCount,
-                  let oldest = archive.items.lastIndex(where: { !$0.isPinned }) {
-                archive.items.remove(at: oldest)
-            }
-            archive.items.insert(item, at: 0)
+        } catch YapClipboardHistoryError.privacyLocked {
+            return .privacyLocked
         }
         return .saved(item)
+    }
+
+    private static func insert(_ item: inout YapClipboardItem, into archive: inout Archive, now: Date) {
+        if let index = archive.items.firstIndex(where: { $0.text == item.text }) {
+            item = archive.items.remove(at: index)
+            item.capturedAt = now
+        }
+        // Room is made here, so that a clock set back cannot push out the new one.
+        while archive.items.count >= maximumCount,
+              let oldest = archive.items.lastIndex(where: { !$0.isPinned }) {
+            archive.items.remove(at: oldest)
+        }
+        archive.items.insert(item, at: 0)
     }
 
     public func pin(id: UUID, now: Date = Date()) throws {
@@ -186,8 +204,11 @@ public struct YapClipboardHistoryStore: Sendable {
     }
 
     public func delete(id: UUID, now: Date = Date()) throws {
-        guard !isPrivacyLocked() else { throw YapClipboardHistoryError.privacyLocked }
-        try update(now: now) { $0.items.removeAll { $0.id == id } }
+        try requireUnlocked()
+        try update(now: now) { archive in
+            try requireUnlocked()
+            archive.items.removeAll { $0.id == id }
+        }
     }
 
     /// Deletes what is not pinned. This, `clearAll`, `removeExpired` and `setTimeToLive`
@@ -200,21 +221,14 @@ public struct YapClipboardHistoryStore: Sendable {
     /// stays as it was, where that can be read.
     public func clearAll() throws {
         do {
-            try update(now: nil) { $0.items.removeAll() }
-        } catch {
-            do {
-                try FileManager.default.removeItem(at: file.url)
-            } catch CocoaError.fileNoSuchFile {
-                return
-            } catch {
-                throw YapClipboardHistoryError.storage(.notSaved)
-            }
+            try file.reset { $0.items.removeAll() }
+        } catch let error as YapDrawerStorageError {
+            throw YapClipboardHistoryError.storage(error)
         }
     }
 
     /// Takes what has expired off the disk. `items` leaves it out either way.
     public func removeExpired(now: Date = Date()) throws {
-        guard timeToLive != nil else { return }
         try update(now: now) { _ in }
     }
 
@@ -229,9 +243,15 @@ public struct YapClipboardHistoryStore: Sendable {
 
     // MARK: Helpers
 
+    private func requireUnlocked() throws {
+        if isPrivacyLocked() { throw YapClipboardHistoryError.privacyLocked }
+    }
+
     private func setPinned(_ isPinned: Bool, id: UUID, now: Date) throws {
-        guard !isPrivacyLocked() else { throw YapClipboardHistoryError.privacyLocked }
+        try requireUnlocked()
         try update(now: now) { archive in
+            // Again, for one that was turned on while this waited for its turn.
+            try requireUnlocked()
             guard let index = archive.items.firstIndex(where: { $0.id == id }),
                   archive.items[index].isPinned != isPinned else { return }
             if isPinned, archive.items.filter(\.isPinned).count >= Self.maximumPinned {

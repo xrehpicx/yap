@@ -18,10 +18,8 @@ final class YapKeyboardPowerPackTests: XCTestCase {
     }
 
     /// A disk that keeps every file protected, whatever disk the tests run on.
-    private static let protecting = YapFileProtector(protect: { _ in }, isProtected: { _ in true })
-    private static let refusing = YapFileProtector(
-        protect: { _ in throw CocoaError(.fileWriteNoPermission) }, isProtected: { _ in false }
-    )
+    private static let protecting = YapDrawerProtector { _ in true }
+    private static let refusing = YapDrawerProtector { _ in false }
 
     override func setUpWithError() throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-k2-\(UUID().uuidString)")
@@ -32,11 +30,11 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    private func clipboard(_ protector: YapFileProtector = protecting) -> YapClipboardHistoryStore {
+    private func clipboard(_ protector: YapDrawerProtector = protecting) -> YapClipboardHistoryStore {
         YapClipboardHistoryStore(containerURL: folder, protector: protector) { [lock] in lock.isOn }
     }
 
-    private func stickers(_ protector: YapFileProtector = protecting) -> YapCustomStickerStore {
+    private func stickers(_ protector: YapDrawerProtector = protecting) -> YapCustomStickerStore {
         YapCustomStickerStore(containerURL: folder, protector: protector) { [lock] in lock.isOn }
     }
 
@@ -119,7 +117,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
     }
 
     func testRecentsAreCappedOrderedAndSaved() throws {
-        let store = YapEmojiRecentsStore(directory: folder, protector: Self.protecting)
+        let store = YapEmojiRecentsStore(containerURL: folder, protector: Self.protecting) { false }
         XCTAssertEqual(store.load().recent, [])
         for (offset, emoji) in YapEmojiCatalog.shared.emoji(in: .food).prefix(50).enumerated() {
             try store.record(emoji.character, now: start.addingTimeInterval(Double(offset)))
@@ -309,18 +307,18 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: clipboard().fileURL.path))
         XCTAssertThrowsError(try stickers(Self.refusing).addImage(Self.png(8, 8)))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stickers().directory.path), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stickers().directory.path), [".lock"])
 
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: folder.path)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: folder.path)
         let type = try FileManager.default.attributesOfItem(atPath: folder.path)[.protectionKey]
         try XCTSkipIf(type == nil, "this Mac's disk has no protection classes")
         let store = clipboard(.disk)
         _ = try store.capture("hello", now: start)
         let sticker = try stickers(.disk).addImage(Self.png(8, 8))
-        for url in [store.fileURL, try XCTUnwrap(stickers().imageURL(for: sticker))] {
+        for url in [store.fileURL, stickers().directory.appendingPathComponent(try XCTUnwrap(sticker.imageFilename))] {
             XCTAssertEqual(
                 try FileManager.default.attributesOfItem(atPath: url.path)[.protectionKey] as? FileProtectionType,
-                .completeUntilFirstUserAuthentication
+                .completeUnlessOpen
             )
         }
     }
@@ -381,8 +379,8 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         XCTAssertEqual(try store.addText("bye").id, bye.id)
         XCTAssertEqual(store.stickers().count, 3)
         try store.delete(id: picture.id)
-        XCTAssertNil(store.imageURL(for: picture))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.directory.path), ["stickers.json"])
+        XCTAssertNil(store.imageData(for: picture))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: store.directory.path)), [".lock", "stickers.json"])
         XCTAssertThrowsError(try store.addText(" "))
         XCTAssertThrowsError(try store.addText(String(repeating: "a", count: 281)))
         XCTAssertThrowsError(try store.addText("e" + String(repeating: "\u{301}", count: 2_000)))
@@ -397,7 +395,6 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         let picture = try store.addImage(Self.png(8, 8))
         lock.isOn = true
         XCTAssertEqual(store.stickers(), [])
-        XCTAssertNil(store.imageURL(for: picture))
         XCTAssertNil(store.imageData(for: picture))
         XCTAssertThrowsError(try store.addText("hi")) { XCTAssertEqual($0 as? YapCustomStickerError, .privacyLocked) }
         XCTAssertThrowsError(try store.delete(id: picture.id))

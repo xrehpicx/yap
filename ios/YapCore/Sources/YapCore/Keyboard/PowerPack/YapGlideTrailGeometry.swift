@@ -239,13 +239,13 @@ public final class YapGlideTrailGeometry {
         }
 
         let time = a.time + (b.time - a.time) * TimeInterval(t)
-        let youth = CGFloat(min(max(1 - (now - time) / lifetime, 0), 1))
+        let youth = Self.unit(CGFloat(1 - (now - time) / lifetime))
         return YapGlideTrailNode(
             center: center,
             direction: CGVector(dx: dx / length, dy: dy / length),
             halfWidth: 0,
             alpha: youth * youth * (3 - 2 * youth),
-            speed: min(max((a.speed + (b.speed - a.speed) * t) / Self.fullSpeed, 0), 1),
+            speed: Self.unit((a.speed + (b.speed - a.speed) * t) / Self.fullSpeed),
             // Its youth for now: the width is worked out from it.
             progress: youth,
             distance: distance
@@ -367,11 +367,11 @@ public final class YapGlideTrailGeometry {
             let youth = isHead ? 1 : node.progress
             let shape: YapGlideTrailShape = length > 0 ? .spark : .bead
             node.halfWidth = Self.halfWidth(shape, head: half, youth: youth, speed: node.speed)
-            node.progress = min(max((node.distance - first) / max(last - first, 0.001), 0), 1)
+            node.progress = Self.unit((node.distance - first) / max(last - first, 0.001))
             if isHead {
                 node.alpha = 1
             } else if length > 0, !reducesMotion {
-                node.alpha *= Self.pulse(distance: node.distance, now: now)
+                node.alpha = Self.unit(node.alpha * Self.pulse(distance: node.distance, now: now))
             }
             marks[index].node = node
         }
@@ -396,10 +396,21 @@ public final class YapGlideTrailGeometry {
         marks.append(YapGlideTrailMark(start: from.center, end: to.center, node: middle))
     }
 
+    /// Seconds from one wave to the next.
+    private static let pulsePeriod: TimeInterval = 0.4
+
     /// 0.55 to 1: a wave that runs along the dashes toward the finger, 2.5 times a second.
-    private static func pulse(distance: CGFloat, now: TimeInterval) -> CGFloat {
-        let turns = (now * 2.5).truncatingRemainder(dividingBy: 1) - Double(distance / 90)
+    /// At full strength for a time or a distance that is not a number.
+    static func pulse(distance: CGFloat, now: TimeInterval) -> CGFloat {
+        guard distance.isFinite, now.isFinite else { return 1 }
+        // The remainder first: a time can be too large to be multiplied.
+        let turns = now.truncatingRemainder(dividingBy: pulsePeriod) / pulsePeriod - Double(distance / 90)
         return 0.775 + 0.225 * CGFloat(cos(2 * Double.pi * turns))
+    }
+
+    /// `value` kept between 0 and 1, and 0 for one that is not a number.
+    private static func unit(_ value: CGFloat) -> CGFloat {
+        value > 0 ? min(value, 1) : 0
     }
 
     // MARK: Measuring

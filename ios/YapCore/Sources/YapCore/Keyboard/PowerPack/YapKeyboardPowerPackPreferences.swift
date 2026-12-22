@@ -35,7 +35,10 @@ public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
 
 public extension YapSharedStore {
     private var powerPackFile: YapProtectedJSONFile<YapKeyboardPowerPackPreferences> {
-        YapProtectedJSONFile(url: containerURL.appendingPathComponent("KeyboardDrawers/preferences.json"))
+        YapProtectedJSONFile(
+            folder: YapDrawerFolder(root: containerURL, name: YapEmojiRecentsStore.folderName),
+            name: "preferences.json", maximumBytes: 64 * 1_024
+        )
     }
 
     /// The defaults before any were saved, and when they cannot be read.
@@ -44,7 +47,9 @@ public extension YapSharedStore {
     }
 
     /// Reads, changes and saves in one step, and tells the keyboard
-    /// (`keyboardPreferencesChanged`). Throws a `YapDrawerStorageError` when it was not kept.
+    /// (`keyboardPreferencesChanged`). Throws a `YapDrawerStorageError` when it was not kept,
+    /// which is also so when there are some that cannot be read: see
+    /// `resetKeyboardPowerPackPreferences`.
     @discardableResult
     func updateKeyboardPowerPackPreferences(
         _ change: (inout YapKeyboardPowerPackPreferences) -> Void
@@ -52,5 +57,11 @@ public extension YapSharedStore {
         let saved = try powerPackFile.update(default: .default, change)
         postIfNotifying(.keyboardPreferencesChanged)
         return saved
+    }
+
+    /// Back to the defaults, also from a file that cannot be read.
+    func resetKeyboardPowerPackPreferences() throws {
+        try powerPackFile.reset { $0 = .default }
+        postIfNotifying(.keyboardPreferencesChanged)
     }
 }

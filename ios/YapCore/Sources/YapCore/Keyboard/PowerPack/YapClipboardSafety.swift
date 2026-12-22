@@ -40,7 +40,7 @@ public enum YapClipboardSafety {
         if pasteboardTypes.contains(where: isConcealed) { return .concealed }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return .empty }
-        if trimmed.utf8.count > maximumBytes { return .tooLong }
+        if text.utf8.count > maximumBytes { return .tooLong }
         if isOneTimeCode(trimmed) { return .oneTimeCode }
         if containsCardNumber(trimmed) { return .cardNumber }
         if containsSecret(trimmed) { return .secret }

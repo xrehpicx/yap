@@ -140,27 +140,30 @@ public enum YapCustomStickerError: Error, Equatable, Sendable {
     case imageDimensionsTooLarge(width: Int, height: Int)
     /// There are `YapCustomStickerStore.maximumCount` already.
     case full
+    /// The pictures would take more than `YapCustomStickerStore.maximumTotalImageBytes`.
+    case storageFull
     case storage(YapDrawerStorageError)
 }
 
 public struct YapCustomStickerStore: Sendable {
     public static let maximumCount = 60
     public static let maximumImageBytes = 512 * 1_024
+    /// All pictures together, counted from what is on disk and not from the list.
+    public static let maximumTotalImageBytes = 16 * 1_024 * 1_024
     /// The longest side, in pixels. Messages' own largest sticker is 618.
     public static let maximumImageSide = 1_024
     public static let maximumTextCharacters = 280
     /// A character can carry any number of combining marks, so the bytes are bounded too.
     public static let maximumTextBytes = 2_048
     public static let maximumLabelCharacters = 40
+    static let maximumLabelBytes = 512
 
-    public let directory: URL
     private let file: YapProtectedJSONFile<[YapCustomSticker]>
-    private let protector: YapFileProtector
     private let isPrivacyLocked: @Sendable () -> Bool
 
     /// The stickers of a shared store, behind its Privacy Lock.
     public init(store: YapSharedStore) {
-        self.init(containerURL: store.containerURL) { store.loadPrivacyLockEnabled() }
+        self.init(containerURL: store.containerURL) { YapDrawerSharedFiles(store: store).isPrivacyLocked }
     }
 
     /// - Parameter isPrivacyLocked: asked again every time, so a lock that was just turned
@@ -169,31 +172,40 @@ public struct YapCustomStickerStore: Sendable {
         self.init(containerURL: containerURL, protector: .disk, isPrivacyLocked: isPrivacyLocked)
     }
 
-    init(containerURL: URL, protector: YapFileProtector, isPrivacyLocked: @escaping @Sendable () -> Bool) {
-        directory = containerURL.appendingPathComponent("KeyboardStickers", isDirectory: true)
-        file = YapProtectedJSONFile(url: directory.appendingPathComponent("stickers.json"), protector: protector)
-        self.protector = protector
+    init(containerURL: URL, protector: YapDrawerProtector, isPrivacyLocked: @escaping @Sendable () -> Bool) {
+        file = YapProtectedJSONFile(
+            folder: YapDrawerFolder(root: containerURL, name: "KeyboardStickers", protector: protector),
+            name: "stickers.json", maximumBytes: 1_024 * 1_024
+        )
         self.isPrivacyLocked = isPrivacyLocked
     }
 
     // MARK: Reading
 
-    /// In the user's order. Empty with Privacy Lock on.
+    var directory: URL { file.folder.url }
+
+    /// In the user's order. Empty with Privacy Lock on, and when they cannot be read.
     public func stickers() -> [YapCustomSticker] {
         guard !isPrivacyLocked() else { return [] }
-        return ((try? file.load()) ?? nil) ?? []
+        let stickers = try? file.load { stored in
+            isPrivacyLocked() ? [] : Array(stored.filter(Self.isWithinLimits).prefix(Self.maximumCount))
+        }
+        return (stickers ?? nil) ?? []
     }
 
-    /// Where an image sticker's picture is. `nil` for a text sticker, for one whose picture
-    /// is gone, and with Privacy Lock on.
-    public func imageURL(for sticker: YapCustomSticker) -> URL? {
-        guard !isPrivacyLocked(), let name = sticker.imageFilename else { return nil }
-        let url = directory.appendingPathComponent(name, isDirectory: false)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
+    /// An image sticker's picture. `nil` for a text sticker, with Privacy Lock on, and for
+    /// one whose picture is gone or is not the one that was added: it is checked again as it
+    /// was then, and nothing is taken from the list on trust.
     public func imageData(for sticker: YapCustomSticker) -> Data? {
-        imageURL(for: sticker).flatMap { try? Data(contentsOf: $0) }
+        guard !isPrivacyLocked(), let name = sticker.imageFilename,
+              case .image(let format, let width, let height, let byteCount) = sticker.content else { return nil }
+        let picture = try? file.folder.withLock(creating: false) { directory -> Data? in
+            guard !isPrivacyLocked() else { return nil }
+            return try directory.data(of: name, maximumBytes: Self.maximumImageBytes)
+        }
+        guard let data = (picture ?? nil) ?? nil, data.count == byteCount, let info = try? Self.validate(image: data),
+              info == YapStickerImageInfo(format: format, pixelWidth: width, pixelHeight: height) else { return nil }
+        return data
     }
 
     // MARK: Changing
@@ -253,17 +265,19 @@ public struct YapCustomStickerStore: Sendable {
             label: Self.label(label), createdAt: now
         )
         guard let name = sticker.imageFilename else { throw YapCustomStickerError.unsupportedImage }
-        let url = directory.appendingPathComponent(name, isDirectory: false)
-        do {
+        try change { stickers, directory in
+            guard stickers.count < Self.maximumCount else { throw YapCustomStickerError.full }
+            let used = try Self.removeOrphans(notIn: stickers, from: directory)
+            guard used + data.count <= Self.maximumTotalImageBytes else { throw YapCustomStickerError.storageFull }
             // The picture first: a sticker in the list always has one.
-            try update { stickers in
-                guard stickers.count < Self.maximumCount else { throw YapCustomStickerError.full }
-                try YapProtectedFiles.write(data, to: url, protector: protector)
-                stickers.insert(sticker, at: 0)
+            try directory.save(data, as: name)
+            stickers.insert(sticker, at: 0)
+            do {
+                try file.save(stickers, in: directory)
+            } catch {
+                try? directory.remove(name)
+                throw error
             }
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            throw error
         }
         return sticker
     }
@@ -305,24 +319,25 @@ public struct YapCustomStickerStore: Sendable {
     /// Deletes a sticker and its picture.
     public func delete(id: UUID) throws {
         try requireUnlocked()
-        var picture: String?
-        try update { stickers in
+        try change { stickers, directory in
             guard let index = stickers.firstIndex(where: { $0.id == id }) else { return }
-            picture = stickers.remove(at: index).imageFilename
-        }
-        if let picture {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(picture, isDirectory: false))
+            stickers.remove(at: index)
+            try file.save(stickers, in: directory)
+            // Its picture is one of these now.
+            try Self.removeOrphans(notIn: stickers, from: directory)
         }
     }
 
-    /// Deletes every sticker and every picture. Works with Privacy Lock on as well: it
-    /// shows nothing.
+    /// Deletes every sticker and every picture, also when the list cannot be read. Works
+    /// with Privacy Lock on as well: it shows nothing.
     public func deleteAll() throws {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return }
         do {
-            try FileManager.default.removeItem(at: directory)
-        } catch {
-            throw YapCustomStickerError.storage(.notSaved)
+            _ = try file.folder.withLock(creating: false) { directory in
+                try directory.remove(file.name)
+                for entry in try directory.entries() where !entry.isDirectory { try directory.remove(entry.name) }
+            }
+        } catch let error as YapDrawerStorageError {
+            throw YapCustomStickerError.storage(error)
         }
     }
 
@@ -332,15 +347,66 @@ public struct YapCustomStickerStore: Sendable {
         if isPrivacyLocked() { throw YapCustomStickerError.privacyLocked }
     }
 
-    private func update(_ change: (inout [YapCustomSticker]) throws -> Void) throws {
+    /// Changes the list alone.
+    private func update(_ body: (inout [YapCustomSticker]) throws -> Void) throws {
+        try change { stickers, directory in
+            let stored = stickers
+            try body(&stickers)
+            if stickers != stored { try file.save(stickers, in: directory) }
+        }
+    }
+
+    /// Reads the list and hands it to `body`, which saves it, with the folder's lock held.
+    /// A list that cannot be read is an error, and no picture is touched.
+    private func change(_ body: (inout [YapCustomSticker], YapDrawerDirectory) throws -> Void) throws {
         do {
-            try file.update(default: [], change)
+            _ = try file.folder.withLock(creating: true) { directory in
+                // Again, for one that was turned on while this waited for its turn.
+                try requireUnlocked()
+                var stickers = try file.value(in: directory) ?? []
+                try body(&stickers, directory)
+            }
         } catch let error as YapDrawerStorageError {
             throw YapCustomStickerError.storage(error)
         }
     }
 
+    /// Deletes the pictures no sticker has, which a process that was ended between two steps
+    /// can leave, and returns how many bytes all that stays takes. A link among them is
+    /// deleted itself, and not what it leads to.
+    @discardableResult
+    private static func removeOrphans(
+        notIn stickers: [YapCustomSticker], from directory: YapDrawerDirectory
+    ) throws -> Int {
+        let kept = Set(stickers.compactMap(\.imageFilename))
+        var used = 0
+        for entry in try directory.entries() where !entry.isDirectory {
+            if isImageFilename(entry.name), !kept.contains(entry.name) {
+                try directory.remove(entry.name)
+            } else if entry.isRegularFile {
+                used += entry.byteCount
+            }
+        }
+        return used
+    }
+
+    /// Whether the list says of a picture what it could have said when it was added. A drawer
+    /// is laid out by these numbers.
+    private static func isWithinLimits(_ sticker: YapCustomSticker) -> Bool {
+        guard case .image(_, let width, let height, let byteCount) = sticker.content else { return true }
+        return (1...maximumImageSide).contains(width) && (1...maximumImageSide).contains(height)
+            && (1...maximumImageBytes).contains(byteCount)
+    }
+
+    private static func isImageFilename(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 2 && UUID(uuidString: String(parts[0])) != nil
+            && YapStickerImageFormat.allCases.contains { $0.fileExtension == parts[1] }
+    }
+
     private static func label(_ text: String) -> String {
-        String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maximumLabelCharacters))
+        var label = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maximumLabelCharacters)
+        while label.utf8.count > maximumLabelBytes { label.removeLast() }
+        return String(label)
     }
 }

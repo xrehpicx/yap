@@ -451,7 +451,8 @@ public struct YapEmojiRecents: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let stored = (try? c.decodeIfPresent([Entry].self, forKey: .entries)) ?? []
+        // Not tolerated: the next emoji would be written over what could not be read.
+        let stored = try c.decodeIfPresent([Entry].self, forKey: .entries) ?? []
         entries = Array(stored.prefix(Self.limit))
         preferredSkinTone = (try? c.decodeIfPresent(YapEmojiSkinTone.self, forKey: .preferredSkinTone)) ?? .standard
     }
@@ -486,40 +487,76 @@ public struct YapEmojiRecents: Codable, Equatable, Sendable {
     }
 }
 
-/// Keeps `YapEmojiRecents` in the App Group.
+/// Keeps `YapEmojiRecents` in the App Group, behind Privacy Lock: with it on nothing that is
+/// picked is kept, and nothing that was is shown. The skin tone is a setting, and stays.
 public struct YapEmojiRecentsStore: Sendable {
+    static let folderName = "KeyboardDrawers"
+
+    private struct Locked: Error {}
+
     private let file: YapProtectedJSONFile<YapEmojiRecents>
+    private let isPrivacyLocked: @Sendable () -> Bool
 
-    /// - Parameter directory: the shared store's `containerURL`.
-    public init(directory: URL) {
-        self.init(directory: directory, protector: .disk)
+    /// The recents of a shared store, behind its Privacy Lock.
+    public init(store: YapSharedStore) {
+        self.init(containerURL: store.containerURL) { YapDrawerSharedFiles(store: store).isPrivacyLocked }
     }
 
-    init(directory: URL, protector: YapFileProtector) {
+    /// - Parameter isPrivacyLocked: asked again every time, so a lock that was just turned
+    ///   on counts at once.
+    public init(containerURL: URL, isPrivacyLocked: @escaping @Sendable () -> Bool) {
+        self.init(containerURL: containerURL, protector: .disk, isPrivacyLocked: isPrivacyLocked)
+    }
+
+    init(containerURL: URL, protector: YapDrawerProtector, isPrivacyLocked: @escaping @Sendable () -> Bool) {
         file = YapProtectedJSONFile(
-            url: directory.appendingPathComponent("KeyboardDrawers/emoji-recents.json"), protector: protector
+            folder: YapDrawerFolder(root: containerURL, name: Self.folderName, protector: protector),
+            name: "emoji-recents.json", maximumBytes: 64 * 1_024
         )
+        self.isPrivacyLocked = isPrivacyLocked
     }
 
-    /// Empty before any was picked, and when they cannot be read.
+    var fileURL: URL { file.url }
+
+    /// Without entries before any was picked, when they cannot be read, and with Privacy
+    /// Lock on.
     public func load() -> YapEmojiRecents {
-        ((try? file.load()) ?? nil) ?? YapEmojiRecents()
+        ((try? file.load(visible)) ?? nil) ?? YapEmojiRecents()
     }
 
-    /// An emoji was picked. Returns the recents as they are now.
+    /// An emoji was picked. Returns the recents as they are now. With Privacy Lock on it
+    /// does nothing, and returns none. Throws a `YapDrawerStorageError` when it was not kept.
     @discardableResult
     public func record(_ character: String, now: Date = Date()) throws -> YapEmojiRecents {
-        try file.update(default: YapEmojiRecents()) { $0.record(character, now: now) }
+        guard !isPrivacyLocked() else { return YapEmojiRecents() }
+        do {
+            return try file.update(default: YapEmojiRecents()) { recents in
+                // Again, for one that was turned on while this waited for its turn.
+                guard !isPrivacyLocked() else { throw Locked() }
+                recents.record(character, now: now)
+            }
+        } catch is Locked {
+            return YapEmojiRecents()
+        }
     }
 
     @discardableResult
     public func setPreferredSkinTone(_ tone: YapEmojiSkinTone) throws -> YapEmojiRecents {
-        try file.update(default: YapEmojiRecents()) { $0.preferredSkinTone = tone }
+        visible(try file.update(default: YapEmojiRecents()) { $0.preferredSkinTone = tone })
     }
 
-    /// Forgets what was picked. The skin tone stays.
+    /// Forgets what was picked, also from a file that cannot be read and with Privacy Lock
+    /// on. The skin tone stays, where that can be read.
     @discardableResult
     public func clear() throws -> YapEmojiRecents {
-        try file.update(default: YapEmojiRecents()) { $0.removeAll() }
+        try file.reset { $0.removeAll() }
+        return load()
+    }
+
+    private func visible(_ recents: YapEmojiRecents) -> YapEmojiRecents {
+        guard isPrivacyLocked() else { return recents }
+        var hidden = recents
+        hidden.removeAll()
+        return hidden
     }
 }
