@@ -85,8 +85,15 @@ final class PhoneSyncComputeParityTests: XCTestCase {
 
     private static func png(width: Int = 512, height: Int = 512) -> Data {
         func word(_ value: Int) -> [UInt8] { (0..<4).map { UInt8((value >> (24 - 8 * $0)) & 0xFF) } }
-        return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + word(13) + Array("IHDR".utf8) + word(width)
-            + word(height) + [8, 6, 0, 0, 0] + [UInt8](repeating: 0, count: 32))
+        // A part at a time: Swift 6.2 gives up on it as one expression.
+        var bytes: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        bytes += word(13)
+        bytes += Array("IHDR".utf8)
+        bytes += word(width)
+        bytes += word(height)
+        bytes += [8, 6, 0, 0, 0]
+        bytes += [UInt8](repeating: 0, count: 32)
+        return Data(bytes)
     }
 
     private func speaker(

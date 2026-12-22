@@ -53,17 +53,18 @@ final class AmbientAudioRouter: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "yap.ambient.audio.router", qos: .utility)
-    private var defaultInputListener: AudioObjectPropertyListenerBlock?
-    private var devicesListener: AudioObjectPropertyListenerBlock?
-    private var btRunningListener: AudioObjectPropertyListenerBlock?
-    private var watchedBTDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    /// There only while monitoring.
+    private var listeners: CallAudioListeners?
+    private var watchedBluetoothInput: AudioDeviceID?
     private var lastDecision: RouteDecision?
     private var pollTimer: DispatchSourceTimer?
 
     var onRouteChange: ((RouteDecision) -> Void)?
 
+    /// Nobody else has the router any more, so nothing is waited for: the last to let go of it
+    /// may be `queue` itself.
     deinit {
-        stopMonitoring()
+        stopLocked()
     }
 
     /// Pure, deterministic routing policy (unit-tested without touching CoreAudio hardware).
@@ -110,23 +111,52 @@ final class AmbientAudioRouter: @unchecked Sendable {
     func startMonitoring() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.installListenersLocked()
+            if self.listeners == nil {
+                self.listeners = CallAudioListeners(queue: self.queue) { [weak self] in
+                    self?.evaluateLocked(forceEmit: false)
+                }
+            }
             self.evaluateLocked(forceEmit: true)
         }
     }
 
     func stopMonitoring() {
-        queue.sync {
-            pollTimer?.cancel()
-            pollTimer = nil
-            removeListenersLocked()
-            lastDecision = nil
+        queue.sync { stopLocked() }
+    }
+
+    private func stopLocked() {
+        pollTimer?.cancel()
+        pollTimer = nil
+        listeners?.follow([])
+        listeners = nil
+        watchedBluetoothInput = nil
+        lastDecision = nil
+    }
+
+    /// What a route depends on: the devices there are, the default input, and, when that is
+    /// Bluetooth, whether anybody uses it.
+    static func watchedProperties(bluetoothInput: AudioDeviceID?) -> Set<CallAudioListeners.Property> {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var wanted: Set<CallAudioListeners.Property> = [
+            .init(object: system, selector: kAudioHardwarePropertyDefaultInputDevice),
+            .init(object: system, selector: kAudioHardwarePropertyDevices),
+        ]
+        if let bluetoothInput, bluetoothInput != kAudioObjectUnknown {
+            wanted.insert(.init(object: bluetoothInput, selector: kAudioDevicePropertyDeviceIsRunningSomewhere))
         }
+        return wanted
     }
 
     private func evaluateLocked(forceEmit: Bool) {
-        let snap = Self.readHardwareSnapshot()
-        updateBTWatcherLocked(defaultInput: snap.defaultInput)
+        // Listened to first and read second, so that nothing changes unseen in between.
+        listeners?.follow(Self.watchedProperties(bluetoothInput: watchedBluetoothInput))
+        var snap = Self.readHardwareSnapshot()
+        let bluetoothInput = snap.defaultInput.flatMap { $0.isBluetooth ? $0.deviceID : nil }
+        if bluetoothInput != watchedBluetoothInput {
+            watchedBluetoothInput = bluetoothInput
+            listeners?.follow(Self.watchedProperties(bluetoothInput: bluetoothInput))
+            snap = Self.readHardwareSnapshot()
+        }
         // Zero background polling when default input is NOT Bluetooth: CoreAudio property
         // listeners already cover device/default changes with 0 wakeups/sec. Only run a slow
         // coalesced 10 s clamshell poll when Bluetooth IS the default input.
@@ -150,90 +180,6 @@ final class AmbientAudioRouter: @unchecked Sendable {
             let cb = onRouteChange
             DispatchQueue.main.async { cb?(decision) }
         }
-    }
-
-    private func installListenersLocked() {
-        removeListenersLocked()
-        var defAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.evaluateLocked(forceEmit: false)
-        }
-        if AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &defAddr, queue, defBlock
-        ) == noErr {
-            defaultInputListener = defBlock
-        }
-
-        var devAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.evaluateLocked(forceEmit: false)
-        }
-        if AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &devAddr, queue, devBlock
-        ) == noErr {
-            devicesListener = devBlock
-        }
-    }
-
-    private func updateBTWatcherLocked(defaultInput: AudioInputDevice?) {
-        let target: AudioDeviceID = (defaultInput?.isBluetooth == true)
-            ? defaultInput!.deviceID
-            : AudioDeviceID(kAudioObjectUnknown)
-        guard target != watchedBTDeviceID else { return }
-        if let block = btRunningListener, watchedBTDeviceID != AudioDeviceID(kAudioObjectUnknown) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(watchedBTDeviceID, &addr, queue, block)
-            btRunningListener = nil
-        }
-        watchedBTDeviceID = target
-        guard target != AudioDeviceID(kAudioObjectUnknown) else { return }
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.evaluateLocked(forceEmit: false)
-        }
-        if AudioObjectAddPropertyListenerBlock(target, &addr, queue, block) == noErr {
-            btRunningListener = block
-        }
-    }
-
-    private func removeListenersLocked() {
-        if let block = defaultInputListener {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, block)
-            defaultInputListener = nil
-        }
-        if let block = devicesListener {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDevices,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, block)
-            devicesListener = nil
-        }
-        if let block = btRunningListener, watchedBTDeviceID != AudioDeviceID(kAudioObjectUnknown) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(watchedBTDeviceID, &addr, queue, block)
-            btRunningListener = nil
-        }
-        watchedBTDeviceID = AudioDeviceID(kAudioObjectUnknown)
     }
 
     // MARK: - CoreAudio HAL Queries

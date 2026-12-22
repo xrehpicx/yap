@@ -84,6 +84,60 @@ final class YapMacFormatterTests: XCTestCase {
         }
     }
 
+    /// What both formatters are held to, on the Mac and on the iPhone.
+    private struct LikeCase: Decodable { let said, written: String }
+
+    private func likeCases() throws -> [LikeCase] {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try JSONDecoder().decode([LikeCase].self, from: Data(
+            contentsOf: repository.appendingPathComponent("ios/YapCore/Tests/Fixtures/filler-like.json")))
+    }
+
+    /// `FormatterTests` runs the same cases through the Mac's own formatter.
+    func testLikeIsTreatedAsOnTheMac() throws {
+        let cases = try likeCases()
+        XCTAssertGreaterThan(cases.count, 50)
+        for item in cases { assertFormats(item.said, item.written) }
+    }
+
+    func testLikeStaysWithFillersSwitchedOff() {
+        let options = YapMacFormatter.Options(removeFillers: false)
+        XCTAssertEqual(YapMacFormatter.format("The build is like ready", options: options), "The build is like ready")
+    }
+
+    /// The rules for "like" are the Mac's to the letter. One changed there and not here fails this.
+    func testTheRulesForLikeAreTheMacsOwn() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        func code(_ path: String, from start: String, to end: String) throws -> String {
+            let text = try String(contentsOf: repository.appendingPathComponent(path), encoding: .utf8)
+            let first = try XCTUnwrap(text.range(of: start), "\(path): \(start)")
+            let last = try XCTUnwrap(text.range(of: end, range: first.upperBound..<text.endIndex), "\(path): \(end)")
+            return text[first.lowerBound..<last.lowerBound].replacingOccurrences(of: "LiteralCodeGuard.", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let mac = "native/Sources/yap-helper/Formatter.swift"
+        let phone = "ios/YapCore/Sources/YapCore/YapMacFormatter.swift"
+        let words = (from: "private static let like = regex(", to: "/// \"that okay, the user is away\"")
+        XCTAssertEqual(
+            try code(phone, from: words.from, to: words.to), try code(mac, from: words.from, to: words.to))
+        let rules = "/// Drops \"like\" where it is a filler"
+        XCTAssertEqual(
+            try code(phone, from: rules, to: "// From the Mac's `LiteralCodeGuard`"),
+            try code(mac, from: rules, to: "// MARK: - Self-corrections"))
+        let literal = "native/Sources/yap-helper/LiteralCodeGuard.swift"
+        let exact = "static func exactTokens(in text: String)"
+        XCTAssertEqual(
+            try code(phone, from: exact, to: "private static func isOperator"),
+            try code(literal, from: exact, to: "private static func plainNumbers"))
+        XCTAssertEqual(
+            try code(phone, from: "private static func isOperator", to: "// MARK: - Self-corrections"),
+            try code(literal, from: "private static func isOperator", to: "private static func words(in"))
+    }
+
     func testDropsCutOffWords() {
         assertFormats("I think th if you give it the context, it can build the app.",
                       "I think if you give it the context, it can build the app.")

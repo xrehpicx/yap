@@ -262,12 +262,14 @@ final class YapWidgetFoundationTests: XCTestCase {
         XCTAssertTrue(try lockedWith(file: nil, defaults: garbage))
         XCTAssertTrue(try lockedWith(file: garbage, defaults: "not even data"))
         XCTAssertTrue(try lockedWith(file: Data(), defaults: nil), "a file with nothing in it is not a new install")
-        // One copy that can be read is enough, and says what it says.
         for isOn in [false, true] {
             var settings = YapSettings()
             settings.privacyLockEnabled = isOn
             let good = try JSONEncoder.yapStoreDates.encode(settings)
-            XCTAssertEqual(try lockedWith(file: garbage, defaults: good), isOn)
+            // The copy in the defaults may be older than the lock: it does not speak for a
+            // file that cannot be read.
+            XCTAssertTrue(try lockedWith(file: garbage, defaults: good))
+            // With no file, or a good one, what is saved is what counts.
             XCTAssertEqual(try lockedWith(file: nil, defaults: good), isOn)
             XCTAssertEqual(try lockedWith(file: good, defaults: garbage), isOn)
         }

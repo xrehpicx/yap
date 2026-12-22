@@ -10,7 +10,8 @@ import YapCore
 /// The only place in Yap that sets `isIdleTimerDisabled` and `isProximityMonitoringEnabled`.
 /// Both belong to the whole app, so a screen does not set them: it holds a claim for as long
 /// as it is up (`yapScreenAwake`), and with no claim left, or Yap anything but active, both are
-/// off.
+/// off. Playback asks for the proximity sensor alone (`watchForEar`), and has it until it says
+/// otherwise.
 ///
 /// Motion is read twice a second, and only while a meeting is being recorded, with its page
 /// or the viewfinder on screen, and no clip is.
@@ -28,6 +29,8 @@ final class YapScreenAwakeCoordinator {
     }
 
     private var claims: [UUID: Claim] = [:]
+    /// A meeting is being played that goes to the earpiece once the iPhone is at the ear.
+    private var isWatchingForEar = false
     /// Kept by the notifications and not read again: iOS still calls Yap active while it
     /// tells it that it is about to stop being so.
     private var activity: YapAppActivity
@@ -100,6 +103,13 @@ final class YapScreenAwakeCoordinator {
         refresh()
     }
 
+    /// The proximity sensor, on for a meeting that is being played back. What is recorded, and
+    /// whether Yap is active, does not come into it: the player knows when it needs it.
+    func watchForEar(_ isWatching: Bool) {
+        isWatchingForEar = isWatching
+        refresh()
+    }
+
     // MARK: Deciding
 
     private var isRecording: Bool { claims.values.contains(where: \.isRecording) }
@@ -124,7 +134,7 @@ final class YapScreenAwakeCoordinator {
             isCameraActive: isCameraActive,
             isFilming: isFilming,
             appActivity: activity
-        ))
+        ).watchingForEar(isWatchingForEar))
     }
 
     private func apply(_ decision: YapScreenAwakeDecision) {

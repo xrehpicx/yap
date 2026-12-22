@@ -266,13 +266,14 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
 
 // MARK: - Player
 
-/// The iPhone's proximity sensor. A test brings its own: a Simulator has none.
+/// The iPhone's proximity sensor. A test brings its own: a Simulator has none. It is switched by
+/// `YapScreenAwakeCoordinator`, which uses it too, so that neither turns it off under the other.
 struct YapProximitySensor {
     var setEnabled: @MainActor (Bool) -> Void
     var isNear: @MainActor () -> Bool
 
     static let device = YapProximitySensor(
-        setEnabled: { UIDevice.current.isProximityMonitoringEnabled = $0 },
+        setEnabled: { YapScreenAwakeCoordinator.shared.watchForEar($0) },
         isNear: { UIDevice.current.proximityState }
     )
 }

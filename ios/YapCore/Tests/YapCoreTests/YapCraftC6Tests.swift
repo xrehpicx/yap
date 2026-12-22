@@ -291,6 +291,25 @@ final class YapCraftC6Tests: XCTestCase {
         }
     }
 
+    /// A meeting played back needs the sensor whatever is being recorded, and takes nothing
+    /// else with it.
+    func testPlaybackSharesTheProximitySensor() throws {
+        for decision in [YapScreenAwakeDecision.released, awake, dark] {
+            XCTAssertEqual(decision.watchingForEar(false), decision)
+            let watching = decision.watchingForEar(true)
+            XCTAssertTrue(watching.enableProximityDimming)
+            XCTAssertEqual(watching.keepAwake, decision.keepAwake)
+        }
+        let player = try code("Yap/Services/YapMeetingAudio.swift")
+        XCTAssertTrue(player.contains("setEnabled: { YapScreenAwakeCoordinator.shared.watchForEar($0) },"))
+        let coordinator = try code("Yap/Services/YapScreenAwakeCoordinator.swift")
+        // At once: the player asks whether the iPhone is at the ear right after.
+        let watch = try block(in: coordinator, from: "func watchForEar(")
+        XCTAssertTrue(watch.contains("isWatchingForEar = isWatching"))
+        XCTAssertTrue(watch.contains("refresh()"))
+        XCTAssertTrue(try block(in: coordinator, from: "private func refresh() {").contains(".watchingForEar(isWatchingForEar)"))
+    }
+
     func testTheCoordinatorIsInTheAppAlone() throws {
         let project = try String(contentsOf: ios.appendingPathComponent("Yap.xcodeproj/project.pbxproj"), encoding: .utf8)
         // Defined, and in one target's sources.

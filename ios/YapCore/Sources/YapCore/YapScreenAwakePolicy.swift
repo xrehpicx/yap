@@ -19,6 +19,14 @@ public struct YapScreenAwakeDecision: Equatable, Sendable {
 
     /// The screen as iOS has it without Yap: what everything ends on.
     public static let released = YapScreenAwakeDecision(keepAwake: false, enableProximityDimming: false)
+
+    /// The same, with the proximity sensor on for as long as a meeting is played back that may
+    /// be held to the ear. There is one switch for the two, and either is enough.
+    public func watchingForEar(_ isWatching: Bool) -> YapScreenAwakeDecision {
+        YapScreenAwakeDecision(
+            keepAwake: keepAwake, enableProximityDimming: enableProximityDimming || isWatching
+        )
+    }
 }
 
 /// Where Yap is, as iOS tells it.

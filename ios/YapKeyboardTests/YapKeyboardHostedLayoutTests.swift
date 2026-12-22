@@ -2063,6 +2063,12 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let viewModel = try XCTUnwrap(
             Mirror(reflecting: controller).children.first { $0.label == "viewModel" }?.value as? KeyboardExtensionViewModel
         )
+        // Nobody can ask before the keyboard is about to appear, and nothing is timed until then.
+        XCTAssertNil(viewModel.isSensitiveField)
+        XCTAssertNil(viewModel.currentFieldExtent)
+        controller.viewWillAppear(false)
+        defer { controller.viewWillDisappear(false) }
+        XCTAssertNotNil(viewModel.currentFieldExtent)
         let isPrivate = try XCTUnwrap(viewModel.isSensitiveField)
         // The system's own proxy says all of it. If it did not, nothing would ever be timed.
         XCTAssertFalse(isPrivate())

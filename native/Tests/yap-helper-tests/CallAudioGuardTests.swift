@@ -245,6 +245,133 @@ final class CallAudioGuardTests: XCTestCase {
         XCTAssertEqual(heard.value, last)
     }
 
+    private static let devices = CallAudioListeners.Property(
+        object: AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDevices)
+
+    func testChangesAreToldOnTheQueueThatWasAskedFor() throws {
+        let queue = DispatchQueue(label: "test.call-audio-listeners")
+        let key = DispatchSpecificKey<Bool>()
+        queue.setSpecific(key: key, value: true)
+        let witnessed = Box(0)
+        let elsewhere = Box(0)
+        let listeners = CallAudioListeners(queue: queue) {
+            if DispatchQueue.getSpecific(key: key) != true { elsewhere.increment() }
+            witnessed.increment()
+        }
+        queue.sync { listeners.follow([Self.devices]) }
+        try changeDevices(heardBy: witnessed)
+        queue.sync { listeners.follow([]) }
+        XCTAssertEqual(elsewhere.value, 0)
+    }
+
+    /// A change that is waiting its turn when the listener is stopped is not told any more, and
+    /// one that is let go of meanwhile is not touched.
+    func testAChangeOnItsWayIsDroppedOnceNobodyListens() throws {
+        let witnessed = Box(0)
+        let witness = CallAudioListeners { witnessed.increment() }
+        witness.follow([Self.devices])
+        defer { witness.follow([]) }
+
+        for letGo in [false, true] {
+            let queue = DispatchQueue(label: "test.call-audio-listeners")
+            let heard = Box(0)
+            var listeners: CallAudioListeners? = CallAudioListeners(queue: queue) { heard.increment() }
+            weak var gone = listeners
+            listeners?.follow([Self.devices])
+            queue.suspend()
+            try changeDevices(heardBy: witnessed)
+            if letGo { listeners = nil } else { listeners?.follow([]) }
+            XCTAssertEqual(gone == nil, letGo, "what is waiting on the queue keeps it alive")
+            queue.resume()
+            queue.sync {}
+            XCTAssertEqual(heard.value, 0)
+            _ = listeners
+        }
+    }
+
+    func testListeningCanBeStartedStoppedAndLetGoOfFromManyThreads() throws {
+        let witnessed = Box(0)
+        let witness = CallAudioListeners { witnessed.increment() }
+        witness.follow([Self.devices])
+        defer { witness.follow([]) }
+        let queue = DispatchQueue(label: "test.call-audio-listeners")
+        let isDone = Box(false)
+        let group = DispatchGroup()
+        for _ in 0..<4 {
+            DispatchQueue.global().async(group: group) {
+                while !isDone.value {
+                    let listeners = CallAudioListeners(queue: queue) {}
+                    listeners.follow([Self.devices])
+                    if Bool.random() { listeners.follow([]) }
+                }
+            }
+        }
+        defer {
+            isDone.value = true
+            group.wait()
+        }
+        for _ in 0..<3 { try changeDevices(heardBy: witnessed) }
+    }
+
+    // MARK: Who listens
+
+    func testTheRouterFollowsABluetoothInputOnlyWhileItIsTheDefault() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let always: Set<CallAudioListeners.Property> = [
+            .init(object: system, selector: kAudioHardwarePropertyDefaultInputDevice), Self.devices,
+        ]
+        XCTAssertEqual(AmbientAudioRouter.watchedProperties(bluetoothInput: nil), always)
+        XCTAssertEqual(AmbientAudioRouter.watchedProperties(bluetoothInput: AudioDeviceID(kAudioObjectUnknown)), always)
+        XCTAssertEqual(
+            AmbientAudioRouter.watchedProperties(bluetoothInput: 77),
+            always.union([.init(object: 77, selector: kAudioDevicePropertyDeviceIsRunningSomewhere)]))
+    }
+
+    func testTheRouterStartsStopsAndGoesAway() {
+        let routed = expectation(description: "a route is told on starting")
+        routed.assertForOverFulfill = false
+        var router: AmbientAudioRouter? = AmbientAudioRouter()
+        weak var gone = router
+        router?.onRouteChange = { _ in routed.fulfill() }
+        for _ in 0..<5 {
+            router?.startMonitoring()
+            router?.startMonitoring()
+            router?.stopMonitoring()
+        }
+        router?.startMonitoring()
+        wait(for: [routed], timeout: 30)
+        // Without being stopped first.
+        router = nil
+        let deadline = Date().addingTimeInterval(30)
+        while gone != nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertNil(gone, "its listeners keep it alive")
+    }
+
+    func testARecorderIsLetGoOfWithItsListener() {
+        weak var gone: Recorder?
+        autoreleasepool {
+            let recorder = Recorder(learnsVoice: false)
+            gone = recorder
+        }
+        XCTAssertNil(gone)
+    }
+
+    /// CoreAudio cannot take off a listener that Swift made a block of.
+    func testNothingListensToCoreAudioWithABlock() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        var count = 0
+        for case let file as URL in files where file.pathExtension == "swift" {
+            count += 1
+            let code = try String(contentsOf: file, encoding: .utf8)
+            for name in ["AudioObjectAddPropertyListenerBlock", "AudioObjectRemovePropertyListenerBlock", "AudioObjectPropertyListenerBlock"] {
+                XCTAssertFalse(code.contains(name), "\(file.lastPathComponent): \(name)")
+            }
+        }
+        XCTAssertGreaterThan(count, 100)
+    }
+
     func testStringsFromCoreAudioAreReleased() throws {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")

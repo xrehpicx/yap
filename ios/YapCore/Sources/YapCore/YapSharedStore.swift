@@ -297,61 +297,89 @@ public final class YapSharedStore: @unchecked Sendable {
 
     /// The settings as they were saved. The defaults on a new install, where there are none.
     ///
-    /// When there are some and neither copy can be read, the defaults with Privacy Lock on:
-    /// whether it was on cannot be told, and what it hides is not shown on a guess. Turning
-    /// it off in Settings saves settings that can be read again.
+    /// Privacy Lock is on whenever the file is there and cannot be read, or does not say in so
+    /// many words whether it is: what the lock hides is not shown on a guess, and the copy in
+    /// the defaults may be older than the lock. That copy still counts for the other settings,
+    /// so that saving them again does not lose what was there. Turning the lock off in Settings
+    /// saves settings that can be read again.
     public func loadSettings() -> YapSettings {
         lock.lock()
         defer { lock.unlock() }
         // Each copy is read once, so that settings another process saves in between are not
         // taken for ones that cannot be read.
-        var isNewInstall = true
-        do {
-            let data = try Data(contentsOf: fileURL(for: .settings))
-            if let settings = try? decoder.decode(YapSettings.self, from: data) { return settings }
-            isNewInstall = false
-        } catch {
-            // Any failure other than "there is no such file" is a file that is there.
-            isNewInstall = (error as? CocoaError)?.code == .fileReadNoSuchFile
+        let file = settingsFile()
+        let mirrored = defaults.object(forKey: Key.settings.rawValue)
+        var damaged: [Data] = []
+        switch file {
+        case .data(let data):
+            if saysWhetherLocked(data), let settings = decodeSettings(data) { return settings }
+            damaged.append(data)
+        case .missing:
+            // Never saved, or saved when the disk would not take the file.
+            guard let mirrored else { return YapSettings() }
+            if let data = mirrored as? Data, saysWhetherLocked(data), let settings = decodeSettings(data) {
+                return settings
+            }
+        case .unreadable:
+            break
         }
-        if let stored = defaults.object(forKey: Key.settings.rawValue) {
-            if let data = stored as? Data,
-               let settings = try? decoder.decode(YapSettings.self, from: data) { return settings }
-            isNewInstall = false
-        }
-        var settings = YapSettings()
-        settings.privacyLockEnabled = !isNewInstall
+        if let data = mirrored as? Data { damaged.append(data) }
+        var settings = damaged.lazy.compactMap { self.decodeSettings($0) }.first ?? YapSettings()
+        settings.privacyLockEnabled = true
         return settings
     }
 
     /// Whether the saved settings say, in so many words, that Privacy Lock is off.
     ///
-    /// `loadSettings()` answers with the defaults when nothing can be read, and those have the
-    /// lock off. For what must not be written down while it is on, that is not good enough:
-    /// here every copy there is has to be readable and has to say so, and one has to exist. One
-    /// that has the same key twice does not count as saying anything.
+    /// `loadSettings()` has the lock off on a new install, and goes by the file when the copy in
+    /// the defaults says something else. For what must not be written down while the lock is on,
+    /// that is not good enough: here every copy there is has to be readable and has to say so,
+    /// and one has to exist. One that has the same key twice does not count as saying anything.
     public func isPrivacyLockConfirmedOff() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         // The two are the same bytes unless one of them could not be written: read once then.
         var copies: Set<Data> = []
-        let url = fileURL(for: .settings)
-        var info = stat()
-        if lstat(url.path, &info) == 0 {
-            guard let data = try? Data(contentsOf: url) else { return false }
-            copies.insert(data)
-        } else if errno != ENOENT {
-            return false
+        switch settingsFile() {
+        case .data(let data): copies.insert(data)
+        case .missing: break
+        case .unreadable: return false
         }
         if let mirrored = defaults.object(forKey: Key.settings.rawValue) {
             guard let data = mirrored as? Data else { return false }
             copies.insert(data)
         }
         return !copies.isEmpty && copies.allSatisfy { data in
-            YapStrictJSON.hasOneReading(data)
-                && (try? decoder.decode(YapSettings.self, from: data)) != nil
-                && (try? decoder.decode(SavedPrivacyLock.self, from: data))?.privacyLockEnabled == false
+            savedPrivacyLock(data) == false && decodeSettings(data) != nil
         }
+    }
+
+    private enum SettingsFile {
+        /// There is none: nothing was saved yet.
+        case missing
+        /// There is one, or there is no telling, and it cannot be read.
+        case unreadable
+        case data(Data)
+    }
+
+    private func settingsFile() -> SettingsFile {
+        let url = fileURL(for: .settings)
+        var info = stat()
+        // Not followed: a link to nowhere is there, too.
+        guard lstat(url.path, &info) == 0 else { return errno == ENOENT ? .missing : .unreadable }
+        return (try? Data(contentsOf: url)).map(SettingsFile.data) ?? .unreadable
+    }
+
+    private func decodeSettings(_ data: Data) -> YapSettings? {
+        try? decoder.decode(YapSettings.self, from: data)
+    }
+
+    private func saysWhetherLocked(_ data: Data) -> Bool { savedPrivacyLock(data) != nil }
+
+    /// `nil` when the settings do not say, or say it twice. Every Yap has saved it.
+    private func savedPrivacyLock(_ data: Data) -> Bool? {
+        guard YapStrictJSON.hasOneReading(data) else { return nil }
+        return (try? decoder.decode(SavedPrivacyLock.self, from: data))?.privacyLockEnabled
     }
 
     /// `YapSettings` takes a lock that is not in the file for one that is off. This does not.

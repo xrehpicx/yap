@@ -221,9 +221,10 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
-    private var tapFormatListener: AudioObjectPropertyListenerBlock?
-    private var aggRateListener: AudioObjectPropertyListenerBlock?
-    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    /// Made anew for every tap, so that a change to the last one is not taken for one to this.
+    private var tapFormatListeners: CallAudioListeners?
+    private var aggregateRateListeners: CallAudioListeners?
+    private var defaultOutputListeners: CallAudioListeners?
     private let ringBuffer: SPSCFloatRingBuffer
     private let sampleRatePtr: UnsafeMutablePointer<Double>
     private let scratchMono: UnsafeMutablePointer<Float>
@@ -281,8 +282,10 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         self.scratchMono.initialize(repeating: 0, count: scratchCapacity)
     }
 
+    /// Nobody else has the tap any more, so nothing is waited for: the last to let go of it may
+    /// be `lifecycleQueue` itself.
     deinit {
-        stop()
+        stopLocked()
         sampleRatePtr.deinitialize(count: 1)
         sampleRatePtr.deallocate()
         scratchMono.deinitialize(count: scratchCapacity)
@@ -293,18 +296,38 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         try lifecycleQueue.sync {
             guard !isStarted else { return }
             try openTapAndAggregateLocked()
-            installDefaultOutputListenerLocked()
+            defaultOutputListeners = rebuildListeners(
+                AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
+                reason: "default-output-changed")
             isStarted = true
         }
     }
 
     func stop() {
-        lifecycleQueue.sync {
-            isStarted = false
-            rebuildPending = false
-            removeDefaultOutputListenerLocked()
-            cleanupTapAndAggregateLocked()
+        lifecycleQueue.sync { stopLocked() }
+    }
+
+    private func stopLocked() {
+        isStarted = false
+        rebuildPending = false
+        Self.stop(&defaultOutputListeners)
+        cleanupTapAndAggregateLocked()
+    }
+
+    /// Rebuilds the tap whenever `selector` of `object` changes, until it is stopped.
+    private func rebuildListeners(
+        _ object: AudioObjectID, _ selector: AudioObjectPropertySelector, reason: String
+    ) -> CallAudioListeners {
+        let listeners = CallAudioListeners(queue: lifecycleQueue) { [weak self] in
+            self?.scheduleRebuildLocked(reason: reason)
         }
+        listeners.follow([.init(object: object, selector: selector)])
+        return listeners
+    }
+
+    private static func stop(_ listeners: inout CallAudioListeners?) {
+        listeners?.follow([])
+        listeners = nil
     }
 
     private func scheduleRebuildLocked(reason: String) {
@@ -418,21 +441,10 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         OSMemoryBarrier()
 
         // Listen for tap format or aggregate sample rate changes (e.g. Bluetooth HFP 16/24 kHz switch).
-        let fmtListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scheduleRebuildLocked(reason: "tap-format-changed")
-        }
-        var tapFmtAddr = fmtAddr
-        if AudioObjectAddPropertyListenerBlock(createdTap, &tapFmtAddr, lifecycleQueue, fmtListener) == noErr {
-            tapFormatListener = fmtListener
-        }
-
-        let rateListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scheduleRebuildLocked(reason: "aggregate-sample-rate-changed")
-        }
-        var aggRateAddr = srAddr
-        if AudioObjectAddPropertyListenerBlock(aggID, &aggRateAddr, lifecycleQueue, rateListener) == noErr {
-            aggRateListener = rateListener
-        }
+        tapFormatListeners = rebuildListeners(
+            createdTap, kAudioTapPropertyFormat, reason: "tap-format-changed")
+        aggregateRateListeners = rebuildListeners(
+            aggID, kAudioDevicePropertyNominalSampleRate, reason: "aggregate-sample-rate-changed")
 
         let ioQueue = DispatchQueue(label: "yap.meeting.tap.io", qos: .userInteractive)
         var procID: AudioDeviceIOProcID?
@@ -497,42 +509,9 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         }
     }
 
-    private func installDefaultOutputListenerLocked() {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scheduleRebuildLocked(reason: "default-output-changed")
-        }
-        if AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &addr, lifecycleQueue, listener
-        ) == noErr {
-            defaultOutputListener = listener
-        }
-    }
-
-    private func removeDefaultOutputListenerLocked() {
-        guard let listener = defaultOutputListener else { return }
-        defaultOutputListener = nil
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &addr, lifecycleQueue, listener)
-    }
-
     private func cleanupTapAndAggregateLocked() {
         if aggregateDeviceID != kAudioObjectUnknown {
-            if let rateListener = aggRateListener {
-                var srAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyNominalSampleRate,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain)
-                AudioObjectRemovePropertyListenerBlock(aggregateDeviceID, &srAddr, lifecycleQueue, rateListener)
-                aggRateListener = nil
-            }
+            Self.stop(&aggregateRateListeners)
             if let ioProcID {
                 AudioDeviceStop(aggregateDeviceID, ioProcID)
                 AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
@@ -542,14 +521,7 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
             aggregateDeviceID = kAudioObjectUnknown
         }
         if tapID != kAudioObjectUnknown {
-            if let fmtListener = tapFormatListener {
-                var fmtAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioTapPropertyFormat,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain)
-                AudioObjectRemovePropertyListenerBlock(tapID, &fmtAddr, lifecycleQueue, fmtListener)
-                tapFormatListener = nil
-            }
+            Self.stop(&tapFormatListeners)
             AudioHardwareDestroyProcessTap(tapID)
             tapID = kAudioObjectUnknown
         }

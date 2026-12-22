@@ -99,6 +99,23 @@ final class FormatterTests: XCTestCase {
         }
     }
 
+    /// What both formatters are held to, on the Mac and on the iPhone.
+    private struct LikeCase: Decodable { let said, written: String }
+
+    private func likeCases() throws -> [LikeCase] {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return try JSONDecoder().decode([LikeCase].self, from: Data(
+            contentsOf: repository.appendingPathComponent("ios/YapCore/Tests/Fixtures/filler-like.json")))
+    }
+
+    /// `YapMacFormatterTests` runs the same cases through the iPhone's port.
+    func testLikeIsTreatedAsOnTheIPhone() throws {
+        let cases = try likeCases()
+        XCTAssertGreaterThan(cases.count, 50)
+        for item in cases { assertFormats(item.said, item.written) }
+    }
+
     func testDropsCutOffWords() {
         assertFormats("I think th if you give it the context, it can build the app.",
                       "I think if you give it the context, it can build the app.")

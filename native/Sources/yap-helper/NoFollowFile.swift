@@ -171,7 +171,9 @@ enum NoFollowFile {
     /// Takes `name` away, with anything a crash left half written beside it. The caller holds the
     /// lock for `name`, or a write under way elsewhere could put it straight back.
     static func remove(_ name: String, in folder: Int32) -> Bool {
-        [temporaryName(for: name), name].allSatisfy { unlinkat(folder, $0, 0) == 0 || errno == ENOENT }
+        // Typed, for Swift 6.2: it takes the two for C strings otherwise.
+        let names: [String] = [temporaryName(for: name), name]
+        return names.allSatisfy { unlinkat(folder, $0, 0) == 0 || errno == ENOENT }
     }
 
     private static func temporaryName(for name: String) -> String { ".\(name).tmp" }

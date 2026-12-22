@@ -1007,7 +1007,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     /// Before a dictation is timed and when its text lands; `saveSend` asks once more.
-    /// `settings` cannot tell: it has the lock off when the saved settings are damaged or gone.
+    /// `settings` cannot tell: it has the lock off when there are no saved settings, and goes by
+    /// the file alone where the other copy says something else.
     private func checkPrivacyLockForSend() {
         sendTracker.isPrivacyLocked = !store.isPrivacyLockConfirmedOff()
     }
@@ -1364,26 +1365,6 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return nil }
             return YapSafeDocumentIdentifier.readString(from: self.textDocumentProxy)
         }
-        viewModel.currentFieldExtent = { [weak self] in
-            guard let proxy = self?.textDocumentProxy else { return nil }
-            // One read for nearly every key: the rest matter only when nothing is before the cursor.
-            if let before = proxy.documentContextBeforeInput, !before.isEmpty {
-                return .init(before: before.count, after: 0, isAllSelected: false)
-            }
-            let after = proxy.documentContextAfterInput?.count ?? 0
-            let selected = proxy.selectedText?.count ?? 0
-            // Some apps show only the line the cursor is on. There is still text then.
-            let unseen = after == 0 && selected == 0 && proxy.hasText ? 1 : 0
-            return .init(before: selected + unseen, after: after, isAllSelected: selected > 0 && after == 0)
-        }
-        viewModel.isSensitiveField = { [weak self] in
-            guard let self else { return true }
-            let field = self.currentField()
-            return YapDictationSendSessionTracker.isSensitive(
-                field.hasTraits ? field.traits : nil,
-                contentType: self.textDocumentProxy.textContentType.flatMap { $0 }?.rawValue
-            )
-        }
         viewModel.openHostApp = { [weak self] url, completion in
             guard let self else {
                 completion(false)
@@ -1548,6 +1529,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
         updateHeight(animated: false)
+        connectSendTiming()
         viewModel.keyboardWillAppear()
         // The first moment the text field can be asked about: the bridge goes live, and
         // the typing session starts on the field as it really is.
@@ -1621,6 +1603,34 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     // MARK: - Field And Lexicons
+
+    /// What the timing of a send asks of the field. Not connected before the keyboard is about
+    /// to appear: until then the view model has no field to ask, and takes it for a private one.
+    private func connectSendTiming() {
+        viewModel.currentFieldExtent = { [weak self] in self?.fieldExtent() }
+        viewModel.isSensitiveField = { [weak self] in self?.isInSensitiveField() ?? true }
+    }
+
+    private func fieldExtent() -> KeyboardExtensionViewModel.FieldExtent {
+        let proxy = textDocumentProxy
+        // One read for nearly every key: the rest matter only when nothing is before the cursor.
+        if let before = proxy.documentContextBeforeInput, !before.isEmpty {
+            return .init(before: before.count, after: 0, isAllSelected: false)
+        }
+        let after = proxy.documentContextAfterInput?.count ?? 0
+        let selected = proxy.selectedText?.count ?? 0
+        // Some apps show only the line the cursor is on. There is still text then.
+        let unseen = after == 0 && selected == 0 && proxy.hasText ? 1 : 0
+        return .init(before: selected + unseen, after: after, isAllSelected: selected > 0 && after == 0)
+    }
+
+    private func isInSensitiveField() -> Bool {
+        let field = currentField()
+        return YapDictationSendSessionTracker.isSensitive(
+            field.hasTraits ? field.traits : nil,
+            contentType: textDocumentProxy.textContentType.flatMap { $0 }?.rawValue
+        )
+    }
 
     /// What the focused field asks of the keyboard, read fresh from the proxy.
     private func currentField() -> YapKeyboardFieldContext {

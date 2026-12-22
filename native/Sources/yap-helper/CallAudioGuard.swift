@@ -238,7 +238,11 @@ final class CallAudioMonitor: @unchecked Sendable {
     }
 }
 
-/// Tells when one of the properties it follows changes, on a thread of CoreAudio's.
+/// Tells when one of the properties it follows changes: on `queue`, or, without one, on a
+/// thread of CoreAudio's.
+///
+/// Once it follows nothing it tells nothing, not even of a change it had already heard of. So
+/// whoever stops it on `queue` is not called afterwards.
 ///
 /// It listens with a C function, not a block. Swift makes a new block out of a closure each
 /// time it hands one over, so CoreAudio never finds the one it is asked to take off, says
@@ -252,6 +256,8 @@ final class CallAudioListeners: @unchecked Sendable {
 
     private struct Entry {
         weak var listeners: CallAudioListeners?
+        /// It follows something. Off before anything is taken off, on before anything is put on.
+        var isFollowing = false
     }
 
     /// CoreAudio is given a number to call back with, not a pointer: a call that is already
@@ -261,16 +267,28 @@ final class CallAudioListeners: @unchecked Sendable {
     nonisolated(unsafe) private static var lastNumber = 0
 
     private static let listener: AudioObjectPropertyListenerProc = { _, _, _, context in
-        let number = Int(bitPattern: context)
-        CallAudioListeners.lock.withLock { CallAudioListeners.entries[number]?.listeners }?.onChange()
+        CallAudioListeners.tell(Int(bitPattern: context))
         return noErr
     }
 
+    private static func tell(_ number: Int) {
+        guard let listeners = following(number) else { return }
+        guard let queue = listeners.queue else { return listeners.onChange() }
+        // By number again: what is waiting on the queue keeps nobody alive.
+        queue.async { following(number)?.onChange() }
+    }
+
+    private static func following(_ number: Int) -> CallAudioListeners? {
+        lock.withLock { entries[number].flatMap { $0.isFollowing ? $0.listeners : nil } }
+    }
+
     private let number: Int
+    private let queue: DispatchQueue?
     private let onChange: @Sendable () -> Void
     private var followed: Set<Property> = []
 
-    init(onChange: @escaping @Sendable () -> Void) {
+    init(queue: DispatchQueue? = nil, onChange: @escaping @Sendable () -> Void) {
+        self.queue = queue
         self.onChange = onChange
         number = Self.lock.withLock {
             Self.lastNumber += 1
@@ -284,8 +302,9 @@ final class CallAudioListeners: @unchecked Sendable {
         _ = Self.lock.withLock { Self.entries.removeValue(forKey: number) }
     }
 
-    /// Follows these and nothing else. Called from one queue only.
+    /// Follows these and nothing else. Called from one queue only: `queue`, if there is one.
     func follow(_ wanted: Set<Property>) {
+        Self.lock.withLock { Self.entries[number]?.isFollowing = !wanted.isEmpty }
         let context = UnsafeMutableRawPointer(bitPattern: number)
         for property in followed.subtracting(wanted) {
             // A process that has quit took its listener with it; the error says only that.

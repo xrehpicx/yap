@@ -8,8 +8,8 @@
 # simulator, which is where YapCore comes from. The simulator must be booted. Without a
 # udid, the booted one is used.
 #
-# `YapMeetingAudio.swift` is compiled here, next to the tests, into one test bundle: it is
-# in the app's target and in no test target. The tests keep their files in a home folder of
+# `YapMeetingAudio.swift` and the coordinator that has the proximity sensor are compiled here,
+# next to the tests, into one test bundle: they are in the app's target and in no test target. The tests keep their files in a home folder of
 # this run, which goes when it ends, and stop before writing anything if they are not in it.
 set -euo pipefail
 
@@ -57,6 +57,7 @@ xcrun --sdk iphonesimulator swiftc \
   -emit-library -o "$bundle/YapMeetingAudioTests" \
   "$ios/YapMeetingAudioTests/YapMeetingAudioDeviceTests.swift" \
   "$ios/Yap/Services/YapMeetingAudio.swift" \
+  "$ios/Yap/Services/YapScreenAwakeCoordinator.swift" \
   "$products/YapCore.o"
 codesign --force --sign - "$bundle" 2>/dev/null
 

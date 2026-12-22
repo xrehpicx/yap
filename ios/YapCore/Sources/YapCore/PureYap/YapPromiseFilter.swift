@@ -436,26 +436,29 @@ public enum YapPromiseFilter {
         let month = "(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)"
         let clock = #"\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\b\.?|o['’]clock)"#
         let count = "(?:an?|\\d+|one|two|three|four|five|six|ten|a\\s+couple\\s+of|a\\s+few)"
-        return regex(
-            #"\b(?:(?:by|before|on|until|at|this|next|after|around|over)\s+)*(?:"#
-                + [
-                    #"tonight|today|tomorrow(?:\s+(?:morning|afternoon|evening|night))?"#,
-                    day + #"(?:\s+(?:morning|afternoon|evening|night))?"#,
-                    month + #"\s+\d{1,2}(?:st|nd|rd|th)?"#,
-                    #"\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?"# + month,
-                    #"the\s+\d{1,2}(?:st|nd|rd|th)"#,
-                    #"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?"#,
-                    clock,
-                    #"noon|midnight|eod|eow|cob"#,
-                    #"(?:the\s+)?end\s+of\s+(?:the\s+)?(?:day|week|month|quarter|year)"#,
-                ].joined(separator: "|")
-                + #")(?![\p{L}\p{N}])"#
-                + #"|\b(?:by|before|this|next)\s+(?:morning|afternoon|evening|week|weekend|month|quarter|year)\b"#
-                + #"|\b(?:after|before|at|over)\s+(?:lunch|dinner|breakfast|work|school|standup|the\s+(?:meeting|call|standup|demo))\b"#
-                + #"|\b(?:by|at|before|around)\s+\d{1,2}(?::\d{2})?(?=\s*(?:$|[,.;!])|\s+(?:today|tomorrow|tonight|on|sharp|to|with|for|and)\b)"#
-                + #"|\b(?:in|within)\s+(?:the\s+next\s+)?(?:\d+|two|five|ten|fifteen|twenty|thirty)\s+min(?:ute)?s?\b"#
-                + #"|\b(?:in|within)\s+(?:the\s+next\s+)?"# + count + #"\s+(?:hour|day|week|month)s?\b"#
-        )
+        // In typed lists: Swift 6.2 gives up on it as one expression.
+        let dates: [String] = [
+            #"tonight|today|tomorrow(?:\s+(?:morning|afternoon|evening|night))?"#,
+            day + #"(?:\s+(?:morning|afternoon|evening|night))?"#,
+            month + #"\s+\d{1,2}(?:st|nd|rd|th)?"#,
+            #"\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?"# + month,
+            #"the\s+\d{1,2}(?:st|nd|rd|th)"#,
+            #"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?"#,
+            clock,
+            #"noon|midnight|eod|eow|cob"#,
+            #"(?:the\s+)?end\s+of\s+(?:the\s+)?(?:day|week|month|quarter|year)"#,
+        ]
+        let pattern: [String] = [
+            #"\b(?:(?:by|before|on|until|at|this|next|after|around|over)\s+)*(?:"#,
+            dates.joined(separator: "|"),
+            #")(?![\p{L}\p{N}])"#,
+            #"|\b(?:by|before|this|next)\s+(?:morning|afternoon|evening|week|weekend|month|quarter|year)\b"#,
+            #"|\b(?:after|before|at|over)\s+(?:lunch|dinner|breakfast|work|school|standup|the\s+(?:meeting|call|standup|demo))\b"#,
+            #"|\b(?:by|at|before|around)\s+\d{1,2}(?::\d{2})?(?=\s*(?:$|[,.;!])|\s+(?:today|tomorrow|tonight|on|sharp|to|with|for|and)\b)"#,
+            #"|\b(?:in|within)\s+(?:the\s+next\s+)?(?:\d+|two|five|ten|fifteen|twenty|thirty)\s+min(?:ute)?s?\b"#,
+            #"|\b(?:in|within)\s+(?:the\s+next\s+)?"# + count + #"\s+(?:hour|day|week|month)s?\b"#,
+        ]
+        return regex(pattern.joined())
     }()
 
     static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {

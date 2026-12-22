@@ -1,8 +1,8 @@
 import Foundation
 
 /// What the drawers read of a `YapSharedStore`'s own files. The store puts its defaults, or
-/// an older copy in `UserDefaults`, in the place of a file it cannot read. That is right for
-/// settings and wrong here: Privacy Lock would be off for as long as they cannot be read.
+/// an older copy in `UserDefaults`, in the place of a file it cannot read, with Privacy Lock on.
+/// That is right for settings and wrong here: an old copy of what was said is not what was said.
 ///
 /// So these are read from the files alone, and a file that cannot be read, is too large or
 /// makes no sense is an error. Nothing is written.
@@ -21,7 +21,8 @@ struct YapDrawerSharedFiles {
     func unlockedSettings() -> YapSettings? {
         do {
             if let settings = try value(YapSettings.self, in: Self.settingsName) {
-                return settings.privacyLockEnabled ? nil : settings
+                // The store has the last word: it is stricter about what counts as unlocked.
+                return settings.privacyLockEnabled || store.loadPrivacyLockEnabled() ? nil : settings
             }
         } catch {
             return nil

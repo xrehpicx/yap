@@ -114,7 +114,8 @@ final class HardwareDeckPreviewTests: XCTestCase {
         fill(CGRect(x: 24, y: 24, width: 104, height: 14), 0x1C1C1C, radius: 2)
         fill(CGRect(x: 24, y: 46, width: 60, height: 8), 0xFF5A1F, radius: 2)
         for i in 0..<4 { fill(CGRect(x: 24, y: 70 + CGFloat(i) * 14, width: i == 3 ? 84 : 150, height: 6), 0xB9BAB8, radius: 2) }
-        for (i, h) in [26.0, 42, 34, 58, 50, 70].enumerated() {
+        let bars: [CGFloat] = [26, 42, 34, 58, 50, 70]
+        for (i, h) in bars.enumerated() {
             fill(CGRect(x: 28 + CGFloat(i) * 25, y: 208 - h, width: 16, height: h), i == 5 ? 0xFF5A1F : 0xC9CAC8, radius: 2)
         }
     }
@@ -224,11 +225,15 @@ final class HardwareDeckPreviewTests: XCTestCase {
 
     /// Speech-like levels: bursts with quiet between them, the same every run.
     private static func levels(_ count: Int, seed: Double) -> [Float] {
-        (0..<count).map { i in
-            let phrase = 0.5 + 0.5 * sin(Double(i) * 0.21 + seed)
-            let syllable = 0.5 + 0.5 * sin(Double(i) * 0.83 + seed * 1.7)
-            let grain = abs(sin(Double(i) * 12.9898 + seed * 78.233) * 43758.5453).truncatingRemainder(dividingBy: 1)
-            return Float(max(0.06, min(1, phrase * (0.35 + 0.65 * syllable) * (0.55 + 0.45 * grain) * 1.25)))
+        // Typed, and a step at a time: Swift 6.2 gives up on it otherwise.
+        (0..<count).map { (i: Int) -> Float in
+            let x = Double(i)
+            let phrase: Double = 0.5 + 0.5 * sin(x * 0.21 + seed)
+            let syllable: Double = 0.5 + 0.5 * sin(x * 0.83 + seed * 1.7)
+            let noise: Double = sin(x * 12.9898 + seed * 78.233) * 43758.5453
+            let grain: Double = abs(noise).truncatingRemainder(dividingBy: 1)
+            let level: Double = phrase * (0.35 + 0.65 * syllable) * (0.55 + 0.45 * grain) * 1.25
+            return Float(max(0.06, min(1, level)))
         }
     }
 

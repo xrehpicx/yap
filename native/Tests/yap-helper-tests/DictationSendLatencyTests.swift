@@ -822,11 +822,13 @@ final class DictationSendLatencyTests: XCTestCase {
         let before = try manager.subpathsOfDirectory(atPath: container.path).sorted()
 
         let name = container.lastPathComponent
-        for path in [
+        // Typed: Swift 6.2 gives up on it otherwise.
+        let paths: [String] = [
             inside.path + "/../real", inside.path + "/../new", inside.path + "/missing/../../new",
             inside.path + "/..", container.path + "/../\(name)/real",
             "/tmp/../tmp/\(name)", "/var/../var/tmp/\(name)"
-        ] {
+        ]
+        for path in paths {
             let store = there(path)
             XCTAssertTrue(store.directoryURL.path.contains("/.."), "Still there to be refused: \(path)")
             XCTAssertThrowsError(try store.append(try sample(), now: now), path) {

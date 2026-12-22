@@ -31,6 +31,8 @@ final class Recorder {
     private var prepared: AVAudioEngine?
     private let retirementDrain = AudioEngineRetirementDrain()
     private var configObserver: NSObjectProtocol?
+    /// Another default input device. Gone with the recorder.
+    private var inputListeners: CallAudioListeners?
     private let lock = NSLock()
     /// Exact `mach_absolute_time()` boundary when recording ends so straddling hardware packets
     /// preserve the last phoneme without leaking post-stop audio.
@@ -144,11 +146,7 @@ final class Recorder {
         guard attachToAudioSystem else { return }
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
         // A prepared engine is bound to the input device it was built for.
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) {
-            [weak self] _, _ in
+        let listeners = CallAudioListeners(queue: .main) { [weak self] in
             guard let self else { return }
             self.discardPrepared()
             if self.isRecording {
@@ -157,6 +155,14 @@ final class Recorder {
                 self.prepare()
             }
         }
+        inputListeners = listeners
+        listeners.follow([
+            .init(object: AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultInputDevice)
+        ])
+    }
+
+    deinit {
+        inputListeners?.follow([])
     }
 
     /// Recent input loudness, 0...1. Safe to read from any thread.

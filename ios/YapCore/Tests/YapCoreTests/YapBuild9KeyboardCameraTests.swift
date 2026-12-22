@@ -257,6 +257,18 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let attach = try XCTUnwrap(willAppear.range(of: "documentBridge?.attach()"))
         let begin = try XCTUnwrap(willAppear.range(of: "typing?.begin(field: currentField())"))
         XCTAssertLessThan(attach.lowerBound, begin.lowerBound)
+
+        // Timing a send asks the field how much is in it and what it is for. It is connected
+        // here, before the view model can start timing one, and nowhere earlier.
+        let connect = try XCTUnwrap(willAppear.range(of: "connectSendTiming()"))
+        let appear = try XCTUnwrap(willAppear.range(of: "viewModel.keyboardWillAppear()"))
+        XCTAssertLessThan(connect.lowerBound, appear.lowerBound)
+        XCTAssertEqual(keyboard.components(separatedBy: "connectSendTiming()").count - 1, 2)
+        let timing = block(in: keyboard, from: "private func connectSendTiming() {")
+        for closure in ["currentFieldExtent", "isSensitiveField"] {
+            XCTAssertTrue(timing.contains("viewModel.\(closure) = { [weak self] in"), closure)
+            XCTAssertFalse(didLoad.contains(closure), closure)
+        }
         XCTAssertTrue(willAppear.contains("viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey"))
 
         // The session takes the flag and skips its one read of the field.
