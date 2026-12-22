@@ -17,8 +17,9 @@ import Foundation
 /// `syncWithDisk()` and `resetAll()` use it, so call them away from a key press.
 ///
 /// **Processes.** The keyboard is the one that learns and saves. The app opens the same file
-/// to show Vibes and to reset it. A reset in one process holds in the other: it is noticed
-/// before the next save, or at once with `syncWithDisk()`.
+/// to show Vibes and to reset it. A reset in one process holds in the other: it moves on a
+/// stamp beside the file, which is looked at in every `save()` and `syncWithDisk()`. While
+/// that stamp cannot be read, the file is neither read, written nor deleted.
 public final class YapTextingStyleProfile: @unchecked Sendable {
     /// The file is never larger. Under 50 KB however it is counted.
     public static let maximumFileBytes = 48 * 1_024
@@ -34,8 +35,12 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
     private let diskLock = NSLock()
     /// Whether the file is known to be this profile's: read from it, or written by it.
     private var isOnDisk = false
-    /// A reset could not delete the file. Until it is gone it is neither read nor replaced.
-    private var owesRemoval = false
+    private let resetStamp: YapStyleResetStamp?
+    /// The reset that what is in memory was learned after. `nil` until the stamp was read.
+    private var seenReset: UInt64?
+    /// A reset asked for here that could not be stamped. Until it is, the file is neither
+    /// read nor replaced.
+    private var owesReset = false
 
     private let lock = NSLock()
     private var state = YapTextingStyleState()
@@ -47,6 +52,7 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
     /// Reads the file, if there is one.
     public init(fileURL: URL?, gate: YapStyleLearningGate = .closed, now: Date = Date()) {
         self.fileURL = fileURL
+        resetStamp = fileURL.map(YapStyleResetStamp.init)
         currentGate = gate
         syncWithDisk(now: now)
     }
@@ -314,17 +320,21 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
     // MARK: - Disk
 
     /// Writes what was learned since the last save. Returns whether the file has everything:
-    /// not when it cannot be written, as without Full Access. The profile goes on in memory
-    /// then, and the next save tries again.
+    /// not when it cannot be written, as without Full Access, or when it cannot be told
+    /// whether there was a reset. The profile goes on in memory then, and the next save tries
+    /// again. What was learned before a reset is dropped, not written.
     @discardableResult
     public func save(now: Date = Date()) -> Bool {
         diskLock.withLock {
             guard let fileURL else { return false }
-            guard hasUnsavedChanges else { return true }
+            guard followResets() else { return false }
+            // With nothing to write, a file from before a reset still has to go.
+            guard hasUnsavedChanges || !isOnDisk else { return true }
             guard adoptDiskIfNotOurs(now: now) else { return false }
-            let (state, revision) = lock.withLock { (self.state, self.revision) }
+            var (state, revision) = lock.withLock { (self.state, self.revision) }
             // What was on disk took the place of what was here, or there is nothing left.
             guard revision != lock.withLock({ savedRevision }) else { return true }
+            state.resetGeneration = seenReset ?? 0
             guard let data = Self.encoded(state, now: YapStyleWeight.seconds(now)) else { return false }
             do {
                 try FileManager.default.createDirectory(
@@ -342,6 +352,11 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
             values.isExcludedFromBackup = true
             var file = fileURL
             try? file.setResourceValues(values)
+            // Another process may have reset it since the stamp was looked at. The file that
+            // was just written is from before that, and goes again.
+            guard resetStamp?.generation() == seenReset else {
+                return followResets() && adoptDiskIfNotOurs(now: now)
+            }
             lock.withLock { savedRevision = revision }
             return true
         }
@@ -349,13 +364,21 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
 
     /// Takes notice of what another process has saved, or reset. The keyboard calls it as it
     /// comes on screen, and the app before it shows Vibes. What was learned here and not
-    /// saved stays, unless the file is no longer the one it was learned on top of.
-    public func syncWithDisk(now: Date = Date()) {
-        diskLock.withLock { _ = adoptDiskIfNotOurs(now: now) }
+    /// saved stays, unless there was a reset or the file is no longer the one it was learned
+    /// on top of. Returns `false` when the disk could not be read, and nothing was taken.
+    @discardableResult
+    public func syncWithDisk(now: Date = Date()) -> Bool {
+        diskLock.withLock { followResets() && adoptDiskIfNotOurs(now: now) }
     }
 
     /// Forgets everything, in memory and on disk, whatever the gate says. Returns whether
-    /// the file is gone.
+    /// that holds everywhere: the reset is stamped, for other processes to see, and the file
+    /// is gone.
+    ///
+    /// On `false` it is forgotten here only, so tell the user that it did not work. If it was
+    /// the stamp that could not be read or written, the file is left as it was, as deleting
+    /// it alone would let another process put it back. The next `save()` or `syncWithDisk()`
+    /// tries again.
     @discardableResult
     public func resetAll() -> Bool {
         // A save under way is waited for, so it cannot put back what is being forgotten.
@@ -363,8 +386,8 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
             forgetInMemory()
             guard let fileURL else { return true }
             isOnDisk = false
-            owesRemoval = !Self.remove(fileURL)
-            return !owesRemoval
+            owesReset = true
+            return followResets() && Self.remove(fileURL)
         }
     }
 
@@ -380,17 +403,35 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
         }
     }
 
+    /// Drops what was learned before a reset made elsewhere, and stamps one that is owed
+    /// here. With `diskLock` held, and before anything is done with the file. Returns `false`
+    /// when it cannot be told what was reset: the file must be left alone.
+    private func followResets() -> Bool {
+        guard let resetStamp else { return true }
+        guard let generation = resetStamp.generation() else { return false }
+        if generation != seenReset {
+            // Also when it could not be read until now: what was learned meanwhile may be
+            // from before the reset.
+            forgetInMemory()
+            isOnDisk = false
+            seenReset = generation
+        }
+        if owesReset {
+            guard let next = resetStamp.advance(from: generation) else { return false }
+            seenReset = next
+            owesReset = false
+        }
+        return true
+    }
+
     /// Makes sure that the file, if there is one, is what this profile was learned on top of,
-    /// and takes it over if it is not. With `diskLock` held. Returns `false` when there is a
-    /// file that cannot be read now: it must not be written over.
+    /// and takes it over if it is not. With `diskLock` held, after `followResets`. Returns
+    /// `false` when there is a file that cannot be read now, or one from before a reset that
+    /// cannot be deleted: nothing may be written then.
     private func adoptDiskIfNotOurs(now: Date) -> Bool {
         guard let fileURL else { return true }
-        if owesRemoval {
-            guard Self.remove(fileURL) else { return false }
-            owesRemoval = false
-        }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            // It was there and is gone: reset elsewhere.
+            // It was there and is gone: deleted by something else.
             if isOnDisk { forgetInMemory() }
             isOnDisk = false
             return true
@@ -401,6 +442,12 @@ public final class YapTextingStyleProfile: @unchecked Sendable {
         else {
             // Not a profile. The next save replaces it.
             return true
+        }
+        guard stored.resetGeneration == seenReset else {
+            // Saved after a reset that came just now: the next call takes both.
+            guard resetStamp?.generation() == seenReset else { return false }
+            isOnDisk = false
+            return Self.remove(fileURL)
         }
         let clean = stored.sanitized(now: YapStyleWeight.seconds(now))
         lock.withLock {

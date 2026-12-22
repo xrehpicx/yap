@@ -561,6 +561,153 @@ final class YapTextingStyleProfileTests: XCTestCase {
         XCTAssertEqual(read.preferredForm(for: "have", now: start), "hv")
     }
 
+    private func stampURL(_ url: URL) -> URL { YapStyleResetStamp(profileURL: url).url }
+
+    /// There was no file for the keyboard to miss: only the stamp tells it of the reset.
+    func testAResetBeforeTheFirstSaveIsNotUndoneByTheKeyboard() throws {
+        for syncsFirst in [true, false] {
+            let url = try makeFileURL()
+            let keyboard = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+            keyboard.recordVoiceVocabulary("Priyanka", now: start)
+            type("cuz", times: 3, into: keyboard)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+            let app = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+            XCTAssertTrue(app.resetAll())
+            if syncsFirst {
+                XCTAssertTrue(keyboard.syncWithDisk(now: start))
+                XCTAssertEqual(keyboard.voiceVocabulary(now: start), [])
+            }
+            XCTAssertTrue(keyboard.save(now: start))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertEqual(keyboard.voiceVocabulary(now: start), [])
+            XCTAssertNil(keyboard.preferredForm(for: "because", now: start))
+            XCTAssertFalse(keyboard.hasUnsavedChanges)
+
+            // What comes after the reset is learned and saved as ever, by both.
+            type("hv", times: 3, into: keyboard)
+            XCTAssertTrue(keyboard.save(now: start))
+            XCTAssertTrue(app.syncWithDisk(now: start))
+            XCTAssertEqual(app.preferredForm(for: "have", now: start), "hv")
+            XCTAssertNil(app.preferredForm(for: "because", now: start))
+        }
+    }
+
+    func testEveryResetIsSeen() throws {
+        let url = try makeFileURL()
+        let keyboard = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        let app = YapTextingStyleProfile(fileURL: url, now: start)
+        for generation in 1...3 {
+            type("cuz", times: 3, into: keyboard)
+            XCTAssertTrue(app.resetAll())
+            XCTAssertEqual(try String(contentsOf: stampURL(url), encoding: .utf8), "\(generation)")
+            XCTAssertTrue(keyboard.save(now: start))
+            XCTAssertNil(keyboard.preferredForm(for: "because", now: start))
+        }
+        // With nothing new to save as well.
+        type("cuz", times: 3, into: keyboard)
+        XCTAssertTrue(keyboard.save(now: start))
+        XCTAssertTrue(app.resetAll())
+        XCTAssertTrue(keyboard.save(now: start))
+        XCTAssertNil(keyboard.preferredForm(for: "because", now: start))
+    }
+
+    /// A save in another process that ended just after the reset.
+    func testAFileFromBeforeTheResetIsNeverRead() throws {
+        let url = try makeFileURL()
+        let keyboard = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        fill(keyboard)
+        XCTAssertTrue(keyboard.save(now: start))
+        let old = try Data(contentsOf: url)
+        XCTAssertTrue(YapTextingStyleProfile(fileURL: url, now: start).resetAll())
+
+        try old.write(to: url)
+        let read = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        XCTAssertNil(read.preferredForm(for: "because", now: start))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        try old.write(to: url)
+        XCTAssertTrue(keyboard.save(now: start))
+        XCTAssertNil(keyboard.preferredForm(for: "because", now: start))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testAMalformedStampStopsEverythingAndIsNotZero() throws {
+        let malformed = ["", "0", "-1", "+1", "01", "1 ", "1\n", "one", "1.5", "99999999999999999999999"]
+        for stamp in malformed.map({ Data($0.utf8) }) + [Data([0xFF, 0xFE])] {
+            let url = try makeFileURL()
+            let keyboard = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+            type("cuz", times: 3, into: keyboard)
+            XCTAssertTrue(keyboard.save(now: start))
+            let saved = try Data(contentsOf: url)
+            type("hv", times: 3, into: keyboard)
+            try stamp.write(to: stampURL(url))
+
+            // Neither read, nor written, nor deleted, and the stamp is not started again.
+            XCTAssertFalse(keyboard.syncWithDisk(now: start))
+            XCTAssertFalse(keyboard.save(now: start))
+            XCTAssertTrue(keyboard.hasUnsavedChanges)
+            let app = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+            XCTAssertNil(app.preferredForm(for: "because", now: start))
+            XCTAssertFalse(app.resetAll())
+            XCTAssertFalse(app.save(now: start))
+            XCTAssertEqual(try Data(contentsOf: url), saved)
+            XCTAssertEqual(try Data(contentsOf: stampURL(url)), stamp)
+        }
+    }
+
+    func testAStampThatCannotBeReadStopsEverything() throws {
+        let url = try makeFileURL()
+        let keyboard = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        type("cuz", times: 3, into: keyboard)
+        XCTAssertTrue(keyboard.save(now: start))
+        let saved = try Data(contentsOf: url)
+        // A folder in its place is there, and is not a file.
+        try FileManager.default.createDirectory(at: stampURL(url), withIntermediateDirectories: false)
+        let app = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        type("hv", times: 3, into: app)
+        XCTAssertFalse(app.save(now: start))
+        XCTAssertFalse(app.resetAll())
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+
+        // The reset that was asked for is made up for as soon as it can be.
+        try FileManager.default.removeItem(at: stampURL(url))
+        XCTAssertTrue(app.syncWithDisk(now: start))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        type("cuz", into: keyboard)
+        XCTAssertTrue(keyboard.save(now: start))
+        XCTAssertNil(keyboard.preferredForm(for: "because", now: start))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testAResetThatIsStampedHoldsThoughTheFileCannotBeDeleted() throws {
+        let url = try makeFileURL()
+        let profile = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        fill(profile)
+        XCTAssertTrue(profile.save(now: start))
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: url.path) }
+        XCTAssertFalse(profile.resetAll())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        let read = YapTextingStyleProfile(fileURL: url, gate: .open, now: start)
+        XCTAssertNil(read.preferredForm(for: "because", now: start))
+        XCTAssertFalse(read.syncWithDisk(now: start))
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: url.path)
+        XCTAssertTrue(read.syncWithDisk(now: start))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testTheStampStaysProtectedAndIsNotBackedUp() throws {
+        let url = try makeFileURL()
+        XCTAssertTrue(YapTextingStyleProfile(fileURL: url, now: start).resetAll())
+        let stamp = stampURL(url)
+        XCTAssertEqual(try stamp.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        let type = try FileManager.default.attributesOfItem(atPath: stamp.path)[.protectionKey] as? FileProtectionType
+        try XCTSkipIf(type == nil, "this Mac's disk has no protection classes")
+        XCTAssertEqual(type, .completeUntilFirstUserAuthentication)
+    }
+
     func testAFileThatIsNotAProfileIsReplaced() throws {
         let url = try makeFileURL()
         for junk in [Data("not json".utf8), Data(), Data(repeating: 0x20, count: 200_000)] {
