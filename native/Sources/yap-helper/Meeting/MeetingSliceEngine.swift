@@ -840,6 +840,8 @@ final class CrossSliceSpeakerStitcher {
 
     /// Ingests one finalized slice `doc` starting at `sliceStartSeconds` on the master episode clock.
     /// Returns the `localSpeakerId -> globalSpeakerId` mapping applied to this slice.
+    /// `guardedIds` (you, in a slice heard while nobody was at the Mac) take in a new voice only
+    /// at `AmbientSelfPolicy.unattendedStitchCosine`, and never a fragment without a voiceprint.
     @discardableResult
     func ingestSlice(
         sliceIndex: Int,
@@ -847,7 +849,8 @@ final class CrossSliceSpeakerStitcher {
         sliceEndSeconds: Double,
         overlapPrefixSeconds: Double,
         doc: MeetingTranscriptDocument,
-        auxEmbeddings: [String: [Float]] = [:]
+        auxEmbeddings: [String: [Float]] = [:],
+        guardedIds: Set<String> = []
     ) -> [String: String] {
         var localSpks: [String: (emb: [Float]?, sec: Double, isYou: Bool)] = [:]
         for spk in doc.speakers where !spk.id.hasPrefix(AmbientSliceScrubber.mutedSpeakerIdPrefix) {
@@ -1003,8 +1006,10 @@ final class CrossSliceSpeakerStitcher {
                     localSeconds: localSpks[sid]?.sec ?? 0,
                     margin: runnerUp.map { score - $0 },
                     embedMergeThreshold: embedMergeThreshold)
-                guard score >= required else { continue }
                 let gid = availGlobal[c]
+                guard score >= (guardedIds.contains(gid)
+                    ? max(required, AmbientSelfPolicy.unattendedStitchCosine) : required)
+                else { continue }
                 localToGlobal[sid] = gid
                 usedGlobals.insert(gid)
                 updateCentroid(
@@ -1046,7 +1051,9 @@ final class CrossSliceSpeakerStitcher {
             }
             if let gid = Self.nearestFragmentNeighbor(
                 fragment: fragSegs.map { ($0.start, $0.end) },
-                neighbors: neighbors.filter { $0.gid != "YOU" && canonical[$0.gid]?.isYou != true })
+                neighbors: neighbors.filter {
+                    $0.gid != "YOU" && canonical[$0.gid]?.isYou != true && !guardedIds.contains($0.gid)
+                })
             {
                 localToGlobal[sid] = gid
                 updateCentroid(globalId: gid, embedding: nil, seconds: localSpks[sid]?.sec ?? 0.5, sliceIndex: sliceIndex)
@@ -1986,6 +1993,7 @@ enum AmbientFinalizeWorker {
         options.computeUnits = .cpuAndGPU
         options.archiveToCompactTier = false
         options.enableBoundedSlicing = false
+        options.micIsRoom = true
         // Keep Nemotron 3 / WeSpeaker / Parakeet loaded between slices (freed when we exit).
         MeetingWarmModelCache.shared.isEnabled = true
 

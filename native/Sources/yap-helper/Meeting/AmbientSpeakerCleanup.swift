@@ -69,14 +69,15 @@ enum AmbientSpeakerCleanup {
 
     /// `guesses`: speaker id → current `?` suggestion. `confirmedHolders`: speaker id → confirmed
     /// name. Merges when cosine `>= 0.52` with overlap `< 50 %`, or overlap `< 25 %` when the guess
-    /// itself is at least 72 %.
+    /// itself is at least 72 %. Into you (`selfIds`), two voices that can be compared must agree.
     static func guessedDuplicateMerges(
         guesses: [String: SpeakerMatchSuggestion],
         confirmedHolders: [String: String],
         embeddings: [String: [Float]],
         segments: [MeetingSegment],
         speakingSeconds: [String: Double],
-        excluding: Set<String> = []
+        excluding: Set<String> = [],
+        selfIds: Set<String> = []
     ) -> [Merge] {
         var out: [Merge] = []
         var dropped = excluding
@@ -94,6 +95,7 @@ enum AmbientSpeakerCleanup {
             let sameVoice = (cos ?? -1) >= mergeCosine && ratio < maxOverlapRatioWithVoice
             let confidentLowOverlap = guess.confidencePercent >= guessLowOverlapMinPercent
                 && ratio < maxOverlapRatioWithoutVoice
+                && (cos == nil || !selfIds.contains(keep))
             guard sameVoice || confidentLowOverlap else { continue }
             out.append((dupId, keep))
             dropped.insert(dupId)
@@ -218,7 +220,8 @@ enum AmbientSpeakerCleanup {
         let guessMerges = guessedDuplicateMerges(
             guesses: doc.speakerSuggestions ?? [:], confirmedHolders: confirmedHolders(),
             embeddings: embeddings(), segments: doc.segments,
-            speakingSeconds: speakingSeconds(doc.segments))
+            speakingSeconds: speakingSeconds(doc.segments),
+            selfIds: Set(doc.speakers.filter(\.isYou).map(\.id)))
         apply(guessMerges, to: &doc)
         applied += guessMerges
         return applied
