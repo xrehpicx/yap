@@ -150,7 +150,7 @@ final class YapEditToLearnTests: XCTestCase {
             "p\u{1}i\u{1}n 4829", "pa\u{301}ssword: demo", "p\u{20DD}a\u{903}ssword: demo", "pássword: demo", "ṕaşśwörd: demo",
             "ｐａｓｓｗｏｒｄ： demo", "𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝: demo", "ⓟⓐⓢⓢⓦⓞⓡⓓ: demo", "p\u{430}ssw\u{43E}rd: demo", "to\tken: supabase"
         ] {
-            XCTAssertFalse(YapSensitiveText.scan(secret).isDisjoint(with: .secrets), secret.debugDescription)
+            XCTAssertFalse(YapEditLearnSensitivity.scan(secret).isDisjoint(with: .secrets), secret.debugDescription)
             XCTAssertEqual(compare("ask clod, \(secret)", "ask Claude, \(secret)"), .none(.secret), secret.debugDescription)
         }
         XCTAssertEqual(compare("pa\tssword clod", "pa\tssword Claude"), .none(.secret))
@@ -165,7 +165,7 @@ final class YapEditToLearnTests: XCTestCase {
             "API-Key: demo", "X-API-Key: demo", "api key: demo", "API-Key supabase", "Be\u{1B}arer supabase", "Bear\u{301}er supabase",
             "Autho\trization: supabase", "Proxy-Authorization: demo", "say \"Bearer supabase\" there"
         ] {
-            XCTAssertFalse(YapSensitiveText.scan(secret).isDisjoint(with: .secrets), secret.debugDescription)
+            XCTAssertFalse(YapEditLearnSensitivity.scan(secret).isDisjoint(with: .secrets), secret.debugDescription)
         }
     }
 
@@ -204,11 +204,11 @@ final class YapEditToLearnTests: XCTestCase {
             "the token is missing", "a basic useEffect hook",
             "Email\tto\tKen\nPlan\tPro", "boarding pass\nWord count", "pass the salt",
             "Москва и Ελλάδα", "naïve café résumé", "नमस्ते दुनिया", "👩‍👩‍👧 hi"
-        ] { XCTAssertTrue(YapSensitiveText.scan(text).isDisjoint(with: .secrets), text) }
-        XCTAssertTrue(YapSensitiveText.scan("write raj@yap.app").contains(.emailAddress))
-        XCTAssertTrue(YapSensitiveText.scan("raj at yap dot app").contains(.emailAddress))
-        XCTAssertTrue(YapSensitiveText.scan("+1 (415) 555-1234").contains(.phoneNumber))
-        XCTAssertTrue(YapSensitiveText.scan("see yap.app/x").contains(.link))
+        ] { XCTAssertTrue(YapEditLearnSensitivity.scan(text).isDisjoint(with: .secrets), text) }
+        XCTAssertTrue(YapEditLearnSensitivity.scan("write raj@yap.app").contains(.emailAddress))
+        XCTAssertTrue(YapEditLearnSensitivity.scan("raj at yap dot app").contains(.emailAddress))
+        XCTAssertTrue(YapEditLearnSensitivity.scan("+1 (415) 555-1234").contains(.phoneNumber))
+        XCTAssertTrue(YapEditLearnSensitivity.scan("see yap.app/x").contains(.link))
     }
 
     func testDescriptionsHaveNoWords() throws {
@@ -245,7 +245,7 @@ final class YapEditToLearnTests: XCTestCase {
     }
 
     func testScanningGrowsWithTheLengthOnly() {
-        let limit = YapSensitiveText.maximumBytes
+        let limit = YapEditLearnSensitivity.maximumBytes
         for piece in [
             "a", "1", "1 ", "@", ":", "a@", "://", "password ",
             "x is password ", "password for ", "is ", "-", "sk-", "eyJ", "code 1 ", "\u{200B}",
@@ -253,9 +253,9 @@ final class YapEditToLearnTests: XCTestCase {
             "token ", "❤️", "क्‍", "\u{FDFA}"
         ] {
             func text(_ bytes: Int) -> String { String(repeating: piece, count: bytes / piece.utf8.count) }
-            XCTAssertLessThan(work { _ = YapSensitiveText.scan(text(limit)) }, 1.5, piece.debugDescription)
+            XCTAssertLessThan(work { _ = YapEditLearnSensitivity.scan(text(limit)) }, 1.5, piece.debugDescription)
         }
-        XCTAssertEqual(YapSensitiveText.scan(String(repeating: "a", count: limit + 1)), .tooLong)
+        XCTAssertEqual(YapEditLearnSensitivity.scan(String(repeating: "a", count: limit + 1)), .tooLong)
     }
 
     func testTheDiffFindsTheSmallestChange() throws {

@@ -210,7 +210,7 @@ final class CodeTokenGroundingTests: XCTestCase {
         // Names that all begin and sound alike.
         let alike = (0..<CodeTokenIndex.maximumTokens).map { CodeToken("aA" + String(repeating: "aB", count: $0 % 7) + "\($0)x") }
         let engine = CodeTokenGroundingEngine(index: CodeTokenIndex(alike + workspace), isCommonWord: { _ in true })
-        let limit = YapSensitiveText.maximumBytes
+        let limit = YapEditLearnSensitivity.maximumBytes
         for piece in ["a ", "a", "ab ", "phone sync ", "use ", "\"", "“", "'", " '", "`", "```", "a'", "a.", "\n", "é", "yap shared shared "] {
             let text = String(repeating: piece, count: limit / piece.utf8.count)
             XCTAssertLessThan(work { _ = engine.ground(text, gate: open) }, 3, piece.debugDescription)

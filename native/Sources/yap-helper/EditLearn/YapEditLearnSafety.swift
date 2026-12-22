@@ -33,45 +33,45 @@ public struct YapEditLearnGate: Equatable, Sendable {
 /// It leans to one side: a harmless text that is taken for a secret costs one suggestion, a
 /// secret that is not would be kept. The time grows with the length of the text and nothing
 /// else: there are no regular expressions, and the text is gone over a fixed number of times.
-public struct YapSensitiveText: OptionSet, Sendable {
+public struct YapEditLearnSensitivity: OptionSet, Sendable {
     public let rawValue: Int
     public init(rawValue: Int) { self.rawValue = rawValue }
 
     /// A password, key or token.
-    public static let credential = YapSensitiveText(rawValue: 1 << 0)
-    public static let oneTimeCode = YapSensitiveText(rawValue: 1 << 1)
+    public static let credential = YapEditLearnSensitivity(rawValue: 1 << 0)
+    public static let oneTimeCode = YapEditLearnSensitivity(rawValue: 1 << 1)
     /// Thirteen digits or more, spaced or not: a card, an account.
-    public static let cardNumber = YapSensitiveText(rawValue: 1 << 2)
-    public static let phoneNumber = YapSensitiveText(rawValue: 1 << 3)
-    public static let emailAddress = YapSensitiveText(rawValue: 1 << 4)
-    public static let link = YapSensitiveText(rawValue: 1 << 5)
+    public static let cardNumber = YapEditLearnSensitivity(rawValue: 1 << 2)
+    public static let phoneNumber = YapEditLearnSensitivity(rawValue: 1 << 3)
+    public static let emailAddress = YapEditLearnSensitivity(rawValue: 1 << 4)
+    public static let link = YapEditLearnSensitivity(rawValue: 1 << 5)
     /// Characters nobody can see and no script needs. The text was read without them and with a
     /// space for each.
-    public static let hidden = YapSensitiveText(rawValue: 1 << 6)
+    public static let hidden = YapEditLearnSensitivity(rawValue: 1 << 6)
     /// Not read at all.
-    public static let tooLong = YapSensitiveText(rawValue: 1 << 7)
+    public static let tooLong = YapEditLearnSensitivity(rawValue: 1 << 7)
 
     /// What makes a whole text off limits. An address or a link only matters where it is.
-    public static let secrets: YapSensitiveText = [.credential, .oneTimeCode, .cardNumber, .tooLong]
+    public static let secrets: YapEditLearnSensitivity = [.credential, .oneTimeCode, .cardNumber, .tooLong]
 
     /// What nothing is learned from, put into or offered: also a text that hides something, as
     /// it cannot be told what.
-    public static let blocking: YapSensitiveText = [.secrets, .hidden]
+    public static let blocking: YapEditLearnSensitivity = [.secrets, .hidden]
 
     /// About five thousand words.
     public static let maximumBytes = 32 * 1_024
 
-    public static func scan(_ text: String) -> YapSensitiveText {
+    public static func scan(_ text: String) -> YapEditLearnSensitivity {
         guard !isTooLong(text) else { return .tooLong }
-        let (plain, hasHidden) = YapPlainText.bytes(of: text)
+        let (plain, hasHidden) = YapEditLearnPlainText.bytes(of: text)
         // A tab, a line break or something hidden may split a word ("pass·word") or hold two
         // apart ("OTP·482910").
-        let (whole, isDisguised) = YapSplitLabels.joined(plain)
-        var found = YapSensitiveScanner.scan(whole.map { $0 == YapPlainText.hidden ? 0x20 : $0 })
+        let (whole, isDisguised) = YapEditLearnSplitLabels.joined(plain)
+        var found = YapEditLearnScanner.scan(whole.map { $0 == YapEditLearnPlainText.hidden ? 0x20 : $0 })
         if isDisguised { found.insert(.credential) }
         guard hasHidden else { return found }
-        let without = YapSplitLabels.joined(plain.filter { $0 != YapPlainText.hidden }).bytes
-        return found.union(YapSensitiveScanner.scan(without)).union(.hidden)
+        let without = YapEditLearnSplitLabels.joined(plain.filter { $0 != YapEditLearnPlainText.hidden }).bytes
+        return found.union(YapEditLearnScanner.scan(without)).union(.hidden)
     }
 
     /// Takes the same time for any length: a string that came from the system knows its UTF-16
@@ -83,19 +83,19 @@ public struct YapSensitiveText: OptionSet, Sendable {
 
     /// Whether what follows this lowercased word may be a secret that does not look like one.
     static func isSecretLabel(_ word: String) -> Bool {
-        YapSensitiveScanner.isPasswordLabel(word) || YapSensitiveScanner.secretLabels.contains(word)
+        YapEditLearnScanner.isPasswordLabel(word) || YapEditLearnScanner.secretLabels.contains(word)
     }
 
     /// Whether the word right after this lowercased one may be a key: "bearer …", "api-key …".
     static func isKeyLead(_ word: String) -> Bool {
-        isSecretLabel(word) || YapSensitiveScanner.schemes.contains(word) || YapSensitiveScanner.isKeyLabel(word)
+        isSecretLabel(word) || YapEditLearnScanner.schemes.contains(word) || YapEditLearnScanner.isKeyLabel(word)
     }
 }
 
 /// Text as ASCII, for looking at and not for showing: every kind of space, quote, dash and digit
 /// is its plain one, a letter with an accent or in a fancy style is the plain letter, and any
 /// other character is a stand-in.
-enum YapPlainText {
+enum YapEditLearnPlainText {
     static let hidden: UInt8 = 0
     static let letter: UInt8 = 0x80
     static let other: UInt8 = 0x81
@@ -231,7 +231,7 @@ enum YapPlainText {
 
 /// Puts labels back together that a tab, a line break or something hidden cuts in two, and
 /// leaves every other one where it is: "pa⇥ssword" is a password, "Name⇥Plan" are two words.
-enum YapSplitLabels {
+enum YapEditLearnSplitLabels {
     private static let labels: [UInt8: [[UInt8]]] = Dictionary(grouping: [
         "password", "passwd", "passcode", "passphrase", "authorization", "credentials", "verification",
         "bearer", "basic", "secret", "apikey", "api-key", "api_key", "token", "code", "codes",
@@ -245,8 +245,8 @@ enum YapSplitLabels {
     private static let longest = 8
 
     static func joined(_ bytes: [UInt8]) -> (bytes: [UInt8], isDisguised: Bool) {
-        func isSplit(_ byte: UInt8) -> Bool { byte == YapPlainText.tab || byte == YapPlainText.newline || byte == YapPlainText.hidden }
-        func isLetter(_ byte: UInt8) -> Bool { (0x61...0x7A).contains(byte | 0x20) || byte == YapPlainText.letter }
+        func isSplit(_ byte: UInt8) -> Bool { byte == YapEditLearnPlainText.tab || byte == YapEditLearnPlainText.newline || byte == YapEditLearnPlainText.hidden }
+        func isLetter(_ byte: UInt8) -> Bool { (0x61...0x7A).contains(byte | 0x20) || byte == YapEditLearnPlainText.letter }
         // Where the characters are that split nothing.
         let places = bytes.indices.filter { !isSplit(bytes[$0]) }
         guard places.count < bytes.count else { return (bytes, false) }
@@ -269,7 +269,7 @@ enum YapSplitLabels {
     }
 }
 
-struct YapSensitiveScanner {
+struct YapEditLearnScanner {
     /// A run of characters between spaces, colons and equals signs, or one of those signs.
     private struct Word {
         var range: Range<Int>
@@ -283,16 +283,16 @@ struct YapSensitiveScanner {
     }
 
     private let bytes: [UInt8]
-    private var found: YapSensitiveText = []
+    private var found: YapEditLearnSensitivity = []
 
     private init(_ bytes: [UInt8]) { self.bytes = bytes }
 
-    static func scan(_ bytes: [UInt8]) -> YapSensitiveText {
-        var scanner = YapSensitiveScanner(bytes)
+    static func scan(_ bytes: [UInt8]) -> YapEditLearnSensitivity {
+        var scanner = YapEditLearnScanner(bytes)
         return scanner.run()
     }
 
-    private mutating func run() -> YapSensitiveText {
+    private mutating func run() -> YapEditLearnSensitivity {
         let words = words()
         lookAtChunks()
         lookAtNames()
@@ -307,10 +307,10 @@ struct YapSensitiveScanner {
     private static func isDigit(_ byte: UInt8) -> Bool { byte >= 0x30 && byte <= 0x39 }
     private static func isUpper(_ byte: UInt8) -> Bool { byte >= 0x41 && byte <= 0x5A }
     private static func isLower(_ byte: UInt8) -> Bool { byte >= 0x61 && byte <= 0x7A }
-    private static func isLetter(_ byte: UInt8) -> Bool { isUpper(byte) || isLower(byte) || byte == YapPlainText.letter }
+    private static func isLetter(_ byte: UInt8) -> Bool { isUpper(byte) || isLower(byte) || byte == YapEditLearnPlainText.letter }
     private static func isWordy(_ byte: UInt8) -> Bool { isDigit(byte) || isLetter(byte) }
     private static func isSpace(_ byte: UInt8) -> Bool {
-        byte == 0x20 || byte == YapPlainText.tab || byte == YapPlainText.newline
+        byte == 0x20 || byte == YapEditLearnPlainText.tab || byte == YapEditLearnPlainText.newline
     }
     private static func isSign(_ byte: UInt8) -> Bool { byte == UInt8(ascii: ":") || byte == UInt8(ascii: "=") }
 
@@ -646,7 +646,7 @@ struct YapSensitiveScanner {
     private mutating func lookAtNumbers(_ words: [Word]) {
         // Written: "4111 1111 1111 1111", "(415) 555-1234".
         var digits = 0, gap = 0
-        func size(_ count: Int) -> YapSensitiveText { count >= 13 ? .cardNumber : count >= 7 ? .phoneNumber : [] }
+        func size(_ count: Int) -> YapEditLearnSensitivity { count >= 13 ? .cardNumber : count >= 7 ? .phoneNumber : [] }
         for byte in bytes {
             if Self.isDigit(byte) {
                 digits += 1

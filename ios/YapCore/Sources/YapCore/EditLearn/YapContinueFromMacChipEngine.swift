@@ -152,9 +152,9 @@ public struct YapContinueFromMacChipEngine: Sendable {
 
         // From here on an older version of the same draft must not be offered either.
         if waiting?.draft.id == draft.id { waiting = nil }
-        guard !YapSensitiveText.isTooLong(draft.text, limit: Self.maximumBytes) else { return .tooLong }
+        guard !YapEditLearnSensitivity.isTooLong(draft.text, limit: Self.maximumBytes) else { return .tooLong }
         guard draft.text.contains(where: { $0.isLetter || $0.isNumber }) else { return .empty }
-        let found = YapSensitiveText.scan(draft.text)
+        let found = YapEditLearnSensitivity.scan(draft.text)
         guard draft.category != .passwordManager, found.isDisjoint(with: .blocking),
               !Self.hasControlCharacters(draft.text), !YapClipSecretScanner.findsSecret(in: draft.text) else {
             return .secret
@@ -179,7 +179,7 @@ public struct YapContinueFromMacChipEngine: Sendable {
         }
     }
 
-    static func snippet(of text: String, found: YapSensitiveText) -> String? {
+    static func snippet(of text: String, found: YapEditLearnSensitivity) -> String? {
         guard found.isDisjoint(with: [.emailAddress, .phoneNumber, .link]) else { return nil }
         // Enough for the snippet in any script, so a long draft is not gone over again.
         let start = String(text.prefix(4 * snippetLength))

@@ -73,7 +73,7 @@ struct CodeTokenIndex: Sendable {
         guard (2...Self.maximumTokenBytes).contains(bytes.count),
               bytes.allSatisfy({ CodeTokenBytes.isWordy($0) || "._-/+#$".utf8.contains($0) }),
               bytes.contains(where: CodeTokenBytes.isLetter),
-              YapSensitiveText.scan(token.text).isDisjoint(with: .blocking) else { return }
+              YapEditLearnSensitivity.scan(token.text).isDisjoint(with: .blocking) else { return }
         let words = Self.split(token.text)
         guard (1...Self.maximumWords).contains(words.count) else { return }
         let key = words.joined()
@@ -158,11 +158,11 @@ struct CodeTokenGroundingEngine {
     /// The transcript with the names put in. Unchanged while anything is locked, when it is too
     /// long, and when there is a password or code or something hidden in it.
     func ground(_ transcript: String, gate: YapEditLearnGate) -> String {
-        guard gate.isOpen, !index.entries.isEmpty, !YapSensitiveText.isTooLong(transcript) else { return transcript }
+        guard gate.isOpen, !index.entries.isEmpty, !YapEditLearnSensitivity.isTooLong(transcript) else { return transcript }
         var pass = Pass(bytes: Array(transcript.utf8), index: index, isCommonWord: isCommonWord)
         guard let changed = pass.run(),
               // Last, because most dictations have no name in them.
-              YapSensitiveText.scan(transcript).isDisjoint(with: .blocking) else { return transcript }
+              YapEditLearnSensitivity.scan(transcript).isDisjoint(with: .blocking) else { return transcript }
         return changed
     }
 }
@@ -382,11 +382,11 @@ private struct Pass {
     /// "Token supabase", "my api key is supabase"
     private func mayBeKey(_ start: Int) -> Bool {
         func word(_ index: Int) -> String {
-            index < 0 ? "" : YapPlainText.folded(String(decoding: bytes[words[index].range], as: UTF8.self))
+            index < 0 ? "" : YapEditLearnPlainText.folded(String(decoding: bytes[words[index].range], as: UTF8.self))
         }
         var index = start - 1
         while index >= 0, start - index < 4, ["is", "was", "equals"].contains(word(index)) { index -= 1 }
-        return YapSensitiveText.isKeyLead(word(index))
+        return YapEditLearnSensitivity.isKeyLead(word(index))
             || word(index) == "key" && ["api", "access", "secret", "private"].contains(word(index - 1))
     }
 
