@@ -16,7 +16,8 @@ public struct YapFocusFilterProfile: Codable, Equatable, Hashable, Sendable {
 
     public enum ComputeOffload: String, Codable, CaseIterable, Sendable {
         case unchanged
-        /// Stream to a paired Mac too, wherever Settings allow a Mac at all.
+        /// Take the Mac first where Settings let work go to one. It allows nothing that
+        /// Settings do not.
         case preferMac
         case onDeviceOnly
     }
@@ -25,7 +26,8 @@ public struct YapFocusFilterProfile: Codable, Equatable, Hashable, Sendable {
     public var computeOffload: ComputeOffload
     /// Turn the keyboard's glow down. `false` leaves it as the user has it.
     public var keyboardDimGlow: Bool
-    /// Title meetings from the calendar. `false` leaves it as the user has it.
+    /// Titles from the calendar are wanted in this Focus. It cannot switch them on: with the
+    /// setting off they stay off, and `false` leaves the setting as the user has it.
     public var autoTitleFromCalendar: Bool
 
     public init(
@@ -143,6 +145,9 @@ public struct YapFocusEffectivePreferences: Equatable, Sendable {
     /// What Ambient Listening hears may go to a paired Mac.
     public var ambientMayLeaveDevice: Bool
     public var compute: YapComputePreference
+    /// The Focus asks for the Mac first, and Settings let audio be streamed to one. Only a
+    /// preference between routes that `compute` already allows.
+    public var prefersMac: Bool
     public var keyboardGlowEnabled: Bool
     public var isKeyboardGlowDimmed: Bool
     public var autoTitleFromCalendar: Bool
@@ -152,30 +157,24 @@ public enum YapFocusFilterPolicy {
     /// `base` with `profile` laid over it. `nil` is no Focus: the user's settings as they are.
     ///
     /// A Focus narrows what the user allowed and never widens it: it does not switch Ambient
-    /// Listening on, and it does not send audio to a Mac when Settings say this device only.
+    /// Listening, streaming to a Mac or calendar titles on, and it does not send audio to a
+    /// Mac when Settings say this device only.
     public static func effective(
         base: YapFocusBasePreferences, profile: YapFocusFilterProfile?
     ) -> YapFocusEffectivePreferences {
         let profile = profile ?? .unchanged
         var compute = base.compute
-        switch profile.computeOffload {
-        case .unchanged:
-            break
-        case .preferMac:
-            // "This iPhone Only" is a promise about where audio goes. It stands.
-            if compute.mode != .thisDeviceOnly { compute.thinClientStreamingEnabled = true }
-        case .onDeviceOnly:
-            compute.mode = .thisDeviceOnly
-        }
+        if profile.computeOffload == .onDeviceOnly { compute.mode = .thisDeviceOnly }
         let isSnoozed = base.ambientListeningEnabled && profile.ambientPolicy == .snooze
         return YapFocusEffectivePreferences(
             ambientListeningEnabled: base.ambientListeningEnabled && !isSnoozed,
             isAmbientSnoozedByFocus: isSnoozed,
             ambientMayLeaveDevice: compute.mode != .thisDeviceOnly && profile.ambientPolicy != .localOnly,
             compute: compute,
+            prefersMac: profile.computeOffload == .preferMac && compute.allowsThinClientStreaming,
             keyboardGlowEnabled: base.keyboardGlowEnabled,
             isKeyboardGlowDimmed: base.keyboardGlowEnabled && profile.keyboardDimGlow,
-            autoTitleFromCalendar: base.autoTitleFromCalendar || profile.autoTitleFromCalendar
+            autoTitleFromCalendar: base.autoTitleFromCalendar
         )
     }
 }

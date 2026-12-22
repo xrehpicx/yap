@@ -89,6 +89,8 @@ public struct YapChoreographyProfile: Equatable, Sendable {
 /// user or iOS turned, and is followed at once both ways.
 public struct YapThermalPowerChoreographer: Equatable, Sendable {
     public static let defaultRecoveryDwell: TimeInterval = 30
+    /// No iPhone takes longer than this to be trusted again.
+    public static let maxRecoveryDwell: TimeInterval = 3600
     /// The battery is low at this level, and no longer low at `batteryRecovered`.
     public static let batteryLow = 0.20
     public static let batteryRecovered = 0.25
@@ -100,8 +102,11 @@ public struct YapThermalPowerChoreographer: Equatable, Sendable {
     public private(set) var profile = YapChoreographyProfile.full
     private var coolerSince: Date?
 
+    /// - Parameter recoveryDwell: 1 second to an hour. What is outside is brought inside, and
+    ///   what is not a number of seconds at all is the default.
     public init(recoveryDwell: TimeInterval = defaultRecoveryDwell) {
-        self.recoveryDwell = max(1, recoveryDwell)
+        self.recoveryDwell = recoveryDwell.isFinite
+            ? min(max(1, recoveryDwell), Self.maxRecoveryDwell) : Self.defaultRecoveryDwell
     }
 
     /// When to call `update` again though nothing was reported: iOS says when the thermal
@@ -111,6 +116,8 @@ public struct YapThermalPowerChoreographer: Equatable, Sendable {
         coolerSince?.addingTimeInterval(recoveryDwell)
     }
 
+    /// At a date that is none (not finite) only what needs no clock is followed: getting
+    /// warmer, the battery and Low Power Mode. The wait for recovery stays as it was.
     @discardableResult
     public mutating func update(_ reading: YapPowerReading, at now: Date) -> YapChoreographyProfile {
         updateThermalLevel(reading.thermalState, at: now)
@@ -130,6 +137,7 @@ public struct YapThermalPowerChoreographer: Equatable, Sendable {
             coolerSince = nil
             return
         }
+        guard now.timeIntervalSince1970.isFinite else { return }
         guard let since = coolerSince, since <= now else {
             // The first cooler reading, or the clock was set back.
             coolerSince = now

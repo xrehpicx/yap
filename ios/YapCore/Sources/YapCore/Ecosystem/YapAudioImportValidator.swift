@@ -71,6 +71,8 @@ public enum YapAudioImportRejection: Error, Equatable, Sendable {
     case tooLarge(limitBytes: Int64)
     case tooShort
     case tooLong(limitSeconds: Double)
+    /// A length that is no length: not a number, without end, or below zero.
+    case invalidDuration
 
     public var message: String {
         switch self {
@@ -80,8 +82,14 @@ public enum YapAudioImportRejection: Error, Equatable, Sendable {
         case .tooLarge(let limit): return "This file is over \(limit / 1_000_000_000) GB."
         case .tooShort: return "This recording is too short."
         case .tooLong(let limit): return "This recording is over \(Int(limit / 3600)) hours."
+        case .invalidDuration: return "Yap can’t tell how long this recording is."
         }
     }
+}
+
+public enum YapAudioImportStorageError: Error, Equatable, Sendable {
+    /// The container is not a folder, or a link stands where a folder or the file should be.
+    case unsafeLocation
 }
 
 /// Where an import is put. The name is made from an id, never from what the file was called.
@@ -96,9 +104,62 @@ public struct YapAudioImportStorageTarget: Equatable, Sendable {
     public var protection: FileProtectionType { Self.protection }
     public var writingOptions: Data.WritingOptions { [.atomic, .completeFileProtectionUntilFirstUserAuthentication] }
 
-    public func url(in container: URL) -> URL {
-        container.appendingPathComponent(Self.directoryName, isDirectory: true)
-            .appendingPathComponent(filename, isDirectory: false)
+    /// The file's place in the app's container.
+    ///
+    /// Throws when the container, `ImportedAudio` or the file itself is a symbolic link, or
+    /// is not what it should be: the recording would be written wherever the link leads,
+    /// outside the protected container. `ImportedAudio` need not exist yet.
+    public func url(in container: URL) throws -> URL {
+        guard !filename.isEmpty, !filename.hasPrefix("."), !filename.contains("/"), !filename.contains("\0") else {
+            throw YapAudioImportStorageError.unsafeLocation
+        }
+        let directory = try Self.directory(in: container)
+        let file = directory.appendingPathComponent(filename, isDirectory: false)
+        guard [.missing, .file].contains(Self.entry(at: file.path)) else { throw YapAudioImportStorageError.unsafeLocation }
+        return file
+    }
+
+    /// Makes `ImportedAudio` when it is not there, protected as its files are, and checks it
+    /// again afterwards. Call this before the first byte is written.
+    @discardableResult
+    public static func prepareDirectory(in container: URL) throws -> URL {
+        let directory = try directory(in: container)
+        if entry(at: directory.path) == .missing {
+            guard mkdir(directory.path, 0o700) == 0 || errno == EEXIST else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: directory.path])
+            }
+        }
+        guard entry(at: directory.path) == .folder else { throw YapAudioImportStorageError.unsafeLocation }
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: directory.path)
+        #endif
+        return directory
+    }
+
+    private static func directory(in container: URL) throws -> URL {
+        var path = container.path
+        // "link/" and "link/." are what the link leads to, not the link.
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        guard container.isFileURL, path.hasPrefix("/"),
+              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              entry(at: path) == .folder else { throw YapAudioImportStorageError.unsafeLocation }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+            .appendingPathComponent(directoryName, isDirectory: true)
+        guard [.missing, .folder].contains(entry(at: directory.path)) else { throw YapAudioImportStorageError.unsafeLocation }
+        return directory
+    }
+
+    private enum Entry { case missing, folder, file, other }
+
+    /// What is at the path itself: a link is a link, not what it leads to.
+    private static func entry(at path: String) -> Entry {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return errno == ENOENT ? .missing : .other }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR: return .folder
+        case S_IFREG: return .file
+        default: return .other
+        }
     }
 }
 
@@ -137,16 +198,15 @@ public enum YapAudioImportValidator {
         let limit = format.isVideo ? maxVideoBytes : maxAudioBytes
         guard candidate.byteCount <= limit else { return .failure(.tooLarge(limitBytes: limit)) }
 
-        // A length AVFoundation could not work out arrives as "not a number".
-        let duration = candidate.durationSeconds.flatMap { $0.isNaN || $0 < 0 ? nil : $0 }
-        if let duration, let rejection = rejection(forDuration: duration) { return .failure(rejection) }
+        // Only a length nobody looked for yet is left for later.
+        if let rejection = candidate.durationSeconds.flatMap(rejection(forDuration:)) { return .failure(rejection) }
 
         return .success(YapAudioImportDescriptor(
             id: id,
             format: format,
             title: title(fromFilename: candidate.filename, isVideo: format.isVideo),
             byteCount: candidate.byteCount,
-            durationSeconds: duration,
+            durationSeconds: candidate.durationSeconds,
             recordedAt: candidate.recordedAt,
             storage: YapAudioImportStorageTarget(filename: "\(id.uuidString.lowercased()).\(format.rawValue)")
         ))
@@ -154,37 +214,58 @@ public enum YapAudioImportValidator {
 
     /// `nil` for a length Yap takes.
     public static func rejection(forDuration seconds: Double) -> YapAudioImportRejection? {
+        guard seconds.isFinite, seconds >= 0 else { return .invalidDuration }
         if seconds > maxDurationSeconds { return .tooLong(limitSeconds: maxDurationSeconds) }
         return seconds >= minDurationSeconds ? nil : .tooShort
     }
 
     // MARK: - Type
 
-    /// What the file is. The type the system gives wins over the name; a general type
-    /// ("audio") leaves it to the name. A name that says something else entirely
-    /// ("notes.pdf") is not taken whatever the type claims.
+    /// What the file is, when its name and its type agree on it. A name without an extension
+    /// leaves it to the type, and a general type ("audio") to the name. Two that contradict
+    /// each other are not taken: one of them is not telling the truth.
     public static func format(
         filename: String, typeIdentifier: String?
     ) -> Result<YapAudioImportFormat, YapAudioImportRejection> {
-        let ext = fileExtension(of: filename)
+        let ext = declaredExtension(of: filename)
         let type = typeIdentifier?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
         if ["m4p", "m4b", "aax", "aa"].contains(ext) || type.contains("protected") {
             return .failure(.protectedMedia)
         }
-        let byName = YapAudioImportFormat(fileExtension: ext)
-        if !ext.isEmpty, byName == nil { return .failure(.unsupportedType) }
-        if let byType = YapAudioImportFormat(typeIdentifier: type) { return .success(byType) }
+        let byName = ext.flatMap(YapAudioImportFormat.init(fileExtension:))
+        if ext != nil, byName == nil { return .failure(.unsupportedType) }
 
-        let isGeneral = type.isEmpty || type.hasPrefix("dyn.") || [
-            "public.audio", "public.movie", "public.video", "public.audiovisual-content", "public.data", "public.item",
-            "public.content", "public.file-url"
-        ].contains(type)
-        guard isGeneral, let byName else { return .failure(.unsupportedType) }
-        return .success(byName)
+        if let byType = YapAudioImportFormat(typeIdentifier: type) {
+            guard let byName, byName != byType else { return .success(byType) }
+            // Opus is kept in an Ogg file, and apps call it either.
+            return byName.needsOggDecoder && byType.needsOggDecoder ? .success(byName) : .failure(.unsupportedType)
+        }
+        guard let byName else { return .failure(.unsupportedType) }
+        switch type {
+        case "public.audio":
+            return byName.isVideo ? .failure(.unsupportedType) : .success(byName)
+        case "public.movie", "public.video":
+            return byName.isVideo ? .success(byName) : .failure(.unsupportedType)
+        case "", "public.audiovisual-content", "public.data", "public.item", "public.content", "public.file-url":
+            return .success(byName)
+        default:
+            return type.hasPrefix("dyn.") ? .success(byName) : .failure(.unsupportedType)
+        }
     }
 
-    /// "" when there is none. The "30" of "Call at 12.30" is not one: an extension has a
-    /// letter in it.
+    /// Whatever stands behind the last dot, known or not; "" for a name that ends in one
+    /// ("notes.pdf.") or is nothing but an extension. `nil` when the name has none: the
+    /// "30" of "Call at 12.30" and the "Chen" of "Dr. Chen" are not extensions.
+    private static func declaredExtension(of filename: String) -> String? {
+        let name = lastComponent(filename)
+        guard let dot = name.lastIndex(of: ".") else { return nil }
+        let ext = name[name.index(after: dot)...]
+        guard dot != name.startIndex, !ext.isEmpty else { return "" }
+        if ext.first == " " || (ext.count <= 2 && ext.allSatisfy(\.isNumber)) { return nil }
+        return ext.lowercased()
+    }
+
+    /// The extension a title goes without, or "".
     private static func fileExtension(of filename: String) -> String {
         let name = lastComponent(filename)
         guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return "" }

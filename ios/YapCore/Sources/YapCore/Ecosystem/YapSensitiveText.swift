@@ -54,6 +54,21 @@ enum YapEcosystemText {
         return String(visible).split(separator: " ").joined(separator: " ")
     }
 
+    /// The lines of a text, blank ones included, reading no more than `maxBytes` and
+    /// `maxLines` of it. A line the limit cuts through is left out whole: half a card number
+    /// is not recognized as one.
+    static func lines(of text: String, maxBytes: Int, maxLines: Int) -> [String] {
+        let head = text.utf8.prefix(maxBytes + 1)
+        let isCut = head.count > maxBytes
+        // Windows and old Mac line ends too: "\r\n" is one, not one and a blank line.
+        var lines = String(decoding: head.prefix(maxBytes), as: UTF8.self)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: .newlines)
+        if isCut { lines.removeLast() }
+        return Array(lines.prefix(maxLines))
+    }
+
     /// At most `limit` characters, cut between words.
     static func shortened(_ text: String, limit: Int) -> String {
         guard text.count > limit else { return text }
@@ -64,11 +79,45 @@ enum YapEcosystemText {
 }
 
 public enum YapSensitiveText {
+    /// What is looked at of one text. The rest is left out: nothing goes on unread.
+    public static let maxBytes = 64 * 1024
+    public static let maxLines = 1_000
+    /// A longer line than this is not judged, and is left out.
+    static let maxLineBytes = 4 * 1024
+
     /// The lines that hold no secret, in order.
     ///
     /// Lines are judged together: a password is often written on the line under "Wi-Fi", and
-    /// a card number over two.
+    /// a card number over two. Blank lines and rules between them make no difference.
     public static func safeLines(_ lines: [String]) -> [String] {
+        var bytes = 0
+        let lines = Array(lines.prefix(maxLines).prefix { line in
+            bytes += line.utf8.count
+            return bytes <= maxBytes
+        })
+        let written = lines.indices.filter { !isSpacer(lines[$0]) }
+        let rejected = Set(rejectedLines(written.map { lines[$0] }).map { written[$0] })
+        return lines.indices.filter { !rejected.contains($0) }.map { lines[$0] }
+    }
+
+    /// The text without the lines that hold a secret, or `nil` when nothing is left.
+    ///
+    /// The limit is applied before anything is looked for, so a text of any length takes a
+    /// bounded time.
+    public static func redacted(_ text: String, maxBytes: Int = YapSensitiveText.maxBytes) -> String? {
+        let kept = safeLines(YapEcosystemText.lines(of: text, maxBytes: min(max(0, maxBytes), Self.maxBytes), maxLines: maxLines))
+            .filter { !isSpacer($0) }
+        return kept.isEmpty ? nil : kept.joined(separator: "\n")
+    }
+
+    /// A blank line, or one with a bullet or a rule and nothing else.
+    private static func isSpacer(_ line: String) -> Bool {
+        guard line.utf8.count <= maxLineBytes else { return false }
+        let marks = YapEcosystemText.singleLine(line).filter { !$0.isWhitespace }
+        return Set(marks).count <= 1 && !marks.contains { $0.isLetter || $0.isNumber }
+    }
+
+    private static func rejectedLines(_ lines: [String]) -> Set<Int> {
         var rejected = Set<Int>()
         for (index, line) in lines.enumerated() {
             if containsSecret(line) { rejected.insert(index) }
@@ -92,20 +141,13 @@ public enum YapSensitiveText {
                 if index + 1 < lines.count, isOneWord(lines[index + 1]) { rejected.insert(index + 1) }
             }
         }
-        rejected.formUnion(cardLines(lines))
-        return lines.enumerated().filter { !rejected.contains($0.offset) }.map(\.element)
-    }
-
-    /// The text without the lines that hold a secret, or `nil` when nothing is left.
-    public static func redacted(_ text: String) -> String? {
-        let kept = safeLines(text.components(separatedBy: .newlines))
-            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        return kept.isEmpty ? nil : kept.joined(separator: "\n")
+        return rejected.union(cardLines(lines))
     }
 
     /// Whether the line, by itself, has a password, a key, a token, or a card or account
-    /// number on it.
+    /// number on it. A line too long to be judged counts as one that has.
     public static func containsSecret(_ line: String) -> Bool {
+        guard line.utf8.count <= maxLineBytes else { return true }
         // Full-width letters and digits are read as the plain ones.
         let text = YapEcosystemText.singleLine(line.precomposedStringWithCompatibilityMapping)
         guard !text.isEmpty else { return false }
@@ -126,6 +168,7 @@ public enum YapSensitiveText {
         "\\b(?:pass\\s?-?(?:words?|codes?|phrases?|wd)|pwd|p/w|pw|psk|wpa[23]?|wep|passwort|kennwort|contrase(?:ñ|n)a|mot de passe|mdp|senha"
             + "|api[\\s_-]?keys?|(?:secret|private|encryption|licen[cs]e|product|recovery|network|security|access|wi-?\\s?fi|ssh)[\\s_-]?keys?"
             + "|client[\\s_-]?secret|(?:access|auth|refresh|bearer|session|api)[\\s_-]?tokens?"
+            + "|authorization[\"']?\\s*[:=]\\s*[\"']?(?:bearer|basic|digest|token)"
             + "|(?:recovery|seed|backup|secret)[\\s_-]?(?:phrases?|codes?|words?)"
             + "|(?:door|gate|alarm|verification|security|access|entry|login|one[\\s-]?time|2fa|mfa)[\\s_-]?(?:codes?|pins?)"
             + "|(?:wi-?\\s?fi|network|guest|login)\\s+pass|ssid"
@@ -138,7 +181,7 @@ public enum YapSensitiveText {
         "\\b(?:account|acct|a/c|alarm|safe|locker|vault|door|gate)\\b[\\s:=#]*(?:no\\.?|code|combo)?[\\s:=#]*\\d{4,}"
             + "|\\b(?:code|pin|otp|2fa|mfa|totp)\\b[\\s:=#]*\\d{3}[ -]?\\d{3,5}\\b"
             + "|\\bcomb(?:o|ination)\\b[\\s:=#]*\\d{1,2}\\D\\d{1,2}\\D\\d{1,2}\\b"
-            + "|\\bu(?:sr)?\\s*:\\s*\\S+.*\\bp\\s*:\\s*\\S"
+            + "|\\bu(?:sr)?\\s*:\\s*\\S.{0,80}?\\bp\\s*:\\s*\\S"
     )
     /// Scripts in which words are not set apart by spaces, or `\b` does not help.
     private static let strongWords = ["密码", "密碼", "パスワード", "暗証番号", "비밀번호", "пароль", "كلمة المرور", "पासवर्ड"]
@@ -147,7 +190,7 @@ public enum YapSensitiveText {
     // only count with a value next to them.
     private static let weakNames = "(?:wi-?\\s?fi|wlan|ssid|network|hotspot|token|secret|pin|otp|2fa|mfa|totp|log-?\\s?in|username|user(?:\\s?id)?|code|pass)"
     private static let weakLabel = YapEcosystemText.regex(
-        "\\b(?:wi-?\\s?fi|wlan|ssid|hotspot|token|secret|pin|otp|2fa|totp|log-?\\s?in|username|pass)\\b"
+        "\\b(?:wi-?\\s?fi|wlan|ssid|hotspot|token|bearer|secret|pin|otp|2fa|totp|log-?\\s?in|username|pass)\\b"
     )
     private static let weakLabelWithValue = YapEcosystemText.regex(
         "\\b\(weakNames)(?:\\s+(?:name|id|no))?\\s*(?:[=:→]|\\sis\\s|\\s[-–—]\\s)\\s*\\S|\\b(?:code|pin|otp)\\s*#?\\s*\\d{4,8}\\b"
@@ -161,6 +204,7 @@ public enum YapSensitiveText {
 
     /// A line that is only a label ("Wi-Fi", "Guest password:") or names a network.
     private static func labelKind(_ line: String) -> Label {
+        guard line.utf8.count <= maxLineBytes else { return .none }
         let text = unmasked(YapEcosystemText.singleLine(line))
         guard !text.isEmpty else { return .none }
         var rest = YapEcosystemText.replace(strongLabel, in: text, with: " ")
@@ -193,7 +237,7 @@ public enum YapSensitiveText {
         "\\bxox[abeoprs]-[\\w-]{8,}|\\bnpm_[A-Za-z0-9]{16,}|\\bhf_[A-Za-z0-9]{16,}",
         "\\b(?:AKIA|ASIA)[0-9A-Z]{12,}|\\bAIza[\\w-]{16,}|\\bya29\\.\\S+",
         "\\beyJ[\\w-]{8,}",
-        "-----\\s?BEGIN|\\bssh-(?:rsa|ed25519)\\b|\\bBearer\\s+\\S{8,}|otpauth://",
+        "-----\\s?BEGIN|\\bssh-(?:rsa|ed25519)\\b|(?i:\\bbearer[\\s:=]+\\S{8,})|otpauth://",
         "\\bWIFI:[STPH]:",
         "://[^\\s/:@]+:[^\\s/@]+@",
         "[?&#;](?:pwd|pass(?:word|code)?|token|key|api_?key|sig(?:nature)?|secret|code|auth)=\\S+",
@@ -210,6 +254,16 @@ public enum YapSensitiveText {
 
     /// "launch@2pm".
     private static let atTime = YapEcosystemText.regex("^\\p{L}+@\\d{1,2}(?::\\d{2})?(?:[ap]m)?$")
+    /// "$120k/month", "$1.2M-$1.5M", "40%", "rev=40%": a sum of money or a percentage, and
+    /// nothing besides.
+    private static let amount = YapEcosystemText.regex(
+        "^[~<>=+]*\\$\\d[\\d,.]*(?:k|mm?|bn?|t)?(?:[-–→]\\$?\\d[\\d,.]*(?:k|mm?|bn?|t)?)?\\+?(?:/\\d{0,2}\\p{L}{1,10})?$"
+            + "|^(?:\\p{L}+[=+~<>-]+)?[\\d.,-]*\\d%$"
+    )
+    /// "SwiftUI", "iPhone16", "TikTok".
+    private static let productName = YapEcosystemText.regex(
+        "^\\p{Lu}?\\p{Ll}+(?:\\p{Lu}+\\p{Ll}*){0,2}\\d{0,2}$|^\\p{Lu}+\\p{Ll}+\\d{0,2}$", caseSensitive: true
+    )
     private static let passwordMarks: Set<Character> = ["!", "@", "#", "$", "%", "^", "&", "*", "?", "~", "+", "="]
 
     /// Whether a word was made by a password or key generator, or chosen to satisfy one.
@@ -219,14 +273,21 @@ public enum YapSensitiveText {
         let letters = bare.filter(\.isLetter).count
         let digits = bare.filter(\.isNumber).count
 
-        // "Tr0ub4dor&3". Not "$120k/month": a sum of money, or a percentage.
-        if letters > 0, digits > 0, bare.first != "$", bare.last != "%",
-           bare.contains(where: passwordMarks.contains), !YapEcosystemText.matches(atTime, bare) {
+        // "Tr0ub4dor&3", "Pz8!vR2#xJ4%".
+        let marks = Set(bare.filter(passwordMarks.contains))
+        if letters > 0, digits > 0, !marks.isEmpty,
+           !YapEcosystemText.matches(atTime, bare), !YapEcosystemText.matches(amount, bare) {
             return true
         }
-        // "Q1/Q2/Q3/Q4", "iOS18/iOS26": short names in a row, not one long key.
-        let parts = bare.split(separator: "/")
-        if parts.count > 1, parts.allSatisfy({ $0.count <= 5 }) { return false }
+        // Capitals inside words: "Pz!vRx#xJq" has two, and two kinds of marks.
+        let capitals = zip(bare, bare.dropFirst()).filter { $0.isLowercase && $1.isUppercase }.count
+        if capitals >= 2, marks.count >= 2 { return true }
+        // "Q1/Q2/Q3/Q4", "iOS18/iOS26", "SwiftUI/UIKit": names in a row, not one long key.
+        let parts = bare.split { "/→,".contains($0) }
+        if parts.count > 1, parts.allSatisfy({ $0.count <= 5 || YapEcosystemText.matches(productName, String($0)) }) { return false }
+        // "Pz8.vR2:xJ4": capitals and digits all over, whatever marks are in between.
+        let kindsInside = bare.filter { $0.isLetter || $0.isNumber }.map(\.isNumber)
+        if capitals >= 2, zip(kindsInside, kindsInside.dropFirst()).filter({ $0 != $1 }).count >= 5 { return true }
         // "ABCD-1234-EFGH-5678", "aB3dE9fG", a UUID, a hash.
         let joined = bare.filter { $0 != "-" && $0 != "_" }
         guard joined.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+/=".contains($0)) }) else { return false }
@@ -292,24 +353,25 @@ public enum YapSensitiveText {
 
     /// Card numbers written over several lines, and the expiry and code under one.
     private static func cardLines(_ lines: [String]) -> Set<Int> {
-        func isDigits(_ line: String) -> Bool {
+        let isDigits = lines.map { line -> Bool in
+            guard line.utf8.count <= maxLineBytes else { return false }
             let bare = line.filter { !$0.isWhitespace }
             return !bare.isEmpty && bare.allSatisfy { $0.isNumber || "-/".contains($0) }
         }
         var found = Set<Int>()
         for start in lines.indices {
-            if hasCardNumber(lines[start]) { found.insert(start) }
+            if lines[start].utf8.count <= maxLineBytes, hasCardNumber(lines[start]) { found.insert(start) }
             var digits = ""
-            for end in start..<min(lines.count, start + 5) where isDigits(lines[end]) {
-                // Only lines that follow one another.
-                guard lines[start...end].allSatisfy(isDigits) else { break }
+            // Only lines that follow one another, and no longer than a card number is.
+            for end in start..<min(lines.count, start + 5) {
+                guard isDigits[end], digits.count <= 19 else { break }
                 digits += lines[end].filter(\.isNumber)
                 if passesLuhn(digits) { found.formUnion(start...end) }
             }
         }
         for index in found.sorted() {
             var next = index + 1
-            while next < lines.count, isDigits(lines[next]) {
+            while next < lines.count, isDigits[next] {
                 found.insert(next)
                 next += 1
             }

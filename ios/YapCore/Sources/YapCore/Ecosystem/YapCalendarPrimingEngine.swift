@@ -64,6 +64,7 @@ public struct YapCalendarPrimingEngine: Equatable, Sendable {
     static let maxAttendees = 40
     public static let maxVocabularyTerms = 60
     static let maxSubjectLength = 60
+    static let maxTitleBytes = 2_000
 
     public var isEnabled: Bool
     public var isPrivacyLocked: Bool
@@ -195,12 +196,18 @@ public struct YapCalendarPrimingEngine: Equatable, Sendable {
         + ")"
     private static let mailPrefix = "(?:re|fwd?|(?:updated\\s+)?invitation|accepted|tentative)"
 
+    /// Links and the codes a calendar app puts behind a title. These go first: what is left
+    /// is then judged for secrets. A password is only taken off at the end of the line and
+    /// when it is one word; with anything behind it, nobody can say where it ends.
+    private static let joiningDetails: [NSRegularExpression] = [
+        "(?:https?://|www\\.)[^\\s)\\]>]+",
+        "\\b(?:[\\w-]+\\.)*(?:zoom\\.us|meet\\.google\\.com|teams\\.microsoft\\.com|teams\\.live\\.com|webex\\.com)\\b[^\\s)\\]>]*",
+        "\\b(?:meeting\\s+id|pin|access\\s+code)\\s*[=:#]?\\s*\\d(?:[\\s-]?\\d){2,}+(?![^\\s)\\]>|·•,;/])",
+        "\\b(?:pass\\s?code|password|pwd)\\s*[=:#]\\s*(?:\\d{4,10}(?=\\s*[|·•,;)\\]–—-](?:\\s|$))|[^\\s)\\]>]+(?=[)\\]>\\s]*$))"
+    ].map { YapEcosystemText.regex($0) }
+
     /// `(pattern, what takes its place)`, applied over and over until nothing changes.
     private static let boilerplate: [(NSRegularExpression, String)] = [
-        ("(?:https?://|www\\.)[^\\s)\\]>]+", " "),
-        ("\\b(?:[\\w-]+\\.)*(?:zoom\\.us|meet\\.google\\.com|teams\\.microsoft\\.com|teams\\.live\\.com|webex\\.com)\\b[^\\s)\\]>]*", " "),
-        ("\\b(?:pass\\s?code|password|pwd)\\s*[=:#]\\s*\\S+", " "),
-        ("\\b(?:meeting\\s+id|pin|access\\s+code)\\s*[=:#]?\\s*\\d[\\d\\s-]{2,}", " "),
         ("[(\\[{<]\\s*(?:(?:via|on|over)\\s+)?\(service)\\s*[)\\]}>]", " "),
         ("[(\\[{]\\s*[)\\]}]", " "),
         ("^\\s*\(mailPrefix)\\s*:\\s*", ""),
@@ -214,9 +221,23 @@ public struct YapCalendarPrimingEngine: Equatable, Sendable {
 
     private static let email = YapEcosystemText.regex("(?:mailto:)?[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+")
 
-    /// The title without the video service, links, meeting codes and email domains.
+    /// The title without the lines that hold a password or a key; "" when it is one line and
+    /// has one on it, or is too long to be a title.
+    private static func withoutSecrets(_ raw: String) -> String {
+        guard raw.utf8.count <= maxTitleBytes else { return "" }
+        let lines = YapEcosystemText.lines(of: raw, maxBytes: maxTitleBytes, maxLines: 50).map { line in
+            // Twice: a passcode in front of a meeting id is only then the end of the line.
+            (0..<2).reduce(YapEcosystemText.singleLine(line)) { text, _ in
+                joiningDetails.reduce(text) { YapEcosystemText.replace($1, in: $0, with: " ") }
+            }
+        }
+        let text = YapEcosystemText.singleLine(YapSensitiveText.safeLines(lines).joined(separator: " "))
+        return YapSensitiveText.containsSecret(text) ? "" : text
+    }
+
+    /// The title without the video service, links, meeting codes, email domains and secrets.
     static func cleanSubject(_ raw: String) -> String {
-        var text = YapEcosystemText.singleLine(String(raw.prefix(500)))
+        var text = withoutSecrets(raw)
         while let match = YapEcosystemText.firstRange(of: email, in: text) {
             text.replaceSubrange(match, with: YapCalendarPersonName.words(fromEmail: String(text[match])).joined(separator: " "))
         }
@@ -230,7 +251,8 @@ public struct YapCalendarPrimingEngine: Equatable, Sendable {
             while let last = text.last, " :|-–—·•,;/@&".contains(last) { text.removeLast() }
             if text == before { break }
         }
-        guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return "" }
+        // Once more: with the boilerplate gone, a label may stand next to its value.
+        guard text.contains(where: { $0.isLetter || $0.isNumber }), !YapSensitiveText.containsSecret(text) else { return "" }
         return YapEcosystemText.shortened(text, limit: maxSubjectLength)
     }
 
@@ -321,6 +343,9 @@ struct YapCalendarPersonName: Equatable, Sendable {
         }
         guard (1...5).contains(words.count),
               words.allSatisfy({ $0.allSatisfy { $0.isLetter || "'’-.".contains($0) } }) else { return nil }
+
+        // "Password sunflower" is not somebody.
+        guard !YapSensitiveText.containsSecret(words.joined(separator: " ")) else { return nil }
 
         words = words.enumerated().map { index, word in
             index > 0 && Self.particles.contains(word) ? word : Self.capitalized(word)

@@ -103,7 +103,10 @@ public enum YapWhiteboardKnowledgeBridge {
     static let maxKeywords = 8
     static let maxLineLength = 120
     /// Text past this is a page, not a whiteboard.
-    static let maxInputCharacters = 6_000
+    static let maxInputBytes = 16 * 1024
+    static let maxInputLines = 400
+    /// What is looked at of each list handed to `mergedHeard`. Both come newest first.
+    static let maxMergedInput = 4 * maxHeardEntries
 
     /// Both halves at once. Nothing at all while Privacy Lock is on.
     public static func knowledge(
@@ -156,7 +159,7 @@ public enum YapWhiteboardKnowledgeBridge {
     }
 
     /// Adds a photo's lines to the ones Heard has: newest photo first, a line that is on
-    /// two photos once, at most `limit`. With Privacy Lock on the answer is an empty list,
+    /// two photos once, at most `limit` and never more than `maxHeardEntries`. With Privacy Lock on the answer is an empty list,
     /// and writing it clears what the keyboard could read.
     public static func mergedHeard(
         _ existing: [YapWhiteboardHeardEntry],
@@ -165,6 +168,8 @@ public enum YapWhiteboardKnowledgeBridge {
         limit: Int = maxHeardEntries
     ) -> [YapWhiteboardHeardEntry] {
         guard !isPrivacyLocked else { return [] }
+        // Cut before they are sorted: a list that is far too long was not written by Yap.
+        let new = new.prefix(maxMergedInput), existing = existing.prefix(maxMergedInput)
         // A photo that was read again replaces its earlier lines.
         let replaced = Set(new.map(\.captureID))
         let all = new + existing.filter { !replaced.contains($0.captureID) }
@@ -174,7 +179,7 @@ public enum YapWhiteboardKnowledgeBridge {
                 .sorted { ($0.element.capturedAt, $1.offset) > ($1.element.capturedAt, $0.offset) }
                 .map(\.element)
                 .filter { seen.insert($0.text.lowercased()).inserted }
-                .prefix(max(0, limit))
+                .prefix(min(max(0, limit), maxHeardEntries))
         )
     }
 
@@ -209,8 +214,7 @@ public enum YapWhiteboardKnowledgeBridge {
         guard !isPrivacyLocked, capture.kind.readsText else { return [] }
         // Secrets go before anything else is done to the lines: cleaned up, shortened or
         // dropped for being short, a label could lose the password under it.
-        let raw = String(capture.ocrText.prefix(maxInputCharacters))
-            .components(separatedBy: .newlines)
+        let raw = YapEcosystemText.lines(of: capture.ocrText, maxBytes: maxInputBytes, maxLines: maxInputLines)
             .map(YapEcosystemText.singleLine)
             .filter { !$0.isEmpty }
         let safe = YapSensitiveText.safeLines(raw)

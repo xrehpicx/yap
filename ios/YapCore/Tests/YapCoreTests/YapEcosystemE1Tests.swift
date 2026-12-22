@@ -131,6 +131,30 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertNil(calendar.priming(for: event("e", "Zoom Meeting")))
     }
 
+    func testASecretIsNeverPartOfATitle() {
+        for title in [
+            "Sync API key: sunflower", "Sync\nAPI key: sunflower", "Sync\r\nPassword:\r\n\r\nsunflower fields", "Sync password: sunflower fields",
+            "Sync - password: sunflower fields - Zoom", "Sync Wi-Fi: sunflower", "Sync authorization: bearer sunflowerfields", "Sync secret = sunflower",
+            "Sync password sunflower", "Password: sunflower Sync", "Sync https://zoom.us/j/1?pwd=x password: sunflower fields",
+            "Sync mongodb://bob:sunflower@acme.com/db", "Sync 4111 1111 1111 1111 sunflower", "Zoom Meeting: API key: sunflower",
+            "Sync password: [Zoom] sunflower", "Sync token: sunflower@acme.com",
+            "Sync PIN: 1234sunflower", "Sync PIN: 123 456sunflower", "Sync password: 1234,sunflower", "Sync password: 1234-sunflower fields"
+        ] {
+            let made = calendar.priming(for: event("e", title, with: ["Maya Chen", "Alex Rivera"]))
+            let given = ([made?.title ?? ""] + (made?.vocabularyTerms ?? [])).joined(separator: " ").lowercased()
+            XCTAssertNotNil(made?.title, title)
+            for word in ["sunflower", "fields", "4111"] { XCTAssertFalse(given.contains(word), "\(title) → \(given)") }
+        }
+        // The people still make a title, and a line without a secret is kept.
+        XCTAssertEqual(calendar.suggestedTitle(for: event("e", "Sync API key: sunflower", with: ["Maya Chen", "Alex Rivera"])), "Maya & Alex")
+        XCTAssertNil(calendar.suggestedTitle(for: event("e", "Sync API key: sunflower")))
+        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Design Review\nAPI key: sunflower"), "Design Review")
+        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Design Review Passcode: 123456 Meeting ID: 998 877 665"), "Design Review")
+        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject("Design Review (Passcode: 123456) - Zoom"), "Design Review")
+        XCTAssertEqual(YapCalendarPrimingEngine.cleanSubject(String(repeating: "roadmap ", count: 10_000)), "")
+        XCTAssertNil(YapCalendarPersonName(raw: "Password Sunflower"))
+    }
+
     // MARK: - Calendar: Names
 
     func testAttendeesGiveFullFirstAndLastNamesOnce() {
@@ -255,7 +279,10 @@ final class YapEcosystemE1Tests: XCTestCase {
             "pass: hunter2", "Pass - sunflower", "WiFi Pass sunflower", "Wi\u{2011}Fi: Guest", "Pa55word: blue", "SSID Acme",
             "DB_PASSWORD=abc", "MY_API_KEY=abc", "Password：blue", "u: admin p: abc", "4111.1111.1111.1111", "4111  1111  1111  1111",
             "Visa 4111111111111111 12/27", "４１１１ １１１１ １１１１ １１１１", "2FA 482 913", "Acct # 12345678", "Alarm: 4471",
-            "Safe combo 12-34-56", "Summer2024!", "kJ8$mPq2"
+            "Safe combo 12-34-56", "Summer2024!", "kJ8$mPq2",
+            "Pz8!vR2#xJ4%", "$Pz8vR2xJ4", "Pz!vRx#xJq", "Pz8.vR2:xJ4;q", "hunter22%!", "$ecret99pass",
+            "authorization: bearer sunflowerfields", "Authorization: Bearer sunflowerfields", "AUTHORIZATION: BEARER SUNFLOWERFIELDS",
+            "authorization=bearer abc", "\"authorization\": \"bearer abc\"", "Authorization: Basic abc", "bearer sunflowerfields", "bearer: sunflowerfields"
         ] {
             XCTAssertTrue(YapSensitiveText.containsSecret(secret), secret)
             XCTAssertEqual(texts("Launch plan\n\(secret)"), ["Launch plan"], secret)
@@ -269,9 +296,68 @@ final class YapEcosystemE1Tests: XCTestCase {
             ("Wi-Fi: AcmeGuest\nsunflower\nShip on Friday", ["Ship on Friday"]),
             ("Guest Wi-Fi password:\n• sunflower\nShip on Friday", ["Ship on Friday"]),
             ("Ship on Friday\n4111 1111\n1111 1111\n12/27\n123\nLaunch plan", ["Ship on Friday", "Launch plan"]),
-            ("4111\n1111\n1111\n1111\nLaunch plan", ["Launch plan"])
+            ("4111\n1111\n1111\n1111\nLaunch plan", ["Launch plan"]),
+            ("Password:\r\nsunflower fields\r\nShip on Friday", ["Ship on Friday"]),
+            ("Password:\rsunflower fields\rShip on Friday", ["Ship on Friday"]),
+            ("Password:\n\nsunflower fields\nShip on Friday", ["Ship on Friday"]),
+            ("Password:\r\n\r\n  \t\r\n---\r\n•\r\nsunflower fields\r\nShip on Friday", ["Ship on Friday"]),
+            ("Wi-Fi\n\nAcmeGuest\n\nsunflower\n\nShip on Friday", ["Ship on Friday"]),
+            ("Authorization: Bearer\n\nsunflower fields\nShip on Friday", ["Ship on Friday"]),
+            ("4111 1111\r\n\r\n1111 1111\r\nLaunch plan", ["Launch plan"])
         ] {
             XCTAssertEqual(texts(board), kept, board)
+            // The filter by itself, as Spotlight uses it.
+            XCTAssertEqual(YapSensitiveText.redacted(board), kept.joined(separator: "\n"), board)
+        }
+        XCTAssertNil(YapSensitiveText.redacted("Password:\r\nsunflower fields"))
+        XCTAssertNil(YapSensitiveText.redacted("Password:\n\nsunflower fields"))
+        XCTAssertEqual(YapSensitiveText.safeLines(["Launch plan", "", "Ship on Friday"]), ["Launch plan", "", "Ship on Friday"])
+    }
+
+    func testOnlyABoundedPartOfATextIsRead() {
+        // The line the limit cuts through goes as a whole: half a card number is not
+        // recognized as one.
+        let filler = String(repeating: "Ship on Friday\n", count: 20)
+        let card = "4111 1111 1111 1111"
+        for cut in 1..<card.utf8.count {
+            let kept = YapSensitiveText.redacted(filler + card, maxBytes: filler.utf8.count + cut)
+            XCTAssertEqual(kept, filler.trimmingCharacters(in: .newlines), "\(cut)")
+        }
+        // Also where it cuts through a character.
+        XCTAssertEqual(YapSensitiveText.redacted("Plan\n🚀🚀", maxBytes: 7), "Plan")
+        XCTAssertNil(YapSensitiveText.redacted("Launch plan", maxBytes: 0))
+        XCTAssertNil(YapSensitiveText.redacted("Launch plan", maxBytes: -1))
+
+        let many = Array(repeating: "Ship on Friday", count: 5_000)
+        XCTAssertEqual(YapSensitiveText.safeLines(many).count, YapSensitiveText.maxLines)
+        XCTAssertEqual(YapSensitiveText.redacted(many.joined(separator: "\n"))?.components(separatedBy: "\n").count, YapSensitiveText.maxLines)
+        let long = Array(repeating: String(repeating: "roadmap ", count: 400), count: 100)
+        XCTAssertLessThanOrEqual(YapSensitiveText.redacted(long.joined(separator: "\n"))?.utf8.count ?? 0, YapSensitiveText.maxBytes)
+        // A line that is too long to be judged is not let through unjudged.
+        XCTAssertNil(YapSensitiveText.redacted(String(repeating: "roadmap ", count: 2_000)))
+        XCTAssertTrue(YapSensitiveText.containsSecret(String(repeating: "roadmap ", count: 2_000)))
+    }
+
+    /// Processor time, not time on the clock: the Mac may be busy with something else.
+    private func processorSeconds(_ work: () -> Void) -> Double {
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        work()
+        return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+    }
+
+    func testAHugeTextTakesNoLongerThanABigOne() {
+        // 20 MB of card numbers. Unbounded, this would take minutes.
+        let cards = String(repeating: "4111 1111 1111 1111\n", count: 1_000_000)
+        XCTAssertLessThan(processorSeconds { XCTAssertNil(YapSensitiveText.redacted(cards)) }, 5)
+        XCTAssertLessThan(processorSeconds {
+            var one = meeting(summary: cards)
+            one.title = cards
+            one.participants = Array(repeating: cards, count: 20)
+            XCTAssertEqual(spotlight(meetings: [one]).items.first?.title, "Meeting")
+        }, 5)
+        for unit in ["1 ", "a.", "u: ", "a-", "x@", "A1 ", "4111\n"] {
+            let hostile = String(repeating: unit, count: 200_000)
+            XCTAssertLessThan(processorSeconds { _ = YapSensitiveText.redacted(hostile) }, 5, unit)
         }
     }
 
@@ -282,7 +368,7 @@ final class YapEcosystemE1Tests: XCTestCase {
             "Internationalization", "Growth 40% YoY!", "A/B test #3", "Secret santa on Friday", "Budget $120k/month",
             "1200 1500 1800", "Login page redesign", "Compass redesign", "Hire 3 engineers", "p95 < 200ms",
             "Q1/Q2/Q3/Q4", "MP3/MP4/WAV", "iOS18/iOS26", "Launch@2pm", "Pass rate 98%", "Code freeze: Friday", "Security review",
-            "2024 2025 2026 2027", "10 20 30 40 50 60 70 80", "Account managers", "Key: ship Friday", "GPT-4o vs Claude", "COVID-19 plan"
+            "2024 2025 2026 2027", "10 20 30 40 50 60 70 80", "Account managers", "$1.2M-$1.5M", "margin=40.5%", "SwiftUI/UIKit/AppKit", "iPhone16/iPad13", "YouTube/TikTok/LinkedIn", "Key: ship Friday", "GPT-4o vs Claude", "COVID-19 plan"
         ] {
             XCTAssertFalse(YapSensitiveText.containsSecret(line), line)
             XCTAssertEqual(texts(line).count, 1, line)
@@ -307,6 +393,23 @@ final class YapEcosystemE1Tests: XCTestCase {
         }
         XCTAssertEqual(heard.count, YapWhiteboardKnowledgeBridge.maxHeardEntries)
         XCTAssertEqual(heard.first?.text, "Item 19-1 due March 1", "newest photo first, in the order it was written")
+
+        // However much is asked for, or handed in.
+        func entries(_ count: Int) -> [YapWhiteboardHeardEntry] {
+            (0..<count).map {
+                YapWhiteboardHeardEntry(
+                    id: "\($0)", captureID: UUID(), text: "Line \($0)", keywords: [], capturedAt: quarterPastTwo.addingTimeInterval(-Double($0)), sourceLabel: ""
+                )
+            }
+        }
+        let flood = entries(200_000)
+        for (limit, count) in [(99, 40), (.max, 40), (41, 40), (40, 40), (3, 3), (0, 0), (-1, 0), (.min, 0)] {
+            XCTAssertEqual(YapWhiteboardKnowledgeBridge.mergedHeard(heard, adding: entries(60), isPrivacyLocked: false, limit: limit).count, count)
+        }
+        XCTAssertLessThan(processorSeconds {
+            let merged = YapWhiteboardKnowledgeBridge.mergedHeard(flood, adding: flood, isPrivacyLocked: false, limit: 99)
+            XCTAssertEqual(merged.map(\.text), flood.prefix(40).map(\.text))
+        }, 1)
     }
 
     func testReadingAPhotoAgainReplacesItsLines() {
@@ -369,8 +472,11 @@ final class YapEcosystemE1Tests: XCTestCase {
 
         let work = during(.work, base(streaming: false))
         XCTAssertTrue(work.ambientListeningEnabled)
-        XCTAssertTrue(work.compute.allowsThinClientStreaming)
-        XCTAssertTrue(work.autoTitleFromCalendar)
+        XCTAssertFalse(work.compute.allowsThinClientStreaming, "off in Settings")
+        XCTAssertFalse(work.prefersMac)
+        XCTAssertFalse(work.autoTitleFromCalendar, "off in Settings")
+        XCTAssertTrue(during(.work, base()).prefersMac)
+        XCTAssertTrue(during(.work, base(titles: true)).autoTitleFromCalendar)
 
         let personal = during(.personal, base())
         XCTAssertTrue(personal.ambientListeningEnabled)
@@ -397,6 +503,36 @@ final class YapEcosystemE1Tests: XCTestCase {
                 XCTAssertFalse(result.ambientMayLeaveDevice)
                 XCTAssertEqual(result.compute, strict.compute)
                 XCTAssertFalse(result.keyboardGlowEnabled)
+            }
+        }
+    }
+
+    func testEveryFocusOnEverySettingOnlyRestricts() {
+        let switches = [true, false]
+        for mode in [YapComputeMode.automatic, .specificMac(meetingID), .thisDeviceOnly] {
+            for bits in 0..<16 {
+                let mine = base(ambient: bits & 1 != 0, mode: mode, streaming: bits & 2 != 0, glow: bits & 4 != 0, titles: bits & 8 != 0)
+                let without = YapFocusFilterPolicy.effective(base: mine, profile: nil)
+                for ambient in YapFocusFilterProfile.AmbientPolicy.allCases {
+                    for offload in YapFocusFilterProfile.ComputeOffload.allCases {
+                        for dim in switches {
+                            for titles in switches {
+                                let result = YapFocusFilterPolicy.effective(base: mine, profile: YapFocusFilterProfile(
+                                    ambientPolicy: ambient, computeOffload: offload, keyboardDimGlow: dim, autoTitleFromCalendar: titles
+                                ))
+                                func narrows(_ now: Bool, _ before: Bool) -> Bool { !now || before }
+                                XCTAssertTrue(narrows(result.ambientListeningEnabled, without.ambientListeningEnabled))
+                                XCTAssertTrue(narrows(result.ambientMayLeaveDevice, without.ambientMayLeaveDevice))
+                                XCTAssertTrue(narrows(result.compute.thinClientStreamingEnabled, mine.compute.thinClientStreamingEnabled))
+                                XCTAssertTrue(narrows(result.compute.allowsThinClientStreaming, mine.compute.allowsThinClientStreaming))
+                                XCTAssertTrue(narrows(result.prefersMac, mine.compute.allowsThinClientStreaming))
+                                XCTAssertTrue(narrows(result.keyboardGlowEnabled, mine.keyboardGlowEnabled))
+                                XCTAssertTrue(narrows(result.autoTitleFromCalendar, mine.autoTitleFromCalendar))
+                                XCTAssertTrue(result.compute.mode == mine.compute.mode || result.compute.mode == .thisDeviceOnly)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -431,11 +567,11 @@ final class YapEcosystemE1Tests: XCTestCase {
 
     private func spotlight(
         meetings: [YapSpotlightMeeting]? = nil, moments: [YapSpotlightMoment] = [], boards: [YapSpotlightWhiteboard] = [],
-        indexed: Set<String> = [], locked: Bool = false, enabled: Bool = true
+        indexed: Set<String> = [], locked: Bool = false, vaultLocked: Bool = false, enabled: Bool = true
     ) -> YapSpotlightDirective {
         YapSpotlightIndexPolicy.directive(
             meetings: meetings ?? [meeting()], moments: moments, whiteboards: boards, indexed: indexed,
-            isPrivacyLocked: locked, spotlightIndexingEnabled: enabled
+            isPrivacyLocked: locked, isVaultLocked: vaultLocked, spotlightIndexingEnabled: enabled
         )
     }
 
@@ -455,14 +591,22 @@ final class YapEcosystemE1Tests: XCTestCase {
     }
 
     func testLockedOrSwitchedOffSpotlightIsEmptied() {
-        for (locked, enabled) in [(true, true), (true, false), (false, false)] {
-            let directive = spotlight(moments: [moment], boards: [board], indexed: ["meeting:old"], locked: locked, enabled: enabled)
-            XCTAssertEqual(directive, .purgeAll)
+        for state in 0..<8 {
+            let locked = state & 1 != 0, vaultLocked = state & 2 != 0, enabled = state & 4 != 0
+            let directive = spotlight(
+                moments: [moment], boards: [board], indexed: ["meeting:old"], locked: locked, vaultLocked: vaultLocked, enabled: enabled
+            )
+            if enabled, !locked, !vaultLocked {
+                XCTAssertEqual(directive.items.count, 3)
+                continue
+            }
+            XCTAssertEqual(directive, .purgeAll, "\(locked) \(vaultLocked) \(enabled)")
             XCTAssertTrue(directive.items.isEmpty)
             XCTAssertTrue(directive.indexedIdentifiers.isEmpty)
         }
         // Also with nothing to index: what is there from before still has to go.
         XCTAssertEqual(spotlight(meetings: [], locked: true), .purgeAll)
+        XCTAssertEqual(spotlight(meetings: [], vaultLocked: true), .purgeAll)
     }
 
     func testMeetingsMomentsAndWhiteboardsAreProjected() throws {
@@ -528,8 +672,8 @@ final class YapEcosystemE1Tests: XCTestCase {
             let url = YapSpotlightLink.meeting(meetingID, at: seconds.map(Double.init))
             XCTAssertEqual(YapSpotlightLink.destination(for: url), .init(meetingID: meetingID, seconds: seconds))
         }
-        for odd in [Double.nan, .infinity, -5] {
-            XCTAssertEqual(YapSpotlightLink.destination(for: YapSpotlightLink.meeting(meetingID, at: odd))?.seconds, 0)
+        for odd in [Double.nan, .infinity, -.infinity, -5, 86_401, 1e300] {
+            XCTAssertEqual(YapSpotlightLink.meeting(meetingID, at: odd), YapSpotlightLink.meeting(meetingID), "\(odd)")
         }
         for other in ["yap://meeting/live", "yap://meeting", "yap://ambient/\(meetingID)", "https://meeting/\(meetingID)"] {
             XCTAssertNil(YapSpotlightLink.destination(for: try XCTUnwrap(URL(string: other))), other)
@@ -537,6 +681,36 @@ final class YapEcosystemE1Tests: XCTestCase {
         for bad in ["", "meeting", "meeting:x", "moment:\(captureID)", "dictation:\(captureID)"] {
             XCTAssertNil(YapSpotlightLink.url(forItemIdentifier: bad), bad)
         }
+    }
+
+    func testOnlyAWellFormedMeetingLinkIsFollowed() throws {
+        let page = "yap://meeting/\(meetingID)"
+        XCTAssertEqual(YapSpotlightLink.destination(for: try XCTUnwrap(URL(string: page + "?t=86400")))?.seconds, 86_400)
+        for bad in [
+            "?t=nan", "?t=NaN", "?t=inf", "?t=-inf", "?t=infinity", "?t=-1", "?t=-0", "?t=+5", "?t=86401", "?t=1e3", "?t=0x10", "?t=1e999",
+            "?t=99999999999999999999", "?t=", "?t", "?t=abc", "?t=12abc", "?t=1.5", "?t=%201", "?t=١٢", "?t=1&t=2",
+            "/extra?t=1", "/extra", "/?t=1", "//?t=1", "/../\(meetingID)", "%2Fextra?t=1", "x"
+        ] {
+            guard let url = URL(string: page + bad) else { continue }
+            XCTAssertNil(YapSpotlightLink.destination(for: url), bad)
+        }
+        for bad in ["yap://user@meeting/\(meetingID)", "yap://meeting:80/\(meetingID)", "yap://meeting//\(meetingID)", "yap:/meeting/\(meetingID)"] {
+            XCTAssertNil(YapSpotlightLink.destination(for: try XCTUnwrap(URL(string: bad))), bad)
+        }
+        for offset in ["-5", "+5", "86401", "nan", "1e3", "x"] {
+            XCTAssertNil(YapSpotlightLink.url(forItemIdentifier: "moment:\(captureID):\(meetingID):\(offset)"), offset)
+        }
+    }
+
+    func testAMomentWithoutAPlaceStillLeadsToItsMeeting() throws {
+        var lost = moment
+        lost.offsetSeconds = .nan
+        var broken = meeting()
+        broken.durationSeconds = -1e300
+        let item = try XCTUnwrap(spotlight(meetings: [broken], moments: [lost]).items.first)
+        XCTAssertEqual(item.title, "Marked in Design Review")
+        XCTAssertEqual(item.deepLinkURL, YapSpotlightLink.meeting(meetingID))
+        XCTAssertEqual(YapSpotlightLink.url(forItemIdentifier: item.uniqueIdentifier), item.deepLinkURL)
     }
 
     // MARK: - Audio Import
@@ -578,7 +752,27 @@ final class YapEcosystemE1Tests: XCTestCase {
             XCTAssertEqual(rejection(importing(name, type: type)), .unsupportedType, name)
         }
         XCTAssertEqual(rejection(importing("song.m4p")), .protectedMedia)
+        XCTAssertEqual(rejection(importing("song.m4p", type: "public.mpeg-4-audio")), .protectedMedia)
         XCTAssertEqual(rejection(importing("song.m4a", type: "com.apple.protected-mpeg-4-audio")), .protectedMedia)
+    }
+
+    func testANameAndATypeThatDisagreeAreNotTaken() throws {
+        for (name, type) in [
+            ("file.mobileconfig", "public.mpeg-4"), ("file.webarchive", "public.mp3"), ("notes.pdf.", "public.mpeg-4"), ("notes.pdf.", nil),
+            ("memo.m4a.", "public.mpeg-4-audio"), ("memo.m4a..", nil), ("notes.pdf. ", "public.mp3"), ("notes.pdf\u{0}", "public.mp3"),
+            ("notes.pdf (1)", "public.mp3"), ("memo.m4a\u{202E}.exe", "public.mp3"), ("notes.p-d-f", "public.mp3"), (".mobileconfig", "public.mp3"),
+            ("notes%2Epdf", "public.mp3"), ("file.m4a", "public.mpeg-4"), ("file.mp4", "public.mpeg-4-audio"), ("file.mp3", "public.aac-audio"),
+            ("file.mov", "public.mpeg-4"), ("file.wav", "org.xiph.opus"), ("file.m4a", "public.movie"), ("file.mov", "public.audio")
+        ] as [(String, String?)] {
+            XCTAssertEqual(rejection(importing(name, type: type)), .unsupportedType, "\(name) \(type ?? "")")
+        }
+        for (name, type, format) in [
+            ("file.m4a", "public.mpeg-4-audio", YapAudioImportFormat.m4a), ("file.M4V", "public.mpeg-4", .mp4), ("file.wave", "com.microsoft.waveform-audio", .wav),
+            ("file.mov", "public.movie", .mov), ("file.mp3", "dyn.ah62d4rv4ge8043a", .mp3), ("PTT.opus", "org.xiph.ogg-audio", .opus),
+            ("Call at 12.30", "public.mpeg-4-audio", .m4a), ("Dr. Chen", "public.mp3", .mp3)
+        ] {
+            XCTAssertEqual(try importing(name, type: type).get().format, format, name)
+        }
     }
 
     func testSizeAndLengthAreCapped() throws {
@@ -593,10 +787,14 @@ final class YapEcosystemE1Tests: XCTestCase {
         let longest = YapAudioImportValidator.maxDurationSeconds
         XCTAssertNil(rejection(importing("a.m4a", seconds: longest)))
         XCTAssertEqual(rejection(importing("a.m4a", seconds: longest + 1)), .tooLong(limitSeconds: longest))
-        XCTAssertEqual(rejection(importing("a.m4a", seconds: .infinity)), .tooLong(limitSeconds: longest))
         XCTAssertEqual(rejection(importing("a.m4a", seconds: 0.1)), .tooShort)
-        for unknown in [nil, Double.nan] {
-            XCTAssertTrue(try importing("a.m4a", seconds: unknown).get().needsDurationCheck)
+        XCTAssertEqual(rejection(importing("a.m4a", seconds: 0)), .tooShort)
+        // Only a length nobody looked for is left for later. A bad one is not.
+        XCTAssertTrue(try importing("a.m4a", seconds: nil).get().needsDurationCheck)
+        XCTAssertFalse(try importing("a.m4a", seconds: 60).get().needsDurationCheck)
+        for bad in [Double.nan, .signalingNaN, .infinity, -.infinity, -1, -0.001] {
+            XCTAssertEqual(rejection(importing("a.m4a", seconds: bad)), .invalidDuration, "\(bad)")
+            XCTAssertEqual(YapAudioImportValidator.rejection(forDuration: bad), .invalidDuration, "\(bad)")
         }
         XCTAssertEqual(YapAudioImportRejection.tooLong(limitSeconds: longest).message, "This recording is over 6 hours.")
         XCTAssertEqual(YapAudioImportRejection.tooLarge(limitBytes: audio).message, "This file is over 1 GB.")
@@ -607,9 +805,59 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertEqual(storage.filename, "3f2504e0-4f89-11d3-9a0c-0305e82c3301.m4a")
         XCTAssertEqual(storage.protection, .completeUntilFirstUserAuthentication)
         XCTAssertTrue(storage.writingOptions.contains(.completeFileProtectionUntilFirstUserAuthentication))
-        XCTAssertEqual(
-            storage.url(in: URL(fileURLWithPath: "/group")).path, "/group/ImportedAudio/3f2504e0-4f89-11d3-9a0c-0305e82c3301.m4a"
-        )
+        let container = try temporaryFolder()
+        XCTAssertEqual(try storage.url(in: container).path, container.path + "/ImportedAudio/3f2504e0-4f89-11d3-9a0c-0305e82c3301.m4a")
+    }
+
+    private func temporaryFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-e1-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    func testAnImportDoesNotFollowALinkOutOfItsContainer() throws {
+        let files = FileManager.default
+        let storage = try importing("a.m4a").get().storage
+        func assertUnsafe(_ container: URL, _ what: String, line: UInt = #line) {
+            XCTAssertThrowsError(try storage.url(in: container), what, line: line) {
+                XCTAssertEqual($0 as? YapAudioImportStorageError, .unsafeLocation, what, line: line)
+            }
+            XCTAssertThrowsError(try YapAudioImportStorageTarget.prepareDirectory(in: container), what, line: line)
+        }
+        let outside = try temporaryFolder()
+
+        // The way it should be, twice over.
+        let good = try temporaryFolder()
+        XCTAssertEqual(try YapAudioImportStorageTarget.prepareDirectory(in: good).lastPathComponent, "ImportedAudio")
+        try YapAudioImportStorageTarget.prepareDirectory(in: good)
+        let file = try storage.url(in: good)
+        try Data([1]).write(to: file)
+        XCTAssertEqual(try storage.url(in: good), file)
+
+        // A link where the file goes.
+        try files.removeItem(at: file)
+        try files.createSymbolicLink(at: file, withDestinationURL: outside.appendingPathComponent("a"))
+        XCTAssertThrowsError(try storage.url(in: good))
+
+        // A link where the folder goes, leading somewhere or nowhere, and a file there.
+        for target in [outside, outside.appendingPathComponent("missing")] {
+            let container = try temporaryFolder()
+            try files.createSymbolicLink(at: container.appendingPathComponent("ImportedAudio"), withDestinationURL: target)
+            assertUnsafe(container, target.lastPathComponent)
+        }
+        let occupied = try temporaryFolder()
+        try Data([1]).write(to: occupied.appendingPathComponent("ImportedAudio"))
+        assertUnsafe(occupied, "a file")
+
+        // The container itself.
+        let link = try temporaryFolder().appendingPathComponent("link")
+        try files.createSymbolicLink(at: link, withDestinationURL: outside)
+        assertUnsafe(link, "link")
+        assertUnsafe(URL(fileURLWithPath: link.path + "/", isDirectory: true), "link/")
+        assertUnsafe(outside.appendingPathComponent("missing"), "no container")
+        assertUnsafe(try XCTUnwrap(URL(string: "https://example.com/tmp")), "not a file")
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path), [], "nothing was written outside")
     }
 
     func testTheTitleIsMadeFromTheFilename() {
@@ -705,6 +953,34 @@ final class YapEcosystemE1Tests: XCTestCase {
         choreographer.update(reading(.nominal), at: seconds(100))
         XCTAssertEqual(choreographer.heldThermalLevel, .serious)
         XCTAssertEqual(choreographer.nextReviewAt, seconds(130))
+    }
+
+    func testADateOrAWaitThatIsNoneDoesNotStopRecovery() throws {
+        for (asked, given) in [
+            (Double.infinity, 30.0), (-.infinity, 30), (.nan, 30), (1e300, 3_600), (3_601, 3_600), (3_600, 3_600), (0, 1), (-5, 1), (10, 10)
+        ] {
+            var choreographer = YapThermalPowerChoreographer(recoveryDwell: asked)
+            XCTAssertEqual(choreographer.recoveryDwell, given, "\(asked)")
+            choreographer.update(reading(.serious), at: now)
+            choreographer.update(reading(.nominal), at: now)
+            choreographer.update(reading(.nominal), at: now)
+            choreographer.update(reading(.nominal), at: try XCTUnwrap(choreographer.nextReviewAt))
+            choreographer.update(reading(.nominal), at: try XCTUnwrap(choreographer.nextReviewAt))
+            XCTAssertEqual(choreographer.profile, .full, "\(asked)")
+        }
+        for odd in [Double.nan, .infinity, -.infinity].map(Date.init(timeIntervalSince1970:)) {
+            var choreographer = YapThermalPowerChoreographer()
+            // Getting warmer needs no clock.
+            XCTAssertEqual(choreographer.update(reading(.critical), at: odd).cameraMaxFPS, 24)
+            choreographer.update(reading(.nominal), at: odd)
+            XCTAssertNil(choreographer.nextReviewAt)
+            choreographer.update(reading(.nominal), at: now)
+            choreographer.update(reading(.nominal), at: odd)
+            XCTAssertEqual(choreographer.nextReviewAt, seconds(30), "the wait goes on")
+            XCTAssertEqual(choreographer.heldThermalLevel, .critical)
+            choreographer.update(reading(.nominal), at: seconds(90))
+            XCTAssertEqual(choreographer.profile, .full)
+        }
     }
 
     func testLowPowerModeIsFollowedAtOnce() {
