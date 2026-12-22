@@ -510,7 +510,7 @@ enum ScreenContext {
     }
 
     /// The start of a selection. `clipped` when more than `text` was selected.
-    struct SelectionPrefix: Equatable {
+    struct SelectionPrefix: Equatable, Sendable {
         var text: String
         var clipped: Bool
     }
@@ -526,9 +526,9 @@ enum ScreenContext {
         // An app that let one question time out would do the same with the next.
         func hung(_ answer: SelectionReader.Answer) -> Bool { answer.error == .cannotComplete }
 
-        // Never read password / secure fields.
+        // Never read password / secure fields, nor one that may be: the question failed.
         let subrole = reader.attribute(kAXSubroleAttribute)
-        if hung(subrole) || subrole.value as? String == "AXSecureTextField" { return nil }
+        guard isAnswered(subrole), subrole.value as? String != "AXSecureTextField" else { return nil }
 
         /// Whether text of this length may be read whole. One that is not known may not.
         func isReadable(_ length: SelectionReader.Answer) -> Bool {
@@ -836,18 +836,39 @@ enum ScreenContext {
 
     /// Several attributes in one round trip to the other app. Missing ones are nil.
     static func attributes(_ element: AXUIElement, _ names: [String]) -> [Any?] {
+        answers(element, names).map(\.value)
+    }
+
+    /// The same, each with why it is missing. When the app does not answer at all, that is why for
+    /// every one of them.
+    static func answers(_ element: AXUIElement, _ names: [String]) -> [SelectionReader.Answer] {
         var values: CFArray?
-        guard
-            AXUIElementCopyMultipleAttributeValues(element, names as CFArray, AXCopyMultipleAttributeOptions(), &values)
-                == .success,
-            let array = values as? [Any]
-        else { return Array(repeating: nil, count: names.count) }
-        return array.map { value in
+        let error = AXUIElementCopyMultipleAttributeValues(
+            element, names as CFArray, AXCopyMultipleAttributeOptions(), &values)
+        guard error == .success, let array = values as? [Any], array.count == names.count else {
+            return Array(repeating: (error == .success ? .failure : error, nil), count: names.count)
+        }
+        return array.map { item in
+            let value = item as CFTypeRef
             // Missing attributes come back as AXValues holding an error.
-            if CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
-                return nil
+            guard CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError else {
+                return (.success, value)
             }
-            return value
+            var missing = AXError.failure
+            guard AXValueGetValue(value as! AXValue, .axError, &missing), missing != .success else {
+                return (.failure, nil)
+            }
+            return (missing, nil)
+        }
+    }
+
+    /// Whether the app said what the attribute is, or that there is none. Anything else, such as a
+    /// question that timed out, leaves it unknown.
+    static func isAnswered(_ answer: SelectionReader.Answer) -> Bool {
+        switch answer.error {
+        case .success: return answer.value != nil
+        case .noValue, .attributeUnsupported: return true
+        default: return false
         }
     }
 
