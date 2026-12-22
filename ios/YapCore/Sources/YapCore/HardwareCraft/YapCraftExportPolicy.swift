@@ -57,28 +57,40 @@ public enum YapCraftExportPolicy {
     }
 
     /// Where `filename` is inside `directory`. `nil` for anything that is not a valid
-    /// filename: it never becomes part of a path. `nil` as well when `directory`, or what is
-    /// at that name already, is a symbolic link, or cannot be looked at: a write there could
-    /// land somewhere else. Either may be missing still.
+    /// filename: it never becomes part of a path. `nil` as well when a symbolic link is
+    /// anywhere on the way there, whether it leads somewhere or nowhere, or is at that name
+    /// already, and when any of it cannot be looked at: a write there could land somewhere
+    /// else. The directory, those above it and the file may be missing still.
     ///
     /// This is how things are now, so ask right before writing, and write atomically: that
-    /// replaces a link put there since, and does not follow it.
+    /// replaces a link put at the name since, and does not follow it.
     public static func fileURL(filename: String, fileExtension: YapCraftExportExtension, in directory: URL) -> URL? {
         guard isValidFilename(filename, fileExtension: fileExtension) else { return nil }
         guard directory.isFileURL else { return nil }
-        // With a slash or a dot after it, a link is followed before it is looked at.
-        var path = directory.path
-        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
-        guard !path.isEmpty, !path.utf8.contains(0), !path.hasSuffix("/."), !path.hasSuffix("/..") else { return nil }
-        guard isMissing(path, orOfType: S_IFDIR), isMissing("\(path)/\(filename)", orOfType: S_IFREG) else { return nil }
-        return directory.appendingPathComponent(filename, isDirectory: false)
+        let path = directory.path
+        guard path.utf8.first == UInt8(ascii: "/"), !path.utf8.contains(0) else { return nil }
+        // By its bytes, as the system reads a path. A dot-dot is no way to name a directory.
+        let names = path.utf8.split(separator: UInt8(ascii: "/")).map { String(Substring($0)) }
+        guard let first = names.first, !names.contains("."), !names.contains("..") else { return nil }
+        // The system's own two links, on the way to every container and temporary folder.
+        let isSystemLink = first == "var" || first == "tmp"
+        let folder = (isSystemLink ? "/private/" : "/") + names.joined(separator: "/")
+        guard hasNoLink(folder, holding: filename) else { return nil }
+        return URL(fileURLWithPath: "/" + names.joined(separator: "/") + "/" + filename, isDirectory: false)
     }
 
-    /// Whether nothing is at `path`, or something of just this type. A link is a type of its
-    /// own, whatever it leads to.
-    private static func isMissing(_ path: String, orOfType type: mode_t) -> Bool {
+    /// Whether `folder` is reached through no link, and holds a plain file named `filename`
+    /// or nothing by that name.
+    ///
+    /// The system walks the path from the top and stops at the first link (`ELOOP`) or the
+    /// first name that is missing (`ENOENT`), so a missing folder has no link above it. Each
+    /// folder is not asked about in turn: an app may not look at all of those above its own.
+    private static func hasNoLink(_ folder: String, holding filename: String) -> Bool {
+        let descriptor = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard descriptor >= 0 else { return errno == ENOENT }
+        defer { close(descriptor) }
         var info = stat()
-        if lstat(path, &info) == 0 { return info.st_mode & S_IFMT == type }
+        if fstatat(descriptor, filename, &info, AT_SYMLINK_NOFOLLOW) == 0 { return info.st_mode & S_IFMT == S_IFREG }
         return errno == ENOENT
     }
 

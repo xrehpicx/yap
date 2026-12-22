@@ -498,6 +498,56 @@ final class YapHardwareCraftTests: XCTestCase {
         XCTAssertEqual(diff([], ["Use K" + String(repeating: "8", count: 20_000)]).newHeardTerms, [])
     }
 
+    func testAMillionLinesOfHistoryAreNotAllRead() throws {
+        // The oldest first. Kafka was there lately, and Redis a million lines ago.
+        let history = ["Use Redis"] + (0..<1_000_000).map { "Known\($0)x" } + ["Use Kafka"]
+        let after = ["Goals", "Use Kafka", "Use Redis", "Use Postgres"]
+        var result = YapWhiteboardDiff()
+        let comparing = processorSeconds {
+            result = YapWhiteboardDiffEngine.diff(
+                beforeLines: ["Goals"], afterLines: after, earlierLines: history, isEveryday: everyday
+            )
+        }
+        XCTAssertLessThan(comparing, 0.25)
+        XCTAssertEqual(result.newHeardTerms, ["Redis", "Postgres"])
+
+        // The same from the meeting's snaps, which hold the history.
+        let timeline = YapWhiteboardTimeline(snaps: [history, ["Goals"], after].enumerated().map { index, lines in
+            YapWhiteboardSnap(capturedAt: base.addingTimeInterval(Double(index) * 60), lines: lines)
+        })
+        var step: YapWhiteboardDiff?
+        XCTAssertLessThan(processorSeconds { step = timeline.diff(from: 1, to: 2, isEveryday: everyday) }, 0.25)
+        XCTAssertEqual(step, result)
+
+        // And for the terms alone, whoever asks.
+        let asking = processorSeconds {
+            _ = YapWhiteboardDiffEngine.heardTerms(in: history, knownFrom: history, isEveryday: everyday)
+        }
+        XCTAssertLessThan(asking, 2)
+    }
+
+    func testAHugeLineOfHistoryIsPassedOver() {
+        let huge = String(repeating: "Known ", count: 1_000_000)
+        var result = YapWhiteboardDiff()
+        let comparing = processorSeconds {
+            result = YapWhiteboardDiffEngine.diff(
+                beforeLines: [], afterLines: ["Use Kafka", "Use Postgres"], earlierLines: ["Use Kafka", huge],
+                isEveryday: everyday
+            )
+        }
+        XCTAssertLessThan(comparing, 0.25)
+        XCTAssertEqual(result.newHeardTerms, ["Postgres"])
+    }
+
+    func testOneDiffGivesHeardOnlySoManyTerms() {
+        let terms = diff([], (0..<5_000).map { "K\($0)x" }).newHeardTerms
+        XCTAssertEqual(terms.first, "K0x")
+        XCTAssertLessThanOrEqual(terms.count, 200)
+        // Lines with nothing on them are counted too.
+        let empty = [String](repeating: "", count: 1_000_000)
+        XCTAssertEqual(diff(empty, ["Use Kafka"]).newHeardTerms, [])
+    }
+
     func testSnapsAreNumberedInTheOrderTheyWereTaken() throws {
         func snap(_ minute: Double, _ lines: [String]) -> YapWhiteboardSnap {
             YapWhiteboardSnap(capturedAt: base.addingTimeInterval(minute * 60), lines: lines)
@@ -614,6 +664,47 @@ final class YapHardwareCraftTests: XCTestCase {
         // Neither a file nor a web address is a directory.
         XCTAssertNil(url(newName(), in: secret))
         XCTAssertNil(url(newName(), in: try XCTUnwrap(URL(string: "https://example.com/exports"))))
+    }
+
+    func testAnExportNeverGoesThroughALinkFurtherUp() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("yap-craft-\(UUID().uuidString)", isDirectory: true)
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try files.createDirectory(at: outside.appendingPathComponent("exports/deep"), withIntermediateDirectories: true)
+        try files.createDirectory(at: root.appendingPathComponent("real/exports"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        func link(_ name: String, to target: String) throws {
+            try files.createSymbolicLink(atPath: root.appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        try link("live", to: outside.path)
+        try link("beside", to: "outside")
+        try link("dead", to: root.path + "/nonexistent")
+        try link("real/inner", to: outside.path)
+        try Data("file".utf8).write(to: root.appendingPathComponent("file"))
+        let name = YapCraftExportPolicy.filename(for: UUID(), fileExtension: .mp4)
+        func url(_ path: String) -> URL? {
+            YapCraftExportPolicy.fileURL(
+                filename: name, fileExtension: .mp4, in: URL(fileURLWithPath: path, isDirectory: true)
+            )
+        }
+
+        for path in [
+            "live/exports", "live/exports/deep", "live/missing", "live/missing/deep", "beside/exports",
+            "dead/exports", "dead/exports/deep", "real/inner/exports", "real/inner/missing", "live//exports/",
+            "live/../real/exports", "real/../live/exports", "missing/../live/exports", "file/exports",
+        ] {
+            XCTAssertNil(url(root.path + "/" + path), path)
+        }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path), ["exports"])
+
+        // No link on the way, there already or not yet.
+        for path in ["real/exports", "real/later", "later/exports/deep"] {
+            XCTAssertEqual(url(root.path + "/" + path)?.path, "\(root.path)/\(path)/\(name)")
+        }
+        // The system's own two links are on the way to every container and temporary folder.
+        for path in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            XCTAssertEqual(url(path)?.path, "\(path)/\(name)")
+        }
     }
 
     func testAnExtensionIsNeverAPath() {

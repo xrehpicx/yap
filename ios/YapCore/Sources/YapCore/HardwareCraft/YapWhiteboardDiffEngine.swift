@@ -59,10 +59,16 @@ public struct YapWhiteboardDiff: Codable, Equatable, Sendable {
 public enum YapWhiteboardDiffEngine {
     /// Two lines at least this alike are one line that was changed.
     static let modifiedSimilarity = 0.6
-    /// With more text than this on the two boards together, in bytes, it is no whiteboard: a
-    /// full page of print is about 4,000. Its lines are then compared just as they were
-    /// read, none are paired, and nothing on it is taken for Heard.
+    /// With more text than this on the two boards together, in bytes and one more for every
+    /// line, it is no whiteboard: a full page of print is about 4,000. Its lines are then
+    /// compared just as they were read, none are paired, and nothing on it is taken for Heard.
     static let boardLimit = 100_000
+    /// How much of the older photos is read for terms that are not new, counted the same way
+    /// and from the latest back: some hundred boards of a few words a line. A term that was
+    /// only there before that counts as new again.
+    static let historyLimit = 50_000
+    /// And how many of their lines are looked at, those too long to be read among them.
+    static let historyLineLimit = 5_000
     /// With more unmatched pairs than this to compare, none are: a page of dense text is
     /// not a whiteboard, and its lines are reported as added and removed.
     static let pairLimit = 20_000
@@ -81,10 +87,13 @@ public enum YapWhiteboardDiffEngine {
     /// misread. After that no more are taken: Heard is better without a term than with a
     /// misread one.
     static let termWorkLimit = 4_000_000
+    /// No more terms than this are taken from one diff.
+    static let termCountLimit = 200
 
     /// - Parameters:
-    ///   - earlierLines: what was on the board before `beforeLines`, in older photos. A term
-    ///     found there is not a new one.
+    ///   - earlierLines: what was on the board before `beforeLines`, in older photos, the
+    ///     oldest first. A term found there is not a new one. Only the latest are read, up
+    ///     to `historyLimit`.
     ///   - isEveryday: whether a word is ordinary English. `nil` without a word list: then
     ///     only words that look technical ("gRPC", "K8s"), and names inside a sentence, are
     ///     taken for Heard.
@@ -94,7 +103,7 @@ public enum YapWhiteboardDiffEngine {
         earlierLines: [String] = [],
         isEveryday: ((String) -> Bool)? = YapWhiteboardDiffEngine.wordList
     ) -> YapWhiteboardDiff {
-        let size = beforeLines.reduce(0) { $0 + $1.utf8.count } + afterLines.reduce(0) { $0 + $1.utf8.count }
+        let size = beforeLines.reduce(0) { $0 + cost($1) } + afterLines.reduce(0) { $0 + cost($1) }
         let isBoard = size <= boardLimit
         let before = beforeLines.compactMap { isBoard ? Line($0) : Line(asRead: $0) }
         let after = afterLines.compactMap { isBoard ? Line($0) : Line(asRead: $0) }
@@ -126,7 +135,8 @@ public enum YapWhiteboardDiffEngine {
             },
             newHeardTerms: !isBoard ? [] : heardTerms(
                 in: fresh.map { after[$0].text },
-                knownFrom: beforeLines + earlierLines,
+                knownFrom: beforeLines,
+                earlier: earlierLines,
                 isEveryday: isEveryday
             )
         )
@@ -135,6 +145,29 @@ public enum YapWhiteboardDiffEngine {
     /// The system's word list, when there is one.
     public static var wordList: ((String) -> Bool)? {
         YapLexicon.hasWordList ? YapLexicon.isEveryday : nil
+    }
+
+    /// What a line takes of a limit: its bytes, and one more, so that empty ones count too.
+    private static func cost(_ line: String) -> Int {
+        line.utf8.count + 1
+    }
+
+    /// The first of `lines` that fit in `limit` together, looking at no more than
+    /// `lineLimit` of them. One that does not fit is passed over.
+    private static func fitting(_ lines: some Sequence<String>, limit: Int, lineLimit: Int) -> [String] {
+        var left = limit
+        return lines.prefix(lineLimit).filter { line in
+            guard cost(line) <= left else { return false }
+            left -= cost(line)
+            return true
+        }
+    }
+
+    /// The part of the older photos that is read, the oldest first.
+    /// - Parameter newestFirst: their lines, from the latest back. Best a lazy sequence: no
+    ///   more of it is made than is looked at.
+    fileprivate static func history(_ newestFirst: some Sequence<String>) -> [String] {
+        fitting(newestFirst, limit: historyLimit, lineLimit: historyLineLimit).reversed()
     }
 
     /// Two readings of one line have one key: what is left of `line` without case, accents,
@@ -288,13 +321,19 @@ public enum YapWhiteboardDiffEngine {
 
     // MARK: Heard
 
-    /// Names and technical terms in `lines` that are not in `knownFrom`, each once, in order.
+    /// Names and technical terms in `lines` that are not in `knownFrom` or `earlier`, each
+    /// once, in order. No more is read of any of them than of a board, or of its history.
     static func heardTerms(
         in lines: [String],
         knownFrom: [String],
+        earlier: [String] = [],
         isEveryday: ((String) -> Bool)?
     ) -> [String] {
-        let known = Set(knownFrom.flatMap(candidates).map { $0.lowercased() })
+        let lines = fitting(lines, limit: boardLimit, lineLimit: boardLimit)
+        // A line that stayed on the board is in every photo, and is read once.
+        let old = Set(fitting(knownFrom, limit: boardLimit, lineLimit: boardLimit))
+            .union(history(earlier.lazy.reversed()))
+        let known = Set(old.flatMap(candidates).map { $0.lowercased() })
         let knownSpellings = known.filter { $0.count >= 5 }.map(Spelling.init)
         let knownLength = knownSpellings.reduce(0) { $0 + $1.bytes.count }
         var work = 0
@@ -321,6 +360,7 @@ public enum YapWhiteboardDiffEngine {
                     if knownSpellings.contains(where: spelling.isMisreading) { continue }
                 }
                 terms.append(word)
+                if terms.count == termCountLimit { return terms }
             }
         }
         return terms
@@ -497,7 +537,9 @@ public struct YapWhiteboardTimeline: Equatable, Sendable {
         return YapWhiteboardDiffEngine.diff(
             beforeLines: snaps[earlier].lines,
             afterLines: snaps[later].lines,
-            earlierLines: snaps[..<earlier].flatMap(\.lines),
+            earlierLines: YapWhiteboardDiffEngine.history(
+                snaps[..<earlier].lazy.reversed().flatMap { $0.lines.lazy.reversed() }
+            ),
             isEveryday: isEveryday
         )
     }
