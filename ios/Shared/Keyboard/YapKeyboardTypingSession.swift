@@ -171,10 +171,19 @@ public final class YapKeyboardTypingSession: ObservableObject {
             unigrams: 1_000, bigrams: 2_000, trigrams: 500, swipeCorrections: 64, refusals: 64, emoji: 16
         )
     )
-    /// Privacy Lock: nothing typed is noted, not even for as long as the keyboard is up.
+    /// Privacy Lock: nothing typed is noted, not even for as long as the keyboard is up, and
+    /// what was noted before it went on is forgotten.
     public var isPrivacyLocked: Bool {
         get { recentWriting.isPrivacyLocked }
-        set { recentWriting.isPrivacyLocked = newValue }
+        set {
+            guard recentWriting.isPrivacyLocked != newValue else { return }
+            recentWriting.isPrivacyLocked = newValue
+            // The bar may be showing a word it was just told to forget. One that was never
+            // asked for has nothing to show, and the text field is not to be asked yet.
+            guard requestedGeneration != nil else { return }
+            requestedGeneration = nil
+            refreshQuickType()
+        }
     }
     private var lastDocumentID: String?
     private var retryScheduled = false

@@ -540,6 +540,9 @@ struct KeyboardSandboxView: View {
         .onChange(of: model.keyboardPreferences) { _, preferences in
             sandbox.apply(preferences)
         }
+        .onChange(of: model.settings.privacyLockEnabled, initial: true) { _, isLocked in
+            sandbox.session.isPrivacyLocked = isLocked
+        }
         .onChange(of: sandbox.mode) { _, mode in
             // One keyboard at a time: the real one goes down for the preview, and a
             // dictation into the preview has nowhere to go once it is off screen.

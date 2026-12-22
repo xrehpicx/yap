@@ -5,6 +5,11 @@ import Foundation
 /// same for every word it is held against.
 struct YapGlideStroke {
     static let samples = YapGlideDecoder.sampleCount
+    /// The most points a path is followed key by key at.
+    static let maximumFineSamples = 96
+    /// No finger is this far from the keys, in key widths: a hundred keyboards away. A path
+    /// with such a point in it is not one, and its squares could overflow.
+    static let maximumCoordinate = 1_000.0
 
     let length: Double
     let startX: Double, startY: Double
@@ -23,12 +28,15 @@ struct YapGlideStroke {
     /// How far along the path each key is passed, from 0 to 1, and passed again if it is.
     let firstVisit: [Double], secondVisit: [Double]
 
-    /// `nil` for a path that goes nowhere.
+    /// `nil` for a path that goes nowhere, or anywhere no finger can.
     init?(path: [CGPoint], geometry: YapGlideKeyboardGeometry) {
         guard path.count >= 2 else { return nil }
         let unit = Double(geometry.keyPitch)
         let rawX = path.map { Double($0.x) / unit }
         let rawY = path.map { Double($0.y) / unit }
+        // Never true of NaN or infinity, either.
+        func isReachable(_ value: Double) -> Bool { abs(value) <= Self.maximumCoordinate }
+        guard rawX.allSatisfy(isReachable), rawY.allSatisfy(isReachable) else { return nil }
         let length = Self.length(rawX, rawY)
         guard length > 0.4, length.isFinite else { return nil }
         self.length = length
@@ -57,7 +65,8 @@ struct YapGlideStroke {
         self.gap = gap
 
         // A finer copy for following the path key by key: a point every fifth of a key.
-        let count = min(max(Int(length / 0.2), Self.samples), 96)
+        // Held to its limits before it is made an `Int`, which traps on what does not fit.
+        let count = Int(min(max(length / 0.2, Double(Self.samples)), Double(Self.maximumFineSamples)))
         let fine = Self.resample(rawX, rawY, length: length, samples: count)
         corners = Self.corners(fine.x, fine.y).map { (fine.x[$0], fine.y[$0]) }
 

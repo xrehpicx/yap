@@ -191,6 +191,42 @@ final class YapGlideDecoderTests: XCTestCase {
         XCTAssertTrue(read.isEmpty, "\(read.map(\.word))")
     }
 
+    /// Finite or not, no coordinate may trap on its way to being a number of samples.
+    func testCoordinatesNoFingerCanReachReadAsNothing() {
+        let extremes: [CGFloat] = [
+            1e154, -1e154, 1e20, -1e20, 1e300, .greatestFiniteMagnitude, -.greatestFiniteMagnitude,
+            .infinity, -.infinity, .nan
+        ]
+        let word = geometry.idealPath(for: "hello")
+        for a in extremes {
+            for path in [[.zero, CGPoint(x: a, y: 0)], [.zero, CGPoint(x: 0, y: a)], [CGPoint(x: a, y: a), .zero],
+                         word + [CGPoint(x: a, y: 0)], [CGPoint(x: 0, y: a)] + word,
+                         [CGPoint(x: a, y: a), CGPoint(x: a, y: a)]] {
+                XCTAssertTrue(decoder.decode(path: path, geometry: geometry).isEmpty, "\(path)")
+            }
+            for b in extremes {
+                let path = [CGPoint(x: a, y: b), .zero, CGPoint(x: b, y: a), CGPoint(x: -a, y: -b)]
+                XCTAssertTrue(decoder.decode(path: path, geometry: geometry).isEmpty, "\(path)")
+            }
+        }
+        // A deck no real one is like, under an ordinary path.
+        for pitch in [0, -39, 1e-300, 1e300, .infinity, .nan, .leastNonzeroMagnitude] as [CGFloat] {
+            let odd = YapGlideKeyboardGeometry(centers: geometry.centers, keyPitch: pitch)
+            _ = decoder.decode(path: word, geometry: odd)
+        }
+        for center in extremes {
+            let odd = YapGlideKeyboardGeometry(
+                centers: [CGPoint](repeating: CGPoint(x: center, y: center), count: 26), keyPitch: geometry.keyPitch
+            )
+            _ = decoder.decode(path: word, geometry: odd)
+        }
+        // As long and as far as the limits let through, there and back many times.
+        let far = geometry.keyPitch * YapGlideStroke.maximumCoordinate * 0.999
+        let long = (0..<10_000).map { CGPoint(x: $0 % 2 == 0 ? far : -far, y: $0 % 2 == 0 ? -far : far) }
+        XCTAssertTrue(decoder.decode(path: long, geometry: geometry).isEmpty)
+        XCTAssertEqual(decoder.decode(path: word, geometry: geometry).first?.word, "hello")
+    }
+
     // MARK: Speed and accuracy
 
     #if DEBUG

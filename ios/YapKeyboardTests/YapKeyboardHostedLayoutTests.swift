@@ -554,6 +554,52 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         real.end()
     }
 
+    /// A word only the user knows can be swiped once it has been typed twice. Privacy Lock
+    /// going on has the open keyboard forget it, off the bar as well, and unlocking does
+    /// not bring it back.
+    func testPrivacyLockMakesAnOpenKeyboardForgetTheWordsTypedOnIt() throws {
+        var settings = YapKeyboardRuntimeSettings.default
+        settings.defaultToABC = true
+        settings.autoCorrection = false
+        let bridge = YapInMemoryTextBridge(text: "")
+        let session = YapKeyboardTypingSession(bridge: bridge, settings: settings)
+        session.begin(field: YapKeyboardFieldContext())
+        let snapshot = YapTouchArbiter(layout: YapKeyLayoutRequest(availableWidth: 402)).snapshot
+        let geometry = try XCTUnwrap(YapGlideKeyboardGeometry(snapshot: snapshot))
+        func type(_ text: String) {
+            for letter in text {
+                let now = YapKeyboardTypingSession.now()
+                if letter == " " {
+                    session.space(now: now)
+                } else {
+                    session.character(String(letter), isShiftChord: false, now: now)
+                }
+            }
+        }
+        func swipedWord() -> String {
+            let before = bridge.text
+            session.glide(
+                points: geometry.idealPath(for: "xylotest"), snapshot: snapshot, now: YapKeyboardTypingSession.now())
+            return String(bridge.text.dropFirst(before.count)).lowercased()
+        }
+        func barShowsIt() -> Bool { String(describing: session.quickType).lowercased().contains("xylotest") }
+
+        XCTAssertFalse(swipedWord().contains("xylotest"), "no list has it")
+        type(" xylotest xylotest xylotest and ")
+        XCTAssertTrue(swipedWord().contains("xylotest"), "typed often enough to be swiped")
+        type(" xylot")
+        wait { barShowsIt() }
+        XCTAssertTrue(barShowsIt())
+
+        session.isPrivacyLocked = true
+        wait { !barShowsIt() }
+        XCTAssertFalse(barShowsIt(), "still on the bar under the lock")
+        session.isPrivacyLocked = false
+        type(" ")
+        XCTAssertFalse(swipedWord().contains("xylotest"), "came back after the lock")
+        session.end()
+    }
+
     // MARK: - Voice-Only
 
     func testTheVoiceKeyboardFillsTheHostFromNoWidthAtAll() throws {

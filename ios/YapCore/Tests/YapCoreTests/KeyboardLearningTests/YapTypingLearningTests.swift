@@ -212,12 +212,13 @@ final class YapTypingLearningTests: XCTestCase {
     }
 
     func testASuggestionTakenForAHiddenWordIsNotLearned() {
-        for _ in 0..<2 { model.recordWord("Oluwaseun", isSensitiveField: false) }
-        let known = model.weight(of: "Oluwaseun")
         let harness = harness("ping ")
         model.isPrivacyLocked = true
         harness.type("Oluwaseu")
         model.isPrivacyLocked = false
+        // Known from elsewhere: the lock wiped whatever was known before it.
+        for _ in 0..<2 { model.recordWord("Oluwaseun", isSensitiveField: false) }
+        let known = model.weight(of: "Oluwaseun")
         harness.type("n")
         harness.backspace()
         harness.suggestion(slot: 1)
@@ -227,11 +228,12 @@ final class YapTypingLearningTests: XCTestCase {
     }
 
     func testAHiddenWordIsNotKeptAsTheWordBeforeAnother() {
-        for word in ["secret", "plans", "now"] { model.recordWord(word, isSensitiveField: false) }
         let harness = harness()
         model.isPrivacyLocked = true
         harness.type("my secret ")
         model.isPrivacyLocked = false
+        // Known words, so that a pair with one of them could be kept.
+        for word in ["secret", "plans", "now"] { model.recordWord(word, isSensitiveField: false) }
         harness.type("plans now ")
         harness.coordinator.handleDisappear()
         XCTAssertEqual(model.counts.bigrams, 1, "plans, now")
