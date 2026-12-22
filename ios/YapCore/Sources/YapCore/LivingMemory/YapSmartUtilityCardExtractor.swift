@@ -5,6 +5,10 @@ import Foundation
 ///
 /// Nothing in here logs, and nothing that calls it should log what goes in or comes out.
 public enum YapSmartUtilityCardExtractor {
+    /// The most that is looked at, whatever is handed over. No photo has this much on it.
+    static let maxBytes = 64 * 1024
+    static let maxLines = 1_000
+
     /// The cards in `text`, one line of the photo per line (`YapVisualOCRText.assemble`).
     ///
     /// Usually one or none. A café's receipt with the Wi-Fi password at the bottom gives two.
@@ -15,21 +19,44 @@ public enum YapSmartUtilityCardExtractor {
         lifetime: TimeInterval? = YapSmartUtilityCard.defaultLifetime
     ) -> [YapSmartUtilityCard] {
         var contents: [YapSmartUtilityCard.Content] = []
+        let text = bounded(text)
+        let lines = lines(text)
+        let rows = rows(lines)
         // The code is read before the text is tidied: spaces in a password count.
-        if let wifi = wifiCode(in: String(text.prefix(YapVisualOCRText.maxCharacters))) ?? wifiPlacard(in: lines(text)) {
+        if let wifi = wifiCode(in: text) ?? wifiPlacard(in: lines) {
             contents.append(.wifi(wifi))
         }
-        if let receipt = receipt(in: lines(text)) {
+        if let receipt = receipt(in: rows) {
             contents.append(.receipt(receipt))
-        } else if let menu = menu(in: lines(text)) {
+        } else if let menu = menu(in: rows, isCalledMenu: lines.contains { menuWord.matches($0) }) {
             contents.append(.menu(menu))
         }
         return contents.map { YapSmartUtilityCard(content: $0, createdAt: now, lifetime: lifetime) }
     }
 
-    private static func lines(_ text: String) -> [String] {
-        // Nothing on a placard, a receipt or a menu is a paragraph.
-        YapVisualOCRText.clean(text)?.components(separatedBy: "\n").filter { $0.count <= 200 } ?? []
+    /// The start of `text`, at most `maxBytes` and `maxLines` of it. Takes no longer for a
+    /// text of many megabytes than for one just over the limit.
+    static func bounded(_ text: String) -> String {
+        let head = text.utf8.prefix(maxBytes + 1)
+        var kept = text[...]
+        if head.count > maxBytes {
+            kept = String(decoding: head.prefix(maxBytes), as: UTF8.self)[...]
+            // The line it was cut in goes too: half a password is worse than none.
+            kept = kept.lastIndex(where: \.isNewline).map { kept[..<$0] } ?? ""
+        }
+        let lines = kept.split(maxSplits: maxLines, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard lines.count > maxLines else { return String(kept) }
+        return String(kept[..<lines[maxLines - 1].endIndex])
+    }
+
+    private static func lines(_ bounded: String) -> [String] {
+        guard let text = YapVisualOCRText.clean(bounded) else { return [] }
+        var lines = text.components(separatedBy: "\n")
+        // Cut off by `clean`, most likely in the middle of a line.
+        if text.count >= YapVisualOCRText.maxCharacters { lines.removeLast() }
+        // Nothing on a placard, a receipt or a menu is a paragraph. A character can be any
+        // number of bytes, so those are counted as well.
+        return lines.filter { $0.utf8.count <= 800 && $0.count <= 200 }
     }
 
     // MARK: - Wi-Fi QR code
@@ -218,9 +245,11 @@ public enum YapSmartUtilityCardExtractor {
         return tail == 2 && tail < digits.count ? number : number * 100
     }
 
+    private typealias Row = (text: String, priced: PricedLine?)
+
     /// The lines with an amount, and the name for one that stands on a line of its own.
-    private static func rows(_ lines: [String]) -> [(text: String, priced: PricedLine?)] {
-        var rows: [(text: String, priced: PricedLine?)] = []
+    private static func rows(_ lines: [String]) -> [Row] {
+        var rows: [Row] = []
         for given in lines {
             var line = given
             guard var found = priced(line) else {
@@ -276,7 +305,7 @@ public enum YapSmartUtilityCardExtractor {
         #"^(?:(?:customer\s+|sales\s+)?(?:receipt|copy)|tax\s+invoice|invoice|thank\s+you|welcome|order|date|time|table|server|check|guests?|tel|phone)\b"#
     )
 
-    static func receipt(in lines: [String]) -> YapReceiptCard? {
+    private static func receipt(in rows: [Row]) -> YapReceiptCard? {
         var card = YapReceiptCard()
         var taxes: [Int] = []
         var totalTax: Int?
@@ -284,7 +313,7 @@ public enum YapSmartUtilityCardExtractor {
         var header: [String] = []
         var isPastItems = false
 
-        for row in rows(lines) {
+        for row in rows {
             // "Suggested tip": what follows is what could be paid, not what was.
             if suggestion.matches(row.text) { break }
             guard let priced = row.priced else {
@@ -340,25 +369,23 @@ public enum YapSmartUtilityCardExtractor {
     )
     /// "Cacio e Pepe 19". Only believed on what calls itself a menu and prints no price in
     /// any other way: on one that does, it is "Open until 10".
-    private static let barePrice = Pattern(#"^(.*\p{L}.*?)[\s.…·\-–—]+(\d{1,3})$"#)
+    private static let barePrice = Pattern(#"[\s.…·\-–—](\d{1,3})$"#)
     private static let dietaryMark = Pattern(#"\s*[(\[](?:v|vg|ve|gf|df|n|vegan|vegetarian|gluten[-\s]free)(?:\s*[,/]\s*(?:v|vg|ve|gf|df|n))*[)\]]\s*$"#)
     private static let description = Pattern(#"\s+[-–—|]\s+.*$"#)
     private static let numbering = Pattern(#"^\d{1,3}[.)]\s*"#)
 
-    static func menu(in lines: [String]) -> YapMenuCard? {
-        let isCalledMenu = lines.contains { menuWord.matches($0) }
+    private static func menu(in rows: [Row], isCalledMenu: Bool) -> YapMenuCard? {
         var card = YapMenuCard(dishes: [])
         var seen = Set<String>()
-        let rows = rows(lines)
         let hasBarePrices = isCalledMenu && !rows.contains { $0.priced != nil }
 
         for row in rows {
             var line: PricedLine
             if let found = row.priced {
                 line = found
-            } else if hasBarePrices, let groups = barePrice.groups(in: row.text)?.groups,
-                      let name = groups[1], let price = groups[2].flatMap({ Int($0) }) {
-                line = PricedLine(name: name, amount: price * 100, symbol: nil)
+            } else if hasBarePrices, let match = barePrice.groups(in: row.text),
+                      let price = match.groups[1].flatMap({ Int($0) }) {
+                line = PricedLine(name: String(row.text[..<match.range.lowerBound]), amount: price * 100, symbol: nil)
             } else {
                 continue
             }

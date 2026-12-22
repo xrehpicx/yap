@@ -185,6 +185,7 @@ final class YapLivingMemoryTests: XCTestCase {
             XCTAssertEqual(label(exact, known: true), "", exact)
         }
         XCTAssertTrue(chapters([("37.7599, -122.4148", at(8), false)]).isEmpty)
+        XCTAssertTrue(chapters([("37 45 35 N, 122 24 53 W", at(8), true)]).isEmpty)
 
         // The same goes for what is read back, and there is no field for anything else.
         let json = #"{"label":"742 Valencia St","enteredAt":0,"latitude":37.7599,"longitude":-122.4148}"#
@@ -192,6 +193,59 @@ final class YapLivingMemoryTests: XCTestCase {
         XCTAssertEqual(visit.label, "Valencia St")
         let stored = try JSONSerialization.jsonObject(with: JSONEncoder().encode(visit)) as? [String: Any]
         XCTAssertEqual(stored.map { Set($0.keys) }, ["label", "enteredAt", "isKnownPlace"])
+    }
+
+    func testCoordinatesAreRefusedHoweverTheyAreWritten() {
+        let coordinates = [
+            // Degrees, minutes and seconds
+            "37 45 35 N, 122 24 53 W", "37 45 35 N 122 24 53 W", "37 45 35N,122 24 53W", "N 37 45 35, W 122 24 53",
+            "N37 45 35 W122 24 53", "37/45/35 N / 122/24/53 W", "37-45-35-N 122-24-53-W", "37:45:35N 122:24:53W",
+            "37,45,35,N,122,24,53,W", "37 45 35.2 n, 122 24 53.9 w", "37 45 35 S; 122 24 53 E",
+            "37°45'35\"N 122°24'53\"W", "37° 45′ 35″ N, 122° 24′ 53″ W", "37º45'35\" N", "37 45' 35\" N, 122 24' 53\" W",
+            "37 45’ 35” N", "37d45m35sN 122d24m53sW", "37 deg 45 min 35 sec North, 122 deg 24 min 53 sec West",
+            "37 degrees 45 minutes and 35 seconds north", "374535N 1222453W", "N374535 W1222453", "374535N1222453W",
+            "３７ ４５ ３５ Ｎ, １２２ ２４ ５３ Ｗ",
+            // Without a side, or only one of the two axes
+            "37 45 35, 122 24 53", "37 45 35", "-37 45 35, +122 24 53", "37 45 35 N", "W 122 24 53",
+            // Degrees and minutes, or degrees alone
+            "37 45 N, 122 24 W", "N 37 45 W 122 24", "37 45.58 N", "37 45 N", "37 45, 122 24", "37.7 N, 122.4 W",
+            "37 N 122 W", "Lat 37 Long 122", "37 45 N, 122 24 O",
+            // Among words
+            "Home 37 45 35 N, 122 24 53 W", "Home (37 45 35 N, 122 24 53 W)", "37 45 35 N, 122 24 53 W Home",
+        ]
+        for text in coordinates {
+            for known in [true, false] {
+                let visit = YapPlaceVisit(label: text, enteredAt: at(8), isKnownPlace: known)
+                XCTAssertEqual(visit.label, "", "\(text), known: \(known)")
+            }
+        }
+    }
+
+    func testHouseNumbersAreAlwaysStripped() throws {
+        let labels = [
+            "742 Valencia": "Valencia", "742 Valencia St": "Valencia St", "Valencia 742": "Valencia",
+            "#742 Valencia": "Valencia", "No. 742 Valencia": "Valencia", "742, Valencia St": "Valencia St",
+            "742-Valencia": "Valencia", "742Valencia": "Valencia", "Valencia #742": "Valencia", "Valencia-742": "Valencia",
+            "740-742 Valencia": "Valencia", "742B Valencia": "Valencia", "742 1/2 Valencia St": "Valencia St",
+            "Home (742 Valencia)": "Home (Valencia)", "Home: 742 Valencia": "Home: Valencia", "Home 742": "Home",
+            "Hauptstraße12": "Hauptstraße", "12-14 N Main St": "N Main St", "450 W 42nd St": "W 42nd St",
+            "742Thornton": "Thornton", "741Stevenson": "Stevenson", "742AB Valencia": "AB Valencia", "742A1 Valencia": "Valencia",
+            "742": "", "742B": "", "#742": "",
+            // Numbers that are the name.
+            "24th St": "24th St", "742 24th St": "24th St", "Pier 39": "Pier 39", "Highway 101": "Highway 101", "I-80": "I-80",
+            "1st Ave": "1st Ave", "22nd St": "22nd St", "3rd St": "3rd St",
+            "24 Hour Fitness": "24 Hour Fitness", "7-Eleven": "7-Eleven", "Joe's 24th": "Joe's 24th",
+            "Home": "Home", "Office": "Office", "Casino Royale": "Casino Royale",
+        ]
+        for (raw, expected) in labels {
+            for known in [true, false] {
+                let visit = YapPlaceVisit(label: raw, enteredAt: at(8), isKnownPlace: known)
+                XCTAssertEqual(visit.label, expected, "\(raw), known: \(known)")
+                // Reading it back changes nothing more.
+                XCTAssertEqual(try JSONDecoder().decode(YapPlaceVisit.self, from: JSONEncoder().encode(visit)), visit)
+            }
+        }
+        XCTAssertEqual(chapters([("742 Valencia", at(8), true)]).map(\.title), ["Morning at Valencia"])
     }
 
     // MARK: - Dossier
@@ -236,6 +290,24 @@ final class YapLivingMemoryTests: XCTestCase {
         let card = dossier("Maya Chen", loops: [loop], talks: [other])
         XCTAssertEqual(card?.isEmpty, true)
         XCTAssertEqual(dossier("Maya", loops: [loop])?.openLoops, ["Call back"])
+    }
+
+    func testDossierRefusesAFirstNameSeveralPeopleHave() {
+        let loops = ["Maya Chen", "Maya Patel", "Maya"].map {
+            YapDossierOpenLoop(text: "From \($0)", createdAt: at(9), people: [$0])
+        }
+        for name in ["Maya", " maya ", "Máya"] { XCTAssertNil(dossier(name, loops: loops), name) }
+        // The full names still work, and leave out what could be the other's.
+        XCTAssertEqual(dossier("Maya Chen", loops: loops)?.openLoops, ["From Maya Chen"])
+        XCTAssertEqual(dossier("Maya Patel", loops: loops)?.openLoops, ["From Maya Patel"])
+        // Wherever the namesakes turn up, and with nothing under the bare name.
+        let item = YapDossierSavedItem(kind: .link, title: "Link", mentionedAt: at(9), people: ["Maya Chen"])
+        let talk = YapDossierConversation(date: at(9), participants: ["You", "Maya Patel"], summary: "Hi")
+        XCTAssertNil(dossier("Maya", loops: [loops[2]], items: [item], talks: [talk]))
+        XCTAssertNil(dossier("Maya", items: [item], talks: [talk]))
+        // One Maya is no question, and the lock comes first.
+        XCTAssertEqual(dossier("Maya", loops: [loops[0], loops[2]])?.openLoops.count, 2)
+        XCTAssertEqual(dossier("Maya", loops: loops, locked: true)?.isPrivacyLocked, true)
     }
 
     func testDossierNeedsARealName() {
@@ -506,6 +578,57 @@ final class YapLivingMemoryTests: XCTestCase {
             .init(name: "Pho", price: 1), .init(name: "PHO", price: 1), .init(name: "7 A", price: 1),
         ])
         XCTAssertEqual(odd.heardTerms, ["Pho"])
+    }
+
+    // MARK: - Huge input
+
+    /// Processor time of this thread, which other work on the machine does not add to. The
+    /// best of a few, so that the first use of a pattern is not counted.
+    private func milliseconds(_ work: () -> Void) -> Double {
+        (0..<5).map { _ in
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            work()
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
+        }.min() ?? .infinity
+    }
+
+    func testHugeTextIsCutBeforeItIsRead() {
+        let huge: [(String, String)] = [
+            ("lines", String(repeating: "Oat Milk Latte 4.50\n", count: 250_000)),
+            ("short lines", String(repeating: "a\n", count: 2_000_000)),
+            ("blank lines", String(repeating: "\n", count: 4_000_000)),
+            ("windows lines", String(repeating: "a 1\r\n", count: 1_000_000)),
+            ("spaces", String(repeating: " ", count: 4_000_000)),
+            ("one line", String(repeating: "x", count: 4_000_000)),
+            ("labels", String(repeating: "Network: a Password:\n", count: 250_000)),
+            ("menu", "Menu\n" + String(repeating: String(repeating: "a", count: 40) + String(repeating: ".", count: 40) + "1234\n", count: 50_000)),
+            ("accents", "e" + String(repeating: "\u{301}", count: 2_000_000)),
+            ("emoji", String(repeating: "👩‍👩‍👧‍👦\n", count: 200_000)),
+        ]
+        for (name, text) in huge {
+            let kept = YapSmartUtilityCardExtractor.bounded(text)
+            XCTAssertLessThanOrEqual(kept.utf8.count, 64 * 1024, name)
+            XCTAssertLessThanOrEqual(kept.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count, 1_000, name)
+            XCTAssertTrue(text.utf8.starts(with: kept.utf8), name)
+            let time = milliseconds { _ = YapSmartUtilityCardExtractor.cards(from: text, now: at(12)) }
+            XCTAssertLessThan(time, 50, name)
+        }
+    }
+
+    func testWhatComesFirstInAHugeTextIsStillRead() {
+        let filler = String(repeating: "lorem ipsum\n", count: 300_000)
+        assertWiFi("WIFI:T:WPA;S:Loft;P:sesame  99;;\n" + filler, "Loft", "sesame  99")
+        assertWiFi("Network: Loft\nPassword: sesame99\n" + filler, "Loft", "sesame99")
+        XCTAssertEqual(receipt(dinner + "\n" + filler), receipt(dinner))
+        XCTAssertNil(wifi(filler + "Network: Loft\nPassword: sesame99"))
+        // Never half a password, wherever the text is cut.
+        for length in 5_960...6_010 {
+            let text = "SSID: Loft\n" + String(repeating: "a\n", count: 10)
+                + String(repeating: String(repeating: "b", count: 99) + "\n", count: 59)
+            let padding = String(repeating: "c", count: max(0, length - text.count - 20))
+            let found = wifi(text + padding + "\nPassword: sesame99sesame99")
+            XCTAssertTrue(found?.password == nil || found?.password == "sesame99sesame99", "\(length)")
+        }
     }
 
     // MARK: - Cards

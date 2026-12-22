@@ -96,8 +96,9 @@ public enum YapPersonDossierBuilder {
 
     /// The card for `personName`: the name on a voiceprint, or on an invitation.
     ///
-    /// `nil` for a name Yap made up ("Speaker 2"), which could be anybody. With Privacy
-    /// Lock on, the card is a locked one and nothing handed over is read.
+    /// `nil` for a name Yap made up ("Speaker 2"), which could be anybody, and for a bare
+    /// "Maya" when there is more than one Maya to choose from. With Privacy Lock on, the
+    /// card is a locked one and nothing handed over is read.
     public static func build(
         personName: String,
         openLoops: [YapDossierOpenLoop],
@@ -113,6 +114,7 @@ public enum YapPersonDossierBuilder {
             name: name,
             everyone: openLoops.flatMap(\.people) + savedItems.flatMap(\.people) + conversations.flatMap(\.participants)
         )
+        guard !person.isAmbiguous else { return nil }
 
         var seenLoops = Set<String>()
         let loops = newestFirst(openLoops, by: \.createdAt)
@@ -161,6 +163,10 @@ public enum YapPersonDossierBuilder {
         private let name: String
         private let first: String
         private let firstNameIsEnough: Bool
+
+        /// Only a first name was asked for, and several people have it. What is filed under
+        /// the bare name is no safer: it could be about any of them.
+        var isAmbiguous: Bool { name == first && !firstNameIsEnough }
 
         init(name: String, everyone: [String]) {
             let key = YapLivingMemoryText.key(name)

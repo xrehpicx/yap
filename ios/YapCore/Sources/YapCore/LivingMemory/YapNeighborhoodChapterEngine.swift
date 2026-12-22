@@ -14,7 +14,7 @@ public struct YapPlaceVisit: Codable, Equatable, Sendable {
 
     /// The label is made coarse here, so an exact address or a coordinate is never stored.
     public init(label: String, enteredAt: Date, isKnownPlace: Bool) {
-        self.label = YapNeighborhoodChapterEngine.coarseLabel(label, isKnownPlace: isKnownPlace) ?? ""
+        self.label = YapNeighborhoodChapterEngine.coarseLabel(label) ?? ""
         self.enteredAt = enteredAt
         self.isKnownPlace = isKnownPlace
     }
@@ -113,38 +113,110 @@ public enum YapNeighborhoodChapterEngine {
 
     /// A label no more exact than a street or a neighborhood: "742 Valencia St, San
     /// Francisco 94110" is "Valencia St". `nil` for a coordinate or a plus code, which are
-    /// not names. What the user called a place themselves ("24 Hour Fitness") keeps its
-    /// numbers, unless it is a street address.
-    static func coarseLabel(_ raw: String, isKnownPlace: Bool) -> String? {
-        guard var label = YapLivingMemoryText.line(raw, limit: 200) else { return nil }
-        for pattern in exactPatterns where label.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
-            return nil
+    /// not names.
+    ///
+    /// Places the user named get no exception. "742 Valencia" is just as exact when it was
+    /// typed in, and nothing tells it from "99 Ranch", so that loses its number as well.
+    static func coarseLabel(_ raw: String) -> String? {
+        guard let label = YapLivingMemoryText.line(raw, limit: 200) else { return nil }
+        guard !isExactPosition(YapLivingMemoryText.key(label)) else { return nil }
+        // The first part that is a name: "12, Rue Oberkampf" starts with one that is not.
+        for part in label.components(separatedBy: ",") {
+            let name = withoutHouseNumbers(part)
+            if name.contains(where: \.isLetter) { return YapLivingMemoryText.line(name, limit: labelLimit) }
         }
-        if !isKnownPlace || label.range(of: streetAddress, options: [.regularExpression, .caseInsensitive]) != nil {
-            label = label.components(separatedBy: ",").first ?? ""
-            // A house number, "742", "12-14" or "221B", but not the "24th" of 24th St.
-            label = label.replacingOccurrences(
-                of: #"^\s*#?\d+(?:\s*[-–/]\s*\d+)?[A-Za-z]?\s+"#, with: "", options: .regularExpression
-            )
-            // "Hauptstraße 12", but not "Pier 39".
-            label = label.replacingOccurrences(
-                of: #"(?<!\b(?:pier|highway|hwy|route|terminal|sector|district|zone|phase|block))\s+#?\d+(?:\s*[-–/]\s*\d+)?[A-Za-z]?$"#,
-                with: "", options: [.regularExpression, .caseInsensitive]
-            )
-        }
-        guard label.contains(where: \.isLetter) else { return nil }
-        return YapLivingMemoryText.line(label, limit: labelLimit)
+        return nil
     }
 
-    private static let streetAddress =
-        #"^\s*#?\d+[A-Za-z]?\s.*\b(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|way|ct|court|pl|place)\b"#
+    private static func withoutHouseNumbers(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: houseNumber, with: " ", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"\(\s*\)"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\(\s+"#, with: "(", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+\)"#, with: ")", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " .-–—:;|/#_"))
+    }
+
+    /// "742", "12-14", "221B", "#5", "No. 7" or "9 1/2", wherever it stands in the label.
+    /// Not the "24th" of 24th St, the "24" of 24 St or of 24 Hour Fitness, Pier 39 or I-80.
+    private static let houseNumber =
+        // Not in the middle of a word or a number, but "Hauptstraße12" is a number too.
+        #"(?:(?<![\p{L}\p{N}])|(?<=\p{L}{5})(?=\d))"#
+            + #"(?<!\b(?:pier|highway|hwy|route|terminal|sector|district|zone|phase|block)\s#?|\b(?:i|us)[\s-])"#
+            + #"(?!24[\s-]?(?:hours?|hrs?)\b)(?!7[\s-]?eleven\b)(?!\d+\s(?:st|street|ave|avenue)\.?$)"#
+            + #"(?:(?:no|nr)\.?\s?|№\s?)?#?\d+(?:\s*[-–/]\s*\d+)*(?:\s\d/\d|\s?[½¼¾])?(?:-?\p{L}\d*(?!\p{L}))?"#
+            // "742-Valencia" and "742Valencia" as well.
+            + #"(?:-?(?![\p{L}\p{N}-])|(?!(?:(?<=1)st|(?<=2)nd|(?<=3)rd|th)\b)-?(?=\p{L}{2}))"#
+
+    // MARK: - Coordinates
 
     private static let exactPatterns = [
         // 37.7599
         #"\d{1,3}[.]\d{2,}"#,
-        // 37°45'35"N
-        #"\d\s*°"#,
+        // 37°45'35"N, also with the signs that get typed in its place
+        #"\d\s*[°º˚]"#,
         // 849VQHQ5+XX
         #"\b[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}\b"#,
     ]
+
+    private static let latitudeWords: Set<String> = [
+        "n", "s", "north", "south", "lat", "latitude", "nord", "norte", "sud", "sur",
+    ]
+    private static let longitudeWords: Set<String> = [
+        "e", "w", "o", "east", "west", "lon", "long", "lng", "longitude", "est", "este", "ost", "oeste", "ouest",
+    ]
+    /// "s" is South as well.
+    private static let unitWords: Set<String> = [
+        "d", "deg", "degs", "degree", "degrees", "m", "min", "mins", "minute", "minutes", "sec", "secs", "second", "seconds", "and",
+    ]
+
+    /// Whether `text`, already folded, has a coordinate in it, however it is written.
+    ///
+    /// Punctuation says nothing here: "37 45 35 N, 122 24 53 W", "N37/45/35" and
+    /// "37d45m35s" are all numbers with only sides and units among them. Any other word, as
+    /// in "450 W 42 St" or "12-14 N Main St", ends such a run.
+    private static func isExactPosition(_ text: String) -> Bool {
+        if exactPatterns.contains(where: { text.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil }) {
+            return true
+        }
+        // The half of "9 1/2 Main St" is not minutes and seconds.
+        let plain = text.replacingOccurrences(
+            of: #"(?<=\d)\s[13]/[2348](?=\s\p{L}{2})"#, with: "", options: .regularExpression
+        )
+
+        var numbers = 0, decimals = 0, hasLatitude = false, hasLongitude = false, isPacked = false
+        var isRunOpen = false
+        var end = plain.startIndex
+        while let range = plain.range(
+            // The "s" of "Joe's" is not South.
+            of: #"\d+(?:\.\d+)?|\p{L}{2,}['’]s(?!\p{L})|\p{L}+"#, options: .regularExpression, range: end..<plain.endIndex
+        ) {
+            var token = String(plain[range])
+            // "35sN"
+            if token.count == 2, "dms".contains(token.prefix(1)), "nsew".contains(token.suffix(1)),
+               range.lowerBound == end, end > plain.startIndex {
+                token.removeFirst()
+            }
+            end = range.upperBound
+            isRunOpen = true
+            if token.first?.isNumber == true {
+                numbers += 1
+                decimals += token.contains(".") ? 1 : 0
+                // 374535
+                isPacked = isPacked || token.prefix { $0 != "." }.count >= 6
+            } else if latitudeWords.contains(token) {
+                hasLatitude = true
+            } else if longitudeWords.contains(token) {
+                hasLongitude = true
+            } else if !unitWords.contains(token) {
+                (numbers, decimals, hasLatitude, hasLongitude, isPacked) = (0, 0, false, false, false)
+                isRunOpen = false
+            }
+            // Degrees, minutes and seconds; two decimals; or one number for each axis.
+            if numbers >= 3 || decimals >= 2 || (numbers >= 2 && hasLatitude && hasLongitude) { return true }
+            if isPacked, hasLatitude || hasLongitude { return true }
+        }
+        // One axis alone, "37 45 N", with no street name after it.
+        return isRunOpen && numbers >= 2 && (hasLatitude || hasLongitude)
+    }
 }
