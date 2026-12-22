@@ -25,10 +25,12 @@ enum HesitationCleaner {
         #"((?:^\s*|[.!?]\s+|\n)(?:(?:and|but|so|then|okay|ok|well|yeah),?\s+)?)(m|mm|hm),?\s+"#
             + #"(?=(?:get|give|make|let|we|you|i|show|add|fix|run|check|tell|open|what|how|why|when|where|please"#
             + #"|maybe|take|put|use|try|look|find|set|go|change|update|remove|create|write|move)\b)"#)
-    private static let degreeLike = regex(
-        #"((?:\b(?:is|are|was|were|be|been)|['’](?:s|re|m))\s+(?:already|almost|nearly|finally)),?\s+like,?\s+"#
-            + #"(?!(?:a|an|the|this|that|these|those|it|my|your|our|his|her|their|what|when|how|if|i|you|we|they|to|new|before|magic)\b)"#
-            + #"(?=[a-z])"#)
+    /// "I was like, um, wait". A person was "like" and then lost the word. "He is like, um, a
+    /// brother" compares, so its "like" stays and only the "um" goes, later.
+    private static let lostWordLike = regex(
+        #"(\b(?:i|he|she|we|you|they)(?:\s+(?:am|is|are|was|were)|['’](?:m|s|re)))(?:\s+just)?\s*(,?)\s*like(,?)\s+"#
+            + #"(?:uh+m*|um+|erm?|hm+)\b(,?)\s+(?!(?:a|an|the|this|that|these|those|some|one|my|your|our|his|her|its|their"#
+            + #"|me|him|us|them|it|when|what|how|if)\b)(?=[a-z])"#)
     private static let bracketedYouKnow = regex(#"(\b[a-z'’]+),\s+you know,\s+(?=\w)"#)
     private static let openingYouKnow = regex(#"(^\s*|[.!?]\s+|\n)you know,\s+(?=\w+(?:\s+\w+){2})"#)
 
@@ -75,7 +77,10 @@ enum HesitationCleaner {
             guard sound != "M" else { return nil }
             return source.substring(with: match.range(at: 1))
         }
-        text = replace(degreeLike, in: text) { match, source in source.substring(with: match.range(at: 1)) + " " }
+        text = replace(lostWordLike, in: text) { match, source in
+            let paused = (2...4).contains { match.range(at: $0).length > 0 }
+            return source.substring(with: match.range(at: 1)) + (paused ? ", " : " ")
+        }
         text = replace(bracketedYouKnow, in: text) { match, source in
             let word = source.substring(with: match.range(at: 1))
             let key = word.lowercased().replacingOccurrences(of: "’", with: "'")

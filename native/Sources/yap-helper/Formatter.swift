@@ -682,6 +682,48 @@ enum Formatter {
     ]
     private static let likePointers: Set<String> = ["this", "that", "these", "those"]
 
+    /// Verbs that compare: "was like him", "smells almost like coffee".
+    private static let comparingVerbs: Set<String> = [
+        "am", "is", "are", "was", "were", "be", "been", "being", "isn't", "aren't", "wasn't", "weren't", "ain't",
+        "feel", "feels", "felt", "feeling", "look", "looks", "looked", "looking", "sound", "sounds", "sounded",
+        "sounding", "seem", "seems", "seemed", "taste", "tastes", "tasted", "smell", "smells", "smelled", "act", "acts",
+        "acted", "acting", "behave", "behaves", "behaved", "become", "becomes", "became",
+    ]
+    /// What may stand between the verb and its "like": "just like", "kind of like", "a lot like".
+    private static let likeDegrees: Set<String> = [
+        "almost", "just", "nearly", "kind", "sort", "of", "kinda", "sorta", "so", "very", "really", "quite", "rather",
+        "pretty", "more", "less", "most", "much", "exactly", "already", "still", "also", "even", "only", "not", "never",
+        "always", "a", "lot", "bit", "little", "nothing", "something", "anything", "somewhat", "basically", "totally",
+    ]
+    /// "Just like her sister" compares without a verb to lean on; "just like open it" does not.
+    private static let closeDegrees: Set<String> = ["almost", "just", "nearly", "exactly", "very", "lot", "bit", "little"]
+    private static let likePeople: Set<String> = [
+        "me", "him", "her", "us", "them", "mine", "hers", "ours", "yours", "theirs", "myself", "himself", "herself",
+        "ourselves", "themselves", "yourself",
+    ]
+    private static let likeDeterminers: Set<String> = [
+        "a", "an", "the", "my", "your", "our", "his", "her", "its", "their", "it", "you", "before", "when", "how",
+        "what", "one", "any", "every", "all", "no",
+    ]
+    /// Amounts and states nothing is compared to: "are like five files", "is like ready".
+    private static let likeAmounts: Set<String> = [
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "fifteen", "twenty",
+        "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "half",
+        "couple", "few", "dozen",
+    ]
+    private static let likeStates: Set<String> = [
+        "ready", "done", "passing", "finished", "fixed", "broken", "merged", "deployed", "shipped", "live", "up", "down", "working",
+        "running", "failing", "stuck", "gone", "complete", "completed", "fine", "good", "bad", "slow", "fast", "late",
+        "open", "closed", "empty", "full", "wrong", "right", "crashing", "blocked", "green", "red",
+    ]
+    private static let likeIntensifiers: Set<String> = ["really", "very", "so", "super", "totally", "completely", "not", "too"]
+    /// A state word before one of these, or at an end, is the whole state; before a noun
+    /// ("like broken glass") it describes what is compared.
+    private static let afterStates: Set<String> = [
+        "and", "but", "so", "or", "to", "for", "on", "in", "at", "now", "by", "with", "again", "already", "today", "if",
+        "when", "because", "then", "since", "after", "before", "enough", "here", "there", "right", "i", "we", "you",
+    ]
+
     /// "that okay, the user is away": "okay" introducing what someone should understand.
     private static let quotedOkay = regex(
         #"(?<!\b(?:is|was|isn't|wasn't|if|whether|hope|all)\s)\bthat,?\s+okay(?:,\s+(?=\w)|\s+(?=(?:the|it|it's|they|there|there's|we|you|i|i'm|he|she|a|an|this|these|those)\b))"#)
@@ -711,11 +753,12 @@ enum Formatter {
 
     /// Drops "like" where it is a filler ("it should like be able to", "for like an hour") and
     /// keeps it where it means something: after the words in `likeKeepers`, before "to", before
-    /// "this" or "that", before a name ("platforms like Netflix"), and at the end of a sentence
-    /// ("what does it look like?").
+    /// "this" or "that", before a name ("platforms like Netflix"), at the end of a sentence
+    /// ("what does it look like?"), and wherever it compares (see `comparesWithLike`).
     private static func fillerLike(_ input: String) -> String {
         var text = input
         var previousDropped = false
+        var firstDropped = input.startIndex
         var edits: [(Range<String.Index>, String)] = []
         let matches = like.matches(in: input, range: input.fullRange).compactMap { Range($0.range, in: input) }
         for range in matches {
@@ -730,8 +773,10 @@ enum Formatter {
             let nextWord = String(rest.prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" }))
             let endsSentence = rest.first.map { ".!?\n".contains($0) } ?? true
 
-            // A "like" just dropped does not vouch for the next one: "like, like I had".
-            let afterKeeper = likeKeepers.contains(previousWord) && !(previousDropped && previousWord == "like")
+            // A "like" just dropped does not vouch for the next one ("like, like I had"): what
+            // came before both of them does.
+            let repeats = previousDropped && previousWord == "like"
+            let afterKeeper = likeKeepers.contains(previousWord) && !repeats
             let isName = nextWord.first?.isUppercase == true && nextWord != "I" && !nextWord.hasPrefix("I'")
                 && !nextWord.hasPrefix("I’")
             // "a hook like useEffect", "files like main.swift": what follows is an example, not a filler.
@@ -741,6 +786,8 @@ enum Formatter {
                 && !LiteralCodeGuard.exactTokens(in: nextToken).isEmpty
             let keep = endsSentence || afterKeeper || isCode || nextWord.lowercased() == "to"
                 || (!opensSentence && (likePointers.contains(nextWord.lowercased()) || isName))
+                || comparesWithLike(before: input[..<(repeats ? firstDropped : range.lowerBound)], after: after)
+            if !keep, !repeats { firstDropped = range.lowerBound }
             previousDropped = !keep
             guard !keep else { continue }
             // ", like," leaves one comma; otherwise the comma that set the filler off goes with it.
@@ -751,6 +798,60 @@ enum Formatter {
         }
         for (range, replacement) in edits.reversed() { text.replaceSubrange(range, with: replacement) }
         return text
+    }
+
+    /// Whether a "like" between these two compares: "was almost like him", "just like her sister",
+    /// "it is like a dream". When it could be either, it does, since a filler left in costs less
+    /// than a changed meaning.
+    private static func comparesWithLike(before: Substring, after: Substring) -> Bool {
+        let pausedAfter = after.first(where: { $0 != " " }) == ","
+        let pausedBefore = before.last(where: { $0 != " " }) == ","
+        // ", like," is said to hold the floor.
+        if pausedBefore, pausedAfter { return false }
+
+        let next = after.drop(while: { $0 == " " || $0 == "," }).prefix(while: { !".!?;:\n".contains($0) })
+            .split(separator: " ", maxSplits: 3).map(plainWord)
+        guard let first = next.first, first != "like" else { return false }
+        if likePeople.contains(first), first != "her" || !pausedBefore { return true }
+        if first == "you", next.count == 1, !pausedBefore { return true }
+        if pausedBefore || first.first?.isNumber == true || first.first == "$" { return false }
+        let second = next.count > 1 ? next[1] : ""
+        if likeAmounts.contains(first) || (first == "a" && likeAmounts.contains(second)) { return false }
+        if likeIntensifiers.contains(first) { return false }
+        if likeStates.contains(first), next.count == 1 || afterStates.contains(second) || pauseFollows(first, in: after) {
+            return false
+        }
+
+        let clause = before.suffix(120).split(whereSeparator: { ".!?;\n,".contains($0) }).last ?? ""
+        var words = before.last.map { ".!?;\n".contains($0) } == true ? [] : clause.split(separator: " ").map(plainWord)
+        var close = false
+        while let last = words.last, likeDegrees.contains(last) {
+            close = close || closeDegrees.contains(last)
+            words.removeLast()
+        }
+        if close, likeDeterminers.contains(first) { return true }
+        guard let anchor = words.last else { return false }
+        // "There is like a bug" only says there is one.
+        let subject = words.dropLast().last ?? ""
+        if ["there's", "here's"].contains(anchor) || ["there", "here"].contains(subject) { return false }
+        if comparingVerbs.contains(anchor) { return true }
+        if ["'s", "'re", "'m"].contains(where: anchor.hasSuffix), anchor != "let's" { return true }
+        // "What is it like when it rains"
+        if let what = words.lastIndex(where: { ["what", "what's"].contains($0) }), words.count - what <= 5,
+           words[what] == "what's" || (what + 1 < words.count && comparingVerbs.contains(words[what + 1]))
+        {
+            return ["when", "in", "on", "at", "with", "for", "there", "here", "now", "after", "before", "working"].contains(first)
+        }
+        return false
+    }
+
+    private static func plainWord(_ piece: Substring) -> String {
+        piece.lowercased().replacingOccurrences(of: "’", with: "'").trimmingCharacters(in: CharacterSet(charactersIn: ",\"“”()"))
+    }
+
+    private static func pauseFollows(_ word: String, in text: Substring) -> Bool {
+        let rest = text.drop(while: { $0 == " " || $0 == "," }).dropFirst(word.count)
+        return rest.first == ","
     }
 
     // MARK: - Self-corrections, slash paths, articles, acronym consistency

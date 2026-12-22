@@ -1,0 +1,140 @@
+import Darwin
+import Foundation
+
+/// Small files read and replaced by descriptor, with no symbolic link followed anywhere on the
+/// way, so what was checked is what is used.
+enum NoFollowFile {
+    enum Contents: Equatable {
+        case data(Data)
+        case missing
+        /// Something else stands there: a link, a pipe, a folder, or more bytes than allowed.
+        case refused
+        /// It could not be read just now, which says nothing about what it holds.
+        case failed
+    }
+
+    /// `/var`, `/tmp` and `/etc` are links on every Mac, so they are written as what they point at.
+    static func canonicalPath(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        for link in ["/var", "/tmp", "/etc"] where path == link || path.hasPrefix(link + "/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    /// A descriptor on the folder at `path` (canonical), for the caller to close. With `create`,
+    /// missing folders are made one at a time inside their opened parent, for this user alone.
+    static func openFolder(_ path: String, create: Bool = false) -> Int32? {
+        let folder = retrying { open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
+        if folder >= 0 { return folder }
+        guard create, errno == ENOENT, path != "/" else { return nil }
+        let name = (path as NSString).lastPathComponent
+        guard let parent = openFolder((path as NSString).deletingLastPathComponent, create: true) else { return nil }
+        defer { close(parent) }
+        guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { return nil }
+        let made = retrying { openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        return made >= 0 ? made : nil
+    }
+
+    static func read(_ name: String, in folder: Int32, maxBytes: Int) -> Contents {
+        // Non-blocking, so a pipe left under the name cannot hang the caller.
+        let file = retrying { openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        guard file >= 0 else {
+            switch errno {
+            case ENOENT: return .missing
+            case ELOOP, ENXIO, EOPNOTSUPP: return .refused
+            default: return .failed
+            }
+        }
+        defer { close(file) }
+        return read(file, maxBytes: maxBytes)
+    }
+
+    /// Everything in the open file, or nothing of one that is larger than `maxBytes`, even if it
+    /// grew after its size was looked at.
+    static func read(_ file: Int32, maxBytes: Int) -> Contents {
+        var info = stat()
+        guard fstat(file, &info) == 0 else { return .failed }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else { return .refused }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: min(maxBytes + 1, 64 * 1024))
+        while true {
+            let room = min(buffer.count, maxBytes + 1 - data.count)
+            let count = retrying { Darwin.read(file, &buffer, room) }
+            guard count >= 0 else { return .failed }
+            if count == 0 { return .data(data) }
+            data.append(contentsOf: buffer[..<count])
+            guard data.count <= maxBytes else { return .refused }
+        }
+    }
+
+    /// Puts `data` in place of `name` in one step, readable by this user alone. A link under that
+    /// name is replaced, never written through. The caller holds the lock for `name`: the
+    /// temporary name is fixed, so one left by a crash is cleared here.
+    static func replace(_ name: String, in folder: Int32, with data: Data) -> Bool {
+        let temporary = ".\(name).tmp"
+        unlinkat(folder, temporary, 0)
+        let file = retrying { openat(folder, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
+        guard file >= 0 else { return false }
+        let written = fchmod(file, 0o600) == 0 && write(data, to: file) && fsync(file) == 0
+        close(file)
+        guard written, renameat(folder, temporary, folder, name) == 0 else {
+            unlinkat(folder, temporary, 0)
+            return false
+        }
+        return true
+    }
+
+    private static func write(_ data: Data, to file: Int32) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let count = retrying { Darwin.write(file, bytes.baseAddress! + offset, bytes.count - offset) }
+                guard count > 0 else { return false }
+                offset += count
+            }
+            return true
+        }
+    }
+
+    /// Runs `body` while holding `flock` on `name`, a file that is never removed, so every process
+    /// locks the same one. Nil when the lock cannot be opened, or is not free within `patience`.
+    static func withLock<T>(
+        _ name: String, in folder: Int32, patience: TimeInterval = 10, _ body: () -> T
+    ) -> T? {
+        guard let file = openLock(name, in: folder) else { return nil }
+        // Closing the descriptor lets the lock go.
+        defer { close(file) }
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(patience * 1_000_000_000)
+        while flock(file, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR, DispatchTime.now().uptimeNanoseconds < deadline else { return nil }
+            usleep(10_000)
+        }
+        return body()
+    }
+
+    /// APFS can answer ENOENT when several openers create one file at once without `O_EXCL`. So:
+    /// open what is there, else make it exclusively, and go round again if someone else was first.
+    private static func openLock(_ name: String, in folder: Int32) -> Int32? {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        for _ in 0..<100 {
+            var file = openat(folder, name, flags)
+            if file < 0, errno == ENOENT { file = openat(folder, name, flags | O_CREAT | O_EXCL, 0o600) }
+            if file >= 0 {
+                var info = stat()
+                if fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() { return file }
+                close(file)
+                return nil
+            }
+            guard errno == EEXIST || errno == ENOENT || errno == EINTR else { return nil }
+        }
+        return nil
+    }
+
+    private static func retrying<T: SignedInteger>(_ call: () -> T) -> T {
+        while true {
+            let result = call()
+            if result != -1 || errno != EINTR { return result }
+        }
+    }
+}

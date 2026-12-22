@@ -21,12 +21,15 @@ enum LiteralCodeGuard {
         {
             return "literal_opening"
         }
-        var needed: [String: Int] = [:]
-        for token in exactTokens(in: input) { needed[token, default: 0] += 1 }
-        guard !needed.isEmpty else { return nil }
-        var found: [String: Int] = [:]
-        for token in exactTokens(in: output) { found[token, default: 0] += 1 }
-        return needed.contains(where: { found[$0.key, default: 0] < $0.value }) ? "literal_token" : nil
+        // In the order they were said: "rename fooBar to bazQux" is not "rename bazQux to fooBar".
+        // Tokens the polish spelled out itself ("api" to "API") are new, and do not count.
+        let needed = exactTokens(in: input)
+        let known = Set(needed)
+        guard exactTokens(in: output).filter(known.contains) == needed else { return "literal_token" }
+        // Plain numbers may be written another way, but not trade places.
+        let (saidNumbers, writtenNumbers) = (plainNumbers(in: input), plainNumbers(in: output))
+        if saidNumbers != writtenNumbers, saidNumbers.sorted() == writtenNumbers.sorted() { return "literal_token" }
+        return nil
     }
 
     /// Flags, paths, file names, identifiers, operators and anything else whose spelling is its meaning.
@@ -36,6 +39,12 @@ enum LiteralCodeGuard {
             while let last = token.last, ".,;:!?`\"”".contains(last), !isOperator(token) { token.removeLast() }
             return isExact(token) ? token : nil
         }
+    }
+
+    private static func plainNumbers(in text: String) -> [String] {
+        text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && !"._-".contains($0) }).map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+        }.filter { !$0.isEmpty && $0.allSatisfy { $0.isNumber || $0 == "." } }
     }
 
     private static func isOperator(_ token: String) -> Bool {

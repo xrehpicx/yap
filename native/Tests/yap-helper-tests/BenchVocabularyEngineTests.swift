@@ -133,7 +133,161 @@ final class BenchVocabularyEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
+    // MARK: - The file
+
+    private func json(_ word: String) -> Data {
+        Data(#"{"rejected":{},"terms":[{"confirmed":true,"lastUsed":"2027-01-15T08:00:00Z","text":"\#(word)","uses":2}]}"#.utf8)
+    }
+    private func learn(_ word: String, with engine: BenchVocabularyEngine) {
+        _ = engine.prime(BenchContext(selection: word))
+        engine.noteDelivered(word)
+        engine.noteDelivered(word)
+    }
+
+    func testALinkInPlaceOfTheFileIsNeitherReadNorWrittenThrough() throws {
+        let elsewhere = folder.appendingPathComponent("elsewhere.json")
+        try json("Kubernetes").write(to: elsewhere)
+        let url = folder.appendingPathComponent("bench.json")
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: elsewhere)
+        let engine = engine(url)
+        XCTAssertEqual(engine.keptTerms, [])
+        learn("Supabase", with: engine)
+        engine.waitUntilIdle()
+        XCTAssertEqual(try Data(contentsOf: elsewhere), json("Kubernetes"))
+    }
+
+    func testAFolderReachedThroughALinkIsRefused() throws {
+        let fm = FileManager.default
+        let real = folder.appendingPathComponent("real/inner", isDirectory: true)
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        try json("Kubernetes").write(to: real.appendingPathComponent("bench.json"))
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: folder.appendingPathComponent("real"))
+        let engine = engine(folder.appendingPathComponent("link/inner/bench.json"))
+        XCTAssertEqual(engine.keptTerms, [])
+        learn("Supabase", with: engine)
+        engine.waitUntilIdle()
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: real.path), ["bench.json"])
+        XCTAssertEqual(try Data(contentsOf: real.appendingPathComponent("bench.json")), json("Kubernetes"))
+        XCTAssertEqual(engine.keptTerms, ["Supabase"], "still learned, in memory")
+    }
+
+    func testAnOversizedFileIsNotDecoded() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        try json("Kubernetes").write(to: url)
+        XCTAssertEqual(engine(url).keptTerms, ["Kubernetes"])
+        try (json("Kubernetes") + Data(repeating: 0x20, count: 2 * 1024 * 1024)).write(to: url)
+        let engine = engine(url)
+        XCTAssertEqual(engine.keptTerms, [])
+        learn("Supabase", with: engine)
+        engine.waitUntilIdle()
+        XCTAssertEqual(self.engine(url).keptTerms, ["Supabase"], "replaced by a sound one")
+    }
+
+    func testTwoWritersKeepEachOthersWords() {
+        let url = folder.appendingPathComponent("bench.json")
+        let (first, second) = (engine(url), engine(url))
+        learn("Supabase", with: first)
+        first.waitUntilIdle()
+        learn("Kubernetes", with: second)
+        second.waitUntilIdle()
+        XCTAssertEqual(Set(engine(url).keptTerms), ["Supabase", "Kubernetes"])
+
+        let words = (0..<8).map { "zxq\(Array("abcdefgh")[$0])wVk" }
+        let writers = words.map { _ in engine(url) }
+        DispatchQueue.concurrentPerform(iterations: words.count) { index in
+            learn(words[index], with: writers[index])
+            writers[index].waitUntilIdle()
+        }
+        XCTAssertEqual(Set(engine(url).keptTerms), Set(words + ["Supabase", "Kubernetes"]))
+    }
+
+    func testForgettingHappensOnceAndWorksWhileLocked() {
+        let url = folder.appendingPathComponent("later/bench.json")
+        let (first, second) = (engine(url), engine(url))
+        first.reset()
+        first.waitUntilIdle()
+        learn("Supabase", with: second)
+        second.waitUntilIdle()
+        learn("Kubernetes", with: first)
+        first.waitUntilIdle()
+        XCTAssertEqual(Set(engine(url).keptTerms), ["Supabase", "Kubernetes"], "the reset does not come back")
+
+        world.locked = true
+        first.reset()
+        first.waitUntilIdle()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testAWriteWaitsForWhoeverHoldsTheLock() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        let held = open(url.path + ".lock", O_RDWR | O_CREAT, 0o600)
+        XCTAssertGreaterThanOrEqual(held, 0)
+        defer { close(held) }
+        XCTAssertEqual(flock(held, LOCK_EX), 0)
+        let engine = engine(url)
+        learn("Supabase", with: engine)
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        flock(held, LOCK_UN)
+        engine.waitUntilIdle()
+        XCTAssertEqual(self.engine(url).keptTerms, ["Supabase"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path + ".lock"), "the lock file stays")
+    }
+
+    func testALinkInPlaceOfTheLockIsNotFollowed() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        let elsewhere = folder.appendingPathComponent("made-by-link")
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("bench.json.lock"), withDestinationURL: elsewhere)
+        let engine = engine(url)
+        learn("Supabase", with: engine)
+        engine.waitUntilIdle()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: elsewhere.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "nothing is written without the lock")
+    }
+
     // MARK: - Branch
+
+    func testGitMetadataIsNeverReadThroughALink() throws {
+        let fm = FileManager.default
+        let head = Data("ref: refs/heads/secret-plan\n".utf8)
+        func repo(_ name: String) throws -> URL {
+            let repo = folder.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+            return repo
+        }
+        func branch(_ repo: URL) -> String? { GitBranchReader.branch(near: repo.appendingPathComponent("a.swift"), home: folder) }
+
+        let real = try repo("real")
+        try fm.createDirectory(at: real.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try head.write(to: real.appendingPathComponent(".git/HEAD"))
+        XCTAssertEqual(branch(real), "secret-plan")
+
+        let linkedHead = try repo("linked-head")
+        try fm.createDirectory(at: linkedHead.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: linkedHead.appendingPathComponent(".git/HEAD"), withDestinationURL: real.appendingPathComponent(".git/HEAD"))
+        XCTAssertNil(branch(linkedHead))
+
+        let linkedGit = try repo("linked-git")
+        try fm.createSymbolicLink(at: linkedGit.appendingPathComponent(".git"), withDestinationURL: real.appendingPathComponent(".git"))
+        XCTAssertNil(branch(linkedGit))
+
+        let pointer = try repo("pointer")
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("hop"), withDestinationURL: real)
+        try Data("gitdir: \(folder.path)/hop/.git\n".utf8).write(to: pointer.appendingPathComponent(".git"))
+        XCTAssertNil(branch(pointer))
+
+        let pipe = try repo("pipe")
+        try fm.createDirectory(at: pipe.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        XCTAssertEqual(mkfifo(pipe.appendingPathComponent(".git/HEAD").path, 0o600), 0)
+        XCTAssertNil(branch(pipe), "answers at once instead of waiting for a writer")
+
+        let huge = try repo("huge")
+        try fm.createDirectory(at: huge.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try (head + Data(repeating: 0x0A, count: 4096)).write(to: huge.appendingPathComponent(".git/HEAD"))
+        XCTAssertNil(branch(huge))
+    }
 
     func testBranchIsReadFromHeadInClonesAndWorktrees() throws {
         let fm = FileManager.default

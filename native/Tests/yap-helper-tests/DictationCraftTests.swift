@@ -40,6 +40,41 @@ final class DictationCraftTests: XCTestCase {
         XCTAssertEqual(HesitationCleaner.clean("type \"uh... no\" there"), "type \"uh... no\" there")
     }
 
+    /// "Like" that compares two things stays, whatever comes between it and its verb.
+    func testComparisonsKeepTheirLike() {
+        for text in [
+            "I was almost like him", "She is just like her sister", "It feels like rain", "It was like him to say so",
+            "He is nothing like me", "It is kind of like magic", "It's sort of like a queue", "They were more like friends",
+            "It is almost like working from home", "It's just like before", "It is already like summer here",
+            "The new one is a lot like the old one", "This smells almost like coffee", "They acted just like them",
+            "He runs just like his dad", "Just like her sister, she left early", "I just like the design",
+            "It is almost like broken glass", "Developers like me use it", "We need engineers like you", "It was so like her", "That is very like him",
+            "What is it like when it rains", "I was like, wait what happened",
+        ] {
+            XCTAssertEqual(HesitationCleaner.clean(text), text)
+            XCTAssertEqual(process(text), text)
+        }
+    }
+
+    func testALikeThatOnlyFillsTimeGoes() {
+        for (said, wanted) in [
+            ("I was like, um, wait", "I was, wait"),
+            ("I was like um not sure", "I was not sure"),
+            ("It is like, like a dream", "It is like a dream"),
+            ("The build is like ready", "The build is ready"),
+            ("The build is already like done, ship it", "The build is already done, ship it"),
+            ("The fix is, like, ready now", "The fix is, ready now"),
+            ("The app is like working again", "The app is working again"),
+            ("It is like really slow", "It is really slow"),
+            ("There is like a bug", "There is a bug"),
+            ("There are like five files", "There are five files"),
+            ("It was like 20 minutes", "It was 20 minutes"),
+            ("Can you just like open the file", "Can you just open the file"),
+        ] {
+            XCTAssertEqual(process(said), wanted, said)
+        }
+    }
+
     func testCleaningIsFast() {
         let text = String(repeating: "and uh... get me the build, you know, it is already like ready. ", count: 5)
         _ = HesitationCleaner.clean(text)
@@ -200,6 +235,26 @@ final class DictationCraftTests: XCTestCase {
         XCTAssertEqual(violation("Open Transcriber.swift", "Open transcriber.swift."), "literal_token")
         XCTAssertNil(violation("run git push --force on Transcriber.swift", "Run git push --force on `Transcriber.swift`."))
         XCTAssertNil(violation("please run the tests", "Please run the tests."))
+    }
+
+    func testExactTokensKeepTheirOrder() {
+        func violation(_ input: String, _ output: String) -> String? { LiteralCodeGuard.violation(input: input, output: output) }
+        for (said, swapped) in [
+            ("Rename fooBar to bazQux in this file", "Rename bazQux to fooBar in this file."),
+            ("Move src/a.swift to lib/b.swift", "Move lib/b.swift to src/a.swift."),
+            ("Replace --soft with --hard", "Replace --hard with --soft."),
+            ("Copy main.swift over App.swift", "Copy App.swift over main.swift."),
+            ("Rename fooBar to bazQux", "Rename bazQux to fooBar to bazQux."),
+            ("Rename fooBar to bazQux", "Rename fooBar to bazQux to fooBar."),
+            ("Change the port from 8080 to 3000", "Change the port from 3000 to 8080."),
+        ] {
+            XCTAssertEqual(violation(said, swapped), "literal_token", swapped)
+        }
+        let said = "Rename fooBar to bazQux in this file"
+        XCTAssertEqual(
+            DictationRewriter.guarded(response: "Rename bazQux to fooBar in this file.", for: said, literal: true).text, said)
+        XCTAssertNil(violation(said, "Rename `fooBar` to `bazQux` in this file."))
+        XCTAssertNil(violation("change the port from 8080 to 3000 in the api", "Change the port from 8080 to 3000 in the API."))
     }
 
     func testTheGuardAppliesToTechnicalAppsOnly() {

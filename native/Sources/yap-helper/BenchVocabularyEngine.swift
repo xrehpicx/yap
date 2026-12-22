@@ -92,10 +92,21 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         var confirmed = false
     }
 
-    private struct Saved: Codable {
+    private struct Saved: Codable, Equatable {
         var terms: [Term] = []
         /// Spellings the user corrected, so the same branch name cannot bring them back.
         var rejected: [String: Date] = [:]
+    }
+
+    /// What happened, rather than what the list came to, so it can be applied again to a file
+    /// another process has changed in the meantime.
+    private enum Change {
+        case used([String], Date)
+        case corrected(wrong: String, right: String, Date)
+        case expired(Date)
+        case reset
+
+        var isReset: Bool { if case .reset = self { true } else { false } }
     }
 
     static let usesToKeep = 2
@@ -103,6 +114,9 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     static let maxTerms = 120
     static let maxOnBench = 40
     static let maxRejected = 120
+    /// Far more than a full list takes. Anything larger is not decoded.
+    static let maxFileBytes = 2 * 1024 * 1024
+    private static let maxPending = 200
 
     static let fileURL = Paths.support.appendingPathComponent("bench-vocabulary.json")
 
@@ -112,6 +126,9 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let queue = DispatchQueue(label: "yap.bench-vocabulary", qos: .utility)
     private var saved = Saved()
+    /// Changes in `saved` that are not in the file yet.
+    private var pending: [(id: Int, change: Change)] = []
+    private var lastID = 0
     private var onBench: [String] = []
 
     /// `url: nil` keeps everything in memory.
@@ -122,10 +139,10 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         self.url = url.flatMap { TestDataGuard.refusesToTouch($0) ? nil : $0 }
         self.isLocked = isLocked
         self.now = now
-        if let url = self.url, let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder.learned.decode(Saved.self, from: data)
-        {
-            saved = decoded
+        if let url = self.url, let folder = Self.openFolder(of: url, create: false) {
+            defer { close(folder) }
+            // No lock: the file is only ever replaced whole.
+            if case .saved(let found) = Self.load(url.lastPathComponent, in: folder) { saved = found }
         }
         expire()
     }
@@ -159,22 +176,12 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         guard !isLocked() else { return }
         let said = Set(Self.tokens(in: text))
         let date = now()
-        let changed: Bool = lock.withLock {
-            var changed = false
+        lock.withLock {
             var seen: Set<String> = []
-            for text in saved.terms.map(\.text) + onBench where said.contains(text) && seen.insert(text.lowercased()).inserted {
-                changed = true
-                if let index = index(of: text) {
-                    saved.terms[index].uses += 1
-                    saved.terms[index].lastUsed = date
-                } else {
-                    saved.terms.append(Term(text: text, uses: 1, lastUsed: date))
-                }
-            }
-            if changed { enforceCap() }
-            return changed
+            let used = (saved.terms.map(\.text) + onBench).filter { said.contains($0) && seen.insert($0.lowercased()).inserted }
+            if !used.isEmpty { record(.used(used, date)) }
         }
-        if changed { save() }
+        flushSoon()
     }
 
     /// The user changed `wrong` to `right` in text Yap had just inserted. Only words this engine
@@ -184,31 +191,22 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         let right = right.trimmingCharacters(in: .whitespacesAndNewlines)
         let wrongKey = wrong.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let date = now()
-        let changed: Bool = lock.withLock {
+        lock.withLock {
             let bench = Set((saved.terms.map(\.text) + onBench).map { $0.lowercased() })
-            guard !wrongKey.isEmpty, bench.contains(wrongKey) || bench.contains(right.lowercased()) else { return false }
-            if wrongKey != right.lowercased() {
-                saved.rejected[wrongKey] = date
-            }
-            saved.rejected[right.lowercased()] = nil
-            saved.terms.removeAll { [wrongKey, right.lowercased()].contains($0.text.lowercased()) }
+            guard !wrongKey.isEmpty, bench.contains(wrongKey) || bench.contains(right.lowercased()) else { return }
             onBench.removeAll { [wrongKey, right.lowercased()].contains($0.lowercased()) }
-            if Self.isLearnable(right) {
-                saved.terms.append(Term(text: right, uses: 1, lastUsed: date, confirmed: true))
-            }
-            enforceCap()
-            return true
+            record(.corrected(wrong: wrongKey, right: right, date))
         }
-        if changed { save() }
+        flushSoon()
     }
 
     func reset() {
         lock.withLock {
-            saved = Saved()
             onBench = []
+            pending = []
+            record(.reset)
         }
-        guard let url else { return }
-        queue.async { try? FileManager.default.removeItem(at: url) }
+        flushSoon()
     }
 
     /// Blocks until queued writes are done (tests).
@@ -216,41 +214,148 @@ final class BenchVocabularyEngine: @unchecked Sendable {
 
     // MARK: - Upkeep
 
-    private func index(of text: String) -> Int? {
-        saved.terms.firstIndex { $0.text.lowercased() == text.lowercased() }
-    }
-
     private func expire() {
         guard !isLocked() else { return }
         let cutoff = now().addingTimeInterval(-Self.lifetime)
         let changed: Bool = lock.withLock {
-            let before = (saved.terms.count, saved.rejected.count)
+            guard saved.terms.contains(where: { $0.lastUsed < cutoff }) || saved.rejected.values.contains(where: { $0 < cutoff })
+            else { return false }
+            record(.expired(cutoff))
+            return true
+        }
+        if changed { flushSoon() }
+    }
+
+    /// Call with `lock` held.
+    private func record(_ change: Change) {
+        Self.apply(change, to: &saved)
+        guard url != nil else { return }
+        lastID += 1
+        pending.append((lastID, change))
+        // The file cannot be written. Memory still has everything; only a reset must not be lost.
+        if pending.count > Self.maxPending { pending.remove(at: pending[0].change.isReset ? 1 : 0) }
+    }
+
+    private static func apply(_ change: Change, to saved: inout Saved) {
+        switch change {
+        case .used(let words, let date):
+            for word in words where saved.rejected[word.lowercased()] == nil {
+                if let index = saved.terms.firstIndex(where: { $0.text.lowercased() == word.lowercased() }) {
+                    saved.terms[index].uses += 1
+                    saved.terms[index].lastUsed = max(saved.terms[index].lastUsed, date)
+                } else {
+                    saved.terms.append(Term(text: word, uses: 1, lastUsed: date))
+                }
+            }
+        case .corrected(let wrongKey, let right, let date):
+            let rightKey = right.lowercased()
+            if wrongKey != rightKey { saved.rejected[wrongKey] = date }
+            saved.rejected[rightKey] = nil
+            saved.terms.removeAll { [wrongKey, rightKey].contains($0.text.lowercased()) }
+            if isLearnable(right) { saved.terms.append(Term(text: right, uses: 1, lastUsed: date, confirmed: true)) }
+        case .expired(let cutoff):
             saved.terms.removeAll { $0.lastUsed < cutoff }
             saved.rejected = saved.rejected.filter { $0.value >= cutoff }
-            return before != (saved.terms.count, saved.rejected.count)
+        case .reset:
+            saved = Saved()
         }
-        if changed { save() }
+        enforceCap(&saved)
     }
 
     /// Words said once go before kept ones, and the longest unused go first.
-    private func enforceCap() {
-        if saved.terms.count > Self.maxTerms {
+    private static func enforceCap(_ saved: inout Saved) {
+        if saved.terms.count > maxTerms {
             saved.terms = Array(saved.terms.sorted {
-                Self.isKept($0) != Self.isKept($1) ? Self.isKept($0) : $0.lastUsed > $1.lastUsed
-            }.prefix(Self.maxTerms))
+                isKept($0) != isKept($1) ? isKept($0) : $0.lastUsed > $1.lastUsed
+            }.prefix(maxTerms))
         }
-        if saved.rejected.count > Self.maxRejected {
-            let newest = saved.rejected.sorted { $0.value > $1.value }.prefix(Self.maxRejected)
+        if saved.rejected.count > maxRejected {
+            let newest = saved.rejected.sorted { $0.value > $1.value }.prefix(maxRejected)
             saved.rejected = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
         }
     }
 
-    private func save() {
-        guard let url, !isLocked() else { return }
-        let snapshot = lock.withLock { saved }
-        queue.async {
-            guard let data = try? JSONEncoder.learned.encode(snapshot) else { return }
-            LearnedStore.write(data, to: url)
+    // MARK: - The file
+
+    private enum Loaded {
+        case saved(Saved)
+        /// Not a list this engine wrote. It is replaced by the next write.
+        case unusable
+        /// Could not be read just now, so it must not be replaced either.
+        case failed
+    }
+
+    private static func openFolder(of url: URL, create: Bool) -> Int32? {
+        NoFollowFile.openFolder((NoFollowFile.canonicalPath(url) as NSString).deletingLastPathComponent, create: create)
+    }
+
+    private static func load(_ name: String, in folder: Int32) -> Loaded {
+        switch NoFollowFile.read(name, in: folder, maxBytes: maxFileBytes) {
+        case .missing: return .saved(Saved())
+        case .refused: return .unusable
+        case .failed: return .failed
+        case .data(let data):
+            guard var saved = try? JSONDecoder.learned.decode(Saved.self, from: data) else { return .unusable }
+            saved.terms.removeAll { !(3...40).contains($0.text.count) }
+            for index in saved.terms.indices { saved.terms[index].uses = min(max(saved.terms[index].uses, 0), 1_000_000) }
+            enforceCap(&saved)
+            return .saved(saved)
+        }
+    }
+
+    private func flushSoon() {
+        guard url != nil, lock.withLock({ !pending.isEmpty }) else { return }
+        queue.async { self.flush() }
+    }
+
+    /// Applies what is pending to the file as it is now, under a lock other processes also take,
+    /// so two of them learning at once keep each other's words. On `queue`.
+    private func flush() {
+        guard let url else { return }
+        let locked = isLocked()
+        var (batch, current) = lock.withLock { (pending, saved) }
+        // Forgetting works while locked; learning waits.
+        if locked {
+            guard batch.first?.change.isReset == true else { return }
+            batch = [batch[0]]
+        }
+        guard let lastWritten = batch.last?.id else { return }
+        let resets = batch[0].change.isReset
+        let name = url.lastPathComponent
+        // Forgetting is done once. Left in line, it would come back later for words learned since.
+        func forgotten() { lock.withLock { pending.removeAll { $0.id == batch[0].id } } }
+        guard let folder = Self.openFolder(of: url, create: !resets || batch.count > 1) else {
+            if resets { forgotten() }
+            return
+        }
+        defer { close(folder) }
+
+        let written: Bool? = NoFollowFile.withLock(name + ".lock", in: folder) {
+            if resets, batch.count == 1 {
+                guard unlinkat(folder, name, 0) == 0 || errno == ENOENT else { return false }
+                current = Saved()
+                return true
+            }
+            switch Self.load(name, in: folder) {
+            case .failed: return false
+            case .unusable: break
+            case .saved(let found):
+                current = found
+                for item in batch { Self.apply(item.change, to: &current) }
+            }
+            guard let data = try? JSONEncoder.learned.encode(current) else { return false }
+            return NoFollowFile.replace(name, in: folder, with: data)
+        }
+        guard written == true else {
+            // Someone sits on the lock. Words the user asked to forget still go now.
+            if written == nil, resets, unlinkat(folder, name, 0) == 0 || errno == ENOENT { forgotten() }
+            return
+        }
+        lock.withLock {
+            pending.removeAll { $0.id <= lastWritten }
+            saved = current
+            // What came in while the file was being written, a reset included.
+            for item in pending { Self.apply(item.change, to: &saved) }
         }
     }
 
@@ -381,35 +486,59 @@ enum GitBranchReader {
     }
 
     static func branch(near url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
-        guard mayRead(url, home: home) else { return nil }
-        var folder = url.hasDirectoryPath ? url.standardizedFileURL : url.standardizedFileURL.deletingLastPathComponent()
+        // Where the document really is, so nothing below has a link to follow.
+        let start = (url.hasDirectoryPath ? url : url.deletingLastPathComponent()).resolvingSymlinksInPath()
+        let home = home.resolvingSymlinksInPath()
+        var folder = start
         for _ in 0..<12 {
             guard mayRead(folder, home: home), folder.path != home.path else { return nil }
-            let git = folder.appendingPathComponent(".git")
-            if let head = head(of: git, home: home) { return head }
-            folder.deleteLastPathComponent()
+            switch head(in: folder, home: home) {
+            case .found(let branch): return branch
+            case .unreadable: return nil
+            case .noRepository: folder.deleteLastPathComponent()
+            }
         }
         return nil
     }
 
-    private static func head(of git: URL, home: URL) -> String? {
-        var isFolder: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: git.path, isDirectory: &isFolder) else { return nil }
-        var folder = git
-        if !isFolder.boolValue {
-            // A linked worktree keeps a file that points at its real git folder.
-            guard let line = firstLine(of: git), line.hasPrefix("gitdir: ") else { return nil }
-            folder = URL(fileURLWithPath: String(line.dropFirst(8)), relativeTo: git.deletingLastPathComponent())
-            guard mayRead(folder, home: home) else { return nil }
-        }
-        guard let line = firstLine(of: folder.appendingPathComponent("HEAD")), line.hasPrefix("ref: refs/heads/") else { return nil }
-        return String(line.dropFirst(16))
+    private enum Head {
+        case found(String)
+        /// There is a `.git` here, but no branch to be had from it.
+        case unreadable
+        case noRepository
     }
 
-    private static func firstLine(of url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 1024), let text = String(data: data, encoding: .utf8) else { return nil }
+    private static let maxBytes = 4096
+
+    /// Every file is opened as itself. A link in place of `.git`, `HEAD`, or anywhere on the way
+    /// to a worktree's git folder is refused, not followed.
+    private static func head(in folder: URL, home: URL) -> Head {
+        guard let parent = NoFollowFile.openFolder(NoFollowFile.canonicalPath(folder)) else { return .noRepository }
+        defer { close(parent) }
+        let git = openat(parent, ".git", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard git >= 0 else { return errno == ENOENT ? .noRepository : .unreadable }
+        defer { close(git) }
+        var info = stat()
+        guard fstat(git, &info) == 0 else { return .unreadable }
+        if info.st_mode & S_IFMT == S_IFDIR { return branch(inGitFolder: git) }
+
+        // A linked worktree keeps a file that points at its real git folder.
+        guard let line = firstLine(NoFollowFile.read(git, maxBytes: maxBytes)), line.hasPrefix("gitdir: ") else { return .unreadable }
+        let path = String(line.dropFirst(8))
+        let target = path.hasPrefix("/") ? URL(fileURLWithPath: path) : folder.appendingPathComponent(path)
+        guard mayRead(target, home: home), let real = NoFollowFile.openFolder(NoFollowFile.canonicalPath(target)) else { return .unreadable }
+        defer { close(real) }
+        return branch(inGitFolder: real)
+    }
+
+    private static func branch(inGitFolder folder: Int32) -> Head {
+        guard let line = firstLine(NoFollowFile.read("HEAD", in: folder, maxBytes: maxBytes)),
+              line.hasPrefix("ref: refs/heads/") else { return .unreadable }
+        return .found(String(line.dropFirst(16)))
+    }
+
+    private static func firstLine(_ contents: NoFollowFile.Contents) -> String? {
+        guard case .data(let data) = contents, let text = String(data: data, encoding: .utf8) else { return nil }
         return text.split(whereSeparator: \.isNewline).first.map(String.init)
     }
 }
