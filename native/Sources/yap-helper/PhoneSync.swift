@@ -520,7 +520,8 @@ enum PhoneSyncText {
     }
 
     /// Text fit to type into another app: no control characters apart from newline and tab (an
-    /// escape sequence must never reach a terminal), Unix line endings, no blank edges.
+    /// escape sequence must never reach a terminal), Unix line endings, no blank edges. A control
+    /// character that is whitespace, such as a vertical tab, becomes a space: words stay apart.
     static func pasteable(_ raw: String) -> String {
         var scalars = String.UnicodeScalarView()
         var afterReturn = false
@@ -533,6 +534,8 @@ enum PhoneSyncText {
                 if !wasReturn { scalars.append(scalar) }
             } else if scalar == "\t" || scalar.properties.generalCategory != .control {
                 scalars.append(scalar)
+            } else if scalar.properties.isWhitespace {
+                scalars.append(" ")
             }
         }
         return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)

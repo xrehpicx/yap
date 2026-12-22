@@ -696,6 +696,44 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         try await assertDeclined(engine, token: token, .sensitiveText)
     }
 
+    /// Astra R5: a vertical tab was deleted before the filter looked, which joined `OTP` to its code.
+    func testReachRefusesASecretWhateverIsBetweenItsParts() async throws {
+        let spaces: [ClosedRange<UInt32>] = [
+            0x09...0x0D, 0x20...0x20, 0x85...0x85, 0xA0...0xA0, 0x1680...0x1680, 0x2000...0x200A, 0x2028...0x2029,
+            0x202F...0x202F, 0x205F...0x205F, 0x3000...0x3000,
+        ]
+        let whitespace = spaces.flatMap { $0 }.compactMap(Unicode.Scalar.init)
+        XCTAssertEqual(whitespace.count, 25)
+        XCTAssertEqual(
+            Set(whitespace), Set((0...0x10FFFF).compactMap(Unicode.Scalar.init).filter(\.properties.isWhitespace)),
+            "every whitespace character there is")
+        // Characters that cannot be seen, and an image, are left out of what is sent or looked at.
+        let unseen: [Unicode.Scalar] = ["\u{0}", "\u{1B}", "\u{7F}", "\u{9F}", "\u{AD}", "\u{200B}", "\u{FEFF}", "\u{FFFC}"]
+        // One list, as XCTest stops reporting a line that fails again and again.
+        var leaks: [String] = []
+        for scalar in whitespace + unseen {
+            let gaps = ["\(scalar)", "\(scalar)\(scalar)"]
+            for text in gaps.flatMap({ ["OTP\($0)482910", "Bearer\($0)sample123456token", "4111\($0)1111\($0)1111\($0)1111"] }) {
+                for clipped in [false, true]
+                where PhoneSyncSelection.outcome(for: .init(text: text, clipped: clipped)) != .declined(.sensitiveText) {
+                    leaks.append("\(text.prefix(3)) U+\(String(scalar.value, radix: 16, uppercase: true)) clipped \(clipped)")
+                }
+            }
+        }
+        XCTAssertEqual(leaks, [])
+
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        for secret in ["OTP\u{B}482910", "Bearer\u{B}sample123456token"] {
+            mac.selected = secret
+            try await assertDeclined(engine, token: token, .sensitiveText)
+        }
+        // Words stay apart, and line breaks and tabs stay what they are.
+        mac.selected = "one\u{B}two\u{C}three\u{85}four\r\nfive\tsix"
+        let reply = try await reach(engine, token: token)
+        XCTAssertEqual(reply.text, "one two three four\nfive\tsix")
+    }
+
     func testReachSendsWhatOnlyLooksALittleLikeASecret() async throws {
         let (engine, mac) = makeRig()
         let token = pair(engine)

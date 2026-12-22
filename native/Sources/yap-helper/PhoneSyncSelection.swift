@@ -215,15 +215,16 @@ enum PhoneSyncSelection {
         // Where an image is selected the text has an object replacement character.
         let text = PhoneSyncText.pasteable(selection.text.replacingOccurrences(of: "\u{FFFC}", with: ""))
         guard !text.isEmpty else { return .declined(.empty) }
-        guard !PhoneSyncSecrets.isSensitive(text, within: maxCharacters + secretMargin),
+        // The selection as it was read, before anything is taken out of it.
+        guard !PhoneSyncSecrets.isSensitive(selection.text, within: maxCharacters + secretMargin),
             !(selection.clipped && PhoneSyncSecrets.endsInsideCardNumber(text))
         else { return .declined(.sensitiveText) }
         let sendable = selection.clipped ? withoutTail(text) : text[...]
         let capped = PhoneSyncText.truncated(String(sendable.prefix(maxCharacters)), utf8Bytes: maxBytes)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !capped.isEmpty else { return .declined(.empty) }
-        // What is left after a cut is looked at again, as it is all the iPhone would get.
-        if capped != text, PhoneSyncSecrets.isSensitive(capped) || PhoneSyncSecrets.endsInsideCardNumber(capped) {
+        // And again as the iPhone would get it, cleaned and cut.
+        if PhoneSyncSecrets.isSensitive(capped) || (capped != text && PhoneSyncSecrets.endsInsideCardNumber(capped)) {
             return .declined(.sensitiveText)
         }
         return .text(capped, truncated: selection.clipped || capped != text)
@@ -248,10 +249,14 @@ enum PhoneSyncSelection {
 /// harmless costs a copy and paste; sending a secret cannot be undone, so doubt refuses.
 enum PhoneSyncSecrets {
     /// Looks at the first `limit` characters, not counting repeated whitespace: however far apart
-    /// the halves of a number are, both are seen.
+    /// the halves of a number are, both are seen. An invisible character may be inside a secret or
+    /// between a word and the secret after it, so the text is looked at both ways.
     static func isSensitive(_ raw: String, within limit: Int = .max) -> Bool {
-        let text = String(plain(raw).prefix(limit))
-        return isOneTimeCode(text) || patterns.contains { matches($0, text) } || hasCardNumber(text)
+        let joined = String(plain(raw).prefix(limit))
+        let split = String(plain(raw, invisibleAsSpace: true).prefix(limit))
+        return (joined == split ? [joined] : [joined, split]).contains { text in
+            isOneTimeCode(text) || patterns.contains { matches($0, text) } || hasCardNumber(text)
+        }
     }
 
     /// Whether text that was cut off ends in what could be the start of a card number: 7 to 18
@@ -282,17 +287,27 @@ enum PhoneSyncSecrets {
         }
     }
 
+    /// What is not sent, or cannot be seen in what is: control and format characters, and the mark
+    /// that stands for an image.
+    private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control, .format: return true
+        default: return scalar == "\u{FFFC}"
+        }
+    }
+
     /// ASCII digits and hyphens in place of their look-alikes, one space for any run of whitespace
     /// or line breaks, and no invisible characters, so that how a number was typeset does not matter.
-    private static func plain(_ raw: String) -> String {
+    /// Whitespace comes first: some of it, such as a vertical tab, is a control character as well.
+    private static func plain(_ raw: String, invisibleAsSpace: Bool = false) -> String {
         var out = String.UnicodeScalarView()
         for scalar in raw.unicodeScalars {
-            if scalar.properties.isWhitespace {
+            if scalar.properties.isWhitespace || (invisibleAsSpace && isInvisible(scalar)) {
                 if out.last != " " { out.append(" ") }
                 continue
             }
+            if isInvisible(scalar) { continue }
             switch scalar.properties.generalCategory {
-            case .format: continue
             case .dashPunctuation: out.append("-")
             case .decimalNumber:
                 out.append(contentsOf: String(Int(scalar.properties.numericValue ?? 0)).unicodeScalars)
