@@ -682,7 +682,8 @@ final class DictationSendLatencyTests: XCTestCase {
 
     func testAPathIsSplitWhereTheSystemSplitsIt() throws {
         let components = DictationSendLatencyStore.components
-        for path in ["/a/../\u{301}b", "/a/..", "/..", "/../\u{301}a", "/a\0b/c", "/a/..\0/b", "/a\0", "\0", "", "a/b"] {
+        for path in ["/a/../\u{301}b", "/a/..", "/..", "/../\u{301}a", "/a\0b/c", "/a/..\0/b", "/a\0", "\0", "", "a/b",
+                     "/a%00b", "/%FF", "/a%2F..%2Fb", "/a%2fb", "/%2e%2E/a", "/a%", "/a%4", "/a%GG", "/%+1"] {
             XCTAssertThrowsError(try components(path), path.debugDescription) {
                 XCTAssertEqual($0 as? DictationSendLatencyStore.StoreError, .unsafeLocation, path.debugDescription)
             }
@@ -692,9 +693,72 @@ final class DictationSendLatencyTests: XCTestCase {
         XCTAssertEqual(try names("/"), [])
         XCTAssertEqual(try names("//a/\u{301}b/..c/"), bytes("a", "\u{301}b", "..c"))
         XCTAssertEqual(try names("/var/\u{301}a"), bytes("private", "var", "\u{301}a"))
+        XCTAssertEqual(try names("/%2500/%252e%252e/%C3%A9"), bytes("%00", "%2e%2e", "\u{e9}"))
         XCTAssertEqual(try names("/tmp"), bytes("private", "tmp"))
         XCTAssertEqual(try names("/variable/tmp"), bytes("variable", "tmp"))
         XCTAssertEqual(try names("/var\u{301}/a"), bytes("var\u{301}", "a"))
+    }
+
+    /// What a URL holds and what its `path` says are not always the same.
+    func testAURLThatHidesWhereItLeadsIsRefused() throws {
+        let manager = FileManager.default
+        let there = { (url: URL) in DictationSendLatencyStore(directoryURL: url, lockTimeout: 2) }
+        func url(_ text: String, relativeTo base: URL? = nil) throws -> URL {
+            try XCTUnwrap(URL(string: text, relativeTo: base), text)
+        }
+        let sandbox = container.appendingPathComponent("sandbox", isDirectory: true)
+        try manager.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        // Samples that a way out of the sandbox would reach.
+        let real = there(container.appendingPathComponent("escape", isDirectory: true))
+        try real.append(try sample(), now: now)
+        let original = try Data(contentsOf: real.fileURL)
+        let before = try manager.subpathsOfDirectory(atPath: container.path).sorted()
+
+        let root = "file://" + container.path
+        let hidden = [
+            URL(fileURLWithPath: "/tmp/\0foo"), URL(fileURLWithPath: container.path + "/\0foo"),
+            URL(fileURLWithPath: container.path + "/escape\0/foo", isDirectory: true),
+            try url("file:///tmp/%00foo"), try url(root + "/%00foo"), try url(root + "/escape%00"),
+            try url("file:///tmp/%FFfoo"), try url(root + "/%FFfoo"), try url(root + "/%C3/foo"),
+            try url(root + "/%C0%AE%C0%AE/foo"), try url(root + "/%ED%A0%80"),
+            try url(root + "/sandbox%2F..%2Fescape"), try url(root + "/sandbox/..%2Fescape"),
+            try url(root + "/sandbox/%2e%2E%2fescape"), try url(root + "/sandbox%2Finside"),
+            try url(root + "/sandbox/%2e%2E/escape"), try url(root + "/sandbox/.%2E/escape"),
+            // Gone from the path by the time the base is added, or gone with the base.
+            try url("../escape", relativeTo: url(root + "/sandbox/")),
+            URL(fileURLWithPath: "../escape", isDirectory: true, relativeTo: sandbox),
+            try url("escape", relativeTo: url(root + "/sandbox/../")),
+            try url("escape", relativeTo: url(root + "/sandbox/%2E%2E/")),
+            try url("foo", relativeTo: url(root + "/%00/")), try url("foo", relativeTo: url(root + "/%FF/")),
+            try url("%00foo", relativeTo: url(root + "/")),
+            try url("https://example.com" + container.path + "/escape")
+        ]
+        for url in hidden {
+            let store = there(url), name = "\(url)"
+            XCTAssertThrowsError(try store.append(try sample(), now: now), name) {
+                XCTAssertEqual($0 as? DictationSendLatencyStore.StoreError, .unsafeLocation, name)
+            }
+            XCTAssertThrowsError(try store.reset(now: now), name) {
+                XCTAssertEqual($0 as? DictationSendLatencyStore.StoreError, .unsafeLocation, name)
+            }
+            XCTAssertEqual(store.load(now: now), [], name)
+        }
+        XCTAssertEqual(try manager.subpathsOfDirectory(atPath: container.path).sorted(), before)
+        XCTAssertEqual(try Data(contentsOf: real.fileURL), original)
+
+        // Unusual, and exactly what they say: the folder made has that name.
+        for (good, name) in [
+            (try url(root + "/%2500foo"), "%00foo"), (try url(root + "/%252e%252e"), "%2e%2e"),
+            (try url(root + "/a%252Fb"), "a%2Fb"), (URL(fileURLWithPath: container.path + "/100%FF"), "100%FF"),
+            (try url(root + "/caf%C3%A9%20%231"), "caf\u{e9} #1"), (try url("ok", relativeTo: url(root + "/")), "ok")
+        ] {
+            let store = there(good)
+            XCTAssertEqual(try store.append(try sample(), now: now).sampleCount, 1, name)
+            XCTAssertEqual(store.load(now: now).count, 1, name)
+            XCTAssertTrue(manager.fileExists(atPath: container.path + "/" + name), name)
+            XCTAssertNoThrow(try store.reset(now: now), name)
+            XCTAssertEqual(store.load(now: now), [], name)
+        }
     }
 
     func testMissingFoldersAreMadeForThisUserOnly() throws {

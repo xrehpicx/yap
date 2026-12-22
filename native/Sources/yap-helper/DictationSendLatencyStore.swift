@@ -197,7 +197,7 @@ struct DictationSendLatencyStore: Sendable {
     /// A path with `..` in it is refused before anything is opened or made. It leaves the
     /// folder it names, and past `/var` or `/tmp` where it ends up depends on their links.
     private func openDirectory(create: Bool) throws -> Int32 {
-        var existing = try Self.components(of: directoryURL.path)
+        var existing = try Self.components(ofFolder: directoryURL)
         let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
         var missing: [String] = []
         var directory = open("/" + existing.joined(separator: "/"), flags | O_NOFOLLOW_ANY)
@@ -225,20 +225,66 @@ struct DictationSendLatencyStore: Sendable {
         return directory
     }
 
-    /// The names in a full path, split where the system splits them: at the byte for `/`. Swift
-    /// takes a `/` and a combining mark after it for one character, which is not a `/`.
-    static func components(of path: String) throws -> [String] {
-        let slash = UInt8(ascii: "/"), dot = UInt8(ascii: ".")
-        let bytes = Array(path.utf8)
-        // The system stops reading at a NUL, and would open something other than was checked.
-        guard bytes.first == slash, !bytes.contains(0) else { throw StoreError.unsafeLocation }
-        var components = bytes.split(separator: slash)
-        guard !components.contains([dot, dot]) else { throw StoreError.unsafeLocation }
-        // `/var` and `/tmp` are links that the system itself put there.
-        if let first = components.first, first == ArraySlice("var".utf8) || first == ArraySlice("tmp".utf8) {
-            components.insert(ArraySlice("private".utf8), at: 0)
+    /// The names on the way to a folder. A URL can say more than its `path` lets on: that shows
+    /// a NUL and an encoded slash as harmless text, nothing at all for bytes that are not
+    /// UTF-8, and no longer has a `..` that a base URL took up. So each part is checked as it
+    /// was written, and the names come from there too.
+    private static func components(ofFolder url: URL) throws -> [String] {
+        guard url.isFileURL else { throw StoreError.unsafeLocation }
+        var part: URL? = url
+        while let written = part {
+            guard let path = URLComponents(url: written, resolvingAgainstBaseURL: false)?.percentEncodedPath else {
+                throw StoreError.unsafeLocation
+            }
+            _ = try names(in: path)
+            part = written.baseURL
         }
-        return components.map { String(decoding: $0, as: UTF8.self) }
+        return try components(of: url.absoluteURL.path(percentEncoded: true))
+    }
+
+    /// The names in a full, percent-encoded path, from the top of the disk.
+    static func components(of path: String) throws -> [String] {
+        guard path.utf8.first == UInt8(ascii: "/") else { throw StoreError.unsafeLocation }
+        let names = try names(in: path)
+        // `/var` and `/tmp` are links that the system itself put there.
+        return names.first == "var" || names.first == "tmp" ? ["private"] + names : names
+    }
+
+    /// Split where the system splits: at the byte for `/`. Swift takes a `/` and a combining
+    /// mark after it for one character, which is not a `/`. Each name is decoded once, after
+    /// the split, so `%2500` is the name `%00` and an encoded slash cannot pass for part of one.
+    private static func names(in path: String) throws -> [String] {
+        let slash = UInt8(ascii: "/")
+        return try path.utf8.split(separator: slash).map { encoded in
+            var name: [UInt8] = []
+            var rest = encoded
+            while let byte = rest.popFirst() {
+                guard byte == UInt8(ascii: "%") else {
+                    name.append(byte)
+                    continue
+                }
+                guard let high = rest.popFirst().flatMap(hexValue), let low = rest.popFirst().flatMap(hexValue) else {
+                    throw StoreError.unsafeLocation
+                }
+                name.append(high << 4 | low)
+            }
+            let text = String(decoding: name, as: UTF8.self)
+            // The system stops reading at a NUL, and would open something other than was
+            // checked. Bytes that are not UTF-8 come out of `String` as other bytes.
+            guard !name.contains(0), !name.contains(slash), text != "..", text.utf8.elementsEqual(name) else {
+                throw StoreError.unsafeLocation
+            }
+            return text
+        }
+    }
+
+    private static func hexValue(_ digit: UInt8) -> UInt8? {
+        switch digit {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): digit - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): digit - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): digit - UInt8(ascii: "A") + 10
+        default: nil
+        }
     }
 
     /// Made with `O_EXCL` or opened, never both in one call: when several writers do that at
