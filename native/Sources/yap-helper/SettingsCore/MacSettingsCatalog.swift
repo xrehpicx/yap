@@ -127,7 +127,7 @@ enum MacSettingsCatalog {
         Entry("general-stats", .homeHeader, "Home stats header style", "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon"),
         Entry("general-feedback", .feedback, "Show floating indicators", "feedback hud floating pill indicator chip"),
         Entry("general-history", .feedback, "Keep a history", "history dictations saved privacy recordings"),
-        Entry("general-sounds", .sounds, "Sounds & sound pack", "play sounds sound pack clicks audio mute press release latch classic shutter walnut detent transport frost tap felt halo"),
+        Entry("general-sounds", .sounds, "Sounds & sound pack", "play sounds sound pack clicks audio mute press release latch preview audition waveform " + SoundPack.allCases.map(\.name).joined(separator: " ")),
         Entry("general-iphone", .iphone, "iPhone Sync", "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets"),
         Entry("general-iphone-paste", .iphone, "Allow iPhone Action Button auto-paste", "iphone action button auto-paste autopaste paste"),
         Entry("general-iphone-compute", .iphone, "Allow iPhone compute offload", "mac compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook"),

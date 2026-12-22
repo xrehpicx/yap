@@ -141,6 +141,21 @@ final class MacSettingsCatalogTests: XCTestCase {
         XCTAssertEqual(own.matched, .companion(for: .alabaster))
     }
 
+    func testEverySoundPackCanBeFoundAndKeptApartFromTheDeck() {
+        XCTAssertEqual(SoundPack.allCases.count, 12)
+        for pack in SoundPack.allCases {
+            XCTAssertTrue(MacSettingsCatalog.search(pack.name).contains { $0.id == "general-sounds" }, pack.name)
+            for deck in HardwareDeckStyle.allCases {
+                let set = MacHardwareSet(deck: deck, soundPack: pack)
+                XCTAssertEqual(set.isMatched, pack == MacHardwareSet.companion(for: deck).soundPack)
+                XCTAssertEqual(set.matched, .companion(for: deck))
+                for other in HardwareDeckStyle.allCases where !set.isMatched {
+                    XCTAssertEqual(set.choosing(other).soundPack, pack)
+                }
+            }
+        }
+    }
+
     /// The same pairs as on the iPhone.
     func testTheSetsAreTheIPhones() throws {
         let ios = root.deletingLastPathComponent()

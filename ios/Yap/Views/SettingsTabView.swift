@@ -19,7 +19,7 @@ import YapCore
 struct SettingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @YapSettingsMotionReader private var motion
 
     @State private var isShowingSetupGuide = false
     /// Compute, opened from the Compute & Sync widget.
@@ -72,13 +72,10 @@ struct SettingsTabView: View {
             }
         }
         .environment(\.yapFocusedSettingRow, focusedRow)
-        // Lit long enough to be seen after the page has slid in and scrolled.
         .task(id: focusedRow) {
             guard focusedRow != nil else { return }
-            try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled else { return }
-            withSettingsAnimation(.easeOut(duration: 0.4), reduceMotion: reduceMotion) {
-                focusedRow = nil
+            try? await YapSettingsLanding.endHighlight(motion: motion, sleep: { try await Task.sleep(for: $0) }) { curve in
+                withSettingsCurve(curve) { focusedRow = nil }
             }
         }
         // `yap://compute`. Asked for again when this tab is first drawn: a link that
@@ -215,7 +212,8 @@ struct SettingsTabView: View {
 
     // MARK: - Sound Effects
 
-    /// The switch, and the pack: its page lists all seven, and plays them.
+    /// The switch, and the pack studio: always accessible so users can audition all packs
+    /// and toggle live recording sounds from either screen.
     private var soundSection: some View {
         Section("Sound Effects") {
             Toggle(isOn: model.settingBinding(\.soundEffectsEnabled)) {
@@ -226,14 +224,14 @@ struct SettingsTabView: View {
                 }
             }
             .yapSettingRow("settings_sound_effects")
-            if model.settings.soundEffectsEnabled {
-                YapSettingsLink(
-                    .sounds, "Sound Pack",
-                    systemImage: "waveform.path",
-                    value: model.settings.soundPack.displayName,
-                    identifier: "settings_sound_pack"
-                )
-            }
+            YapSettingsLink(
+                .sounds, "Sound Pack",
+                systemImage: "waveform.path",
+                value: model.settings.soundEffectsEnabled
+                    ? model.settings.soundPack.displayName
+                    : "\(model.settings.soundPack.displayName) · Off",
+                identifier: "settings_sound_pack"
+            )
         }
     }
 

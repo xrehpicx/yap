@@ -178,7 +178,10 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         DispatchQueue.main.async {
             guard YapClipAudio.releasesAudioSession(
                 activatedByClip: true, isMicrophoneInUse: self.isMicrophoneInUse()
-            ) else { return }
+            ) else {
+                YapAudioSessionClaims.shared.relinquish(claim)
+                return
+            }
             self.deactivateAudioSession(claim)
         }
     }

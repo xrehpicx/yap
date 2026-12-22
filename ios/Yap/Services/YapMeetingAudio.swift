@@ -384,6 +384,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         (observers + appObservers).forEach(NotificationCenter.default.removeObserver)
         // Let go of without `stop`, playing or paused.
         if let audioSessionClaim {
+            YapAudioSessionClaims.shared.relinquish(audioSessionClaim)
             deactivateAudioSession(audioSessionClaim)
         }
         let (id, hadSensor) = (nowPlayingID, watchesProximity)
@@ -910,7 +911,10 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         guard let claim = audioSessionClaim else { return }
         audioSessionClaim = nil
         // Something started listening while this played: the session is theirs now.
-        guard !isMicrophoneInUse() else { return }
+        guard !isMicrophoneInUse() else {
+            YapAudioSessionClaims.shared.relinquish(claim)
+            return
+        }
         deactivateAudioSession(claim)
     }
 }

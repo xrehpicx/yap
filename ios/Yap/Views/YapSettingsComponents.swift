@@ -186,23 +186,32 @@ extension YapAppModel {
 
 // MARK: - Motion
 
-/// `withAnimation` for Settings: with Reduce Motion on, the same change happens at once.
-@MainActor
-func withSettingsAnimation(_ animation: Animation = .default, reduceMotion: Bool, _ change: () -> Void) {
-    guard reduceMotion else {
-        withAnimation(animation, change)
-        return
-    }
-    withTransaction(.yapStill, change)
+/// How Settings may move just now. Views read it here and pass nothing in, so none can leave out
+/// Reduce Motion.
+@propertyWrapper
+struct YapSettingsMotionReader: DynamicProperty {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var wrappedValue: YapSettingsMotion { YapSettingsMotion(reduceMotion: reduceMotion) }
 }
 
-private extension Transaction {
-    /// Nothing moves, whatever animations the views in it ask for.
-    static var yapStill: Transaction {
-        var still = Transaction(animation: nil)
-        still.disablesAnimations = true
-        return still
+extension Animation {
+    init(_ curve: YapSettingsMotion.Curve) {
+        switch curve {
+        case .standard: self = .default
+        case .easeOut(let seconds): self = .easeOut(duration: seconds)
+        case .snappy(let seconds): self = .snappy(duration: seconds)
+        }
     }
+}
+
+/// Makes a change with the animation `YapSettingsMotion` gave for it. Without one nothing moves,
+/// whatever animations the views in it ask for.
+@MainActor
+func withSettingsCurve(_ curve: YapSettingsMotion.Curve?, _ change: () -> Void) {
+    var transaction = Transaction(animation: curve.map(Animation.init))
+    transaction.disablesAnimations = curve == nil
+    withTransaction(transaction, change)
 }
 
 // MARK: - Landing on a Row
@@ -241,27 +250,17 @@ private struct YapFocusedRowBackground: View {
 
 private struct YapSettingsPageModifier: ViewModifier {
     @Environment(\.yapFocusedSettingRow) private var focusedRow
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @YapSettingsMotionReader private var motion
 
     func body(content: Content) -> some View {
         ScrollViewReader { proxy in
             content
                 .task(id: focusedRow) {
                     guard let focusedRow else { return }
-                    // Once the page is on screen.
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard !Task.isCancelled else { return }
-                    if let page = YapSettingsCatalog.fineTunePage(ofRow: focusedRow) {
-                        // A list only makes the rows it shows: Fine-Tune has to be on screen
-                        // before it can open, and open before its row is there to go to.
-                        withSettingsAnimation(reduceMotion: reduceMotion) {
-                            proxy.scrollTo(page.fineTuneRow, anchor: .center)
-                        }
-                        try? await Task.sleep(for: .milliseconds(450))
-                        guard !Task.isCancelled else { return }
-                    }
-                    withSettingsAnimation(reduceMotion: reduceMotion) {
-                        proxy.scrollTo(focusedRow, anchor: .center)
+                    try? await YapSettingsLanding.scroll(
+                        to: focusedRow, motion: motion, sleep: { try await Task.sleep(for: $0) }
+                    ) { row, curve in
+                        withSettingsCurve(curve) { proxy.scrollTo(row, anchor: .center) }
                     }
                 }
         }
@@ -290,16 +289,16 @@ struct YapFineTuneSection<Rows: View, Footer: View>: View {
 
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.yapFocusedSettingRow) private var focusedRow
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @YapSettingsMotionReader private var motion
     @State private var isExpanded = false
 
-    /// A tap on the group opens it with an animation of its own, which this takes out.
+    /// A tap on the group opens it with an animation of its own, which Reduce Motion takes out.
     private var expansion: Binding<Bool> {
-        guard reduceMotion else { return $isExpanded }
+        guard motion.curve(for: .fineTune) == nil else { return $isExpanded }
         return Binding(
             get: { isExpanded },
             set: { newValue in
-                withSettingsAnimation(reduceMotion: true) { isExpanded = newValue }
+                withSettingsCurve(nil) { isExpanded = newValue }
             }
         )
     }
@@ -322,14 +321,10 @@ struct YapFineTuneSection<Rows: View, Footer: View>: View {
             }
         }
         .onChange(of: focusedRow, initial: true) { _, row in
-            guard let row, YapSettingsCatalog.fineTunePage(ofRow: row) == page else { return }
+            guard YapSettingsLanding.opensFineTune(of: page, for: row) else { return }
             expansion.wrappedValue = true
         }
     }
-}
-
-private extension YapSettingsPage {
-    var fineTuneRow: String { "settings_fine_tune_\(rawValue)" }
 }
 
 /// The app's version and build, as Settings shows them.

@@ -23,7 +23,7 @@ struct KeyboardSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @YapSettingsMotionReader private var motion
 
     @State private var isConfirmingDictionaryReset = false
     @State private var isConfirmingSettingsReset = false
@@ -49,7 +49,7 @@ struct KeyboardSettingsView: View {
         .yapSettingsPage()
         .navigationTitle("Keyboard")
         .navigationBarTitleDisplayMode(.inline)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: prefs.hapticFeedbackEnabled)
+        .animation(motion.curve(for: .haptics).map(Animation.init), value: prefs.hapticFeedbackEnabled)
         .onAppear {
             model.refreshKeyboardSetup()
         }
