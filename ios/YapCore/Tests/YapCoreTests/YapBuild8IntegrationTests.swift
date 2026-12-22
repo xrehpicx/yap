@@ -1964,6 +1964,35 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(reading([("Truck", 0.50)]).isTrafficAlone)
     }
 
+    /// Only traffic, weather and plain noise are known to say nothing about a person. Every
+    /// other class counts as one, including those nobody listed.
+    func testAnythingButTrafficAndWeatherIsNeverTrafficAlone() {
+        func reading(_ heard: [(label: String, prob: Float)]) -> YapSoundReading {
+            let labels = ["Speech"] + heard.map(\.label)
+            let probs = [0.02] + heard.map(\.prob)
+            return YapSoundReading(
+                sounds: YapSoundEventRules.sounds(probs: probs, labels: labels),
+                mayHoldSpeech: YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels))
+        }
+        let road: [(label: String, prob: Float)] = [("Traffic noise", 0.90)]
+        let wetRoad = road + [("Rain", 0.80)]
+        XCTAssertTrue(reading(road).isTrafficAlone)
+        XCTAssertTrue(reading(wetRoad).isTrafficAlone)
+        for harmless in ["Vehicle", "Motor vehicle (road)", "Engine", "Siren", "Vehicle horn", "Train", "Aircraft",
+                         "Wind", "Thunder", "Water", "Silence", "White noise", "Static"] {
+            XCTAssertTrue(reading(wetRoad + [(harmless, 0.35)]).isTrafficAlone, harmless)
+        }
+
+        for other in ["Hiccup", "Gargling", "Chewing", "Biting", "Burping", "Snoring", "Throat clearing", "Hands",
+                      "Finger snapping", "Walk", "Beatboxing", "Vocal music", "Music", "Radio", "Television", "Dog",
+                      "Door", "Bicycle", "Ice cream truck", "Smoke detector", "Inside", "Noise",
+                      "A class no tagger has yet", ""] {
+            XCTAssertFalse(reading(wetRoad + [(other, 0.35)]).isTrafficAlone, other)
+            XCTAssertFalse(reading(wetRoad + [(other, 0.20)]).isTrafficAlone, "\(other), only just")
+            XCTAssertTrue(reading(wetRoad + [(other, 0.19)]).isTrafficAlone, "\(other), too unlikely to count")
+        }
+    }
+
     func testProbabilitiesThatCannotBeTrustedNeverRuleSpeechOut() {
         let labels = ["Speech", "Male speech", "Car"]
         func skips(_ probs: [Float], _ labels: [String]) -> Bool {

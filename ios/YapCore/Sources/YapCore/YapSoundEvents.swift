@@ -21,7 +21,7 @@ public struct YapDetectedSound: Equatable, Sendable {
 public struct YapSoundReading: Equatable, Sendable {
     /// The sounds worth showing, strongest first.
     public var sounds: [YapDetectedSound]
-    /// Somebody may be talking in there: speech, or any other sound a person makes, was at all
+    /// Somebody may be talking in there: something other than traffic and weather was at all
     /// likely (`YapSoundEventRules.mayHoldSpeech`). Said apart from `sounds`, which never
     /// reports speech and keeps only the strongest few. True too when part of the audio could
     /// not be read.
@@ -32,14 +32,15 @@ public struct YapSoundReading: Equatable, Sendable {
         self.mayHoldSpeech = mayHoldSpeech
     }
 
-    /// Sounds a person makes. Whoever laughs or coughs beside a road may be talking there too.
-    fileprivate static let voices: Set<YapSoundTag> = [.laughter, .applause, .cough, .sneeze, .sigh, .crying, .crowd]
+    /// The only tags a road with nobody on it may carry. A siren is tagged as an alarm; any
+    /// other alarm is caught by `mayHoldSpeech`, which looks at the classes themselves.
+    private static let roadTags: Set<YapSoundTag> = [.traffic, .weather, .water, .alarm]
 
-    /// A road, and no sign of anybody: traffic was heard, and neither speech nor any other
-    /// sound a person makes.
+    /// A road, and no sign of anything else: traffic was heard, and nothing but traffic and
+    /// weather was at all likely.
     public var isTrafficAlone: Bool {
         let tags = Set(sounds.map(\.tag))
-        return !mayHoldSpeech && tags.contains(.traffic) && tags.isDisjoint(with: Self.voices)
+        return !mayHoldSpeech && tags.contains(.traffic) && tags.isSubset(of: Self.roadTags)
     }
 }
 
@@ -225,7 +226,7 @@ public enum YapSoundEventRules {
         return map
     }()
 
-    /// How likely speech has to be before a window may hold some. Well under what "clearly
+    /// How likely a class has to be before a window may hold speech. Well under what "clearly
     /// talking" takes: a voice behind an engine scores low, and missing one costs words.
     public static let speechThreshold: Float = 0.20
 
@@ -235,14 +236,15 @@ public enum YapSoundEventRules {
     /// label, each a number from 0 to 1, with speech among the labels and unlikely.
     /// Anything else (none, too few, `NaN`, infinite) leaves room for it.
     ///
-    /// So does any other sound a person makes. Every class is looked at here, not the few
-    /// `sounds` keeps: loud traffic and rain would push a crowd off that list.
+    /// So does every class that is not in `roadLabels`: a cough, music, a door, or a class
+    /// nobody has thought about. All of them are looked at here, not the few `sounds` keeps:
+    /// loud traffic and rain would push a crowd off that list.
     public static func mayHoldSpeech(probs: [Float], labels: [String]) -> Bool {
         guard !probs.isEmpty, probs.count == labels.count,
               probs.allSatisfy({ $0.isFinite && (0...1).contains($0) })
         else { return true }
         guard labels.contains(where: speechLabels.contains) else { return true }
-        return zip(probs, labels).contains { $0 >= speechThreshold && humanLabels.contains($1) }
+        return zip(probs, labels).contains { $0 >= speechThreshold && !roadLabels.contains($1) }
     }
 
     /// The tagger's classes for a voice saying something, as its `labels.json` names them.
@@ -251,18 +253,22 @@ public enum YapSoundEventRules {
         "Speech synthesizer", "Whispering", "Shout", "Yell", "Bellow", "Screaming", "Children shouting",
     ]
 
-    /// Every class for a sound a person makes: speech, the classes behind the tags in
-    /// `YapSoundReading.voices`, and the voices no tag stands for or that count as music.
-    /// Footsteps are left out: they are most often the wearer's own.
-    private static let humanLabels: Set<String> = curatedRules
-        .filter { YapSoundReading.voices.contains($0.tag) }
-        .reduce(into: speechLabels) { $0.formUnion($1.rawLabels) }
-        .union([
-            "Whoop", "Battle cry", "Singing", "Choir", "Yodeling", "Chant", "Mantra",
-            "Male singing", "Female singing", "Child singing", "Synthetic singing", "Rapping",
-            "Humming", "Whistling", "Groan", "Grunt", "Breathing", "Wheeze", "Snoring", "Pant",
-            "Snort", "Sniff",
-        ])
+    /// The only classes that say nothing about a person being there: traffic, weather and plain
+    /// noise, as the tagger's `labels.json` names them. Leave a class out when in doubt; the
+    /// cost is a second read, not lost words. Left out on purpose: vehicles moved by a person
+    /// (bicycle, skateboard, rowing boat), the ice cream truck, which plays music, and "Noise".
+    static let roadLabels: Set<String> = [
+        "Vehicle", "Motor vehicle (road)", "Traffic noise", "Car", "Car passing by", "Race car", "Car alarm",
+        "Truck", "Bus", "Motorcycle", "Skidding", "Tire squeal", "Air brake", "Reversing beeps",
+        "Vehicle horn", "Toot", "Air horn",
+        "Emergency vehicle", "Police car (siren)", "Ambulance (siren)", "Fire engine", "Siren", "Civil defense siren",
+        "Rail transport", "Train", "Train whistle", "Train horn", "Railroad car", "Train wheels squealing", "Subway",
+        "Aircraft", "Aircraft engine", "Jet engine", "Propeller", "Helicopter", "Fixed-wing aircraft",
+        "Engine", "Light engine (high frequency)", "Medium engine (mid frequency)", "Heavy engine (low frequency)",
+        "Engine knocking", "Engine starting", "Idling", "Accelerating",
+        "Wind", "Wind noise (microphone)", "Rain", "Raindrop", "Rain on surface", "Thunder", "Thunderstorm", "Water",
+        "Silence", "White noise", "Pink noise", "Static",
+    ]
 
     /// The most distinct sounds reported for one 2.55 s window.
     public static let maxSoundsPerWindow = 2
