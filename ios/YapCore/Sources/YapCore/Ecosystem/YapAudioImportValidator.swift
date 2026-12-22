@@ -114,7 +114,8 @@ public struct YapAudioImportStorageTarget: Equatable, Sendable {
     /// The path has no links in it at all, "/private/var" where the container was given as
     /// "/var", so it can be opened with `O_NOFOLLOW_ANY`.
     public func url(in container: URL) throws -> URL {
-        guard !filename.isEmpty, !filename.hasPrefix("."), !filename.contains("/"), !filename.contains("\0") else {
+        let name = filename.utf8
+        guard let first = name.first, first != Self.dot, !name.contains(Self.slash), !name.contains(0) else {
             throw YapAudioImportStorageError.unsafeLocation
         }
         let path = try Self.path(of: container)
@@ -154,15 +155,35 @@ public struct YapAudioImportStorageTarget: Equatable, Sendable {
         URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent(directoryName, isDirectory: true)
     }
 
+    private static let slash = UInt8(ascii: "/"), dot = UInt8(ascii: ".")
+
     /// The container's path, with the two links that are the system's own written out. Any
     /// other link in it is found when it is opened.
+    ///
+    /// Read as bytes, as the system does. To Swift a "/" and an accent behind it are one
+    /// letter, which is not "/": "../\u{301}x" has no ".." in it, letter by letter.
     private static func path(of container: URL) throws -> String {
-        var path = container.path
-        // "link/" and "link/." are what the link leads to, not the link.
-        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
-        guard container.isFileURL, path.hasPrefix("/"), !path.contains("\0"),
-              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { throw YapAudioImportStorageError.unsafeLocation }
+        // As it was written, before a ".." is worked out against the base and gone.
+        let isWrittenPlainly = sequence(first: container, next: \.baseURL).allSatisfy { isPlain($0.relativeString) }
+        // Decoded here: `URL.path` leaves "%00" and "%2F" as they are, as if that were the name.
+        let encoded = container.path(percentEncoded: true)
+        guard container.isFileURL, ["", "localhost"].contains(container.host ?? ""), isWrittenPlainly, isPlain(encoded),
+              var path = encoded.removingPercentEncoding, path.utf8.first == slash else { throw YapAudioImportStorageError.unsafeLocation }
+        // "link/" is what the link leads to, not the link.
+        while path.utf8.count > 1, path.utf8.last == slash { path.removeLast() }
         return path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+    }
+
+    /// Whether a URL's text says where it leads and nothing else: no "." or "..", no NUL, no
+    /// bytes that are not text, no query, and no "/" that is spelled out or that Swift takes
+    /// for part of a letter. Whoever is handed the path next can then read it either way.
+    private static func isPlain(_ encoded: String) -> Bool {
+        guard !encoded.utf8.contains(where: { $0 == UInt8(ascii: "?") || $0 == UInt8(ascii: "#") }),
+              let text = encoded.removingPercentEncoding, !text.utf8.contains(0) else { return false }
+        let slashes = text.utf8.filter { $0 == slash }.count
+        return slashes == encoded.utf8.filter { $0 == slash }.count
+            && slashes == text.filter { $0 == "/" }.count
+            && !text.utf8.split(separator: slash).contains { $0.elementsEqual([dot]) || $0.elementsEqual([dot, dot]) }
     }
 
     /// Opens a folder, and hands it over, only when no part of its path is a link. The system
@@ -284,8 +305,9 @@ public enum YapAudioImportValidator {
     /// "30" of "Call at 12.30" and the "Chen" of "Dr. Chen" are not extensions.
     private static func declaredExtension(of filename: String) -> String? {
         let name = lastComponent(filename)
-        guard let dot = name.lastIndex(of: ".") else { return nil }
-        let ext = name[name.index(after: dot)...]
+        // Not letter by letter: a "." with an accent behind it is a "." all the same.
+        guard let dot = name.unicodeScalars.lastIndex(of: ".") else { return nil }
+        let ext = name[name.unicodeScalars.index(after: dot)...]
         guard dot != name.startIndex, !ext.isEmpty else { return "" }
         if ext.first == " " || (ext.count <= 2 && ext.allSatisfy(\.isNumber)) { return nil }
         return ext.lowercased()
@@ -303,7 +325,7 @@ public enum YapAudioImportValidator {
 
     private static func lastComponent(_ filename: String) -> String {
         let name = YapEcosystemText.singleLine(filename.removingPercentEncoding ?? filename)
-        return name.split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? ""
+        return name.unicodeScalars.split { $0 == "/" || $0 == "\\" }.last.map { String($0) } ?? ""
     }
 
     // MARK: - Title

@@ -1038,6 +1038,92 @@ final class YapEcosystemE1Tests: XCTestCase {
         XCTAssertThrowsError(try storage.url(in: URL(fileURLWithPath: "/var", isDirectory: true)))
     }
 
+    /// The system reads a path byte by byte. Swift reads it letter by letter, and takes a
+    /// slash and the accent behind it for one letter that is not a slash.
+    func testAContainerPathIsReadByteByByte() throws {
+        let files = FileManager.default
+        let storage = try importing("a.m4a").get().storage
+        let root = "/private" + (try temporaryFolder().path)
+        // Everything a path below could lead to is there, so that only the check can refuse it.
+        // The ones with a "%" are what `URL.path` makes of a NUL and of a "/" that is spelled out.
+        let folders = [
+            "inside", "\u{301}escape", "\u{301}..", "\u{301}../x", "\u{600}", "escape", "%00foo", "foo", "a", "b", "a%2F..%2Fb", "a%2fb", "a/b", "\u{FFFD}foo"
+        ]
+        for folder in folders {
+            try files.createDirectory(atPath: root + "/" + folder, withIntermediateDirectories: true)
+        }
+        let before = try files.subpathsOfDirectory(atPath: root).sorted()
+
+        func byPath(_ path: String) -> URL { URL(fileURLWithPath: root + "/" + path, isDirectory: true) }
+        func byText(_ path: String) throws -> URL { try XCTUnwrap(URL(string: "file://" + root + "/" + path), path) }
+        var unsafe: [(String, URL)] = [
+            ("accent behind ../", byPath("inside/../\u{301}escape")), ("accent behind ../ and more", byPath("inside/../\u{301}../x")),
+            ("sign that joins the slash behind it", byPath("\u{600}/../escape")), ("..", byPath("inside/../escape")), (".", byPath("inside/.")),
+            ("NUL", byPath("\0foo")), ("NUL at the end of a name", byPath("foo\0/")),
+            (".. in the base", URL(fileURLWithPath: "escape", isDirectory: true, relativeTo: byPath("inside/../"))),
+            (".. on a base", URL(fileURLWithPath: "../escape", isDirectory: true, relativeTo: byPath("inside"))),
+            ("accent behind ../ in the base", URL(fileURLWithPath: "x", isDirectory: true, relativeTo: byPath("inside/../\u{301}..")))
+        ]
+        for text in [
+            "%00foo", "foo%00", "%FFfoo", "%C3foo", "%ED%A0%80foo", "a%2F..%2Fb", "a%2f..%2fb", "a%2fb", "inside/%2E%2e/escape", "inside/.%2E/escape", "inside/%2E",
+            "inside/../%CC%81escape", "inside/%2E%2E/%CC%81escape", "%CC%81../x", "%D8%80/../escape", "foo?a", "foo#a"
+        ] {
+            unsafe.append((text, try byText(text)))
+        }
+        for base in ["inside/../", "%00foo/", "%FFfoo/", "a%2F..%2Fb/", "inside/%2E%2E/"] {
+            unsafe.append(("on " + base, try XCTUnwrap(URL(string: "b", relativeTo: byText(base)))))
+        }
+        unsafe.append(("another computer", try XCTUnwrap(URL(string: "file://server" + root + "/foo"))))
+        for (what, container) in unsafe {
+            XCTAssertThrowsError(try storage.url(in: container), what) {
+                XCTAssertEqual($0 as? YapAudioImportStorageError, .unsafeLocation, what)
+            }
+            XCTAssertThrowsError(try YapAudioImportStorageTarget.prepareDirectory(in: container), what) {
+                XCTAssertEqual($0 as? YapAudioImportStorageError, .unsafeLocation, what)
+            }
+        }
+        for name in ["a/\u{301}b", "a\u{D4E}/b", "a\0b", "..", ""] {
+            XCTAssertThrowsError(try YapAudioImportStorageTarget(filename: name).url(in: byPath("foo")), name)
+        }
+        XCTAssertEqual(try files.subpathsOfDirectory(atPath: root).sorted(), before, "nothing was made anywhere")
+        // As they were reported, with nothing prepared for them.
+        for container in [
+            URL(fileURLWithPath: "/tmp/\0foo"), try XCTUnwrap(URL(string: "file:///tmp/%00foo")), try XCTUnwrap(URL(string: "file:///tmp/%FFfoo")),
+            try XCTUnwrap(URL(string: "file:tmp/foo")), try XCTUnwrap(URL(string: "file:../foo", relativeTo: byPath("inside")))
+        ] {
+            XCTAssertThrowsError(try storage.url(in: container), container.absoluteString)
+            XCTAssertThrowsError(try YapAudioImportStorageTarget.prepareDirectory(in: container), container.absoluteString)
+        }
+    }
+
+    func testUnusualContainerNamesAreStillTaken() throws {
+        let files = FileManager.default
+        let storage = try importing("a.m4a").get().storage
+        let root = "/private" + (try temporaryFolder().path)
+        for name in ["%00foo", "%2F", "%2E%2E", "100%", "...", "..a", "a..", ".hidden", "Müller Gespräch", "cafe\u{301}", "录音", "👩‍👩‍👧", "a b;c?d#e"] {
+            let path = root + "/" + name
+            try files.createDirectory(atPath: path, withIntermediateDirectories: false)
+            for container in [URL(fileURLWithPath: path, isDirectory: true), URL(fileURLWithPath: name, isDirectory: true, relativeTo: URL(fileURLWithPath: root, isDirectory: true))] {
+                let made = try YapAudioImportStorageTarget.prepareDirectory(in: container)
+                XCTAssertEqual(made.path, path + "/ImportedAudio", name)
+                XCTAssertEqual(try storage.url(in: container).deletingLastPathComponent().path, made.path, name)
+            }
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: path), ["ImportedAudio"], name)
+        }
+        // "%2500" is how a link spells a name that has "%00" in it.
+        let spelled = try XCTUnwrap(URL(string: "file://" + root + "/%2500foo/"))
+        XCTAssertEqual(try YapAudioImportStorageTarget.prepareDirectory(in: spelled).path, root + "/%00foo/ImportedAudio")
+        XCTAssertNoThrow(try storage.url(in: XCTUnwrap(URL(string: "file://localhost" + root + "/%2500foo"))))
+    }
+
+    func testAnAccentDoesNotHideADotOrASlashInAFilename() {
+        for name in ["notes.\u{301}pdf", "notes%2E%CC%81pdf", "memo.m4a.\u{301}exe", "memo.\u{301}m4a", "notes.pdf/\u{301}.exe"] {
+            XCTAssertEqual(rejection(importing(name, type: "public.mp3")), .unsupportedType, name)
+        }
+        XCTAssertEqual(YapAudioImportValidator.title(fromFilename: "private/secret/\u{301}Team Sync.m4a"), "\u{301}Team Sync")
+        XCTAssertFalse(YapAudioImportValidator.title(fromFilename: "secret\u{D4E}/Team Sync.m4a").contains("secret"))
+    }
+
     func testTheTitleIsMadeFromTheFilename() {
         for (name, title) in [
             ("Team_Sync 2026-12-21.m4a", "Team Sync"), ("Interview with Maya.m4a", "Interview with Maya"),
