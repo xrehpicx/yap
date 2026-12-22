@@ -98,6 +98,8 @@ public struct YapStepOut: Equatable, Sendable {
     private var latest: TimeInterval = 0
     /// When the newest lock, mute or lift happened. A lift from before it is old news.
     private var privacyAt: TimeInterval = 0
+    /// When the newest step out or return happened. A return from before it is old news.
+    private var presenceAt: TimeInterval = 0
     private var out = Stretches()
     /// While a lock or the mute was on. Those stay without attribution after it is lifted.
     private var withheld = Stretches()
@@ -181,12 +183,18 @@ public struct YapStepOut: Equatable, Sendable {
 
     /// Returns the new marker, or `nil` when there is no session or the user is out already.
     /// Works under a lock, since it only ever withholds more, but then keeps no reason.
+    ///
+    /// Heard of late, it still counts from the moment they left, even if they have been back
+    /// since: only a return newer than everything known brings them back.
     @discardableResult
     public mutating func stepOut(_ why: YapStepOutReason? = nil, at time: TimeInterval) -> YapStepOutMarker? {
-        guard session == .running, out.openSince == nil else { return nil }
+        guard session == .running else { return nil }
+        let wasOut = out.openSince != nil
         let now = advance(to: time)
-        // Heard of late, they were out from the moment they left.
-        out.open(from: YapFableTime.isValid(time) ? time : now)
+        let since = YapFableTime.isValid(time) ? time : now
+        presenceAt = max(presenceAt, since)
+        out.open(from: since)
+        guard !wasOut else { return nil }
         reason = privacy.hidesContent ? nil : why
         let marker = YapStepOutMarker(kind: .steppedOut, at: now, reason: reason)
         mark(marker)
@@ -194,12 +202,13 @@ public struct YapStepOut: Equatable, Sendable {
     }
 
     /// Returns the new marker, or `nil` when the user was not out, or the time makes no sense or
-    /// is from before they left: then they stay out, rather than being put back at a moment
-    /// nobody knows.
+    /// is from before the newest step out or return: then they stay out, rather than being put
+    /// back at a moment nobody knows.
     @discardableResult
     public mutating func stepBack(at time: TimeInterval) -> YapStepOutMarker? {
-        guard session == .running, YapFableTime.isValid(time),
-              let since = out.openSince, time >= since else { return nil }
+        guard session == .running, YapFableTime.isValid(time), time >= presenceAt,
+              out.openSince != nil else { return nil }
+        presenceAt = time
         let now = advance(to: time)
         guard let stretch = out.close(at: now) else { return nil }
         let marker = YapStepOutMarker(

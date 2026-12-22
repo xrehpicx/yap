@@ -377,6 +377,61 @@ final class FableFB1Tests: XCTestCase {
         }
     }
 
+    func testACommandStaysAsItIsTyped() {
+        let names = [("cloud", "Claude"), ("status", "Stratus")]
+        XCTAssertEqual(touch("Um, git status"), "git status")
+        XCTAssertEqual(touch("git add um"), "git add um")
+        let commands = [
+            "git status", "git add um", "git add cloud", "git commit -m um", "git checkout um cloud", "git push the the",
+            "cd um", "ls um", "npm run um", "pnpm run cloud", "yarn add um", "cargo build um", "swift test um",
+            "xcodebuild test", "docker run um", "kubectl get um", "ssh cloud", "curl example.com um", "grep um cloud",
+            "rg um foo.txt", "sed um", "awk um", "python foo.py um", "python3 um", "node um.js cloud", "ruby um",
+            "go build um", "go get example.com/x um", "make build um", "brew install um", "cat um", "cat um foo.txt",
+            "rm um", "rm -rf um", "cp um uh.txt", "mv um cloud", "mkdir um", "chmod +x um", "chown um cloud", "sudo rm um",
+            "echo um", "echo hello um", "env um", "export um", "tar um", "zip um", "unzip um", "pytest um", "jest um",
+            "gh pr um", "git add . && git commit um", "ls | grep um", "git commit \\\n  um", "git commit -m \"ok. cloud um\"",
+        ]
+        for text in commands {
+            XCTAssertEqual(touch(text, names: names), text)
+            XCTAssertEqual(touch("Um, " + text, names: names), text)
+        }
+        for text in ["run git add um", "ok then git add um", "first, git add um", "$ git add um", "\"git add cloud\"", "Git add um"] {
+            XCTAssertEqual(touch(text, names: names), text)
+        }
+        XCTAssertEqual(touch("Um, ls"), "ls")
+    }
+
+    func testASentenceThatNamesAProgramIsStillASentence() {
+        let names = [("cloud", "Claude"), ("git hub", "GitHub"), ("swift ui", "SwiftUI")]
+        let cases = [
+            ("Um, go home", "Go home"), ("Um, go test it um now", "Go test it now"), ("Um, make sure it works", "Make sure it works"),
+            ("Um, cat is asleep", "Cat is asleep"), ("Um, swift action is needed", "Swift action is needed"),
+            ("make um dinner", "make dinner"), ("git is um slow", "git is slow"), ("git um keeps failing", "git keeps failing"),
+            ("the git um history", "the git history"), ("docker won't um start", "docker won't start"),
+            ("git push. um ask cloud", "git push. ask Claude"), ("git push\num ask cloud", "git push\nask Claude"),
+            ("he said \"git add um\" and um left", "he said \"git add um\" and left"),
+            ("Um, git hub is um down", "GitHub is down"), ("swift ui um rocks", "SwiftUI rocks"),
+            ("in that case um yes", "in that case yes"), ("let me um think", "let me think"), ("let cloud do it", "let Claude do it"),
+        ]
+        for (said, written) in cases { XCTAssertEqual(touch(said, names: names), written) }
+    }
+
+    func testADeclaredNameStaysAsItIsTyped() {
+        let names = [("cloud", "Claude"), ("string", "Sting")]
+        let statements = [
+            "let cloud: String = value", "var cloud: String", "const cloud: string = um", "func cloud(um: Int)", "func cloud",
+            "case cloud: return um", "case cloud, um:", "param cloud: um", "def cloud(um):", "val cloud: String = um",
+            "let cloud = um", "let cloud : String = um", "let cloud, um", "let cloud)", "var um, cloud", "let (um, cloud) = pair",
+            "cloud: String = um", "from cloud import um", "let um: Int = 1", "if let cloud = um", "guard let cloud: String = um",
+        ]
+        for text in statements {
+            XCTAssertEqual(touch(text, names: names), text)
+            XCTAssertEqual(touch("Um, " + text, names: names).lowercased(), text.lowercased())
+        }
+        XCTAssertEqual(touch("Um, let cloud: String = value", names: names), "let cloud: String = value")
+        XCTAssertEqual(touch("Um, if let cloud = um", names: names), "if let cloud = um")
+    }
+
     func testStumblesAreOnlyRemovedInEnglish() {
         for language in ["de", "pt-BR", "", nil] {
             XCTAssertEqual(touch("wir treffen uns um 5", language: language), "wir treffen uns um 5")
@@ -766,6 +821,49 @@ final class FableFB1Tests: XCTestCase {
             ended.setPrivacy(.open, at: 110)
             XCTAssertTrue(ended.mayAttributeToUser(from: 50, to: 60))
             XCTAssertFalse(ended.mayAttributeToUser(from: 70, to: 71))
+        }
+    }
+
+    func testOldNewsNeverBringsTheUserBack() {
+        var step = session()
+        step.stepOut(at: 10)
+        step.stepBack(at: 20)
+        step.stepOut(at: 15)
+        XCTAssertNil(step.stepBack(at: 12))
+        XCTAssertNil(step.stepBack(at: 19))
+        XCTAssertEqual(step.presence, .out(since: 10))
+        XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+        XCTAssertNotNil(step.stepBack(at: 30))
+        XCTAssertEqual(step.presence, .present)
+        XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+        XCTAssertTrue(step.mayAttributeToUser(from: 31, to: 32))
+
+        // Said twice: the later one is the newest, and the earlier one is when they left.
+        var twice = session()
+        twice.stepOut(at: 30)
+        XCTAssertNil(twice.stepOut(at: 50))
+        XCTAssertNil(twice.stepBack(at: 40))
+        XCTAssertNil(twice.stepOut(at: 25))
+        XCTAssertNil(twice.stepBack(at: 49))
+        XCTAssertEqual(twice.presence, .out(since: 25))
+        XCTAssertNotNil(twice.stepBack(at: 50))
+        XCTAssertFalse(twice.mayAttributeToUser(from: 26, to: 27))
+        XCTAssertEqual(twice.timeline.count, 2)
+    }
+
+    func testAnOldLiftAfterAnOldLockLiftsNothing() {
+        for privacy in closed {
+            var step = session()
+            step.setPrivacy(privacy, at: 10)
+            step.setPrivacy(.open, at: 20)
+            step.setPrivacy(privacy, at: 15)
+            step.setPrivacy(.open, at: 12)
+            XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+            step.setPrivacy(.open, at: 19)
+            XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+            step.setPrivacy(.open, at: 30)
+            XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+            XCTAssertTrue(step.mayAttributeToUser(from: 31, to: 32))
         }
     }
 

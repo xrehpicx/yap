@@ -68,7 +68,7 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
         let (pieces, tail) = Self.pieces(of: text)
         guard !pieces.isEmpty else { return unchanged }
 
-        let marked = Self.markingCode(in: pieces)
+        let marked = markingCode(in: pieces)
         let (kept, removed) = fixesStumbles ? Self.withoutStumbles(marked) : (marked, 0)
         let (output, corrected) = correctingNames(in: kept)
         guard removed + corrected > 0, !output.isEmpty else { return unchanged }
@@ -135,9 +135,10 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
                 continue
             }
             if let dropped = pending {
-                // "Um, git commit --amend" and "Um, x = 5" are typed as they are.
+                // "Um, foo --bar", "Um, x = 5" and "Um, if let x = y" are typed as they are.
                 let isCommand = dropped.key != piece.key
-                    && pieces[index...].prefix(3).contains { isFlag($0) || isAssignment($0) }
+                    && (pieces[index...].prefix(3).contains { isFlag($0) || isAssignment($0) }
+                        || (beforeStatement.contains(piece.key) && next?.isCode == true))
                 piece.inherit(from: dropped, isFirst: kept.isEmpty, mayCapitalize: isProse(piece) && !isCommand)
                 pending = nil
             }
@@ -177,16 +178,72 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
     /// The ones that are not English words, and so never begin a sentence either.
     private static let codeWords: Set<String> = [
         "var", "const", "func", "fn", "def", "val", "int", "float", "bool", "char", "struct", "enum",
+        "param", "mut",
     ]
+    /// These declare what follows, if it also looks like it: "let um: Int", "case um:".
+    private static let declarators: Set<String> = [
+        "let", "case", "var", "const", "func", "fn", "def", "val", "param",
+    ]
+    private static let beforeStatement: Set<String> = [
+        "if", "guard", "while", "static", "private", "public", "export", "async", "else",
+    ]
+
+    /// Programs whose names are not English words.
+    private static let tools: Set<String> = [
+        "git", "gh", "cd", "ls", "npm", "npx", "pnpm", "xcodebuild", "xcrun", "docker", "kubectl", "ssh",
+        "scp", "rsync", "wget", "grep", "rg", "sed", "awk", "jq", "python3", "pip", "pip3", "rm", "cp",
+        "mv", "mkdir", "rmdir", "chmod", "chown", "sudo", "pytest",
+    ]
+    /// Programs whose names are words too: "cat foo.txt" and "cat is asleep".
+    private static let wordTools: Set<String> = [
+        "yarn", "cargo", "curl", "python", "node", "ruby", "brew", "cat", "echo", "env", "export", "tar",
+        "zip", "unzip", "jest",
+    ]
+    /// Programs that begin too many sentences to go by the name: "make sure", "go home".
+    private static let verbTools: [String: Set<String>] = [
+        "go": ["build", "test", "run", "mod", "fmt", "vet", "install", "generate", "version"],
+        "make": ["build", "test", "clean", "install", "lint", "check", "release", "deploy", "run", "dev", "debug", "format", "fmt"],
+        "swift": ["build", "test", "run", "package", "format"],
+    ]
+    /// After the name of a program these go on with a sentence about it: "git is slow".
+    private static let sentenceWords: Set<String> = [
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did", "can",
+        "could", "will", "would", "shall", "should", "may", "might", "must", "cannot",
+        "and", "or", "but", "so", "because", "if", "when", "while", "then", "than", "as", "like",
+        "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his",
+        "its", "our", "their", "this", "that", "these", "those", "the", "an", "some", "any", "every", "all",
+        "to", "of", "for", "from", "with", "without", "in", "into", "on", "onto", "at", "by", "about", "over",
+        "not", "never", "no", "just", "really", "also", "still", "always", "only", "even", "too", "very",
+        "what", "why", "how", "where", "who", "which", "again", "today", "here", "there", "sure",
+        "keeps", "seems", "looks", "feels", "works", "worked", "says", "said", "broke", "breaks", "failed",
+        "fails", "crashed", "crashes", "hangs", "hung", "stopped", "stops", "died", "needs", "wants", "got",
+        "gets", "gave", "went", "came", "takes", "took", "thinks", "makes", "made",
+    ]
+    /// Before a command in a sentence: "then git add um".
+    private static let beforeTool: Set<String> = [
+        "then", "and", "or", "please", "just", "now", "ok", "okay", "so", "first", "next", "also", "to",
+        "i", "you", "we", "can", "should", "could", "must", "will", "would", "did", "with",
+    ]
+    /// After one of these even "cat" is likely a program: "run cat um".
+    private static let runWords: Set<String> = [
+        "run", "ran", "running", "rerun", "type", "typed", "typing", "enter", "execute", "executed", "try",
+        "tried", "do", "use", "used", "using", "command",
+    ]
+    /// Which programs may be named at a place in the text.
+    private enum Cue { case none, tools, all }
     private static let emoticons: Set<String> = [
         ":)", ":-)", ":(", ":-(", ";)", ";-)", ":d", ":p", ":-p", ":o", ":/", ":|", ":'(", "=)", "=d", "<3",
     ]
     /// Words that begin with an apostrophe, which is not a quotation mark then.
     private static let elisions: Set<String> = ["cause", "cuz", "coz", "em", "til", "tis", "twas", "bout", "n", "round"]
 
-    /// Finds the words that are part of code or a quotation. One pass, whatever is open.
-    private static func markingCode(in pieces: [Piece]) -> [Piece] {
+    /// Finds the words that are part of code, a command or a quotation. One pass, whatever is open.
+    private func markingCode(in pieces: [Piece]) -> [Piece] {
         var pieces = pieces
+        var isTyped = false          // In a command or a statement, which goes on to the end of the sentence,
+        var isTypedInside = false    // or of the quotation or brackets it is in.
+        var isDeclared = false       // The next word is a name that is being declared.
+        var cue = Cue.all
         var inBackticks = false, inQuotes = false, inSingleQuotes = false
         var brackets: [Bool] = []   // Those that are open, and whether each is code.
         var codeBrackets = 0
@@ -200,9 +257,17 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
                 inSingleQuotes = false
                 brackets.removeAll(keepingCapacity: true)
                 codeBrackets = 0
+                isTyped = isTyped && previous?.token.hasSuffix("\\") == true
+                isDeclared = false
+                cue = .all
             }
+            if !isTyped, isCommand(at: index, in: pieces, cue: cue) || Self.isStatement(at: index, in: pieces) {
+                isTyped = true
+                isTypedInside = !piece.lead.isEmpty
+            }
+            let isName = isDeclared
             func mark() {
-                pieces[index].isCode = inBackticks || codeBrackets > 0
+                pieces[index].isCode = inBackticks || codeBrackets > 0 || isTyped || isName
                 pieces[index].isVerbatim = pieces[index].isCode || inQuotes || inSingleQuotes
             }
             if piece.lead.isEmpty, piece.trail.isEmpty, piece.core.allSatisfy(\.isLetter) {
@@ -223,7 +288,7 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
                         if inSingleQuotes {
                             if after?.isLetter != true { inSingleQuotes = false }
                         } else if character != "’", after?.isLetter == true, before.map(Piece.isWordCharacter) != true,
-                                  offset >= wordStart || !elisions.contains(piece.key) {
+                                  offset >= wordStart || !Self.elisions.contains(piece.key) {
                             inSingleQuotes = true
                         }
                     case "(", "[", "{":
@@ -240,15 +305,111 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
                 if wordStart == token.count { mark() }
             }
 
-            guard fillers.contains(piece.key), !pieces[index].isVerbatim else { continue }
             let next = index + 1 < pieces.count ? pieces[index + 1] : nil
+            let isInside = inQuotes || inSingleQuotes || !brackets.isEmpty
+            if isTyped, !isInside, isTypedInside || Self.endsSentence(piece) { isTyped = false }
+            isDeclared = isName ? piece.trail == "," : Self.isBeforeDeclared(piece, next: next)
+            cue = Self.cue(after: piece, was: cue)
+
+            // The module in Python's "from cloud import".
+            if previous?.key == "from", next?.key == "import" {
+                pieces[index].isCode = true
+                pieces[index].isVerbatim = true
+            }
+            guard Self.fillers.contains(piece.key), !pieces[index].isVerbatim else { continue }
             // The "-" of a list, at the start of a line, is not a minus.
             let startsItem = index < 2 || pieces[index - 1].space.contains(where: \.isNewline)
-            pieces[index].isVerbatim = (!startsLine && previous.map { isBeforeName($0, startsItem: startsItem) } == true)
-                || (piece.trail.isEmpty && next.map(isAfterName) == true)
-                || (previous?.key == "from" && next?.key == "import")
+            pieces[index].isVerbatim = (!startsLine && previous.map { Self.isBeforeName($0, startsItem: startsItem) } == true)
+                || (piece.trail.isEmpty && next.map(Self.isAfterName) == true)
         }
         return pieces
+    }
+
+    /// Whether a command begins here: "git add um", "cat foo.txt". Not "git is slow".
+    private func isCommand(at index: Int, in pieces: [Piece], cue: Cue) -> Bool {
+        let tool = pieces[index]
+        guard cue != .none, tool.trail.isEmpty, tool.lead.allSatisfy({ "\"'“‘(".contains($0) }) else { return false }
+        let isTool = Self.tools.contains(tool.key), verbs = Self.verbTools[tool.key]
+        guard isTool || (cue == .all && (verbs != nil || Self.wordTools.contains(tool.key))) else { return false }
+        // "git hub" and "swift ui" are names, if they are known as such.
+        guard !startsName(at: index, in: pieces) else { return false }
+
+        func isOver(_ at: Int) -> Bool { at >= pieces.count || pieces[at].space.contains(where: \.isNewline) }
+        var next = index + 1
+        guard !isOver(next) else { return false }
+        while !isOver(next), Self.fillers.contains(pieces[next].key) { next += 1 }
+        // "git add um" is one, and so is "rm um".
+        guard !isOver(next) else { return true }
+        let argument = pieces[next]
+        if Self.isTechnical(argument) { return true }
+        let isSentence = Self.sentenceWords.contains(argument.key) || argument.key.contains { $0 == "'" || $0 == "’" }
+        if isTool, isSentence {
+            // "grep the foo.txt": a few words are enough to tell.
+            for at in next..<min(next + 6, pieces.count) {
+                if isOver(at) || Self.endsSentence(pieces[at - 1]) { return false }
+                if Self.isTechnical(pieces[at]) { return true }
+            }
+            return false
+        }
+        guard !isSentence else { return false }
+        guard let verbs else { return true }
+        guard !isOver(next + 1), !Self.endsSentence(argument) else { return verbs.contains(argument.key) }
+        // "go test it" is said, "go test ./..." is typed.
+        let object = pieces[next + 1]
+        return Self.isTechnical(object) || (verbs.contains(argument.key) && !Self.sentenceWords.contains(object.key))
+    }
+
+    /// Whether a known name of two words or more begins here.
+    private func startsName(at index: Int, in pieces: [Piece]) -> Bool {
+        var key = pieces[index].key
+        for offset in 1..<max(1, min(longestName, pieces.count - index)) {
+            let piece = pieces[index + offset]
+            guard pieces[index + offset - 1].trail.isEmpty, piece.lead.isEmpty,
+                  key.utf8.count + piece.key.utf8.count < Self.maxNameLength else { return false }
+            key += " " + piece.key
+            if lookUp(key) != nil { return true }
+        }
+        return false
+    }
+
+    /// Whether a statement begins here: "let cloud: String = value", "func um(", "cloud: Int = 3".
+    private static func isStatement(at index: Int, in pieces: [Piece]) -> Bool {
+        guard index + 1 < pieces.count else { return false }
+        let piece = pieces[index], next = pieces[index + 1]
+        let after = index + 2 < pieces.count ? pieces[index + 2] : nil
+        if piece.trail == ":", after.map(isAssignment) == true { return true }
+        guard declarators.contains(piece.key), piece.trail.isEmpty, !emoticons.contains(next.token.lowercased()) else { return false }
+        if let sign = next.trail.first { return ":=(".contains(sign) }
+        if piece.key != "case", let sign = next.lead.first, "([{".contains(sign) { return true }
+        return after.map { isAssignment($0) || $0.token == ":" } == true
+    }
+
+    /// "var", and "let" in "let cloud, um = pair".
+    private static func isBeforeDeclared(_ piece: Piece, next: Piece?) -> Bool {
+        guard piece.trail.isEmpty, let next else { return false }
+        if codeWords.contains(piece.key) { return true }
+        return declarators.contains(piece.key) && next.trail.first.map(":=,)".contains) == true
+    }
+
+    private static func cue(after piece: Piece, was cue: Cue) -> Cue {
+        // "$", "|", "&&", or the "-" of a list.
+        if piece.core.isEmpty { return .all }
+        if let last = piece.trail.last, ",;:.!?…".contains(last) { return .all }
+        if fillers.contains(piece.key) { return cue }
+        if runWords.contains(piece.key) { return .all }
+        return beforeTool.contains(piece.key) ? .tools : .none
+    }
+
+    private static func endsSentence(_ piece: Piece) -> Bool {
+        !piece.core.isEmpty && piece.trail.contains(where: ".!?…".contains)
+            && piece.trail.allSatisfy { ".!?…\"'”’)".contains($0) }
+    }
+
+    /// A flag, a path, a file, a variable or a sign: never a word in a sentence.
+    private static func isTechnical(_ piece: Piece) -> Bool {
+        if piece.core.isEmpty { return isAssignment(piece) || ["|", ".", "..", "~", "/", "*", ">", ">>"].contains(piece.lead) }
+        if isFlag(piece) || ["/", "./", "../", "~/", "$", "${", "*."].contains(piece.lead) { return true }
+        return piece.core.contains(where: \.isLetter) && piece.core.contains { "/_.@=\\:".contains($0) }
     }
 
     private static func isBeforeName(_ piece: Piece, startsItem: Bool) -> Bool {
@@ -288,7 +449,7 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
         !piece.isVerbatim && piece.lead.isEmpty && !piece.core.isEmpty && piece.core == piece.key
             && piece.core.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" }
             && piece.trail.allSatisfy { ".,;:!?…\"'”’)-–—".contains($0) }
-            && !codeWords.contains(piece.key)
+            && !codeWords.contains(piece.key) && !tools.contains(piece.key)
     }
 
     // MARK: - Names
