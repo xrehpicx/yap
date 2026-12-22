@@ -162,7 +162,7 @@ final class YapSettingsRegistryTests: XCTestCase {
 
         // A reset and its Undo put the same unknown ID back.
         let undo = registry.reset(id: "sound.pack", in: &loaded, to: defaults, at: start)
-        var session = try XCTUnwrap(undo)
+        let session = try XCTUnwrap(undo)
         XCTAssertTrue(session.undo(in: &loaded, at: start))
         XCTAssertEqual(loaded.overrides, overrides)
     }
@@ -547,7 +547,7 @@ final class YapSettingsRegistryTests: XCTestCase {
         let changed = everythingChanged()
         for page in YapSettingsPage.allCases where page != .shortcutsAndWidgets {
             var state = changed
-            var undo = try XCTUnwrap(registry.reset(page: page, in: &state, to: defaults, at: start), "\(page)")
+            let undo = try XCTUnwrap(registry.reset(page: page, in: &state, to: defaults, at: start), "\(page)")
             XCTAssertEqual(registry.changedCount(for: page, in: state, comparedTo: defaults), 0, "\(page)")
             XCTAssertTrue(undo.undo(in: &state, at: start.addingTimeInterval(5)))
             XCTAssertEqual(state, changed, "\(page)")
@@ -561,7 +561,7 @@ final class YapSettingsRegistryTests: XCTestCase {
         let changed = everythingChanged()
         for setting in registry.settings where setting.isModified(in: changed, comparedTo: defaults) {
             var state = changed
-            var undo = try XCTUnwrap(registry.reset(id: setting.id, in: &state, to: defaults, at: start), setting.id)
+            let undo = try XCTUnwrap(registry.reset(id: setting.id, in: &state, to: defaults, at: start), setting.id)
             XCTAssertFalse(setting.isModified(in: state, comparedTo: defaults), setting.id)
             XCTAssertTrue(undo.restoredIDs.contains(setting.id))
             XCTAssertTrue(undo.undo(in: &state, at: start))
@@ -584,20 +584,79 @@ final class YapSettingsRegistryTests: XCTestCase {
         var state = defaults
         state.keyboard.keyboardClicks = false
         let changed = state
-        var undo = try XCTUnwrap(registry.reset(id: "keyboard.clicks", in: &state, to: defaults, at: start))
+        let undo = try XCTUnwrap(registry.reset(id: "keyboard.clicks", in: &state, to: defaults, at: start))
         XCTAssertTrue(undo.canUndo(at: start))
         XCTAssertTrue(undo.canUndo(at: start.addingTimeInterval(5.9)))
-        XCTAssertFalse(undo.canUndo(at: start.addingTimeInterval(6)))
-        XCTAssertFalse(undo.canUndo(at: start.addingTimeInterval(-1)))
-
-        XCTAssertFalse(undo.undo(in: &state, at: start.addingTimeInterval(6.1)))
-        XCTAssertTrue(state.keyboard.keyboardClicks)
+        // Set back within the six seconds, the offer still stands.
         XCTAssertTrue(undo.undo(in: &state, at: start.addingTimeInterval(3)))
         XCTAssertEqual(state, changed)
 
         state.keyboard.keyboardClicks = true
+        XCTAssertFalse(undo.canUndo(at: start.addingTimeInterval(4)))
         XCTAssertFalse(undo.undo(in: &state, at: start.addingTimeInterval(4)))
         XCTAssertTrue(state.keyboard.keyboardClicks)
+    }
+
+    func testAClockSetBackNeverRevivesAnExpiredUndo() throws {
+        var changed = defaults
+        changed.keyboard.keyboardClicks = false
+        // Too late, much too late, and before the reset happened at all.
+        for lapse in [6, 6.1, 86_400, -0.1, -86_400] {
+            for askedByUndoing in [false, true] {
+                let message = "\(lapse), \(askedByUndoing)"
+                var state = changed
+                let undo = try XCTUnwrap(registry.reset(id: "keyboard.clicks", in: &state, to: defaults, at: start))
+                XCTAssertFalse(undo.isExpired, message)
+                let lapsed = start.addingTimeInterval(lapse)
+                if askedByUndoing {
+                    XCTAssertFalse(undo.undo(in: &state, at: lapsed), message)
+                } else {
+                    XCTAssertFalse(undo.canUndo(at: lapsed), message)
+                }
+                XCTAssertTrue(undo.isExpired, message)
+
+                for later in [0, 3, 5.9] {
+                    XCTAssertFalse(undo.canUndo(at: start.addingTimeInterval(later)), message)
+                    XCTAssertFalse(undo.undo(in: &state, at: start.addingTimeInterval(later)), message)
+                }
+                XCTAssertFalse(undo.isUsed, message)
+                XCTAssertEqual(state, defaults, message)
+            }
+        }
+    }
+
+    func testAnUndoPassedAroundStillWorksOnlyOnce() throws {
+        var state = defaults
+        state.keyboard.keyboardClicks = false
+        let undo = try XCTUnwrap(registry.reset(id: "keyboard.clicks", in: &state, to: defaults, at: start))
+        let toast = undo
+        let held = [undo]
+
+        XCTAssertTrue(toast.undo(in: &state, at: start.addingTimeInterval(1)))
+        XCTAssertFalse(state.keyboard.keyboardClicks)
+
+        state.keyboard.keyboardClicks = true
+        for other in [undo, held[0]] {
+            XCTAssertTrue(other.isUsed)
+            XCTAssertFalse(other.canUndo(at: start.addingTimeInterval(2)))
+            XCTAssertFalse(other.undo(in: &state, at: start.addingTimeInterval(2)))
+        }
+        XCTAssertTrue(state.keyboard.keyboardClicks)
+    }
+
+    func testRowsThatProtectTheUserCannotBeResetOnTheirOwn() {
+        let protected = registry.settings.filter { !$0.resetsWithSection }.map(\.id)
+        XCTAssertEqual(Set(protected), ["privacy.lock", "meetings.keepAudio"])
+
+        var state = defaults
+        state.settings.privacyLockEnabled.toggle()
+        state.settings.keepMeetingAudio.toggle()
+        let changed = state
+        for id in protected {
+            XCTAssertEqual(registry.setting(id: id)?.isModified(in: state, comparedTo: defaults), true, id)
+            XCTAssertNil(registry.reset(id: id, in: &state, to: defaults, at: start), id)
+            XCTAssertEqual(state, changed, id)
+        }
     }
 
     func testNothingToResetOffersNoUndo() {
@@ -612,7 +671,7 @@ final class YapSettingsRegistryTests: XCTestCase {
         var state = defaults
         state.selectFeel(.soft)
         state.keyboard.keyboardClicks = false
-        var undo = try XCTUnwrap(registry.reset(page: .keyboard, in: &state, to: defaults, at: start))
+        let undo = try XCTUnwrap(registry.reset(page: .keyboard, in: &state, to: defaults, at: start))
 
         // While the toast is up: the dictionary is reset, a sync adds a word, a Mac is paired and
         // another setting changes.

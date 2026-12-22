@@ -100,8 +100,9 @@ public struct YapSetting<Root, Value: Equatable> {
     public let keywords: [String]
     public let page: YapSettingsPage
     public let tier: YapSettingTier
-    /// Whether resetting its page or section resets it too, and so whether it is counted as a
-    /// change there. Off for a setting that protects the user, such as Privacy Lock.
+    /// Whether the registry's resets reach it, and so whether it is counted as a change. Off for a
+    /// setting that protects the user, such as Privacy Lock: neither its page's reset nor one of
+    /// its own touches it.
     public let resetsWithSection: Bool
 
     private let getter: (Root) -> Value
@@ -447,10 +448,11 @@ public struct YapSettingsRegistry<Root> {
         page: YapSettingsPage, tier: YapSettingTier? = nil,
         in root: inout Root, to defaults: Root, at now: Date = Date()
     ) -> YapSettingsUndoSession<Root>? {
-        reset(settings(on: page, tier: tier).filter(\.resetsWithSection), in: &root, to: defaults, at: now)
+        reset(settings(on: page, tier: tier), in: &root, to: defaults, at: now)
     }
 
-    /// Resets one row. Returns the Undo to offer, or `nil` when nothing changed.
+    /// Resets one row. Returns the Undo to offer, or `nil` when nothing changed, as for a row that
+    /// no reset may touch.
     public func reset(
         id: String, in root: inout Root, to defaults: Root, at now: Date = Date()
     ) -> YapSettingsUndoSession<Root>? {
@@ -461,7 +463,8 @@ public struct YapSettingsRegistry<Root> {
         _ targets: [AnyYapSetting<Root>], in root: inout Root, to defaults: Root, at now: Date
     ) -> YapSettingsUndoSession<Root>? {
         let before = root
-        for setting in targets where setting.isModified(in: root, comparedTo: defaults) {
+        for setting in targets
+        where setting.resetsWithSection && setting.isModified(in: root, comparedTo: defaults) {
             setting.reset(in: &root, to: defaults)
         }
         return YapSettingsUndoSession(settings: settings, before: before, after: root, at: now)
@@ -475,14 +478,20 @@ public struct YapSettingsRegistry<Root> {
 /// It puts back the settings the reset changed, and only those, into the root as it is by then.
 /// Anything else that happened meanwhile stays: a sync, a new pairing, a word added, or the
 /// keyboard's dictionary being reset.
-public struct YapSettingsUndoSession<Root> {
+///
+/// A class, so that everything holding it shares the one use and the one expiry.
+public final class YapSettingsUndoSession<Root> {
     public static var lifetime: TimeInterval { 6 }
 
     public let startedAt: Date
     /// What the reset changed, in the order of the registry.
     public let restoredIDs: [String]
     public private(set) var isUsed = false
+    /// Set for good the first time the session is asked at a moment outside its six seconds.
+    public private(set) var isExpired = false
 
+    /// The latest moment it was asked at. Its time never runs backwards from there.
+    private var lastObservedAt: Date
     private let settings: [AnyYapSetting<Root>]
     private let before: Root
 
@@ -496,18 +505,25 @@ public struct YapSettingsUndoSession<Root> {
         self.before = before
         restoredIDs = changed
         startedAt = now
+        lastObservedAt = now
     }
 
     public var expiresAt: Date { startedAt.addingTimeInterval(Self.lifetime) }
 
+    /// Whether the offer still stands. Once it has lapsed, a clock set back does not revive it.
     public func canUndo(at now: Date = Date()) -> Bool {
-        // A clock set back does not make the offer last longer.
-        !isUsed && now >= startedAt && now < expiresAt
+        if now >= startedAt {
+            lastObservedAt = max(lastObservedAt, now)
+        } else {
+            isExpired = true
+        }
+        if lastObservedAt >= expiresAt { isExpired = true }
+        return !isUsed && !isExpired
     }
 
     /// Puts the settings back into `root`. Works once. Returns whether it did.
     @discardableResult
-    public mutating func undo(in root: inout Root, at now: Date = Date()) -> Bool {
+    public func undo(in root: inout Root, at now: Date = Date()) -> Bool {
         guard canUndo(at: now) else { return false }
         isUsed = true
         let current = root
