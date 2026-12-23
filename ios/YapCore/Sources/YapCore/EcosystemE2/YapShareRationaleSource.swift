@@ -82,7 +82,9 @@ public enum YapShareRationaleSource {
             guard let span = YapTapeSpan(startSeconds: offset, endSeconds: offset + seconds) else { continue }
             heard.append(Heard(turnID: turn.id, moment: YapSpokenMoment(
                 recordingID: recordingID, text: turn.text, startedAt: start, span: span,
-                isSuppressed: lockedSpans.contains { $0.lowerBound <= end && start <= $0.upperBound }
+                // From when it was really begun: the turn before it may have moved `start` past
+                // the end of a lock.
+                isSuppressed: lockedSpans.contains { $0.lowerBound <= end && turn.timestamp <= $0.upperBound }
             )))
         }
         return heard

@@ -385,7 +385,7 @@ final class YapKeyboardNoteHostedTests: XCTestCase {
             XCTAssertEqual(field.text.lowercased(), "a")
             field.view.text = ""
             host.controller.textDidChange(nil)
-            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
             host.viewModel.reloadSettings()
             XCTAssertEqual(written, before, "nothing was written")
         }

@@ -181,6 +181,8 @@ extension YapAppModel {
             setPrivacyLockEnabled(next.settings.privacyLockEnabled)
         }
         setAmbientAlerts(next.settings.ambientAlerts)
+        // Saving may have found the lock on. It is only switched above.
+        next.settings.privacyLockEnabled = settings.privacyLockEnabled
         if settings != next.settings {
             settings = next.settings
             saveSettings()

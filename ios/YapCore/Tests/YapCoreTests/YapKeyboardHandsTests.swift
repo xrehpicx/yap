@@ -458,7 +458,7 @@ final class YapKeyboardHandsTests: XCTestCase {
     }
 
     private func setLock(_ isOn: Bool, in store: YapSharedStore) {
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn), explicitUnlock: !isOn))
     }
 
     func testFavouritesAreKeptBesideTheRecentOnesAndProtected() throws {

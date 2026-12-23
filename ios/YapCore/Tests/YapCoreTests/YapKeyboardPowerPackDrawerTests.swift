@@ -47,7 +47,7 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
     private func setLock(_ isOn: Bool) {
         var settings = YapSettings()
         settings.privacyLockEnabled = isOn
-        store.saveSettings(settings)
+        store.saveSettings(settings, explicitUnlock: !isOn)
     }
 
     private func settle(until condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
@@ -243,7 +243,7 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         let store = try XCTUnwrap(store)
         let onAndOff: @Sendable () -> Void = {
             store.saveSettings(YapSettings(privacyLockEnabled: true))
-            store.saveSettings(YapSettings(privacyLockEnabled: false))
+            store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         }
         for drawer in [YapKeyboardDrawer.clipboard, .stickers] {
             let model = YapKeyboardDrawerModel(store: store)
@@ -282,7 +282,7 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         let stale = store.loadSettings()
         setLock(true)
         XCTAssertEqual(generation, 1)
-        store.saveSettings(stale)
+        store.saveSettings(stale, explicitUnlock: true)
         XCTAssertEqual(generation, 1, "an older copy does not take it back")
         var ahead = stale
         ahead.privacyLockGeneration = 7
@@ -336,7 +336,7 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         for (what, damage) in damages {
             for isOn in [false, true] {
                 try damage()
-                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn)))
+                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn), explicitUnlock: !isOn))
                 XCTAssertGreaterThan(generation, before, "\(what), lock on: \(isOn)")
                 before = generation
             }
@@ -373,7 +373,7 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         XCTAssertTrue(store.loadPrivacyLockEnabled())
         close(other)
         // The lock that could not be saved was on all the same: it counts, once.
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         XCTAssertEqual(generation, 2)
         XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
         XCTAssertEqual(generation, 2)
@@ -440,7 +440,7 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
             return store
         }
         DispatchQueue.concurrentPerform(iterations: 40) { index in
-            stores[index % 2].saveSettings(YapSettings(privacyLockEnabled: index % 4 < 2))
+            stores[index % 2].saveSettings(YapSettings(privacyLockEnabled: index % 4 < 2), explicitUnlock: index % 4 >= 2)
         }
         XCTAssertEqual(generation, 20)
     }

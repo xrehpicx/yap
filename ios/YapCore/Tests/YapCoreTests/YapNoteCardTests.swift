@@ -39,7 +39,7 @@ final class YapNoteCardTests: XCTestCase {
     private func setLock(_ isOn: Bool) {
         var settings = YapSettings()
         settings.privacyLockEnabled = isOn
-        store.saveSettings(settings)
+        store.saveSettings(settings, explicitUnlock: !isOn)
     }
 
     private func settle(until condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {

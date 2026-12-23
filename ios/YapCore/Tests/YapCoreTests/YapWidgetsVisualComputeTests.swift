@@ -40,7 +40,7 @@ final class YapWidgetsVisualComputeTests: XCTestCase {
     private func setPrivacyLock(_ isOn: Bool, in store: YapSharedStore) {
         var settings = store.loadSettings()
         settings.privacyLockEnabled = isOn
-        store.saveSettings(settings)
+        store.saveSettings(settings, explicitUnlock: !isOn)
     }
 
     /// Everything a snapshot holds, written out: what a leak would show up in.

@@ -79,7 +79,7 @@ final class YapRemoteMacServiceTests: XCTestCase {
     private func setLock(_ on: Bool) {
         var settings = store.loadSettings()
         settings.privacyLockEnabled = on
-        store.saveSettings(settings)
+        store.saveSettings(settings, explicitUnlock: !on)
         service.settingsChanged()
     }
 

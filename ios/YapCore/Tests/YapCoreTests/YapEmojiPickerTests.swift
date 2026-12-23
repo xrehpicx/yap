@@ -38,7 +38,7 @@ final class YapEmojiPickerTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    private func setLock(_ isOn: Bool) { XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn))) }
+    private func setLock(_ isOn: Bool) { XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn), explicitUnlock: !isOn)) }
 
     private func makeModel() -> YapKeyboardDrawerModel { YapKeyboardDrawerModel(store: store, worker: { [jobs] in jobs.add($0) }) }
 

@@ -26,7 +26,7 @@ final class YapNotesModelHostedTests: XCTestCase {
     private func setLock(_ isOn: Bool, _ model: YapNotesModel) {
         var settings = YapSettings()
         settings.privacyLockEnabled = isOn
-        XCTAssertTrue(store.saveSettings(settings))
+        XCTAssertTrue(store.saveSettings(settings, explicitUnlock: !isOn))
         model.setPrivacyLocked(isOn)
     }
 

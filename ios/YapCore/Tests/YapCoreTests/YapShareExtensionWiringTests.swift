@@ -70,7 +70,7 @@ final class YapShareExtensionWiringTests: XCTestCase {
     private func setLock(_ isOn: Bool, in store: YapSharedStore) {
         var settings = store.loadSettings()
         settings.privacyLockEnabled = isOn
-        XCTAssertTrue(store.saveSettings(settings))
+        XCTAssertTrue(store.saveSettings(settings, explicitUnlock: !isOn))
     }
 
     @discardableResult
@@ -291,6 +291,22 @@ final class YapShareExtensionWiringTests: XCTestCase {
         let other = try link("https://example.com/b")
         XCTAssertTrue(settle(other, after: 40, turns: turns, lockedSpans: [.distantPast...noon.addingTimeInterval(20)]))
         XCTAssertEqual(rationales.load(id: other.id)?.outcome, .silent)
+    }
+
+    /// The turn before it was estimated to last past the end of the lock, and moves this one there.
+    /// It was begun under the lock all the same.
+    func testATurnBegunUnderTheLockIsNotQuotedAlsoWhenItIsMovedPastItsEnd() throws {
+        let item = try link()
+        let turns = [
+            turn("one two three four five six seven eight nine ten eleven twelve thirteen", at: -9),
+            turn("SECRET words under it", at: -8), turn("Off again and we liked this one", at: -3),
+        ]
+        let locked = noon.addingTimeInterval(-8.5)...noon.addingTimeInterval(-7.5)
+        let moments = YapShareRationaleSource.moments(around: noon, turns: turns, lockedSpans: [locked], calendar: utc)
+        XCTAssertGreaterThan(moments[1].startedAt, locked.upperBound, "moved past the end of the lock")
+        XCTAssertEqual(moments.map(\.isSuppressed), [true, true, false])
+        XCTAssertTrue(settle(item, after: 40, turns: turns, lockedSpans: [locked]))
+        XCTAssertEqual(rationales.load(id: item.id)?.rationale?.text, "Off again and we liked this one")
     }
 
     /// Two turns whose estimated lengths overlap are still quoted one after the other.

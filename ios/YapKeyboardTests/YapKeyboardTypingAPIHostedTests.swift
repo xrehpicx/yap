@@ -398,7 +398,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
 
     /// The keyboard with "Copy Dictations to Clipboard" on, and how often it copied.
     private func showCopyingKeyboard() -> (Host, () -> Int) {
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false, autoCopyDictations: true)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false, autoCopyDictations: true), explicitUnlock: true))
         let host = showKeyboard()
         var copies = 0
         host.viewModel.onOwnCopy = { copies += 1 }
@@ -818,9 +818,9 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             host.controller.viewWillDisappear(false)
             XCTAssertTrue(session.isPrivacyLocked, "it counts as on while the keyboard is away")
             XCTAssertNil(session.incomingChip)
-            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
             let left = try leave()
-            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn)))
+            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn), explicitUnlock: !isOn))
             clipboard.count += 1
             let (looks, detections) = (clipboard.looks, clipboard.detections)
 
@@ -847,7 +847,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
                 XCTAssertEqual(clipboard.looks, looks)
                 XCTAssertEqual(clipboard.detections, detections)
                 XCTAssertNil(session.incomingChip)
-                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
                 XCTAssertNil(store.loadIncomingChipPayload(), "what Yap left goes with the lock")
             } else {
                 XCTAssertGreaterThan(clipboard.detections, detections)
@@ -887,7 +887,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
                 let (host, copies) = showCopyingKeyboard()
                 let request = try isDirect ? nil : dictate(host)
                 host.controller.viewWillDisappear(false)
-                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn, autoCopyDictations: false)))
+                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn, autoCopyDictations: false), explicitUnlock: !isOn))
                 if let request {
                     store.saveKeyboardSession(YapKeyboardSessionState(
                         status: .completed, finalText: "On my way", finalTextId: UUID(), requestId: request
@@ -1001,7 +1001,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertEqual(names(), [])
 
         host.controller.viewWillDisappear(false)
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         host.controller.viewWillAppear(false)
         XCTAssertEqual(waiting.count, 0)
         wait("the lock is known to be off") { waiting.count == 1 }

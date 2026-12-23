@@ -412,14 +412,14 @@ public final class YapSharedStore: @unchecked Sendable {
         case onOrUnknown
     }
 
-    func savedPrivacyLock() -> SavedPrivacyLockState {
-        lock.lock()
-        defer { lock.unlock() }
+    func savedPrivacyLock() -> SavedPrivacyLockState { lock.withLock { savedPrivacyLockUnlocked() } }
+
+    private func savedPrivacyLockUnlocked() -> SavedPrivacyLockState {
         let file = settingsFile()
         let copies = savedSettingsCopiesUnlocked(file: file)
         guard !copies.isEmpty else { return .neverSaved }
         // A copy in the defaults and no file: it was lost, or the disk would not take it. The next
-        // save that can be written puts it back.
+        // save that can be written puts it back, with the lock on unless the user turned it off.
         if case .missing = file { return .onOrUnknown }
         var generation: UInt64 = 0
         for copy in copies {
@@ -495,8 +495,13 @@ public final class YapSharedStore: @unchecked Sendable {
     /// saved then but Privacy Lock being on, in the defaults: it has to hold once the link is gone.
     /// The other settings there stay the last ones saved, or whoever reads them would take what
     /// was refused for saved, and not try again.
+    ///
+    /// Saving any setting never turns Privacy Lock off. Where it is on in what is saved, or the
+    /// saved copies do not agree, it is saved as on, whatever `settings` say: they may have been
+    /// read from the copy that is wrong. Only `explicitUnlock` turns it off, which is for the user
+    /// having done so.
     @discardableResult
-    public func saveSettings(_ settings: YapSettings) -> Bool {
+    public func saveSettings(_ settings: YapSettings, explicitUnlock: Bool = false) -> Bool {
         let file: Int32
         do {
             // Before the lock in memory, so that nothing else here waits for the other process.
@@ -517,11 +522,14 @@ public final class YapSharedStore: @unchecked Sendable {
         defer { close(file) }
         let isSaved = lock.withLock {
             var next = settings
-            next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: settings, lockFile: file)
+            // Looked at with the other process kept out: it may have saved a lock just now.
+            if !explicitUnlock, savedPrivacyLockUnlocked() == .onOrUnknown { next.privacyLockEnabled = true }
+            next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: next, lockFile: file)
             // First, so that it is never behind what is saved.
             writeHighestGeneration(next.privacyLockGeneration, to: file)
             let isSaved = saveUnlocked(next, for: .settings, mirrorToDefaults: true)
-            // Not saved when the folder was replaced by a link since it was locked.
+            // Not saved when the folder was replaced by a link since it was locked. A lock that is
+            // only on because there was no telling is not left behind then: nobody chose it.
             hasUncountedPrivacyLock = !isSaved && (hasUncountedPrivacyLock || settings.privacyLockEnabled)
             if !isSaved, settings.privacyLockEnabled {
                 keepPrivacyLockOnUnlocked(generation: next.privacyLockGeneration)
