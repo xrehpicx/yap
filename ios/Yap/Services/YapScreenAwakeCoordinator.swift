@@ -115,6 +115,8 @@ final class YapScreenAwakeCoordinator {
     private var earWaits: Set<UUID> = []
 
     var isSensorOn: Bool { UIDevice.current.isProximityMonitoringEnabled }
+    /// Held to the ear now, the iPhone is to be listened to and not spoken into.
+    var isEarForListening: Bool { isPlaybackAsking || !earWaits.isEmpty }
 
     func waitForEar(_ id: UUID, _ isWaiting: Bool) {
         if isWaiting { earWaits.insert(id) } else { earWaits.remove(id) }

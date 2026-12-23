@@ -47,8 +47,9 @@ struct YapLipReadingSheet: View {
         .onChange(of: scenePhase) { _, phase in
             // The camera is off whenever Yap is not on screen.
             if phase == .background { service.stop() }
-            if phase == .active, service.status == .idle { service.start() }
+            if phase == .active, service.status == .idle || service.status == .locked { service.start() }
         }
+        .onChange(of: service.status) { _, status in if status == .locked { isCalibrating = false } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lip_reading_sheet")
     }
@@ -118,7 +119,10 @@ struct YapLipReadingSheet: View {
                 .accessibilityIdentifier("lip_hint")
         } else {
             VStack(spacing: 8) {
-                ForEach(Array(service.candidates.enumerated()), id: \.element.text) { index, candidate in
+                if let sentence = service.sentence {
+                    YapGlanceSentenceCard(service: service, glance: service.glance, sentence: sentence)
+                }
+                ForEach(Array(service.candidates.enumerated()).dropFirst(service.sentence == nil ? 0 : 1), id: \.element.text) { index, candidate in
                     YapLipCandidateCard(candidate: candidate, isFirst: index == 0) { service.insert(candidate) }
                         .accessibilityIdentifier("lip_candidate_\(index)")
                 }
@@ -130,6 +134,10 @@ struct YapLipReadingSheet: View {
 
     private var controls: some View {
         VStack(spacing: 10) {
+            if let sentence = service.sentence {
+                YapGlanceChangeBar(service: service, glance: service.glance, sentence: sentence)
+            }
+            if service.takesTaps { YapLipSyncStripView(service: service) }
             HStack(spacing: 10) {
                 YapLipTalkControl(service: service, live: service.live)
                 Button {
@@ -343,6 +351,12 @@ private struct YapLipStage: View {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
             }
+        case .locked:
+            Label("Lip-reading is off while Privacy Lock is on.", systemImage: "lock")
+                .font(.yap(14, relativeTo: .subheadline))
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(24)
+                .accessibilityIdentifier("lip_locked")
         case .failed(let reason):
             offer(reason) { Button("Try Again") { service.start() } }
         }

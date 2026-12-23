@@ -25,6 +25,8 @@ struct YapLipObservation: Sendable {
     var contours: [[YapLipPoint]] = []
     /// Width over height of the picture as it is shown.
     var aspect: Double = 0.75
+    /// Where the face looks, for Glance Repair. Only when that is on, and only ARKit can tell.
+    var gaze: YapGlanceRay?
 }
 
 /// Where a source hands over what it has. Called on the source's own queues.
@@ -279,11 +281,14 @@ final class YapLipCameraSource: NSObject, YapLipSource, AVCaptureVideoDataOutput
     /// Starting and stopping a camera takes a moment, and never on the main thread.
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.lip-camera", qos: .userInitiated)
     private let pictures = DispatchQueue(label: "com.yap-dictate.ios.lip-pictures", qos: .userInteractive)
+    /// On `queue`. Off as soon as `stop` is called, whatever is still waiting there.
+    private let capture: YapLipCaptureSwitch
     private var isSetUp = false
     private var observer: NSObjectProtocol?
 
     init(events: YapLipSourceEvents) {
         self.events = events
+        capture = YapLipCaptureSwitch(queue: queue)
         super.init()
     }
 
@@ -292,19 +297,22 @@ final class YapLipCameraSource: NSObject, YapLipSource, AVCaptureVideoDataOutput
     }
 
     func start() {
-        queue.async { [self] in
+        capture.start { [self] in
             guard isSetUp || setUp() else {
                 events.failed("Yap couldn’t open the front camera.")
-                return
+                return false
             }
+            return true
+        } run: { [self] in
             if !session.isRunning { session.startRunning() }
         }
     }
 
     func stop() {
-        queue.async { [self] in
+        capture.stop { [self] in
             if session.isRunning { session.stopRunning() }
-            feed.clear()
+            // After a picture that was let in just before.
+            pictures.async { [feed] in feed.clear() }
         }
     }
 
@@ -354,15 +362,20 @@ final class YapLipCameraSource: NSObject, YapLipSource, AVCaptureVideoDataOutput
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
+        guard capture.isLive, let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
         feed.show(buffer)
         let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-        if !reader.read(buffer, at: time, orientation: feed.orientation, completion: events.observed) {
+        // Reading it takes a moment, in which the camera may have been stopped.
+        let isRead = reader.read(buffer, at: time, orientation: feed.orientation) { [capture, events] observation in
+            if capture.isLive { events.observed(observation) }
+        }
+        if !isRead {
             events.dropped(.visionVisual, 1)
         }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard capture.isLive else { return }
         events.dropped(.visionVisual, 1)
     }
 }
@@ -384,7 +397,10 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
     private let events: YapLipSourceEvents
     private let session = ARSession()
     private let reader: YapLipVisionReader?
+    private let followsGaze: Bool
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.lip-arkit", qos: .userInteractive)
+    /// ARKit starts and stops at once, but its pictures wait on `queue`: those are turned away by this.
+    private let capture: YapLipCaptureSwitch
     // On `queue`.
     private var mouthLoop: [Int]?
     private var lastTimestamp: TimeInterval?
@@ -401,9 +417,11 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
         (.mouthShrugLower, .mouthShrugLower), (.mouthShrugUpper, .mouthShrugUpper), (.tongueOut, .tongueOut)
     ]
 
-    init(comparesWithVision: Bool, events: YapLipSourceEvents) {
+    init(comparesWithVision: Bool, followsGaze: Bool, events: YapLipSourceEvents) {
         self.events = events
+        self.followsGaze = followsGaze
         reader = comparesWithVision ? YapLipVisionReader() : nil
+        capture = YapLipCaptureSwitch(queue: queue)
         super.init()
         session.delegate = self
         session.delegateQueue = queue
@@ -428,15 +446,18 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
             framesPerSecond = rate
             lastTimestamp = nil
         }
+        capture.startAtOnce()
         session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
 
     func stop() {
+        // Cleared after a picture that was let in just before.
+        capture.stop { [feed] in feed.clear() }
         session.pause()
-        feed.clear()
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard let token = capture.token else { return }
         let timestamp = frame.timestamp
         if let lastTimestamp {
             let missed = Int(((timestamp - lastTimestamp) * framesPerSecond).rounded()) - 1
@@ -459,19 +480,37 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
                 latencyMilliseconds: max(uptime() - timestamp, 0) * 1_000
             )
             observation.contours = [mouth(of: face, in: frame.camera, orientation)]
+            if followsGaze, orientation == .portrait { observation.gaze = gaze(of: face, seenBy: frame.camera) }
         }
+        // All of that takes a moment, in which the camera may have been stopped.
+        guard capture.isLive(token) else { return }
         events.observed(observation)
 
-        if let reader, !reader.read(buffer, at: timestamp, orientation: orientation, completion: events.observed) {
-            events.dropped(.visionVisual, 1)
+        if let reader {
+            // So does this.
+            let isRead = reader.read(buffer, at: timestamp, orientation: orientation) { [capture, events] observation in
+                if capture.isLive(token) { events.observed(observation) }
+            }
+            if !isRead { events.dropped(.visionVisual, 1) }
         }
         // Every other one is plenty to look at.
-        if showsNext { feed.show(buffer) }
+        if showsNext, capture.isLive(token) { feed.show(buffer) }
         showsNext.toggle()
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
         events.failed("Face tracking stopped. Close and open lip-reading again.")
+    }
+
+    /// In the camera's own axes, which `YapGlanceProjection` knows.
+    private func gaze(of face: ARFaceAnchor, seenBy camera: ARCamera) -> YapGlanceRay {
+        let place = camera.transform.inverse * face.transform
+        func seen(_ point: simd_float4) -> SIMD3<Double> {
+            let point = place * point
+            return SIMD3(Double(point.x), Double(point.y), Double(point.z))
+        }
+        let eyes = (face.leftEyeTransform.columns.3 + face.rightEyeTransform.columns.3) / 2
+        return YapGlanceRay(eyes: seen(eyes), target: seen(simd_float4(face.lookAtPoint, 1)))
     }
 
     private func mouth(of face: ARFaceAnchor, in camera: ARCamera, _ orientation: YapLipPictureOrientation) -> [YapLipPoint] {

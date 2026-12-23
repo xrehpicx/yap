@@ -18,9 +18,13 @@ struct YapSilentTypingSettingsView: View {
 
 private struct YapSilentTypingPage: View {
     @ObservedObject var session: YapStudioSession
+    @EnvironmentObject private var model: YapAppModel
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var pocket = YapPocketService.shared
     @State private var isConfirmingEmpty = false
     @State private var isConfirmingReset = false
+    /// Privacy Lock is off, and no settings were ever saved that say so: the user is asked.
+    @State private var needsConfirmation = false
 
     private var config: YapSilentTypingConfig { session.customization.silent }
 
@@ -33,6 +37,10 @@ private struct YapSilentTypingPage: View {
             resetSection
         }
         .yapSettingsPage()
+        .onAppear { checkLock() }
+        .onChange(of: hasSensorOn) { checkLock() }
+        .onChange(of: model.settings.privacyLockEnabled) { checkLock() }
+        .onChange(of: scenePhase) { checkLock() }
     }
 
     // MARK: - Shorthand
@@ -88,9 +96,21 @@ private struct YapSilentTypingPage: View {
 
     private var sensorSection: some View {
         Section {
-            toggle(.murmur, "Murmur", "Hold the iPhone to your ear like a call and whisper")
+            if needsConfirmation {
+                VStack(alignment: .leading, spacing: 10) {
+                    YapStudioLabel(
+                        title: "Use Sensors?",
+                        note: "Privacy Lock is off, so what you switch on here can listen and use the camera. Turn the lock on in Settings at any time to stop it."
+                    )
+                    Button("Use Sensors") { confirmLockIsOff() }
+                        .buttonStyle(YapPrimaryButtonStyle())
+                        .accessibilityIdentifier("silent_sensors_confirm")
+                }
+                .padding(.vertical, 4)
+            }
+            toggle(.murmur, "Murmur", "Hold the iPhone to your ear like a call and whisper. The words wait for Insert")
                 .yapSettingRow("silent_murmur")
-            toggle(.murmurInhale, "Inhale Whisper", "Quieter still. Experimental")
+            toggle(.murmurInhale, "Inhale Whisper", "Whisper on the breath in, quieter still. Experimental")
                 .yapSettingRow("silent_murmur_inhale")
             toggle(.lipTaps, "Lip Sync Taps", "In Lip-Reading, tap each word’s first letter to keep it on track")
                 .yapSettingRow("silent_lip_taps")
@@ -110,13 +130,47 @@ private struct YapSilentTypingPage: View {
             } label: {
                 YapStudioLabel(title: "Calibrate Backbeat", note: "10 taps to learn your grip")
             }
-            .disabled(!config.isOn(.backbeat))
+            .disabled(!config.isOn(.backbeat) || needsConfirmation)
             .yapSettingRow("silent_calibrate")
         } header: {
             Text("Sensors (Beta)")
         } footer: {
-            Text("If Back Tap is set up in iOS Settings, two quick taps do that as well.")
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Murmur and Backbeat need Full Access, and the microphone and motion sensor that only Yap has. In other apps they work while Voice Bridge or Ambient Listening is on.")
+                if hasSensorOn, model.settings.privacyLockEnabled {
+                    warning("None of these work while Privacy Lock is on.")
+                }
+                if needsConfirmation {
+                    warning("None of these work until you tap Use Sensors at the top of this section.")
+                }
+                if config.isOn(.backbeat) {
+                    warning("If Double Tap is set in iOS Settings → Accessibility → Touch → Back Tap, two quick taps do that as well as type a period. Turn it off there, or use Backbeat for single Spaces.")
+                    Text("While the keyboard listens for Backbeat, Knock Twice to Mark is paused.")
+                }
+                if config.isOn(.lipTaps) || config.isOn(.glance) {
+                    Text("Lip Sync Taps and Glance Repair are in Silent Lip-Read. Without a TrueDepth camera, tap a word there to change it.")
+                }
+            }
         }
+    }
+
+    private var hasSensorOn: Bool { [.murmur, .lipTaps, .glance, .backbeat].contains { config.isOn($0) } }
+
+    /// The sensors go by a Privacy Lock that is saved as off. Where nothing is saved, on a new install or
+    /// because it was lost, they stay off until the user has said so: a switch here never does.
+    private func checkLock() {
+        needsConfirmation = hasSensorOn && !model.settings.privacyLockEnabled && model.store.hasNeverSavedSettings
+    }
+
+    /// The user said that Privacy Lock is to be off.
+    private func confirmLockIsOff() {
+        if model.store.hasNeverSavedSettings, !model.settings.privacyLockEnabled { model.saveSettings() }
+        checkLock()
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle")
+            .accessibilityElement(children: .combine)
     }
 
     private func toggle(_ feature: YapSilentFeature, _ title: String, _ note: String) -> some View {
@@ -132,6 +186,10 @@ private struct YapSilentTypingPage: View {
     private static let gestures: [(feature: YapSilentFeature, title: String, gesture: YapKeyboardGesture)] = [
         (.expand, "Expand Shorthand", .spaceUp), (.gist, "Gist", .returnSlideUp), (.burst, "Blind Burst", .twoFingerHold)
     ]
+    /// Those that are on no key, and so on nobody else's.
+    private static let motions: [(feature: YapSilentFeature, title: String, note: String)] = [
+        (.murmur, "Murmur", "Raise to Your Ear"), (.backbeat, "Backbeat", "Tap on the Back")
+    ]
 
     private var gestureSection: some View {
         Section {
@@ -139,12 +197,34 @@ private struct YapSilentTypingPage: View {
                 YapStudioValueRow(title: row.title, note: note(for: row.feature, on: row.gesture), value: config.isOn(row.feature) ? "On" : "Off")
                     .accessibilityElement(children: .combine)
             }
+            ForEach(Self.motions, id: \.title) { row in
+                YapStudioValueRow(title: row.title, note: row.note, value: config.isOn(row.feature) ? "On" : "Off")
+                    .accessibilityElement(children: .combine)
+            }
+            ForEach(conflicts, id: \.self) { conflict in
+                Label(conflict, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("silent_gesture_conflict")
+            }
             NavigationLink("Gesture Map") { YapStudioCommandBarView() }
                 .accessibilityIdentifier("silent_gesture_map")
         } header: {
             Text("Gestures")
         } footer: {
             Text("A gesture you set yourself in the Gesture Map always comes first.")
+        }
+    }
+
+    /// What is switched on and has lost its gesture to something else.
+    private var conflicts: [String] {
+        let map = session.customization.gestures
+        return Self.gestures.compactMap { row in
+            guard config.isOn(row.feature), !YapKeyboardGesture.allCases.contains(where: {
+                YapGestureResolver.owner(of: $0, map: map, silent: config).silentFeature == row.feature
+            }) else { return nil }
+            return "\(row.gesture.studioTitle) does \(map[row.gesture].studioTitle), so nothing starts \(row.title). Change either in the Gesture Map."
         }
     }
 
@@ -184,7 +264,7 @@ private struct YapSilentTypingPage: View {
                         YapHaptics.success()
                     }
                 } message: {
-                    Text("Every switch on this page goes back to how it came. Your stubs, your Pocket and your Gesture Map stay.")
+                    Text("Every switch on this page goes back to how it came. Your stubs, your Pocket, your Gesture Map and what Backbeat learned of your grip stay.")
                 }
         } header: {
             Text("Reset")

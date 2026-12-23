@@ -445,12 +445,13 @@ extension YapSharedStore {
     /// names no field, so the keyboard always asks first.
     ///
     /// - Returns: the session to show, or `nil` when a voice dictation is under way. That one
-    ///   is not cut off: the sentence is on the clipboard.
+    ///   is not cut off: the sentence is on the clipboard. `nil` also under Privacy Lock, when
+    ///   nothing is written.
     public func stageLipReadText(
         _ text: String, requestID: UUID?, isDictating: Bool = false, now: Date = Date()
     ) -> YapKeyboardSessionState? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isDictating else { return nil }
+        guard !text.isEmpty, !isDictating, !isPrivacyLockOnOrUnknown else { return nil }
         let pending = loadPendingKeyboardRequest()
         let request: YapKeyboardPendingRequest
         if let pending, pending.id == requestID, pending.isLipReading == true {
