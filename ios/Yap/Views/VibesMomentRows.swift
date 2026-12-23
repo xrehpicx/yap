@@ -79,7 +79,8 @@ struct VibeMomentRows: View {
             NavigationLink(value: VibeRoute.meeting(meeting.id)) {
                 VibeMeetingRow(
                     meeting: meeting, entry: entry,
-                    title: VibeFormat.title(meeting, entry: entry, isPrivacyLocked: model.settings.privacyLockEnabled)
+                    title: VibeFormat.title(meeting, entry: entry, isPrivacyLocked: model.settings.privacyLockEnabled),
+                    isPrivacyLocked: model.settings.privacyLockEnabled
                 )
             }
             .buttonStyle(VibeRowButtonStyle())
@@ -128,6 +129,7 @@ struct VibeMeetingRow: View {
     /// The same meeting in the library, which knows its cover.
     let entry: YapMeetingLibraryEntry?
     let title: String
+    let isPrivacyLocked: Bool
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -172,7 +174,13 @@ struct VibeMeetingRow: View {
 
     @ViewBuilder
     private var sleeve: some View {
-        if let entry {
+        if isPrivacyLocked {
+            VibeLockedTile(
+                cornerRadius: YapEditorialCoverSleeve.Style.vibesRow.radius,
+                glyphSize: YapEditorialCoverSleeve.Style.vibesRow.side * 0.3
+            )
+            .frame(width: YapEditorialCoverSleeve.Style.vibesRow.side)
+        } else if let entry {
             YapEditorialCoverSleeve(meeting: entry, style: .vibesRow)
         } else {
             // Not in the library yet, for a moment: what Vibes says of its cover.

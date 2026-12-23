@@ -897,7 +897,7 @@ final class YapBuild10MeetingTests: XCTestCase {
 
         // From the Mac with nothing painted: composed here too.
         XCTAssertEqual(YapMeetingCover.resolve(entry: mac, choice: nil, photos: []).source, .generated)
-        // From the Mac with a painted cover: that one, until another is asked for.
+        // From the Mac with a painted cover: that one.
         mac.vibes?.artworkId = String(repeating: "ab", count: 16)
         mac.vibes?.artworkEtag = "\"v1\""
         mac.vibes?.palette = YapVibesPalette(
@@ -909,10 +909,8 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertEqual(painted.reference, YapArtworkReference(id: String(repeating: "ab", count: 16), etag: "\"v1\""))
         XCTAssertEqual(painted.palette, mac.vibes?.palette)
         XCTAssertFalse(painted.isChosen)
-        let replaced = YapMeetingCover.resolve(entry: mac, choice: YapMeetingCoverChoice(variant: 0), photos: [])
-        XCTAssertEqual(replaced.source, .generated)
-        XCTAssertTrue(replaced.isChosen)
-        XCTAssertNil(replaced.reference)
+        // Also over one composed here that was asked for before.
+        XCTAssertEqual(YapMeetingCover.resolve(entry: mac, choice: YapMeetingCoverChoice(variant: 2), photos: []), painted)
 
         // Still being recorded: no cover yet. Locked: nothing at all.
         var recording = local
@@ -1243,8 +1241,8 @@ final class YapBuild10MeetingTests: XCTestCase {
     func testALibraryWithMoreMeetingsThanThereIsRoomForCoversSettles() async throws {
         let (files, cleanup) = makeCoverFiles()
         defer { cleanup() }
-        // 165 meetings, the newest first, and room for 160 covers.
-        let meetings = (0..<165).map { String(format: "iphone-%03d", $0) }
+        // 101 meetings, the newest first, and room for 96 covers.
+        let meetings = (0..<101).map { String(format: "iphone-%03d", $0) }
         XCTAssertGreaterThan(meetings.count, YapMeetingCoverFiles.maxImages)
         // The directory is full already. The five newest meetings have no cover yet,
         // and of the others the newer the meeting the longer ago its cover was made:
@@ -1253,7 +1251,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         for (index, id) in meetings.enumerated() where index >= 5 {
             try leave(id, in: files, made: longAgo.addingTimeInterval(Double(index)))
         }
-        XCTAssertEqual(files.count(), 160)
+        XCTAssertEqual(files.count(), 96)
 
         var schedule = YapMeetingCoverSchedule()
         let first = await settle(meetings, wanting: { schedule.wanted(newestFirst: $0) }, in: files, limit: 1_000)
@@ -1860,9 +1858,9 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertTrue(block(in: detail, from: "private func photos(of entry: YapMeetingLibraryEntry) -> [YapVisualMoment] {")
             .contains("guard !isPrivacyLocked, let uuid = entry.uuid else { return [] }"))
 
-        // The library hides a photo chosen as a cover while the lock is on.
+        // The library shows no cover while the lock is on, a photo chosen as one included.
         let library = code(try source("Yap/Services/YapEditorialLibraryModel.swift"))
-        XCTAssertTrue(library.contains("let photos = isPrivacyLocked ? [] : (entry.uuid.flatMap { photosByMeeting[$0] } ?? [])"))
+        XCTAssertTrue(library.contains("privacyLockEnabled: isPrivacyLocked\n"))
         // Every row of the Meetings list wears the meeting's cover.
         XCTAssertTrue(code(try source("Yap/Views/MeetingsTabView.swift")).contains("YapEditorialCoverSleeve(meeting: entry, style: .crispThumb)"))
         // The page's cover: large on its own, a small sleeve in the title block of a deck.

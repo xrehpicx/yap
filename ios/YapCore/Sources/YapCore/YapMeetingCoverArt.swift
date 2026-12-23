@@ -1153,7 +1153,7 @@ public struct YapMeetingCoverChoice: Codable, Equatable, Sendable {
 /// The cover a meeting shows, and where it comes from.
 public struct YapMeetingCover: Equatable, Sendable {
     public enum Source: Equatable, Sendable {
-        /// Nothing of the meeting is shown: it is locked.
+        /// No cover is shown, only the lock: the meeting is locked, or Privacy Lock is on.
         case hidden
         /// Still being recorded: it has no cover until it is over.
         case pending
@@ -1207,35 +1207,37 @@ public struct YapMeetingCover: Equatable, Sendable {
         self.isChosen = isChosen
     }
 
-    /// Which cover a meeting shows.
+    /// Which cover a meeting shows, the first of these there is:
     ///
+    ///   - the lock, for a meeting that is locked and for every one while Privacy Lock is on;
     ///   - a photo the user picked, while that photo is still here and may be shown;
-    ///   - a generated cover the user asked for;
-    ///   - the cover the Mac painted, when it sent one;
-    ///   - otherwise the generated cover, composed from the meeting.
+    ///   - the cover the Mac painted, when it sent one, whatever was asked for here before;
+    ///   - the cover composed here, the first one or the one the user asked for. Until its file
+    ///     has been made (`localCoverURL`) the sleeve wears a gradient.
     ///
-    /// - Parameter photos: the photos taken during this meeting that may be shown now.
-    ///   Privacy Lock hides them all, and the cover falls back to a generated one.
+    /// - Parameters:
+    ///   - photos: the photos taken during this meeting that may be shown now.
     public static func resolve(
         entry: YapMeetingLibraryEntry,
         choice: YapMeetingCoverChoice?,
         photos: [YapVisualMoment],
+        privacyLockEnabled: Bool = false,
         calendar: Calendar = .current
     ) -> YapMeetingCover {
-        guard !entry.isLocked else { return YapMeetingCover(source: .hidden) }
+        guard !entry.isLocked, !privacyLockEnabled else { return YapMeetingCover(source: .hidden) }
         if let id = choice?.photoID, let photo = photos.first(where: { $0.id == id }) {
             return YapMeetingCover(
                 source: .photo, photoFilename: photo.imageFilename, photoID: id,
                 palette: photo.dominantPalette, isChosen: true
             )
         }
-        let chosen = choice?.variant
-        if chosen == nil, let vibes = entry.vibes, let artworkID = vibes.artworkId {
+        if let vibes = entry.vibes, let artworkID = vibes.artworkId {
             let reference = YapArtworkReference(id: artworkID, etag: vibes.artworkEtag)
             return YapMeetingCover(source: .mac, reference: reference, palette: vibes.palette)
         }
         // A cover is made from how the meeting went, which is not known until it is over.
         guard !entry.isRecording else { return YapMeetingCover(source: .pending) }
+        let chosen = choice?.variant
         let fingerprint = YapMeetingCoverFingerprint(entry: entry, calendar: calendar)
         let variant = max(0, chosen ?? 0)
         return YapMeetingCover(
@@ -1246,6 +1248,14 @@ public struct YapMeetingCover: Equatable, Sendable {
             palette: YapMeetingCoverArt.palette(for: fingerprint, variant: variant).vibesPalette,
             isChosen: chosen != nil
         )
+    }
+}
+
+public extension YapMeetingLibraryEntry {
+    /// Whether another cover can be composed for it ("New Cover"). Not while it is recorded,
+    /// not behind a lock, and not over a cover the Mac painted, which comes first.
+    var canComposeCover: Bool {
+        !isRecording && !isLocked && cover.source != .hidden && vibes?.artworkId == nil
     }
 }
 

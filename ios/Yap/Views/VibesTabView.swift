@@ -615,13 +615,14 @@ struct VibeAllDaysView: View {
                         row(day, label: VibeFormat.dayLabel(day.date, in: snapshot))
                     }
                     .buttonStyle(VibeRowButtonStyle())
+                    // Row by row: there are more days than covers are kept for.
+                    .task(id: day) { library.showDayCovers(for: [day]) }
                 }
             }
             .padding(.horizontal, YapEditorialPalette.margin)
             .padding(.top, 4)
         }
         .yapFloatingBarClearance()
-        .task(id: snapshot.days) { library.showDayCovers(for: snapshot.days) }
         .yapEditorialCanvas()
         .navigationTitle("Recent Days")
         .navigationBarTitleDisplayMode(.inline)

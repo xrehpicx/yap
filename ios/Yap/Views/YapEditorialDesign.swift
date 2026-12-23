@@ -625,7 +625,7 @@ extension YapEditorialCoverSleeve {
             generated: entry.cover.generatedCover,
             style: style,
             glyph: glyph,
-            isLocked: entry.isLocked
+            isLocked: entry.isLocked || entry.cover.source == .hidden
         )
     }
 }

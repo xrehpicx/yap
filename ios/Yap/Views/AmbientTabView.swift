@@ -777,7 +777,8 @@ private struct AmbientDayHeader: View {
                         palette: vibesDay?.displayPalette,
                         localCoverFilename: vibesDay?.localCoverFilename,
                         style: .ambientSmall,
-                        glyph: vibesDay?.glyph ?? "waveform"
+                        glyph: vibesDay?.glyph ?? "waveform",
+                        isLocked: vibesDay?.hidesCover == true
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {

@@ -298,11 +298,14 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
     public var palette: YapVibesPalette?
     public var artworkId: String?
     public var artworkEtag: String?
-    /// `home` or `ambient`: which of the day's two covers the artwork is.
+    /// `ambient` when the artwork was made from what was overheard, `home` when it was not.
     public var artworkSource: String?
     /// A photo taken on this iPhone and chosen as the day's cover: its file in
     /// `visual-moments/`. Set by `YapLocalVibesBuilder` and never read from the Mac.
     public var localCoverFilename: String?
+    /// Privacy Lock leaves this day no cover to show: a lock is drawn where one would be. Set
+    /// by `sealingCover`.
+    public var isCoverSealed = false
 
     public var id: String { date }
 
@@ -384,6 +387,7 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
         localCoverFilename = c.yapString(.localCoverFilename).flatMap {
             YapVisualMoment.isValidImageFilename($0) ? $0 : nil
         }
+        isCoverSealed = c.yapBool(.isCoverSealed) ?? false
     }
 
     public var vibeMood: YapVibeMood? {
@@ -395,6 +399,39 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
     public var isSealed: Bool {
         lockedCount > 0 && turnCount == 0 && dictationCount == 0 && meetingCount == 0 && ambientCount == 0
             && artworkId == nil && localCoverFilename == nil
+    }
+
+    /// No cover is drawn for this day, only the lock.
+    public var hidesCover: Bool {
+        isSealed || isCoverSealed
+    }
+
+    /// The Mac made this day's cover, and the line under it, from what was overheard: from the
+    /// day's Ambient moments, or a photo taken in one. One it says nothing about is taken for
+    /// one of those on a day that had any.
+    public var hasAmbientCover: Bool {
+        guard artworkId != nil || caption != nil else { return false }
+        switch artworkSource {
+        case "home": return false
+        case "ambient": return true
+        default: return ambientCount > 0 || lockedCount > 0
+        }
+    }
+
+    /// The day as Privacy Lock lists it: with no cover made from Ambient Listening, nothing of
+    /// its caption or its colors, and the lock in place of any cover that would be composed.
+    public var sealingCover: YapVibesDay {
+        var day = self
+        if hasAmbientCover {
+            day.artworkId = nil
+            day.artworkEtag = nil
+            day.artworkSource = nil
+            day.caption = nil
+            // A photo that may be shown has put its own colors on the day.
+            if localCoverFilename == nil { day.palette = nil }
+        }
+        day.isCoverSealed = day.artworkId == nil && day.localCoverFilename == nil
+        return day
     }
 }
 
@@ -768,6 +805,21 @@ public struct YapVibesSnapshot: Codable, Equatable, Sendable {
         var ids = days.map(\.artworkId) + meetings.filter { !$0.isLocked }.map(\.artworkId)
         ids.append(persona?.artworkId)
         return Set(ids.compactMap { $0 }.filter(YapArtwork.isValidID))
+    }
+
+    /// The covers of this snapshot that Privacy Lock takes away: those of Ambient moments, those
+    /// of days that were made from Ambient Listening, and those the Mac made, or may have made,
+    /// from a photo the lock hides (`YapSharedStore.privateCoverArtworkIDs`, `privateCoverDays`).
+    public func artworkIDsSealedByPrivacyLock(
+        privateCoverArtworkIDs: Set<String> = [], privateCoverDays: [YapPrivateCoverDay] = []
+    ) -> Set<String> {
+        var calendar = Calendar.current
+        if let zone = TimeZone(identifier: timeZone) { calendar.timeZone = zone }
+        let left = YapLocalVibesBuilder.redacted(YapLocalVibesBuilder.applyingDayCovers(
+            to: self, moments: [], privacyLockEnabled: true, privateCoverArtworkIDs: privateCoverArtworkIDs,
+            privateCoverDays: privateCoverDays, calendar: calendar
+        ))
+        return referencedArtworkIDs().subtracting(left.referencedArtworkIDs()).union(privateCoverArtworkIDs)
     }
 
     /// The covers Today's Vibe draws, and the only ones the widgets get a copy of: the

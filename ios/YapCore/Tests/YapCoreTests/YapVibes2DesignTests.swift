@@ -203,7 +203,7 @@ final class YapVibes2DesignTests: XCTestCase {
         XCTAssertTrue(hero.contains("VibeDaySleeve(day: day, style: .vibesHero)"))
         XCTAssertTrue(try code("Yap/Views/VibesTabView.swift").contains("VibeDaySleeve(day: day, style: .vibesCard)"))
         // The day's photo or painted cover first: one composed here only without either.
-        XCTAssertTrue(hero.contains("artwork == nil && localCoverFilename == nil && !isSealed ? library.dayCovers[date] : nil"))
+        XCTAssertTrue(hero.contains("artwork == nil && localCoverFilename == nil && !hidesCover ? library.dayCovers[date] : nil"))
         let design = try code("Yap/Views/YapEditorialDesign.swift")
         let side = block(in: design, from: "var side: CGFloat {")
         XCTAssertTrue(side.contains("case .vibesRow: return 56"))
@@ -238,7 +238,12 @@ final class YapVibes2DesignTests: XCTestCase {
         XCTAssertEqual(rows.components(separatedBy: "VibeMeetingRow(").count - 1, 1, "drawn in the one place that asks first")
         XCTAssertTrue(rows.contains("meetings.filter { !$0.isLocked }.map(\\.id)"), "and no cover is asked for")
         let day = block(in: try code("Yap/Views/VibesHero.swift"), from: "struct VibeDaySleeve: View {")
-        XCTAssertTrue(day.contains("if day.isSealed {\n            VibeLockedTile("))
+        XCTAssertTrue(day.contains("if day.hidesCover {\n            VibeLockedTile("))
+        // With Privacy Lock on, a meeting's row wears the lock as well, in the list and on its page.
+        let sleeve = block(in: rows, from: "private var sleeve: some View {")
+        XCTAssertTrue(sleeve.contains("if isPrivacyLocked {\n            VibeLockedTile("))
+        XCTAssertTrue(try code("Yap/Views/YapEditorialDesign.swift").contains("isLocked: entry.isLocked || entry.cover.source == .hidden"))
+        XCTAssertTrue(try code("Yap/Views/AmbientTabView.swift").contains("isLocked: vibesDay?.hidesCover == true"))
     }
 
     func testFiveMoodsAreFiveHues() throws {

@@ -7,7 +7,8 @@ import YapCore
 // MARK: - A Day's Cover
 
 /// The sleeve of a day: the photo chosen as its cover, the cover the Mac painted, or the one
-/// composed on this iPhone. A day of nothing but locked moments gets the lock.
+/// composed on this iPhone. A day of nothing but locked moments gets the lock, and so does one
+/// whose cover Privacy Lock hides.
 struct VibeDaySleeve: View {
     let day: YapVibesDay
     let style: YapEditorialCoverSleeve.Style
@@ -15,7 +16,7 @@ struct VibeDaySleeve: View {
     @EnvironmentObject private var library: YapEditorialLibraryModel
 
     var body: some View {
-        if day.isSealed {
+        if day.hidesCover {
             VibeLockedTile(cornerRadius: style.radius, glyphSize: style.side * 0.24)
                 .frame(width: style.side, height: style.side)
         } else {
@@ -42,7 +43,7 @@ extension YapVibesDay {
     /// The cover composed here, for a day that has neither a photo nor a painted cover.
     @MainActor
     func composedCover(in library: YapEditorialLibraryModel) -> YapMeetingCover? {
-        artwork == nil && localCoverFilename == nil && !isSealed ? library.dayCovers[date] : nil
+        artwork == nil && localCoverFilename == nil && !hidesCover ? library.dayCovers[date] : nil
     }
 }
 
@@ -54,7 +55,7 @@ struct VibeDayCrown: View {
     @EnvironmentObject private var library: YapEditorialLibraryModel
 
     var body: some View {
-        if !day.isSealed {
+        if !day.hidesCover {
             let composed = day.composedCover(in: library)
             YapCoverCrownBackdrop(
                 seed: day.date,
@@ -182,8 +183,8 @@ struct VibeTodayHero: View {
 
     private var headline: String {
         if let archetype = day.archetype { return archetype.title }
-        if day.isSealed { return "Kept private" }
-        return day.dominantMoodLabel.map { "Mostly \($0.lowercased())" } ?? "A quiet day so far"
+        if let mood = day.dominantMoodLabel { return "Mostly \(mood.lowercased())" }
+        return day.isSealed ? "Kept private" : "A quiet day so far"
     }
 
     private var change: (change: Int, since: String)? {

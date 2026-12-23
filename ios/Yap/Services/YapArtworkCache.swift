@@ -16,6 +16,9 @@ import YapCore
 /// is one the Mac answers it does not have (`YapArtworkResponse.gone`): it was deleted there,
 /// or what it was painted from has been locked. A Mac that is out of reach removes nothing.
 ///
+/// Privacy Lock seals the covers it hides (`seal`): they are removed from here and from the
+/// widgets' container, and none of them is fetched or kept again until the lock is off.
+///
 /// Views draw thumbnails (`thumbnail`), decoded at the size they are drawn at.
 ///
 /// The widget extension cannot read this app's Caches. The covers Today's Vibe draws, the
@@ -83,6 +86,8 @@ actor YapArtworkCache {
     /// Covers that were purged while a request for them was under way: what comes back is
     /// not kept.
     private var unwanted = Set<String>()
+    /// The covers Privacy Lock hides. Read and changed without waiting for the actor.
+    private let sealed = Sealed()
     /// The covers Today's Vibe draws, as the last saved Vibes name them. Read once, and
     /// again after a purge.
     private var widgetIDs: Set<String>?
@@ -154,6 +159,23 @@ actor YapArtworkCache {
         }
     }
 
+    private final class Sealed: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids = Set<String>()
+
+        func set(_ next: Set<String>) {
+            lock.withLock { ids = next }
+        }
+
+        func all() -> Set<String> {
+            lock.withLock { ids }
+        }
+
+        func contains(_ id: String) -> Bool {
+            lock.withLock { ids.contains(id) }
+        }
+    }
+
     /// - Parameter widgetStore: the shared container the widgets' copies are kept in. Left
     ///   out, the cache in Caches copies into the App Group and a cache somewhere else
     ///   copies nowhere.
@@ -169,6 +191,25 @@ actor YapArtworkCache {
     /// A cover that is already decoded, without waiting.
     nonisolated func memoryImage(for id: String) -> UIImage? {
         memory.image(id)
+    }
+
+    /// Privacy Lock hides these covers, and no others. From this call on none of them is
+    /// fetched, read or copied for the widgets, and none is in memory; their files, and the
+    /// widgets' copies, go as soon as the cache gets to it. An empty set is the lock switched
+    /// off: a cover is then fetched again when it is looked at.
+    @discardableResult
+    nonisolated func seal(_ ids: Set<String>) -> Task<Void, Never> {
+        sealed.set(ids)
+        ids.forEach(memory.remove)
+        return Task { await self.removeSealed() }
+    }
+
+    /// Also what was being written, or decoded, while the covers were sealed: that was done by
+    /// the time this has its turn.
+    private func removeSealed() {
+        for id in sealed.all() where YapArtwork.isValidID(id) {
+            removeFiles(id)
+        }
     }
 
     /// The smallest of `thumbnailSizes` that is enough for `maxPixel`.
@@ -187,7 +228,7 @@ actor YapArtworkCache {
     /// leaves whatever is here; `nil` means there is no cover, and one that was shown is to
     /// be taken down.
     func thumbnail(for reference: YapArtworkReference, maxPixel: Int, fetch: Fetcher?) async -> UIImage? {
-        guard YapArtwork.isValidID(reference.id) else { return nil }
+        guard YapArtwork.isValidID(reference.id), !sealed.contains(reference.id) else { return nil }
         if let fetch, !isCurrent(reference) {
             _ = await load(reference, fetch: fetch)
         }
@@ -214,7 +255,7 @@ actor YapArtworkCache {
 
     /// The cover on disk, whatever its version, without asking the Mac.
     func cachedImage(for id: String) -> UIImage? {
-        guard YapArtwork.isValidID(id) else { return nil }
+        guard YapArtwork.isValidID(id), !sealed.contains(id) else { return nil }
         if let image = memory.image(id) {
             // Decoded already, so the file is not read, and the widgets' copy would be
             // forgotten: never marked as used, and never made again once it had to make
@@ -249,7 +290,7 @@ actor YapArtworkCache {
     ) async -> (UIImage?, Outcome) {
         let id = reference.id
         // An id that is not 32 lowercase hex characters never becomes a file name or a path.
-        guard YapArtwork.isValidID(id) else { return (nil, .failed) }
+        guard YapArtwork.isValidID(id), !sealed.contains(id) else { return (nil, .failed) }
 
         if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id) {
             return (image, .cached)
@@ -290,6 +331,8 @@ actor YapArtworkCache {
         guard startedIn == generation else { return (nil, .failed) }
         // The Vibes stopped naming it meanwhile: neither is this one.
         guard unwanted.remove(id) == nil else { return (nil, .failed) }
+        // Privacy Lock came on meanwhile, and hides it.
+        guard !sealed.contains(id) else { return (nil, .failed) }
         switch response {
         case .notModified?:
             touch(id)
@@ -486,6 +529,7 @@ actor YapArtworkCache {
     @discardableResult
     private func mirrorForWidgets(_ data: Data, id: String) -> Bool {
         guard let widgetStore else { return false }
+        guard !sealed.contains(id) else { return false }
         // The Mac made this cover from a photo Privacy Lock hides: no copy, lock on or off.
         let privateIDs = widgetStore.privateCoverArtworkIDs()
         guard !privateIDs.contains(id) else {

@@ -646,7 +646,7 @@ struct MeetingDetailView: View {
                 .accessibilityIdentifier("meeting_detail_rename")
             }
 
-            if canComposeCover(entry) {
+            if entry.canComposeCover {
                 Button {
                     model.regenerateMeetingCover(id: entry.id)
                 } label: {
@@ -675,19 +675,14 @@ struct MeetingDetailView: View {
         return entry.hasTranscript ? entry.shareableBrief + "\n\n" + entry.transcriptText : entry.shareableBrief
     }
 
-    /// A cover is composed from how the meeting went, so one still being recorded has
-    /// to wait for it.
-    private func canComposeCover(_ entry: YapMeetingLibraryEntry) -> Bool {
-        !entry.isRecording
-    }
-
     private func coverDescription(_ entry: YapMeetingLibraryEntry) -> String {
         switch entry.cover.source {
         case .generated where YapMacStudio.isPainted(entry): return "Painted on your Mac"
         case .generated: return entry.cover.style.map { "\($0.displayName), composed on this iPhone" } ?? "Composed on this iPhone"
         case .mac: return "Painted on your Mac"
         case .photo: return "A photo from this meeting"
-        case .pending, .hidden: return "Not made yet"
+        case .pending: return "Not made yet"
+        case .hidden: return "Hidden by Privacy Lock"
         }
     }
 
@@ -719,12 +714,14 @@ struct MeetingDetailView: View {
     /// What can be done with the cover: on the sleeve's long press, and in the menu.
     @ViewBuilder
     private func coverMenu(_ entry: YapMeetingLibraryEntry) -> some View {
-        Button {
-            isShowingCover = true
-        } label: {
-            Label("View Full Cover", systemImage: "arrow.up.left.and.arrow.down.right")
+        if entry.cover.source != .hidden {
+            Button {
+                isShowingCover = true
+            } label: {
+                Label("View Full Cover", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
         }
-        if canComposeCover(entry) {
+        if entry.canComposeCover {
             Button {
                 model.regenerateMeetingCover(id: entry.id)
             } label: {
@@ -1650,7 +1647,7 @@ struct MeetingCoverSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let entry = library.entry(meetingID), !entry.isLocked {
+                if let entry = library.entry(meetingID), entry.cover.source != .hidden {
                     content(entry)
                 } else {
                     ContentUnavailableView("No Cover", systemImage: "square.dashed")
@@ -1708,7 +1705,7 @@ struct MeetingCoverSheet: View {
                 .accessibilityIdentifier("meeting_cover_caption")
 
                 HStack(spacing: 10) {
-                    if !entry.isRecording {
+                    if entry.canComposeCover {
                         Button {
                             model.regenerateMeetingCover(id: entry.id)
                         } label: {

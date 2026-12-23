@@ -1,6 +1,7 @@
 import UIKit
 import XCTest
 @testable import YapCore
+import YapTelemetry
 
 /// `YapArtworkCache` with real files and real pictures: what is decoded, what goes and when,
 /// and which covers the widgets get a copy of. Run by `run-on-simulator.sh`: the cache is in
@@ -153,5 +154,102 @@ final class YapArtworkCacheTests: XCTestCase {
             }
         }
         XCTAssertEqual(Set(store.widgetArtworkIDs()), Set([1, 2, 3, 4].map(id)))
+    }
+
+    // MARK: - Privacy Lock
+
+    /// Every cover of the Vibes on disk, in memory at two sizes, and copied for the widgets.
+    private func fill(_ numbers: [Int]) async {
+        for number in numbers {
+            for pixels in [168, 1024] {
+                _ = await cache.thumbnail(
+                    for: YapArtworkReference(id: id(number), etag: "v"), maxPixel: pixels, fetch: answering(.image(picture(), etag: "v"))
+                )
+            }
+        }
+    }
+
+    private func onDisk(_ number: Int) -> Bool {
+        ["img", "etag"].contains {
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent("covers/\(id(number)).\($0)").path)
+        }
+    }
+
+    func testPrivacyLockTakesASealedCoverOutOfDiskMemoryAndTheWidgets() async throws {
+        _ = saveVibes()
+        await fill([1, 2, 3, 10, 11])
+        XCTAssertEqual(Set(store.widgetArtworkIDs()), Set([1, 2, 3].map(id)))
+
+        // Day 2 was made from Ambient, 11 is a moment.
+        let done = cache.seal([id(2), id(11)])
+        for number in [2, 11] {
+            XCTAssertNil(cache.memoryThumbnail(for: id(number), maxPixel: 168), "out of memory before anything is awaited")
+            XCTAssertNil(cache.memoryImage(for: id(number)))
+        }
+        await done.value
+        XCTAssertEqual([1, 2, 3, 10, 11].filter(onDisk), [1, 3, 10])
+        XCTAssertEqual(Set(store.widgetArtworkIDs()), Set([1, 3].map(id)))
+        XCTAssertNotNil(cache.memoryThumbnail(for: id(10), maxPixel: 168))
+
+        // None is asked for again, by a view or ahead of time, while the lock is on.
+        let asked: YapArtworkCache.Fetcher = { id, _ in
+            XCTFail("asked the Mac for \(id)")
+            return nil
+        }
+        for number in [2, 11] {
+            let reference = YapArtworkReference(id: id(number), etag: "v")
+            let seen = await cache.thumbnail(for: reference, maxPixel: 168, fetch: asked)
+            XCTAssertNil(seen)
+            _ = await cache.prefetch(reference, policy: .revalidate, fetch: asked)
+        }
+        // Off: fetched like any other, the widgets' copy as well.
+        await cache.seal([]).value
+        await fill([2, 11])
+        XCTAssertEqual([1, 2, 3, 10, 11].filter(onDisk), [1, 2, 3, 10, 11])
+        XCTAssertEqual(Set(store.widgetArtworkIDs()), Set([1, 2, 3].map(id)))
+    }
+
+    func testACoverSealedWhileItIsOnItsWayIsNotKept() async throws {
+        _ = saveVibes()
+        let sealed = id(2), data = picture(), cache = cache!
+        let image = await cache.thumbnail(for: YapArtworkReference(id: sealed, etag: "v"), maxPixel: 168) { _, _ in
+            await cache.seal([sealed]).value
+            return .image(data, etag: "v")
+        }
+        XCTAssertNil(image)
+        XCTAssertFalse(onDisk(2))
+        XCTAssertNil(cache.memoryImage(for: sealed))
+        XCTAssertEqual(store.widgetArtworkIDs(), [])
+    }
+
+    /// The switch, all the way through the sync manager: with Vibes on file and no Mac to ask.
+    @MainActor
+    func testSwitchingTheLockOnEvictsWhatTheVibesSayIsAmbient() async throws {
+        var vibes = saveVibes()
+        vibes.days[0].artworkSource = "ambient"
+        for index in 1..<4 { vibes.days[index].artworkSource = "home" }
+        store.saveVibesSnapshot(vibes)
+        let mac = UUID(), tokens = YapInMemoryTokenStore()
+        tokens.saveToken(String(repeating: "ab", count: 32), for: mac)
+        var state = store.loadSyncState()
+        state.upsertPairedMac(YapPairedMac(id: mac, macName: "Mac"), makePrimary: true)
+        store.saveSyncState(state)
+        await fill([1, 2, 3, 10, 11])
+
+        let sync = YapSyncManager(
+            store: store, tokens: tokens, diagnosticLog: YapDiagnosticLog(directory: folder.appendingPathComponent("log")),
+            telemetryStore: YapResourceTelemetryStore(directory: folder.appendingPathComponent("telemetry")), artwork: cache
+        )
+        sync.setPrivacyLocked(false)
+        XCTAssertNotNil(cache.memoryThumbnail(for: id(2), maxPixel: 168))
+        // The setting on file still says off, as when it could not be saved: what the app says goes.
+        sync.setPrivacyLocked(true)
+        XCTAssertNil(cache.memoryThumbnail(for: id(2), maxPixel: 168))
+        XCTAssertNil(cache.memoryThumbnail(for: id(11), maxPixel: 168))
+        for _ in 0..<200 where onDisk(2) || onDisk(11) || store.hasWidgetArtwork(id: id(2)) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual([1, 2, 3, 10, 11].filter(onDisk), [1, 3, 10])
+        XCTAssertEqual(Set(store.widgetArtworkIDs()), Set([1, 3].map(id)))
     }
 }

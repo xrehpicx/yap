@@ -31,11 +31,13 @@ import Foundation
 /// (`YapMeetingCoverSchedule`).
 public actor YapMeetingCoverFiles {
     public static let directoryName = "meeting-covers"
-    public static let maxImages = 160
-    public static let maxBytes = 60 * 1024 * 1024
-    /// How many covers `keep` holds on to at most: half of what there is room for, so
-    /// there is always something else to remove.
-    public static let maxKept = maxImages / 2
+    /// The same room the Mac's covers have (`YapArtworkCache`).
+    public static let maxImages = 96
+    public static let maxBytes = 48 * 1024 * 1024
+    /// How many covers of meetings `keep` holds on to at most, and how many of days
+    /// `keep(days:)` does. Together they fit, so none of them ever makes room for another.
+    public static let maxKept = 80
+    public static let maxKeptDays = maxImages - maxKept
     /// What a picture is called until it is put in place: `<meeting>-<uuid>.part`, next
     /// to where it goes, so putting it there never crosses a volume.
     static let stagedExtension = "part"
@@ -84,13 +86,18 @@ public actor YapMeetingCoverFiles {
         private var generations: [String: Int] = [:]
         private var records: [String: String?] = [:]
         private var kept = Set<String>()
+        private var keptDays = Set<String>()
 
         func keep(_ names: Set<String>) {
             lock.withLock { kept = names }
         }
 
+        func keepDays(_ names: Set<String>) {
+            lock.withLock { keptDays = names }
+        }
+
         func keptNames() -> Set<String> {
-            lock.withLock { kept }
+            lock.withLock { kept.union(keptDays) }
         }
 
         func token(_ name: String) -> Token {
@@ -359,6 +366,12 @@ public actor YapMeetingCoverFiles {
         ledger.keep(Set(meetingIDs.prefix(Self.maxKept).map(Self.fileName(for:))))
     }
 
+    /// The same for the covers of days, beside the ones of meetings: no more than
+    /// `maxKeptDays`.
+    public nonisolated func keep(days ids: [String]) {
+        ledger.keepDays(Set(ids.prefix(Self.maxKeptDays).map(Self.fileName(for:))))
+    }
+
     // MARK: - Removing
 
     /// The meeting was deleted: its cover goes with it, now, and one that was asked for
@@ -483,7 +496,9 @@ public actor YapMeetingCoverFiles {
 /// - the meetings whose page was opened, the last `openedLimit` of them: an older
 ///   meeting gets its cover when it is looked at;
 /// - the Ambient moments a list shows with a cover, the last `momentLimit` of them. There
-///   are a great many moments, and most are only ever drawn on the timeline, without one.
+///   are a great many moments, and most are only ever drawn on the timeline, without one;
+/// - the days a page shows that have neither a photo nor a painted cover, the last `dayLimit`
+///   of them.
 ///
 /// Together that is exactly what the directory keeps hold of (`YapMeetingCoverFiles.keep`),
 /// so a cover composed for one of them stays, and is not composed twice. A cover that is on
@@ -492,11 +507,14 @@ public struct YapMeetingCoverSchedule: Equatable, Sendable {
     public static let newestLimit = 40
     public static let openedLimit = 16
     public static let momentLimit = 24
+    public static let dayLimit = YapMeetingCoverFiles.maxKeptDays
 
     /// The pages opened, the last one first.
     public private(set) var opened: [String] = []
     /// The Ambient moments a list shows, the ones it showed last first.
     public private(set) var listedMoments: [String] = []
+    /// The days a page shows (`yyyy-MM-dd`), the ones it showed last first.
+    public private(set) var shownDays: [String] = []
 
     public init() {}
 
@@ -523,6 +541,16 @@ public struct YapMeetingCoverSchedule: Equatable, Sendable {
         guard !new.isEmpty else { return false }
         listedMoments = Array((new + listedMoments).prefix(Self.momentLimit))
         return true
+    }
+
+    /// These days are on screen. They are the last ones to lose their place, the ones that
+    /// were there already as well. `true` when that changes which covers are wanted.
+    @discardableResult
+    public mutating func show(days: [String]) -> Bool {
+        let before = Set(shownDays)
+        var seen = Set<String>()
+        shownDays = Array((days + shownDays).filter { seen.insert($0).inserted }.prefix(Self.dayLimit))
+        return Set(shownDays) != before
     }
 
     /// The meetings and moments a cover is composed for, the most wanted first: never more

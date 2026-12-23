@@ -97,6 +97,8 @@ final class YapSyncManager: ObservableObject {
     /// Set when a cover could not be fetched because the Mac is out of reach, so a page of
     /// covers does not wait for the same timeout a dozen times over.
     private var artworkUnreachableUntil: Date?
+    /// Privacy Lock, once the app has said (`setPrivacyLocked`).
+    private var isPrivacyLocked: Bool?
 
     /// A backlog of log lines is sent in at most this many extra requests after a sync.
     private static let maxLogBacklogUploads = 4
@@ -1057,9 +1059,10 @@ final class YapSyncManager: ObservableObject {
         if snapshot != macVibes {
             macVibes = snapshot
         }
-        await artwork.purge(keeping: snapshot.referencedArtworkIDs())
-        // Under Privacy Lock no cover of an Ambient moment is fetched ahead: none is shown.
-        let shown = store.loadPrivacyLockEnabled() ? YapLocalVibesBuilder.redacted(snapshot) : snapshot
+        // Under Privacy Lock nothing made from Ambient Listening is kept or fetched ahead.
+        let sealed = sealArtwork(of: snapshot)
+        await artwork.purge(keeping: snapshot.referencedArtworkIDs().subtracting(sealed))
+        let shown = hidesPrivateArtwork ? YapLocalVibesBuilder.redacted(snapshot) : snapshot
         let covers = await prefetchArtwork(for: shown, policy: reason == .userRefresh ? .revalidate : .ifStale)
         // Counts only: never a title, a caption or a summary.
         yapLog(.sync, "vibes.sync", [
@@ -1090,6 +1093,37 @@ final class YapSyncManager: ObservableObject {
     }
 
     // MARK: - Cover Art
+
+    /// Privacy Lock was switched, or was on when Yap was opened. The covers it hides leave
+    /// this iPhone at once, the widgets' copies with them. Switched off, the ones for the
+    /// first screen are fetched again; the others are when they are looked at.
+    func setPrivacyLocked(_ isLocked: Bool) {
+        let wasLocked = isPrivacyLocked == true
+        isPrivacyLocked = isLocked
+        sealArtwork(of: macVibes)
+        guard wasLocked, !isLocked, let macVibes, state.isPaired else { return }
+        Task { _ = await prefetchArtwork(for: macVibes, policy: .ifStale) }
+    }
+
+    /// What the app was told, or what is saved: a lock that could not be saved yet counts.
+    private var hidesPrivateArtwork: Bool {
+        isPrivacyLocked ?? store.loadPrivacyLockEnabled()
+    }
+
+    /// Has the cache refuse the covers Privacy Lock hides: the ones made from Ambient moments,
+    /// and from the photos it keeps off a day. Returns which those are; none with the lock off.
+    @discardableResult
+    private func sealArtwork(of snapshot: YapVibesSnapshot?) -> Set<String> {
+        var ids = Set<String>()
+        if hidesPrivateArtwork {
+            let known = store.privateCoverArtworkIDs()
+            ids = snapshot?.artworkIDsSealedByPrivacyLock(
+                privateCoverArtworkIDs: known, privateCoverDays: store.privateCoverDays()
+            ) ?? known
+        }
+        artwork.seal(ids)
+        return ids
+    }
 
     /// Fetches one cover from the paired Mac, conditionally when `cachedEtag` is given.
     /// `.gone` when the Mac has no such cover any more, and `nil` when no address answered.

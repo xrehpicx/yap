@@ -447,6 +447,7 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
         privacyShutter.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
+        sync.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -2781,9 +2782,10 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - A Meeting's Cover
 
-    /// "New Cover": the next of the covers Yap composes for this meeting. Asked for on
-    /// a meeting from the Mac, it takes the place of the Mac's painted one here.
+    /// "New Cover": the next of the covers Yap composes for this meeting. Not for one the
+    /// Mac painted a cover for: that one comes first, and nothing would change.
     func regenerateMeetingCover(id: String) {
+        guard library.entry(id)?.canComposeCover != false else { return }
         let current = library.entry(id)?.cover
         let next = current?.source == .generated ? (current?.variant ?? 0) + 1 : (meetingAnnotations.covers[id]?.variant ?? -1) + 1
         meetingAnnotations = store.setMeetingCover(id: id, YapMeetingCoverChoice(variant: next))
@@ -4584,6 +4586,9 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        // The covers made from Ambient Listening leave this iPhone. The library lets go of the
+        // ones composed here by itself (`YapEditorialLibraryModel`).
+        sync.setPrivacyLocked(settings.privacyLockEnabled)
         privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)

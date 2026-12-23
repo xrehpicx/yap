@@ -15,9 +15,10 @@ import Foundation
 //
 // With Privacy Lock on, nothing that was said is shown: meeting summaries and highlights are
 // removed, every meeting goes by when it was and not by its title, a day's cover made from a
-// photo with writing in it or of an Ambient moment is left out, and every Ambient moment, heard
-// on this iPhone or sent by the Mac, becomes a "Locked moment" with no moods, sounds, words,
-// colors or cover, exactly as the Mac lists a moment its Ambient Vault has sealed.
+// photo with writing in it, of an Ambient moment, or from what was overheard that day is left out
+// with its caption, and every Ambient moment, heard on this iPhone or sent by the Mac, becomes a
+// "Locked moment" with no moods, sounds, words, colors or cover, exactly as the Mac lists a moment
+// its Ambient Vault has sealed.
 
 public enum YapLocalVibesBuilder {
     public static let dayLimit = 30
@@ -108,7 +109,8 @@ public enum YapLocalVibesBuilder {
     /// Removes what was said from a snapshot: every meeting's summary, highlights, caption and
     /// title. A title is hidden whoever gave it: the Mac's meetings do not say whether it was
     /// typed or made from what was said. A meeting's moods and sounds stay; they say how it
-    /// felt, not what was in it. An Ambient moment is sealed altogether, the Mac's as well.
+    /// felt, not what was in it. An Ambient moment is sealed altogether, the Mac's as well, and
+    /// so are the cover and the caption of a day that were made from such moments.
     public static func redacted(_ snapshot: YapVibesSnapshot) -> YapVibesSnapshot {
         var copy = snapshot
         copy.ambientLocked = true
@@ -120,6 +122,7 @@ public enum YapLocalVibesBuilder {
             meeting.caption = nil
             return meeting
         }
+        copy.days = copy.days.map(\.sealingCover)
         return copy
     }
 

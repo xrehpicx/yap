@@ -119,7 +119,9 @@ struct PhoneSyncVibeDay: Codable, Equatable, Sendable {
     var palette: PhoneSyncVibePalette?
     var artworkId: String?
     var artworkEtag: String?
-    /// `home` or `ambient`: which of the day's two covers the artwork is.
+    /// `ambient` for a cover made from what was overheard: the day's Ambient cover, or a photo
+    /// an iPhone took in an Ambient moment. `home` for any other. Privacy Lock on the iPhone
+    /// hides the first kind.
     var artworkSource: String?
 }
 
@@ -1267,7 +1269,7 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
                     kind: "day", key: key, file: file,
                     ambientSources: session.map { [environment.meetingsRoot.appendingPathComponent($0, isDirectory: true)] } ?? [])
                 caption = entry.captionLine
-                day.artworkSource = "home"
+                day.artworkSource = entry.fromAmbient == true ? "ambient" : "home"
             }
             let ambientShown = environment.ambientArtwork && !environment.ambientVaultLocked && tally.locked == 0
                 && !tally.ambientSources.isEmpty
