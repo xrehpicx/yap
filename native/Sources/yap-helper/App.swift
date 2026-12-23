@@ -3549,7 +3549,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         // or is computing this exact `(raw, context)` key, reuses it in 0 ms!
                         let formatStart = Date()
                         let acoustic = transcript.acoustic
-                        let activeVoiceCommands = self.config.voiceCommandsEnabled ? self.config.voiceCommands : []
+                        // A voice command is something the user said. What a model translated is not.
+                        let activeVoiceCommands = self.config.voiceCommandsEnabled && !transcript.isTranslated
+                            ? self.config.voiceCommands : []
                         let finalTakeID = capturedStreamTakeID ?? (self.streamingTakeID &+ 1)
                         let finalContext = TakePolishContext(
                             take: thisTake,
@@ -3586,7 +3588,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         var translation: DictationTranslation?
                         if let translationPlan {
                             translation = await DictationTranslator.finish(
-                                output.text, plan: translationPlan, voiceCommands: activeVoiceCommands)
+                                output.text, plan: translationPlan.after(isTranslated: transcript.isTranslated),
+                                voiceCommands: activeVoiceCommands)
                         }
                         let text = translation?.text ?? output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
@@ -3839,23 +3842,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         formatted: String,
         targetFocus: Inserter.FocusSnapshot?,
         screen: ScreenVocabulary?,
-        suppressPostActions: Bool = false
+        suppressPostActions: Bool = false,
+        voiceCommand: TakeVoiceCommand = .inText
     ) -> (text: String, pasteText: String, postAction: PostPasteAction?, matchedRule: VoiceCommandRule?) {
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
 
         // 1) Check configurable trailing voice commands (e.g. "send message" → Return).
         //    NEVER fire voice commands or auto-send after Live Typing entered Held, Parked, or Detached.
-        let matched = (!suppressPostActions && config.voiceCommandsEnabled)
-            ? VoiceCommandMatcher.match(in: formatted, rules: config.voiceCommands)
-            : nil
-        let body = matched?.remainingText ?? formatted
+        let (body, matchedRule) = voiceCommand.split(
+            formatted, rules: config.voiceCommandsEnabled ? config.voiceCommands : [], isSuppressed: suppressPostActions)
         let replaced = body.isEmpty ? "" : applyReplacements(to: body)
 
         // A `.hook` rule presses no keys: it fires `voice.command` after delivery instead.
-        let voiceAction = matched.flatMap {
-            $0.rule.action == .hook
-                ? nil : PostPasteAction(action: $0.rule.action, shortcut: $0.rule.shortcut, phrase: $0.rule.phrase)
+        let voiceAction = matchedRule.flatMap {
+            $0.action == .hook ? nil : PostPasteAction(action: $0.action, shortcut: $0.shortcut, phrase: $0.phrase)
         }
         let effectiveAction: PostPasteAction? = suppressPostActions
             ? nil
@@ -3863,7 +3864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let suppressesTrailing = effectiveAction?.action.suppressesTrailingSpace ?? false
 
         guard !replaced.isEmpty else {
-            return ("", "", effectiveAction, matched?.rule)
+            return ("", "", effectiveAction, matchedRule)
         }
 
         // 2) Fit dictated text into the surrounding sentence when cursor context was captured for
@@ -3885,10 +3886,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 screen: screen,
                 trailingSpace: config.trailingSpace,
                 pressReturn: suppressesTrailing)
-            return (plan.text, plan.pasteText, effectiveAction, matched?.rule)
+            return (plan.text, plan.pasteText, effectiveAction, matchedRule)
         }
         let paste = (config.trailingSpace && !suppressesTrailing) ? replaced + " " : replaced
-        return (replaced, paste, effectiveAction, matched?.rule)
+        return (replaced, paste, effectiveAction, matchedRule)
     }
 
     private func deliver(
@@ -3910,7 +3911,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             formatted: formatted,
             targetFocus: targetFocus,
             screen: screen ?? screenVocabulary,
-            suppressPostActions: preDelivered?.suppressPostActions ?? false
+            suppressPostActions: preDelivered?.suppressPostActions ?? false,
+            voiceCommand: translation.map { .decided($0.voiceCommand) } ?? .inText
         )
         let text = resolved.text
         let pasteText = resolved.pasteText
@@ -5455,7 +5457,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
         ambientSearch?.reset()
         quickRecapLiveTail?.clearCache()
-        BilingualSubtitles.engine.wipe()
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
             self.store?.reloadMeetings()

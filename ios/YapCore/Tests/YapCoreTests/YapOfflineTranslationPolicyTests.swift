@@ -12,7 +12,7 @@ final class YapOfflineTranslationPolicyTests: XCTestCase {
         var failure: YapTranslationFailure?
         var requests: [YapTranslationRequest] { lock.withLock { asked } }
 
-        func translate(_ request: YapTranslationRequest) async throws -> String {
+        func translate(_ request: YapTranslationRequest, while isWanted: @escaping @Sendable () -> Bool) async throws -> String {
             lock.withLock { asked.append(request) }
             await during?()
             if let failure { throw failure }
@@ -32,6 +32,16 @@ final class YapOfflineTranslationPolicyTests: XCTestCase {
     }
 
     private func turn(_ text: String) -> YapTranscriptTurn { YapTranscriptTurn(speaker: "Priya", text: text) }
+
+    @MainActor
+    private func board(_ engine: YapOfflineTranslationEngine, _ settings: YapSubtitleSettings) -> YapSubtitleBoard {
+        let board = YapSubtitleBoard(engine: engine, settings: settings)
+        board.status = { [weak engine] source, target in
+            guard case .packsMissing? = engine?.problem(from: source, to: target) else { return .installed }
+            return .downloadable
+        }
+        return board
+    }
 
     // MARK: - Languages
 
@@ -169,64 +179,84 @@ final class YapOfflineTranslationPolicyTests: XCTestCase {
 
     // MARK: - Subtitles
 
+    @MainActor
     func testSubtitleTranslationGoesUnderATurnInAnotherLanguage() async {
-        let engine = engine()
+        let board = board(engine(), YapSubtitleSettings(isEnabled: true, target: .english))
         let said = turn(hello)
-        let on = YapSubtitleSettings(isEnabled: true, target: .english)
-        guard case .subtitle(let subtitle)? = await engine.subtitleLine(for: said, settings: on) else {
-            return XCTFail("No subtitle")
-        }
+        await board.makeLine(for: said)
+        guard case .subtitle(let subtitle)? = board.line(for: said) else { return XCTFail("No subtitle") }
         XCTAssertEqual(subtitle.originalText, hello)
         XCTAssertEqual(subtitle.translatedText, "[en] \(hello)")
-        _ = await engine.subtitleLine(for: said, settings: on)
+        await board.makeLine(for: said)
         XCTAssertEqual(translator.requests.count, 1, "Made once")
 
         // Another language chosen: the old line is not passed off as the new one.
-        guard case .subtitle(let other)? = await engine.subtitleLine(for: said, settings: .init(isEnabled: true, target: spanish)) else {
-            return XCTFail("No subtitle")
-        }
+        board.settings.target = spanish
+        XCTAssertNil(board.line(for: said))
+        await board.makeLine(for: said)
+        guard case .subtitle(let other)? = board.line(for: said) else { return XCTFail("No subtitle") }
         XCTAssertEqual(other.targetLanguage, spanish)
     }
 
+    @MainActor
     func testSubtitleTranslationDoesNothingWhenOffOrInTheSameLanguage() async {
-        let engine = engine()
-        let off = await engine.subtitleLine(for: turn(hello), settings: .init(isEnabled: false, target: .english))
-        let same = await engine.subtitleLine(for: turn(hello), settings: .init(isEnabled: true, target: hindi))
-        let unsure = await engine.subtitleLine(for: turn("Hm."), settings: .init(isEnabled: true, target: hindi))
-        XCTAssertEqual([off, same, unsure], [nil, nil, nil])
+        let cases = [(hello, false, YapTranslationLanguage.english), (hello, true, hindi), ("Hm.", true, hindi)]
+        for (text, isEnabled, target) in cases {
+            let board = board(engine(), .init(isEnabled: isEnabled, target: target))
+            board.status = { _, _ in
+                XCTFail("Not even the pack is asked about")
+                return .installed
+            }
+            await board.makeLine(for: turn(text))
+            XCTAssertNil(board.line(for: turn(text)))
+        }
         XCTAssertEqual(translator.requests, [])
     }
 
+    @MainActor
     func testSubtitleTranslationWithoutThePackSaysSoAndAsksNothing() async {
-        let line = await engine(packs: ["en"]).subtitleLine(for: turn(hello), settings: .init(isEnabled: true, target: .english))
-        XCTAssertEqual(line, .missingPack(hindi))
-        XCTAssertEqual(line?.note, "Install offline \(hindi.displayName()) pack in Settings for subtitles")
+        let engine = engine(packs: ["en"])
+        let board = board(engine, .init(isEnabled: true, target: .english))
+        let said = turn(hello)
+        await board.makeLine(for: said)
+        XCTAssertEqual(board.line(for: said), .missingPack(hindi))
+        XCTAssertEqual(board.line(for: said)?.note, "Install offline \(hindi.displayName()) pack in Settings for subtitles")
         XCTAssertEqual(translator.requests, [])
+
+        engine.setInstalledPacks(tags: ["en", "hi"])
+        let round = board.round
+        board.forgetMissingPacks()
+        XCTAssertGreaterThan(board.round, round, "Rows on screen ask again")
+        await board.makeLine(for: said)
+        guard case .subtitle? = board.line(for: said) else { return XCTFail("Installed since") }
     }
 
+    @MainActor
     func testPrivacyLockWipesSubtitleTranslationsAtOnce() async {
         let engine = engine()
+        let board = board(engine, YapSubtitleSettings(isEnabled: true, target: .english))
         let (said, late) = (turn(hello), turn("Mañana por la mañana tenemos una reunión."))
-        let on = YapSubtitleSettings(isEnabled: true, target: .english)
-        _ = await engine.subtitleLine(for: said, settings: on)
-        XCTAssertNotNil(engine.subtitle(for: said))
+        await board.makeLine(for: said)
+        XCTAssertNotNil(board.line(for: said))
 
         translator.during = { engine.setPrivacyLock(true) }
-        let whileLocking = await engine.subtitleLine(for: late, settings: on)
-        XCTAssertNil(whileLocking)
-        XCTAssertNil(engine.subtitle(for: said))
+        await board.makeLine(for: late)
+        XCTAssertNil(board.line(for: late))
+        XCTAssertNil(board.line(for: said))
         XCTAssertEqual(engine.cachedCount, 0)
-        engine.setPrivacyLock(false)
-        XCTAssertNil(engine.subtitle(for: said), "Unlocking does not bring them back")
-        XCTAssertNil(engine.subtitle(for: late))
+        board.setPrivacyLocked(false)
+        XCTAssertNil(board.line(for: said), "Unlocking does not bring them back")
+        XCTAssertNil(board.line(for: late))
     }
 
+    @MainActor
     func testADeletedTurnGetsNoSubtitleTranslation() async {
         let engine = engine()
+        let board = board(engine, .init(isEnabled: true, target: .english))
         let said = turn(hello)
         translator.during = { engine.removeSubtitle(turnID: said.id) }
-        let line = await engine.subtitleLine(for: said, settings: .init(isEnabled: true, target: .english))
-        XCTAssertNil(line)
+        await board.makeLine(for: said)
+        XCTAssertNil(board.line(for: said))
         XCTAssertNil(engine.subtitle(for: said))
         XCTAssertEqual(engine.cachedCount, 0)
     }
@@ -285,5 +315,18 @@ final class YapOfflineTranslationPolicyTests: XCTestCase {
         let check = try XCTUnwrap(adapter.range(of: "switch await Self.status(from: request.source, to: request.target)"))
         let session = try XCTUnwrap(adapter.range(of: "TranslationSession("))
         XCTAssertLessThan(check.lowerBound, session.lowerBound)
+        // Privacy Lock is looked at again between the two, as asking takes a moment.
+        let wanted = try XCTUnwrap(adapter.range(of: "guard isWanted() else"))
+        XCTAssertLessThan(check.lowerBound, wanted.lowerBound)
+        XCTAssertLessThan(wanted.lowerBound, session.lowerBound)
+        // Before iOS 26 the queue does all of that, and no session is used past it.
+        XCTAssertEqual(adapter.components(separatedBy: "session.translate(").count, 3)
+        XCTAssertTrue(adapter.contains(") { try await session.translate($0).targetText }"))
+
+        // Linked weakly, by the app and by nothing else.
+        let project = try String(contentsOf: ios.appendingPathComponent("Yap.xcodeproj/project.pbxproj"), encoding: .utf8)
+        let links = project.split(separator: "\n").filter { $0.contains("Translation.framework in Frameworks */") }
+        XCTAssertEqual(links.filter { $0.contains("isa = PBXBuildFile") }.map { $0.contains("ATTRIBUTES = (Weak, );") }, [true])
+        XCTAssertEqual(links.count, 2, "One build file, in one target")
     }
 }

@@ -39,7 +39,7 @@ struct YapAppleOfflineTranslator: YapOfflineTranslating {
         #endif
     }
 
-    func translate(_ request: YapTranslationRequest) async throws -> String {
+    func translate(_ request: YapTranslationRequest, while isWanted: @escaping @Sendable () -> Bool) async throws -> String {
         // Asked every time, right before: a pack can be deleted while Yap runs, and a session
         // for a pair that is not there is the one thing that could lead to a download.
         switch await Self.status(from: request.source, to: request.target) {
@@ -48,6 +48,9 @@ struct YapAppleOfflineTranslator: YapOfflineTranslating {
             throw YapTranslationFailure.packsMissing([request.source.pack(for: request.target)])
         case .unsupported, .unavailable: throw YapTranslationFailure.failed
         }
+        // The system took a moment to say so, and Privacy Lock may have come on in it.
+        try Task.checkCancellation()
+        guard isWanted() else { throw YapTranslationFailure.superseded }
         #if canImport(Translation)
         if #available(iOS 26.0, *) {
             // This kind of session cannot ask for a download, and needs no view.
@@ -56,7 +59,7 @@ struct YapAppleOfflineTranslator: YapOfflineTranslating {
             return try await session.translate(request.text).targetText
         }
         if #available(iOS 18.0, *) {
-            return try await YapTranslationSessionHost.shared.translate(request)
+            return try await YapTranslationSessionHost.shared.queue.translate(request, while: isWanted)
         }
         #endif
         throw YapTranslationFailure.failed
@@ -66,7 +69,7 @@ struct YapAppleOfflineTranslator: YapOfflineTranslating {
 #if canImport(Translation)
 
 /// iOS 18 only hands out a session to a view, so there is one with nothing in it
-/// (`YapTranslationHostView`), and what is to be translated waits here for it.
+/// (`YapTranslationHostView`), and what is to be translated waits for it in the queue.
 @available(iOS 18.0, *)
 @MainActor
 final class YapTranslationSessionHost: ObservableObject {
@@ -74,33 +77,18 @@ final class YapTranslationSessionHost: ObservableObject {
 
     @Published fileprivate private(set) var configuration: TranslationSession.Configuration?
 
-    private struct Job {
-        let id = UUID()
-        let request: YapTranslationRequest
-        let continuation: CheckedContinuation<String, any Error>
+    /// In a scene that is not in front the view may never be given its session, and a session may
+    /// never answer: both end when the time is up.
+    let queue = YapTranslationJobQueue(limit: 8) {
+        await YapAppleOfflineTranslator.status(from: $0.source, to: $0.target)
     }
 
-    /// In a scene that is not in front the view may never be given its session.
-    private static let limit: TimeInterval = 8
-    private var jobs: [Job] = []
-    private var isRunning = false
-
-    func translate(_ request: YapTranslationRequest) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            let job = Job(request: request, continuation: continuation)
-            jobs.append(job)
-            startNext()
-            Task {
-                try? await Task.sleep(for: .seconds(Self.limit))
-                guard let index = jobs.firstIndex(where: { $0.id == job.id }) else { return }
-                jobs.remove(at: index).continuation.resume(throwing: YapTranslationFailure.failed)
-            }
-        }
+    private init() {
+        queue.onSessionNeeded = { [weak self] in self?.ask(for: $0) }
     }
 
-    private func startNext() {
-        guard !isRunning, let next = jobs.first?.request else { return }
-        let source = next.source.localeLanguage, target = next.target.localeLanguage
+    private func ask(for pair: YapTranslationJobQueue.Pair) {
+        let source = pair.source.localeLanguage, target = pair.target.localeLanguage
         if configuration?.source == source, configuration?.target == target {
             // The same pair again: only a changed configuration brings another session.
             configuration?.invalidate()
@@ -110,21 +98,10 @@ final class YapTranslationSessionHost: ObservableObject {
     }
 
     fileprivate func run(_ session: TranslationSession) async {
-        guard !isRunning else { return }
-        isRunning = true
-        while let index = jobs.firstIndex(where: {
-            $0.request.source.localeLanguage == session.sourceLanguage
-                && $0.request.target.localeLanguage == session.targetLanguage
-        }) {
-            let job = jobs.remove(at: index)
-            do {
-                job.continuation.resume(returning: try await session.translate(job.request.text).targetText)
-            } catch {
-                job.continuation.resume(throwing: error)
-            }
-        }
-        isRunning = false
-        startNext()
+        await queue.run(
+            from: session.sourceLanguage.flatMap { YapTranslationLanguage($0) },
+            to: session.targetLanguage.flatMap { YapTranslationLanguage($0) }
+        ) { try await session.translate($0).targetText }
     }
 }
 
@@ -136,6 +113,7 @@ private struct YapTranslationSessionView: View {
         Color.clear
             .frame(width: 0, height: 0)
             .translationTask(host.configuration) { session in await host.run(session) }
+            .onDisappear { host.queue.hostDisappeared() }
             .accessibilityHidden(true)
     }
 }

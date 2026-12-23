@@ -680,6 +680,9 @@ enum AmbientVault {
             throw error
         }
 
+        // Sealed now, whoever sealed it. An edit to one that is open keeps its key, and it stays open.
+        if isNewlySealed { BilingualSubtitles.engine.setSession(sessionId, locked: true) }
+
         var allRemoved = true
         for name in plaintext {
             do { try folder.remove(name) } catch { allRemoved = false }
@@ -837,6 +840,7 @@ enum AmbientVault {
             throw error
         }
         for file in opened { try? folder.remove(encryptedName(for: file.name)) }
+        BilingualSubtitles.engine.setSession(envelope.sessionId, locked: false)
 
         if let plain = opened.first(where: { $0.name == "transcript.json" })?.plain,
            let restoredDoc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: plain)

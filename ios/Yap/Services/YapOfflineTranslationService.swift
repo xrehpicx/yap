@@ -12,11 +12,12 @@ final class YapOfflineTranslationService: ObservableObject {
     @Published var dictation: YapDictationTranslationSettings {
         didSet { if dictation != oldValue { dictation.save(to: defaults) } }
     }
-    @Published var subtitles: YapSubtitleSettings {
-        didSet {
-            guard subtitles != oldValue else { return }
-            subtitles.save(to: defaults)
-            forgetSubtitles()
+    var subtitles: YapSubtitleSettings {
+        get { board.settings }
+        set {
+            guard newValue != board.settings else { return }
+            newValue.save(to: defaults)
+            board.settings = newValue
         }
     }
     /// What the last dictation was in, for the chip. `nil` until one has been translated.
@@ -27,18 +28,17 @@ final class YapOfflineTranslationService: ObservableObject {
     @Published private(set) var revision = 0
 
     let engine: YapOfflineTranslationEngine
+    private let board: YapSubtitleBoard
     private let defaults: UserDefaults
-    /// Turns whose language has no pack here.
-    private var missing: [UUID: YapTranslationLanguage] = [:]
-    private var isTranslatingTurn = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
 
     init(store: YapSharedStore = .shared) {
         defaults = store.translationDefaults
         dictation = .load(from: defaults)
-        subtitles = .load(from: defaults)
         engine = YapOfflineTranslationEngine(
             translator: YapAppleOfflineTranslator(), privacyLockEnabled: store.loadSettings().privacyLockEnabled)
+        board = YapSubtitleBoard(engine: engine, settings: .load(from: defaults))
+        board.status = { [weak self] in await self?.check(from: $0, to: $1) ?? .unavailable }
+        board.onChange = { [weak self] in self?.revision += 1 }
     }
 
     // MARK: - Privacy
@@ -46,28 +46,17 @@ final class YapOfflineTranslationService: ObservableObject {
     /// Turning the lock on wipes every translation and subtitle before this returns, and drops
     /// those on their way.
     func setPrivacyLocked(_ isLocked: Bool) {
-        engine.setPrivacyLock(isLocked)
-        if isLocked {
-            missing = [:]
-            lastHeard = nil
-        }
-        revision += 1
+        board.setPrivacyLocked(isLocked)
+        if isLocked { lastHeard = nil }
     }
 
     /// Turns that were deleted. Their subtitles go now, and one being made is thrown away.
-    func forget(turns ids: some Sequence<UUID>) {
-        for id in ids {
-            engine.removeSubtitle(turnID: id)
-            missing[id] = nil
-        }
-        revision += 1
-    }
+    func forget(turns ids: some Sequence<UUID>) { board.forget(turns: ids) }
 
-    /// The timeline was cleared.
-    func forgetSubtitles() {
-        engine.clear()
-        missing = [:]
-        revision += 1
+    /// The timeline was cleared: `ids` are the turns that were on it.
+    func forgetEverything(turns ids: some Sequence<UUID>) {
+        board.forget(turns: ids)
+        board.clear()
     }
 
     // MARK: - Packs
@@ -97,8 +86,7 @@ final class YapOfflineTranslationService: ObservableObject {
             // One that does not answer will not answer for the others either.
             guard await check(from: source, to: target) != .unavailable else { return }
         }
-        missing = [:]
-        revision += 1
+        board.forgetMissingPacks()
     }
 
     // MARK: - Dictation
@@ -143,47 +131,11 @@ final class YapOfflineTranslationService: ObservableObject {
     // MARK: - Subtitles
 
     /// The line under a turn, if there is one now.
-    func line(for turn: YapTranscriptTurn) -> YapSubtitleLine? {
-        guard subtitles.isEnabled else { return nil }
-        if let made = engine.subtitle(for: turn), made.targetLanguage == subtitles.target { return .subtitle(made) }
-        return missing[turn.id].map { .missingPack($0) }
-    }
+    func line(for turn: YapTranscriptTurn) -> YapSubtitleLine? { board.line(for: turn) }
 
-    /// Makes the line for a turn that is on screen. One at a time, so a long transcript that is
-    /// scrolled through does not ask for a hundred at once.
-    func makeLine(for turn: YapTranscriptTurn) async {
-        guard subtitles.isEnabled, engine.subtitle(for: turn) == nil,
-              let source = YapTurnLanguageDetector.language(of: turn.text), source != subtitles.target else { return }
-        await takeTurn()
-        defer { giveTurn() }
-        let settings = subtitles, engine = engine
-        guard settings.isEnabled, !Task.isCancelled else { return }
-        let line: YapSubtitleLine?
-        switch await check(from: source, to: settings.target) {
-        case .installed:
-            // With a limit, or one that never comes back would hold up all the others.
-            line = await YapTranslationDeadline.value(within: 10) {
-                await engine.subtitleLine(for: turn, settings: settings, detect: { _ in source })
-            } ?? nil
-        case .downloadable: line = engine.isLocked ? nil : .missingPack(source.pack(for: settings.target))
-        // Not a language Apple has a pack for: there is nothing to tell anybody to install.
-        case .unsupported, .unavailable: line = nil
-        }
-        // Switched off, or to another language, while it was being made.
-        guard settings == subtitles, let line else { return }
-        if case .missingPack(let language) = line { missing[turn.id] = language } else { missing[turn.id] = nil }
-        revision += 1
-    }
+    /// Makes the line for a turn that is on screen.
+    func makeLine(for turn: YapTranscriptTurn) async { await board.makeLine(for: turn) }
 
-    private func takeTurn() async {
-        if isTranslatingTurn {
-            await withCheckedContinuation { waiting.append($0) }
-        } else {
-            isTranslatingTurn = true
-        }
-    }
-
-    private func giveTurn() {
-        if waiting.isEmpty { isTranslatingTurn = false } else { waiting.removeFirst().resume() }
-    }
+    /// Goes up when turns on screen that got no line are to ask again.
+    var round: Int { board.round }
 }

@@ -45,6 +45,14 @@ struct DictationTranslationPlan: Equatable, Sendable {
         return plan
     }
 
+    /// The plan once the words are there. A model that was to translate and could not has heard
+    /// them as they were said, and they are translated afterwards like any others.
+    func after(isTranslated: Bool) -> DictationTranslationPlan {
+        var plan = self
+        plan.translatesInModel = isTranslated
+        return plan
+    }
+
     /// "ES → EN · Offline".
     static func badge(from source: TranslationLanguage?, to target: TranslationLanguage) -> String {
         "\(source?.badge ?? "Auto") → \(target.badge) · Offline"
@@ -61,9 +69,12 @@ struct DictationTranslation: Equatable, Sendable {
         case failed
     }
 
+    /// Without the voice command, in either language.
     let text: String
     let target: TranslationLanguage
     let outcome: Outcome
+    /// What the user said at the end for Yap to do. Only ever from their own words.
+    var voiceCommand: VoiceCommandRule?
 
     var isTranslated: Bool {
         if case .translated = outcome { return true }
@@ -120,32 +131,42 @@ enum DictationTranslator {
     /// Has macOS load what the take will need while the user is still talking.
     static func warmUp(_ plan: DictationTranslationPlan, translator: any OfflineTranslating = AppleOfflineTranslator()) {
         guard let pair = warmth.pair(for: plan, now: Date()) else { return }
-        Task.detached(priority: .userInitiated) { _ = try? await translator.translateIfInstalled("1, 2, 3.", from: pair[0], to: pair[1]) }
+        Task.detached(priority: .userInitiated) {
+            _ = try? await translator.translateIfInstalled("1, 2, 3.", from: pair[0], to: pair[1], while: isMacOpen)
+        }
     }
 
+    /// A Mac that is locked translates nothing.
+    static let isMacOpen: @Sendable () -> Bool = { !BilingualSubtitles.engine.isMacLocked }
+
     /// The take in the language it is to be pasted in. A voice command at its end ("send
-    /// message") is Yap's to follow, so it goes through as it was said.
+    /// message") is looked for in what was said, and never in the translation: a sentence
+    /// whose translation ends in those words is no order to press Return. A model that translates by itself leaves nothing to look
+    /// in, and then there is none.
     static func finish(
         _ text: String, plan: DictationTranslationPlan, voiceCommands: [VoiceCommandRule],
         translator: any OfflineTranslating = AppleOfflineTranslator(), limit: TimeInterval = limit,
+        while isWanted: @escaping @Sendable () -> Bool = isMacOpen,
         detect: (String) -> TranslationLanguage? = SpokenLanguageDetector.language(of:)
     ) async -> DictationTranslation {
-        func result(_ text: String, _ outcome: DictationTranslation.Outcome) -> DictationTranslation {
-            DictationTranslation(text: text, target: plan.target, outcome: outcome)
-        }
         if plan.translatesInModel {
             let source = plan.source ?? .english
-            return result(text, text.isEmpty ? .notNeeded : .translated(from: source, inModel: true))
+            return DictationTranslation(
+                text: text, target: plan.target,
+                outcome: text.isEmpty ? .notNeeded : .translated(from: source, inModel: true))
         }
         let command = VoiceCommandMatcher.match(in: text, rules: voiceCommands)
         let body = command?.remainingText ?? text
+        func result(_ text: String, _ outcome: DictationTranslation.Outcome) -> DictationTranslation {
+            DictationTranslation(text: text, target: plan.target, outcome: outcome, voiceCommand: command?.rule)
+        }
         guard !body.isEmpty, let source = plan.source ?? detect(body), source != plan.target else {
-            return result(text, .notNeeded)
+            return result(body, .notNeeded)
         }
         let target = plan.target
         let answer = await TranslationDeadline.value(within: limit) { () -> Result<String, TranslationFailure> in
             do {
-                return .success(try await translator.translateIfInstalled(body, from: source, to: target))
+                return .success(try await translator.translateIfInstalled(body, from: source, to: target, while: isWanted))
             } catch {
                 return .failure(error as? TranslationFailure ?? .failed)
             }
@@ -153,13 +174,52 @@ enum DictationTranslator {
         switch answer {
         case .success(let translated)?:
             warmth.heard(source)
-            let whole = command.map { "\(translated) \($0.rule.phrase)" } ?? translated
-            return result(whole, .translated(from: source, inModel: false))
+            return result(translated, .translated(from: source, inModel: false))
         case .failure(.packMissing(let language))?:
-            return result(text, .packMissing(language))
+            return result(body, .packMissing(language))
         case .failure(.failed)?, nil:
-            return result(text, .failed)
+            return result(body, .failed)
         }
+    }
+}
+
+/// A take that a speech model translates while it listens, one window after the other. All of it
+/// comes out translated, or all of it as it was said: never a translation with a hole in it.
+enum DirectSpeechTranslation {
+    struct Output: Equatable, Sendable {
+        let text: String
+        let isTranslated: Bool
+    }
+
+    /// `transcribe` gets a window, or all of the take, in the language that was spoken.
+    static func run(
+        _ windows: [Range<Int>], translate: (Range<Int>) async throws -> String,
+        transcribe: (Range<Int>) async throws -> String
+    ) async throws -> Output {
+        guard let first = windows.first, let last = windows.last else { return Output(text: "", isTranslated: false) }
+        let clean = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func asSaid(_ why: String) async throws -> Output {
+            try Task.checkCancellation()
+            Log.info("translate: the speech model \(why), writing down what was said")
+            return Output(text: clean(try await transcribe(first.lowerBound..<last.upperBound)), isTranslated: false)
+        }
+        var parts: [String] = []
+        for window in windows {
+            try Task.checkCancellation()
+            let part: String
+            do { part = clean(try await translate(window)) } catch {
+                return try await asSaid("could not translate part of it")
+            }
+            guard part.isEmpty else {
+                parts.append(part)
+                continue
+            }
+            // Either nobody spoke there, or their words were lost. Heard as they are, they say which.
+            guard let heard = try? await transcribe(window), clean(heard).isEmpty else {
+                return try await asSaid("left out part of it")
+            }
+        }
+        return Output(text: parts.joined(separator: " "), isTranslated: !parts.isEmpty)
     }
 }
 

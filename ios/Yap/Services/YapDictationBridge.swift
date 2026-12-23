@@ -3622,7 +3622,7 @@ final class YapAppModel: ObservableObject {
         store.clearTurns()
         store.clearBookmarks()
         forgetTimelineGaps()
-        YapOfflineTranslationService.shared.forgetSubtitles()
+        YapOfflineTranslationService.shared.forgetEverything(turns: turns.map(\.id))
         // What was said goes, and so does the sound of it, from any player that has it open
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()

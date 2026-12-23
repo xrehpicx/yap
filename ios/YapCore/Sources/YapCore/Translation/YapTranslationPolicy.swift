@@ -289,24 +289,6 @@ public enum YapSubtitleLine: Equatable, Sendable, YapPrivateContent {
     }
 }
 
-public extension YapOfflineTranslationEngine {
-    /// Makes the line for a turn. `nil` when it needs none, and when there is nothing to say
-    /// about why there is none: the turn itself is always there to be read.
-    func subtitleLine(
-        for turn: YapTranscriptTurn, settings: YapSubtitleSettings,
-        detect: (String) -> YapTranslationLanguage? = YapTurnLanguageDetector.language(of:)
-    ) async -> YapSubtitleLine? {
-        guard settings.isEnabled else { return nil }
-        if let made = subtitle(for: turn), made.targetLanguage == settings.target { return .subtitle(made) }
-        guard let source = detect(turn.text), source != settings.target else { return nil }
-        switch await attachSubtitle(to: turn, from: source, to: settings.target) {
-        case .success(let subtitle): return .subtitle(subtitle)
-        case .failure(.packsMissing(let languages)): return languages.first.map { .missingPack($0) }
-        case .failure: return nil
-        }
-    }
-}
-
 // MARK: - Storage
 
 public extension YapSharedStore {

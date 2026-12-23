@@ -757,6 +757,8 @@ actor Transcriber {
         /// Raw CTC margin (vocabulary score − original score, before any context-biasing boost) for learned
         /// Class B candidates, keyed by `LearnedRules.acousticKey(heard:intended:)`.
         var acoustic: [String: Float] = [:]
+        /// The model translated what it heard: `text` is not what was said.
+        var isTranslated = false
         /// Terms `CanaryKeywordBooster` injected into a Canary transcript.
         var boostedTerms: [String] = []
     }
@@ -896,23 +898,25 @@ actor Transcriber {
                 let pair = try options.canaryLanguages()
                 let manager = try CanaryManager(models: canaryModels, source: pair.source, target: pair.target)
                 if options.isTranslating {
-                    var parts: [String] = []
-                    for window in TranslationAudioWindows.split(samples) {
-                        try Task.checkCancellation()
-                        parts.append(try await manager.transcribe(audio: Array(samples[window]))
-                            .trimmingCharacters(in: .whitespacesAndNewlines))
-                    }
-                    raw = parts.filter { !$0.isEmpty }.joined(separator: " ")
+                    let listener = try CanaryManager(models: canaryModels, source: pair.source, target: pair.source)
+                    let audio = samples
+                    let output = try await DirectSpeechTranslation.run(
+                        TranslationAudioWindows.split(audio),
+                        translate: { try await manager.transcribe(audio: Array(audio[$0])) },
+                        transcribe: { try await listener.transcribe(audio: Array(audio[$0])) })
+                    raw = output.text
+                    transcript.isTranslated = output.isTranslated
                 } else {
                     raw = try await manager.transcribe(audio: samples)
                 }
             } else {
                 raw = try await canary.transcribe(audio: samples)
+                transcript.isTranslated = self.options.isTranslating
             }
             lastInferenceAt = Date()
             transcript.text = raw
             // Boosting source-language terms into a translation would corrupt it, so only when transcribing.
-            if let plan, let canaryBooster, !options.isTranslating {
+            if let plan, let canaryBooster, !transcript.isTranslated {
                 let context = Self.canaryBoostContext(plan.context, excluding: plan.classBOnly)
                 if !context.terms.isEmpty {
                     transcript.checkedVocabulary = true

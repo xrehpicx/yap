@@ -1649,7 +1649,10 @@ enum MeetingStore {
             do {
                 try FileManager.default.trashItem(at: dir, resultingItemURL: nil)
             } catch {
-                try FileManager.default.removeItem(at: dir)
+                do { try FileManager.default.removeItem(at: dir) } catch {
+                    BilingualSubtitles.engine.restore(sessionID: id)
+                    throw error
+                }
             }
         }
         if root.standardizedFileURL == rootDirectory.standardizedFileURL {

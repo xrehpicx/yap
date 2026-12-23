@@ -539,6 +539,10 @@ final class AppStore: ObservableObject {
     /// seal is being written. `ambientMomentsDidSeal` follows, whether sealing worked or not.
     func ambientMomentsWillSeal(_ ids: Set<String>?) {
         if let ids { sealingAmbientSessions.formUnion(ids) } else { sealingEveryAmbientSession += 1 }
+        // Their subtitles are what was said in them, and go before the seal is written as well.
+        for id in ids ?? Set(meetingSessions.lazy.filter { $0.isAmbient && !$0.isEncrypted }.map(\.id)) {
+            BilingualSubtitles.engine.setSession(id, locked: true)
+        }
         homeCoverTask?.cancel()
         withholdHomeCoverNow()
         homeCoverRevision &+= 1
@@ -548,6 +552,11 @@ final class AppStore: ObservableObject {
     /// The sealing `ambientMomentsWillSeal` announced is over: covers are read from disk as it is.
     func ambientMomentsDidSeal(_ ids: Set<String>?) {
         if let ids { sealingAmbientSessions.subtract(ids) } else { sealingEveryAmbientSession = max(0, sealingEveryAmbientSession - 1) }
+        // Those that could not be sealed are as readable as before.
+        for id in ids ?? Set(meetingSessions.lazy.filter(\.isAmbient).map(\.id))
+        where !AmbientVault.isSessionEncrypted(in: MeetingStore.sessionDirectory(id: id)) {
+            BilingualSubtitles.engine.setSession(id, locked: false)
+        }
         recheckHomeCoverAgainstVault()
     }
 

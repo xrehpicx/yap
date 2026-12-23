@@ -40,22 +40,43 @@ final class BilingualSubtitleEngine: @unchecked Sendable {
     private struct State {
         var target: TranslationLanguage?
         var locks: Set<Lock> = []
-        /// Goes up whenever answers still on their way are no longer wanted, and whenever turns
-        /// on screen are to be asked about again.
-        var generation = 0
+        /// Moments locked by themselves, while the rest of Ambient is not.
+        var lockedSessions: Set<String> = []
+        /// Sessions that are gone for good. Their rows may be on screen for a moment longer.
+        var deletedSessions: Set<String> = []
+        /// How many times Ambient is being told to forget right now. Until it has, nobody can say
+        /// which turns will be left.
+        var forgetting = 0
+        /// Goes up whenever answers still on their way are no longer wanted.
+        var wipes = 0
         /// The same, for one session.
-        var deletions: [String: Int] = [:]
+        var sessionWipes: [String: Int] = [:]
+        /// Goes up whenever turns on screen are to be asked about again.
+        var generation = 0
         var lines: [Key: (text: String, line: Line)] = [:]
         var order: [Key] = []
 
         mutating func wipe() {
-            generation += 1
+            wipes += 1
             lines = [:]
             order = []
         }
 
+        mutating func wipe(sessionID: String) {
+            sessionWipes[sessionID, default: 0] += 1
+            order.removeAll { $0.sessionID == sessionID }
+            lines = lines.filter { $0.key.sessionID != sessionID }
+        }
+
         func shows(_ turn: Turn) -> Bool {
-            target != nil && !locks.contains { !$0.hidesOnlyAmbient || turn.isAmbient }
+            guard target != nil, !deletedSessions.contains(turn.sessionID), !lockedSessions.contains(turn.sessionID),
+                  !(turn.isAmbient && forgetting > 0) else { return false }
+            return !locks.contains { !$0.hidesOnlyAmbient || turn.isAmbient }
+        }
+
+        /// Whether a line begun at `wipes` and `sessionWipes` is still to be made.
+        func isWanted(_ turn: Turn, wipes: Int, sessionWipes: Int) -> Bool {
+            self.wipes == wipes && self.sessionWipes[turn.sessionID, default: 0] == sessionWipes && shows(turn)
         }
     }
 
@@ -87,6 +108,7 @@ final class BilingualSubtitleEngine: @unchecked Sendable {
         change {
             $0.target = target
             $0.wipe()
+            $0.generation += 1
         }
     }
 
@@ -100,19 +122,66 @@ final class BilingualSubtitleEngine: @unchecked Sendable {
                 $0.wipe()
             } else {
                 $0.locks.remove(lock)
+            }
+            // What this lock does not hide is made again. What it does hide is refused.
+            $0.generation += 1
+        }
+    }
+
+    /// The Mac itself is locked, or another user is in front.
+    var isMacLocked: Bool { mutex.withLock { state.locks.contains { !$0.hidesOnlyAmbient } } }
+
+    /// One moment was locked, or opened with Touch ID. Locking it wipes its lines and drops those
+    /// on their way before this returns, and it gets none until it is opened.
+    func setSession(_ sessionID: String, locked: Bool) {
+        guard mutex.withLock({ state.lockedSessions.contains(sessionID) != locked }) else { return }
+        change {
+            if locked {
+                $0.lockedSessions.insert(sessionID)
+                $0.wipe(sessionID: sessionID)
+            } else {
+                $0.lockedSessions.remove(sessionID)
                 $0.generation += 1
             }
         }
     }
 
-    func wipe() { change { $0.wipe() } }
-
-    /// A meeting or a moment was deleted: its lines go, and one being made is thrown away.
+    /// A meeting or a moment is being deleted: its lines go, one being made is thrown away, and
+    /// none is made again for rows of it that are still on screen.
     func forget(sessionID: String) {
         change {
-            $0.deletions[sessionID, default: 0] += 1
-            $0.order.removeAll { $0.sessionID == sessionID }
-            $0.lines = $0.lines.filter { $0.key.sessionID != sessionID }
+            $0.deletedSessions.insert(sessionID)
+            $0.wipe(sessionID: sessionID)
+        }
+    }
+
+    /// It could not be deleted after all.
+    func restore(sessionID: String) {
+        change {
+            $0.deletedSessions.remove(sessionID)
+            $0.generation += 1
+        }
+    }
+
+    /// Ambient is about to forget a stretch of time. Every line goes, and until `endForgetting`
+    /// Ambient's turns get none: the rows on screen are not told to ask again before what they
+    /// show has been deleted.
+    func beginForgetting() {
+        change {
+            $0.forgetting += 1
+            $0.wipe()
+        }
+    }
+
+    /// It has. `sessionIDs` are the ones that are gone.
+    func endForgetting(_ sessionIDs: some Sequence<String>) {
+        change {
+            for id in sessionIDs {
+                $0.deletedSessions.insert(id)
+                $0.wipe(sessionID: id)
+            }
+            $0.forgetting = max(0, $0.forgetting - 1)
+            $0.generation += 1
         }
     }
 
@@ -130,6 +199,9 @@ final class BilingualSubtitleEngine: @unchecked Sendable {
 
     var generation: Int { mutex.withLock { state.generation } }
 
+    /// Whether a turn may have a line now. Not while it is locked, or once it is gone.
+    func canShow(_ turn: Turn) -> Bool { mutex.withLock { state.shows(turn) } }
+
     var count: Int { mutex.withLock { state.lines.count } }
 
     /// The line under a turn. Nil when there is none, and when the turn has been corrected
@@ -146,14 +218,17 @@ final class BilingualSubtitleEngine: @unchecked Sendable {
     func makeLine(for turn: Turn) async {
         guard line(for: turn) == nil, let start = mutex.withLock({ () -> (TranslationLanguage, Int, Int)? in
             guard state.shows(turn), let target = state.target else { return nil }
-            return (target, state.generation, state.deletions[turn.sessionID, default: 0])
+            return (target, state.wipes, state.sessionWipes[turn.sessionID, default: 0])
         }) else { return }
-        let (target, generation, deletions) = start
+        let (target, wipes, sessionWipes) = start
         guard let source = detect(turn.text), source != target else { return }
         let line: Line
         do {
             let text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let translated = try await translator.translateIfInstalled(text, from: source, to: target)
+            let translated = try await translator.translateIfInstalled(text, from: source, to: target) { [weak self] in
+                guard let self else { return false }
+                return self.mutex.withLock { self.state.isWanted(turn, wipes: wipes, sessionWipes: sessionWipes) }
+            }
             line = .subtitle(BilingualSubtitle(original: turn.text, translated: translated, source: source, target: target))
         } catch TranslationFailure.packMissing(let language) {
             line = .packMissing(language)
@@ -162,8 +237,7 @@ final class BilingualSubtitleEngine: @unchecked Sendable {
         }
         let key = Key(sessionID: turn.sessionID, id: turn.id)
         let isWanted = mutex.withLock { () -> Bool in
-            guard state.generation == generation, state.deletions[turn.sessionID, default: 0] == deletions,
-                  state.shows(turn) else { return false }
+            guard state.isWanted(turn, wipes: wipes, sessionWipes: sessionWipes) else { return false }
             state.lines[key] = (turn.text, line)
             state.order.removeAll { $0 == key }
             state.order.append(key)
@@ -207,6 +281,7 @@ final class BilingualSubtitles: ObservableObject {
     /// One at a time, so a long transcript that is scrolled through does not ask for a hundred
     /// at once. A row that has left the screen by its turn is skipped.
     func makeLine(for turn: BilingualSubtitleEngine.Turn) async {
+        guard engine.canShow(turn) else { return }
         if isMaking { await withCheckedContinuation { waiting.append($0) } } else { isMaking = true }
         defer { if waiting.isEmpty { isMaking = false } else { waiting.removeFirst().resume() } }
         guard !Task.isCancelled else { return }

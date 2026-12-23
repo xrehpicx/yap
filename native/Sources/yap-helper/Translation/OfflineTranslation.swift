@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import os
 
 // Translating on this Mac: a dictation on its way to where it is pasted, and subtitles under
 // what Ambient and meetings heard in another language. Nothing here goes online: a pair that is
@@ -73,22 +74,28 @@ enum TranslationFailure: Error, Equatable, Sendable {
 /// Apple's framework, or a stand-in in a test.
 protocol OfflineTranslating: Sendable {
     func status(from source: TranslationLanguage, to target: TranslationLanguage) async -> TranslationPackStatus
-    /// Only called for a pair that is installed. Never goes online.
-    func translate(_ text: String, from source: TranslationLanguage, to target: TranslationLanguage) async throws -> String
+    /// Only called for a pair that is installed. Never goes online. `isWanted` is asked again right
+    /// before the words are handed to the system: something may have locked by then.
+    func translate(
+        _ text: String, from source: TranslationLanguage, to target: TranslationLanguage,
+        while isWanted: @escaping @Sendable () -> Bool
+    ) async throws -> String
 }
 
 extension OfflineTranslating {
     /// The one way to a translation: asks whether the pair is installed right before each piece,
     /// and goes no further when it is not. All of the text, or none of it.
     func translateIfInstalled(
-        _ text: String, from source: TranslationLanguage, to target: TranslationLanguage
+        _ text: String, from source: TranslationLanguage, to target: TranslationLanguage,
+        while isWanted: @escaping @Sendable () -> Bool = { true }
     ) async throws -> String {
         var translated = ""
         for piece in TranslationPieces.split(text) {
-            try Task.checkCancellation()
             if !piece.body.isEmpty {
+                try TranslationLeave.check(isWanted)
                 if let problem = await status(from: source, to: target).problem(from: source, to: target) { throw problem }
-                let answer = try await translate(piece.body, from: source, to: target)
+                try TranslationLeave.check(isWanted)
+                let answer = try await translate(piece.body, from: source, to: target, while: isWanted)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !answer.isEmpty else { throw TranslationFailure.failed }
                 translated += answer
@@ -96,6 +103,82 @@ extension OfflineTranslating {
             translated += piece.separator
         }
         return translated
+    }
+}
+
+enum TranslationLeave {
+    /// Asked after every wait on the way to a translation. Throws when it is not to go on.
+    static func check(_ isWanted: () -> Bool) throws {
+        try Task.checkCancellation()
+        guard isWanted() else { throw CancellationError() }
+    }
+}
+
+/// One translation that waits for the system to hand over a session, which macOS 15 does some
+/// time after it was asked, or never. Answered exactly once: by the session, by its time running
+/// out, or by its caller giving up. A session that comes after that is given nothing.
+@MainActor
+final class HostedTranslationJob {
+    private let source: TranslationLanguage
+    private let target: TranslationLanguage
+    private let isWanted: @Sendable () -> Bool
+    private let status: @Sendable () async -> TranslationPackStatus
+    private var continuation: CheckedContinuation<String, any Error>?
+    private var isAnswered = false
+    /// Set the moment the caller gives up, before the main actor gets to answer it.
+    private let hasGivenUp = OSAllocatedUnfairLock(initialState: false)
+
+    init(
+        from source: TranslationLanguage, to target: TranslationLanguage, while isWanted: @escaping @Sendable () -> Bool,
+        status: @escaping @Sendable () async -> TranslationPackStatus
+    ) {
+        self.source = source
+        self.target = target
+        self.isWanted = isWanted
+        self.status = status
+    }
+
+    /// Asks for a session with `start`, and waits.
+    func answer(within limit: TimeInterval, start: () -> Void) async throws -> String {
+        try Task.checkCancellation()
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(limit))
+            if !Task.isCancelled { finish(.failure(TranslationFailure.failed)) }
+        }
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                continuation = $0
+                start()
+            }
+        } onCancel: {
+            hasGivenUp.withLock { $0 = true }
+            Task { @MainActor in self.finish(.failure(CancellationError())) }
+        }
+    }
+
+    /// The session came. All that was asked before is asked again, as that was a while ago.
+    func run(_ translate: @MainActor () async throws -> String) async {
+        do {
+            try check()
+            if let problem = await status().problem(from: source, to: target) { throw problem }
+            try check()
+            finish(.success(try await translate()))
+        } catch {
+            finish(.failure(error))
+        }
+    }
+
+    private func check() throws {
+        guard !isAnswered, !hasGivenUp.withLock({ $0 }) else { throw CancellationError() }
+        try TranslationLeave.check(isWanted)
+    }
+
+    private func finish(_ answer: Result<String, any Error>) {
+        guard !isAnswered else { return }
+        isAnswered = true
+        continuation?.resume(with: answer)
+        continuation = nil
     }
 }
 

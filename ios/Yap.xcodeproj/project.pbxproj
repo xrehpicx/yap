@@ -149,6 +149,7 @@
 		86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 70FE0AA812CF05A2FA756D96 /* YapCore */; };
 		236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8F23D00137E3F364E4BEBC4C /* FluidAudio */; };
 		C7A0A4000000000000000001 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000001 /* YapVision */; };
+		22F0A2000000000000000010 /* Translation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 22F0A1000000000000000010 /* Translation.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
 		11B0A2000000000000000010 /* ARKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000010 /* ARKit.framework */; };
 		DB10A4000000000000000001 /* YapTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = DB10A3000000000000000001 /* YapTelemetry */; };
 		DB10A4000000000000000002 /* YapTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = DB10A3000000000000000002 /* YapTelemetry */; };
@@ -388,6 +389,7 @@
 		B5B0A1000000000000000002 /* YapVibesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibesModel.swift"; path = "Yap/Services/YapVibesModel.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000001 /* YapVisualCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureService.swift"; path = "Yap/Services/YapVisualCaptureService.swift"; sourceTree = "<group>"; };
 		11B0A1000000000000000003 /* YapLipReadingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLipReadingSheet.swift"; path = "Yap/Views/YapLipReadingSheet.swift"; sourceTree = "<group>"; };
+		22F0A1000000000000000010 /* Translation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Translation.framework; path = System/Library/Frameworks/Translation.framework; sourceTree = SDKROOT; };
 		11B0A1000000000000000010 /* ARKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ARKit.framework; path = System/Library/Frameworks/ARKit.framework; sourceTree = SDKROOT; };
 		22F0A1000000000000000001 /* YapAppleOfflineTranslator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapAppleOfflineTranslator.swift"; path = "Yap/Services/YapAppleOfflineTranslator.swift"; sourceTree = "<group>"; };
 		22F0A1000000000000000002 /* YapOfflineTranslationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapOfflineTranslationService.swift"; path = "Yap/Services/YapOfflineTranslationService.swift"; sourceTree = "<group>"; };
@@ -527,6 +529,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				11B0A2000000000000000010 /* ARKit.framework in Frameworks */,
+				22F0A2000000000000000010 /* Translation.framework in Frameworks */,
 				86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */,
 				236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */,
 				C7A0A4000000000000000001 /* YapVision in Frameworks */,
@@ -858,6 +861,7 @@
 			isa = PBXGroup;
 			children = (
 				11B0A1000000000000000010 /* ARKit.framework */,
+				22F0A1000000000000000010 /* Translation.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";

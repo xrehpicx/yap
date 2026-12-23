@@ -20,6 +20,7 @@ private struct YapSubtitleModifier: ViewModifier {
         let turn: UUID
         let text: String
         let settings: YapSubtitleSettings
+        let round: Int
     }
 
     func body(content: Content) -> some View {
@@ -47,7 +48,7 @@ private struct YapSubtitleModifier: ViewModifier {
                     EmptyView()
                 }
             }
-            .task(id: Wanted(turn: turn.id, text: turn.text, settings: translation.subtitles)) {
+            .task(id: Wanted(turn: turn.id, text: turn.text, settings: translation.subtitles, round: translation.round)) {
                 await translation.makeLine(for: turn)
             }
         } else {

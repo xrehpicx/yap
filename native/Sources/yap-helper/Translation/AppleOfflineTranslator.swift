@@ -34,10 +34,15 @@ struct AppleOfflineTranslator: OfflineTranslating {
         #endif
     }
 
-    func translate(_ text: String, from source: TranslationLanguage, to target: TranslationLanguage) async throws -> String {
+    func translate(
+        _ text: String, from source: TranslationLanguage, to target: TranslationLanguage,
+        while isWanted: @escaping @Sendable () -> Bool
+    ) async throws -> String {
         // `translateIfInstalled` has asked already. Asked here as well, so that no other caller
         // can reach a session, which is what could lead to a download, for a pair that is not here.
         if let problem = await status(from: source, to: target).problem(from: source, to: target) { throw problem }
+        // The system took a moment to say so, and something may have locked in it.
+        try TranslationLeave.check(isWanted)
         #if canImport(Translation)
         if #available(macOS 26.0, *) {
             // This kind of session cannot ask for a download, and needs no view.
@@ -45,7 +50,8 @@ struct AppleOfflineTranslator: OfflineTranslating {
             return try await session.translate(text).targetText
         }
         if #available(macOS 15.0, *) {
-            return try await HostedTranslation.translate(text, from: source, to: target)
+            let job = await HostedTranslationJob(from: source, to: target, while: isWanted) { await status(from: source, to: target) }
+            return try await HostedTranslation.translate(text, from: source, to: target, job: job)
         }
         #endif
         throw TranslationFailure.failed
@@ -61,7 +67,9 @@ struct AppleOfflineTranslator: OfflineTranslating {
 enum HostedTranslation {
     private static let limit: TimeInterval = 8
 
-    static func translate(_ text: String, from source: TranslationLanguage, to target: TranslationLanguage) async throws -> String {
+    static func translate(
+        _ text: String, from source: TranslationLanguage, to target: TranslationLanguage, job: HostedTranslationJob
+    ) async throws -> String {
         let window = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
@@ -72,23 +80,13 @@ enum HostedTranslation {
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.transient, .ignoresCycle]
         defer { window.close() }
-        let answer: Result<String, any Error> = await withCheckedContinuation { continuation in
-            var waiting: CheckedContinuation<Result<String, any Error>, Never>? = continuation
-            func finish(_ result: Result<String, any Error>) {
-                waiting?.resume(returning: result)
-                waiting = nil
-            }
+        return try await job.answer(within: limit) {
             window.contentView = NSHostingView(rootView: Color.clear
                 .translationTask(source: source.locale, target: target.locale) { session in
-                    do { finish(.success(try await session.translate(text).targetText)) } catch { finish(.failure(error)) }
+                    await job.run { try await session.translate(text).targetText }
                 })
             window.orderFrontRegardless()
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(limit))
-                finish(.failure(TranslationFailure.failed))
-            }
         }
-        return try answer.get()
     }
 }
 
