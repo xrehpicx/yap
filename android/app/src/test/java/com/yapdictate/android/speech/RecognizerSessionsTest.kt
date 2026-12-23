@@ -34,10 +34,12 @@ class RecognizerSessionsTest {
         override fun onEvent(eventType: Int, params: Bundle?) { heard += "event" }
         override fun onEndOfSegmentedSession() { heard += "end of session" }
     }
-    private val everything: List<RecognitionListener.() -> Unit> = listOf(
+    private val underway: List<RecognitionListener.() -> Unit> = listOf(
         { onReadyForSpeech(null) }, { onBeginningOfSpeech() }, { onRmsChanged(3f) }, { onBufferReceived(null) }, { onEndOfSpeech() },
-        { onPartialResults(null) }, { onEvent(1, null) }, { onEndOfSegmentedSession() }, { onResults(null) }, { onError(7) },
+        { onPartialResults(null) }, { onEvent(1, null) },
     )
+    private val ends: List<RecognitionListener.() -> Unit> = listOf({ onEndOfSegmentedSession() }, { onResults(null) }, { onError(7) })
+    private val everything = underway + ends
 
     private var made = 0
     private val generations = mutableListOf<Long>()
@@ -49,12 +51,72 @@ class RecognizerSessionsTest {
     private fun listenTo(r: Recognizer, id: Long) {
         r.listener = SessionListener(id, sessions, engine).also { r.listeners += it }
     }
-    private fun dictate(route: SpeechRoute = SpeechRoute.OnDevice) = sessions.open(route) { Recognizer("${++made}") }!!.also { sessions.started() }
+    private fun dictate(route: SpeechRoute = SpeechRoute.OnDevice) = sessions.open(route) { Recognizer("${++made}") }!!.also { sessions.begin() }
 
     @Test fun whatTheRecognizerSaysDuringADictationIsHeard() {
+        for (end in ends) {
+            heard.clear()
+            val r = dictate()
+            underway.forEach { r.listener!!.it() }
+            r.listener!!.end()
+            assertEquals(underway.size + 1, heard.size)
+        }
+    }
+
+    /** The engine tries again on the same recognizer, without opening it anew: "busy", say, or a pause. */
+    @Test fun aRetryDoesntHearTheAttemptBeforeIt() {
+        for (end in ends) {
+            val r = dictate()
+            val first = r.listener!!
+            first.end()
+            heard.clear()
+            everything.forEach { first.it() }
+            assertEquals("it had ended, and the retry hasn't started", emptyList<String>(), heard)
+
+            sessions.begin()
+            assertSame(r, sessions.current)
+            val second = r.listener!!
+            assertNotSame(first, second)
+            everything.forEach { first.it() }
+            assertEquals("the retry has started", emptyList<String>(), heard)
+            assertTrue("nor does a late end stop the retry", sessions.isRunning)
+            second.onPartialResults(null)
+            second.onResults(null)
+            assertEquals(listOf("partial", "results"), heard)
+            sessions.close()
+            assertFalse(r.isDestroyed)
+        }
+    }
+
+    @Test fun everyAttemptIsAGenerationOfItsOwn() {
         val r = dictate()
+        repeat(3) {
+            r.listener!!.onError(8)
+            sessions.begin()
+        }
+        assertEquals(4, generations.distinct().size)
+        assertEquals(4, r.listeners.distinct().size)
+        r.listeners.dropLast(1).forEach { old -> everything.forEach { old.it() } }
+        assertEquals(List(3) { "error" }, heard)
+        assertTrue(sessions.isRunning)
+    }
+
+    @Test fun anErrorIsOnlyReportedOnce() {
+        val r = dictate()
+        r.listener!!.onError(7)
+        r.listener!!.onError(7)
+        r.listener!!.onResults(null)
+        assertEquals(listOf("error"), heard)
+    }
+
+    @Test fun oneThatWasOnlyOpenedIsntHeard() {
+        val r = dictate()
+        r.listener!!.onResults(null)
+        heard.clear()
+        assertSame(r, sessions.open(SpeechRoute.OnDevice) { null })
+        assertFalse(sessions.isRunning)
         everything.forEach { r.listener!!.it() }
-        assertEquals(everything.size, heard.size)
+        assertEquals(emptyList<String>(), heard)
     }
 
     /** Cancelled before the recognizer had given any sign of listening, which says nothing about what it heard. */
@@ -145,8 +207,11 @@ class RecognizerSessionsTest {
         assertTrue(Regex("""\n        recognizers\.retireAll\(\)\n""").containsMatchIn(body("cancel")))
         assertTrue("fun destroy() = cancel()" in source)
         assertTrue("recognizers.close()" in body("releaseRecognizer") && "recognizers.close()" in body("createRecognizer"))
-        assertTrue(Regex("""recognizers\.started\(\)\s+runCatching \{ r\.startListening""").containsMatchIn(body("listen")))
+        assertTrue(Regex("""recognizers\.begin\(\)\s+runCatching \{ r\.startListening""").containsMatchIn(body("listen")))
         assertEquals(1, Regex("""startListening\(""").findAll(source).count())
+        assertTrue("one start at a time", body("restartSoon").substringAfter("{\n").trimStart().startsWith("main.removeCallbacksAndMessages(RESTART_TOKEN)"))
+        // The error an idle recognizer answers "stop" with isn't heard, so stopping mustn't wait for it.
+        assertTrue(Regex("""if \(!recognizers\.isRunning\) \{[^}]*main\.post\(finishTimeout\)\s+return\s+\}\s+runCatching \{ recognizer\?\.stopListening""").containsMatchIn(body("stop")))
 
         val listener = File("src/main/java/com/yapdictate/android/speech/RecognizerSessions.kt").readText().substringAfter("class SessionListener(")
         val callbacks = Regex("""override fun (on\w+)\(.*""").findAll(listener).toList()

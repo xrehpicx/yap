@@ -229,6 +229,11 @@ class YapSpeechEngine(
             main.postDelayed(finishTimeout, REREAD_MS)
             return
         }
+        if (!recognizers.isRunning) {
+            // Between two sessions: there's nothing more to come.
+            main.post(finishTimeout)
+            return
+        }
         runCatching { recognizer?.stopListening() }
         main.postDelayed(finishTimeout, 1_600)
     }
@@ -352,8 +357,8 @@ class YapSpeechEngine(
         (segments + partial).filter { it.isNotBlank() }.joinToString(" ").trim()
 
     /**
-     * Pick the recognizer to use, and create it if there isn't one to reuse. Either way it's a new
-     * generation: nothing the one before it still reports gets in.
+     * Pick the recognizer to use, and create it if there isn't one to reuse. Either way nothing the
+     * one before it still reports gets in, and [listen] starts a new generation.
      */
     private fun createRecognizer() {
         recognizers.close()
@@ -456,7 +461,7 @@ class YapSpeechEngine(
         Log.d(TAG, "[$tag] listen segmented=$segmentedSession onDevice=${_onDevice.value} feed=$usingFeed retry=$busyRetries")
         main.removeCallbacks(readyWatchdog)
         if (!ready) main.postDelayed(readyWatchdog, 3_000)
-        recognizers.started()
+        recognizers.begin()
         runCatching { r.startListening(intent) }
             .onFailure {
                 Log.w(TAG, "[$tag] startListening threw", it)
@@ -466,6 +471,7 @@ class YapSpeechEngine(
 
     /** Continuous sessions need a beat for the system to free the slot before the next one. */
     private fun restartSoon(delayMs: Long = if (streaming) 60 else if (segmentedSession) 450 else 150) {
+        main.removeCallbacksAndMessages(RESTART_TOKEN) // only ever one start to come
         main.postAtTime({
             if (active || (stopping && rereading != null)) {
                 runCatching { recognizer?.cancel() }
