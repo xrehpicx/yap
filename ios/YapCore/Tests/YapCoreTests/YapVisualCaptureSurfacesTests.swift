@@ -2563,7 +2563,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         let takesOut = try block(service, "private nonisolated static func takeOutOfPhotos(_ assetID: String?) async -> Bool {")
         assertInOrder(["authorizationStatus(for: .readWrite)", "else { return false }", "PHAsset.fetchAssets(", "PHAssetChangeRequest.deleteAssets(assets)"], in: takesOut)
         XCTAssertFalse(service.contains("requestAuthorization(for: .readWrite)"))
-        XCTAssertFalse(try String(contentsOf: ios.appendingPathComponent("Yap/Info.plist"), encoding: .utf8).contains("NSPhotoLibraryUsageDescription"))
+        XCTAssertTrue(try String(contentsOf: ios.appendingPathComponent("Yap/Info.plist"), encoding: .utf8).contains("NSPhotoLibraryUsageDescription"))
         XCTAssertTrue(try block(try code("Yap/Views/YapVisualMomentViews.swift"), "private func cards(_ moment: YapVisualMoment) -> some View {").contains("leftoverCard(moment, leftovers)"))
     }
 
