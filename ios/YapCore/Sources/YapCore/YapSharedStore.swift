@@ -17,6 +17,8 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case keyboardPreferencesChanged = "com.yap-dictate.ios.darwin.keyboardPreferencesChanged"
     /// Yap Keyboard wrote in the notes. It says that much and nothing of what they say.
     case notesChanged = "com.yap-dictate.ios.darwin.notesChanged"
+    /// Something was shared into Yap (`YapShareInboxStore`). It says that much and not what.
+    case shareInboxChanged = "com.yap-dictate.ios.darwin.shareInboxChanged"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)

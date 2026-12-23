@@ -641,6 +641,7 @@ final class YapAppModel: ObservableObject {
         // Audio kept for a meeting that is no longer here goes, and the oldest when
         // there is too much of it.
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
+        YapShareInboxCoordinator.shared.attach(to: self)
         library.attach(to: self)
         setupWidgetReloads()
         setupResourceMonitor()
@@ -3946,6 +3947,8 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
         store.forgetPlaybackPlaces()
+        // And everything shared into Yap, which sits between the turns as the photos do.
+        YapShareInboxCoordinator.shared.eraseAll()
         turns = []
         bookmarks = []
         sampleMacMeetings = []
@@ -3958,6 +3961,7 @@ final class YapAppModel: ObservableObject {
     func deleteTurn(_ turn: YapTranscriptTurn) {
         store.deleteTurn(id: turn.id)
         YapOfflineTranslationService.shared.forget(turns: [turn.id])
+        YapShareInboxCoordinator.shared.forget(turns: [turn.id])
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()
@@ -3968,6 +3972,7 @@ final class YapAppModel: ObservableObject {
     func deleteTurns(_ removing: [YapTranscriptTurn]) {
         store.deleteTurns(ids: removing.map(\.id))
         YapOfflineTranslationService.shared.forget(turns: removing.map(\.id))
+        YapShareInboxCoordinator.shared.forget(turns: removing.map(\.id))
         turns = store.loadTurns()
         // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
         // is no meeting's here, goes with it all the same.

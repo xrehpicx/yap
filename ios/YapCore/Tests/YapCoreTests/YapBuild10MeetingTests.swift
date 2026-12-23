@@ -1900,7 +1900,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         let app = try sources(ofTarget: "Yap")
         for file in ["YapMobileDiarizer.swift", "YapMeetingArtworkGenerator.swift", "YapMeetingCoverRenderer.swift"] {
             XCTAssertTrue(app.contains("/* \(file) in Sources */"), file)
-            for other in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"] {
+            for other in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
                 XCTAssertFalse(try sources(ofTarget: other).contains(file), "\(file) in \(other)")
             }
         }

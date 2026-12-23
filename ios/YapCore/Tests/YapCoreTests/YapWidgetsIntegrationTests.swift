@@ -362,8 +362,9 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         let phases = project.components(separatedBy: "isa = PBXSourcesBuildPhase;").dropFirst().map {
             $0.components(separatedBy: "runOnlyForDeploymentPostprocessing").first ?? ""
         }
-        // The app, the keyboard, the tests, the widgets and, since Build 9, the locked camera.
-        XCTAssertEqual(phases.count, 5)
+        // The app, the keyboard, the tests, the widgets, since Build 9 the locked camera, and the
+        // share extension.
+        XCTAssertEqual(phases.count, 6)
         func phase(with file: String) throws -> String {
             let found = phases.filter { $0.contains("/* \(file) in Sources */") }
             XCTAssertEqual(found.count, 1, file)

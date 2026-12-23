@@ -312,7 +312,7 @@ final class YapVibes2DesignTests: XCTestCase {
         for file in ["VibesHero.swift", "VibesMomentRows.swift"] {
             XCTAssertEqual(project.components(separatedBy: "/* \(file)").count - 1, 5, file)
             XCTAssertTrue(try sources(of: "Yap").contains("/* \(file) in Sources */"), file)
-            for other in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"] {
+            for other in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
                 XCTAssertFalse(try sources(of: other).contains(file), "\(file) in \(other)")
             }
         }

@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import PhotosUI
 import SwiftUI
 import UIKit
 import YapCore
@@ -1469,6 +1470,8 @@ struct YapCameraCaptureView: View {
     /// A word about the shutter: why a clip has no sound, or how one is taken.
     @State private var hint: String?
     @State private var hintDismissal: Task<Void, Never>?
+    /// The user's photo library is up.
+    @State private var isPickingPhotos = false
     /// The system's own scanner for several pages is up.
     @State private var isScanningPages = false
     /// Where the page was as the shutter was pressed.
@@ -1496,7 +1499,8 @@ struct YapCameraCaptureView: View {
 
     /// The pill is up: either "Saved" for a photo that still exists, or what became of it.
     private var isShowingNotice: Bool {
-        notice == .undone || notice == .locked || savedNotice != nil
+        if case .imported = notice { return true }
+        return notice == .undone || notice == .locked || savedNotice != nil
     }
 
     /// The photo the pill is about was to be locked, and is not. The pill stays for Undo and
@@ -1520,7 +1524,7 @@ struct YapCameraCaptureView: View {
     /// Nothing is over the viewfinder. Only then are the volume buttons and the Camera Control
     /// a shutter.
     private var isViewfinderClear: Bool {
-        viewing == nil && !isScanningPages && surface == .capture && scenePhase == .active
+        viewing == nil && !isScanningPages && !isPickingPhotos && surface == .capture && scenePhase == .active
     }
 
     var body: some View {
@@ -1657,6 +1661,7 @@ struct YapCameraCaptureView: View {
             }
             .ignoresSafeArea()
         }
+        .yapLibraryPicker(isPresented: $isPickingPhotos, onPicked: bringIn)
         // The system's scanner has a camera session of its own.
         .onChange(of: isScanningPages) { _, isScanning in
             guard surface == .capture else { return }
@@ -1874,7 +1879,12 @@ struct YapCameraCaptureView: View {
                     clipClock
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 }
-                if !camera.isRecording { lookLamp }
+                if !camera.isRecording {
+                    HStack(spacing: 10) {
+                        lookLamp
+                        libraryButton
+                    }
+                }
             }
             if isChoosingLook, !camera.isRecording { lookStrip }
             if surface == .capture {
@@ -1887,6 +1897,25 @@ struct YapCameraCaptureView: View {
         .animation(.easeOut(duration: 0.18), value: camera.isRecording)
         .animation(.easeOut(duration: 0.18), value: camera.pauseText)
         .animation(.easeOut(duration: 0.18), value: isChoosingLook)
+    }
+
+    /// Photos that were taken before, for Ambient.
+    private var libraryButton: some View {
+        Button {
+            YapHaptics.light()
+            isChoosingLook = false
+            isPickingPhotos = true
+        } label: {
+            Image(systemName: "photo.on.rectangle")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .yapCameraGlass(in: Circle())
+        }
+        .disabled(isSaving)
+        .accessibilityLabel("Import Photos")
+        .accessibilityHint("Adds photos from your library to Ambient")
+        .accessibilityIdentifier("camera_import_photos")
+        .transition(.opacity)
     }
 
     /// The lamp, once there is a look to light it in: not on a day with no Vibes and none in the
@@ -2079,6 +2108,14 @@ struct YapCameraCaptureView: View {
             )
             // Undone or locked, it does not fade out with the photo in it.
             .transition(.identity)
+        } else if case .imported(let message) = notice {
+            Label(message, systemImage: "checkmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 40)
+                .yapCameraGlass(in: Capsule())
+                .accessibilityIdentifier("camera_imported_pill")
         } else if notice == .undone || notice == .locked {
             Label(
                 notice == .undone ? "Undone" : YapMomentAuthenticator.lockedLabel,
@@ -2276,6 +2313,29 @@ struct YapCameraCaptureView: View {
                 failureMessage = "That photo couldn't be saved."
                 YapHaptics.warning()
             }
+        }
+    }
+
+    /// Photos from the library. One gets the pill a photo just taken gets, with Undo and Lock;
+    /// several say how many there are.
+    private func bringIn(_ picked: [PhotosPickerItem]) {
+        // Each is let go of as the next pill comes up, so only a single one is held for its own.
+        let seconds = YapCaptureUndo.savedDuration(voiceOverRunning: UIAccessibility.isVoiceOverRunning)
+        failureMessage = nil
+        isSaving = true
+        Task { @MainActor in
+            let imported = await YapLibraryImporter.shared.bringIn(picked, undoFor: picked.count == 1 ? seconds : nil)
+            isSaving = false
+            let message = imported.outcome.message
+            if picked.count == 1, let moment = imported.moments.first {
+                show(.saved(id: moment.id, destination: visual.captureDestinationLabel(for: moment.kind) ?? Self.ordinaryPlace), for: seconds)
+            } else if imported.outcome.saved > 0 {
+                show(.imported(message), for: seconds)
+            } else {
+                failureMessage = message
+            }
+            if imported.outcome.isComplete { YapHaptics.success() } else { YapHaptics.warning() }
+            AccessibilityNotification.Announcement(message).post()
         }
     }
 
@@ -2519,6 +2579,8 @@ private struct YapPageFlattenOverlay: View {
 private enum YapCaptureNotice: Equatable {
     /// The photo or clip that was just saved, and where it went (`Meeting & Mac Ambient`).
     case saved(id: UUID, destination: String)
+    /// Photos from the library, and how many of them.
+    case imported(String)
     case undone
     case locked
 }

@@ -2386,14 +2386,14 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 .filter { $0.hasPrefix("\(key) = ") }
                 .map { String($0.dropFirst(key.count + 3).dropLast()) }
         }
-        // Yap, Yap Keyboard, the widget extension, the tests and, since Build 9, the locked
-        // camera extension, Debug and Release.
-        XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 10))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "19", count: 10))
+        // Yap, Yap Keyboard, the widget extension, the tests, since Build 9 the locked camera
+        // extension, and the share extension, Debug and Release.
+        XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 12))
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "19", count: 12))
         XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (19)")
 
         // Each target by its name, Debug and Release: none is left a build behind.
-        for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "YapCoreTests"] {
+        for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture", "YapCoreTests"] {
             let opening = "/* Build configuration list for PBXNativeTarget \"\(target)\" */ = {"
             let list = try XCTUnwrap(project.range(of: opening), target)
             let end = try XCTUnwrap(project.range(of: "};", range: list.upperBound..<project.endIndex), target)

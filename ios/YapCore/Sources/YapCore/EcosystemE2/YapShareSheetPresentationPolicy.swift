@@ -30,9 +30,9 @@ public struct YapShareHapticTick: Equatable, Sendable {
     }
 }
 
-/// When the share sheet closes by itself. It is saved the moment it opens and gone 0.4 seconds
-/// later, unless the user wants to say why: a tap on the microphone or the note keeps it open
-/// until they are done with both.
+/// When the share sheet closes by itself: 0.4 seconds after what was shared has been saved, unless
+/// the user wants to say why. A tap on the microphone or the note keeps it open until they are done
+/// with both.
 public struct YapShareSheetPresentationPolicy: Equatable, Sendable {
     public static let autoDismissDelaySeconds: TimeInterval = 0.4
 

@@ -1127,7 +1127,10 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         // `CameraCaptureIntent.appContext`, so its entitlements stay free of App Groups.
         let entitlements = try plist("YapLockedCameraCapture/YapLockedCameraCapture.entitlements")
         XCTAssertNil(entitlements["com.apple.security.application-groups"])
-        for other in ["Yap/Yap.entitlements", "YapKeyboard/YapKeyboard.entitlements", "YapLiveActivity/YapLiveActivity.entitlements"] {
+        for other in [
+            "Yap/Yap.entitlements", "YapKeyboard/YapKeyboard.entitlements", "YapLiveActivity/YapLiveActivity.entitlements",
+            "YapShareExtension/YapShareExtension.entitlements"
+        ] {
             let groups = try plist(other)["com.apple.security.application-groups"] as? [String]
             XCTAssertEqual(groups, ["group.com.yap-dictate.app"], other)
         }
@@ -1205,6 +1208,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertFalse(foundation.contains("YapLockedCameraCapture"))
         XCTAssertTrue(foundation.contains("YapKeyboard.appex in Embed Foundation Extensions */,"))
         XCTAssertTrue(foundation.contains("YapLiveActivity.appex in Embed Foundation Extensions */,"))
+        XCTAssertTrue(foundation.contains("YapShareExtension.appex in Embed Foundation Extensions */,"))
 
         // The app builds it first, and runs the embed phase.
         let app = try object("AEFD8B6EF12386DC42A3A4E5", in: project)
@@ -1289,12 +1293,15 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
     }
 
     func testTheKeyboardAndTheWidgetsLinkNoAudioCameraOrModelFramework() throws {
-        let forbidden = ["FluidAudio", "CoreML", "Vision", "AVFoundation", "AVFAudio", "AVKit", "YapVision", "LockedCameraCapture"]
+        let forbidden = [
+            "FluidAudio", "CoreML", "Vision", "VisionKit", "AVFoundation", "AVFAudio", "AVKit", "YapVision", "LockedCameraCapture",
+            "SoundAnalysis", "CoreMotion"
+        ]
         let project = try source("Yap.xcodeproj/project.pbxproj")
 
-        for target in ["YapKeyboard", "YapLiveActivity"] {
+        for (target, fewest) in [("YapKeyboard", 9), ("YapLiveActivity", 9), ("YapShareExtension", 2)] {
             let files = try sourcePaths(ofTarget: target)
-            XCTAssertGreaterThan(files.count, 8, target)
+            XCTAssertGreaterThanOrEqual(files.count, fewest, target)
             for file in files {
                 let text = code(try source(file))
                 for framework in forbidden {
@@ -1309,13 +1316,16 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         }
 
         // Each links YapCore and nothing else: not YapVision, not FluidAudio.
-        for (target, phase) in [("YapKeyboard", "3355F9DDF4C213E17EBE00C3"), ("YapLiveActivity", "B4715F1FE4B53A14A19FF17F")] {
+        for (target, phase) in [
+            ("YapKeyboard", "3355F9DDF4C213E17EBE00C3"), ("YapLiveActivity", "B4715F1FE4B53A14A19FF17F"),
+            ("YapShareExtension", "E024A0000000000000000003")
+        ] {
             let frameworks = try object(phase, in: project)
             XCTAssertEqual(count(of: " in Frameworks */,", in: frameworks), 1, target)
             XCTAssertTrue(frameworks.contains("YapCore in Frameworks */,"), target)
         }
         // And neither folder holds a compiled model.
-        for folder in ["YapKeyboard", "YapLiveActivity", "Shared", "YapLockedCameraCapture"] {
+        for folder in ["YapKeyboard", "YapLiveActivity", "Shared", "YapShareExtension", "YapLockedCameraCapture"] {
             let enumerator = FileManager.default.enumerator(atPath: ios.appendingPathComponent(folder).path)
             while let item = enumerator?.nextObject() as? String {
                 XCTAssertFalse(item.hasSuffix(".mlmodelc"), "\(folder)/\(item)")
@@ -1323,7 +1333,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
                 XCTAssertFalse(item.hasSuffix(".mlpackage"), "\(folder)/\(item)")
             }
         }
-        // YapCore itself, which all three extensions link, imports none of them either.
+        // YapCore itself, which all four extensions link, imports none of them either.
         let core = ios.appendingPathComponent("YapCore/Sources/YapCore")
         let enumerator = FileManager.default.enumerator(atPath: core.path)
         var coreFiles = 0
@@ -1337,7 +1347,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         }
         XCTAssertGreaterThan(coreFiles, 40)
 
-        // The camera's frameworks are the locked camera extension's alone among the three.
+        // The camera's frameworks are the locked camera extension's alone among the four.
         let locked = try sourcePaths(ofTarget: "YapLockedCameraCapture")
         XCTAssertEqual(Set(locked), [
             "YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift", "Shared/YapCameraCaptureIntent.swift"
@@ -1351,6 +1361,67 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
     }
 
     // MARK: - Photos From the Locked Camera
+
+    /// The share sheet: a Foundation extension of its own that takes four kinds of thing, sees the
+    /// App Group and nothing else, and never what was said.
+    func testTheShareExtensionLinksYapCoreAloneAndReadsNothingThatWasSaid() throws {
+        let project = try source("Yap.xcodeproj/project.pbxproj")
+        let target = try object("E024A0000000000000000001", in: project)
+        XCTAssertTrue(target.contains("name = YapShareExtension;"))
+        XCTAssertTrue(target.contains("productType = \"com.apple.product-type.app-extension\";"))
+        XCTAssertEqual(count(of: "/* YapCore */,", in: target), 1)
+        XCTAssertTrue(project.contains(
+            "E024A0000000000000000001 /* YapShareExtension */,\n\t\t\t\tD9A100000000000000000020 /* YapLockedCameraCapture */,"
+        ))
+        XCTAssertTrue(try object("AEFD8B6EF12386DC42A3A4E5", in: project).contains("E024A0000000000000000006 /* PBXTargetDependency */,"))
+        XCTAssertTrue(try object("E024A0000000000000000006", in: project).contains("target = E024A0000000000000000001 /* YapShareExtension */;"))
+        for id in ["E024A0000000000000000008", "E024A0000000000000000009"] {
+            let settings = try object(id, in: project)
+            for setting in [
+                "APPLICATION_EXTENSION_API_ONLY = YES;", "CODE_SIGN_ENTITLEMENTS = YapShareExtension/YapShareExtension.entitlements;",
+                "CODE_SIGN_STYLE = Automatic;", "DEVELOPMENT_TEAM = R9QFK9NM3Y;", "GENERATE_INFOPLIST_FILE = NO;",
+                "INFOPLIST_FILE = YapShareExtension/Info.plist;", "IPHONEOS_DEPLOYMENT_TARGET = 17.0;", "MARKETING_VERSION = 0.1.87;",
+                "CURRENT_PROJECT_VERSION = \(YapChangelog.entries.first?.build ?? 19);",
+                "PRODUCT_BUNDLE_IDENTIFIER = \"com.yap-dictate.ios.share\";", "SKIP_INSTALL = YES;", "SWIFT_VERSION = 5.0;",
+                "TARGETED_DEVICE_FAMILY = \"1,2\";"
+            ] {
+                XCTAssertTrue(settings.contains(setting), "\(id): \(setting)")
+            }
+        }
+
+        let entitlements = try plist("YapShareExtension/YapShareExtension.entitlements")
+        XCTAssertEqual(Array(entitlements.keys), ["com.apple.security.application-groups"])
+        let info = try plist("YapShareExtension/Info.plist")
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, "Yap")
+        XCTAssertEqual(info["CFBundleShortVersionString"] as? String, "$(MARKETING_VERSION)")
+        XCTAssertEqual(info["CFBundleVersion"] as? String, "$(CURRENT_PROJECT_VERSION)")
+        let point = try XCTUnwrap(info["NSExtension"] as? [String: Any])
+        XCTAssertEqual(point["NSExtensionPointIdentifier"] as? String, "com.apple.share-services")
+        XCTAssertEqual(point["NSExtensionPrincipalClass"] as? String, "$(PRODUCT_MODULE_NAME).YapShareViewController")
+
+        let files = try sourcePaths(ofTarget: "YapShareExtension")
+        XCTAssertEqual(Set(files), ["YapShareExtension/YapShareViewController.swift", "YapShareExtension/YapShareIntake.swift"])
+        let onDisk = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent("YapShareExtension").path)
+        XCTAssertEqual(onDisk.filter { $0.hasSuffix(".swift") }.count, files.count, "every file there is compiled, and looked at here")
+        let allowed: Set<String> = ["Foundation", "UIKit", "UniformTypeIdentifiers", "ImageIO", "YapCore"]
+        for file in files {
+            let text = try source(file)
+            for line in text.components(separatedBy: .newlines) where line.range(of: #"^\s*(@\w+ )*import "#, options: .regularExpression) != nil {
+                XCTAssertTrue(allowed.contains(line.components(separatedBy: "import ")[1]), "\(file): \(line)")
+            }
+            // Not even in a comment.
+            for said in [
+                "loadTurns", "loadMeetings", "loadHistory", "YapTranscriptTurn", "YapMeetingSession", "YapSavedItemRationaleAttacher",
+                "YapShareRationaleSource", "YapShareRationaleSettler", "YapSpokenMoment"
+            ] {
+                XCTAssertFalse(text.contains(said), "\(file): \(said)")
+            }
+            // No picture is loaded whole, and nothing is logged.
+            for call in ["loadObject", "loadDataRepresentation", "yapLog", "YapDiagnosticLog", "print", "NSLog", "os_log", "Logger"] {
+                XCTAssertNil(text.range(of: "\\b\(call)\\b", options: .regularExpression), "\(file): \(call)")
+            }
+        }
+    }
 
     func testALockedCameraPhotoIsNamedForWhatItIs() throws {
         let id = try XCTUnwrap(UUID(uuidString: "3F2504E0-4F89-11D3-9A0C-0305E82C3301"))

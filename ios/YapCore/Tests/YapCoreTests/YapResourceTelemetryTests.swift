@@ -1253,7 +1253,7 @@ final class YapResourceTelemetryTests: XCTestCase {
         let app = try sources(ofTarget: "Yap")
         XCTAssertTrue(app.contains("YapResourceMonitor.swift in Sources"))
         XCTAssertTrue(app.contains("ResourceUsageSection.swift in Sources"))
-        for target in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"] {
+        for target in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
             let compiled = try sources(ofTarget: target)
             XCTAssertFalse(compiled.contains("YapResourceMonitor"), target)
             XCTAssertFalse(compiled.contains("ResourceUsageSection"), target)
@@ -1264,7 +1264,7 @@ final class YapResourceTelemetryTests: XCTestCase {
         XCTAssertEqual(project.components(separatedBy: "ResourceUsageSection.swift in Sources */ = {isa = PBXBuildFile").count, 2)
 
         // And no source of theirs mentions it: nothing in an extension samples or uploads.
-        for folder in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "Shared"] {
+        for folder in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture", "Shared"] {
             let root = ios.appendingPathComponent(folder)
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
             for case let url as URL in walker where url.pathExtension == "swift" {
@@ -1305,14 +1305,14 @@ final class YapResourceTelemetryTests: XCTestCase {
         }
         XCTAssertTrue(try products(ofTarget: "Yap").contains("/* YapTelemetry */"))
         XCTAssertTrue(try products(ofTarget: "YapCoreTests").contains("/* YapTelemetry */"))
-        for target in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"] {
+        for target in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
             let linked = try products(ofTarget: target)
             XCTAssertTrue(linked.contains("/* YapCore */"), target)
             XCTAssertFalse(linked.contains("YapTelemetry"), target)
         }
         XCTAssertEqual(project.components(separatedBy: "/* YapTelemetry in Frameworks */ = {isa = PBXBuildFile").count, 3)
         XCTAssertEqual(project.components(separatedBy: "productName = YapTelemetry;").count, 3)
-        for folder in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "Shared"] {
+        for folder in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture", "Shared"] {
             let root = ios.appendingPathComponent(folder)
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
             for case let url as URL in walker where url.pathExtension == "swift" {

@@ -299,6 +299,14 @@
 		D9A100000000000000000016 /* YapCameraCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */; };
 		D9A100000000000000000017 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = D9A10000000000000000002B /* YapCore */; };
 		D9A100000000000000000018 /* YapLockedCameraCapture.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000008 /* YapLockedCameraCapture.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		E024A2000000000000000001 /* YapShareInboxCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000001 /* YapShareInboxCoordinator.swift */; };
+		E024A2000000000000000002 /* YapLibraryImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000002 /* YapLibraryImporter.swift */; };
+		E024A2000000000000000003 /* YapSavedMomentViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000003 /* YapSavedMomentViews.swift */; };
+		E024A2000000000000000004 /* YapShareExtensionWiringTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000004 /* YapShareExtensionWiringTests.swift */; };
+		E024A2000000000000000005 /* YapShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000005 /* YapShareViewController.swift */; };
+		E024A2000000000000000006 /* YapShareIntake.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000006 /* YapShareIntake.swift */; };
+		E024A2000000000000000007 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = E024A000000000000000000B /* YapCore */; };
+		E024A2000000000000000008 /* YapShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000009 /* YapShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -330,6 +338,13 @@
 			remoteGlobalIDString = D9A100000000000000000020;
 			remoteInfo = YapLockedCameraCapture;
 		};
+		E024A0000000000000000005 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F626B0723B7420F446E9E130 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E024A0000000000000000001;
+			remoteInfo = YapShareExtension;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -341,6 +356,7 @@
 			files = (
 				392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */,
 				2B45CFA9DF9AA79304C810EA /* YapLiveActivity.appex in Embed Foundation Extensions */,
+				E024A2000000000000000008 /* YapShareExtension.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -615,6 +631,15 @@
 		D9A100000000000000000006 /* YapLockedCameraCapture_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "YapLockedCameraCapture_Info.plist"; path = "YapLockedCameraCapture/Info.plist"; sourceTree = "<group>"; };
 		D9A100000000000000000007 /* YapLockedCameraCapture.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "YapLockedCameraCapture.entitlements"; path = "YapLockedCameraCapture/YapLockedCameraCapture.entitlements"; sourceTree = "<group>"; };
 		D9A100000000000000000008 /* YapLockedCameraCapture.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = YapLockedCameraCapture.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		E024A1000000000000000001 /* YapShareInboxCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareInboxCoordinator.swift"; path = "Yap/Services/YapShareInboxCoordinator.swift"; sourceTree = "<group>"; };
+		E024A1000000000000000002 /* YapLibraryImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLibraryImporter.swift"; path = "Yap/Services/YapLibraryImporter.swift"; sourceTree = "<group>"; };
+		E024A1000000000000000003 /* YapSavedMomentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSavedMomentViews.swift"; path = "Yap/Views/YapSavedMomentViews.swift"; sourceTree = "<group>"; };
+		E024A1000000000000000004 /* YapShareExtensionWiringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareExtensionWiringTests.swift"; path = "YapCore/Tests/YapCoreTests/YapShareExtensionWiringTests.swift"; sourceTree = "<group>"; };
+		E024A1000000000000000005 /* YapShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareViewController.swift"; path = "YapShareExtension/YapShareViewController.swift"; sourceTree = "<group>"; };
+		E024A1000000000000000006 /* YapShareIntake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareIntake.swift"; path = "YapShareExtension/YapShareIntake.swift"; sourceTree = "<group>"; };
+		E024A1000000000000000007 /* YapShareExtension_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "YapShareExtension_Info.plist"; path = "YapShareExtension/Info.plist"; sourceTree = "<group>"; };
+		E024A1000000000000000008 /* YapShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "YapShareExtension.entitlements"; path = "YapShareExtension/YapShareExtension.entitlements"; sourceTree = "<group>"; };
+		E024A1000000000000000009 /* YapShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -667,6 +692,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		E024A0000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E024A2000000000000000007 /* YapCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -677,6 +710,7 @@
 				44C7E229889FE9D1BB841A79 /* Shared */,
 				37CFF69561F33881AB9C287A /* YapKeyboard */,
 				A2797301B71BA7D17245CB63 /* YapLiveActivity */,
+				E024A0000000000000000007 /* YapShareExtension */,
 				D9A100000000000000000027 /* YapLockedCameraCapture */,
 				89D714559EF5E89DEEDEE9C2 /* YapCoreTests */,
 				11B0A1000000000000000011 /* Frameworks */,
@@ -762,6 +796,9 @@
 				C7A0A1000000000000000002 /* YapVisualMediaSync.swift */,
 				C7A0A1000000000000000003 /* YapCameraCaptureView.swift */,
 				C7A0A1000000000000000004 /* YapVisualMomentViews.swift */,
+				E024A1000000000000000001 /* YapShareInboxCoordinator.swift */,
+				E024A1000000000000000002 /* YapLibraryImporter.swift */,
+				E024A1000000000000000003 /* YapSavedMomentViews.swift */,
 				CA18A1000000000000000001 /* YapPageVision.swift */,
 				CA18A1000000000000000002 /* YapMomentAuthenticator.swift */,
 				CA18A1000000000000000003 /* YapMomentViewer.swift */,
@@ -901,6 +938,17 @@
 			name = YapLiveActivity;
 			sourceTree = "<group>";
 		};
+		E024A0000000000000000007 /* YapShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				E024A1000000000000000005 /* YapShareViewController.swift */,
+				E024A1000000000000000006 /* YapShareIntake.swift */,
+				E024A1000000000000000007 /* YapShareExtension_Info.plist */,
+				E024A1000000000000000008 /* YapShareExtension.entitlements */,
+			);
+			name = YapShareExtension;
+			sourceTree = "<group>";
+		};
 		D9A100000000000000000027 /* YapLockedCameraCapture */ = {
 			isa = PBXGroup;
 			children = (
@@ -928,6 +976,7 @@
 				B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */,
 				616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */,
 				C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */,
+				E024A1000000000000000004 /* YapShareExtensionWiringTests.swift */,
 				D8A0A100000000000000000C /* YapShortcutsAndAmbientControlTests.swift */,
 				D8A0A100000000000000000D /* YapWidgetFoundationTests.swift */,
 				A20B12EC308383A7BD04692E /* YapTypingSessionCoordinatorTests.swift */,
@@ -989,6 +1038,7 @@
 				9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */,
 				1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */,
 				D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */,
+				E024A1000000000000000009 /* YapShareExtension.appex */,
 				D9A100000000000000000008 /* YapLockedCameraCapture.appex */,
 				52809249494931068925CA93 /* YapCoreTests.xctest */,
 			);
@@ -1023,6 +1073,7 @@
 			dependencies = (
 				F7FC3CBC5111816272F54CF3 /* PBXTargetDependency */,
 				8739F21522E36233EECF777B /* PBXTargetDependency */,
+				E024A0000000000000000006 /* PBXTargetDependency */,
 				D9A100000000000000000026 /* PBXTargetDependency */,
 			);
 			name = Yap;
@@ -1075,6 +1126,26 @@
 			);
 			productName = YapLiveActivity;
 			productReference = D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		E024A0000000000000000001 /* YapShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E024A000000000000000000A /* Build configuration list for PBXNativeTarget "YapShareExtension" */;
+			buildPhases = (
+				E024A0000000000000000002 /* Sources */,
+				E024A0000000000000000003 /* Frameworks */,
+				E024A0000000000000000004 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = YapShareExtension;
+			packageProductDependencies = (
+				E024A000000000000000000B /* YapCore */,
+			);
+			productName = YapShareExtension;
+			productReference = E024A1000000000000000009 /* YapShareExtension.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 		D9A100000000000000000020 /* YapLockedCameraCapture */ = {
@@ -1140,6 +1211,9 @@
 					6E3AA17412AEC6008D8CD5AC = {
 						CreatedOnToolsVersion = 16.0;
 					};
+					E024A0000000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
 					D9A100000000000000000020 = {
 						CreatedOnToolsVersion = 16.0;
 					};
@@ -1168,6 +1242,7 @@
 				AEFD8B6EF12386DC42A3A4E5 /* Yap */,
 				CABAFA5C4B08C89E886F90F6 /* YapKeyboard */,
 				6E3AA17412AEC6008D8CD5AC /* YapLiveActivity */,
+				E024A0000000000000000001 /* YapShareExtension */,
 				D9A100000000000000000020 /* YapLockedCameraCapture */,
 				F0131422AB164531F4830CB8 /* YapCoreTests */,
 			);
@@ -1205,6 +1280,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		D9A100000000000000000023 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E024A0000000000000000004 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -1314,6 +1396,9 @@
 				C7A0A2000000000000000002 /* YapVisualMediaSync.swift in Sources */,
 				C7A0A2000000000000000003 /* YapCameraCaptureView.swift in Sources */,
 				C7A0A2000000000000000004 /* YapVisualMomentViews.swift in Sources */,
+				E024A2000000000000000001 /* YapShareInboxCoordinator.swift in Sources */,
+				E024A2000000000000000002 /* YapLibraryImporter.swift in Sources */,
+				E024A2000000000000000003 /* YapSavedMomentViews.swift in Sources */,
 				CA18A2000000000000000001 /* YapPageVision.swift in Sources */,
 				CA18A2000000000000000002 /* YapMomentAuthenticator.swift in Sources */,
 				CA18A2000000000000000003 /* YapMomentViewer.swift in Sources */,
@@ -1458,6 +1543,7 @@
 				B9E84A58D372CD44C4DF76DA /* YapMacFormatterTests.swift in Sources */,
 				9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */,
 				C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */,
+				E024A2000000000000000004 /* YapShareExtensionWiringTests.swift in Sources */,
 				D8A0A200000000000000000C /* YapShortcutsAndAmbientControlTests.swift in Sources */,
 				D8A0A200000000000000000D /* YapWidgetFoundationTests.swift in Sources */,
 				D8A0A200000000000000000E /* YapWidgetsCaptureSuiteTests.swift in Sources */,
@@ -1545,6 +1631,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		E024A0000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E024A2000000000000000005 /* YapShareViewController.swift in Sources */,
+				E024A2000000000000000006 /* YapShareIntake.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1567,6 +1662,11 @@
 			isa = PBXTargetDependency;
 			target = D9A100000000000000000020 /* YapLockedCameraCapture */;
 			targetProxy = D9A100000000000000000025 /* PBXContainerItemProxy */;
+		};
+		E024A0000000000000000006 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E024A0000000000000000001 /* YapShareExtension */;
+			targetProxy = E024A0000000000000000005 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1868,6 +1968,58 @@
 			};
 			name = Release;
 		};
+		E024A0000000000000000008 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = YapShareExtension/YapShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 19;
+				DEVELOPMENT_TEAM = R9QFK9NM3Y;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = YapShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.87;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.share";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E024A0000000000000000009 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = YapShareExtension/YapShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 19;
+				DEVELOPMENT_TEAM = R9QFK9NM3Y;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = YapShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.87;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.share";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1921,6 +2073,15 @@
 			buildConfigurations = (
 				D9A100000000000000000028 /* Debug */,
 				D9A100000000000000000029 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E024A000000000000000000A /* Build configuration list for PBXNativeTarget "YapShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E024A0000000000000000008 /* Debug */,
+				E024A0000000000000000009 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -2002,6 +2163,11 @@
 			productName = YapCore;
 		};
 		D9A10000000000000000002B /* YapCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapCore;
+		};
+		E024A000000000000000000B /* YapCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapCore;
