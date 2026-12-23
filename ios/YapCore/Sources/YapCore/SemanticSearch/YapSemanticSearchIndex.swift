@@ -127,8 +127,9 @@ public struct YapSemanticHit: Equatable, Sendable {
 ///
 /// `prepare` and `search` take as long as they take and belong off the main thread. `evict`,
 /// `retain` and `setLocked` are quick, may be called from anywhere, and have taken effect when
-/// they return: a search that was already running does not put back, or return, what they removed.
-/// That is what a `Ticket` is for. Take one at the same moment as the documents.
+/// they return: a search that was already running does not put back, or return, what they removed,
+/// whether or not it was in here yet. That is what a `Ticket` is for. Take one at the same moment
+/// as the documents.
 public final class YapSemanticSearchIndex: @unchecked Sendable {
     public struct Configuration: Sendable {
         /// The least a passage scores to be shown, where there are vectors for words.
@@ -156,6 +157,12 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
         /// What is kept between searches. The documents not looked at the longest go.
         public var cachedPassages = 80_000
         public var cachedSentences = 4_000
+        /// How much of one document is taken in, from its start. A day of talk is less.
+        public var passagesPerDocument = 10_000
+        /// How many documents with nothing to find in them are remembered, by id and version.
+        public var rememberedEmpties = 4_096
+        /// How many evictions are told apart. Past it, every search from before them finds nothing.
+        public var rememberedEvictions = 1_024
 
         public init() {}
     }
@@ -184,6 +191,13 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
         var lastUsed: UInt64
     }
 
+    private struct Retained {
+        /// Tickets from this on know as much as this does.
+        let at: UInt64
+        /// The version of each document, and the first ticket that is good for it.
+        let documents: [String: (version: Int, since: UInt64)]
+    }
+
     private struct Word {
         let vector: [Float]
         /// How many documents say it. At none it goes: a word is a trace of what was said.
@@ -198,9 +212,14 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
     private var isLocked = false
     /// Tickets from before this are no good for anything.
     private var clearedAt: UInt64 = 0
-    /// Tickets from before this are no good for that document.
+    /// Tickets from before this are no good for that document. Since the last `retain` only, and
+    /// never more than `rememberedEvictions`.
     private var evictedAt: [String: UInt64] = [:]
+    /// What `retain` was last told there is.
+    private var retained: Retained?
     private var prepared: [String: Prepared] = [:]
+    /// The versions there was nothing in, so that they are not read again at every search.
+    private var empties: [String: Int] = [:]
     private var vocabulary: [String: [String: Word]] = [:]
     private var passageCount = 0
     private var sentenceCount = 0
@@ -247,19 +266,32 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
                 evictedAt[id] = generation
                 drop(id)
             }
+            guard evictedAt.count > configuration.rememberedEvictions else { return }
+            clearedAt = generation
+            evictedAt = [:]
         }
     }
 
-    /// Forgets every document that is not one of `ids`.
-    public func retain(only ids: Set<String>) {
+    /// Forgets every document that is not one of these, or not in this version any more.
+    ///
+    /// It holds for a search that is running too, also for a document that search has not put in
+    /// here yet: with a ticket from before this, only what was here in the same version at that
+    /// ticket, and still is, is taken in or found.
+    public func retain(only versions: [String: Int]) {
         synchronized {
-            let gone = prepared.keys.filter { !ids.contains($0) }
-            guard !gone.isEmpty else { return }
             generation += 1
-            for id in gone {
-                evictedAt[id] = generation
-                drop(id)
+            var documents: [String: (version: Int, since: UInt64)] = [:]
+            documents.reserveCapacity(versions.count)
+            for (id, version) in versions {
+                let before = retained?.documents[id]
+                let since = before?.version == version ? before?.since : nil
+                documents[id] = (version, max(since ?? generation, evictedAt[id] ?? 0))
             }
+            retained = Retained(at: generation, documents: documents)
+            // Every one of them is in `retained` now, as a later `since` or by not being there.
+            evictedAt = [:]
+            for (id, value) in prepared where versions[id] != value.version { drop(id) }
+            empties = empties.filter { versions[$0.key] == $0.value }
         }
     }
 
@@ -274,21 +306,31 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
         synchronized { vocabulary.values.reduce(0) { $0 + $1.count } + sentenceCount }
     }
 
-    private func allows(_ id: String, _ ticket: Ticket) -> Bool {
-        !isLocked && ticket.generation >= clearedAt && ticket.generation >= evictedAt[id] ?? 0
+    /// For tests: evictions that are told apart, and documents remembered as empty.
+    var remembered: (evictions: Int, empties: Int) { synchronized { (evictedAt.count, empties.count) } }
+
+    /// `version` is the one about to be taken in, where there is one.
+    private func allows(_ id: String, version: Int? = nil, _ ticket: Ticket) -> Bool {
+        guard !isLocked, ticket.generation >= clearedAt, ticket.generation >= evictedAt[id] ?? 0 else { return false }
+        guard let retained, ticket.generation < retained.at else { return true }
+        guard let known = retained.documents[id], ticket.generation >= known.since else { return false }
+        return version == nil || version == known.version
     }
 
     private func clear() {
         generation += 1
         clearedAt = generation
         evictedAt = [:]
+        retained = nil
         prepared = [:]
+        empties = [:]
         vocabulary = [:]
         passageCount = 0
         sentenceCount = 0
     }
 
     private func drop(_ id: String) {
+        empties[id] = nil
         guard let old = prepared.removeValue(forKey: id) else { return }
         passageCount -= old.passages.count
         sentenceCount -= old.sentences.count
@@ -321,41 +363,62 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
         for document in documents {
             if isCancelled() { return nil }
             guard passages < configuration.passagesPerSearch else { break }
-            let known: Int?? = synchronized {
-                guard allows(document.id, ticket) else { return .none }
-                guard prepared[document.id]?.version == document.version else { return .some(nil) }
-                clock += 1
-                prepared[document.id]?.lastUsed = clock
-                return prepared[document.id]?.passages.count
+            let count: Int
+            switch synchronized({ look(up: document, ticket: ticket) }) {
+            case .refused: continue
+            case .known(let known): count = known
+            case .new:
+                guard let (made, vectors) = make(document, isCancelled: isCancelled) else { return nil }
+                guard synchronized({ keep(made, vectors: vectors, for: document.id, ticket: ticket) }) else { continue }
+                count = made.passages.count
             }
-            guard let known else { continue }
-            if let known {
-                passages += known
-                taken.append(document.id)
-                continue
-            }
-            guard let (made, vectors) = make(document, isCancelled: isCancelled) else {
-                if isCancelled() { return nil }
-                continue
-            }
-            if synchronized({ keep(made, vectors: vectors, for: document.id, ticket: ticket) }) {
-                passages += made.passages.count
-                taken.append(document.id)
-            }
+            guard count > 0 else { continue }
+            guard passages + count <= configuration.passagesPerSearch else { break }
+            passages += count
+            taken.append(document.id)
         }
         return taken
     }
 
+    private enum Lookup {
+        case refused
+        case new
+        /// In here already, with this many passages.
+        case known(Int)
+    }
+
+    private func look(up document: YapSemanticDocument, ticket: Ticket) -> Lookup {
+        guard allows(document.id, version: document.version, ticket) else { return .refused }
+        if empties[document.id] == document.version { return .known(0) }
+        guard let known = prepared[document.id], known.version == document.version else { return .new }
+        clock += 1
+        prepared[document.id]?.lastUsed = clock
+        return .known(known.passages.count)
+    }
+
+    /// The start of a document, cut up: no more of it than there is room for.
+    private func passages(of document: YapSemanticDocument, isCancelled: () -> Bool) -> [YapSemanticPassage]? {
+        let limit = min(configuration.passagesPerDocument, configuration.passagesPerSearch, configuration.cachedPassages)
+        var passages: [YapSemanticPassage] = []
+        for passage in document.passages() {
+            if isCancelled() { return nil }
+            for text in YapSemanticText.stretches(of: passage.text)
+            where YapSemanticText.wordCount(text) >= configuration.minimumWords {
+                guard passages.count < limit else { return passages }
+                passages.append(YapSemanticPassage(id: passage.id, text: text))
+            }
+        }
+        return passages
+    }
+
+    /// `nil` only when cancelled.
     private func make(
         _ document: YapSemanticDocument, isCancelled: () -> Bool
     ) -> (Prepared, [String: [Float]])? {
-        let passages = document.passages().flatMap { passage in
-            YapSemanticText.stretches(of: passage.text).map { YapSemanticPassage(id: passage.id, text: $0) }
-        }.filter { YapSemanticText.wordCount($0.text) >= configuration.minimumWords }
+        guard let passages = passages(of: document, isCancelled: isCancelled) else { return nil }
         var sample = ""
         for passage in passages where sample.count < 600 { sample += passage.text + " " }
         guard !sample.isEmpty, let language = provider.language(of: sample) else {
-            // Kept with nothing in it, so it is not read again at every search.
             return (Prepared(version: document.version, language: "", words: [], passages: [], lastUsed: 0), [:])
         }
 
@@ -402,10 +465,15 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
         return provider.wordVector(for: word, language: language).flatMap(YapVectorMath.normalized)
     }
 
-    /// `false` when it was evicted or locked while it was being made.
+    /// `false` when it was evicted, changed or locked while it was being made.
     private func keep(_ made: Prepared, vectors: [String: [Float]], for id: String, ticket: Ticket) -> Bool {
-        guard allows(id, ticket) else { return false }
+        guard allows(id, version: made.version, ticket) else { return false }
         drop(id)
+        guard !made.passages.isEmpty else {
+            if empties.count >= configuration.rememberedEmpties { empties = [:] }
+            empties[id] = made.version
+            return true
+        }
         for word in made.words {
             if vocabulary[made.language]?[word] != nil {
                 vocabulary[made.language]?[word]?.uses += 1

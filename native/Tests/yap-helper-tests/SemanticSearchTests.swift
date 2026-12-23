@@ -44,7 +44,9 @@ final class SemanticSearchTests: XCTestCase {
         _ id: String, _ said: String, title: String = "Session", day: Int = 1, ambient: Bool = false,
         encrypted: Bool = false, status: MeetingSessionStatus = .completed
     ) -> MeetingSessionRecord {
-        MeetingSessionRecord(
+        // A session that is not on disk is not read at all.
+        try? FileManager.default.createDirectory(at: root.appendingPathComponent(id), withIntermediateDirectories: true)
+        return MeetingSessionRecord(
             id: id, title: title, createdAt: "2026-12-0\(day)T10:00:00Z", status: status, captureMode: .singleMic,
             languageMode: .english, durationSeconds: 600, speakerCount: 1, wordCount: 10, asrEngine: "", diarizerEngine: "",
             previewText: said, directoryPath: root.appendingPathComponent(id).path, searchIndexText: said,
@@ -113,7 +115,10 @@ final class SemanticSearchTests: XCTestCase {
         XCTAssertNil(MeetingSemanticSearch.document(for: record("a", words, status: .recording)))
         XCTAssertNil(MeetingSemanticSearch.document(for: record("a", "")))
         XCTAssertNotNil(MeetingSemanticSearch.document(for: record("a", words)))
-        XCTAssertEqual(MeetingSemanticSearch.readableIDs([record("a", words, encrypted: true), record("b", words)]), ["b"])
+        let open = record("b", words)
+        XCTAssertEqual(MeetingSemanticSearch.readable(
+            [record("a", words, encrypted: true), open, record("c", words, status: .recording), record("d", "")]),
+            ["b": try XCTUnwrap(MeetingSemanticSearch.document(for: open)).version])
 
         let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
         XCTAssertEqual(try related(index, "budget deadline", [record("a", words, ambient: true, encrypted: true)]), [])
@@ -148,13 +153,231 @@ final class SemanticSearchTests: XCTestCase {
     /// Sealed by the recorder, in another process: the record still says it is open.
     func testASessionSealedOnDiskIsNotReturned() throws {
         let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
-        let folder = root.appendingPathComponent("money")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         XCTAssertEqual(try related(index, "budget deadline").map(\.record.id), ["money"])
-        try Data("{}".utf8).write(to: folder.appendingPathComponent(AmbientVault.envelopeFileName))
-        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: folder))
+        try seal("money")
         XCTAssertEqual(try related(index, "budget deadline"), [])
         XCTAssertFalse(index.documentIDs.contains("money"))
+    }
+
+    private func seal(_ id: String) throws {
+        let folder = root.appendingPathComponent(id)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent(AmbientVault.envelopeFileName))
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: folder))
+    }
+
+    /// Whether or not the search has to do with it: an exact match and one that is far off are
+    /// not among what is found, and must lose their vectors all the same.
+    func testWhatIsSealedOrGoneOnDiskIsNeitherReadNorKept() throws {
+        let away: [(String) throws -> Void] = [
+            { try self.seal($0) },
+            { try FileManager.default.removeItem(at: self.root.appendingPathComponent($0)) },
+        ]
+        for remove in away {
+            for (query, exact) in [("budget deadline", Set(["money"])), ("park puppy", [])] {
+                let records = [
+                    record("money", "Finance needs the spending numbers before the cutoff on Friday."),
+                    record("dog", "We took the puppy for a walk in the park."),
+                ]
+                let provider = FakeEmbeddings(), index = YapSemanticSearchIndex(provider: provider)
+                _ = try related(index, query, records, besides: exact)
+                XCTAssertTrue(index.documentIDs.contains("money"))
+                try remove("money")
+                _ = try related(index, query, records, besides: exact)
+                XCTAssertEqual(index.documentIDs, ["dog"])
+
+                // One that never was in the index is not read in the first place.
+                let read = NSMutableArray(), mutex = NSLock()
+                provider.onAsk = { word in mutex.withLock { read.add(word) } }
+                index.removeAll()
+                _ = try related(index, query, records, besides: exact)
+                XCTAssertFalse(read.contains("spending"))
+                XCTAssertEqual(index.documentIDs, ["dog"])
+                try? FileManager.default.removeItem(at: root.appendingPathComponent("money"))
+            }
+        }
+    }
+
+    /// Sealed by another process after the search looked at the folder, and before it was done.
+    func testASessionSealedOnDiskDuringASearchKeepsNothing() throws {
+        for query in ["budget deadline", "park puppy"] {
+            let records = library
+            let provider = FakeEmbeddings(), index = YapSemanticSearchIndex(provider: provider)
+            let envelope = root.appendingPathComponent("money").appendingPathComponent(AmbientVault.envelopeFileName)
+            provider.onAsk = { if $0 == "cutoff" { try? Data("{}".utf8).write(to: envelope) } }
+            XCTAssertFalse(try related(index, query, records).contains { $0.record.id == "money" })
+            XCTAssertEqual(index.documentIDs, ["flat", "dog"])
+            try FileManager.default.removeItem(at: envelope)
+        }
+    }
+
+    // MARK: On Screen
+
+    private func search(_ gate: MeetingRelatedGate, _ index: YapSemanticSearchIndex) throws -> MeetingRelatedSearch {
+        try XCTUnwrap(MeetingRelatedSearch(gate: gate, library: MeetingSearchIndex(
+            databaseURL: root.appendingPathComponent("unused.sqlite"), semantics: index)))
+    }
+
+    /// The page searches again after an edit, and still has the list from before it: the old words
+    /// are neither found nor read. Not until the library was read again, and then the new ones.
+    func testAnEditIsNotUndoneByAnOldListOfSessions() throws {
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
+        let library = MeetingSearchIndex(databaseURL: root.appendingPathComponent("meetings.sqlite"), semantics: index)
+        defer { library.close() }
+        let gate = MeetingRelatedGate(), old = record("money", "Finance needs the spending numbers before the cutoff on Friday.")
+        let new = record("money", "The landlord sent the rental papers for the flat.")
+        library.upsert(old)
+        let before = try XCTUnwrap(MeetingRelatedSearch(gate: gate, library: library))
+        let found = before.find("budget deadline", in: [old], besides: [])
+        XCTAssertEqual(found.count, 1)
+        library.upsert(new)
+        XCTAssertEqual(before.admit(found, gate: gate, sessions: [old])?.shown(gate), [])
+        let after = try XCTUnwrap(MeetingRelatedSearch(gate: gate, library: library))
+        XCTAssertEqual(after.find("budget deadline", in: [old], besides: []), [])
+        XCTAssertEqual(index.vectorCount, 0)
+        XCTAssertEqual(after.find("apartment lease", in: [new], besides: []).map(\.record.id), ["money"])
+        // Saved again with the same words, as after a new title.
+        library.upsert(record("money", new.searchIndexText, title: "Flat"))
+        XCTAssertFalse(library.isBehind(new))
+        library.remove(id: "money")
+        XCTAssertFalse(library.isBehind(old))
+    }
+
+    func testWhatWasFoundLeavesTheScreenWithTheGate() throws {
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
+        var gate = MeetingRelatedGate()
+        let search = try search(gate, index)
+        let found = search.find("budget deadline", in: library, besides: [])
+        let results = try XCTUnwrap(search.admit(found, gate: gate, sessions: library))
+        XCTAssertEqual(results.shown(gate).map(\.record.id), ["money"])
+        XCTAssertEqual(MeetingRelatedResults().shown(gate), [])
+
+        gate.withdraw()
+        XCTAssertEqual(results.shown(gate), [])
+        XCTAssertNil(search.admit(found, gate: gate, sessions: library), "it was on its way when the gate moved on")
+    }
+
+    /// The generation is the same, and the session is not: nothing has told the page yet.
+    func testWhatWasFoundIsHeldToTheSessionsThereAreNow() throws {
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
+        let gate = MeetingRelatedGate(), search = try search(gate, index), records = library
+        let found = search.find("budget deadline", in: records, besides: [])
+        func shown(_ sessions: [MeetingSessionRecord]) -> [String]? {
+            search.admit(found, gate: gate, sessions: sessions)?.shown(gate).map(\.record.id)
+        }
+        XCTAssertEqual(shown(records), ["money"])
+        XCTAssertEqual(shown(Array(records.dropFirst())), [], "deleted")
+        XCTAssertEqual(shown([record("money", records[0].searchIndexText, encrypted: true)]), [], "sealed")
+        XCTAssertEqual(shown([record("money", "The puppy is in the park.")]), [], "edited")
+        try seal("money")
+        XCTAssertEqual(shown(records), [], "sealed on disk only")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("money"))
+        XCTAssertEqual(shown(records), [], "gone on disk only")
+        library = [record("money", records[0].searchIndexText)] + records.dropFirst()
+        XCTAssertEqual(shown(library), ["money"])
+        index.evict(["money"])
+        XCTAssertEqual(shown(library), [], "evicted")
+    }
+
+    /// Between the click and the seal the list of sessions and the disk are as they were.
+    func testASessionBeingSealedIsNotSearchedAgain() throws {
+        let words = "Finance needs the spending numbers before the cutoff on Friday."
+        let records = [record("meeting", words), record("moment", words, ambient: true), record("other", words, ambient: true)]
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
+        var gate = MeetingRelatedGate()
+        func found() throws -> Set<String> {
+            Set(try search(gate, index).find("budget deadline", in: records, besides: []).map(\.record.id))
+        }
+        gate.withhold(["moment"])
+        XCTAssertEqual(try found(), ["meeting", "other"])
+        gate.withhold(["moment"])
+        gate.release(["moment"])
+        XCTAssertEqual(try found(), ["meeting", "other"], "sealed and forgotten, and only one of them is done")
+        gate.release(["moment"])
+        XCTAssertEqual(try found(), ["meeting", "moment", "other"])
+        gate.withhold(nil)
+        XCTAssertEqual(try found(), ["meeting"])
+        gate.release(nil)
+        XCTAssertEqual(try found(), ["meeting", "moment", "other"])
+        XCTAssertEqual(gate.generation, 6)
+    }
+
+    @MainActor
+    func testTheStoreMovesTheGateOnBeforeItReturns() throws {
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.homeCoverRoots = (covers: root, meetings: root)
+        let moment = record("moment", "The puppy is in the park.", ambient: true)
+        var last = store.relatedGate.generation
+        func moved(_ what: String, line: UInt = #line) {
+            XCTAssertGreaterThan(store.relatedGate.generation, last, what, line: line)
+            last = store.relatedGate.generation
+        }
+        store.setPreviewAmbient(sessions: [moment], cues: [], loops: [], snapshot: .init())
+        moved("the library was read again")
+        store.meetingsRevision &+= 1
+        moved("an edit")
+        store.ambientMomentsWillSeal(["moment"])
+        moved("a seal")
+        XCTAssertFalse(store.relatedGate.allows(moment))
+        store.ambientMomentsDidSeal(["moment"])
+        moved("a seal is over")
+        XCTAssertTrue(store.relatedGate.allows(moment))
+        store.withholdRelated(nil)
+        moved("Forget")
+        XCTAssertFalse(store.relatedGate.allows(moment))
+        store.releaseRelated(nil)
+        moved("Forget is over")
+        NotificationCenter.default.post(name: MeetingSearchIndex.didForget, object: MeetingSearchIndex.shared)
+        moved("the index forgot a session")
+    }
+
+    @MainActor
+    func testTheIndexTellsWhenItForgets() throws {
+        let index = MeetingSearchIndex(databaseURL: root.appendingPathComponent("meetings.sqlite"))
+        defer { index.close() }
+        let told = NSMutableArray()
+        let watch = MeetingRelatedWatch(index) { told.add(Thread.isMainThread) }
+        index.upsert(library[0])
+        XCTAssertEqual(told.count, 1)
+        index.remove(id: "money")
+        XCTAssertEqual(told.count, 2, "deleted on the main thread: told before it returns")
+        // The recorder, on its own thread: told on the main thread, and once for many.
+        let other = library[1], done = DispatchGroup()
+        DispatchQueue.global().async(group: done) { for _ in 0..<5 { index.upsert(other) } }
+        done.wait()
+        XCTAssertEqual(told.count, 2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(told as? [Bool], [true, true, true])
+        withExtendedLifetime(watch) {}
+    }
+
+    /// What was found is only ever read through the gate, and leaves with the moment.
+    func testThePagesReadWhatWasFoundThroughTheGate() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
+        func source(_ file: String) throws -> String {
+            try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+        }
+        func body(_ start: String, _ text: String) throws -> String {
+            let rest = try XCTUnwrap(text.components(separatedBy: start).dropFirst().first, start)
+            return try XCTUnwrap(rest.components(separatedBy: "\n    }\n").first)
+        }
+        let ambient = try source("Meeting/AmbientTimelineView.swift")
+        for start in ["private func forget(_ m: AmbientTimelineMoment) {", "private func lockPlaintextMoment(_ m: AmbientTimelineMoment) {"] {
+            XCTAssertTrue(try body(start, ambient).contains("page.dropRelated()"), start)
+        }
+        let reads = ambient.components(separatedBy: "\n").filter {
+            ($0.contains("page.related") || $0.contains("page.relatedLines")) && !$0.contains("page.relatedGeneration") && !$0.contains("page.related = ")
+                && !$0.contains("page.relatedLines = ")
+        }
+        XCTAssertEqual(reads.count, 2, "\(reads)")
+        XCTAssertTrue(reads.allSatisfy { $0.contains("showsRelated ?") }, "\(reads)")
+        for line in try source("Meeting/MeetingViews.swift").components(separatedBy: "\n")
+        where line.contains("librarySearchRelated") && !line.contains("librarySearchRelated = ") {
+            XCTAssertTrue(line.contains("librarySearchRelated.shown(store.relatedGate)"), line)
+        }
+        let app = try source("App.swift")
+        XCTAssertEqual(app.components(separatedBy: "withholdRelated(").count, 3)
+        XCTAssertEqual(app.components(separatedBy: "releaseRelated(").count, 3)
     }
 
     func testALockedMomentIsNotAmongTheRelatedOnes() throws {
@@ -195,7 +418,7 @@ final class SemanticSearchTests: XCTestCase {
                                  ("AmbientTimelineView.swift", "func loadDocs() async {")] {
             let source = try String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
             let body = try XCTUnwrap(source.components(separatedBy: function).dropFirst().first)
-            let ticket = try XCTUnwrap(body.range(of: ".ticket()")), wait = try XCTUnwrap(body.range(of: "await "))
+            let ticket = try XCTUnwrap(body.range(of: ".relatedSearch()")), wait = try XCTUnwrap(body.range(of: "await "))
             XCTAssertLessThan(ticket.lowerBound, wait.lowerBound, file)
         }
     }
@@ -249,7 +472,8 @@ final class SemanticSearchTests: XCTestCase {
     /// Not a word of what was said, nor a vector of it, is written by this.
     func testNothingIsWrittenToDisk() throws {
         let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
-        _ = try related(index, "budget deadline")
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+        XCTAssertEqual(try related(index, "budget deadline").count, 1)
+        // The folders of the sessions, which the test made, and nothing in them.
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: root.path).sorted(), ["dog", "flat", "money"])
     }
 }

@@ -236,7 +236,7 @@ final class YapSemanticSearchTests: XCTestCase {
         XCTAssertEqual(index.documentIDs, ["home", "trip", "dog"])
         XCTAssertEqual(index.current(hits, ticket: ticket), [])
         XCTAssertEqual(index.search("budget deadline", in: library, ticket: ticket), [])
-        index.retain(only: [])
+        index.retain(only: [:])
         XCTAssertEqual(index.vectorCount, 0, "a word nobody says any more is still there")
         XCTAssertEqual(index.search("apartment lease", in: library, ticket: ticket), [])
         XCTAssertEqual(try ids("apartment lease", index), ["home"])
@@ -271,6 +271,127 @@ final class YapSemanticSearchTests: XCTestCase {
                 XCTAssertFalse(index.documentIDs.contains("money"), moment)
             }
         }
+    }
+
+    private func versions(_ documents: [YapSemanticDocument]) -> [String: Int] {
+        Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0.version) })
+    }
+
+    /// Deleted while its very first vectors are being made: it is not in the index yet, so there
+    /// is nothing there to forget.
+    func testAFirstBuildDoesNotOutliveTheDocument() throws {
+        let edited = document("money", "The puppy walked home early today.")
+        for (now, left) in [([library[1], library[2], library[3]], ["home", "trip", "dog"]),
+                            ([edited, library[1], library[2], library[3]], ["home", "trip", "dog"])] {
+            for knewIt in [true, false] {
+                let provider = FakeEmbeddings()
+                let index = YapSemanticSearchIndex(provider: provider)
+                if knewIt { index.retain(only: versions(library)) }
+                let ticket = try XCTUnwrap(index.ticket()), next = versions(now)
+                provider.onAsk = { if $0 == "spending" { index.retain(only: next) } }
+                XCTAssertEqual(index.search("budget deadline", in: library, ticket: ticket), [])
+                provider.onAsk = nil
+                XCTAssertFalse(index.documentIDs.contains("money"))
+                // The others are the same as at the ticket, where that is known, and go on.
+                XCTAssertEqual(index.documentIDs, knewIt ? Set(left) : [])
+                XCTAssertEqual(index.search("budget deadline", in: library, ticket: ticket), [])
+                XCTAssertEqual(try ids("puppy", index, now).contains("money"), now.count == 4)
+            }
+        }
+    }
+
+    func testWhatWasEditedIsNotFoundWithAnOldTicket() throws {
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
+        index.retain(only: versions(library))
+        let ticket = try XCTUnwrap(index.ticket())
+        let hits = index.search("budget deadline", in: library, ticket: ticket)
+        XCTAssertEqual(hits.map(\.documentID), ["money"])
+        index.retain(only: versions(library))
+        XCTAssertEqual(index.current(hits, ticket: ticket), hits, "nothing changed")
+        XCTAssertTrue(index.documentIDs.contains("money"))
+
+        var changed = versions(library)
+        changed["money"]! += 1
+        index.retain(only: changed)
+        XCTAssertFalse(index.documentIDs.contains("money"))
+        XCTAssertEqual(index.current(hits, ticket: ticket), [])
+        // Changed back, or gone and back: still not what the old ticket was taken for.
+        index.retain(only: versions(library))
+        XCTAssertEqual(index.search("budget deadline", in: library, ticket: ticket), [])
+        index.retain(only: [:])
+        index.retain(only: versions(library))
+        XCTAssertEqual(index.search("apartment lease", in: library, ticket: ticket), [])
+        XCTAssertEqual(try ids("budget deadline", index), ["money"])
+    }
+
+    /// `retain` forgets which ones were evicted, and must not make their old tickets good again.
+    func testAnEvictionOutlastsTheNextRetain() throws {
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings())
+        index.retain(only: versions(library))
+        let ticket = try XCTUnwrap(index.ticket())
+        index.evict(["money"])
+        XCTAssertEqual(index.remembered.evictions, 1)
+        index.retain(only: versions(library))
+        XCTAssertEqual(index.remembered.evictions, 0)
+        XCTAssertEqual(index.search("budget deadline", in: library, ticket: ticket), [])
+        XCTAssertEqual(index.search("apartment lease", in: library, ticket: ticket).map(\.documentID), ["home"])
+    }
+
+    func testEvictionsAreNotRememberedForEver() throws {
+        var small = YapSemanticSearchIndex.Configuration()
+        small.rememberedEvictions = 8
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings(), configuration: small)
+        let ticket = try XCTUnwrap(index.ticket())
+        for turn in 0..<100 {
+            index.evict([turn == 0 ? "money" : "d\(turn)"])
+            XCTAssertLessThanOrEqual(index.remembered.evictions, 8)
+        }
+        XCTAssertEqual(index.search("budget deadline", in: library, ticket: ticket), [], "forgotten, and so allowed again")
+        XCTAssertEqual(try ids("budget deadline", index), ["money"])
+    }
+
+    func testOneEndlessDocumentStaysWithinTheCap() throws {
+        let turn = "Finance needs the spending numbers before the cutoff."
+        let endless = YapSemanticDocument(id: "endless", passages: (0..<500).map {
+            YapSemanticPassage(id: "\($0)", text: $0 == 499 ? "The landlord sent the rental papers for the flat." : turn)
+        })
+        for path in [\YapSemanticSearchIndex.Configuration.passagesPerDocument, \.cachedPassages, \.passagesPerSearch] {
+            var small = YapSemanticSearchIndex.Configuration()
+            small[keyPath: path] = 20
+            let provider = FakeEmbeddings(usesWords: false)
+            let index = YapSemanticSearchIndex(provider: provider, configuration: small)
+            XCTAssertEqual(try ids("budget deadline", index, [endless]), ["endless"])
+            // Twenty turns and the query.
+            XCTAssertLessThanOrEqual(provider.asked.count, 21)
+            XCTAssertLessThanOrEqual(index.vectorCount, 20)
+            XCTAssertEqual(try ids("apartment lease", index, [endless]), [], "past the cap")
+        }
+    }
+
+    func testDocumentsWithNothingInThemAreNotKept() throws {
+        var small = YapSemanticSearchIndex.Configuration()
+        small.rememberedEmpties = 10
+        let index = YapSemanticSearchIndex(provider: FakeEmbeddings(), configuration: small)
+        let read = NSMutableArray()
+        let empty = (0..<50).map { number in
+            YapSemanticDocument(id: "e\(number)", version: 1) {
+                read.add(number)
+                return [YapSemanticPassage(id: "p", text: number % 2 == 0 ? "Yeah." : "The xylograph of the budget")]
+            }
+        }
+        XCTAssertEqual(try ids("budget deadline", index, empty), [])
+        XCTAssertEqual(index.documentIDs, [])
+        XCTAssertEqual(index.vectorCount, 0, "one known word is not a passage, and is not kept")
+        XCTAssertLessThanOrEqual(index.remembered.empties, 10)
+        // Those that are remembered are not read again, until they change or are forgotten.
+        read.removeAllObjects()
+        _ = try ids("budget deadline", index, [empty[49]])
+        XCTAssertEqual(read.count, 0)
+        index.evict(["e49"])
+        _ = try ids("budget deadline", index, [empty[49]])
+        XCTAssertEqual(read.count, 1)
+        index.setLocked(true)
+        XCTAssertEqual(index.remembered.empties, 0)
     }
 
     func testACancelledSearchStopsAndSaysNothing() throws {

@@ -546,6 +546,7 @@ struct HomeNotetakerView: View {
     /// Background-computed SQLite FTS5 + transcript search matches so `body` never does synchronous DB/disk I/O.
     @State private var librarySearchResults: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = []
     @State private var librarySearchCompletedQuery: String = ""
+    @State private var librarySearchRelated = MeetingRelatedResults()
     /// Adaptive 3-stop palette & cover state scoped strictly to `activeMeetingCoverMeetingId`.
     @State private var activeMeetingCoverMeetingId: String? = nil
     @State private var activeMeetingCoverPalette: CoverColorPalette? = nil
@@ -648,11 +649,12 @@ struct HomeNotetakerView: View {
     }
 
     private var librarySearchTaskKey: String {
-        "\(librarySearchQuery)|\(store.meetingsRevision)|\(store.meetingSessions.count)|\(store.activeMeetingId ?? "")"
+        "\(librarySearchQuery)|\(store.meetingsRevision)|\(store.meetingSessions.count)|\(store.activeMeetingId ?? "")|\(store.relatedGate.generation)"
     }
 
     @MainActor
     private func runLibrarySearch() async {
+        librarySearchRelated = MeetingRelatedResults()
         let libQuery = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if libQuery.isEmpty {
             librarySearchResults = []
@@ -662,8 +664,7 @@ struct HomeNotetakerView: View {
         let savedSessions = store.homeLibrary.sessions
         // Taken with the sessions, before any wait: one that is sealed or deleted after this is
         // neither found by what it means nor taken into that index again.
-        let semantics = MeetingSearchIndex.shared.semantics
-        let ticket = semantics?.ticket()
+        let relatedSearch = store.relatedSearch()
         try? await Task.sleep(nanoseconds: 120_000_000)
         guard !Task.isCancelled else { return }
         let computed: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = await Task.detached(
@@ -690,13 +691,13 @@ struct HomeNotetakerView: View {
         librarySearchCompletedQuery = libQuery
 
         // The ones with the words are on screen. The ones about the same thing go under them.
-        guard let semantics, let ticket else { return }
+        guard let relatedSearch else { return }
         let exact = Set(computed.map(\.session.id))
-        let related = await PageLoading.run {
-            MeetingSemanticSearch.related(to: libQuery, in: savedSessions, besides: exact, index: semantics, ticket: ticket)
-        }
-        guard !Task.isCancelled, !related.isEmpty else { return }
-        librarySearchResults = computed + related.map { ($0.record, $0.match) }
+        let found = await PageLoading.run { relatedSearch.find(libQuery, in: savedSessions, besides: exact) }
+        guard !Task.isCancelled,
+              let admitted = relatedSearch.admit(found, gate: store.relatedGate, sessions: store.meetingSessions)
+        else { return }
+        librarySearchRelated = admitted
     }
 
     private var canvasWithCoverLifecycle: some View {
@@ -1007,7 +1008,7 @@ struct HomeNotetakerView: View {
                     return []
                 }
                 if librarySearchCompletedQuery == libQuery {
-                    return librarySearchResults
+                    return librarySearchResults + librarySearchRelated.shown(store.relatedGate).map { ($0.record, $0.match) }
                 }
                 // While the debounced background SQLite FTS5 + transcript search is running,
                 // keep the list responsive with zero-I/O metadata filtering.
