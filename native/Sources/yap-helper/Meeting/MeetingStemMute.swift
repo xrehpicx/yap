@@ -53,8 +53,14 @@ struct MeetingMuteState {
 /// `begin`, `setMuted` and `end` are called on the main thread. The calls into macOS are made
 /// in that order on a queue of their own: starting a recording does not wait for them.
 ///
+/// Where two quick squeezes mark the moment, a squeeze that mutes does so at once, and the second
+/// one unmutes again. One that is to unmute waits until no second one can come, with the mic
+/// silenced and macOS told that it still is: nobody is heard for the length of a pair just
+/// because they marked something.
+///
 /// Each mute and unmute gets its number (`MeetingMuteStamp`) as it is made, before anything can
-/// hold it up. The gate and `MeetingController` refuse one that comes after a later one.
+/// hold it up. The gate and `MeetingController` refuse one that comes after a later one. A squeeze
+/// that is held up while the setting is switched does nothing any more.
 final class MeetingStemMute: @unchecked Sendable {
     /// What macOS offers for it. A test brings its own.
     struct System {
@@ -111,9 +117,15 @@ final class MeetingStemMute: @unchecked Sendable {
     private var claim: Claim?
     /// What a squeeze does. `nil`: nothing, and macOS is left alone.
     private var mode: AirPodsStemPinchMode?
+    /// Goes up with every change of `mode`: what was squeezed under another is not acted on.
+    private var modeChanges = 0
     /// macOS has a handler of Yap's, or is about to be given one.
     private var isListening = false
     private var pinches = StemPinchDetector()
+    /// The squeeze that is to unmute, by its number, while it waits for a second one. The gate
+    /// stays closed.
+    private var heldUnmute: UInt64?
+    private let heldUnmuteDelay: TimeInterval
     private let uptime: () -> TimeInterval
     /// The stem was squeezed to mark the moment. On the main thread, and set there before the
     /// first recording.
@@ -124,16 +136,19 @@ final class MeetingStemMute: @unchecked Sendable {
     /// - Parameters:
     ///   - mode: what a squeeze does, until `setMode` says otherwise. Nothing, unless told.
     ///   - checkDelay: how long after a call that was refused macOS is asked how things are.
+    ///   - heldUnmuteDelay: how long a squeeze that is to unmute waits for a second one.
     ///   - willSilence: runs on macOS's thread just before the mic is silenced or heard again. A
     ///     test holds a squeeze up there.
     init(
         system: System = .audioApplication, mode: AirPodsStemPinchMode? = nil, checkDelay: TimeInterval = 0.3,
+        heldUnmuteDelay: TimeInterval = StemPinchDetector.doublePinchWindow,
         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         willSilence: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         self.system = system
         self.mode = mode
         self.checkDelay = checkDelay
+        self.heldUnmuteDelay = heldUnmuteDelay
         self.uptime = uptime
         self.willSilence = willSilence
     }
@@ -142,17 +157,20 @@ final class MeetingStemMute: @unchecked Sendable {
     /// main thread, and at once, also while something is being recorded. Switched off, the handler
     /// is taken away, and before that a mute of Yap's own is lifted. One that is not Yap's stays:
     /// macOS is told nothing about it. A mic that is muted in Yap stays muted: switching this off
-    /// is not a reason to record somebody.
+    /// is not a reason to record somebody. Nor does a squeeze that macOS has told of before this
+    /// change the mic after it, however long it was held up.
     func setMode(_ next: AirPodsStemPinchMode?) {
         lock.lock()
         guard mode != next else { return lock.unlock() }
         mode = next
-        pinches.reset()
+        modeChanges += 1
+        endPair()
         guard isActive, let claim else { return lock.unlock() }
         let wasListening = isListening
         isListening = next != nil
         sequence += 1
         lastRequest = sequence
+        claim.gate.refuseMutes(before: sequence, owner: claim.owner)
         let request = MeetingMuteStamp(generation: generation, sequence: sequence)
         lock.unlock()
         let muted = next?.mutes == true && claim.gate.isMuted
@@ -221,44 +239,94 @@ final class MeetingStemMute: @unchecked Sendable {
 
     /// macOS has called the handler: for a squeeze, or for what Yap has told it.
     private func answer(_ muted: Bool, in generation: Int, claim: Claim) {
-        guard let call = receive(muted, in: generation) else { return }
-        if call.mode.mutes {
+        guard let call = receive(muted, in: generation, claim: claim) else { return }
+        switch call.effect {
+        case .setsGate:
             willSilence(muted)
-            if call.stamp.generation == generation,
-               claim.gate.setMuted(muted, owner: claim.owner, sequence: call.stamp.sequence) {
-                noteOwnMute(muted, at: call.stamp.sequence)
+            if set(muted, by: call, in: generation, claim: claim) {
                 report(muted, at: call.stamp, to: claim.onChange)
             } else {
                 check(after: call.sequence, claim: claim)
             }
-        } else if call.isSqueeze {
-            // The squeeze has muted Yap as far as macOS and the AirPods know. It was a mark, and
-            // the gate was never closed.
-            noteOwnMute(muted, at: call.stamp.sequence)
-            unmuteSystem()
+        case .check:
+            check(after: call.sequence, claim: claim)
+        case .leavesGate:
+            // The squeeze has switched the mute as far as macOS and the AirPods know, and Yap is
+            // as it was.
+            tellSystem(call.mode.mutes, as: call)
+            if let held = call.held { unmuteLater(held, claim: claim) }
+        case .nothing:
+            break
         }
         guard call.marks else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isCurrent(generation) else { return }
+            guard let self, self.isCurrent(generation), self.isCurrent(call) else { return }
             self.onMark()
         }
     }
 
-    private func noteOwnMute(_ muted: Bool, at sequence: UInt64) {
-        lock.withLock {
-            guard sequence >= ownedAt else { return }
-            ownsMute = muted
-            ownedAt = sequence
+    /// Whether the squeeze still counts is asked under the lock that `setMode` and `end` take, and
+    /// the gate is changed under it too: neither can come in between.
+    private func set(_ muted: Bool, by call: Call, in generation: Int, claim: Claim) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isActive, generation == self.generation, call.stamp.generation == generation,
+              call.modeChanges == modeChanges,
+              claim.gate.setMuted(muted, owner: claim.owner, sequence: call.stamp.sequence) else { return false }
+        noteOwnMuteLocked(muted, at: call.stamp.sequence)
+        return true
+    }
+
+    /// No second squeeze has come once a pair's time is up: the first one unmutes.
+    private func unmuteLater(_ held: UInt64, claim: Claim) {
+        queue.asyncAfter(deadline: .now() + heldUnmuteDelay) { [weak self] in
+            guard let self, let stamp = self.releaseHeldUnmute(held, claim: claim) else { return }
+            self.report(false, at: stamp, to: claim.onChange)
+            try? self.tell(false, request: stamp)
         }
     }
 
-    private func unmuteSystem() {
+    /// `nil` when something has come in between: a second squeeze, the Mute chip, a change of the
+    /// setting or the end of the recording.
+    private func releaseHeldUnmute(_ held: UInt64, claim: Claim) -> MeetingMuteStamp? {
         lock.lock()
+        defer { lock.unlock() }
+        guard isActive, heldUnmute == held else { return nil }
+        endPair()
+        sequence += 1
+        guard claim.gate.setMuted(false, owner: claim.owner, sequence: sequence) else { return nil }
+        lastRequest = sequence
+        return MeetingMuteStamp(generation: generation, sequence: sequence)
+    }
+
+    /// Under the lock.
+    private func endPair() {
+        pinches.reset()
+        heldUnmute = nil
+    }
+
+    private func noteOwnMute(_ muted: Bool, at sequence: UInt64) {
+        lock.withLock { noteOwnMuteLocked(muted, at: sequence) }
+    }
+
+    private func noteOwnMuteLocked(_ muted: Bool, at sequence: UInt64) {
+        guard sequence >= ownedAt else { return }
+        ownsMute = muted
+        ownedAt = sequence
+    }
+
+    /// Puts macOS back after a squeeze that has not changed Yap.
+    private func tellSystem(_ muted: Bool, as call: Call) {
+        lock.lock()
+        // Switched or ended since: `setMode` and `end` see to macOS themselves.
+        guard isActive, call.stamp.generation == generation, call.modeChanges == modeChanges else {
+            return lock.unlock()
+        }
         sequence += 1
         lastRequest = sequence
         let request = MeetingMuteStamp(generation: generation, sequence: sequence)
         lock.unlock()
-        queue.async { [self] in try? tell(false, request: request) }
+        queue.async { [self] in try? tell(muted, request: request) }
     }
 
     /// Muted or unmuted in Yap: silences the mic, or lets it be heard, at once, and tells macOS
@@ -268,13 +336,14 @@ final class MeetingStemMute: @unchecked Sendable {
     @discardableResult
     func setMuted(_ muted: Bool) -> MeetingMuteStamp? {
         lock.lock()
-        let claim = isActive ? claim : nil
+        defer { lock.unlock() }
+        guard isActive, let claim else { return nil }
+        endPair()
         sequence += 1
-        let tellsSystem = claim != nil && mode?.mutes == true
+        let tellsSystem = mode?.mutes == true
         if tellsSystem { lastRequest = sequence }
         let stamp = MeetingMuteStamp(generation: generation, sequence: sequence)
-        lock.unlock()
-        guard let claim, claim.gate.setMuted(muted, owner: claim.owner, sequence: stamp.sequence) else { return nil }
+        guard claim.gate.setMuted(muted, owner: claim.owner, sequence: stamp.sequence) else { return nil }
         if tellsSystem {
             queue.async { [self] in try? tell(muted, request: stamp) }
         }
@@ -313,7 +382,7 @@ final class MeetingStemMute: @unchecked Sendable {
         lastRequest = sequence
         isActive = active
         self.claim = claim
-        pinches.reset()
+        endPair()
         // An answer to the recording before may still come. One from further back will not.
         unanswered.removeAll { $0.stamp.generation < generation - 2 }
         return MeetingMuteStamp(generation: generation, sequence: sequence)
@@ -326,14 +395,27 @@ final class MeetingStemMute: @unchecked Sendable {
         var stamp: MeetingMuteStamp
         /// The number of the call itself.
         var sequence: UInt64
-        var isSqueeze: Bool
-        var marks: Bool
         var mode: AirPodsStemPinchMode
+        var modeChanges: Int
+        var effect = Effect.setsGate
+        var marks = false
+        /// The number of the squeeze, when it is to unmute if no second one comes.
+        var held: UInt64?
+
+        enum Effect {
+            /// The mic is silenced, or heard again.
+            case setsGate
+            /// The mic stays as it is, and macOS is put right.
+            case leavesGate
+            /// Nobody can tell yet whether this was a squeeze: macOS is asked in a moment.
+            case check
+            case nothing
+        }
     }
 
     /// macOS has called the handler of the recording `other`. `nil` when that one is over, or
     /// when a squeeze does nothing any more.
-    private func receive(_ muted: Bool, in other: Int) -> Call? {
+    private func receive(_ muted: Bool, in other: Int, claim: Claim) -> Call? {
         lock.lock()
         defer { lock.unlock() }
         var answered: MeetingMuteStamp?
@@ -342,13 +424,56 @@ final class MeetingStemMute: @unchecked Sendable {
         }
         guard isActive, generation == other, let mode else { return nil }
         sequence += 1
-        var marks = false
-        if answered == nil {
-            marks = mode.mutes ? mode.marksOnDoublePinch && pinches.pinch(at: uptime()) : true
-        }
-        return Call(
+        var call = Call(
             stamp: answered ?? MeetingMuteStamp(generation: generation, sequence: sequence),
-            sequence: sequence, isSqueeze: answered == nil, marks: marks, mode: mode)
+            sequence: sequence, mode: mode, modeChanges: modeChanges)
+        if answered == nil {
+            // Yap takes it, and with it the mute. Noted at once, for a switch-off that comes next.
+            noteOwnMuteLocked(muted, at: sequence)
+            squeeze(muted, gate: claim.gate, call: &call)
+        } else if !mode.mutes {
+            call.effect = .nothing
+        } else if mode.marksOnDoublePinch, !muted, claim.gate.isMuted {
+            // Yap asks macOS to unmute only once the gate is open, so this is out of date, or a
+            // squeeze that looks like an answer. Neither opens the gate at once.
+            call.effect = .check
+        }
+        return call
+    }
+
+    /// Under the lock. What a squeeze does that has left macOS's mute at `muted`.
+    private func squeeze(_ muted: Bool, gate: CollabSourceZeroGate, call: inout Call) {
+        guard call.mode.mutes else {
+            call.effect = .leavesGate
+            call.marks = true
+            return
+        }
+        guard call.mode.marksOnDoublePinch else { return }
+        if heldUnmute != nil {
+            // The second one, whatever it has made of macOS's mute. Too late for a pair, it was
+            // to mute again. The mic stays silenced in both cases.
+            call.effect = .leavesGate
+            call.marks = pinches.pinch(at: uptime())
+            endPair()
+        } else if muted {
+            endPair()
+            // Of a pair only when it has silenced somebody who was heard: only then does the
+            // second one unmute.
+            if !gate.isMuted { _ = pinches.pinch(at: uptime()) }
+        } else if pinches.pinch(at: uptime()) {
+            call.marks = true
+        } else if gate.isMuted {
+            hold(&call)
+        } else {
+            endPair()
+        }
+    }
+
+    /// Under the lock, and with `pinches` told of the squeeze.
+    private func hold(_ call: inout Call) {
+        heldUnmute = call.sequence
+        call.held = call.sequence
+        call.effect = .leavesGate
     }
 
     /// A call that was refused as an old answer looks the same as a squeeze whose turn it was,
@@ -357,22 +482,41 @@ final class MeetingStemMute: @unchecked Sendable {
     /// settles it as well, and nothing is asked.
     private func check(after sequence: UInt64, claim: Claim) {
         queue.asyncAfter(deadline: .now() + checkDelay) { [weak self] in
-            guard let self, let stamp = self.stampForCheck(after: sequence) else { return }
+            guard let self, var call = self.callForCheck(after: sequence) else { return }
             let muted = self.system.isMuted()
-            guard claim.gate.setMuted(muted, owner: claim.owner, sequence: stamp.sequence) else { return }
-            self.noteOwnMute(muted, at: stamp.sequence)
-            self.report(muted, at: stamp, to: claim.onChange)
+            if !muted, call.mode.marksOnDoublePinch {
+                // Never unmutes from here, whatever has come in between.
+                guard self.holdsUnmute(by: &call, claim: claim) else { return }
+                self.tellSystem(true, as: call)
+                if let held = call.held { self.unmuteLater(held, claim: claim) }
+            } else if self.set(muted, by: call, in: call.stamp.generation, claim: claim) {
+                self.report(muted, at: call.stamp, to: claim.onChange)
+            }
         }
+    }
+
+    /// It was a squeeze that is to unmute, and it waits for a second one like any other.
+    private func holdsUnmute(by call: inout Call, claim: Claim) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isActive, call.modeChanges == modeChanges, sequence == call.sequence,
+              claim.gate.isMuted else { return false }
+        endPair()
+        _ = pinches.pinch(at: uptime())
+        hold(&call)
+        return true
     }
 
     /// `nil` when there is nothing to check, or when macOS has not carried out the last request:
     /// what it has then is older than what the user asked for.
-    private func stampForCheck(after other: UInt64) -> MeetingMuteStamp? {
+    private func callForCheck(after other: UInt64) -> Call? {
         lock.lock()
         defer { lock.unlock() }
-        guard isActive, mode?.mutes == true, sequence == other, lastTaken == lastRequest else { return nil }
+        guard isActive, let mode, mode.mutes, sequence == other, lastTaken == lastRequest else { return nil }
         sequence += 1
-        return MeetingMuteStamp(generation: generation, sequence: sequence)
+        return Call(
+            stamp: MeetingMuteStamp(generation: generation, sequence: sequence),
+            sequence: sequence, mode: mode, modeChanges: modeChanges)
     }
 
     private func report(
@@ -406,6 +550,11 @@ final class MeetingStemMute: @unchecked Sendable {
         noteOwnMute(muted, at: stamp.sequence)
         guard system.isMuted() == muted else { return }
         lock.withLock { lastTaken = request.sequence }
+    }
+
+    /// Whether the setting is still the one the squeeze was made under.
+    private func isCurrent(_ call: Call) -> Bool {
+        lock.withLock { call.modeChanges == modeChanges }
     }
 
     private func isCurrent(_ other: Int) -> Bool {

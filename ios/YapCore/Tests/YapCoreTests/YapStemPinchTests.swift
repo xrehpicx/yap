@@ -113,25 +113,91 @@ final class YapStemPinchTests: XCTestCase {
 
     // MARK: Mute, Twice to Mark
 
-    func testTwoQuickSqueezesMarkAndLeaveTheMicrophoneAsItWas() {
-        for startsMuted in [false, true] {
-            var stem = YapStemMute(mode: .privacyMuteAndDoublePinchMark)
-            stem.isRecording = true
-            stem.isPaused = startsMuted
-            func squeeze(at time: TimeInterval) -> Response {
-                let response = stem.squeeze(inputMuted: !stem.isPaused, at: time)
-                if let pause = response.pause { stem.isPaused = pause }
-                return response
-            }
-            XCTAssertEqual(squeeze(at: 10), Response(pause: !startsMuted), "at once: nobody waits for a second one")
-            XCTAssertEqual(squeeze(at: 10.5), Response(pause: startsMuted, marks: true))
-            XCTAssertEqual(stem.isPaused, startsMuted)
-            XCTAssertEqual(stem.wantsInputMuted, startsMuted)
-            // A third is not half of another pair with the second.
-            XCTAssertEqual(squeeze(at: 10.9), Response(pause: !startsMuted))
-            // And a slow one is a squeeze of its own.
-            XCTAssertEqual(squeeze(at: 12), Response(pause: startsMuted))
+    /// A squeeze as the app has it: what it asks for is done, and the input mute put back.
+    private func squeeze(_ stem: inout YapStemMute, at time: TimeInterval) -> Response {
+        let response = stem.squeeze(inputMuted: !stem.isPaused, at: time)
+        if let pause = response.pause { stem.isPaused = pause }
+        return response
+    }
+
+    private func doublePinching(paused: Bool) -> YapStemMute {
+        var stem = YapStemMute(mode: .privacyMuteAndDoublePinchMark)
+        stem.isRecording = true
+        stem.isPaused = paused
+        return stem
+    }
+
+    func testTwoQuickSqueezesMarkAndGoOnRecording() {
+        var stem = doublePinching(paused: false)
+        XCTAssertEqual(squeeze(&stem, at: 10), Response(pause: true), "muting waits for nothing")
+        XCTAssertEqual(squeeze(&stem, at: 10.5), Response(pause: false, marks: true))
+        XCTAssertFalse(stem.isPaused)
+        // A third is not half of another pair with the second.
+        XCTAssertEqual(squeeze(&stem, at: 10.9), Response(pause: true))
+        // And a slow one is a squeeze of its own, which waits.
+        XCTAssertEqual(squeeze(&stem, at: 12), Response())
+        XCTAssertTrue(stem.isUnmuteHeld)
+    }
+
+    /// Nobody who is muted is heard between two squeezes: the first one asks for nothing.
+    func testTwoQuickSqueezesWhileMutedNeverUnmute() {
+        var stem = doublePinching(paused: true)
+        for time in [10.0, 20] {
+            XCTAssertEqual(squeeze(&stem, at: time), Response())
+            XCTAssertTrue(stem.isUnmuteHeld)
+            XCTAssertTrue(stem.wantsInputMuted, "iOS is told to mute again")
+            XCTAssertEqual(stem.squeeze(inputMuted: true, at: time + 0.1), Response(), "which comes back as a notice")
+            XCTAssertTrue(stem.isUnmuteHeld)
+            XCTAssertEqual(squeeze(&stem, at: time + 0.5), Response(marks: true))
+            XCTAssertFalse(stem.isUnmuteHeld)
+            XCTAssertTrue(stem.isPaused)
+            XCTAssertFalse(stem.releaseHeldUnmute(), "nothing is left to unmute")
         }
+    }
+
+    func testOneSqueezeWhileMutedUnmutesOnceAPairsTimeIsUp() {
+        var stem = doublePinching(paused: true)
+        XCTAssertFalse(stem.releaseHeldUnmute())
+        XCTAssertEqual(squeeze(&stem, at: 10), Response())
+        XCTAssertTrue(stem.releaseHeldUnmute())
+        stem.isPaused = false
+        XCTAssertFalse(stem.releaseHeldUnmute(), "once")
+        XCTAssertEqual(squeeze(&stem, at: 10.3), Response(pause: true), "no half of a pair is left of it")
+
+        // Whoever was to release it was late, and the user has squeezed again to mute.
+        stem = doublePinching(paused: true)
+        XCTAssertEqual(squeeze(&stem, at: 10), Response())
+        XCTAssertEqual(squeeze(&stem, at: 11), Response())
+        XCTAssertFalse(stem.releaseHeldUnmute())
+    }
+
+    func testAHeldUnmuteIsDroppedByWhateverComesInBetween() {
+        let changes: [(String, (inout YapStemMute) -> Void)] = [
+            ("switched off", { $0.mode = nil }),
+            ("another mode", { $0.mode = .privacyMute }),
+            ("the meeting ends", { $0.isRecording = false }),
+            ("Resume and Pause are pressed", { $0.isPaused = false; $0.isPaused = true }),
+            ("a dictation", { $0.isDictating = true }),
+            ("Privacy Lock", { $0.isPrivacyLocked = true })
+        ]
+        for (name, change) in changes {
+            var stem = doublePinching(paused: true)
+            XCTAssertEqual(squeeze(&stem, at: 10), Response())
+            change(&stem)
+            XCTAssertFalse(stem.isUnmuteHeld, name)
+            XCTAssertFalse(stem.releaseHeldUnmute(), name)
+        }
+    }
+
+    /// Muted by a squeeze, then resumed and paused with the button: a quick squeeze after that
+    /// does not undo the button.
+    func testThePauseButtonEndsAPair() {
+        var stem = doublePinching(paused: false)
+        XCTAssertEqual(squeeze(&stem, at: 10), Response(pause: true))
+        stem.isPaused = false
+        stem.isPaused = true
+        XCTAssertEqual(squeeze(&stem, at: 10.5), Response())
+        XCTAssertTrue(stem.isUnmuteHeld)
     }
 
     func testAPairDoesNotSpanTwoMeetingsOrTwoModes() {
@@ -162,7 +228,8 @@ final class YapStemPinchTests: XCTestCase {
                 }
                 XCTAssertEqual(stem.wantsInputMuted, wanted, "the lock itself neither mutes nor unmutes")
                 stem.isPrivacyLocked = false
-                XCTAssertNotEqual(stem.squeeze(inputMuted: !wanted, at: 1), Response())
+                let next = stem.squeeze(inputMuted: !wanted, at: 1)
+                XCTAssertTrue(next != Response() || stem.isUnmuteHeld, "and the next one counts")
             }
         }
     }
@@ -174,7 +241,8 @@ final class YapStemPinchTests: XCTestCase {
         stem.isPaused = true
         stem.isPrivacyLocked = true
         stem.isPrivacyLocked = false
-        XCTAssertEqual(stem.squeeze(inputMuted: false, at: 1.2), Response(pause: false))
+        XCTAssertEqual(stem.squeeze(inputMuted: false, at: 1.2), Response(), "the first of its own pair")
+        XCTAssertTrue(stem.isUnmuteHeld)
     }
 
     /// The app hands every change of the lock to the stem, and asks once more before it acts.

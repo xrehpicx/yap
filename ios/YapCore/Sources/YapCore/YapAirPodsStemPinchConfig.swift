@@ -36,7 +36,7 @@ public enum YapAirPodsStemPinchMode: String, Codable, CaseIterable, Identifiable
         case .markMoment:
             return "A squeeze marks the moment. The recording goes on."
         case .privacyMuteAndDoublePinchMark:
-            return "One squeeze mutes or unmutes Yap. Two quick ones mark the moment and leave the microphone as it was."
+            return "One squeeze mutes or unmutes Yap. Two quick ones mark the moment and leave the microphone as it was. Unmuting takes a moment, in case a second one follows."
         }
     }
 }

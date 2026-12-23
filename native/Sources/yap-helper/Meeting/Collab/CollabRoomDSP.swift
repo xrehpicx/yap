@@ -82,6 +82,15 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         return true
     }
 
+    /// Whatever the recording of `owner` made before `sequence`, and has not brought here yet, is
+    /// refused from now on. The mic stays as it is.
+    func refuseMutes(before sequence: UInt64, owner: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == muteOwner else { return }
+        muteSequence = max(muteSequence, sequence)
+    }
+
     /// Under the lock.
     private func changeMuteOwner(now: TimeInterval) -> Int {
         changeMuted(false, now: now)

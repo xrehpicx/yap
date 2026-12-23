@@ -33,7 +33,7 @@ enum AirPodsStemPinchMode: String, Codable, CaseIterable, Identifiable, Sendable
         case .markMoment:
             return "A squeeze marks the moment. The recording goes on."
         case .privacyMuteAndDoublePinchMark:
-            return "One squeeze mutes or unmutes your microphone. Two quick ones mark the moment and leave it as it was."
+            return "One squeeze mutes or unmutes your microphone. Two quick ones mark the moment and leave it as it was. Unmuting takes a moment, in case a second one follows."
         }
     }
 
@@ -48,7 +48,7 @@ extension Config {
 }
 
 /// Tells two squeezes in quick succession from two that have nothing to do with each other.
-/// Every squeeze is acted on as it comes: the second of a pair undoes what the first did.
+/// It only tells. What waits for a second squeeze, and what does not, is `MeetingStemMute`'s to say.
 struct StemPinchDetector: Equatable, Sendable {
     /// The longest time between the two squeezes of a pair.
     static let doublePinchWindow: TimeInterval = 0.6
