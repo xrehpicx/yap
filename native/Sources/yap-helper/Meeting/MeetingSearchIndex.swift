@@ -171,10 +171,6 @@ final class MeetingSearchIndex: @unchecked Sendable {
 
     func remove(id: String) {
         forget(id)
-        // It leaves when it is deleted, with its slides, and when it is sealed: then they are as well.
-        if let slides {
-            DispatchQueue.global(qos: .utility).async { AmbientLocalAttachmentStore.sealSlides(root: slides) }
-        }
         lock.lock()
         defer { lock.unlock() }
         guard let db = openLocked() else { return }

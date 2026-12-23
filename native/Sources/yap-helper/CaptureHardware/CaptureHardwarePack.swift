@@ -31,8 +31,21 @@ final class CaptureHardwarePack: MacSystemPack {
         watch(workspace, NSWorkspace.willSleepNotification) { $0.nobodyIsHere(.screenAsleep) }
         watch(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.nobodyIsHere(.locked) }
         watch(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked")) { $0.nobodyIsHere(.locked) }
-        // A recording sealed while Yap was not there to seal its slides.
-        DispatchQueue.global(qos: .utility).async { AmbientLocalAttachmentStore.sealSlides() }
+        // A recording whose sealing was cut short before its slides were.
+        DispatchQueue.global(qos: .utility).async {
+            let swept = AmbientLocalAttachmentStore.sweepSealedSlides()
+            guard let message = Self.message(swept) else { return }
+            DispatchQueue.main.async { actions.notify("exclamationmark.triangle.fill", message.title, message.detail) }
+        }
+    }
+
+    /// What to say of slides that could not be sealed. Nothing when all were.
+    static func message(_ swept: AmbientLocalAttachmentStore.SlideSweep) -> (title: String, detail: String)? {
+        if swept.readable > 0 {
+            return ("A locked recording has readable slides", "Yap could neither encrypt nor delete \(swept.readable) of them")
+        }
+        guard swept.removed > 0 else { return nil }
+        return ("Slides of a locked recording were deleted", "Yap could not encrypt \(swept.removed) of them")
     }
 
     private func watch(_ center: NotificationCenter, _ name: Notification.Name, _ then: @escaping (CaptureHardwarePack) -> Void) {

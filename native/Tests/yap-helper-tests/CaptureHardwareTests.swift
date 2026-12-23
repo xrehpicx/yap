@@ -1,6 +1,7 @@
 import AppKit
 import CoreMedia
 import CoreMIDI
+import CryptoKit
 import XCTest
 
 @testable import yap_helper
@@ -422,6 +423,7 @@ final class CaptureHardwareTests: XCTestCase {
 
     // MARK: - Slides: at rest
 
+    @discardableResult
     private func keep(_ text: String, in live: MeetingCaptureSignal.Live, at date: Date = Date(), allowed: () -> Bool = { true })
         throws -> AmbientLocalAttachment
     {
@@ -460,7 +462,7 @@ final class CaptureHardwareTests: XCTestCase {
         let plain = try Data(contentsOf: slide.fileURL)
         try seal(live)
         let backend = SoftwareVaultBackend()
-        XCTAssertEqual(AmbientLocalAttachmentStore.sealSlides(root: slidesRoot, meetingsRoot: meetingsRoot, backend: backend), 0)
+        XCTAssertEqual(sweep(backend), .init(sealed: 1))
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: slide.fileURL.path))
         let all = try everything()
@@ -479,8 +481,93 @@ final class CaptureHardwareTests: XCTestCase {
         XCTAssertEqual(try MediaMomentStore.unlock(sealed, reason: "test", environment: environment).data, plain)
         // A second time there is nothing left to do.
         let before = onDisk()
-        XCTAssertEqual(AmbientLocalAttachmentStore.sealSlides(root: slidesRoot, meetingsRoot: meetingsRoot, backend: backend), 0)
+        XCTAssertEqual(sweep(backend), .init())
         XCTAssertEqual(onDisk(), before)
+    }
+
+    private func sweep(_ backend: AmbientVaultKeyBackend) -> AmbientLocalAttachmentStore.SlideSweep {
+        AmbientLocalAttachmentStore.sweepSealedSlides(root: slidesRoot, meetingsRoot: meetingsRoot, backend: backend)
+    }
+
+    private func sealSession(_ live: MeetingCaptureSignal.Live, _ backend: AmbientVaultKeyBackend) throws {
+        try AmbientVault.sealSession(in: live.directory, backend: backend, forgettingVoices: false, slidesRoot: slidesRoot)
+    }
+
+    /// Sealing a session seals its slides before it returns.
+    func testSealingASessionSealsItsSlidesWithIt() throws {
+        let live = try meeting("sealed-1"), open = try meeting("open-1")
+        try Data("the notes".utf8).write(to: live.directory.appendingPathComponent("notes.md"))
+        let slide = try keep("Zanzibar merger", in: live), other = try keep("Lunch menu", in: open)
+        try sealSession(live, SoftwareVaultBackend())
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: live.directory))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: slide.fileURL.path))
+        XCTAssertNil(try everything().range(of: Data("Zanzibar".utf8)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.fileURL.path))
+    }
+
+    /// A session is never sealed around a slide that is not, and nothing of it is lost for trying.
+    func testASessionIsNotSealedWhileASlideCannotBe() throws {
+        let live = try meeting("sealed-1")
+        let notes = live.directory.appendingPathComponent("notes.md")
+        try Data("the notes".utf8).write(to: notes)
+        let slide = try keep("Zanzibar merger", in: live)
+        // The lock cannot read the picture, so it cannot seal it.
+        XCTAssertEqual(chmod(slide.fileURL.path, 0), 0)
+        let backend = SoftwareVaultBackend()
+        XCTAssertThrowsError(try sealSession(live, backend)) {
+            XCTAssertEqual($0 as? AmbientLocalAttachmentError, .slideNotSealed)
+        }
+        XCTAssertFalse(AmbientVault.isSessionEncrypted(in: live.directory))
+        XCTAssertEqual(try Data(contentsOf: notes), Data("the notes".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: live.directory.path).filter { $0.hasSuffix("yapenc") }, [])
+        XCTAssertEqual(records().first?.slideText, "Zanzibar merger")
+        // The same again once it can be.
+        XCTAssertEqual(chmod(slide.fileURL.path, 0o600), 0)
+        try sealSession(live, backend)
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: live.directory))
+        XCTAssertNil(try everything().range(of: Data("Zanzibar".utf8)))
+    }
+
+    /// The lock itself does not tell when the readable copy stays behind.
+    func testASessionIsNotSealedWhileTheReadableSlideWillNotGo() throws {
+        let live = try meeting("sealed-1")
+        let slide = try keep("Zanzibar merger", in: live)
+        let sidecar = slidesRoot.appendingPathComponent("\(slide.id).meta.json")
+        XCTAssertEqual(chflags(sidecar.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(sidecar.path, 0) }
+        XCTAssertThrowsError(try sealSession(live, SoftwareVaultBackend()))
+        XCTAssertFalse(AmbientVault.isSessionEncrypted(in: live.directory))
+        // Sealed all the same, by an older Yap or a crash: it is counted, and told.
+        try seal(live)
+        let swept = sweep(NoSlideKey())
+        XCTAssertEqual(swept.readable, 1)
+        XCTAssertNotNil(CaptureHardwarePack.message(swept))
+    }
+
+    private struct NoSlideKey: AmbientVaultKeyBackend {
+        var isHardwareBacked: Bool { false }
+        var isAvailable: Bool { false }
+        func ensurePublicKey() throws -> (keyId: String, publicKey: P256.KeyAgreement.PublicKey) { throw AmbientVaultError.secureEnclaveUnavailable }
+        func unwrapDEK(envelope: AmbientVaultEnvelope, reason: String, allowAuthReuseSeconds: TimeInterval) throws -> SymmetricKey {
+            throw AmbientVaultError.secureEnclaveUnavailable
+        }
+    }
+
+    /// Already sealed around a slide that cannot be: neither its picture nor its words stay.
+    func testNoSlideOfASealedSessionStaysReadableWithoutAKey() throws {
+        let live = try meeting("sealed-1"), open = try meeting("open-1")
+        try keep("Zanzibar merger", in: live)
+        let other = try keep("Lunch menu", in: open)
+        // This one has lost its picture and has only its words.
+        let words = try keep("Zanzibar again", in: live)
+        try FileManager.default.removeItem(at: words.fileURL)
+        try seal(live)
+        let swept = sweep(NoSlideKey())
+        XCTAssertEqual(swept, .init(sealed: 1, removed: 1))
+        XCTAssertNotNil(CaptureHardwarePack.message(swept))
+        XCTAssertNil(CaptureHardwarePack.message(.init(sealed: 3)))
+        XCTAssertNil(try everything().range(of: Data("Zanzibar".utf8)))
+        XCTAssertEqual(records().map(\.id), [other.id])
     }
 
     func testTheWordsOfASlideGoWithTheSlide() throws {
@@ -677,8 +764,10 @@ final class CaptureHardwareTests: XCTestCase {
     /// The same without CoreMIDI, which not every shell has: the port goes, and what was on its way
     /// from it comes too late.
     func testAPortThatWentIsNotHeardAnyMore() {
-        let source = MIDITriggerSource()
-        source.attach = { _, _ in true }
+        var system = MIDITriggerSource.System()
+        system.connect = { _, _, _ in true }
+        system.disconnect = { _, _ in }
+        let source = MIDITriggerSource(system: system)
         var heard: [String] = []
         source.onEvent = { event, _, device, name in heard.append("\(event) \(device) \(name)") }
         source.onGone = { heard.append("gone \($0)") }
@@ -690,6 +779,41 @@ final class CaptureHardwareTests: XCTestCase {
         // The same number on another endpoint was away in between.
         source.found([8: (endpoint: 81, name: "Pads")])
         XCTAssertEqual(heard.last, "gone midi(8)")
+    }
+
+    /// Every port listened to, then the port that listens, then the client: the same whether it is
+    /// stopped or simply let go of, and once.
+    func testMIDIIsTakenDownInOrderHoweverItEnds() {
+        var done: [String] = []
+        var system = MIDITriggerSource.System()
+        system.connect = { input, endpoint, _ in
+            done.append("connect \(input) \(endpoint)")
+            return endpoint != 90
+        }
+        system.disconnect = { done.append("disconnect \($0) \($1)") }
+        system.disposePort = { done.append("port \($0)") }
+        system.disposeClient = { done.append("client \($0)") }
+        for isStopped in [true, false] {
+            var source: MIDITriggerSource? = MIDITriggerSource(system: system, client: 1, input: 2)
+            var gone: [TriggerDevice] = []
+            source?.onGone = { gone.append($0) }
+            // The last would not be listened to, so there is nothing to let go of.
+            source?.found([7: (endpoint: 70, name: "Pedal"), 8: (endpoint: 80, name: "Pads"), 9: (endpoint: 90, name: "")])
+            done = []
+            if isStopped {
+                source?.stop()
+                XCTAssertEqual(source?.isRunning, false)
+                XCTAssertEqual(gone, [.midi(7), .midi(8)])
+                source?.stop()
+            }
+            source = nil
+            XCTAssertEqual(Set(done.prefix(2)), ["disconnect 2 70", "disconnect 2 80"])
+            XCTAssertEqual(Array(done.dropFirst(2)), ["port 2", "client 1"])
+        }
+        // A client whose port could not be made.
+        done = []
+        MIDITriggerSource(system: system, client: 1).stop()
+        XCTAssertEqual(done, ["client 1"])
     }
 
     /// From a device's own source to the dictation it holds open.
@@ -1038,6 +1162,38 @@ final class CaptureHardwareTests: XCTestCase {
     }
 
     /// What CoreAudio says of this process, and what is planned with it.
+    /// Whatever step CoreAudio refuses, what was made before it goes, once, last first.
+    @available(macOS 14.2, *)
+    func testMutingThatFailsPartWayLeavesNothingBehind() {
+        let id: AudioDeviceIOProcID = { _, _, _, _, _, _, _ in noErr }
+        func done(refusing step: String?) -> (made: Bool, during: [String], after: [String]) {
+            var done: [String] = []
+            var system = AppSilencer.System()
+            system.makeTap = { _ in step == "tap" ? nil : 5 }
+            system.makeDevice = { _ in step == "device" ? nil : 6 }
+            system.makeReader = { _ in step == "reader" ? nil : id }
+            system.start = { _, _ in step != "start" }
+            system.stop = { device, _ in done.append("stop \(device)") }
+            system.destroyReader = { device, _ in done.append("reader \(device)") }
+            system.destroyDevice = { done.append("device \($0)") }
+            system.destroyTap = { done.append("tap \($0)") }
+            var silencer = AppSilencer([1], system: system)
+            let made = silencer != nil, during = done
+            silencer = nil
+            return (made, during, done)
+        }
+        let all = ["stop 6", "reader 6", "device 6", "tap 5"]
+        for (step, expected) in [("tap", []), ("device", ["tap 5"]), ("reader", ["device 6", "tap 5"]), ("start", all)] {
+            let result = done(refusing: step)
+            XCTAssertFalse(result.made, step)
+            XCTAssertEqual(result.after, expected, step)
+        }
+        let whole = done(refusing: nil)
+        XCTAssertTrue(whole.made)
+        XCTAssertEqual(whole.during, [])
+        XCTAssertEqual(whole.after, all)
+    }
+
     func testThisProcessIsFoundAndLeftOut() throws {
         guard let processes = CallAudioGuard.audioProcesses() else { throw XCTSkip("CoreAudio does not say") }
         guard let own = processes.first(where: { $0.pid == getpid() }) else { throw XCTSkip("CoreAudio does not know this process") }

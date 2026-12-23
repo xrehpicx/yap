@@ -153,6 +153,8 @@ enum AmbientLocalAttachmentError: Error, Equatable, LocalizedError {
     case refused
     /// Something is locked, or the recording is sealed: nothing readable is kept.
     case withheld
+    /// A slide could not be encrypted, or the readable one would not go.
+    case slideNotSealed
 
     var errorDescription: String? {
         switch self {
@@ -163,6 +165,7 @@ enum AmbientLocalAttachmentError: Error, Equatable, LocalizedError {
         case .storeUnavailable, .refused: return "Yap couldn’t reach its attachments folder."
         case .writeFailed: return "Yap couldn’t save that attachment."
         case .withheld: return "Yap keeps nothing readable while this is locked."
+        case .slideNotSealed: return "A slide of this recording couldn’t be encrypted, so the recording wasn’t either."
         }
     }
 }

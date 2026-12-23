@@ -94,15 +94,29 @@ final class MIDITriggerSource {
         }
     }
 
+    /// What is asked of CoreMIDI once there is a client. A test, which may have none, brings its own.
+    struct System {
+        var connect: (MIDIPortRef, MIDIEndpointRef, Int32) -> Bool = { input, endpoint, number in
+            MIDIPortConnectSource(input, endpoint, UnsafeMutableRawPointer(bitPattern: Int(number))) == noErr
+        }
+        var disconnect: (MIDIPortRef, MIDIEndpointRef) -> Void = { _ = MIDIPortDisconnectSource($0, $1) }
+        var disposePort: (MIDIPortRef) -> Void = { _ = MIDIPortDispose($0) }
+        var disposeClient: (MIDIClientRef) -> Void = { _ = MIDIClientDispose($0) }
+    }
+
+    private let system: System
     private let filter = Filter()
-    private var client = MIDIClientRef()
-    private var input = MIDIPortRef()
+    private var client: MIDIClientRef
+    private var input: MIDIPortRef
     /// The ports being listened to, by CoreMIDI's number for them.
     private var connected: [Int32: (endpoint: MIDIEndpointRef, name: String)] = [:]
     private var ports: Set<Int32>?
-    /// Begins to listen to a port. A test, which may have no CoreMIDI, brings its own.
-    lazy var attach: (MIDIEndpointRef, Int32) -> Bool = { [unowned self] endpoint, number in
-        MIDIPortConnectSource(input, endpoint, UnsafeMutableRawPointer(bitPattern: Int(number))) == noErr
+
+    /// `client` and `input` are made when there is something to listen for. Only a test has them before.
+    init(system: System = System(), client: MIDIClientRef = 0, input: MIDIPortRef = 0) {
+        self.system = system
+        self.client = client
+        self.input = input
     }
 
     var isRunning: Bool { client != 0 }
@@ -162,24 +176,30 @@ final class MIDITriggerSource {
     /// These are the ports there are now.
     func found(_ present: [Int32: (endpoint: MIDIEndpointRef, name: String)]) {
         for (number, port) in connected where present[number]?.endpoint != port.endpoint {
-            MIDIPortDisconnectSource(input, port.endpoint)
+            system.disconnect(input, port.endpoint)
             connected[number] = nil
             onGone?(.midi(number))
         }
         for (number, port) in present where connected[number] == nil {
-            if attach(port.endpoint, number) { connected[number] = port }
+            if system.connect(input, port.endpoint, number) { connected[number] = port }
         }
     }
 
     func stop() {
-        guard client != 0 else { return }
-        MIDIClientDispose(client)
-        client = 0
-        input = 0
-        let gone = connected.keys
-        connected = [:]
+        let gone = connected.keys.sorted()
+        tearDown()
         gone.forEach { onGone?(.midi($0)) }
     }
 
-    deinit { if client != 0 { MIDIClientDispose(client) } }
+    /// Lets go of every port listened to, then of the port that listens, then of the client.
+    private func tearDown() {
+        for port in connected.values { system.disconnect(input, port.endpoint) }
+        connected = [:]
+        if input != 0 { system.disposePort(input) }
+        input = 0
+        if client != 0 { system.disposeClient(client) }
+        client = 0
+    }
+
+    deinit { tearDown() }
 }
