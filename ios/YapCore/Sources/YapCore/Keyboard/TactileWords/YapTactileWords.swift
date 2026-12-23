@@ -139,14 +139,23 @@ public extension YapTactileWord {
 
 /// A haptic engine, as far as this goes. The keyboard's is `CHHapticEngine`.
 ///
-/// `start` answers once, on the main thread. `onStop` is called there when the system took the
-/// engine away or reset it.
+/// Nothing here may wait for the system: a word is said from under a finger. An engine is made,
+/// started, played and stopped elsewhere, and its answers come on the main thread. `start`
+/// answers once. `onStop` is called when the system took the engine away or reset it. Once
+/// `stop` was called there are no more answers that matter.
 @MainActor
 public protocol YapTactileEngine: AnyObject {
     var onStop: (() -> Void)? { get set }
-    func start(_ completion: @escaping @MainActor (Bool) -> Void)
-    func play(_ notes: [YapTactileNote]) throws
+    func start(_ completion: @escaping @MainActor (YapTactileStart) -> Void)
+    func play(_ notes: [YapTactileNote], onFailure: @escaping @MainActor () -> Void)
     func stop()
+}
+
+public enum YapTactileStart: Sendable {
+    case started
+    case failed
+    /// This iPhone has no Core Haptics. There is no use in asking again.
+    case unsupported
 }
 
 /// Says a word on the highest rung that works.
@@ -160,7 +169,8 @@ public final class YapTactileSpeaker {
     /// How long an engine stays after its last word, for one that follows at once.
     public static let linger: TimeInterval = 0.4
 
-    private let makeEngine: () -> (any YapTactileEngine)?
+    private let makeEngine: () -> any YapTactileEngine
+    private let mayBeFelt: () -> Bool
     private let tap: (YapTactileTap) -> Void
     private let after: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     public private(set) var ladder: YapTactileLadder
@@ -170,17 +180,22 @@ public final class YapTactileSpeaker {
     private var turn = 0
 
     /// - Parameters:
-    ///   - makeEngine: `nil` when there is none to be had.
+    ///   - supportsHaptics: taken to be so until an engine says otherwise. Asking the system takes
+    ///     as long as making one.
+    ///   - mayBeFelt: asked for every word. `false` with haptics or motion turned down: it is not
+    ///     said at all then, by anyone.
     ///   - tap: plays one tap on a generator, at once.
     ///   - after: runs something on the main thread, this much later.
     public init(
-        supportsHaptics: Bool,
-        makeEngine: @escaping () -> (any YapTactileEngine)?,
+        supportsHaptics: Bool = true,
+        mayBeFelt: @escaping () -> Bool = { true },
+        makeEngine: @escaping () -> any YapTactileEngine,
         tap: @escaping (YapTactileTap) -> Void,
         after: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void
     ) {
         ladder = YapTactileLadder(supportsHaptics: supportsHaptics)
         self.makeEngine = makeEngine
+        self.mayBeFelt = mayBeFelt
         self.tap = tap
         self.after = after
     }
@@ -189,14 +204,12 @@ public final class YapTactileSpeaker {
     public var holdsEngine: Bool { engine != nil }
 
     public func say(_ word: YapTactileWord) {
+        guard mayBeFelt() else { return rest() }
         turn += 1
         guard ladder.rung(for: .word(word)) == .coreHaptics else { return sayWithTaps(word) }
         if let engine, isRunning { return play(word, on: engine) }
         letGo()
-        guard let engine = makeEngine() else {
-            ladder.engineFailed()
-            return sayWithTaps(word)
-        }
+        let engine = makeEngine()
         self.engine = engine
         turn += 1
         let asked = turn
@@ -205,11 +218,12 @@ public final class YapTactileSpeaker {
             self.engine = nil
             self.isRunning = false
         }
-        engine.start { [weak self] hasStarted in
+        engine.start { [weak self] answer in
             guard let self else { return }
             // Said with the generators by now, or the keyboard is gone.
             guard self.turn == asked, self.engine === engine else { return engine.stop() }
-            guard hasStarted else { return self.fail(word) }
+            if answer == .unsupported { self.ladder.supportsHaptics = false }
+            guard answer == .started else { return self.fail(word) }
             self.isRunning = true
             self.play(word, on: engine)
         }
@@ -226,15 +240,15 @@ public final class YapTactileSpeaker {
     }
 
     private func play(_ word: YapTactileWord, on engine: any YapTactileEngine) {
-        do {
-            try engine.play(word.notes)
-            ladder.enginePlayed()
-        } catch {
-            return fail(word)
-        }
         let said = turn
+        engine.play(word.notes) { [weak self] in
+            guard let self, self.turn == said else { return }
+            self.fail(word)
+        }
+        guard turn == said else { return }
         after(word.length + Self.linger) { [weak self] in
             guard let self, self.turn == said else { return }
+            self.ladder.enginePlayed()
             self.letGo()
         }
     }

@@ -314,12 +314,9 @@ public struct YapIncomingChipEngine: Sendable {
     }
 
     /// iOS answered.
-    ///
-    /// - Parameter isConcealed: the app that copied it said it is a password.
-    public mutating func clipboardHolds(_ patterns: Set<YapClipboardPattern>, isConcealed: Bool, changeCount: Int) {
+    public mutating func clipboardHolds(_ patterns: Set<YapClipboardPattern>, changeCount: Int) {
         guard clipboard?.changeCount == changeCount else { return }
-        self.patterns = isConcealed ? [] : patterns
-        if isConcealed { clipboard?.isHandled = true }
+        self.patterns = patterns
     }
 
     /// The keyboard put this copy there itself, and does not offer it back.

@@ -188,6 +188,9 @@ public final class YapTypingSessionCoordinator {
     /// The user typed, or moved the cursor, while there was ink. The words stayed in the field
     /// as they were, and are ordinary text from here on. Handed those words.
     public var onInkLeft: ((String) -> Void)?
+    /// The cursor went to another field while there was ink. The words are in the last one, and
+    /// nothing more may be done about them from here.
+    public var onInkLeftBehind: (() -> Void)?
 
     private var quickTypeGeneration: UInt64 = 0
 
@@ -628,12 +631,24 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: - Lexicon
 
+    /// Not taken in a secure or restricted field, where `dropLexicons` has let go of the last.
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
+        guard !policy.isRestricted || entries.isEmpty else { return }
         corrector.updateSupplementaryLexicon(entries)
     }
 
+    /// The same goes for these.
     public func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
+        guard !policy.isRestricted || corrections.isEmpty else { return }
         corrector.updateLearnedCorrections(corrections)
+    }
+
+    /// The names of the user's contacts and what Yap has learned are let go of: the field is a
+    /// restricted one, or Privacy Lock went on. Whoever handed them over does so again after.
+    public func dropLexicons() {
+        guard corrector.holdsLexicons else { return }
+        corrector.updateSupplementaryLexicon([])
+        corrector.updateLearnedCorrections([])
     }
 
     /// Names and terms that belong to this field, the likeliest first: the people in a meeting,
@@ -1570,11 +1585,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleInkStaged(_ text: String, now: TimeInterval) -> YapTypingResult {
         beginAction()
-        guard hostDocumentID() == shadowEngine.shadow.documentID || !ink.isLive else {
-            // The words were for another field, which has settled them by itself.
-            ink.leave()
-            return finish([.ignored], reevaluatesAutoCap: false)
-        }
+        guard !leavesInkBehind() else { return finish([.ignored], reevaluatesAutoCap: false) }
         if !ink.isLive {
             guard !text.isEmpty, ink.mayInk(documentID: hostDocumentID()), !ink.isTidying,
                   beginInk(original: nil, now: now)
@@ -1591,6 +1602,7 @@ public final class YapTypingSessionCoordinator {
     public func handleRewriteStaged(_ text: String, replacing original: String, now: TimeInterval) -> YapTypingResult {
         if ink.isLive, ink.original == original {
             beginAction()
+            guard !leavesInkBehind() else { return finish([.ignored]) }
             return stageInk(text, now: now)
         }
         prepare(now: now)
@@ -1611,7 +1623,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleInkLanded(_ text: String? = nil, now: TimeInterval) -> YapTypingResult {
         beginAction()
-        guard ink.isLive else { return finish([.ignored], reevaluatesAutoCap: false) }
+        guard !leavesInkBehind(), ink.isLive else { return finish([.ignored], reevaluatesAutoCap: false) }
         if let text, text != ink.text { setMarkedText(text, now: now) }
         bridge.unmarkText()
         ink.land(ink.text, at: now)
@@ -1623,7 +1635,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleInkDiscarded(now: TimeInterval) -> YapTypingResult {
         beginAction()
-        guard ink.isLive else { return finish([.ignored], reevaluatesAutoCap: false) }
+        guard !leavesInkBehind(), ink.isLive else { return finish([.ignored], reevaluatesAutoCap: false) }
         let original = ink.original, before = ink.textBefore
         let marked = ink.text
         bridge.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
@@ -1656,7 +1668,9 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func checkInk(now: TimeInterval) -> YapTypingResult {
         beginAction()
-        if hostDocumentID() == shadowEngine.shadow.documentID, let result = lookAtInk(now: now) { return result }
+        if !leavesInkBehind(), hostDocumentID() == shadowEngine.shadow.documentID, let result = lookAtInk(now: now) {
+            return result
+        }
         return finish([], reevaluatesAutoCap: false)
     }
 
@@ -1721,22 +1735,55 @@ public final class YapTypingSessionCoordinator {
         shift.handleCursorMove()
     }
 
+    /// The one way ink ends other than by landing or being thrown away. The app is told first,
+    /// and only then is anything forgotten here: a mark nobody knows of any more would stay in
+    /// the field for good.
+    ///
+    /// - Parameter clearing: the words go too. For a field that turns out to be for a password:
+    ///   they may not stay in it. What a rewrite took the place of is the user's own, and is put
+    ///   back.
+    /// - Returns: the words that stay in this field. `nil` when none do, or it is another field.
+    private func releaseInk(clearing: Bool = false) -> String? {
+        guard ink.isLive else {
+            if ink.isTidying { bridge.unmarkText() }
+            if ink.isTidying || ink.isSettling { ink.leave() }
+            return nil
+        }
+        let isHere = hostDocumentID() == shadowEngine.shadow.documentID
+        let words = ink.text
+        if clearing, isHere {
+            let original = ink.original ?? ""
+            bridge.setMarkedText(original, selectedRange: NSRange(location: original.utf16.count, length: 0))
+        }
+        bridge.unmarkText()
+        forgetTextReads()
+        projectedContext = nil
+        ink.leave()
+        noteInkEnded()
+        editGeneration &+= 1
+        if !isHere { onInkLeftBehind?() }
+        return isHere && !clearing ? words : nil
+    }
+
+    /// Ends the ink because the session on this field does.
+    private func endInk(in policy: YapKeyboardPrivacyPolicy) {
+        if let words = releaseInk(clearing: policy.isRestricted), !words.isEmpty { onInkLeft?(words) }
+    }
+
+    /// The cursor is in another field than the ink: what was to be done about it is not done.
+    private func leavesInkBehind() -> Bool {
+        guard ink.isLive, hostDocumentID() != shadowEngine.shadow.documentID else { return false }
+        _ = releaseInk()
+        return true
+    }
+
     /// Words the user has seen are never lost: before anything is typed, deleted or moved the
     /// mark comes off and they stay.
     ///
     /// - Parameter character: what is about to be typed. A new word gets a space before it, as
     ///   the dictation would have left one.
     private func leaveInk(beforeTyping character: Character? = nil, now: TimeInterval) {
-        guard ink.isLive else {
-            if ink.isTidying || ink.isSettling { ink.leave() }
-            return
-        }
-        guard hostDocumentID() == shadowEngine.shadow.documentID else { return ink.leave() }
-        let words = ink.text
-        bridge.unmarkText()
-        ink.leave()
-        noteInkEnded()
-        editGeneration &+= 1
+        guard let words = releaseInk() else { return }
         // The next Space does not put a dictated word right.
         if let last = YapKeyboardCorrectorEngine.trailingToken(in: words) { corrector.suppress(last.text) }
         if let character, character.isLetter || character.isNumber, let last = words.last, !last.isWhitespace {
@@ -2313,6 +2360,17 @@ public final class YapTypingSessionCoordinator {
         return finish(events, reconcile: outcome, needsReconcileRetry: needsRetry)
     }
 
+    /// The host is about to change the text, the cursor or the field: `textWillChange`. It is
+    /// called for the keyboard's own edits as well, so ink only ends here when the field it is
+    /// in is another one by now, or has become one it may not be in.
+    @discardableResult
+    public func handleHostWillChange(traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard !leavesInkBehind(), ink.isLive || ink.isTidying, traits.policy.isRestricted
+        else { return finish([], reevaluatesAutoCap: false, refreshesQuickType: false) }
+        return handleTraitsChanged(traits, now: now)
+    }
+
     /// Nothing was typed for `YapTextShadowEngine.idleReconcileInterval`.
     @discardableResult
     public func handleIdle(now: TimeInterval) -> YapTypingResult {
@@ -2346,6 +2404,8 @@ public final class YapTypingSessionCoordinator {
     public func handleTraitsChanged(_ traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
         beginAction()
         guard traits != self.traits else { return finish([]) }
+        endInk(in: traits.policy)
+        if traits.policy.isRestricted { dropLexicons() }
         let wasShadowed = policy.allowsShadowBuffer
         let becameSecure = !self.traits.isSecureTextEntry && traits.isSecureTextEntry
         self.traits = traits
@@ -2373,6 +2433,8 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleDocumentChanged(traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
         beginAction()
+        endInk(in: traits.policy)
+        if traits.policy.isRestricted { dropLexicons() }
         // The last field's word was finished in the last field, and is learned as such.
         endLearning()
         self.traits = traits
@@ -2386,6 +2448,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleDisappear() -> YapTypingResult {
         beginAction()
+        endInk(in: policy)
         hostAgreedAtLastLook = false
         selection = .unknown
         endLearning()
@@ -2398,7 +2461,6 @@ public final class YapTypingSessionCoordinator {
         trackpad = YapTrackpadEngine()
         shift.handleFieldChange()
         deferredBackspace = nil
-        ink.leave()
         trackpadBefore = nil
         trackpadBeforeIsWindow = false
         trackpadAfter = nil
@@ -2410,10 +2472,17 @@ public final class YapTypingSessionCoordinator {
     /// personal model's do. That is a swiped word's alternates, the pills that undo a
     /// correction or a Delete swipe, and the words accepted and restored in this session.
     ///
+    /// So do the names of the user's contacts and what Yap has learned.
+    ///
     /// It is a new generation, so a bar worked out before the lock is refused when it
-    /// arrives. The text field is not touched or asked anything, and typing goes on from
-    /// where it was.
+    /// arrives. The text field is not touched or asked anything, but for words in it that could
+    /// still change: they stay as they are. Typing goes on from where it was.
     public func forgetSuggestions() {
+        if ink.isLive || ink.isTidying || ink.isSettling {
+            beginAction()
+            endInk(in: policy)
+        }
+        dropLexicons()
         editGeneration &+= 1
         forgetRememberedText()
         shadowEngine.lastAutoReplacement = nil
@@ -2425,6 +2494,7 @@ public final class YapTypingSessionCoordinator {
     // MARK: - Internals
 
     private func beginSession(now: TimeInterval, resetCorrector: Bool, looksAtSelection: Bool = true) {
+        endInk(in: policy)
         editGeneration &+= 1
         endLearning()
         syncLearner()
@@ -2435,8 +2505,6 @@ public final class YapTypingSessionCoordinator {
         trackpad = YapTrackpadEngine()
         shift.handleFieldChange()
         deferredBackspace = nil
-        // The field it was in is not this one: nothing may be done about it from here.
-        ink.leave()
         reconcilesSinceLocalEdit = 0
         trackpadBefore = nil
         trackpadBeforeIsWindow = false

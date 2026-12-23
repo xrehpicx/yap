@@ -40,6 +40,11 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         self.hasTraits = hasTraits
     }
 
+    /// Whether a dictation may go in here. Only where this is `.ordinary`.
+    public var sensitivity: YapFieldSensitivity {
+        YapFieldSensitivity(traits: traits, contentType: contentType, saysAll: hasTraits)
+    }
+
     /// Whether the drawers have a place here. Not on a keypad, where only digits are asked
     /// for, and not in a field for a password, a one-time code or a card.
     public var allowsDrawers: Bool { YapKeyboardDrawer.isOffered(in: traits) }
@@ -225,6 +230,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     /// The user typed on while words that could still change were in the field. They stayed.
     public var onInkLeft: ((String) -> Void)?
+    /// The cursor went to another field while such words were in the last one.
+    public var onInkLeftBehind: (() -> Void)?
 
     /// The deck's hooks: a result to mirror, and a field or setting that changed the layout.
     var onResult: ((YapTypingResult, TimeInterval) -> Void)?
@@ -289,6 +296,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
             macDraft.setPrivacyLocked(newValue)
             incoming.setPrivacyLocked(newValue)
             guard recentWriting.isPrivacyLocked != newValue else { return }
+            if newValue {
+                // Before anything is forgotten: the mark comes off the words in the field.
+                leaveInk()
+                dropLexicons()
+            }
             recentWriting.isPrivacyLocked = newValue
             sentenceEngine.isPrivacyLocked = newValue
             syncFaultLines()
@@ -395,6 +407,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             self.studio.noteDictation(words)
             self.onInkLeft?(words)
         }
+        coordinator.onInkLeftBehind = { [weak self] in self?.onInkLeftBehind?() }
         reed.session = self
         studio.session = self
         syncLetterKeys(nil)
@@ -1064,6 +1077,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
         feedback.prepare()
     }
 
+    /// `textWillChange`. The text is not looked at yet, only whether words that may still change
+    /// are in a field they may no longer be in.
+    public func hostWillChange(field: YapKeyboardFieldContext) {
+        guard coordinator.ink.isLive || coordinator.ink.isTidying else { return }
+        let now = Self.now()
+        finish(coordinator.handleHostWillChange(traits: traitsInField(field.traits), now: now), now: now, isLocalEdit: false)
+    }
+
     /// `textDidChange` or `selectionDidChange`. A different document starts a clean
     /// session; otherwise the host is compared with what the keyboard typed.
     public func hostDidChange(field: YapKeyboardFieldContext) {
@@ -1197,7 +1218,25 @@ public final class YapKeyboardTypingSession: ObservableObject {
         syncGlideMemory()
     }
 
+    /// Names of people and what Yap has learned are held neither in a restricted field nor under
+    /// Privacy Lock.
+    public var mayHoldLexicons: Bool { !isPrivacyLocked && !coordinator.policy.isRestricted }
+    /// There are any.
+    public var holdsLexicons: Bool { !systemLexicon.isEmpty || !learnedCorrections.isEmpty }
+
+    /// Lets go of them at once. The host hands them over again when they may be held.
+    public func dropLexicons() {
+        coordinator.dropLexicons()
+        guard holdsLexicons || addressLexicon != nil else { return }
+        systemLexicon = []
+        learnedCorrections = []
+        addressLexicon = nil
+        // Its words are theirs too.
+        glideDecoder = nil
+    }
+
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
+        guard mayHoldLexicons else { return }
         systemLexicon = entries
         addressLexicon = nil
         coordinator.updateSupplementaryLexicon(entries)
@@ -1207,6 +1246,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     }
 
     public func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
+        guard mayHoldLexicons else { return }
         learnedCorrections = corrections
         addressLexicon = nil
         coordinator.updateLearnedCorrections(corrections)
@@ -1361,6 +1401,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         incoming.setField(newField.hasTraits ? newField.traits : nil, contentType: newField.contentType)
 
         let traits = traitsInField(newField.traits)
+        if traits.policy.isRestricted { dropLexicons() }
         if traits.isSecureTextEntry {
             newestGeneration.invalidate()
             checker.forget()

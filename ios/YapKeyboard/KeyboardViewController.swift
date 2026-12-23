@@ -63,6 +63,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Whether the field may hold a password, a code or an identifier. No dictation is timed
     /// there, nor where nobody can say.
     var isSensitiveField: (() -> Bool)?
+    /// What kind of field the cursor is in right now. Nothing of a dictation is typed or copied
+    /// but in an ordinary one, nor is one started, and one that nobody can say is none.
+    var fieldSensitivity: (() -> YapFieldSensitivity)?
+    private var isInOrdinaryField: Bool { fieldSensitivity?() == .ordinary }
     /// The keyboard preferences are not what they were: the typing session takes them.
     /// Handed the ones that were in effect before.
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
@@ -709,6 +713,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func start(trigger: YapDictationTrigger) {
+        // Without Full Access it says so instead, and starts nothing.
+        guard !hasFullAccess || isInOrdinaryField else {
+            log("start.refused", ["trigger": trigger.rawValue])
+            if trigger != .autoListen { flash("Can't dictate in this field") }
+            return
+        }
         let startedAt = YapDictationSendClock.now()
         let decision = YapBridgeLogic.decideStart(
             hasFullAccess: hasFullAccess,
@@ -785,6 +795,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         guard activeRequest == nil, !phase.isBusy else {
             flash("Finish dictating first")
+            return
+        }
+        guard isInOrdinaryField else {
+            flash("Can't dictate in this field")
             return
         }
         guard let openHostApp else { return }
@@ -894,10 +908,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// right here. One that was started by a trip to Yap has its field looked at first.
     private func ink(_ text: String, for request: YapKeyboardPendingRequest) {
         guard isVisible, isOnScreen, !text.isEmpty, inkLeft == nil,
-              request.wake == nil, request.isLipReading != true else { return }
-        if inkRequest != request.id {
-            guard let document = request.anchor?.documentID, currentDocumentID?() == document else { return }
-        }
+              request.wake == nil, request.isLipReading != true, isInOrdinaryField,
+              // Every time: the cursor may have gone to another field since the last words.
+              let document = request.anchor?.documentID, currentDocumentID?() == document else { return }
         if stageInk?(text) == true { inkRequest = request.id }
     }
 
@@ -910,6 +923,55 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // A keyboard that is started again knows nothing of these words: it has to ask.
         request.anchor = nil
         store.savePendingKeyboardRequest(request)
+    }
+
+    /// The cursor is in another field, and the words are in the last one. Nothing more goes in by
+    /// itself, there or here: back in that field all of it would be in there twice.
+    func inkWasLeftBehind() {
+        guard inkRequest != nil, var request = activeRequest, request.id == inkRequest else { return }
+        inkRequest = nil
+        request.anchor = nil
+        activeRequest = request
+        store.savePendingKeyboardRequest(request)
+    }
+
+    // MARK: - Fields That Take No Dictation
+
+    /// The cursor is in a field for a password, a code or an identifier, or the field it is in
+    /// has become one. Words in it that could still change go, and so does what waited behind
+    /// Insert and Discard.
+    func enteredRestrictedField() {
+        if inkRequest != nil {
+            discardInk?()
+            inkRequest = nil
+            inkLeft = nil
+        }
+        if showsResultActions { showsResultActions = false }
+        if offersUndoFirst { offersUndoFirst = false }
+        guard pendingText != nil else { return }
+        pendingText = nil
+        stopTimingSend()
+        log("pending.restricted")
+        flashNotTyped()
+    }
+
+    /// Text that may not go in where the cursor is. It is not typed, and not copied either.
+    private func withhold(_ text: String) {
+        stopTimingSend()
+        log("deliver", ["decision": "withheld", "chars": text.count])
+        if fieldSensitivity?() == .restricted {
+            enteredRestrictedField()
+            flashNotTyped()
+        } else {
+            // It may be a password field that has not said so. In the next one it can be asked.
+            if inkRequest != nil { leaveInk?() }
+            pendingText = text
+            showsResultActions = false
+        }
+    }
+
+    private func flashNotTyped() {
+        flash(pendingIsInHistory ? "Not Typed Here · Still in Yap" : "Not Typed Here · Still Copied", duration: 4)
     }
 
     /// Whatever became of the dictation, words the user has seen are not taken away.
@@ -1096,6 +1158,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// cursor is certainly where the dictation was asked for; otherwise the bar shows
     /// "Dictation ready" with Insert and Discard. A reply must never land in another chat.
     private func place(_ text: String, for request: YapKeyboardPendingRequest, completedAt: Date) {
+        guard isInOrdinaryField else {
+            pendingIsInHistory = request.isLipReading != true
+            return withhold(text)
+        }
         if inkRequest == request.id {
             // What the app shows now, and not what it was handed.
             let state = inkState?() ?? .none
@@ -1172,6 +1238,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     ///   - copies: whether the keyboard may put it on the clipboard. Yap already has, for
     ///     a dictation that came from the Action Button.
     private func deliver(_ text: String, offersUndo: Bool = false, copies: Bool = true) {
+        guard isInOrdinaryField else { return withhold(text) }
         let inserted = insertText?(text + " ") ?? false
         if inserted {
             let deliveredAt = YapDictationSendClock.now()
@@ -1235,6 +1302,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     func insertLastResultAgain() {
         guard let lastResult else { return }
+        guard isInOrdinaryField else { return flash("Can't type this here") }
         if insertText?(lastResult + " ") ?? false {
             flash("Inserted", duration: 1.4)
         }
@@ -1604,10 +1672,24 @@ final class KeyboardViewController: UIInputViewController {
     /// Goes up each time the contact names and text replacements are asked for, so an
     /// answer that arrives after a newer request is dropped.
     private var lexiconRequest = 0
+    /// How many of the answers to it are still on their way.
+    private var lexiconsAwaited = 0
+    /// Where the cursor was when they were last asked for, or let go of.
+    private var lexiconPlace: LexiconPlace?
+
+    private struct LexiconPlace: Equatable {
+        var document: String?
+        var traits: YapTextFieldTraits
+        var contentType: String?
+        var sensitivity: YapFieldSensitivity
+        var isPrivacyLocked: Bool
+    }
     /// How often `textDidChange` may read the keyboard preferences again.
     private static let preferencesReloadInterval: TimeInterval = 1
     /// What is left to go in of a dictation that lands a word at a time.
-    private var landing: (text: String, steps: ArraySlice<YapLandingStyle.Step>, task: Task<Void, Never>)?
+    private var landing: (
+        text: String, document: String?, steps: ArraySlice<YapLandingStyle.Step>, task: Task<Void, Never>
+    )?
 
     /// The keyboard's one root: both `view` and `inputView`, made in `loadView()`. The
     /// system shows `inputView`, so the surface, its edges and the height constraint all
@@ -1727,7 +1809,8 @@ final class KeyboardViewController: UIInputViewController {
                 traits: YapTextTraitsFingerprint(
                     keyboardType: (proxy.keyboardType ?? .default).rawValue,
                     returnKeyType: (proxy.returnKeyType ?? .default).rawValue,
-                    autocapitalizationType: (proxy.autocapitalizationType ?? .sentences).rawValue
+                    autocapitalizationType: (proxy.autocapitalizationType ?? .sentences).rawValue,
+                    sensitivity: self.viewModel.fieldSensitivity?() ?? .unknown
                 )
             )
         }
@@ -1816,7 +1899,10 @@ final class KeyboardViewController: UIInputViewController {
             self.updateHeight(animated: self.viewModel.isVisible)
         }
         typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
-        viewModel.onPrivacyLockChanged = { [weak typing] isLocked in typing?.isPrivacyLocked = isLocked }
+        viewModel.onPrivacyLockChanged = { [weak self, weak typing] isLocked in
+            typing?.isPrivacyLocked = isLocked
+            self?.syncLexicons()
+        }
         viewModel.onStoreUpdated = { [weak typing] in
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
@@ -1846,7 +1932,7 @@ final class KeyboardViewController: UIInputViewController {
             .sink { [weak self] isActive in
                 guard let self else { return }
                 self.lexiconsLoaded = false
-                if isActive, self.viewModel.isVisible { self.loadLexicons() }
+                if isActive { self.syncLexicons() }
                 // The height follows the mode from here as well as from the bar's
                 // `onLayoutChange`: SwiftUI reports a change only while the bar is on
                 // screen, and a keyboard left at the other mode's height is cut short
@@ -1920,6 +2006,7 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.leaveInk = { [weak typing] in typing?.leaveInk() }
         viewModel.discardInk = { [weak typing] in typing?.discardInk() }
         typing.onInkLeft = { [weak self] words in self?.viewModel.inkWasLeft(words) }
+        typing.onInkLeftBehind = { [weak self] in self?.viewModel.inkWasLeftBehind() }
     }
 
     /// Reed and the Studio, to what only this controller can do for them.
@@ -1961,7 +2048,7 @@ final class KeyboardViewController: UIInputViewController {
         let glassIsDark = traitCollection.userInterfaceStyle == .dark
         let asked = textDocumentProxy.keyboardAppearance ?? .default
         outdatedAppearance = asked == (glassIsDark ? .light : .dark) ? asked : nil
-        typing?.hostDidChange(field: currentField())
+        fieldIsNow(currentField())
     }
 
     /// What the proxy says of the field's appearance and is no longer so. As long as it goes
@@ -1986,10 +2073,11 @@ final class KeyboardViewController: UIInputViewController {
         surface?.deck.hardwareStyle = viewModel.settings.hardwareDeckStyle
         typing?.feedback.soundPack = viewModel.settings.soundPack
         typing?.begin(field: currentField())
+        if typing?.field.sensitivity == .restricted { viewModel.enteredRestrictedField() }
         // A keypad has no rows over it, and a password has no Reed.
         updateHeight(animated: false)
         if let typing { viewModel.cadenceField(typing.field) }
-        loadLexicons()
+        syncLexicons()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -2013,6 +2101,8 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         autoListenWork?.cancel()
         autoListenWork = nil
+        // A field that turned into a password's as the keyboard goes keeps none of the words.
+        settleInkInField()
         finishLanding()
         // No finger, callout or repeat outlives the keyboard, and nothing typed is kept.
         surface?.cancelInteraction()
@@ -2021,12 +2111,36 @@ final class KeyboardViewController: UIInputViewController {
         typing?.end()
         lexiconRequest += 1
         lexiconsLoaded = false
+        lexiconPlace = nil
         viewModel.keyboardDidDisappear()
     }
 
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         updateHeight(animated: false)
+    }
+
+    /// The text, the cursor or the whole field is about to change. Words that may still change
+    /// must not be left marked in a field that is no longer theirs. It comes before the change
+    /// the keyboard makes itself too, so nothing is read when there are none.
+    override func textWillChange(_ textInput: UITextInput?) {
+        super.textWillChange(textInput)
+        settleInkInField()
+    }
+
+    private func settleInkInField() {
+        guard let typing, typing.isInkLive || typing.isInkUntidy else { return }
+        let field = currentField()
+        if field.sensitivity == .restricted { viewModel.enteredRestrictedField() }
+        typing.hostWillChange(field: field)
+    }
+
+    /// What the field says of itself, wherever that is asked: a restricted one is cleared of what
+    /// is Yap's before the typing engine starts on it.
+    private func fieldIsNow(_ field: YapKeyboardFieldContext) {
+        if field.sensitivity == .restricted { viewModel.enteredRestrictedField() }
+        typing?.hostDidChange(field: field)
+        syncLexicons()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -2040,7 +2154,7 @@ final class KeyboardViewController: UIInputViewController {
         // was suspended) is picked up here. At most once a second: this runs for every key.
         viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)
         let field = currentField()
-        typing?.hostDidChange(field: field)
+        fieldIsNow(field)
         updateHeight(animated: false)
         viewModel.cadenceField(field)
     }
@@ -2048,13 +2162,14 @@ final class KeyboardViewController: UIInputViewController {
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
         viewModel.documentChanged()
-        typing?.hostDidChange(field: currentField())
+        fieldIsNow(currentField())
     }
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         // Forget what was typed, let the spell checker go and drop what can be redrawn.
         surface?.cancelInteraction()
+        settleInkInField()
         typing?.handleMemoryWarning()
         surface?.deck.purgeCaches()
         viewModel.releaseMemory()
@@ -2084,6 +2199,7 @@ final class KeyboardViewController: UIInputViewController {
     private func connectSendTiming() {
         viewModel.currentFieldExtent = { [weak self] in self?.fieldExtent() }
         viewModel.isSensitiveField = { [weak self] in self?.isInSensitiveField() ?? true }
+        viewModel.fieldSensitivity = { [weak self] in self?.currentField().sensitivity ?? .unknown }
     }
 
     private func fieldExtent() -> KeyboardExtensionViewModel.FieldExtent {
@@ -2123,6 +2239,33 @@ final class KeyboardViewController: UIInputViewController {
         return field
     }
 
+    /// Has the typing engine hold the names and corrections where it may, and nowhere else.
+    ///
+    /// Every other field, and every change of what a field says of itself, is a new place: an
+    /// answer that was asked for in the last one is dropped when it comes, and asked for again.
+    private func syncLexicons() {
+        guard viewModel.isVisible, let typing else { return }
+        let place = LexiconPlace(
+            document: viewModel.currentDocumentID?(), traits: typing.field.traits, contentType: typing.field.contentType,
+            sensitivity: typing.field.sensitivity, isPrivacyLocked: typing.isPrivacyLocked
+        )
+        if place != lexiconPlace {
+            lexiconPlace = place
+            lexiconRequest += 1
+            if lexiconsAwaited > 0 { lexiconsLoaded = false }
+        }
+        guard mayLoadLexicons else {
+            lexiconsLoaded = false
+            return typing.dropLexicons()
+        }
+        loadLexicons()
+    }
+
+    private var mayLoadLexicons: Bool {
+        guard let typing else { return false }
+        return typing.field.sensitivity == .ordinary && typing.mayHoldLexicons
+    }
+
     /// Contact names and text replacements from the system, and the corrections Yap has
     /// learned. Both are held in memory by the typing engine and nowhere else: they are
     /// never written out or logged from here.
@@ -2131,23 +2274,28 @@ final class KeyboardViewController: UIInputViewController {
     /// system's lexicon and spell checker are memory it would hold for no reason.
     private func loadLexicons() {
         guard typing?.isDeckActive == true, !lexiconsLoaded else { return }
+        guard mayLoadLexicons else { return }
         lexiconsLoaded = true
         lexiconRequest += 1
         let request = lexiconRequest
+        lexiconsAwaited = 1
         requestSupplementaryLexicon { [weak self] lexicon in
             let entries = YapSupplementaryLexiconEntry.entries(from: lexicon)
             DispatchQueue.main.async {
                 guard let self, self.lexiconRequest == request else { return }
+                self.lexiconsAwaited -= 1
                 self.typing?.updateSupplementaryLexicon(entries)
             }
         }
         // The shared container can only be read with Full Access.
-        guard hasFullAccess else { return }
+        guard viewModel.hasFullAccess else { return }
+        lexiconsAwaited += 1
         let store = self.store
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let learned = store.loadLearnedCorrections()
             DispatchQueue.main.async {
                 guard let self, self.lexiconRequest == request else { return }
+                self.lexiconsAwaited -= 1
                 self.typing?.updateLearnedCorrections(learned)
             }
         }
@@ -2236,22 +2384,36 @@ final class KeyboardViewController: UIInputViewController {
                 if step.delay > last { try? await Task.sleep(for: .seconds(step.delay - last)) }
                 last = step.delay
                 guard !Task.isCancelled, let self, self.landing != nil else { return }
+                guard self.mayGoOnLanding else { return self.stopLanding() }
                 self.textDocumentProxy.insertText(step.text)
                 self.typing?.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
                 self.landing?.steps.removeFirst()
             }
             self?.landed(text)
         }
-        landing = (text, steps[...], task)
+        landing = (text, viewModel.currentDocumentID?(), steps[...], task)
     }
 
     /// The rest goes in at once: the keyboard is leaving, or something else is to be typed.
     private func finishLanding() {
         guard let landing else { return }
+        guard mayGoOnLanding else { return stopLanding() }
         landing.task.cancel()
         let rest = landing.steps.map(\.text).joined()
         if !rest.isEmpty { textDocumentProxy.insertText(rest) }
         landed(landing.text)
+    }
+
+    /// The words still belong where the cursor is: the same field, and still an ordinary one.
+    private var mayGoOnLanding: Bool {
+        landing?.document == viewModel.currentDocumentID?() && currentField().sensitivity == .ordinary
+    }
+
+    /// The cursor went elsewhere in the middle of it. The rest is not typed into another field.
+    private func stopLanding() {
+        landing?.task.cancel()
+        landing = nil
+        viewModel.flash("Stopped: another field")
     }
 
     private func landed(_ text: String) {

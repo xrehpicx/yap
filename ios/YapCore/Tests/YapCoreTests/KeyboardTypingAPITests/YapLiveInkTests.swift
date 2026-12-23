@@ -199,11 +199,87 @@ final class YapLiveInkTests: XCTestCase {
         host.field.documentIdentifier = "another"
         host.forgetCalls()
         XCTAssertEqual(coordinator.handleInkStaged("hello there", now: tick()).events, [.ignored])
-        XCTAssertEqual(host.calls, [])
+        XCTAssertEqual(host.calls, ["unmark"], "nothing but the mark coming off")
         coordinator.handleHostCallback(now: tick())
         XCTAssertFalse(coordinator.ink.isLive)
         XCTAssertEqual(host.text, "other ")
+        XCTAssertEqual(host.calls, ["unmark"])
+    }
+
+    // MARK: - No mark is ever left behind
+
+    /// Everything that ends a session on a field, or has the keyboard forget what it holds.
+    func testEveryTransitionTakesTheMarkOffFirst() {
+        typealias Step = (YapTypingSessionCoordinator, Host, TimeInterval) -> Void
+        let prose = YapTextFieldTraits(), secure = YapTextFieldTraits(isSecureTextEntry: true)
+        let code = YapTextFieldTraits(isCodeOrIdentifierField: true), pad = YapTextFieldTraits(keyboardKind: .numberPad)
+        let plainer = YapTextFieldTraits(autocorrectionEnabled: false)
+        func moves(_ host: Host) { host.field.documentIdentifier = "another" }
+        // The words stay, go, or are in the last field, about which nothing is said here.
+        enum End { case stays, goes, isBehind }
+        let steps: [(String, End, Step)] = [
+            ("becomes a password", .goes, { $0.handleTraitsChanged(secure, now: $2) }),
+            ("becomes a code", .goes, { $0.handleTraitsChanged(code, now: $2) }),
+            ("becomes a keypad", .goes, { $0.handleTraitsChanged(pad, now: $2) }),
+            ("is about to be a password", .goes, { $0.handleHostWillChange(traits: secure, now: $2) }),
+            ("the same document, begun again as a password", .goes, { $0.handleDocumentChanged(traits: secure, now: $2) }),
+            ("other traits", .stays, { $0.handleTraitsChanged(plainer, now: $2) }),
+            ("the same document, begun again", .stays, { $0.handleDocumentChanged(traits: prose, now: $2) }),
+            ("the cursor moves", .stays, { $0.handleCursorMoved(now: $2) }),
+            ("privacy lock", .stays, { coordinator, _, _ in coordinator.forgetSuggestions() }),
+            ("the keyboard goes", .stays, { coordinator, _, _ in coordinator.handleDisappear() }),
+            ("another document", .isBehind, { moves($1); $0.handleDocumentChanged(traits: prose, now: $2) }),
+            ("another, a password", .isBehind, { moves($1); $0.handleDocumentChanged(traits: secure, now: $2) }),
+            ("another, as the host calls", .isBehind, { moves($1); $0.handleHostCallback(now: $2) }),
+            ("another, before the host does", .isBehind, { moves($1); $0.handleHostWillChange(traits: secure, now: $2) }),
+            ("another, as it lands", .isBehind, { moves($1); $0.handleInkLanded("Hello, world.", now: $2) }),
+            ("another, as it is thrown away", .isBehind, { moves($1); $0.handleInkDiscarded(now: $2) }),
+            ("another, as it is looked at", .isBehind, { moves($1); $0.checkInk(now: $2) }),
+            ("another, as a key is typed", .isBehind, { moves($1); $0.handleShiftTap(now: $2); $0.handleHostCallback(now: $2) })
+        ]
+        for (name, end, step) in steps {
+            let host = Host("Note: ")
+            let coordinator = typing(in: host)
+            var left: [String] = [], behind = 0
+            coordinator.onInkLeft = { left.append($0) }
+            coordinator.onInkLeftBehind = { behind += 1 }
+            coordinator.handleInkStaged("hello", now: tick())
+            host.forgetCalls()
+            step(coordinator, host, tick())
+            XCTAssertEqual(host.calls, end == .goes ? ["mark:@0,0", "unmark"] : ["unmark"], name)
+            XCTAssertFalse(host.isMarked, name)
+            XCTAssertFalse(coordinator.ink.isLive, name)
+            XCTAssertEqual(host.text, end == .goes ? "Note: " : "Note: hello", name)
+            XCTAssertEqual(left, end == .stays ? ["hello"] : [], name)
+            XCTAssertEqual(behind, end == .isBehind ? 1 : 0, name)
+            XCTAssertFalse(coordinator.rememberedText.contains("hello"), name)
+        }
+    }
+
+    /// The keyboard's own edits are announced as well: they do not end the ink.
+    func testAChangeInTheSameFieldIsNoReasonToEndIt() {
+        let host = Host("Note: ")
+        let coordinator = typing(in: host)
+        coordinator.handleInkStaged("hello", now: tick())
+        host.forgetCalls()
+        coordinator.handleHostWillChange(traits: YapTextFieldTraits(), now: tick())
+        coordinator.handleTraitsChanged(YapTextFieldTraits(), now: tick())
+        coordinator.handleHostCallback(now: tick())
+        XCTAssertTrue(coordinator.ink.isLive)
         XCTAssertEqual(host.calls, [])
+    }
+
+    /// A rewrite that was only shown is no text of the user's. What it stood for is.
+    func testAFieldThatBecomesAPasswordKeepsWhatTheUserWrote() {
+        let host = Host("Hi. send it now")
+        let coordinator = typing(in: host)
+        coordinator.handleHostCallback(now: tick())
+        coordinator.handleRewriteStaged("Please send it.", replacing: "send it now", now: tick())
+        XCTAssertTrue(coordinator.ink.isLive)
+        coordinator.handleTraitsChanged(YapTextFieldTraits(isSecureTextEntry: true), now: tick())
+        XCTAssertEqual(host.text, "Hi. send it now")
+        XCTAssertFalse(host.isMarked)
+        XCTAssertEqual(coordinator.rememberedText, [])
     }
 
     // MARK: - Where there is none

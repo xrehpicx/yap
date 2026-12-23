@@ -133,8 +133,31 @@ public struct YapTextFieldTraits: Equatable, Hashable, Sendable {
         guard let rawValue, !rawValue.isEmpty else { return false }
         let value = rawValue.lowercased()
         if value.hasPrefix("cc-") { return true }
+        if value.hasPrefix("cellular-") { return true }
         return ["username", "password", "new-password", "current-password", "one-time-code"]
             .contains(value)
+    }
+}
+
+/// Whether a dictation may go into a field. Only into one that is known to be ordinary.
+public enum YapFieldSensitivity: String, Codable, Equatable, Hashable, Sendable {
+    case ordinary
+    /// A password, a code, a card, a user name, or a keypad, which is where many apps have a
+    /// code typed without saying that it is one.
+    case restricted
+    /// The field did not say all that would tell. It may be a password's.
+    case unknown
+
+    /// - Parameters:
+    ///   - contentType: the raw value of the field's `UITextContentType`.
+    ///   - saysAll: the field itself answered for everything that could make it a private one.
+    ///     What it did say counts either way.
+    public init(traits: YapTextFieldTraits, contentType: String?, saysAll: Bool) {
+        if traits.policy.isRestricted || YapTextFieldTraits.isIdentifierContentType(contentType) {
+            self = .restricted
+        } else {
+            self = saysAll ? .ordinary : .unknown
+        }
     }
 }
 

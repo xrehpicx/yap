@@ -8,8 +8,9 @@ import Foundation
 @MainActor
 public protocol YapIncomingClipboard: AnyObject {
     var changeCount: Int { get }
-    /// What kind of thing is there, and whether it is marked as a password. Never the thing.
-    func detect(_ answer: @escaping @MainActor (_ patterns: Set<YapClipboardPattern>, _ isConcealed: Bool) -> Void)
+    /// What kind of thing is there, as iOS makes it out. Never the thing, nor what the app that
+    /// copied it says of it.
+    func detect(_ answer: @escaping @MainActor (_ patterns: Set<YapClipboardPattern>) -> Void)
     func read(_ answer: @escaping @MainActor (String?) -> Void)
 }
 
@@ -93,14 +94,13 @@ public final class YapIncomingChipModel: ObservableObject {
         guard asks, !isDetecting else { return }
         isDetecting = true
         let asked = generation
-        clipboard.detect { [weak self] patterns, isConcealed in
+        clipboard.detect { [weak self] patterns in
             guard let self else { return }
             self.isDetecting = false
             guard self.generation == asked else { return self.refreshClipboard() }
             // Something else may have been copied while iOS looked.
             guard clipboard.changeCount == count else { return self.refreshClipboard() }
-            self.engine.clipboardHolds(patterns, isConcealed: isConcealed, changeCount: count)
-            if isConcealed { self.saveRecord() }
+            self.engine.clipboardHolds(patterns, changeCount: count)
             self.update()
         }
     }
@@ -148,11 +148,22 @@ public final class YapIncomingChipModel: ObservableObject {
         case .mac:
             answer(nil)
         case .yap(let id, _):
-            // Here and not on the worker: of all the keyboards that show it one types it.
-            let text = store?.claimIncomingChipPayload(id: id, now: clock())?.text
             engine.finish(shown)
             update()
-            answer(text)
+            guard let store else { return answer(nil) }
+            // Of all the keyboards that show it one types it: the file is locked for that, and
+            // another process may hold the lock for a while. Never waited for on the main thread.
+            let asked = generation, now = clock()
+            work { [weak self] in
+                let text = store.claimIncomingChipPayload(id: id, now: now)?.text
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        // Another field, the lock, or no keyboard: not where it was tapped.
+                        guard let self, self.generation == asked, self.context.isOpen else { return answer(nil) }
+                        answer(text)
+                    }
+                }
+            }
         case .clipboard(let count, let offer):
             guard let clipboard, store?.allowsIncomingChips != false else { return answer(nil) }
             engine.finish(shown)

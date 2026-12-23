@@ -586,6 +586,11 @@ public struct YapKeyboardCorrectorEngine {
         )
     }
 
+    /// Knows any names, replacements or learned terms of the user's.
+    var holdsLexicons: Bool {
+        !(textReplacements.isEmpty && lexiconTerms.isEmpty && learnedTerms.isEmpty && learnedRewrites.isEmpty)
+    }
+
     /// Replaces the terms of the field. They come first among what completes a word, keep their
     /// capitals and are not put right.
     public mutating func updateFieldTerms(_ terms: [String]) {

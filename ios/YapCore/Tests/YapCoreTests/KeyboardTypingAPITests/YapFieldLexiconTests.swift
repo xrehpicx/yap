@@ -174,4 +174,47 @@ final class YapFieldLexiconTests: XCTestCase {
         XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
         XCTAssertEqual(YapMeetingVocabulary.load(from: store), [])
     }
+
+    // MARK: - Where names may be held
+
+    /// The names of the user's contacts and what Yap has learned are in memory nowhere they may
+    /// not be used, and an answer that comes late does not put them there.
+    func testNamesAreLetGoOfInARestrictedFieldAndUnderPrivacyLock() {
+        let names = [YapSupplementaryLexiconEntry(userInput: "Priya", documentText: "Priya")]
+        let learned = [YapLearnedCorrection(heard: "clawd", intended: "Claude", count: 3)]
+        let restricted = [
+            YapTextFieldTraits(isSecureTextEntry: true), YapTextFieldTraits(isCodeOrIdentifierField: true),
+            YapTextFieldTraits(keyboardKind: .numberPad)
+        ]
+        func typing() -> YapTypingSessionCoordinator {
+            let coordinator = YapTypingSessionCoordinator(
+                bridge: YapInMemoryTextBridge(text: "", documentIdentifier: "field"), spellChecker: MockSpellChecker(),
+                lexicon: names, learnedCorrections: learned, now: 1
+            )
+            XCTAssertEqual(Set(coordinator.corrector.vocabularyTerms), ["Priya", "Claude"])
+            return coordinator
+        }
+        for traits in restricted {
+            for changesDocument in [true, false] {
+                let coordinator = typing()
+                if changesDocument {
+                    coordinator.handleDocumentChanged(traits: traits, now: 2)
+                } else {
+                    coordinator.handleTraitsChanged(traits, now: 2)
+                }
+                XCTAssertEqual(coordinator.corrector.vocabularyTerms, [])
+                XCTAssertFalse(coordinator.corrector.holdsLexicons)
+                coordinator.updateSupplementaryLexicon(names)
+                coordinator.updateLearnedCorrections(learned)
+                XCTAssertFalse(coordinator.corrector.holdsLexicons, "too late")
+                coordinator.handleTraitsChanged(YapTextFieldTraits(), now: 3)
+                XCTAssertFalse(coordinator.corrector.holdsLexicons, "nor do they come back by themselves")
+                coordinator.updateSupplementaryLexicon(names)
+                XCTAssertEqual(coordinator.corrector.vocabularyTerms, ["Priya"])
+            }
+        }
+        let locked = typing()
+        locked.forgetSuggestions()
+        XCTAssertFalse(locked.corrector.holdsLexicons)
+    }
 }

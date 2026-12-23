@@ -28,9 +28,9 @@ final class YapBuild6Tests: XCTestCase {
     private let fieldB = UUID(uuidString: "BBBBBBBB-0000-4000-8000-000000000002")!
 
     /// A message field: default keyboard, a Send key, sentences capitalized.
-    private let messageTraits = YapTextTraitsFingerprint(keyboardType: 0, returnKeyType: 4, autocapitalizationType: 2)
+    private let messageTraits = YapTextTraitsFingerprint(keyboardType: 0, returnKeyType: 4, autocapitalizationType: 2, sensitivity: .ordinary)
     /// A search field: web search keyboard, a Search key, nothing capitalized.
-    private let searchTraits = YapTextTraitsFingerprint(keyboardType: 10, returnKeyType: 6, autocapitalizationType: 0)
+    private let searchTraits = YapTextTraitsFingerprint(keyboardType: 10, returnKeyType: 6, autocapitalizationType: 0, sensitivity: .ordinary)
 
     private func anchor(
         _ id: UUID?,
@@ -824,7 +824,7 @@ final class YapBuild6Tests: XCTestCase {
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(
                 anchor: anchor(fieldA, long, traits: messageTraits),
-                current: anchor(fieldB, long, traits: nil),
+                current: anchor(fieldB, long, traits: searchTraits),
                 completedAt: now,
                 wake: wake(),
                 now: now

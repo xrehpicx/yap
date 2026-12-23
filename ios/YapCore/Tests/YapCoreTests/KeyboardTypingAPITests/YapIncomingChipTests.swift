@@ -21,10 +21,10 @@ final class YapIncomingChipTests: XCTestCase {
         )
     }
 
-    private func copied(_ patterns: Set<YapClipboardPattern>, isConcealed: Bool = false) -> YapIncomingChipEngine {
+    private func copied(_ patterns: Set<YapClipboardPattern>) -> YapIncomingChipEngine {
         var engine = YapIncomingChipEngine()
         XCTAssertTrue(engine.clipboardIsAt(7, now: start))
-        engine.clipboardHolds(patterns, isConcealed: isConcealed, changeCount: 7)
+        engine.clipboardHolds(patterns, changeCount: 7)
         return engine
     }
 
@@ -89,15 +89,14 @@ final class YapIncomingChipTests: XCTestCase {
         // Something else was copied.
         XCTAssertTrue(next.clipboardIsAt(8, now: start))
         XCTAssertNil(next.chip(in: prose, now: start), "until iOS has said what")
-        next.clipboardHolds([.webURL], isConcealed: false, changeCount: 7)
+        next.clipboardHolds([.webURL], changeCount: 7)
         XCTAssertNil(next.chip(in: prose, now: start), "an answer about the copy before")
-        next.clipboardHolds([.number], isConcealed: false, changeCount: 8)
+        next.clipboardHolds([.number], changeCount: 8)
         XCTAssertEqual(next.chip(in: prose, now: start)?.title, "Paste number")
     }
 
-    func testPasswordsAndTheKeyboardsOwnCopiesAreNotOffered() {
-        var engine = copied([.webURL], isConcealed: true)
-        XCTAssertNil(engine.chip(in: prose, now: start))
+    func testTheKeyboardsOwnCopiesAreNotOffered() {
+        var engine = copied([.webURL])
         engine.noteOwnCopy(changeCount: 9, now: start)
         XCTAssertFalse(engine.clipboardIsAt(9, now: start))
         XCTAssertNil(engine.chip(in: prose, now: start))
@@ -188,7 +187,7 @@ final class YapIncomingChipTests: XCTestCase {
         var text: String? = "https://yap.app"
         private(set) var detections = 0
         private(set) var reads = 0
-        func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>, Bool) -> Void) { detections += 1; answer(patterns, false) }
+        func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) { detections += 1; answer(patterns) }
         func read(_ answer: @escaping @MainActor (String?) -> Void) { reads += 1; answer(text) }
     }
 
@@ -304,9 +303,62 @@ final class YapIncomingChipTests: XCTestCase {
         var typed: [String?] = []
         first.take(try XCTUnwrap(first.chip)) { typed.append($0) }
         second.take(try XCTUnwrap(second.chip)) { typed.append($0) }
-        XCTAssertEqual(typed, ["Gate B12, seat 4", nil])
+        wait("both are answered") { typed.count == 2 }
+        XCTAssertEqual(typed.compactMap { $0 }, ["Gate B12, seat 4"], "one of them types it")
         XCTAssertNil(second.chip)
         XCTAssertNil(store.loadIncomingChipPayload())
+    }
+
+    /// Another process may hold the file's lock for seconds. The main thread waits for nobody, and
+    /// what comes back late is not typed somewhere else.
+    func testTakingTextFromYapWaitsForNoLockAndIsNotTypedInTheNextField() throws {
+        for change in ["nothing", "another field", "the lock", "a password", "gone"] {
+            let store = try makeStore()
+            XCTAssertTrue(try store.offerToKeyboard(YapIncomingChipPayload(text: "Gate B12", origin: .scanText)))
+            let held = DispatchSemaphore(value: 0), queue = DispatchQueue(label: "yap.tests.incoming")
+            let model = YapIncomingChipModel(store: store, worker: { job in
+                queue.async {
+                    XCTAssertFalse(Thread.isMainThread)
+                    job()
+                }
+            })
+            model.hasFullAccess = true
+            model.setPrivacyLocked(false)
+            model.setField(YapTextFieldTraits(), contentType: nil)
+            model.refresh()
+            wait("it is offered") { model.chip != nil }
+            let chip = try XCTUnwrap(model.chip)
+
+            queue.async { held.wait() }
+            var answers: [String?] = []
+            model.take(chip) { answers.append($0) }
+            XCTAssertEqual(answers.count, 0, "it came back before the file was read")
+            XCTAssertNil(model.chip, "the chip goes at once")
+            switch change {
+            case "another field": model.fieldDidChange()
+            case "the lock": model.setPrivacyLocked(true)
+            case "a password": model.setField(YapTextFieldTraits(isSecureTextEntry: true), contentType: "password")
+            case "gone": model.end()
+            default: break
+            }
+            held.signal()
+            wait("it is answered") { !answers.isEmpty }
+            XCTAssertEqual(answers, [change == "nothing" ? "Gate B12" : nil], change)
+        }
+    }
+
+    /// `ios/Shared/Keyboard` is not in this package: what it asks the clipboard is read off its
+    /// source.
+    func testNothingButTheKindAndTheCountIsAskedBeforeATap() throws {
+        let ios = URL(fileURLWithPath: #filePath).pathComponents.dropLast(5).joined(separator: "/").dropFirst()
+        let source = try String(contentsOfFile: "\(ios)/Shared/Keyboard/YapIncomingChipViews.swift", encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "final class YapSystemIncomingClipboard"))
+        let read = try XCTUnwrap(source.range(of: "func read(", range: start.upperBound..<source.endIndex))
+        let before = source[start.lowerBound..<read.lowerBound]
+        XCTAssertTrue(before.contains("detectPatterns(for:"))
+        for word in ["types", "YapKeyboardPasteboard", ".string", ".items", ".url", "itemProviders", "detectValues", "data("] {
+            XCTAssertFalse(before.contains(word), word)
+        }
     }
 
     func testTheAppGroupKeepsNothingThatIsOldOrLocked() throws {

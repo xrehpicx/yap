@@ -260,9 +260,9 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertLessThan(connect.lowerBound, appear.lowerBound)
         XCTAssertEqual(keyboard.components(separatedBy: "connectSendTiming()").count - 1, 2)
         let timing = block(in: keyboard, from: "private func connectSendTiming() {")
-        for closure in ["currentFieldExtent", "isSensitiveField"] {
+        for closure in ["currentFieldExtent", "isSensitiveField", "fieldSensitivity"] {
             XCTAssertTrue(timing.contains("viewModel.\(closure) = { [weak self] in"), closure)
-            XCTAssertFalse(didLoad.contains(closure), closure)
+            XCTAssertFalse(didLoad.contains("viewModel.\(closure) ="), closure)
         }
         XCTAssertTrue(willAppear.contains("viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey"))
 

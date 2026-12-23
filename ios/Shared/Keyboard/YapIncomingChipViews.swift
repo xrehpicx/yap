@@ -4,15 +4,14 @@ import YapCore
 
 // MARK: - The Clipboard
 
-/// The system's clipboard for the chip. What kind of thing is there is asked with
-/// `detectPatterns`, which shows it to nobody: iOS puts up no "Pasted from" for it.
+/// The system's clipboard for the chip. Until the chip is tapped only `changeCount` and
+/// `detectPatterns` are asked, which show what is there to nobody: iOS puts up no "Pasted from"
+/// for them. Not even the types of what was copied are looked at.
 @MainActor
 final class YapSystemIncomingClipboard: YapIncomingClipboard {
     var changeCount: Int { UIPasteboard.general.changeCount }
 
-    func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>, Bool) -> Void) {
-        let isConcealed = YapKeyboardPasteboard.types.contains(where: YapClipboardSafety.isConcealed)
-        guard !isConcealed else { return answer([], true) }
+    func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) {
         UIPasteboard.general.detectPatterns(for: [\.probableWebURL, \.phoneNumbers, \.number]) { result in
             var found: Set<YapClipboardPattern> = []
             if case .success(let patterns) = result {
@@ -21,7 +20,7 @@ final class YapSystemIncomingClipboard: YapIncomingClipboard {
                 if patterns.contains(\.number) { found.insert(.number) }
             }
             DispatchQueue.main.async { [found] in
-                MainActor.assumeIsolated { answer(found, false) }
+                MainActor.assumeIsolated { answer(found) }
             }
         }
     }

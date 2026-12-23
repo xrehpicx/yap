@@ -55,8 +55,7 @@ public enum YapClipboardSafety {
         return YapClipboardScan(source, invisibles: .spaces).skipReason
     }
 
-    /// Whether a pasteboard type marks what it is on as a password, or only there for a moment.
-    public static func isConcealed(_ type: String) -> Bool {
+    static func isConcealed(_ type: String) -> Bool {
         let type = type.lowercased()
         return concealedTypes.contains(type) || type.hasPrefix("com.agilebits.onepassword")
     }

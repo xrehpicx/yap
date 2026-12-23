@@ -6,34 +6,34 @@ import XCTest
 final class YapTactileWordTests: XCTestCase {
     private final class Engine: YapTactileEngine {
         var onStop: (() -> Void)?
-        var startsWith: Bool? = true
+        var startsWith: YapTactileStart? = .started
         var playFails = false
         private(set) var played: [[YapTactileNote]] = []
         private(set) var stops = 0
-        private var waiting: (@MainActor (Bool) -> Void)?
+        private var waiting: (@MainActor (YapTactileStart) -> Void)?
 
-        func start(_ completion: @escaping @MainActor (Bool) -> Void) {
+        func start(_ completion: @escaping @MainActor (YapTactileStart) -> Void) {
             guard let startsWith else { return waiting = completion }
             completion(startsWith)
         }
-        func answer(_ hasStarted: Bool) { waiting?(hasStarted); waiting = nil }
-        func play(_ notes: [YapTactileNote]) throws {
-            if playFails { throw CocoaError(.featureUnsupported) }
-            played.append(notes)
+        func answer(_ start: YapTactileStart) { waiting?(start); waiting = nil }
+        func play(_ notes: [YapTactileNote], onFailure: @escaping @MainActor () -> Void) {
+            if playFails { onFailure() } else { played.append(notes) }
         }
         func stop() { stops += 1 }
     }
 
     private var engines: [Engine] = []
+    private var mayBeFelt = true
     private var configure: (Engine) -> Void = { _ in }
     private var taps: [YapTactileTap] = []
     private var later: [(TimeInterval, @MainActor () -> Void)] = []
 
-    private func speaker(supportsHaptics: Bool = true, hasEngine: Bool = true) -> YapTactileSpeaker {
+    private func speaker(supportsHaptics: Bool = true) -> YapTactileSpeaker {
         YapTactileSpeaker(
             supportsHaptics: supportsHaptics,
+            mayBeFelt: { self.mayBeFelt },
             makeEngine: {
-                guard hasEngine else { return nil }
                 let engine = Engine()
                 self.configure(engine)
                 self.engines.append(engine)
@@ -120,14 +120,38 @@ final class YapTactileWordTests: XCTestCase {
         XCTAssertEqual(engines.count, 0)
         XCTAssertEqual(taps, YapTactileWord.discarded.taps)
         taps = []
-        let broken = speaker(hasEngine: false)
-        broken.say(.fromPicture)
+        // An iPhone that has none says so when it is first asked, and is not asked again.
+        configure = { $0.startsWith = .unsupported }
+        let without = speaker()
+        without.say(.fromPicture)
         runLater()
         XCTAssertEqual(taps, YapTactileWord.fromPicture.taps)
+        without.say(.fromPicture)
+        XCTAssertEqual(engines.count, 1)
+    }
+
+    /// Haptics off, or Reduce Motion on: no engine is made, nothing is felt, and a word that was
+    /// being said is broken off.
+    func testNothingIsSaidWhereNothingMayBeFelt() {
+        mayBeFelt = false
+        let speaker = speaker()
+        for word in YapTactileWord.allCases { speaker.say(word) }
+        runLater()
+        XCTAssertEqual(engines.count, 0)
+        XCTAssertEqual(taps, [])
+        mayBeFelt = true
+        speaker.say(.committed)
+        XCTAssertTrue(speaker.holdsEngine)
+        mayBeFelt = false
+        speaker.say(.discarded)
+        runLater()
+        XCTAssertFalse(speaker.holdsEngine)
+        XCTAssertEqual(engines.count, 1)
+        XCTAssertEqual(taps, [])
     }
 
     func testAnEngineThatDoesNotStartOrPlayGivesWayAtOnce() {
-        for failure in [{ (engine: Engine) in engine.startsWith = false }, { $0.playFails = true }] {
+        for failure in [{ (engine: Engine) in engine.startsWith = .failed }, { $0.playFails = true }] {
             configure = failure
             taps = []
             engines = []
@@ -137,6 +161,7 @@ final class YapTactileWordTests: XCTestCase {
             XCTAssertEqual(taps, YapTactileWord.committed.taps)
             XCTAssertFalse(speaker.holdsEngine)
             speaker.say(.committed)
+            runLater()
             speaker.say(.committed)
             XCTAssertEqual(engines.count, YapTactileLadder.maximumFailures, "it is not asked for ever")
         }
@@ -149,7 +174,7 @@ final class YapTactileWordTests: XCTestCase {
         XCTAssertEqual(taps, [])
         runLater()
         XCTAssertEqual(taps, YapTactileWord.committed.taps)
-        engines[0].answer(true)
+        engines[0].answer(.started)
         XCTAssertEqual(engines[0].played, [])
         XCTAssertFalse(speaker.holdsEngine)
     }
@@ -182,6 +207,12 @@ final class YapTactileWordTests: XCTestCase {
         let engine = try String(contentsOf: ios.appendingPathComponent("Shared/Keyboard/YapCoreHapticsEngine.swift"), encoding: .utf8)
         XCTAssertFalse(engine.contains("static let"), "no engine is kept for good")
         XCTAssertTrue(engine.contains("resetHandler") && engine.contains("stoppedHandler"))
+        // Made and asked for on its own queue, never where a finger waits for it.
+        let queued = try XCTUnwrap(engine.range(of: "queue.async { [self] in"))
+        for call in ["capabilitiesForHardware()", "CHHapticEngine()", "engine.start {", ".makePlayer(", ".stop(completionHandler"] {
+            XCTAssertGreaterThan(try XCTUnwrap(engine.range(of: call), call).lowerBound, queued.upperBound, call)
+        }
+        XCTAssertFalse(engine.contains("queue.sync"))
         let folder = ios.appendingPathComponent("Shared/Keyboard")
         for file in try FileManager.default.contentsOfDirectory(atPath: folder.path) where file != "YapCoreHapticsEngine.swift" {
             let source = try String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
@@ -192,5 +223,6 @@ final class YapTactileWordTests: XCTestCase {
         let end = try XCTUnwrap(feedback.range(of: "func keyUp(", range: start.upperBound..<feedback.endIndex))
         XCTAssertFalse(feedback[start.lowerBound..<end.lowerBound].contains("speaker"), "a key press never waits for an engine")
         XCTAssertTrue(feedback.contains("UIDevice.current.playInputClick()"))
+        XCTAssertTrue(feedback.contains("UIAccessibility.isReduceMotionEnabled"))
     }
 }

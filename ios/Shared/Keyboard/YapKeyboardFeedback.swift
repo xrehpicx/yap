@@ -47,7 +47,7 @@ public final class YapKeyboardFeedbackController {
     /// Says the three words. It has a haptic engine only while it says one, and none is made
     /// before the first.
     private lazy var speaker = YapTactileSpeaker(
-        supportsHaptics: YapCoreHapticsEngine.isSupported,
+        mayBeFelt: { [weak self] in self?.mayBeFelt ?? false },
         makeEngine: { YapCoreHapticsEngine() },
         tap: { [weak self] in self?.play($0) },
         after: { delay, work in
@@ -55,6 +55,9 @@ public final class YapKeyboardFeedbackController {
         }
     )
     private var hasSpoken = false
+    /// Settings → Accessibility → Motion. Asked for every word: it may change at any time.
+    var reducesMotion: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
+    private var mayBeFelt: Bool { settings.effectiveModifierHaptics && !reducesMotion() }
     private var lastSelectionAt: TimeInterval = -.infinity
     private var lastRepeatClickAt: TimeInterval = -.infinity
     private var prepareScheduled = false
@@ -158,9 +161,10 @@ public final class YapKeyboardFeedbackController {
     // MARK: What the Studio adds
 
     /// The words went in, were thrown away, or came from a picture. Felt where the keys with
-    /// a job of their own are, and never on a key press: those click, as they always have.
+    /// a job of their own are, and never on a key press: those click, as they always have. Not
+    /// felt at all with Reduce Motion on: each is a small movement, and none says anything that
+    /// is not seen as well.
     public func say(_ word: YapTactileWord) {
-        guard settings.effectiveModifierHaptics else { return }
         hasSpoken = true
         speaker.say(word)
     }

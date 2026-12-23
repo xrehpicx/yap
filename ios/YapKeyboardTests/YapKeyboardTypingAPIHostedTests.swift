@@ -58,6 +58,12 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     /// A real text view, seen the way a keyboard sees one.
     private final class Field: NSObject, UITextDocumentProxy {
         let view = UITextView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        /// The app leaves out what would tell whether it is a password's.
+        var saysWhatItIs = true
+        private(set) var unmarks = 0
+        override func responds(to selector: Selector!) -> Bool {
+            (saysWhatItIs || NSStringFromSelector(selector) != "isSecureTextEntry") && super.responds(to: selector)
+        }
         /// The app types each version of marked text after the one before.
         var pilesUp = false
         @objc var isSecureTextEntry = false
@@ -92,7 +98,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         func setMarkedText(_ markedText: String, selectedRange: NSRange) {
             if pilesUp { view.insertText(markedText) } else { view.setMarkedText(markedText, selectedRange: selectedRange) }
         }
-        func unmarkText() { view.unmarkText() }
+        func unmarkText() { unmarks += 1; view.unmarkText() }
     }
 
     @MainActor
@@ -332,8 +338,9 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     func testNoInkInAPasswordNorWhereTheDictationWaitsOnTheBar() throws {
         field.isSecureTextEntry = true
         let host = showKeyboard()
-        hear("hunter two", host, try dictate(host))
-        XCTAssertEqual(field.text, "")
+        host.viewModel.refreshSession()
+        host.viewModel.voiceHoldBegan()
+        XCTAssertNil(store.loadPendingKeyboardRequest(), "it does not even start")
 
         field = Field()
         let waiting = showKeyboard { $0.customization.fusion.landing = .proofStrip }
@@ -343,6 +350,193 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         finish("Read this first.", waiting, request)
         XCTAssertEqual(field.text, "")
         XCTAssertNotEqual(waiting.session.studio.proof.state, .empty)
+    }
+
+    // MARK: - Fields That Take No Dictation
+
+    /// A password, a code, a keypad, and a field that does not say what it is.
+    private static let closed: [(String, (Field) -> Void)] = [
+        ("password", { $0.isSecureTextEntry = true }),
+        ("one-time code", { $0.textContentType = .oneTimeCode }),
+        ("user name", { $0.textContentType = .username }),
+        ("keypad", { $0.keyboardType = .numberPad }),
+        ("unknown", { $0.saysWhatItIs = false })
+    ]
+
+    /// The keyboard with "Copy Dictations to Clipboard" on, and how often it copied.
+    private func showCopyingKeyboard() -> (Host, () -> Int) {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false, autoCopyDictations: true)))
+        let host = showKeyboard()
+        var copies = 0
+        host.viewModel.onOwnCopy = { copies += 1 }
+        return (host, { copies })
+    }
+
+    func testNoDictationStartsWhereItMayNotGo() {
+        for (name, close) in Self.closed {
+            field = Field()
+            close(field)
+            let host = showKeyboard { $0.autoListenOnKeyboardOpen = true }
+            var opened = 0
+            host.viewModel.openHostApp = { _, _ in opened += 1 }
+            host.viewModel.refreshSession()
+            host.viewModel.autoListenIfReady(isQwerty: false)
+            XCTAssertNil(host.viewModel.note, name)
+            host.viewModel.voiceTapped()
+            host.viewModel.voiceHoldBegan()
+            host.viewModel.openLipReading()
+            XCTAssertNil(store.loadPendingKeyboardRequest(), name)
+            XCTAssertFalse(host.viewModel.phase.isBusy, name)
+            XCTAssertEqual(host.viewModel.note, "Can't dictate in this field", name)
+            XCTAssertEqual(opened, 0, name)
+        }
+    }
+
+    /// The field turns into a closed one while the words are on their way: the same document, as
+    /// where a password is hidden again, or another. With words in it, and without.
+    func testTheFinalWordsAreNeitherTypedNorCopiedWhereTheyMayNotGo() throws {
+        for (name, close) in Self.closed {
+            for (staysThere, hasInk) in [(true, true), (true, false), (false, true), (false, false)] {
+                let about = "\(name), same field \(staysThere), ink \(hasInk)"
+                field = Field()
+                field.view.insertText("Note: ")
+                let (host, copies) = showCopyingKeyboard()
+                let request = try dictate(host)
+                if hasInk {
+                    hear("hunter two", host, request)
+                    XCTAssertEqual(field.marked, "hunter two", about)
+                }
+                if !staysThere { field = Field() }
+                close(field)
+                let before = staysThere ? "Note: " : ""
+                finish("Hunter two.", host, request)
+                pump(0.05)
+                XCTAssertNil(field.marked, about)
+                // What a field that says nothing is cannot be known: seen words are not taken out.
+                if name != "unknown" || !hasInk || !staysThere { XCTAssertEqual(field.text, before, about) }
+                XCTAssertFalse(field.text.contains("Hunter"), about)
+                XCTAssertEqual(copies(), 0, about)
+                XCTAssertFalse(host.viewModel.showsResultActions, about)
+                // Nor when it is asked for.
+                let typed = field.text
+                host.viewModel.lastResult = "Hunter two."
+                host.viewModel.insertPending()
+                host.viewModel.insertLastResultAgain()
+                host.viewModel.insertProofed("Hunter two.")
+                XCTAssertEqual(field.text, typed, about)
+                XCTAssertEqual(copies(), 0, about)
+                XCTAssertEqual(host.viewModel.pendingText, name == "unknown" ? "Hunter two." : nil, about)
+            }
+        }
+        // In a plain field it is both.
+        field = Field()
+        let (host, copies) = showCopyingKeyboard()
+        finish("On my way.", host, try dictate(host))
+        XCTAssertEqual(field.text, "On my way. ")
+        XCTAssertEqual(copies(), 1)
+    }
+
+    /// It waits for Insert or Discard, and the cursor goes into a password field.
+    func testWhatWaitsOnTheBarGoesWhenTheFieldIsAPassword() throws {
+        let host = showKeyboard()
+        let request = try dictate(host)
+        // Finished by Yap, not from the keyboard, which would say that it is wanted here.
+        field = Field()
+        store.saveKeyboardSession(YapKeyboardSessionState(
+            status: .completed, finalText: "See you at six.", finalTextId: UUID(), requestId: request
+        ))
+        host.viewModel.refreshSession()
+        XCTAssertEqual(host.viewModel.pendingText, "See you at six.")
+        field.textContentType = .oneTimeCode
+        host.controller.textDidChange(nil)
+        XCTAssertNil(host.viewModel.pendingText)
+        XCTAssertEqual(host.viewModel.note, "Not Typed Here · Still in Yap")
+        XCTAssertEqual(field.text, "")
+    }
+
+    /// A dictation that goes in a word at a time stops at the edge of its field.
+    func testWordsThatAreStillLandingDoNotFollowTheCursor() throws {
+        for (name, close) in [("another field", { (_: Field) in })] + Self.closed {
+            field = Field()
+            let first: Field = field
+            let host = showKeyboard { $0.customization.fusion.landing = .wordByWordTick }
+            XCTAssertEqual(host.viewModel.insertText?("one two three four five six seven eight "), true)
+            pump(0.03)
+            XCTAssertTrue(first.text.hasPrefix("one"), name)
+            field = Field()
+            close(field)
+            host.controller.textDidChange(nil)
+            pump(0.6)
+            XCTAssertEqual(field.text, "", name)
+            XCTAssertFalse(first.text.contains("eight"), name)
+        }
+    }
+
+    // MARK: - No Mark Is Left Behind
+
+    /// The app says so before it changes anything, and the keyboard does not wait for after.
+    func testTheMarkComesOffAsTheFieldIsAboutToBeAPassword() throws {
+        field.view.insertText("Note: ")
+        let host = showKeyboard()
+        let request = try dictate(host)
+        hear("hunter", host, request)
+        host.controller.textWillChange(nil)
+        XCTAssertEqual(field.marked, "hunter", "its own edits are announced as well")
+        field.isSecureTextEntry = true
+        host.controller.textWillChange(nil)
+        XCTAssertNil(field.marked)
+        XCTAssertEqual(field.text, "Note: ")
+        XCTAssertFalse(host.session.isInkLive)
+        hear("hunter two", host, request)
+        XCTAssertEqual(field.text, "Note: ")
+    }
+
+    func testTheMarkComesOffForTheLockShortMemoryAndTheKeyboardGoing() throws {
+        let ends: [(String, (Host) -> Void)] = [
+            ("lock", { $0.viewModel.settings.privacyLockEnabled = true }),
+            ("memory", { $0.controller.didReceiveMemoryWarning() }),
+            ("gone", { $0.controller.viewWillDisappear(false) })
+        ]
+        for (name, end) in ends {
+            for isSecure in [false, true] {
+                field = Field()
+                let host = showKeyboard()
+                hear("Keep this", host, try dictate(host))
+                XCTAssertEqual(field.marked, "Keep this", name)
+                field.isSecureTextEntry = isSecure && name != "lock"
+                end(host)
+                XCTAssertNil(field.marked, name)
+                XCTAssertGreaterThan(field.unmarks, 0, name)
+                XCTAssertEqual(field.text, field.isSecureTextEntry ? "" : "Keep this", name)
+                XCTAssertFalse(host.session.isInkLive, name)
+                host.controller.viewWillDisappear(false)
+                store.clearPendingKeyboardRequest()
+            }
+        }
+    }
+
+    /// A reply never goes on in another conversation, whichever call the app makes first.
+    func testInkDoesNotFollowTheCursorIntoAnotherField() throws {
+        for callsBefore in [true, false] {
+            field = Field()
+            let first: Field = field
+            let host = showKeyboard()
+            let request = try dictate(host)
+            hear("Dear Ana", host, request)
+            field = Field()
+            if callsBefore { host.controller.textWillChange(nil) }
+            host.controller.textDidChange(nil)
+            XCTAssertGreaterThan(field.unmarks, 0)
+            hear("Dear Ana how are you", host, request)
+            XCTAssertEqual(field.text, "")
+            store.saveKeyboardSession(YapKeyboardSessionState(
+                status: .completed, finalText: "Dear Ana, how are you?", finalTextId: UUID(), requestId: request
+            ))
+            host.viewModel.refreshSession()
+            XCTAssertEqual(field.text, "")
+            XCTAssertEqual(host.viewModel.pendingText, "Dear Ana, how are you?", "all of it, to be asked about")
+            XCTAssertEqual(first.text, "Dear Ana")
+        }
     }
 
     // MARK: - The Chip
@@ -365,10 +559,11 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
 
         let chip = try XCTUnwrap(host.session.incomingChip)
         host.session.useIncomingChip(chip) { self.field.insertText($0) }
-        XCTAssertEqual(field.text, "At Gate B12, seat 4")
         XCTAssertNil(host.session.incomingChip)
+        wait("it is typed") { self.field.text == "At Gate B12, seat 4" }
         XCTAssertNil(store.loadIncomingChipPayload())
         host.session.useIncomingChip(chip) { self.field.insertText($0) }
+        pump(0.1)
         XCTAssertEqual(field.text, "At Gate B12, seat 4")
     }
 
@@ -425,6 +620,91 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertFalse(host.session.policy.allowsPredictions, "and still no words are predicted there")
     }
 
+    /// A lexicon with one name in it, as the system would hand one over.
+    private final class Names: UILexicon {
+        final class Entry: UILexiconEntry {
+            override var userInput: String { "Priya" }
+            override var documentText: String { "Priya" }
+        }
+        override var entries: [UILexiconEntry] { [Entry()] }
+    }
+
+    /// The names of the user's contacts are asked for and held only in a field that is known to be
+    /// an ordinary one, with Privacy Lock off. An answer for another field is an answer to nobody.
+    func testNamesAreNeitherAskedForNorHeldWhereTheyMayNotBeUsed() throws {
+        typealias Answer = @convention(block) (UILexicon) -> Void
+        var waiting: [Answer] = []
+        let method = try XCTUnwrap(class_getInstanceMethod(
+            UIInputViewController.self, #selector(UIInputViewController.requestSupplementaryLexicon(completion:))
+        ))
+        let block: @convention(block) (AnyObject, @escaping Answer) -> Void = { _, answer in waiting.append(answer) }
+        let original = method_setImplementation(method, imp_implementationWithBlock(block))
+        defer { method_setImplementation(method, original) }
+        store.saveLearnedCorrections([
+            YapLearnedCorrection(heard: "clawd", intended: "Claude", count: 3)
+        ])
+        func names(_ host: Host) -> Set<String> { Set(host.session.coordinator.corrector.vocabularyTerms) }
+        func answerAll() {
+            for answer in waiting { answer(Names()) }
+            waiting = []
+            pump(0.1)
+        }
+
+        for (name, close) in Self.closed {
+            field = Field()
+            close(field)
+            waiting = []
+            let host = showKeyboard()
+            host.controller.textDidChange(nil)
+            pump(0.05)
+            XCTAssertEqual(waiting.count, 0, "\(name): not asked for")
+            XCTAssertEqual(names(host), [], name)
+
+            // A plain field asks. The answer comes when the cursor is in the closed one.
+            field = Field()
+            host.controller.textDidChange(nil)
+            XCTAssertEqual(waiting.count, 1, name)
+            close(field)
+            host.controller.selectionDidChange(nil)
+            answerAll()
+            XCTAssertEqual(names(host), [], "\(name): too late")
+
+            // The same field is plain again: asked for anew, and held.
+            field = Field()
+            host.controller.textDidChange(nil)
+            XCTAssertEqual(waiting.count, 1, name)
+            answerAll()
+            wait("\(name): they are there") { names(host) == ["Priya", "Claude"] }
+            // Another plain field needs no other answer.
+            field = Field()
+            host.controller.textDidChange(nil)
+            XCTAssertEqual(waiting.count, 0, name)
+            XCTAssertEqual(names(host), ["Priya", "Claude"], name)
+            // And the closed one has them let go of at once.
+            close(field)
+            host.controller.textDidChange(nil)
+            XCTAssertEqual(names(host), [], name)
+            XCTAssertFalse(host.session.holdsLexicons, name)
+            host.controller.viewWillDisappear(false)
+        }
+
+        field = Field()
+        waiting = []
+        let host = showKeyboard()
+        XCTAssertEqual(waiting.count, 1)
+        host.viewModel.settings.privacyLockEnabled = true
+        answerAll()
+        XCTAssertEqual(names(host), [], "the lock went on while it was on its way")
+        host.controller.textDidChange(nil)
+        XCTAssertEqual(waiting.count, 0)
+        host.viewModel.settings.privacyLockEnabled = false
+        XCTAssertEqual(waiting.count, 1)
+        answerAll()
+        wait("they are there") { names(host) == ["Priya", "Claude"] }
+        host.viewModel.settings.privacyLockEnabled = true
+        XCTAssertEqual(names(host), [])
+    }
+
     func testAWebAddressIsNotTidiedUp() {
         field.keyboardType = .URL
         let host = showKeyboard { $0.customization.fusion.tone = .polished }
@@ -439,6 +719,15 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     func testNoHapticEngineIsKept() {
         let host = showKeyboard()
         XCTAssertFalse(host.session.feedback.holdsHapticEngine)
+        // As an iPhone with motion turned down: there is not even one made.
+        host.session.feedback.reducesMotion = { true }
+        for word in YapTactileWord.allCases { host.session.feedback.say(word) }
+        XCTAssertFalse(host.session.feedback.holdsHapticEngine)
+        host.session.feedback.reducesMotion = { false }
+        host.session.feedback.settings.modifierHaptics = false
+        host.session.feedback.say(.committed)
+        XCTAssertFalse(host.session.feedback.holdsHapticEngine)
+        host.session.feedback.settings.modifierHaptics = true
         for word in YapTactileWord.allCases { host.session.feedback.say(word) }
         wait("none is left") { !host.session.feedback.holdsHapticEngine }
         host.session.feedback.say(.committed)
