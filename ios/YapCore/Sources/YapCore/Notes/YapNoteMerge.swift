@@ -196,15 +196,23 @@ extension YapNoteEditing {
             taken.insert(there[0])
         }
 
-        // Changed: between the same neighbours, which are those that were not moved.
+        // Changed: between the same neighbours, which are those that were not moved. A line whose
+        // very words are still here, with or without a box, was not changed but moved, and one of
+        // two that said the same is not to be told from the other: neither is looked for among
+        // those like it. Nor is a line that says what another one said a changed one.
+        let said = Dictionary(old.map { ($0.saying, 1) }, uniquingKeysWith: +)
+        let oldWords = Set(said.keys.map(\.words)), newWords = Set(new.keys.map(\.words))
         var next = 0
         for index in old.indices {
             if let place = inOrder[index] {
                 next = place + 1
             } else if places[index] == nil, old[index].isDone != nil {
+                let saying = old[index].saying
+                guard said[saying] == 1, !newWords.contains(saying.words) else { continue }
                 let end = inOrder[(index + 1)...].lazy.compactMap { $0 }.first ?? here.count
                 guard next < end, let place = (next..<end).first(where: {
                     !taken.contains($0) && here[$0].isDone != nil && here[$0].isLike(old[index])
+                        && !oldWords.contains(here[$0].saying.words)
                 }) else { continue }
                 places[index] = place
                 taken.insert(place)

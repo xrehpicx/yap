@@ -796,6 +796,37 @@ final class YapNoteCardTests: XCTestCase {
         )
     }
 
+    /// Nor is one that is only like them, where the line was.
+    func testATickThatCouldBeForTwoIsNotGivenToOneThatIsLikeThem() {
+        func tick(_ line: Int) -> (YapNote) -> YapNote? { { $0.ticking(YapNoteLine.lines(of: $0.text.noteUnits)[line]) } }
+        let shop = "Shop\n☐ milk\n☐ bread\n☐ tea", mine = "Shop\n☐ oat milk\n☐ bread\n☐ tea\n☐ milk\n☐ milk"
+        XCTAssertEqual(merged(shop, mine: mine, theirs: tick(1)), mine)
+        XCTAssertEqual(merged(shop, mine: mine, theirs: tick(2)), mine.replacingOccurrences(of: "☐ bread", with: "☑ bread"))
+        XCTAssertEqual(
+            merged(shop, mine: mine, theirs: { tick(1)($0)?.adding("jam") }), mine + "\n☐ jam", "what was added is not lost with it"
+        )
+        // Two that said the same before, both gone, or one of them.
+        let twice = "Shop\n☐ milk\n☐ milk\n☐ bread"
+        for line in 1...2 {
+            for mine in ["Shop\n☐ oat milk\n☐ bread\n☐ milk\n☐ milk", "Shop\n☐ oat milk\n☐ bread\n☐ milk", "Shop\n☐ oat milk\n☐ bread"] {
+                XCTAssertEqual(merged(twice, mine: mine, theirs: tick(line))?.contains("☑ oat milk"), false, "\(line): \(mine)")
+            }
+            for mine in ["Shop\n☐ oat milk\n☐ milk\n☐ bread", "Shop\n☐ milk\n☐ oat milk\n☐ bread"] {
+                XCTAssertEqual(merged(twice, mine: mine, theirs: tick(line))?.contains("☑ oat milk"), false, "\(line): \(mine)")
+            }
+        }
+        // Moved, and a box no more.
+        let plain = "Shop\n☐ oat milk\n☐ bread\n☐ tea\n• milk"
+        XCTAssertEqual(merged(shop, mine: plain, theirs: tick(1)), plain)
+        // What another line said is that line, though it is like this one.
+        let two = "Shop\n☐ milk\n☐ bread\n☐ oat milk", swapped = "Shop\n☐ oat milk\n☐ oat milk\n☐ bread"
+        XCTAssertEqual(merged(two, mine: swapped, theirs: tick(1)), swapped)
+        // One line, changed where it stands, is still found.
+        XCTAssertEqual(
+            merged(shop, mine: "Shop\n☐ oat milk\n☐ bread\n☐ tea", theirs: tick(1)), "Shop\n☑ oat milk\n☐ bread\n☐ tea"
+        )
+    }
+
     func testWhatIsWrittenHereKeepsItsLooksAndIsNoOlder() throws {
         let old = YapNote(text: "T\nbold", marks: [YapNoteMark(.title, 0, 1), YapNoteMark(.bold, 2, 6)], isTitled: true, createdAtMillis: 1)
         let stored = try XCTUnwrap(old.adding("theirs", now: 40))
