@@ -49,6 +49,10 @@ final class MeetingSurfaces: @unchecked Sendable {
         self.lookAgainAfter = lookAgainAfter
         self.privacy = privacy
         self.pass = pass
+        spotlight?.onLateWorkOver = { [weak self] in
+            guard let self else { return }
+            self.order(self.spotlightSurface)
+        }
     }
 
     // MARK: What happens to it

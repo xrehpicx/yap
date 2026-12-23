@@ -322,6 +322,7 @@ final class SystemSurfaceTests: XCTestCase {
         private var items: [String: MeetingCard] = [:]
         private var log: [String] = []
         private var failing = false
+        private var holding = false
         var onAdd: (@Sendable () -> Void)?
 
         var titles: [String] { guarding.withLock { items.values.map(\.title).sorted() } }
@@ -329,6 +330,11 @@ final class SystemSurfaceTests: XCTestCase {
         var fails: Bool {
             get { guarding.withLock { failing } }
             set { guarding.withLock { failing = newValue } }
+        }
+        /// Whether an add takes until this is false again, and only then comes through.
+        var holdsAdds: Bool {
+            get { guarding.withLock { holding } }
+            set { guarding.withLock { holding = newValue } }
         }
 
         private func act(_ call: String, _ change: (inout [String: MeetingCard]) -> Void) throws {
@@ -340,6 +346,10 @@ final class SystemSurfaceTests: XCTestCase {
         }
 
         func add(_ cards: [MeetingCard]) async throws {
+            if holdsAdds {
+                guarding.withLock { log.append("held") }
+                while holdsAdds { try await Task.sleep(nanoseconds: 5_000_000) }
+            }
             try act("add") { items in cards.forEach { items[$0.id] = $0 } }
             onAdd?()
         }
@@ -347,11 +357,13 @@ final class SystemSurfaceTests: XCTestCase {
         func removeAll() async throws { try act("clear") { $0 = [:] } }
     }
 
-    private func surfaces(_ desk: Desk, _ index: StubIndex, lookAgainAfter: TimeInterval = 0.2) -> MeetingSurfaces {
+    private func surfaces(
+        _ desk: Desk, _ index: StubIndex, lookAgainAfter: TimeInterval = 0.2, patience: TimeInterval = 5
+    ) -> MeetingSurfaces {
         let actions = desk.actions(), library = library
         return MeetingSurfaces(
             library: library, folder: MeetingsFolder(library: library, url: home),
-            spotlight: MeetingSpotlight(library: library, index: index, patience: 5),
+            spotlight: MeetingSpotlight(library: library, index: index, patience: patience),
             lookAgainAfter: lookAgainAfter, privacy: actions.privacy, pass: actions.privacyPass)
     }
 
@@ -431,6 +443,74 @@ final class SystemSurfaceTests: XCTestCase {
         XCTAssertTrue(MeetingSpotlight(library: library, index: index, patience: 5).sync { pass.isValid })
         XCTAssertEqual(index.titles, [])
         XCTAssertEqual(index.calls.last, "clear")
+    }
+
+    /// Given up on, cleared, and only then done: the clear that came first is not the last.
+    func testAnAddThatComesThroughAfterAClearIsClearedToo() throws {
+        try record("one")
+        let index = StubIndex()
+        var spotlight: MeetingSpotlight? = MeetingSpotlight(library: library, index: index, patience: 0.1)
+        index.holdsAdds = true
+        XCTAssertEqual(spotlight?.sync { true }, false)
+        XCTAssertEqual(spotlight?.clear(), false, "cleared, but not for good")
+        XCTAssertEqual(spotlight?.sync { true }, false)
+        XCTAssertEqual(index.calls.filter { $0 == "held" }.count, 1, "nothing is added while one is out")
+        XCTAssertEqual(index.titles, [])
+
+        let isOver = expectation(description: "over")
+        spotlight?.onLateWorkOver = { isOver.fulfill() }
+        index.holdsAdds = false
+        wait(for: [isOver], timeout: 20)
+        spotlight?.onLateWorkOver = nil
+        XCTAssertEqual(index.calls.suffix(2), ["add", "clear"])
+        XCTAssertEqual(index.titles, [])
+        XCTAssertEqual(spotlight?.sync { true }, true)
+        XCTAssertEqual(index.titles, ["Budget"])
+
+        // Nobody has to be there any more for it.
+        try record("two", "Hiring")
+        index.holdsAdds = true
+        XCTAssertEqual(spotlight?.sync { true }, false)
+        spotlight = nil
+        let before = index.calls.count
+        index.holdsAdds = false
+        eventually("cleared by itself") { index.calls.dropFirst(before) == ["add", "clear"] }
+        XCTAssertEqual(index.titles, [])
+    }
+
+    /// With nothing else that would look again in time.
+    func testALateAddLeavesNothingUnderAnyLockOrAfterAForget() throws {
+        try record("one", "Budget")
+        let second = try record("two", "Hiring")
+        for lock in Self.locks {
+            let desk = Desk(), index = StubIndex(), surfaces = surfaces(desk, index, lookAgainAfter: 600, patience: 0.1)
+            defer { surfaces.stop() }
+            index.holdsAdds = true
+            surfaces.apply(.init(spotlight: true))
+            eventually("under way") { index.calls.contains("held") }
+            desk.lock(lock)
+            surfaces.privacyClosed()
+            eventually("given up on and cleared") { index.calls.last == "clear" && index.calls.count > 2 }
+            index.holdsAdds = false
+            eventually("came through and was cleared") {
+                index.calls.firstIndex(of: "add").map { index.calls[$0...].contains("clear") } ?? false
+            }
+            usleep(200_000)
+            XCTAssertEqual(index.titles, [])
+            XCTAssertEqual(index.calls.filter { $0 == "add" }.count, 1, "nothing was added behind the lock")
+        }
+        let desk = Desk(), index = StubIndex(), surfaces = surfaces(desk, index, lookAgainAfter: 600, patience: 0.1)
+        defer { surfaces.stop() }
+        index.holdsAdds = true
+        surfaces.apply(.init(spotlight: true))
+        eventually("under way") { index.calls.contains("held") }
+        try files.removeItem(at: second)
+        desk.epoch.advance()
+        surfaces.privacyClosed()
+        index.holdsAdds = false
+        eventually("only what is left, without being asked") { index.titles == ["Budget"] }
+        usleep(200_000)
+        XCTAssertEqual(index.titles, ["Budget"])
     }
 
     @available(macOS 15, *)
@@ -702,6 +782,62 @@ final class SystemSurfaceTests: XCTestCase {
         XCTAssertTrue(page.contains("default-src 'none'"))
         XCTAssertEqual(MeetingPackage.page("a ** b"), MeetingPackage.page("a ** b"))
         XCTAssertTrue(MeetingPackage.page("a ** b `c").contains("<p>a ** b `c</p>"))
+        XCTAssertTrue(MeetingPackage.page("**a `b** c` d** **e").contains("<p><strong>a <code>b** c</code> d</strong> **e</p>"))
+        XCTAssertTrue(MeetingPackage.page("- é\n\n- 👋🏽\n## c").contains("<ul>\n<li>é</li>\n<li>👋🏽</li>\n</ul>\n<h2>c</h2>\n</body>"))
+    }
+
+    /// Whether every tag that is opened is closed, in order.
+    private func isWellFormed(_ page: String) -> Bool {
+        var open: [Substring] = []
+        guard let body = page.range(of: "<body>") else { return false }
+        for piece in page[body.upperBound...].split(separator: "<").dropFirst(page[body.upperBound...].hasPrefix("<") ? 0 : 1) {
+            let tag = piece.prefix { $0 != ">" }
+            if !tag.hasPrefix("/") {
+                open.append(tag)
+            } else if tag != "/body", tag != "/html", open.popLast() != tag.dropFirst() {
+                return false
+            }
+        }
+        return open.isEmpty
+    }
+
+    func testAPreviewOfATranscriptMadeToBeExpensiveIsCutAndQuick() throws {
+        let size = 8 << 20
+        let costly = ["**", "`", "**a** `b` & ", "**`", "\"", "- **a\n", "- a\n# b\n", "a\n", "👋", "a", "**Ada** `0:01`\nyes & \"no\"\n"]
+        for piece in costly {
+            let markdown = "é" + String(repeating: piece, count: size / piece.utf8.count)
+            // This thread's own time, which other work on the Mac does not add to.
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            let page = MeetingPackage.page(markdown)
+            XCTAssertLessThan(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9, 1, piece)
+            XCTAssertLessThanOrEqual(page.utf8.count, MeetingPackage.largestPage, piece)
+            XCTAssertGreaterThan(page.utf8.count, MeetingPackage.largestPage - 512, piece)
+            XCTAssertTrue(page.hasSuffix(MeetingPackage.notice + "</body></html>\n"), piece)
+            XCTAssertFalse(page.contains("\u{FFFD}"), piece)
+            XCTAssertTrue(isWellFormed(page), piece)
+        }
+        // Read from a file like any other.
+        let meeting = tmp.appendingPathComponent("long.yapmeeting", isDirectory: true)
+        try files.createDirectory(at: meeting, withIntermediateDirectories: true)
+        try Data(String(repeating: "**`&", count: size / 4).utf8).write(to: meeting.appendingPathComponent("Transcript.md"))
+        XCTAssertLessThanOrEqual(try MeetingPackage.preview(of: meeting).utf8.count, MeetingPackage.largestPage)
+    }
+
+    /// Wherever the page gets full, within a mark, a character or a list.
+    func testAPreviewIsCutCleanlyAnywhere() {
+        let markdown = String(repeating: "a", count: 400) + "\n- **é `&` 👋** b\n- c\n\nd"
+        let whole = MeetingPackage.page(markdown)
+        XCTAssertTrue(whole.hasSuffix("<p>d</p>\n</body></html>\n"))
+        var cuts = Set<String>()
+        for limit in (whole.utf8.count - 200)...(whole.utf8.count + 200) {
+            let page = MeetingPackage.page(markdown, limit: limit)
+            XCTAssertLessThanOrEqual(page.utf8.count, limit)
+            XCTAssertTrue(isWellFormed(page) && !page.contains("\u{FFFD}"), "\(limit)")
+            XCTAssertEqual(page.contains(MeetingPackage.notice), page != whole, "\(limit)")
+            cuts.insert(page)
+        }
+        XCTAssertTrue(cuts.contains(whole))
+        XCTAssertGreaterThan(cuts.count, 20)
     }
 
     func testThePreviewRefusesWhatIsSealedOrNotWhatItSeems() throws {
