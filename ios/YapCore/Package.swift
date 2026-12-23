@@ -30,6 +30,12 @@ let package = Package(
         .library(
             name: "YapSemantics",
             targets: ["YapSemantics"]
+        ),
+        // Ambient Trace on this iPhone: Places, the store and the sync with a paired Mac. Linked
+        // by the Yap app only: it imports CoreLocation, which no extension may carry.
+        .library(
+            name: "YapTrace",
+            targets: ["YapTrace"]
         )
     ],
     targets: [
@@ -52,9 +58,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapTrace",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
