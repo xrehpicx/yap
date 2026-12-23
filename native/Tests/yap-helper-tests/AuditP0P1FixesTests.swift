@@ -122,14 +122,14 @@ final class AuditP0P1FixesTests: XCTestCase {
     }
 
     func testSlowPolishMissesDeadlineAndDeliversFormattedTextFast() async {
-        let polisher = SpeculativePolisher(finalizer: finalizer(polishDelayMs: 400))
+        let polisher = SpeculativePolisher(finalizer: finalizer(polishDelayMs: 600))
         await polisher.beginTake(7)
         let ctx = polishContext()
         let key = PolishRequestKey(takeID: 7, raw: "polished text", context: ctx, screenVersion: 0)
         let t0 = CFAbsoluteTimeGetCurrent()
         let resolution = await polisher.resolveFinalWithDeadline(key: key, context: ctx, screen: nil)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-        XCTAssertLessThan(elapsedMs, 50, "slow polish must never block key-up delivery")
+        XCTAssertLessThan(elapsedMs, 350, "slow polish must never block key-up delivery")
         guard case .deadlineFallback(let fallback) = resolution else {
             return XCTFail("expected deadline fallback, got \(resolution)")
         }

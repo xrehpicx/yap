@@ -306,8 +306,16 @@ final class AmbientEpisodeSpool {
     /// Free space for "important" writes on the volume holding `url`, in bytes (nil if unknown).
     static func availableCapacity(at url: URL) -> Int64? {
         let probe = FileManager.default.fileExists(atPath: url.path) ? url : url.deletingLastPathComponent()
-        let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage
+        guard let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else {
+            return nil
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let available = values.volumeAvailableCapacity {
+            return Int64(available)
+        }
+        return nil
     }
 
     static let minimumFreeBytes: Int64 = 1024 * 1024 * 1024

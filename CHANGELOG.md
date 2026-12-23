@@ -1,7 +1,9 @@
 # Changelog
 
-## 0.1.87 · Dec 22, 2026
+## 0.1.87 · Dec 23, 2026
 
+- **Caret Capsule, Selection Rewrite & Scan-to-Cursor:** The dictation pill now anchors directly beside your live text caret (`AXUIElement`) without stealing focus, lets you dictate a rewrite over selected text, and adds Continuity Camera **Scan-to-Cursor** to shoot text on your iPhone and insert it straight at your Mac caret (with safe Copy fallback on password/changed fields).
+- **Full-Bleed Live Text Media Viewer:** Inspect synced iPhone photos, Quick Capture clips, and attachments in a full-bleed viewer with native Live Text selection, insert-to-cursor, filmstrip navigation, synchronized transcript rail, non-destructive black-box **Redaction** (stripping redacted words from OCR/search), and individual **Touch ID Lock** (`AmbientVault`).
 - **Hardware Decks:** Ambient, live meetings and playback are drawn as tactile decks in three styles, each in Light and Dark: **Monolith Disc** (the default), **TE Composer** and **Alabaster**. Pick one in **Settings → Ambient**. In playback, drag the platter to move through a conversation, with its marks, photos and files pinned around the rim.
 - **Quick Capture (`⌥⌘C` in a Yap window):** A floating panel with your camera, a screen-region key and a pocket for files. Snap a photo, record a clip of up to a minute without sound, or drop files in, and each is attached to the live meeting or to Ambient at that moment. The camera runs only while the panel is open.
 - **Attachments in Ambient and Meetings:** Drop files of up to 100 MB each onto either one and they appear in the timeline where they were added. They stay on this Mac and follow the Ambient Vault, Forget, and deleting a meeting. Photos taken on a paired iPhone now appear in Ambient and meetings too.
@@ -21,9 +23,10 @@
 - **Fixes:**
   - The dictation pill, the meeting chip and Yap's floating panels stay with you on every Desktop and over full-screen apps, also while Yap's window is open on another Desktop. Yap no longer shows a Dock icon while its window is open; open it from the menu bar, and it comes to the Desktop you are on.
   - The Quick Catch-Up and Speak an Image panels now move when you drag them by the header or any empty space.
-- **Yap for iOS `0.1.87` (Builds 8–13):**
-  - **Keyboard:** A full QWERTY keyboard with swipe typing, a spacebar trackpad, Light and Dark themes, a minimal glass look, and drawers for extra tools.
-  - **Meetings and Ambient:** Meetings opens first, with a recorder deck, speakers told apart on the device, a cover for every meeting, and audio kept by default for playback.
+- **Yap for iOS `0.1.87` (Builds 8–16):**
+  - **Keyboard:** A full QWERTY keyboard with swipe typing, a spacebar trackpad, **Hold-Space Canvas** with 4 drag animations, Light and Dark themes, a minimal glass look, and drawers for extra tools.
+  - **Meetings and Ambient:** Meetings opens first, with a redesigned mobile Ambient experience, a recorder deck, speakers told apart on the device, a cover for every meeting, and audio kept by default for playback.
+  - **Experimental Silent Lip-Reading:** Dual TrueDepth + RGB lip-reading benchmark and opt-in quiet drawer trigger.
   - **Camera:** Photo and video with a lens dial, Undo right after a snap, and Yap's camera on the Lock Screen.
   - **Around iPhone:** Lock Screen and Home Screen widgets, the same three hardware decks, sound packs, Settings search, and control of your paired Mac's Ambient and meetings.
 
