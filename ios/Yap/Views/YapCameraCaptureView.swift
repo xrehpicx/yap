@@ -1507,14 +1507,6 @@ struct YapCameraCaptureView: View {
         return visual.hold.reason(moment.id) == .lockFailed || (moment.isVideo && lockFailedID == moment.id)
     }
 
-    /// What is being recorded, here and on the Mac a photo goes to. The same value the
-    /// line under "Saved" and the mode the camera opens on are made from, so the pill
-    /// never names a Mac that Privacy Lock, the photo sync switch, another primary Mac or
-    /// a poll that failed has taken out of it.
-    private var recordingContext: YapCaptureDestination {
-        visual.captureDestination
-    }
-
     /// Whether the next clip has sound, as the shutter's ring says it.
     private var clipSound: YapClipSound {
         YapClipSound(
@@ -1886,7 +1878,6 @@ struct YapCameraCaptureView: View {
             }
             if isChoosingLook, !camera.isRecording { lookStrip }
             if surface == .capture {
-                recordingPill
                 pauseChip
             }
         }
@@ -2004,55 +1995,6 @@ struct YapCameraCaptureView: View {
         }
         closesAfterClip = true
         camera.stopRecording()
-    }
-
-    /// Says what is being recorded, and so where a whiteboard taken now is filed: the
-    /// meeting on this iPhone by its title, and a meeting or Ambient on the paired Mac
-    /// beside it. One capsule for both.
-    @ViewBuilder
-    private var recordingPill: some View {
-        let context = recordingContext
-        if context.statusTitle != nil {
-            let macMode = context.remoteMacMode
-            // A clip stays on this iPhone, so the Mac is not where it goes.
-            let showsMac = macMode?.isActive == true && !camera.isRecording
-            if model.activeMeeting != nil || showsMac {
-                HStack(spacing: 8) {
-                    if let meeting = model.activeMeeting {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(YapTheme.recording)
-                                .frame(width: 7, height: 7)
-                            Text(meeting.title.isEmpty ? "Meeting" : meeting.title)
-                                .lineLimit(1)
-                        }
-                        if showsMac {
-                            Capsule()
-                                .fill(.white.opacity(0.3))
-                                .frame(width: 1, height: 14)
-                        }
-                    }
-                    if showsMac, let macMode {
-                        HStack(spacing: 5) {
-                            Image(systemName: "desktopcomputer")
-                                .imageScale(.small)
-                            Text(macMode == .meeting ? "Mac Meeting" : "Mac Ambient")
-                                .lineLimit(1)
-                        }
-                        // The meeting's title gives way, not what the Mac is doing.
-                        .fixedSize()
-                        .layoutPriority(1)
-                    }
-                }
-                .font(.footnote.weight(.semibold))
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .yapCameraGlass(in: Capsule())
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(context.statusAccessibilityLabel ?? "Recording")
-                .accessibilityIdentifier("camera_recording_pill")
-            }
-        }
     }
 
     // MARK: Message

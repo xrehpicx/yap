@@ -651,15 +651,9 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(undo.contains("YapHaptics.medium()"))
         XCTAssertTrue(undo.contains("show(.undone, for: YapCaptureUndo.undoneDuration)"))
 
-        // The pill at the top is for the Mac's session as well as this iPhone's meeting,
-        // and takes the Mac from where the line under "Saved" takes it: the camera never
-        // reads the Mac's session itself.
-        let recording = block(in: camera, from: "private var recordingPill: some View {")
-        XCTAssertTrue(recording.contains("model.activeMeeting"))
-        XCTAssertTrue(recording.contains("let context = recordingContext"))
-        XCTAssertTrue(recording.contains("let macMode = context.remoteMacMode"))
-        let context = block(in: camera, from: "private var recordingContext: YapCaptureDestination {")
-        XCTAssertTrue(context.contains("visual.captureDestination"))
+        // The viewfinder stays clear of a floating Mac/meeting status pill (the destination
+        // already rides on the "Saved" pill), and the camera never reads the Mac's session itself.
+        XCTAssertFalse(camera.contains("camera_recording_pill"))
         XCTAssertFalse(camera.contains("remoteMacSession"))
     }
 
