@@ -7,6 +7,10 @@ import Foundation
 // Only the user ends that, with Yap in front of them. Time does not pass for a pill while Yap is
 // off the screen, and what is held is written down (`YapSharedStore.saveCaptureHold`): iOS ending
 // Yap in the background with blocks half placed lets nothing go either.
+//
+// What is not known counts as held. Until the record has been read nothing goes, a record that
+// cannot be made out holds every photo that has not been sent, and while it cannot be written
+// nothing goes either (`YapSharedStore.keepCaptureHold`).
 
 /// The moments that go nowhere for now, and why each does not.
 public struct YapCaptureHold: Codable, Equatable, Sendable {
@@ -16,6 +20,17 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
         case interrupted
         /// It was to be locked, and could not be.
         case lockFailed
+        /// What was held could not be made out, so everything that was not sent is.
+        case recordLost
+    }
+
+    /// How this and what is on disk of it stand to each other. Not a part of what is on disk.
+    public enum Record: Equatable, Sendable {
+        /// What was held as Yap was last ended has not been read.
+        case unread
+        /// This could not be written down.
+        case unsaved
+        case saved
     }
 
     private enum Pill: Codable, Equatable, Sendable {
@@ -37,14 +52,29 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
     private var kept: [UUID: Reason] = [:]
     /// Yap is off the screen. Nothing is let go of until it is back.
     public private(set) var isAway = false
+    public fileprivate(set) var record: Record = .saved
+
+    private enum CodingKeys: String, CodingKey {
+        case pills, editing, kept, isAway
+    }
 
     public init() {}
+
+    /// Before the record has been read: everything is held.
+    public static var unread: YapCaptureHold {
+        var hold = YapCaptureHold()
+        hold.record = .unread
+        return hold
+    }
+
+    /// Nothing goes, whichever photo it is: what is held is not known, or not written down.
+    public var isBlocked: Bool { record != .saved }
 
     public var ids: Set<UUID> { Set(pills.keys).union(editing).union(kept.keys) }
     public var isEmpty: Bool { ids.isEmpty }
 
     public func isHeld(_ id: UUID, now: Date = Date()) -> Bool {
-        if editing.contains(id) || kept[id] != nil { return true }
+        if isBlocked || editing.contains(id) || kept[id] != nil { return true }
         switch pills[id] {
         case .until(let end): return now < end
         case .stopped, .open: return true
@@ -70,8 +100,19 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
         pills[id] = .open
     }
 
-    /// Blocks are being placed on it, wherever it was opened from.
-    public mutating func beginEditing(_ id: UUID) {
+    /// Blocks are being placed on it, wherever it was opened from. A copy that is on its way to
+    /// Photos has the photo without them: it is called off with the hold and not after it.
+    ///
+    /// Returns the ticket that was called off, whose save is to be stopped.
+    @discardableResult
+    public mutating func beginEditing(
+        _ id: UUID, callingOff saves: inout YapMomentPhotoSaves
+    ) -> YapMomentPhotoSaves.Ticket? {
+        beginEditing(id)
+        return saves.supersede(id)
+    }
+
+    internal mutating func beginEditing(_ id: UUID) {
         editing.insert(id)
     }
 
@@ -107,7 +148,7 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
 
     /// The user has seen to a moment that was interrupted: it is covered now.
     public mutating func settle(_ id: UUID) {
-        if kept[id] == .interrupted { kept[id] = nil }
+        if kept[id] == .interrupted || kept[id] == .recordLost { kept[id] = nil }
     }
 
     /// The user says it may go. Whether it may, and did not before.
@@ -115,6 +156,13 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
     public mutating func letGo(_ id: UUID) -> Bool {
         guard kept.removeValue(forKey: id) != nil else { return false }
         return !isHeld(id)
+    }
+
+    /// The user says so of all that is held because the record was lost. Which those were.
+    public mutating func letGoOfLost() -> [UUID] {
+        let lost = kept.filter { $0.value == .recordLost }.map(\.key)
+        lost.forEach { kept[$0] = nil }
+        return lost.sorted { $0.uuidString < $1.uuidString }
     }
 
     /// Undone, deleted or locked: there is nothing to hold any more, and nothing to send.
@@ -147,8 +195,9 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
     }
 
     /// What was written down, in a process that has only just started, of the moments that are
-    /// still here and could still go somewhere. A pill has a little time left once Yap is in front of the user. A photo that
-    /// was open or being covered waits for the user's word: nobody has said it was done.
+    /// still here and could still go somewhere. A pill has a little time left once Yap is in
+    /// front of the user. A photo that was open or being covered waits for the user's word:
+    /// nobody has said it was done.
     public func afterRelaunch(existing: Set<UUID>) -> YapCaptureHold {
         var hold = YapCaptureHold()
         hold.isAway = true
@@ -164,6 +213,28 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
             }
         }
         return hold
+    }
+
+    /// Nothing goes before Yap is in front of the user.
+    fileprivate mutating func stayAway() { isAway = true }
+
+    /// Takes in what was held before, now that it has been read. Of a moment that is held here
+    /// already, this knows better.
+    fileprivate mutating func adopt(_ earlier: YapCaptureHold) {
+        if isEmpty, !earlier.isEmpty { isAway = isAway || earlier.isAway }
+        for id in earlier.ids.subtracting(ids) {
+            pills[id] = earlier.pills[id]
+            kept[id] = earlier.kept[id]
+            if earlier.editing.contains(id) { editing.insert(id) }
+        }
+    }
+
+    /// A part of the record is lost, and with it which photos it was about: it may be any.
+    fileprivate mutating func keepAll(_ pending: Set<UUID>) {
+        for id in pending where kept[id] == nil {
+            pills[id] = nil
+            kept[id] = .recordLost
+        }
     }
 
     // MARK: Sending
@@ -183,19 +254,88 @@ public struct YapCaptureHold: Codable, Equatable, Sendable {
 public extension YapSharedStore {
     private static var captureHoldFilename: String { "yap.shared.captureHold.v1.json" }
 
+    /// What could not be written to that file, until it can be.
+    private static var spareCaptureHoldKey: String { "yap.shared.captureHold.unsaved.v1" }
+
+    /// Brings `hold` and what is on disk together: reads what was held before, when that has not
+    /// been done, and writes down what is held now. Called with every change, and again for as long
+    /// as `hold.isBlocked`.
+    ///
+    /// Whatever fails in it leaves `hold` blocked, and with that every photo here. What could not
+    /// be written is left in the defaults, where the next launch finds it should Yap be ended first.
+    ///
+    /// - Parameter isUnlocked: the iPhone's files can be read, so one that cannot be is broken.
+    func keepCaptureHold(_ hold: inout YapCaptureHold, isUnlocked: Bool = false) {
+        if hold.record == .unread {
+            do {
+                let earlier = try loadCaptureHold(isUnlocked: isUnlocked)
+                if let earlier { hold.adopt(earlier) }
+                if earlier == nil, hold.isEmpty {
+                    hold.record = .saved
+                    return
+                }
+            } catch {
+                // Not written over what may still be readable later.
+                if !hold.isEmpty { keepSpareCaptureHold(hold, joiningEarlier: true) }
+                return
+            }
+        }
+        do {
+            try saveCaptureHold(hold)
+            setSpareData(nil, forKey: Self.spareCaptureHoldKey)
+            hold.record = .saved
+        } catch {
+            keepSpareCaptureHold(hold, joiningEarlier: false)
+            hold.record = .unsaved
+        }
+    }
+
     /// Ids and times, and nothing of what is in a photo.
-    func saveCaptureHold(_ hold: YapCaptureHold) {
-        guard let data = try? JSONEncoder().encode(hold) else { return }
-        try? writeFile(data, named: Self.captureHoldFilename)
+    internal func saveCaptureHold(_ hold: YapCaptureHold) throws {
+        try writeFile(JSONEncoder().encode(hold), named: Self.captureHoldFilename)
+    }
+
+    private func keepSpareCaptureHold(_ hold: YapCaptureHold, joiningEarlier: Bool) {
+        var spare = hold
+        if joiningEarlier, let data = spareData(forKey: Self.spareCaptureHoldKey) {
+            // One that cannot be made out stays as it is: it holds more than this would.
+            guard let earlier = try? JSONDecoder().decode(YapCaptureHold.self, from: data) else { return }
+            spare.adopt(earlier)
+        }
+        guard let data = try? JSONEncoder().encode(spare) else { return }
+        setSpareData(data, forKey: Self.spareCaptureHoldKey)
     }
 
     /// What was held as Yap was last ended (`YapCaptureHold.afterRelaunch`). `nil` when nothing was.
-    /// Throws when that cannot be told, as before the iPhone was first unlocked.
-    func loadCaptureHold() throws -> YapCaptureHold? {
-        guard let data = try readFile(named: Self.captureHoldFilename), !data.isEmpty,
-              let saved = try? JSONDecoder().decode(YapCaptureHold.self, from: data) else { return nil }
+    ///
+    /// A record that is there and cannot be made out holds every photo that has not been sent.
+    /// Throws when it cannot be told, as before the iPhone was first unlocked.
+    internal func loadCaptureHold(isUnlocked: Bool = false) throws -> YapCaptureHold? {
+        var file: Data?
+        var isLost = false
+        do {
+            file = try readFile(named: Self.captureHoldFilename)
+        } catch {
+            guard isUnlocked else { throw error }
+            isLost = true
+        }
+        let parts = [spareData(forKey: Self.spareCaptureHoldKey), file].compactMap { $0 }
+        guard isLost || !parts.isEmpty else { return nil }
         // One the Mac has already, as it is, has nothing to wait for.
-        return saved.afterRelaunch(existing: Set(pendingVisualMoments().map(\.id)))
+        let pending = Set(pendingVisualMoments().map(\.id))
+        // Without the photos either, there is no telling which to hold.
+        if isLost, pending.isEmpty { throw YapDrawerStorageError.unreadable }
+        var hold = YapCaptureHold()
+        hold.stayAway()
+        for part in parts {
+            if let saved = try? JSONDecoder().decode(YapCaptureHold.self, from: part) {
+                hold.adopt(saved.afterRelaunch(existing: pending))
+            } else {
+                isLost = true
+            }
+        }
+        if isLost { hold.keepAll(pending) }
+        return hold
     }
 }
 
@@ -218,6 +358,9 @@ public struct YapMomentPhotoSaves {
     }
 
     public func ticket(for id: UUID) -> Ticket? { tickets[id] }
+
+    /// The photos a copy is still to be made of.
+    public var ids: [UUID] { Array(tickets.keys) }
 
     public mutating func take(_ ticket: Ticket, for id: UUID) {
         tickets[id] = ticket

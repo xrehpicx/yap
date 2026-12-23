@@ -68,15 +68,15 @@ final class YapVisualCaptureService: ObservableObject {
     private var photoSaveTasks: [YapPhotoSaveGate.Ticket: Task<Void, Never>] = [:]
     /// The photos that go nowhere for now, neither to the Mac nor to Photos: "Saved · Undo ·
     /// Lock" is up, their page was opened from it, or blocks are being placed on them. Written
-    /// down each time it changes.
-    @Published private(set) var hold = YapCaptureHold() {
+    /// down each time it changes. All of them, until what was held before has been read, and
+    /// while this cannot be written down.
+    @Published private(set) var hold = YapCaptureHold.unread {
         didSet {
-            guard hold != oldValue else { return }
-            store.saveCaptureHold(hold)
+            guard hold != oldValue, !isKeepingHold else { return }
+            keepHold()
         }
     }
-    /// What was held as Yap was last ended has been read.
-    private var isHoldRead = false
+    private var isKeepingHold = false
     private var holdExpiry: [UUID: Task<Void, Never>] = [:]
 
     /// A voice caption is a short note: it ends by itself after a pause, and at the latest
@@ -110,7 +110,7 @@ final class YapVisualCaptureService: ObservableObject {
         readHold()
         mediaSync.captureHold = { [weak self] in
             self?.readHold()
-            return self?.hold ?? YapCaptureHold()
+            return self?.hold ?? .unread
         }
         // Clips from the locked camera, which are too large to be handed over as photos are.
         YapLockedCaptureIntake.takeClip = { [weak self] url, file in
@@ -507,14 +507,33 @@ final class YapVisualCaptureService: ObservableObject {
     // MARK: - While the Pill Is Up
 
     /// What Yap was holding when it was last ended is held still. Asked again for as long as it
-    /// cannot be read, which is until the iPhone has been unlocked once.
+    /// cannot be read, which is until the iPhone has been unlocked once, or what is held now
+    /// cannot be written. Nothing goes until both are done.
     private func readHold() {
-        guard !isHoldRead else { return }
-        do {
-            let saved = try store.loadCaptureHold()
-            isHoldRead = true
-            if let saved, hold.isEmpty { hold = saved }
-        } catch {}
+        guard hold.isBlocked else { return }
+        keepHold()
+    }
+
+    /// Reads and writes the hold (`YapSharedStore.keepCaptureHold`).
+    private func keepHold() {
+        let before = hold.record
+        isKeepingHold = true
+        store.keepCaptureHold(&hold, isUnlocked: UIApplication.shared.isProtectedDataAvailable)
+        isKeepingHold = false
+        guard hold.record != before else { return }
+        if hold.record == .unsaved { yapLog(.app, "camera.hold_not_saved", ["held": hold.ids.count]) }
+        guard !hold.isBlocked else { return }
+        let lost = hold.ids.filter { hold.reason($0) == .recordLost }.count
+        if lost > 0 { yapLog(.app, "camera.hold_record_lost", ["held": lost]) }
+        // What was due meanwhile, and held by nothing else, goes now.
+        for id in momentPhotoSaves.ids where !hold.isHeld(id) { copyToPhotos(id) }
+        mediaSync.uploadPendingSoon(after: 0.3, reason: .afterCapture)
+    }
+
+    /// The user has made room, or thinks so. Whether what is held is written down now.
+    func keepHoldAgain() -> Bool {
+        readHold()
+        return !hold.isBlocked
     }
 
     /// "Saved · Undo · Lock" is up for `id`. It goes nowhere until `releaseCapture`, or until
@@ -557,9 +576,14 @@ final class YapVisualCaptureService: ObservableObject {
         sendOff(id)
     }
 
-    /// Blocks are being placed on it. Whatever else asks, it does not go without them.
+    /// Blocks are being placed on it. Whatever else asks, it does not go without them, and what
+    /// is on its way without them, to Photos or to the Mac, is called off here and now. A copy
+    /// that may have reached the Mac all the same is taken back with the blocks.
     func beginEditing(_ id: UUID) {
-        hold.beginEditing(id)
+        var next = hold
+        stopPhotoSave(next.beginEditing(id, callingOff: &momentPhotoSaves))
+        hold = next
+        mediaSync.callBack(id)
     }
 
     /// The blocks are on, or were given up.
@@ -574,6 +598,11 @@ final class YapVisualCaptureService: ObservableObject {
         sendOff(id)
     }
 
+    /// The same for all that waits because what was held could not be made out.
+    func sendAllThatWereLostTrackOf() {
+        hold.letGoOfLost().forEach(sendOff)
+    }
+
     /// Undone, deleted or locked: it is not held any more, and does not go either.
     private func dropHold(_ id: UUID) {
         holdExpiry.removeValue(forKey: id)?.cancel()
@@ -583,6 +612,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// To Photos and to the Mac. As it is now: one that was covered meanwhile goes with its
     /// blocks, and one that was locked or undone does not go.
     private func sendOff(_ id: UUID) {
+        // That it is let go of could not be written down: it goes once it is (`keepHold`).
+        guard !hold.isHeld(id) else { return }
         copyToPhotos(id)
         mediaSync.uploadPendingSoon(after: 0.3, reason: .afterCapture)
     }
@@ -605,11 +636,17 @@ final class YapVisualCaptureService: ObservableObject {
         photoSaveTasks.removeValue(forKey: ticket)?.cancel()
     }
 
-    /// The photo is about to be covered or locked: a copy that is under way has it as it was, and
-    /// is called off before anything else. Returns whether one was under way. The version that
-    /// comes has a ticket of its own, which nothing uses yet.
+    /// The photo is about to be locked: a copy that is under way has it as it was, and is called
+    /// off before anything else. Returns whether one was under way. The version that comes has a
+    /// ticket of its own, which nothing uses yet.
     private func supersedePhotoSave(of id: UUID) -> Bool {
-        guard let old = momentPhotoSaves.supersede(id), let task = photoSaveTasks.removeValue(forKey: old) else { return false }
+        stopPhotoSave(momentPhotoSaves.supersede(id))
+    }
+
+    /// The save under a ticket that was called off. Returns whether it was running.
+    @discardableResult
+    private func stopPhotoSave(_ ticket: YapPhotoSaveGate.Ticket?) -> Bool {
+        guard let ticket, let task = photoSaveTasks.removeValue(forKey: ticket) else { return false }
         task.cancel()
         return true
     }
@@ -910,8 +947,10 @@ final class YapVisualCaptureService: ObservableObject {
             closeLockedMoment(moment.id)
             return true
         }
-        // First of all: a copy that is on its way to Photos has the photo without its lock.
+        // First of all: a copy that is on its way, to Photos or to the Mac, has the photo without
+        // its lock.
         let wasBeingCopied = supersedePhotoSave(of: moment.id)
+        mediaSync.callBack(moment.id)
         let current = store.loadVisualMoments().first { $0.id == moment.id } ?? moment
         guard YapMomentAuthenticator.isAvailable else {
             lockFailed(current, wasBeingCopied: wasBeingCopied)
@@ -945,7 +984,6 @@ final class YapVisualCaptureService: ObservableObject {
         // One the Mac has already, or that goes nowhere anyway, has nothing to wait for.
         guard moment.goesToMac, !moment.isSyncedToMac || momentPhotoSaves.ticket(for: moment.id) != nil else { return }
         hold.keep(moment.id, because: .lockFailed)
-        mediaSync.callBack(moment.id)
     }
 
     /// Face ID, and the moment is open until its page is closed.
@@ -1025,11 +1063,9 @@ final class YapVisualCaptureService: ObservableObject {
         guard !moment.isLocked, !moment.isVideo else { return false }
         if recipe.isEmpty { return moment.isRedacted ? removeRedaction(moment) : true }
         guard let base = photoForRedaction(of: moment) else { return false }
-        // Now, and not once the blocks are painted: a copy that is on its way to Photos has the
-        // photo without them.
-        let wasBeingCopied = supersedePhotoSave(of: moment.id)
-        // The editor has said so already, and says itself when it is done: blocks that could not be
-        // painted leave it open.
+        // Now, and not once the blocks are painted: what is on its way has the photo without them
+        // (`beginEditing`). The editor has said so already, and says itself when it is done: blocks
+        // that could not be painted leave it open, and the photo is then not copied to Photos.
         let isHeldHere = !hold.isEditing(moment.id)
         if isHeldHere { beginEditing(moment.id) }
         defer { if isHeldHere { endEditing(moment.id) } }
@@ -1044,7 +1080,7 @@ final class YapVisualCaptureService: ObservableObject {
         }.value
         // As it is now: it may have been locked or deleted meanwhile.
         guard let made, let current = store.loadVisualMoments().first(where: { $0.id == moment.id }), !current.isLocked else {
-            if wasBeingCopied { cancelPhotoSave(of: moment.id) }
+            cancelPhotoSave(of: moment.id)
             return false
         }
         let keepsText = current.kind.readsText
@@ -1053,7 +1089,7 @@ final class YapVisualCaptureService: ObservableObject {
             id: moment.id, recipe: recipe, flattened: made.jpeg, visibleText: keepsText ? made.text : nil,
             macs: mediaSync.macs(thatMayHave: current)
         ) != nil else {
-            if wasBeingCopied { cancelPhotoSave(of: moment.id) }
+            cancelPhotoSave(of: moment.id)
             return false
         }
         access.close(moment.id)

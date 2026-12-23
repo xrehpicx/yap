@@ -16,7 +16,7 @@ import YapCore
 
 /// A decoded picture and the file it was decoded from. A moment whose photo is another one now, or
 /// is behind a lock, has another file name, and what was decoded before is not its picture.
-private struct YapDecodedPicture {
+struct YapDecodedPicture {
     let filename: String
     let image: UIImage
 
@@ -930,7 +930,11 @@ struct YapVisualMomentDetailView: View {
     @ViewBuilder
     private func cards(_ moment: YapVisualMoment) -> some View {
         if isOpen {
-            if let reason = visual.hold.reason(moment.id) { heldCard(moment, reason) }
+            if let reason = visual.hold.reason(moment.id) {
+                heldCard(moment, reason)
+            } else if isStuck(moment) {
+                stuckCard
+            }
             // First, and not there at all when nothing was said. What was said about the photo is
             // the caption, under it, and never in it.
             if let transcript {
@@ -959,9 +963,7 @@ struct YapVisualMomentDetailView: View {
     /// A photo that waits for the user's word, and the way to give it.
     private func heldCard(_ moment: YapVisualMoment, _ reason: YapCaptureHold.Reason) -> some View {
         YapDrawerCard("Kept on this iPhone") {
-            Text(reason == .lockFailed
-                ? "It couldn't be locked, so it stays here until you say otherwise."
-                : "Yap closed while this was open, so it stays here until you say otherwise.")
+            Text(heldBecause(reason))
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("visual_detail_held")
             Button {
@@ -974,6 +976,50 @@ struct YapVisualMomentDetailView: View {
             .buttonStyle(.plain)
             .accessibilityHint("Lets it go where your photos go")
             .accessibilityIdentifier("visual_detail_stop_holding")
+            if reason == .recordLost {
+                Button {
+                    visual.sendAllThatWereLostTrackOf()
+                    say("No longer held")
+                } label: {
+                    Label("Stop Holding All of Them", systemImage: "arrow.up.circle")
+                        .modifier(YapDrawerKey())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Lets every photo kept for this reason go where your photos go")
+                .accessibilityIdentifier("visual_detail_stop_holding_all")
+            }
+        }
+    }
+
+    private func heldBecause(_ reason: YapCaptureHold.Reason) -> String {
+        switch reason {
+        case .lockFailed:
+            return "It couldn't be locked, so it stays here until you say otherwise."
+        case .interrupted:
+            return "Yap closed while this was open, so it stays here until you say otherwise."
+        case .recordLost:
+            return "Yap lost track of which photos to keep here, so every photo that hadn't been sent stays until you say otherwise."
+        }
+    }
+
+    /// Nothing goes anywhere now, this photo included: what is held could not be read or written.
+    private func isStuck(_ moment: YapVisualMoment) -> Bool {
+        visual.hold.isBlocked && moment.goesToMac && !moment.isSyncedToMac
+    }
+
+    private var stuckCard: some View {
+        YapDrawerCard("Kept on this iPhone") {
+            Text("Yap can't save which photos to keep here, so none are sent to your Mac or copied to Photos. This iPhone's storage may be full.")
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("visual_detail_stuck")
+            Button {
+                say(visual.keepHoldAgain() ? "Saved" : "Still can't be saved")
+            } label: {
+                Label("Try Again", systemImage: "arrow.clockwise")
+                    .modifier(YapDrawerKey())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("visual_detail_stuck_retry")
         }
     }
 
@@ -1148,7 +1194,7 @@ struct YapVisualMomentDetailView: View {
         } else if model.sync.isPaired {
             let name = model.sync.state.macName ?? "your Mac"
             // One that is held says so in a card of its own.
-            parts.append(visual.hold.reason(moment.id) != nil ? "Not sent" : moment.isSyncedToMac ? "Saved on \(name)" : "Waiting to sync")
+            parts.append(visual.hold.reason(moment.id) != nil || isStuck(moment) ? "Not sent" : moment.isSyncedToMac ? "Saved on \(name)" : "Waiting to sync")
         }
         return parts.joined(separator: " · ")
     }

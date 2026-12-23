@@ -186,6 +186,123 @@ public struct YapVisualMediaRemovalQueue: Equatable, Sendable {
     }
 }
 
+// MARK: - Uploads That Were Begun
+
+/// Which Macs an upload of each photo was begun to, written down before a byte of it leaves.
+///
+/// A Mac can save a photo and Yap be ended before it hears of it: nothing on the photo's record
+/// says then that there is a copy. So a Mac is on this list from before the request until its copy
+/// is among those to be taken back (`YapVisualMediaRemovalQueue`), whatever the Mac answered, also
+/// when another one has become the primary since. Too many is a request a Mac answers with `404`.
+///
+/// Ids only, like the queue.
+public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
+    public struct Entry: Codable, Equatable, Sendable {
+        public var momentID: UUID
+        public var macID: UUID
+        /// The ids of the versions that set out (`YapVisualMediaRemoval.ids`).
+        public var ids: [UUID]
+    }
+
+    public private(set) var entries: [Entry] = []
+
+    public init() {}
+
+    public func macs(for momentID: UUID) -> Set<UUID> {
+        Set(entries.filter { $0.momentID == momentID }.map(\.macID))
+    }
+
+    public func ids(for momentID: UUID) -> [UUID] {
+        entries.filter { $0.momentID == momentID }.flatMap(\.ids).reduce(into: []) {
+            if !$0.contains($1) { $0.append($1) }
+        }
+    }
+
+    public mutating func begin(_ moment: YapVisualMoment, macID: UUID) {
+        let ids = YapVisualMediaRemoval.ids(for: moment)
+        guard let index = entries.firstIndex(where: { $0.momentID == moment.id && $0.macID == macID }) else {
+            entries.append(Entry(momentID: moment.id, macID: macID, ids: ids))
+            return
+        }
+        entries[index].ids += ids.filter { !entries[index].ids.contains($0) }
+    }
+
+    /// These Macs' copies are to be taken back, which is written down elsewhere now.
+    public mutating func forget(_ momentID: UUID, macs: Set<UUID>) {
+        entries.removeAll { $0.momentID == momentID && macs.contains($0.macID) }
+    }
+
+    /// Photos that are here no longer, and were not taken back from the Mac.
+    public mutating func keepOnly(_ momentIDs: Set<UUID>) {
+        entries.removeAll { !momentIDs.contains($0.momentID) }
+    }
+}
+
+public extension YapSharedStore {
+    private static var mediaUploadsFilename: String { "yap.shared.mediaUploads.v1.json" }
+
+    /// An upload of `moment` to `macID` is about to begin. Throws when that could not be written
+    /// down, and then it must not: a copy nobody knows of is never taken back.
+    func rememberMediaUpload(of moment: YapVisualMoment, to macID: UUID) throws {
+        // A list that cannot be made out is begun anew with every photo on every Mac there is.
+        var anew: YapMediaUploadLedger?
+        if let data = try readFile(named: Self.mediaUploadsFilename),
+           (try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data)) == nil {
+            var all = YapMediaUploadLedger()
+            for mac in loadSyncState().macs {
+                loadVisualMomentRecords().forEach { all.begin($0, macID: mac.id) }
+            }
+            anew = all
+        }
+        try updateFile(named: Self.mediaUploadsFilename) { data in
+            let stored = try data.map { data -> YapMediaUploadLedger in
+                do { return try JSONDecoder().decode(YapMediaUploadLedger.self, from: data) } catch {
+                    guard let anew else { throw error }
+                    return anew
+                }
+            } ?? YapMediaUploadLedger()
+            var ledger = stored
+            ledger.begin(moment, macID: macID)
+            return ledger == stored && anew == nil ? nil : try JSONEncoder().encode(ledger)
+        }
+    }
+
+    /// The Macs an upload of `id` was begun to and that may have it still, and the ids it went
+    /// under. Every paired Mac, when that cannot be told.
+    func mediaUploads(of id: UUID) -> (macs: Set<UUID>, ids: [UUID]) {
+        do {
+            guard let data = try readFile(named: Self.mediaUploadsFilename) else { return ([], []) }
+            let ledger = try JSONDecoder().decode(YapMediaUploadLedger.self, from: data)
+            return (ledger.macs(for: id), ledger.ids(for: id))
+        } catch {
+            return (Set(loadSyncState().macs.map(\.id)), [])
+        }
+    }
+
+    /// The copies of `id` on `macs` are to be taken back. Only once that is written down.
+    func forgetMediaUploads(of id: UUID, to macs: Set<UUID>) {
+        changeMediaUploads { $0.forget(id, macs: macs) }
+    }
+
+    internal func forgetMediaUploadsOfPhotosThatAreGone() {
+        let here = Set(loadVisualMomentRecords().map(\.id))
+        // None at all is also what photos that cannot be read look like.
+        guard !here.isEmpty else { return }
+        changeMediaUploads { $0.keepOnly(here) }
+    }
+
+    /// What cannot be read or written stays as it is, which is more than there need be.
+    private func changeMediaUploads(_ change: (inout YapMediaUploadLedger) -> Void) {
+        try? updateFile(named: Self.mediaUploadsFilename) { data in
+            guard let data else { return nil }
+            let stored = try JSONDecoder().decode(YapMediaUploadLedger.self, from: data)
+            var ledger = stored
+            change(&ledger)
+            return ledger == stored ? nil : try JSONEncoder().encode(ledger)
+        }
+    }
+}
+
 /// One request to take a photo back, and what came of it.
 public struct YapMediaRemovalAttempt: Equatable, Sendable {
     /// The waiting photo, as it was when the Mac was asked.

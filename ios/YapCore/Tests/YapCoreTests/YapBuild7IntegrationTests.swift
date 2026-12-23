@@ -136,7 +136,7 @@ final class YapBuild7IntegrationTests: XCTestCase {
                 continue
             }
             let before = mac.uploads.count
-            let result = await client.upload(moment, jpegData: jpeg, from: store, candidates: [endpoint], token: token)
+            let result = await client.upload(moment, jpegData: jpeg, from: store, to: UUID(), candidates: [endpoint], token: token)
             if mac.uploads.count > before {
                 sent.append(moment.id)
             }
@@ -191,7 +191,7 @@ final class YapBuild7IntegrationTests: XCTestCase {
         // The pass: the private cover never reaches the Mac. Not a byte of it.
         let mac = MediaMac.keepingEverything()
         let blocked = await YapVisualMediaClient(transport: mac)
-            .upload(board, jpegData: bytes(8), from: store, candidates: [endpoint], token: "tok")
+            .upload(board, jpegData: bytes(8), from: store, to: UUID(), candidates: [endpoint], token: "tok")
         XCTAssertEqual(blocked.outcome, .transientFailure(reason: YapPrivateCoverError.diagnosticReason))
         XCTAssertNil(blocked.reached)
         XCTAssertEqual(mac.uploads.count, 0)

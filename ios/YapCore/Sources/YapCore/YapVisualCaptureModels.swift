@@ -2044,7 +2044,7 @@ public enum YapVisualMediaRemoval {
     /// earlier one (what it said about that is still on the record), or an upload was
     /// started and how it ended is not known for certain.
     ///
-    /// - Parameter wasSent: an upload of this moment was started since Yap launched.
+    /// - Parameter wasSent: an upload of this moment was started (`YapSharedStore.mediaUploads`).
     public static func macMayHave(_ moment: YapVisualMoment, wasSent: Bool) -> Bool {
         moment.isSyncedToMac || moment.macReceipt != nil || wasSent
     }
@@ -2191,6 +2191,8 @@ public struct YapVisualMediaClient: Sendable {
         token: String
     ) async -> YapMediaUploadResult {
         for candidate in candidates {
+            // Called back: blocks are being placed on it, or it was locked.
+            guard !Task.isCancelled else { return YapMediaUploadResult(.transientFailure(reason: "cancelled")) }
             do {
                 var result = try await self.upload(upload, to: candidate, token: token)
                 result.reached = candidate
@@ -2219,10 +2221,14 @@ public struct YapVisualMediaClient: Sendable {
     /// A private photo that would become a day's cover on the Mac only goes once its day
     /// is written down on this iPhone. When that failed nothing is sent to any address:
     /// the upload ends as a failure for now, and is tried again later like any other.
+    ///
+    /// The same goes for `macID`, the Mac it goes to: that it may have a copy is on disk before
+    /// it is sent anything (`rememberMediaUpload`), or it is not sent anything.
     public func upload(
         _ moment: YapVisualMoment,
         jpegData: Data,
         from store: YapSharedStore,
+        to macID: UUID,
         candidates: [YapSyncEndpoint],
         token: String
     ) async -> YapMediaUploadResult {
@@ -2231,6 +2237,11 @@ public struct YapVisualMediaClient: Sendable {
             request = try store.mediaUploadRequest(for: moment, jpegData: jpegData)
         } catch {
             return YapMediaUploadResult(.transientFailure(reason: YapPrivateCoverError.diagnosticReason))
+        }
+        do {
+            try store.rememberMediaUpload(of: moment, to: macID)
+        } catch {
+            return YapMediaUploadResult(.transientFailure(reason: "destination_not_recorded"))
         }
         return await upload(request, candidates: candidates, token: token)
     }

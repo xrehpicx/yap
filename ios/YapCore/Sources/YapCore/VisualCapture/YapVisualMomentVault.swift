@@ -254,8 +254,9 @@ public extension YapSharedStore {
     /// only then do the files it named before go. Ended in the middle, the moment is there as it
     /// was or is locked, and never has lost anything; what is left over goes when Yap next runs.
     ///
-    /// - Parameter macs: the Macs that may have a copy. That they are to drop it is written down
-    ///   here (`loadPendingMediaRemovals`), together with the lock.
+    /// - Parameter macs: the Macs that may have a copy, besides those an upload was begun to
+    ///   (`mediaUploads`). That they are to drop it is written down here
+    ///   (`loadPendingMediaRemovals`), together with the lock.
     @discardableResult
     func lockVisualMoment(
         id: UUID, keys: YapMomentKeyStoring, macs: Set<UUID> = [], now: Date = Date()
@@ -308,7 +309,7 @@ public extension YapSharedStore {
         moment.useAsDayCover = false
         moment.settleCoverKind()
         moment.needsUploadAgain()
-        let unfinished = Self.unfinished(from: before, to: moment, macs: macs)
+        let unfinished = unfinished(from: before, to: moment, macs: macs)
         moment.protection?.unfinished = unfinished
         return write(moment, made: made) ? moment : nil
     }
@@ -476,7 +477,7 @@ public extension YapSharedStore {
         moment.redaction = recipe
         moment.ocrText = visibleText
         moment.needsUploadAgain()
-        let unfinished = Self.unfinished(from: before, to: moment, macs: macs)
+        let unfinished = unfinished(from: before, to: moment, macs: macs)
         moment.protection?.unfinished = unfinished
         return write(moment, made: made) ? moment : nil
     }
@@ -529,6 +530,7 @@ public extension YapSharedStore {
     /// Returns whether there was anything.
     @discardableResult
     func finishProtectingVisualMoments() -> Bool {
+        forgetMediaUploadsOfPhotosThatAreGone()
         let waiting = loadVisualMomentRecords().filter { $0.protection?.unfinished != nil }
         waiting.forEach { finishProtecting($0) }
         return !waiting.isEmpty
@@ -560,23 +562,28 @@ public extension YapSharedStore {
                 !Set(unfinished.ids).isSubset(of: queued.first { $0.macID == mac }?.ids ?? [])
             }
         )
+        // They are on the other list now.
+        forgetMediaUploads(of: moment.id, to: Set(unfinished.macs).subtracting(left.macs))
         var done = moment
         done.protection?.unfinished = left.files.isEmpty && left.macs.isEmpty ? nil : left
         guard done != moment, write(done, made: []) else { return moment }
         return done
     }
 
-    private static func unfinished(
+    private func unfinished(
         from before: YapVisualMoment, to after: YapVisualMoment, macs: Set<UUID>
     ) -> YapVisualUnfinished? {
         let kept = Set(after.filenames)
         let files = before.filenames.filter { !kept.contains($0) }
         // One that a lock or a redaction before this one never got to stays on the list.
         let earlier = before.protection?.unfinished
+        // And every Mac an upload was begun to, whether or not whoever asks for this knows of it.
+        let begun = mediaUploads(of: before.id)
+        let ids = YapVisualMediaRemoval.ids(for: before)
         let all = YapVisualUnfinished(
             files: files + (earlier?.files ?? []).filter { !files.contains($0) },
-            ids: YapVisualMediaRemoval.ids(for: before) + (earlier?.ids ?? []),
-            macs: macs.union(earlier?.macs ?? []).sorted { $0.uuidString < $1.uuidString }
+            ids: ids + (begun.ids + (earlier?.ids ?? [])).filter { !ids.contains($0) },
+            macs: macs.union(begun.macs).union(earlier?.macs ?? []).sorted { $0.uuidString < $1.uuidString }
         )
         return all.files.isEmpty && all.macs.isEmpty ? nil : all
     }

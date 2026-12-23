@@ -1326,6 +1326,29 @@ public final class YapSharedStore: @unchecked Sendable {
             .save(data, as: name, replacingLinks: true)
     }
 
+    /// Reads a file, and writes what `change` makes of it, as one step: two that change it at
+    /// once never undo each other. `nil` from `change` leaves it as it is. `change` runs with the
+    /// store's lock held, and must not call into the store.
+    func updateFile(named name: String, _ change: (Data?) throws -> Data?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try change(readFile(named: name)) else { return }
+        try writeFile(data, named: name)
+    }
+
+    /// What could not be written to its file, kept in the defaults until it can be.
+    func spareData(forKey key: String) -> Data? {
+        defaults.data(forKey: key)
+    }
+
+    func setSpareData(_ data: Data?, forKey key: String) {
+        if let data {
+            defaults.set(data, forKey: key)
+        } else if defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     /// Does `work` in a folder inside Yap's, with both of them opened and neither a link:
     /// one in place of either is an error, and nothing is read, written or deleted where it
     /// leads. `nil`, with nothing done, when there is no folder and `creating` is off.

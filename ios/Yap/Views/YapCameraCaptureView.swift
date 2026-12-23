@@ -2053,6 +2053,7 @@ struct YapCameraCaptureView: View {
                 destination: saved.destination,
                 isLocked: isPrivacyLocked,
                 hasLockFailed: hasLockFailed,
+                isStuck: visual.hold.isBlocked && saved.moment.goesToMac,
                 zoom: zoom,
                 onThumbnailFrame: { pillThumbnailFrame = $0 },
                 onOpen: { open(saved.moment) },
@@ -2504,6 +2505,8 @@ private struct YapCaptureUndoPill: View {
     let isLocked: Bool
     /// It was to be locked and is not. It is kept here, and Lock is offered again.
     let hasLockFailed: Bool
+    /// That it is held could not be written down, so nothing is sent or copied to Photos.
+    let isStuck: Bool
     let zoom: Namespace.ID
     /// Where the thumbnail is on the screen, for the page that is on its way to it.
     let onThumbnailFrame: (CGRect) -> Void
@@ -2552,6 +2555,8 @@ private struct YapCaptureUndoPill: View {
             Group {
                 if hasLockFailed {
                     Text(Self.lockFailure)
+                } else if isStuck {
+                    Text("Saved on this iPhone only")
                 } else {
                     Text("Saved to \(destination)")
                 }

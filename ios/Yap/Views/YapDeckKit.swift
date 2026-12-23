@@ -1129,7 +1129,9 @@ struct YapDeckVisualCard: View {
     }
 }
 
-/// A photo, or a clip's poster frame, at any shape. A clip says how long it is.
+/// A photo, or a clip's poster frame, at any shape. A clip says how long it is. Of a locked moment
+/// its colours and a lock and nothing else, from the same update of the screen on that the lock is
+/// in: the photo does not fade out (`YapVisualThumbnail`).
 struct YapDeckVisualThumb: View {
     let moment: YapVisualMoment
     var width: CGFloat?
@@ -1137,7 +1139,7 @@ struct YapDeckVisualThumb: View {
     var radius: CGFloat = 7
     var showsDuration = true
 
-    @State private var image: UIImage?
+    @State private var picture: YapDecodedPicture?
 
     init(moment: YapVisualMoment, width: CGFloat? = nil, height: CGFloat, radius: CGFloat = 7, showsDuration: Bool = true) {
         self.moment = moment
@@ -1145,47 +1147,49 @@ struct YapDeckVisualThumb: View {
         self.height = height
         self.radius = radius
         self.showsDuration = showsDuration
-        _image = State(initialValue: YapVisualImageLoader.shared.memoryImage(
-            filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
-        ))
+        _picture = State(initialValue: .ready(for: moment, maxPixel: YapVisualThumbnail.pixelSize))
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        VibePaletteGradient(palette: moment.displayPalette)
-            .overlay {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .transition(.opacity)
-                }
-            }
-            .frame(width: width, height: height)
-            .frame(maxWidth: width == nil ? .infinity : nil)
-            .clipShape(shape)
-            .overlay(alignment: .bottomTrailing) {
-                if showsDuration, let video = moment.video {
-                    HStack(spacing: 3) {
-                        Image(systemName: "play.fill").font(.system(size: 6.5, weight: .bold))
-                        Text(video.durationLabel).font(.deckMono(8.5, .semibold))
+        ZStack {
+            if moment.isLocked {
+                YapLockedMomentFace(moment: moment, glyph: max(10, min(width ?? height, height) * 0.26))
+                    .transition(.identity)
+            } else {
+                VibePaletteGradient(palette: moment.displayPalette)
+                    .overlay {
+                        if let picture, picture.shows(moment) {
+                            Image(uiImage: picture.image)
+                                .resizable()
+                                .scaledToFill()
+                                .transition(.identity)
+                        }
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.66), in: Capsule())
-                    .padding(4)
-                }
+                    .transition(.identity)
             }
-            .accessibilityHidden(true)
-            .task(id: moment.imageFilename) {
-                let loaded = await YapVisualImageLoader.shared.image(
-                    filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
-                )
-                guard !Task.isCancelled, loaded !== image else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    image = loaded
+        }
+        .frame(width: width, height: height)
+        .frame(maxWidth: width == nil ? .infinity : nil)
+        .clipShape(shape)
+        .overlay(alignment: .bottomTrailing) {
+            if showsDuration, !moment.isLocked, let video = moment.video {
+                HStack(spacing: 3) {
+                    Image(systemName: "play.fill").font(.system(size: 6.5, weight: .bold))
+                    Text(video.durationLabel).font(.deckMono(8.5, .semibold))
                 }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.66), in: Capsule())
+                .padding(4)
             }
+        }
+        .accessibilityHidden(true)
+        .task(id: moment.imageFilename) {
+            let loaded = await YapDecodedPicture.load(for: moment, maxPixel: YapVisualThumbnail.pixelSize)
+            guard !Task.isCancelled else { return }
+            picture = loaded
+        }
     }
 }
