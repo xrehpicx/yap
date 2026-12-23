@@ -585,8 +585,14 @@ final class YapHoldSpaceCoordinatorTests: XCTestCase {
         var plan = try carried(coordinator, up: false)
         plan.before = "some other text"
         XCTAssertTrue(coordinator.handleHoldSpaceEdit(plan, now: 2).contains(.ignored))
-        coordinator.handleTrackpadEnded(now: 2)
+        // An external change in the host field mid-drag also cancels before any delete fires.
         plan.before = "the quick brown"
+        bridge.setText("something completely different", cursorGraphemeOffset: 15)
+        XCTAssertTrue(coordinator.handleHoldSpaceEdit(plan, now: 2).contains(.ignored), "live host text changed mid-drag")
+        XCTAssertEqual(bridge.text, "something completely different")
+        XCTAssertEqual(bridge.deleteCallCount, 0)
+        bridge.setText("the quick brown fox", cursorGraphemeOffset: 15)
+        coordinator.handleTrackpadEnded(now: 2)
         XCTAssertTrue(coordinator.handleHoldSpaceEdit(plan, now: 2).contains(.ignored), "Space was let go of")
         XCTAssertEqual(bridge.text, "the quick brown fox")
         XCTAssertEqual(bridge.deleteCallCount, 0)

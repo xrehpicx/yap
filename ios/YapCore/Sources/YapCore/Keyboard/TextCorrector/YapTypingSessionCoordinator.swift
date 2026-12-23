@@ -1922,6 +1922,12 @@ public final class YapTypingSessionCoordinator {
               hostDocumentID() == shadowEngine.shadow.documentID, plan.applied() != nil,
               YapTextClass.ends(trackpadBefore ?? "", with: plan.before), (trackpadAfter ?? "").hasPrefix(plan.after)
         else { return finish([.ignored]) }
+        // Revalidate against the live host proxy before issuing any backspaces: if the host moved
+        // the cursor or changed the field externally mid-drag, abort rather than deleting unrelated text.
+        let liveBefore = hostBefore() ?? ""
+        let liveAfter = hostAfter() ?? ""
+        guard YapTextClass.ends(liveBefore, with: plan.before), liveAfter.hasPrefix(plan.after)
+        else { return finish([.ignored]) }
 
         /// The shadow starts on the text at a new place. The app is not asked: it has had no
         /// time to move its cursor, and what it is going to show is known.

@@ -282,6 +282,7 @@ final class YapLipReadingService: ObservableObject {
 
     private func privacyLockChanged() {
         // What was recorded, and what the user wrote before, is behind the lock.
+        lineNumber += 1
         if app?.settings.privacyLockEnabled == true, calibration != nil { endCalibration() }
         candidates = []
         refreshCalibration()
@@ -540,6 +541,8 @@ final class YapLipReadingService: ObservableObject {
 
     /// "Reset Calibration": everything recorded is erased.
     func resetCalibration() {
+        lineNumber += 1
+        candidates = []
         do {
             try calibrationStore?.clearAll()
             YapHaptics.success()
@@ -585,12 +588,13 @@ final class YapLipReadingService: ObservableObject {
     /// Reads what there is, and works out how every sentence looks with it.
     private func refreshCalibration() {
         guard let app, let store = calibrationStore else { return }
-        // The user's own words are theirs to hide.
-        let own = isPrivacyLocked ? [] : app.settings.activeSnippets.map(\.expansion) + app.history.prefix(60).map(\.formattedText)
+        // The user's own words and calibrated templates are theirs to hide.
+        let isLocked = isPrivacyLocked
+        let own = isLocked ? [] : app.settings.activeSnippets.map(\.expansion) + app.history.prefix(60).map(\.formattedText)
         let engines = plan.engines
         decoders?.cancel()
         decoders = Task.detached(priority: .userInitiated) {
-            let phrases = YapLipPhraseBank.phrases(own: own), personal = store.templates()
+            let phrases = YapLipPhraseBank.phrases(own: own), personal = isLocked ? [] : store.templates()
             return Dictionary(uniqueKeysWithValues: engines.map {
                 ($0, YapLipDecoder(engine: $0, phrases: phrases, personal: personal))
             })

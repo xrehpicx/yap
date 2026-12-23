@@ -373,7 +373,10 @@ final class YapLipCameraSource: NSObject, YapLipSource, AVCaptureVideoDataOutput
 /// Vision is given the very picture ARKit has just read: neither waits for the camera, and
 /// both have seen the same face at the same moment.
 final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @unchecked Sendable {
-    static var isSupported: Bool { ARFaceTrackingConfiguration.isSupported }
+    static var isSupported: Bool {
+        ARFaceTrackingConfiguration.isSupported
+            && AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil
+    }
 
     private let feed = YapLipPreviewFeed()
     var preview: YapLipPreviewFeed? { feed }
