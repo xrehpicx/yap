@@ -507,7 +507,8 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         model.setPrivacyLocked(true)
         XCTAssertEqual(model.open, .emoji, "nobody's own words are in it")
         XCTAssertEqual(model.emojiCategory, .smileys)
-        XCTAssertFalse(model.emojiCategories.contains(.recents))
+        XCTAssertEqual(model.emojiCategories.first, .recents, "the tab stays, with what everyone gets in it")
+        XCTAssertEqual(model.emojiShelf.emoji.map(\.character), YapEmojiFavourites.starters)
         XCTAssertFalse(model.shownEmoji.isEmpty)
         model.setPrivacyLocked(false)
         await settle { !model.recents.entries.isEmpty }

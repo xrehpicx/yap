@@ -53,9 +53,22 @@ public struct YapEmojiFavourites: Codable, Equatable, Sendable {
     /// The first `count` to have at hand: the pins, then what is used most, then what was picked
     /// last, then everyone's.
     public func favourites(_ count: Int, recents: [String] = [], catalog: YapEmojiCatalog = .shared) -> [YapEmoji] {
-        // By the emoji as well: two used equally often keep their places from one time to the next.
-        let most = uses.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
-        return Self.distinct(pinned + most + recents + Self.starters, count, catalog)
+        Self.distinct(pinned + mostUsed + recents + Self.starters, count, catalog)
+    }
+
+    /// The one that is used most first. By the emoji as well: two used equally often keep their
+    /// places from one time to the next.
+    public var mostUsed: [String] { uses.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key) }
+
+    /// The Recent section of the drawer: the pins, the latest, what is used most, and then the rest
+    /// of all three. Nothing but the user's own: none before there is any.
+    public func recentShelf(
+        _ recents: [String], limit: Int = YapEmojiShelf.limit, catalog: YapEmojiCatalog = .shared
+    ) -> [YapEmoji] {
+        let most = mostUsed, part = limit / 3
+        // However many are pinned, there is room for what was picked a moment ago.
+        let first = Array(pinned.prefix(limit / 2)) + Array(recents.prefix(part)) + Array(most.prefix(part))
+        return Self.distinct(first + recents + most + pinned, limit, catalog)
     }
 
     /// What a search shows before anything is typed: the pins, then the latest, and everyone's up

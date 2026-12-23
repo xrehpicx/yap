@@ -64,6 +64,7 @@ sources=(
   Shared/Keyboard/YapMorphingWordView.swift
   Shared/Keyboard/YapEmojiRibbonView.swift
   Shared/Keyboard/YapEmojiSearchViews.swift
+  Shared/Keyboard/YapEmojiPickerView.swift
   YapKeyboard/KeyboardViewController.swift
 )
 

@@ -56,19 +56,19 @@ enum YapEmojiCatalogData {
     😄||Grinning face with smiling eyes||eye,mouth,open,smile
     😁||Beaming face with smiling eyes||eye,grin,smile
     😆||Grinning squinting face|haha,xd|laugh,mouth,satisfied,smile
-    😅||Grinning face with sweat|phew,nervous laugh|cold,open,smile
-    🤣||Rolling on the floor laughing|rofl,lmao,lol,haha|face,laugh,rotfl
-    😂||Face with tears of joy|laugh,lol,lmao,haha,laughing,crying laughing|tear
+    😅||Grinning face with sweat|phew,nervous laugh,oops,my bad,yikes|cold,open,smile
+    🤣||Rolling on the floor laughing|rofl,lmao,lol,haha,dying,hilarious|face,laugh,rotfl
+    😂||Face with tears of joy|laugh,lol,lmao,haha,laughing,crying laughing,dying,lolol|tear
     🙂||Slightly smiling face|smiley|smile
-    🙃||Upside-down face|upside down,sarcasm|
-    🫠||Melting face|melting|disappear,dissolve,liquid,melt
+    🙃||Upside-down face|upside down,sarcasm,this is fine|
+    🫠||Melting face|melting,melt,im melting,cooked|disappear,dissolve,liquid
     😉||Winking face|wink|
     😊||Smiling face with smiling eyes|blushing,happy|blush,eye,smile
     😇||Smiling face with halo|innocent,angel|fantasy
-    🥰||Smiling face with hearts|love,adore|crush,in love
-    😍||Smiling face with heart-eyes|love,heart eyes,crush|eye,smile
+    🥰||Smiling face with hearts|love,adore,love you,ily|crush,in love
+    😍||Smiling face with heart-eyes|love,heart eyes,crush,obsessed|eye,smile
     🤩||Star-struck||eyes,face,grinning
-    😘||Face blowing a kiss|kiss,love|
+    😘||Face blowing a kiss|kiss,love,love you,flirt|
     😗||Kissing face||kiss
     ☺️||Smiling face||outlined,relaxed,smile
     😚||Kissing face with closed eyes||eye,kiss
@@ -80,92 +80,92 @@ enum YapEmojiCatalogData {
     🤪||Zany face||eye,goofy,large,small
     😝||Squinting face with tongue||eye,horrible,taste
     🤑||Money-mouth face|rich,money|
-    🤗||Smiling face with open hands|hug|hugging
+    🤗||Smiling face with open hands|hug,welcome,hugs|hugging
     🤭||Face with hand over mouth||whoops
     🫢||Face with open eyes and hand over mouth||amazement,awe,disbelief,embarrass,scared,surprise
     🫣||Face with peeking eye|peek|captivated,peep,stare
     🤫||Shushing face|shh,quiet|shush
-    🤔||Thinking face|hmm,think|
-    🫡||Saluting face|salute,yes sir|ok,sunny,troops,yes
+    🤔||Thinking face|hmm,think,thinking,wonder,hmmm|
+    🫡||Saluting face|salute,yes sir,respect|ok,sunny,troops,yes
     🤐||Zipper-mouth face|secret|zip
-    🤨||Face with raised eyebrow|sus,skeptical|distrust,skeptic
-    😐||Neutral face|meh|deadpan
-    😑||Expressionless face|meh|inexpressive,unexpressive
+    🤨||Face with raised eyebrow|sus,skeptical,side eye|distrust,skeptic
+    😐||Neutral face|meh,bruh|deadpan
+    😑||Expressionless face|meh,bruh,seriously|inexpressive,unexpressive
     😶||Face without mouth||quiet,silent
-    🫥||Dotted line face||depressed,disappear,hide,introvert,invisible
+    🫥||Dotted line face|ghosted,invisible|depressed,disappear,hide,introvert
     😶‍🌫️||Face in clouds||absentminded,face in the fog,head in clouds
-    😏||Smirking face|smug|smirk
-    😒||Unamused face||unhappy
-    🙄||Face with rolling eyes|eye roll,whatever|eyeroll
-    😬||Grimacing face|yikes,awkward|grimace
-    😮‍💨||Face exhaling||exhale,gasp,groan,relief,whisper,whistle
-    🤥||Lying face||lie,pinocchio
+    😏||Smirking face|smug,flirt,smooth|smirk
+    😒||Unamused face|side eye,meh,unamused|unhappy
+    🙄||Face with rolling eyes|eye roll,whatever,ugh,smh|eyeroll
+    😬||Grimacing face|yikes,awkward,cringe,eek,oof|grimace
+    😮‍💨||Face exhaling|phew,relief,exhale|gasp,groan,whisper,whistle
+    🤥||Lying face|cap,capping,liar,lying|lie,pinocchio
     🫨||Shaking face||earthquake,shock,vibrate
-    😌||Relieved face||
+    😌||Relieved face|relax,chill,vibes,calm|
     😔||Pensive face|sad|dejected
-    😪||Sleepy face||good night,sleep
+    😪||Sleepy face|tired|good night,sleep
     🤤||Drooling face|drool,hungry|
-    😴||Sleeping face|zzz,tired,sleep|good night
+    😴||Sleeping face|zzz,tired,sleep,sleepy,gn,exhausted|good night
     😷||Face with medical mask|sick,mask|cold,doctor
     🤒||Face with thermometer|sick,fever|ill
     🤕||Face with head-bandage||hurt,injury
-    🤢||Nauseated face|gross,sick|vomit
-    🤮||Face vomiting|puke,vomit,gross|sick
+    🤢||Nauseated face|gross,sick,eww,ew,yuck|vomit
+    🤮||Face vomiting|puke,vomit,gross,eww,ew,yuck|sick
     🤧||Sneezing face||gesundheit,sneeze
-    🥵||Hot face|hot|feverish,heat stroke,red-faced,sweating
+    🥵||Hot face|hot,sweating,overheated|feverish,heat stroke,red-faced
     🥶||Cold face|cold,freezing|blue-faced,frostbite,icicles
-    🥴||Woozy face||dizzy,intoxicated,tipsy,uneven eyes,wavy mouth
+    🥴||Woozy face|drunk,tipsy|dizzy,intoxicated,uneven eyes,wavy mouth
     😵||Face with crossed-out eyes||dead,knocked out
-    😵‍💫||Face with spiral eyes||dizzy,hypnotized,trouble,whoa
-    🤯||Exploding head|mind blown,wow|shocked
+    😵‍💫||Face with spiral eyes|drunk,hypnotized|dizzy,trouble,whoa
+    🤯||Exploding head|mind blown,wow,mindblown,whoa,shook|shocked
     🤠||Cowboy hat face||cowgirl
-    🥳||Partying face|party,birthday,celebrate|celebration,hat,horn
+    🥳||Partying face|party,birthday,celebrate,bday,happy birthday,hbd|celebration,hat,horn
     🥸||Disguised face||disguise,glasses,incognito,nose
-    😎||Smiling face with sunglasses|cool,sunglasses|bright,sun
-    🤓||Nerd face|nerd,geek|
+    😎||Smiling face with sunglasses|cool,sunglasses,vibe,vibing,chill|bright,sun
+    🤓||Nerd face|nerd,geek,nerdy,um actually|
     🧐||Face with monocle||stuffy
     😕||Confused face||meh
     🫤||Face with diagonal mouth||disappointed,meh,skeptical,unsure
     😟||Worried face||
     🙁||Slightly frowning face||frown
     ☹️||Frowning face||frown
-    😮||Face with open mouth||sympathy
+    😮||Face with open mouth|wow,omg|sympathy
     😯||Hushed face||stunned,surprised
-    😲||Astonished face||shocked,totally
+    😲||Astonished face|wow,omg|shocked,totally
     😳||Flushed face|embarrassed,flushed|dazed
-    🥺||Pleading face|please,puppy eyes,begging|mercy
+    🥺||Pleading face|please,puppy eyes,begging,pls,plz,pleading,simp|mercy
     🥹||Face holding back tears||angry,cry,proud,resist,sad
     😦||Frowning face with open mouth||frown
     😧||Anguished face||
     😨||Fearful face||fear,scared
     😰||Anxious face with sweat||blue,cold,rushed
     😥||Sad but relieved face||disappointed,whew
-    😢||Crying face|crying,sad,tear|cry
-    😭||Loudly crying face|crying,sob,bawling|cry,sad,tear
-    😱||Face screaming in fear|omg,scream|munch,scared
+    😢||Crying face|crying,sad,tear,cry,tears|
+    😭||Loudly crying face|crying,sob,bawling,im crying|cry,sad,tear
+    😱||Face screaming in fear|omg,scream,scared,shocked,oh my god|munch
     😖||Confounded face||
     😣||Persevering face||persevere
     😞||Disappointed face|sad|
     😓||Downcast face with sweat||cold
-    😩||Weary face||tired
+    😩||Weary face|ugh|tired
     😫||Tired face||
     🥱||Yawning face|tired,bored|yawn
-    😤||Face with steam from nose||triumph,won
+    😤||Face with steam from nose|ugh,mad,hmph|triumph,won
     😡||Enraged face|mad,angry|pouting,rage,red
-    😠||Angry face|mad|anger
-    🤬||Face with symbols on mouth|swearing,cursing|
-    😈||Smiling face with horns||fairy tale,fantasy,smile
+    😠||Angry face|mad,angry|anger
+    🤬||Face with symbols on mouth|swearing,cursing,angry,mad,wtf|
+    😈||Smiling face with horns|devil,naughty|fairy tale,fantasy,smile
     👿||Angry face with horns||demon,devil,fantasy,imp
-    💀||Skull|dead,lol|death,face,fairy tale,monster
+    💀||Skull|dead,lol,im dead,cooked,bruh,ded|death,face,fairy tale,monster
     ☠️||Skull and crossbones|danger,poison|death,face,monster
-    💩||Pile of poo|poop,crap|dung,face,monster
-    🤡||Clown face|clown|
+    💩||Pile of poo|poop,crap,poo|dung,face,monster
+    🤡||Clown face|clown,clowning,fool|
     👹||Ogre||creature,face,fairy tale,fantasy,monster
     👺||Goblin||creature,face,fairy tale,fantasy,monster
-    👻||Ghost|boo,halloween|creature,face,fairy tale,fantasy,monster
+    👻||Ghost|boo,halloween,ghosted|creature,face,fairy tale,fantasy,monster
     👽||Alien|ufo|creature,extraterrestrial,face,fantasy
     👾||Alien monster||creature,extraterrestrial,face,ufo
-    🤖||Robot|ai|face,monster
+    🤖||Robot|ai,chatgpt,bot|face,monster
     😺||Grinning cat||face,mouth,open,smile
     😸||Grinning cat with smiling eyes||eye,face,grin,smile
     😹||Cat with tears of joy||face,tear
@@ -188,10 +188,10 @@ enum YapEmojiCatalogData {
     💕||Two hearts|hearts|love
     💟||Heart decoration||
     ❣️||Heart exclamation||mark,punctuation
-    💔||Broken heart|heartbreak,breakup|break
+    💔||Broken heart|heartbreak,breakup,heartbroken,sad heart|break
     ❤️‍🔥||Heart on fire||burn,love,lust,sacred heart
     ❤️‍🩹||Mending heart||healthier,improving,recovering,recuperating,well
-    ❤️||Red heart|heart,love|
+    ❤️||Red heart|heart,love,ily,love you|
     🩷||Pink heart||cute,like,love
     🧡||Orange heart||
     💛||Yellow heart||
@@ -204,26 +204,26 @@ enum YapEmojiCatalogData {
     🩶||Grey heart||gray,silver,slate
     🤍||White heart||
     💋||Kiss mark||lips
-    💯||Hundred points|hundred,perfect,100|full,score
+    💯||Hundred points|hundred,perfect,100,facts,real,no cap,100 percent|full,score
     💢||Anger symbol||angry,comic,mad
     💥||Collision|boom|comic
     💫||Dizzy||comic,star
     💦||Sweat droplets||comic,splashing
-    💨||Dashing away||comic,dash,running
+    💨||Dashing away|fart,gone|comic,dash,running
     🕳️||Hole||
     💬||Speech balloon|chat,message|bubble,comic,dialog
     👁️‍🗨️||Eye in speech bubble||balloon,witness
     🗨️||Left speech bubble||balloon,dialog
     🗯️||Right anger bubble||angry,balloon,mad
     💭||Thought balloon||bubble,comic
-    💤||ZZZ|sleep,sleeping|comic,good night
+    💤||ZZZ|sleep,sleeping,sleepy,snooze|comic,good night
     """
 
     static let people = """
-    👋|t|Waving hand|hi,hello,bye,wave|
+    👋|t|Waving hand|hi,hello,bye,wave,heyy,hey|
     🤚|t|Raised back of hand||backhand
-    🖐️|t|Hand with fingers splayed||finger
-    ✋|t|Raised hand||high 5,high five
+    🖐️|t|Hand with fingers splayed|high five|finger
+    ✋|t|Raised hand|high five,highfive|high 5
     🖖|t|Vulcan salute||finger,hand,spock
     🫱|t|Rightwards hand||right,rightward
     🫲|t|Leftwards hand||left,leftward
@@ -231,11 +231,11 @@ enum YapEmojiCatalogData {
     🫴|t|Palm up hand||beckon,catch,come,offer
     🫷|t|Leftwards pushing hand||high five,leftward,push,refuse,stop,wait
     🫸|t|Rightwards pushing hand||high five,push,refuse,rightward,stop,wait
-    👌|t|OK hand|ok,perfect|
-    🤌|t|Pinched fingers|italian|hand gesture,interrogation,sarcastic
+    👌|t|OK hand|ok,perfect,np,okay,sounds good|
+    🤌|t|Pinched fingers|italian,chefs kiss,perfection|hand gesture,interrogation,sarcastic
     🤏|t|Pinching hand||small amount
     ✌️|t|Victory hand|peace|v
-    🤞|t|Crossed fingers|good luck,fingers crossed|cross,finger,hand,luck
+    🤞|t|Crossed fingers|good luck,fingers crossed,hopefully|cross,finger,hand,luck
     🫰|t|Hand with index finger and thumb crossed||expensive,heart,love,money,snap
     🤟|t|Love-you gesture|love you,ily|hand
     🤘|t|Sign of the horns|rock on,metal|finger,hand,rock-on
@@ -247,23 +247,23 @@ enum YapEmojiCatalogData {
     👇|t|Backhand index pointing down||finger,hand,point
     ☝️|t|Index pointing up||finger,hand,point
     🫵|t|Index pointing at the viewer||point,you
-    👍|t|Thumbs up|+1,thumbsup,like,yes,ok,good,approve|hand,thumb
-    👎|t|Thumbs down|-1,thumbsdown,dislike,no,bad|hand,thumb
+    👍|t|Thumbs up|+1,thumbsup,like,yes,ok,good,approve,yep,sounds good,bet,cool|hand,thumb
+    👎|t|Thumbs down|-1,thumbsdown,dislike,no,bad,nope,boo|hand,thumb
     ✊|t|Raised fist|solidarity|clenched,hand,punch
     👊|t|Oncoming fist|fist bump,punch|clenched,hand
     🤛|t|Left-facing fist|fist bump|leftwards
     🤜|t|Right-facing fist|fist bump|rightwards
     👏|t|Clapping hands|clap,bravo,applause|hand
-    🙌|t|Raising hands|hooray,praise,yay|celebration,gesture,hand,raised
-    🫶|t|Heart hands|love|
+    🙌|t|Raising hands|hooray,praise,yay,lets go,hallelujah|celebration,gesture,hand,raised
+    🫶|t|Heart hands|love,love you,ily|
     👐|t|Open hands||hand
     🤲|t|Palms up together||prayer
-    🤝|t|Handshake|deal,agreement|hand,meeting,shake
-    🙏|t|Folded hands|please,thank you,thanks,ty,pray,namaste|ask,hand,high 5,high five
+    🤝|t|Handshake|deal,agreement,gg,bet|hand,meeting,shake
+    🙏|t|Folded hands|please,thank you,thanks,ty,pray,namaste,thank u,bless,pls,plz,tysm|ask,hand,high 5,high five
     ✍️|t|Writing hand|writing|write
-    💅|t|Nail polish||care,cosmetics,manicure
+    💅|t|Nail polish|slay,sassy,queen|care,cosmetics,manicure
     🤳|t|Selfie||camera,phone
-    💪|t|Flexed biceps|strong,flex,gym,muscle|comic
+    💪|t|Flexed biceps|strong,flex,gym,muscle,flexing,gains,workout,beast mode|comic
     🦾||Mechanical arm||accessibility,prosthetic
     🦿||Mechanical leg||accessibility,prosthetic
     🦵|t|Leg||kick,limb
@@ -271,13 +271,13 @@ enum YapEmojiCatalogData {
     👂|t|Ear||body
     🦻|t|Ear with hearing aid||accessibility,hard of hearing
     👃|t|Nose||body
-    🧠||Brain|smart,mind|intelligent
+    🧠||Brain|smart,mind,big brain|intelligent
     🫀||Anatomical heart||cardiology,organ,pulse
     🫁||Lungs||breath,exhalation,inhalation,organ,respiration
     🦷||Tooth||dentist
     🦴||Bone||skeleton
-    👀||Eyes|look|eye,face
-    👁️||Eye||body
+    👀||Eyes|look,side eye,looking,sus,peek|eye,face
+    👁️||Eye|watching|body
     👅||Tongue||body
     👄||Mouth||lips
     🫦||Biting lip||anxious,fear,flirting,nervous,uncomfortable,worried
@@ -315,7 +315,7 @@ enum YapEmojiCatalogData {
     🙎|t|Person pouting||gesture
     🙎‍♂️|t|Man pouting||gesture
     🙎‍♀️|t|Woman pouting||gesture
-    🙅|t|Person gesturing NO||forbidden,gesture,hand,prohibited
+    🙅|t|Person gesturing NO|nope,no way|forbidden,gesture,hand,prohibited
     🙅‍♂️|t|Man gesturing NO||forbidden,gesture,hand,prohibited
     🙅‍♀️|t|Woman gesturing NO||forbidden,gesture,hand,prohibited
     🙆|t|Person gesturing OK||gesture,hand
@@ -330,13 +330,13 @@ enum YapEmojiCatalogData {
     🧏|t|Deaf person||accessibility,ear,hear
     🧏‍♂️|t|Deaf man||
     🧏‍♀️|t|Deaf woman||
-    🙇|t|Person bowing||apology,bow,gesture,sorry
+    🙇|t|Person bowing|sorry,apologies,my bad|apology,bow,gesture
     🙇‍♂️|t|Man bowing||apology,favor,gesture,sorry
     🙇‍♀️|t|Woman bowing||apology,favor,gesture,sorry
-    🤦|t|Person facepalming|facepalm|disbelief,exasperation,face,palm
+    🤦|t|Person facepalming|facepalm,smh,ugh,bruh|disbelief,exasperation,face,palm
     🤦‍♂️|t|Man facepalming|facepalm|disbelief,exasperation
     🤦‍♀️|t|Woman facepalming|facepalm|disbelief,exasperation
-    🤷|t|Person shrugging|shrug,idk,dunno|doubt,ignorance,indifference
+    🤷|t|Person shrugging|shrug,idk,dunno,no idea,whatever|doubt,ignorance,indifference
     🤷‍♂️|t|Man shrugging|shrug,idk,dunno|doubt,ignorance,indifference
     🤷‍♀️|t|Woman shrugging|shrug,idk,dunno|doubt,ignorance,indifference
     🧑‍⚕️|t|Health worker||doctor,healthcare,nurse,therapist
@@ -354,7 +354,7 @@ enum YapEmojiCatalogData {
     🧑‍🌾|t|Farmer||gardener,rancher
     👨‍🌾|t|Man farmer||gardener,rancher
     👩‍🌾|t|Woman farmer||gardener,rancher
-    🧑‍🍳|t|Cook||chef
+    🧑‍🍳|t|Cook|let him cook,cooking,chefs kiss|chef
     👨‍🍳|t|Man cook||chef
     👩‍🍳|t|Woman cook||chef
     🧑‍🔧|t|Mechanic||electrician,plumber,tradesperson
@@ -414,7 +414,7 @@ enum YapEmojiCatalogData {
     👰|t|Person with veil||bride,wedding
     👰‍♂️|t|Man with veil||
     👰‍♀️|t|Woman with veil||
-    🤰|t|Pregnant woman||
+    🤰|t|Pregnant woman|pregnant,expecting|
     🫃|t|Pregnant man||belly,bloated,full
     🫄|t|Pregnant person||belly,bloated,full
     🤱|t|Breast-feeding||baby,nursing
@@ -422,7 +422,7 @@ enum YapEmojiCatalogData {
     👨‍🍼|t|Man feeding baby||nursing
     🧑‍🍼|t|Person feeding baby||nursing
     👼|t|Baby angel||face,fairy tale,fantasy
-    🎅|t|Santa Claus||celebration,christmas,father
+    🎅|t|Santa Claus|xmas,santa|celebration,christmas,father
     🤶|t|Mrs. Claus||celebration,christmas,mother
     🧑‍🎄|t|Mx claus||christmas
     🦸|t|Superhero||good,hero,heroine,superpower
@@ -462,7 +462,7 @@ enum YapEmojiCatalogData {
     🚶|t|Person walking||hike,walk
     🚶‍♂️|t|Man walking||hike,walk
     🚶‍♀️|t|Woman walking||hike,walk
-    🧍|t|Person standing||stand
+    🧍|t|Person standing|awkward|stand
     🧍‍♂️|t|Man standing||
     🧍‍♀️|t|Woman standing||
     🧎|t|Person kneeling||kneel
@@ -511,7 +511,7 @@ enum YapEmojiCatalogData {
     ⛹️|t|Person bouncing ball||
     ⛹️‍♂️|t|Man bouncing ball||
     ⛹️‍♀️|t|Woman bouncing ball||
-    🏋️|t|Person lifting weights||lifter,weight
+    🏋️|t|Person lifting weights|gym,workout,lift|lifter,weight
     🏋️‍♂️|t|Man lifting weights||weight lifter
     🏋️‍♀️|t|Woman lifting weights||weight lifter
     🚴|t|Person biking||bicycle,cyclist
@@ -581,7 +581,7 @@ enum YapEmojiCatalogData {
     🗣️||Speaking head||face,silhouette,speak
     👤||Bust in silhouette||
     👥||Busts in silhouette||bust
-    🫂||People hugging||goodbye,hello,hug,thanks
+    🫂||People hugging|here for you|goodbye,hello,hug,thanks
     👣||Footprints||clothing,footprint,print
     """
 
@@ -623,7 +623,7 @@ enum YapEmojiCatalogData {
     🐽||Pig nose||face
     🐏||Ram||aries,male,sheep,zodiac
     🐑||Ewe||female,sheep
-    🐐||Goat|greatest of all time|capricorn,zodiac
+    🐐||Goat|greatest of all time,the goat|capricorn,zodiac
     🐪||Camel||dromedary,hump
     🐫||Two-hump camel||bactrian
     🦙||Llama||alpaca,guanaco,vicuna,wool
@@ -709,14 +709,14 @@ enum YapEmojiCatalogData {
     🦟||Mosquito||disease,fever,malaria,pest,virus
     🪰||Fly||disease,maggot,pest,rotting
     🪱||Worm||annelid,earthworm,parasite
-    🦠||Microbe||amoeba,bacteria,virus
+    🦠||Microbe|covid,virus,germ|amoeba,bacteria
     💐||Bouquet|flowers|flower
     🌸||Cherry blossom|flower,sakura|
     💮||White flower||
     🪷||Lotus||buddhism,flower,hinduism,purity
     🏵️||Rosette||plant
     🌹||Rose|flower|
-    🥀||Wilted flower||
+    🥀||Wilted flower|rip,heartbroken|
     🌺||Hibiscus||flower
     🌻||Sunflower||flower,sun
     🌼||Blossom||flower
@@ -731,7 +731,7 @@ enum YapEmojiCatalogData {
     🌾||Sheaf of rice||ear,grain
     🌿||Herb||leaf
     ☘️||Shamrock||plant
-    🍀||Four leaf clover||4
+    🍀||Four leaf clover|good luck|4
     🍁||Maple leaf||falling
     🍂||Fallen leaf||falling
     🍃||Leaf fluttering in wind||blow,flutter
@@ -765,7 +765,7 @@ enum YapEmojiCatalogData {
     🥔||Potato||food,vegetable
     🥕||Carrot||food,vegetable
     🌽||Ear of corn||maize,maze
-    🌶️||Hot pepper||
+    🌶️||Hot pepper|hot,spicy|
     🫑||Bell pepper||capsicum,vegetable
     🥒||Cucumber||food,pickle,vegetable
     🥬||Leafy green||bok choy,cabbage,kale,lettuce
@@ -801,7 +801,7 @@ enum YapEmojiCatalogData {
     🥙||Stuffed flatbread||falafel,food,gyro,kebab
     🧆||Falafel||chickpea,meatball
     🥚||Egg||breakfast,food
-    🍳||Cooking||breakfast,egg,frying,pan
+    🍳||Cooking|cooked,let him cook|breakfast,egg,frying,pan
     🥘||Shallow pan of food||casserole,paella
     🍲||Pot of food||stew
     🫕||Fondue||cheese,chocolate,melted,pot,swiss
@@ -838,7 +838,7 @@ enum YapEmojiCatalogData {
     🍨||Ice cream||dessert,sweet
     🍩||Doughnut||breakfast,dessert,donut,sweet
     🍪||Cookie||dessert,sweet
-    🎂||Birthday cake|cake,birthday|celebration,dessert,pastry,sweet
+    🎂||Birthday cake|cake,birthday,bday,happy birthday,hbd|celebration,dessert,pastry,sweet
     🍰||Shortcake||cake,dessert,pastry,slice,sweet
     🧁||Cupcake||bakery,sweet
     🥧||Pie||filling,pastry
@@ -849,17 +849,17 @@ enum YapEmojiCatalogData {
     🍯||Honey pot||honeypot,sweet
     🍼||Baby bottle||drink,milk
     🥛||Glass of milk||drink
-    ☕||Hot beverage|coffee,tea,cafe|drink,steaming
+    ☕||Hot beverage|coffee,tea,cafe,coffee break,latte,espresso,good morning|drink,steaming
     🫖||Teapot||drink,pot,tea
     🍵||Teacup without handle||beverage,cup,drink,tea
     🍶||Sake||bar,beverage,bottle,cup,drink
-    🍾||Bottle with popping cork||bar,drink
+    🍾||Bottle with popping cork|celebrate,cheers,congrats|bar,drink
     🍷||Wine glass|wine|bar,beverage,drink
     🍸||Cocktail glass||bar,drink
     🍹||Tropical drink||bar
     🍺||Beer mug|beer,drink|bar
     🍻||Clinking beer mugs|cheers|bar,clink,drink,mug
-    🥂||Clinking glasses|cheers,celebrate,toast|clink,drink,glass
+    🥂||Clinking glasses|cheers,celebrate,toast,congrats|clink,drink,glass
     🥃||Tumbler glass||liquor,shot,whisky
     🫗||Pouring liquid||drink,empty,glass,spill
     🥤||Cup with straw||juice,soda
@@ -882,9 +882,9 @@ enum YapEmojiCatalogData {
     🎆||Fireworks||celebration
     🎇||Sparkler||celebration,fireworks,sparkle
     🧨||Firecracker||dynamite,explosive,fireworks
-    ✨||Sparkles|sparkle,magic,shiny,new|*,star
-    🎈||Balloon|birthday,party|celebration
-    🎉||Party popper|party,tada,celebrate,congrats,congratulations|celebration
+    ✨||Sparkles|sparkle,magic,shiny,new,vibe,vibes,slay,aesthetic|*,star
+    🎈||Balloon|birthday,party,bday|celebration
+    🎉||Party popper|party,tada,celebrate,congrats,congratulations,bday,happy birthday,woohoo,lets go,lfg|celebration
     🎊||Confetti ball|party,celebrate,congrats|celebration
     🎋||Tanabata tree||banner,celebration,japanese
     🎍||Pine decoration||bamboo,celebration,japanese
@@ -894,12 +894,12 @@ enum YapEmojiCatalogData {
     🎑||Moon viewing ceremony||celebration
     🧧||Red envelope||gift,good luck,hongbao,lai see,money
     🎀||Ribbon||celebration
-    🎁||Wrapped gift|gift,present,birthday|box,celebration
+    🎁||Wrapped gift|gift,present,birthday,bday|box,celebration
     🎗️||Reminder ribbon||celebration
     🎟️||Admission tickets||ticket
     🎫||Ticket||admission
     🎖️||Military medal||celebration
-    🏆||Trophy|winner,win,champion|prize
+    🏆||Trophy|winner,win,champion,the goat|prize
     🏅||Sports medal||
     🥇||1st place medal|first,winner,gold|
     🥈||2nd place medal||second,silver
@@ -938,7 +938,7 @@ enum YapEmojiCatalogData {
     🎱||Pool 8 ball||billiard,eight,game
     🔮||Crystal ball||fairy tale,fantasy,fortune,tool
     🪄||Magic wand||witch,wizard
-    🎮||Video game|gaming|controller
+    🎮||Video game|gaming,gg|controller
     🕹️||Joystick||game,video game
     🎰||Slot machine||game
     🎲||Game die||dice
@@ -977,7 +977,7 @@ enum YapEmojiCatalogData {
     🌋||Volcano||eruption,mountain
     🗻||Mount fuji||mountain
     🏕️||Camping||
-    🏖️||Beach with umbrella|vacation,holiday|
+    🏖️||Beach with umbrella|vacation,holiday,summer,beach day|
     🏜️||Desert||
     🏝️||Desert island||
     🏞️||National park||
@@ -1020,7 +1020,7 @@ enum YapEmojiCatalogData {
     🌃||Night with stars||star
     🏙️||Cityscape||city
     🌄||Sunrise over mountains||morning,mountain,sun
-    🌅||Sunrise||morning,sun
+    🌅||Sunrise|good morning|morning,sun
     🌆||Cityscape at dusk||city,evening,landscape,sunset
     🌇||Sunset||dusk,sun
     🌉||Bridge at night||
@@ -1079,7 +1079,7 @@ enum YapEmojiCatalogData {
     🚨||Police car light||beacon,revolving
     🚥||Horizontal traffic light||signal
     🚦||Vertical traffic light||signal
-    🛑||Stop sign||octagonal
+    🛑||Stop sign|stop|octagonal
     🚧||Construction||barrier
     ⚓||Anchor||ship,tool
     🛟||Ring buoy||float,life preserver,life saver,rescue,safety
@@ -1101,14 +1101,14 @@ enum YapEmojiCatalogData {
     🚠||Mountain cableway||cable,gondola
     🚡||Aerial tramway||cable,car,gondola
     🛰️||Satellite||space
-    🚀||Rocket|launch,ship,ship it|space
+    🚀||Rocket|launch,ship,ship it,to the moon,lets go,lfg|space
     🛸||Flying saucer||ufo
     🛎️||Bellhop bell||hotel
     🧳||Luggage||packing,travel
     ⌛||Hourglass done||sand,timer
     ⏳||Hourglass not done|waiting,time|sand,timer
     ⌚||Watch||clock
-    ⏰||Alarm clock|alarm,time|
+    ⏰||Alarm clock|alarm,time,snooze,wake up|
     ⏱️||Stopwatch||clock
     ⏲️||Timer clock||
     🕰️||Mantelpiece clock||
@@ -1144,14 +1144,14 @@ enum YapEmojiCatalogData {
     🌖||Waning gibbous moon||
     🌗||Last quarter moon||
     🌘||Waning crescent moon||
-    🌙||Crescent moon|moon|
+    🌙||Crescent moon|moon,good night,gn|
     🌚||New moon face||
-    🌛||First quarter moon face||
+    🌛||First quarter moon face|good night|
     🌜||Last quarter moon face||
     🌡️||Thermometer||weather
-    ☀️||Sun|sunny|bright,rays
+    ☀️||Sun|sunny,summer,good morning|bright,rays
     🌝||Full moon face||bright
-    🌞||Sun with face|sun|bright
+    🌞||Sun with face|sun,good morning,gm,morning|bright
     🪐||Ringed planet||saturn,saturnine
     ⭐||Star|favorite|
     🌟||Glowing star|star|glittery,glow,shining,sparkle
@@ -1180,14 +1180,14 @@ enum YapEmojiCatalogData {
     ☃️||Snowman||cold,snow
     ⛄||Snowman without snow|winter|cold
     ☄️||Comet||space
-    🔥||Fire|lit,hot,flame|tool
-    💧||Droplet||cold,comic,drop,sweat
+    🔥||Fire|lit,hot,flame,on fire,straight fire,spicy,heat|tool
+    💧||Droplet|drip|cold,comic,drop,sweat
     🌊||Water wave||ocean
     """
 
     static let objects = """
     👓||Glasses||clothing,eye,eyeglasses,eyewear
-    🕶️||Sunglasses||dark,eye,eyewear,glasses
+    🕶️||Sunglasses|drip,cool|dark,eye,eyewear,glasses
     🥽||Goggles||eye protection,swimming,welding
     🥼||Lab coat||doctor,experiment,scientist
     🦺||Safety vest||emergency
@@ -1222,16 +1222,16 @@ enum YapEmojiCatalogData {
     🩰||Ballet shoes||dance
     👢||Woman’s boot||clothing,shoe,woman
     🪮||Hair pick||afro,comb
-    👑||Crown||clothing,king,queen
+    👑||Crown|king,queen,slay|clothing
     👒||Woman’s hat||clothing,woman
     🎩||Top hat||clothing,tophat
-    🎓||Graduation cap||celebration,clothing,hat
-    🧢||Billed cap||baseball cap
+    🎓||Graduation cap|grad,graduation,congrats|celebration,clothing,hat
+    🧢||Billed cap|cap,no cap,capping,lying|baseball cap
     🪖||Military helmet||army,soldier,warrior
     ⛑️||Rescue worker’s helmet||aid,cross,face,hat
     📿||Prayer beads||clothing,necklace,religion
     💄||Lipstick||cosmetics,makeup
-    💍||Ring||diamond
+    💍||Ring|engaged,marry,proposal,wedding|diamond
     💎||Gem stone||diamond,jewel
     🔇||Muted speaker||mute,quiet,silent
     🔈||Speaker low volume||soft
@@ -1243,7 +1243,7 @@ enum YapEmojiCatalogData {
     🔔||Bell||
     🔕||Bell with slash||forbidden,mute,quiet,silent
     🎼||Musical score||music
-    🎵||Musical note|music|
+    🎵||Musical note|music,song|
     🎶||Musical notes|music|note
     🎙️||Studio microphone||mic,music
     🎚️||Level slider||music
@@ -1271,7 +1271,7 @@ enum YapEmojiCatalogData {
     🔋||Battery||
     🪫||Low battery||electronic,low energy
     🔌||Electric plug||electricity
-    💻||Laptop|computer,work|pc,personal
+    💻||Laptop|computer,work,coding,mac|pc,personal
     🖥️||Desktop computer||
     🖨️||Printer||computer
     ⌨️||Keyboard|typing|computer
@@ -1315,13 +1315,13 @@ enum YapEmojiCatalogData {
     📑||Bookmark tabs||mark,marker
     🔖||Bookmark||mark
     🏷️||Label||
-    💰||Money bag|money,rich|dollar,moneybag
-    🪙||Coin||gold,metal,money,silver,treasure
+    💰||Money bag|money,rich,cash,payday|dollar,moneybag
+    🪙||Coin|crypto,bitcoin|gold,metal,money,silver,treasure
     💴||Yen banknote||bill,currency,money,note
-    💵||Dollar banknote|cash,money|bill,currency,note
+    💵||Dollar banknote|cash,money,payday,cash money|bill,currency,note
     💶||Euro banknote||bill,currency,money,note
     💷||Pound banknote||bill,currency,money,note
-    💸||Money with wings|money,spend|banknote,bill,fly
+    💸||Money with wings|money,spend,spending,broke,expensive|banknote,bill,fly
     💳||Credit card||money
     🧾||Receipt||accounting,bookkeeping,evidence,proof
     💹||Chart increasing with yen||graph,growth,money
@@ -1354,12 +1354,12 @@ enum YapEmojiCatalogData {
     🗒️||Spiral notepad||note,pad
     🗓️||Spiral calendar||pad
     📇||Card index||rolodex
-    📈||Chart increasing|growth,up|graph,trend,upward
-    📉||Chart decreasing|down|graph,trend
-    📊||Bar chart||graph
+    📈||Chart increasing|growth,up,stonks,gains|graph,trend,upward
+    📉||Chart decreasing|down,not stonks,losses|graph,trend
+    📊||Bar chart|data,stats|graph
     📋||Clipboard||
-    📌||Pushpin|pin|
-    📍||Round pushpin|pin,location,map|
+    📌||Pushpin|pin,pinned|
+    📍||Round pushpin|pin,location,map,here|
     📎||Paperclip|attachment|
     🖇️||Linked paperclips||link,paperclip
     📏||Straight ruler||straight edge
@@ -1367,12 +1367,12 @@ enum YapEmojiCatalogData {
     ✂️||Scissors||cutting,tool
     🗃️||Card file box||
     🗄️||File cabinet||filing
-    🗑️||Wastebasket||
-    🔒||Locked|lock,private,secure|closed
+    🗑️||Wastebasket|trash,delete,garbage|
+    🔒||Locked|lock,private,secure,locked in|closed
     🔓||Unlocked||lock,open,unlock
     🔏||Locked with pen||ink,lock,nib,privacy
     🔐||Locked with key||closed,lock,secure
-    🔑||Key|password|lock
+    🔑||Key|password,major key|lock
     🗝️||Old key||clue,lock
     🔨||Hammer||tool
     🪓||Axe||chop,hatchet,split,wood
@@ -1406,7 +1406,7 @@ enum YapEmojiCatalogData {
     🔬||Microscope||science,tool
     🔭||Telescope||science,tool
     📡||Satellite antenna||dish
-    💉||Syringe||medicine,needle,shot,sick
+    💉||Syringe|vaccine|medicine,needle,shot,sick
     🩸||Drop of blood||bleed,blood donation,injury,medicine,menstruation
     💊||Pill||doctor,medicine,sick
     🩹||Adhesive bandage||
@@ -1439,12 +1439,12 @@ enum YapEmojiCatalogData {
     🧯||Fire extinguisher||extinguish,quench
     🛒||Shopping cart||trolley
     🚬||Cigarette||smoking
-    ⚰️||Coffin||death
-    🪦||Headstone||cemetery,grave,graveyard,tombstone
+    ⚰️||Coffin|rip|death
+    🪦||Headstone|rip,dead|cemetery,grave,graveyard,tombstone
     ⚱️||Funeral urn||ashes,death
-    🧿||Nazar amulet||bead,charm,evil-eye,talisman
+    🧿||Nazar amulet|evil eye|bead,charm,evil-eye,talisman
     🪬||Hamsa||amulet,fatima,hand,mary,miriam,protection
-    🗿||Moai||face,moyai,statue
+    🗿||Moai|bruh,stone face|face,moyai,statue
     🪧||Placard||demonstration,picket,protest,sign
     🪪||Identification card||credentials,id,license,security
     """
@@ -1463,7 +1463,7 @@ enum YapEmojiCatalogData {
     🛃||Customs||
     🛄||Baggage claim||
     🛅||Left luggage||baggage,locker
-    ⚠️||Warning|caution,alert|
+    ⚠️||Warning|caution,alert,careful,heads up|
     🚸||Children crossing||child,pedestrian,traffic
     ⛔||No entry||forbidden,not,prohibited,traffic
     🚫||Prohibited|no,forbidden|entry,not
@@ -1562,7 +1562,7 @@ enum YapEmojiCatalogData {
     ❓||Red question mark|question|?,punctuation
     ❔||White question mark||?,outlined,punctuation
     ❕||White exclamation mark||!,outlined,punctuation
-    ❗||Red exclamation mark|important|!,punctuation
+    ❗||Red exclamation mark|important,exclamation|!,punctuation
     〰️||Wavy dash||punctuation
     💱||Currency exchange||bank,money
     💲||Heavy dollar sign||currency,money
@@ -1573,10 +1573,10 @@ enum YapEmojiCatalogData {
     📛||Name badge||
     🔰||Japanese symbol for beginner||chevron,leaf
     ⭕||Hollow red circle||large,o
-    ✅||Check mark button|done,check,yes,complete|
+    ✅||Check mark button|done,check,yes,complete,yep,correct,approved|
     ☑️||Check box with check||
     ✔️||Check mark|done,yes|
-    ❌||Cross mark|no,wrong,x,cancel|multiplication,multiply
+    ❌||Cross mark|no,wrong,x,cancel,nope|multiplication,multiply
     ❎||Cross mark button||square,x
     ➰||Curly loop||curl
     ➿||Double curly loop||curl
@@ -1617,7 +1617,7 @@ enum YapEmojiCatalogData {
     🆕||NEW button||
     🆖||NG button||
     🅾️||O button (blood type)||
-    🆗||OK button|okay|
+    🆗||OK button|okay,okie|
     🅿️||P button||parking
     🆘||SOS button||help
     🆙||UP! button||mark,up!
@@ -1681,7 +1681,7 @@ enum YapEmojiCatalogData {
     🎌||Crossed flags||celebration,cross,japanese
     🏴||Black flag||waving
     🏳️||White flag||waving
-    🏳️‍🌈||Rainbow flag|pride,lgbt|
+    🏳️‍🌈||Rainbow flag|pride,lgbt,gay,lgbtq|
     🏳️‍⚧️||Transgender flag|trans,pride|light blue,pink,white
     🏴‍☠️||Pirate flag|pirate|jolly roger,plunder,treasure
     🇦🇨||Flag: Ascension Island|ac|

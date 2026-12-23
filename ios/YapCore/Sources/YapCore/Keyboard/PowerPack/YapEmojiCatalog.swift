@@ -405,6 +405,15 @@ public final class YapEmojiCatalog: Sendable {
         return ranges[category].map { Array(all[$0]) } ?? []
     }
 
+    /// How many a tab of the catalog's own has, and one of them by its place there: a grid with
+    /// every emoji in it asks for the ones on screen, and copies none of the rest.
+    public func count(in category: YapEmojiCategory) -> Int { ranges[category]?.count ?? 0 }
+
+    public func emoji(at place: Int, in category: YapEmojiCategory) -> YapEmoji? {
+        guard let range = ranges[category], place >= 0, place < range.count else { return nil }
+        return all[range.lowerBound + place]
+    }
+
     /// The entry for an emoji as it was typed: in any skin tone, and with or without the
     /// mark that asks for the emoji and not the text form.
     public func emoji(for text: String) -> YapEmoji? {
@@ -441,10 +450,12 @@ public final class YapEmojiCatalog: Sendable {
 
 // MARK: - Recents
 
-/// The emoji the user picked, and the skin tone they pick them in.
+/// The emoji the user picked, and the skin tones they pick them in.
 public struct YapEmojiRecents: Codable, Equatable, Sendable {
-    /// Four rows of nine.
-    public static let limit = 36
+    /// As many as the Recent section has room for.
+    public static let limit = YapEmojiShelf.limit
+    /// How many emoji keep a tone of their own.
+    public static let maxEmojiSkinTones = 128
 
     public struct Entry: Codable, Equatable, Sendable {
         /// As it was typed, skin tone and all.
@@ -455,8 +466,11 @@ public struct YapEmojiRecents: Codable, Equatable, Sendable {
 
     /// Newest first.
     public private(set) var entries: [Entry]
-    /// The tone emoji are offered in, where they take one.
+    /// The tone emoji are offered in, where they take one and have none of their own.
     public var preferredSkinTone: YapEmojiSkinTone
+    /// The tones that were picked for one emoji each, by the emoji without a tone. Never more than
+    /// `maxEmojiSkinTones`, and never for anything but an emoji of the catalog that takes one.
+    public private(set) var emojiSkinTones: [String: YapEmojiSkinTone] = [:]
 
     public init(preferredSkinTone: YapEmojiSkinTone = .standard) {
         self.entries = []
@@ -464,7 +478,7 @@ public struct YapEmojiRecents: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case entries, preferredSkinTone
+        case entries, preferredSkinTone, emojiSkinTones
     }
 
     public init(from decoder: Decoder) throws {
@@ -473,6 +487,37 @@ public struct YapEmojiRecents: Codable, Equatable, Sendable {
         let stored = try c.decodeIfPresent([Entry].self, forKey: .entries) ?? []
         entries = Array(stored.prefix(Self.limit))
         preferredSkinTone = (try? c.decodeIfPresent(YapEmojiSkinTone.self, forKey: .preferredSkinTone)) ?? .standard
+        // An older Yap kept none, and a newer one may know a tone that this one does not.
+        let tones = (try? c.decodeIfPresent([String: String].self, forKey: .emojiSkinTones)) ?? [:]
+        for (text, name) in tones {
+            guard let tone = YapEmojiSkinTone(rawValue: name), let emoji = YapEmojiCatalog.shared.emoji(for: text),
+                  emoji.supportsSkinTones, emoji.character == text else { continue }
+            emojiSkinTones[emoji.character] = tone
+        }
+        limitSkinTones()
+    }
+
+    public var skinTones: YapEmojiSkinTones { YapEmojiSkinTones(preferred: preferredSkinTone, own: emojiSkinTones) }
+
+    /// A tone was picked for an emoji: it keeps that one, and those that have none of their own
+    /// are offered in it from now on.
+    public mutating func setSkinTone(_ tone: YapEmojiSkinTone, for text: String, catalog: YapEmojiCatalog = .shared) {
+        guard let emoji = catalog.emoji(for: text), emoji.supportsSkinTones else { return }
+        emojiSkinTones[emoji.character] = tone
+        preferredSkinTone = tone
+        limitSkinTones(keeping: emoji.character, catalog: catalog)
+    }
+
+    /// Where there are too many, those of the emoji that were picked last stay. Of the others it is
+    /// not known when they were picked: they stay in the order of their characters.
+    private mutating func limitSkinTones(keeping newest: String? = nil, catalog: YapEmojiCatalog = .shared) {
+        guard emojiSkinTones.count > Self.maxEmojiSkinTones else { return }
+        let latest = [newest].compactMap { $0 } + entries.compactMap { catalog.emoji(for: $0.character)?.character }
+        var kept: [String: YapEmojiSkinTone] = [:]
+        for text in latest + emojiSkinTones.keys.sorted() where kept.count < Self.maxEmojiSkinTones {
+            kept[text] = emojiSkinTones[text]
+        }
+        emojiSkinTones = kept
     }
 
     /// The emoji, the one picked last first.
@@ -500,13 +545,13 @@ public struct YapEmojiRecents: Codable, Equatable, Sendable {
         if entries.count > Self.limit { entries.removeLast(entries.count - Self.limit) }
     }
 
-    public mutating func removeAll() {
-        entries.removeAll()
-    }
+    /// What was picked goes, and every skin tone with it: they say something of the user too.
+    public mutating func removeAll() { self = YapEmojiRecents() }
 }
 
 /// Keeps `YapEmojiRecents` in the App Group, behind Privacy Lock: with it on nothing that is
-/// picked is kept, and nothing that was is shown. The skin tone is a setting, and stays.
+/// picked is kept, and nothing that was is shown, the skin tones among it. They are there again
+/// when it is off.
 public struct YapEmojiRecentsStore: Sendable {
     static let folderName = "KeyboardDrawers"
 
@@ -544,14 +589,17 @@ public struct YapEmojiRecentsStore: Sendable {
 
     /// An emoji was picked. Returns the recents as they are now. With Privacy Lock on it
     /// does nothing, and returns none. Throws a `YapDrawerStorageError` when it was not kept.
+    ///
+    /// - Parameter tone: a skin tone that was picked for it.
     @discardableResult
-    public func record(_ character: String, now: Date = Date()) throws -> YapEmojiRecents {
+    public func record(_ character: String, tone: YapEmojiSkinTone? = nil, now: Date = Date()) throws -> YapEmojiRecents {
         guard !isPrivacyLocked() else { return YapEmojiRecents() }
         do {
             return try file.update(default: YapEmojiRecents()) { recents in
                 // Again, for one that was turned on while this waited for its turn.
                 guard !isPrivacyLocked() else { throw Locked() }
                 recents.record(character, now: now)
+                if let tone { recents.setSkinTone(tone, for: character) }
             }
         } catch is Locked {
             return YapEmojiRecents()
@@ -563,8 +611,8 @@ public struct YapEmojiRecentsStore: Sendable {
         visible(try file.update(default: YapEmojiRecents()) { $0.preferredSkinTone = tone })
     }
 
-    /// Forgets what was picked, also from a file that cannot be read and with Privacy Lock
-    /// on. The skin tone stays, where that can be read.
+    /// Forgets what was picked and every skin tone, also from a file that cannot be read and with
+    /// Privacy Lock on.
     @discardableResult
     public func clear() throws -> YapEmojiRecents {
         try file.reset { $0.removeAll() }
@@ -572,9 +620,6 @@ public struct YapEmojiRecentsStore: Sendable {
     }
 
     private func visible(_ recents: YapEmojiRecents) -> YapEmojiRecents {
-        guard isPrivacyLocked() else { return recents }
-        var hidden = recents
-        hidden.removeAll()
-        return hidden
+        isPrivacyLocked() ? YapEmojiRecents() : recents
     }
 }

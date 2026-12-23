@@ -4920,7 +4920,7 @@ final class YapAppModel: ObservableObject {
     func resetKeyboardLearning() {
         adoptKeyboardPreferences(keyboardPreferences.resettingDictionary())
         yapLog(.app, "keyboard.dictionary_reset", ["generation": keyboardPreferences.dictionaryResetGeneration])
-        // The sentences and the favourite emoji are in files of the keyboard's, which may not come
+        // The sentences and the favourite and recent emoji are in files of the keyboard's, which may not come
         // up again for days. It may be writing to them just now, so this can wait a moment, and not
         // on the main thread. A keyboard that has not heard of the reset forgets them too when it
         // is next up.
@@ -4931,6 +4931,8 @@ final class YapAppModel: ObservableObject {
             yapLog(.app, "keyboard.sentences_reset", ["complete": isComplete])
             let isEmojiComplete = (try? YapEmojiFavouritesStore(store: store).clear()) != nil
             yapLog(.app, "keyboard.emoji_favourites_reset", ["complete": isEmojiComplete])
+            let isRecentComplete = (try? YapEmojiRecentsStore(store: store).clear()) != nil
+            yapLog(.app, "keyboard.emoji_recents_reset", ["complete": isRecentComplete])
         }
     }
 

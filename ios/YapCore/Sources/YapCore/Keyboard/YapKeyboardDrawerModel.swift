@@ -82,13 +82,19 @@ private final class YapDrawerTickets: @unchecked Sendable {
 ///
 /// Nothing is read until a drawer is opened, files are never read on the main thread, and
 /// what was read is let go when the drawer closes. A read that comes back after the drawer
-/// closed, or after Privacy Lock went on, is dropped.
+/// closed, or after Privacy Lock went on, is dropped. Without Full Access there is nothing to
+/// read, and the emoji that are picked are remembered for as long as the keyboard lives.
 @MainActor
 public final class YapKeyboardDrawerModel: ObservableObject {
     /// The drawer over the keys. `nil` when the keys are showing.
     @Published public private(set) var open: YapKeyboardDrawer?
     @Published public private(set) var isPrivacyLocked = false
-    @Published public private(set) var emojiCategory = YapEmojiCategory.smileys
+    /// The section of the emoji grid that is looked at. Not published: scrolling changes it, and
+    /// the keyboard is not drawn again for that. `emojiJump` says when the grid has to go there.
+    public private(set) var emojiCategory = YapEmojiCategory.smileys
+    @Published public private(set) var emojiJump = 0
+    /// What the Recent section shows. Made when the emoji drawer opens.
+    @Published public private(set) var emojiShelf = YapEmojiShelf()
     @Published public private(set) var recents = YapEmojiRecents()
     /// The user's pins and what they use most. Empty under Privacy Lock.
     @Published public private(set) var favourites = YapEmojiFavourites()
@@ -114,6 +120,19 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     private let tickets = YapDrawerTickets()
     private var noteTask: Task<Void, Never>?
     private var lastDrawer = YapKeyboardDrawer.emoji
+
+    /// The user went to a section of their own accord, and is not taken to another. A jump of the
+    /// grid is one they asked for then, and may be seen.
+    public private(set) var hasChosenCategory = false
+    /// There are emoji of the user's own, or it is not known yet: the drawer opens on them, and
+    /// does not show something else for the moment it takes to read them.
+    private var expectsOwnEmoji = true
+    /// Something was picked or pinned since the Recent section was put in order.
+    private var isShelfOutdated = false
+    /// What was picked and pinned while the kept emoji are being read: what comes back does not
+    /// have it yet. `nil` when none are.
+    private var changedWhileReading: [(inout YapEmojiRecents, inout YapEmojiFavourites) -> Void]?
+    private var shelfReads = 0
 
     /// - Parameter store: `nil` for a keyboard that keeps nothing: it has the two catalogs.
     public init(store: YapSharedStore?, worker: Worker? = nil) {
@@ -146,6 +165,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         lastDrawer = drawer
         open = drawer
         endSearch()
+        if drawer == .emoji { enterEmoji() }
         load(drawer)
     }
 
@@ -167,7 +187,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         tickets.setLocked(isLocked)
         isPrivacyLocked = isLocked
         if isLocked {
-            letGo()
+            letGo(ofEverything: true)
             if open?.isPrivate == true { open = nil }
             if lastDrawer.isPrivate { lastDrawer = .emoji }
         } else if let open {
@@ -178,13 +198,29 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         if let searchQuery { search(for: searchQuery) }
     }
 
-    private func letGo() {
+    /// - Parameter ofEverything: Privacy Lock went on, or the user asked for it to be forgotten.
+    ///   Otherwise what can be read again goes, and without Full Access the emoji cannot.
+    private func letGo(ofEverything: Bool = false) {
         tickets.letGo()
-        if !recents.entries.isEmpty { recents = YapEmojiRecents(preferredSkinTone: recents.preferredSkinTone) }
-        if favourites != YapEmojiFavourites() { favourites = YapEmojiFavourites() }
+        changedWhileReading = nil
+        expectsOwnEmoji = !ofEverything && (expectsOwnEmoji || hasOwnEmoji)
+        if ofEverything || canStoreEmoji {
+            // The tone stays for the next time it is opened, but not where all is to be forgotten.
+            let none = YapEmojiRecents(preferredSkinTone: ofEverything ? .standard : recents.preferredSkinTone)
+            if recents != none { recents = none }
+            if favourites != YapEmojiFavourites() { favourites = YapEmojiFavourites() }
+        }
         if !clipboard.isEmpty { clipboard = [] }
         if !stickers.isEmpty { stickers = [] }
-        if emojiCategory == .recents { emojiCategory = .smileys }
+        if emojiCategory == .recents {
+            emojiCategory = .smileys
+            emojiJump += 1
+        }
+        if ofEverything, open == .emoji {
+            restock()
+        } else if !emojiShelf.emoji.isEmpty {
+            emojiShelf.emoji = []
+        }
         noteTask?.cancel()
         if note != nil { note = nil }
     }
@@ -206,10 +242,18 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// The emoji of the user's own.
     private func loadShelf() {
         guard let store, hasStorage else { return }
+        shelfReads += 1
+        changedWhileReading = []
+        let read = shelfReads
         run(onlyWhileOpen: true, {
             (YapEmojiRecentsStore(store: store).load(), YapEmojiFavouritesStore(store: store).load())
         }) { model, kept in
+            guard model.shelfReads == read else { return }
             (model.recents, model.favourites) = kept
+            for change in model.changedWhileReading ?? [] { change(&model.recents, &model.favourites) }
+            model.changedWhileReading = nil
+            model.expectsOwnEmoji = model.hasOwnEmoji
+            if model.open == .emoji { model.showOwnEmoji() }
             if let query = model.searchQuery { model.search(for: query) }
         }
     }
@@ -278,42 +322,120 @@ public final class YapKeyboardDrawerModel: ObservableObject {
 
     // MARK: Emoji And Kaomoji
 
+    /// Takes the grid to a section.
     public func select(_ category: YapEmojiCategory) {
-        guard category != .recents || !recents.entries.isEmpty else { return }
-        if emojiCategory != category { emojiCategory = category }
+        nowShowing(category)
+        emojiJump += 1
+    }
+
+    /// The grid is at a section: it was scrolled there, or its tab was tapped. Once nobody looks at
+    /// Recent any more, what was picked from it takes its place in it.
+    public func nowShowing(_ category: YapEmojiCategory) {
+        emojiCategory = category
+        hasChosenCategory = true
+        if category != .recents, isShelfOutdated { restock() }
+    }
+
+    private var hasOwnEmoji: Bool {
+        !recents.entries.isEmpty || !favourites.pinned.isEmpty || !favourites.uses.isEmpty
+    }
+
+    private var canStoreEmoji: Bool { store != nil && hasStorage }
+
+    /// The drawer opens on the user's own emoji where there are any.
+    private func enterEmoji() {
+        hasChosenCategory = false
+        if !hasOwnEmoji, expectsOwnEmoji, canStoreEmoji, !isPrivacyLocked {
+            // They are being read. What everyone gets is not shown for that moment.
+            emojiShelf.emoji = []
+            emojiShelf.isOwn = true
+            emojiCategory = .recents
+            emojiJump += 1
+        } else {
+            showOwnEmoji()
+        }
+    }
+
+    private func showOwnEmoji() {
+        restock()
+        let first = hasOwnEmoji ? YapEmojiCategory.recents : .smileys
+        guard !hasChosenCategory, emojiCategory != first else { return }
+        emojiCategory = first
+        emojiJump += 1
+    }
+
+    /// Puts the Recent section in order.
+    private func restock() {
+        isShelfOutdated = false
+        var shelf = YapEmojiShelf()
+        shelf.emoji = favourites.recentShelf(recents.recent)
+        shelf.isOwn = !shelf.emoji.isEmpty
+        if !shelf.isOwn { shelf.emoji = YapEmojiFavourites.starters.compactMap { YapEmojiCatalog.shared.emoji(for: $0) } }
+        if emojiShelf != shelf { emojiShelf = shelf }
+    }
+
+    /// What it shows is no longer in order. It is put right now, or when nobody looks at it.
+    private func outdateShelf() {
+        isShelfOutdated = true
+        if open == .emoji, emojiCategory != .recents { restock() }
     }
 
     public func select(_ group: YapTextGlyphGroup) {
         if glyphGroup != group { glyphGroup = group }
     }
 
-    /// The tabs of the emoji drawer: Recent is only there once there are some.
-    public var emojiCategories: [YapEmojiCategory] {
-        recents.entries.isEmpty ? YapEmojiCategory.catalogCases : YapEmojiCategory.allCases
-    }
+    /// The tabs of the emoji drawer, and the sections of its grid. Recent is always the first:
+    /// with nothing of the user's own in it, it has what everyone gets.
+    public var emojiCategories: [YapEmojiCategory] { YapEmojiCategory.allCases }
 
-    /// The emoji of the tab that is open, and of no other. The catalog is made the first time
-    /// this is asked for.
+    /// The emoji of the section that is looked at, and of no other. The catalog is made the first
+    /// time this is asked for.
     public var shownEmoji: [YapEmoji] {
-        YapEmojiCatalog.shared.emoji(in: emojiCategory, recents: recents)
+        emojiCategory == .recents ? emojiShelf.emoji : YapEmojiCatalog.shared.emoji(in: emojiCategory)
     }
 
-    /// What a tap on an emoji types: in the skin tone the user picks them in.
-    public func text(for emoji: YapEmoji) -> String { emoji.applying(recents.preferredSkinTone) }
+    /// The tones emoji are shown and typed in. Under Privacy Lock that is the standard one for all
+    /// of them: the user's own says something of them.
+    public var skinTones: YapEmojiSkinTones { isPrivacyLocked ? YapEmojiSkinTones() : recents.skinTones }
 
-    /// An emoji was typed. The list on screen stays as it is, so that nothing moves under the
-    /// finger; the new order is there the next time the drawer opens.
+    /// What a tap on an emoji types: in the skin tone the user picks it in.
+    public func text(for emoji: YapEmoji) -> String { skinTones.text(for: emoji) }
+
+    /// An emoji was typed. It is remembered at once, and saved where that can be done. The Recent
+    /// section stays as it is while it is looked at, so that nothing moves under the finger.
+    /// Under Privacy Lock nothing is remembered.
     ///
-    /// - Parameter tone: a skin tone that was picked for it, and is kept for the next ones.
+    /// - Parameter tone: a skin tone that was picked for it, which it keeps.
     public func picked(_ character: String, tone: YapEmojiSkinTone? = nil) {
-        if let tone, recents.preferredSkinTone != tone { recents.preferredSkinTone = tone }
-        guard let store, hasStorage, !isPrivacyLocked else { return }
-        work {
-            let kept = YapEmojiRecentsStore(store: store)
-            if let tone { _ = try? kept.setPreferredSkinTone(tone) }
-            _ = try? kept.record(character)
-            try? YapEmojiFavouritesStore(store: store).record(character)
+        guard !isPrivacyLocked else { return }
+        remember { recents, favourites in
+            recents.record(character)
+            if let tone { recents.setSkinTone(tone, for: character) }
+            favourites.used(character)
         }
+        guard let store, hasStorage else { return }
+        let (tickets, asked) = (tickets, tickets.now)
+        work { [weak self] in
+            _ = try? YapEmojiRecentsStore(store: store).record(character, tone: tone)
+            try? YapEmojiFavouritesStore(store: store).record(character)
+            // Neither kept it if Privacy Lock is on and this keyboard has not heard: it does now.
+            guard YapDrawerSharedFiles(store: store).isPrivacyLocked else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, tickets.isUnlocked(since: asked) else { return }
+                    self.setPrivacyLocked(true)
+                    if YapDrawerSharedFiles(store: store).unlockedGeneration() != nil { self.setPrivacyLocked(false) }
+                }
+            }
+        }
+    }
+
+    /// The user picked or pinned something. It counts from now on, and the grid stays where it is.
+    private func remember(_ change: @escaping (inout YapEmojiRecents, inout YapEmojiFavourites) -> Void) {
+        change(&recents, &favourites)
+        changedWhileReading?.append(change)
+        if open == .emoji { hasChosenCategory = true }
+        outdateShelf()
     }
 
     // MARK: Looking for an Emoji
@@ -321,7 +443,6 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// From the emoji drawer to the letters, which look for one now.
     public func beginSearch() {
         guard open == .emoji else { return }
-        if emojiCategory == .recents { emojiCategory = .smileys }
         open = nil
         search(for: "")
     }
@@ -330,7 +451,9 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     public func search(for query: String) {
         let found = query.allSatisfy(\.isWhitespace)
             ? favourites.shelf(atLeast: Self.shelfCount, recents: recents.recent)
-            : YapEmojiCatalog.shared.search(query, recents: recents.recent)
+            // Of two that are found as well as each other, a pinned one is first, then the one
+            // that was picked last, then the one that is used most.
+            : YapEmojiCatalog.shared.search(query, recents: favourites.pinned + recents.recent + favourites.mostUsed)
         if searchResults != found { searchResults = found }
         if searchQuery != query { searchQuery = query }
     }
@@ -354,20 +477,25 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// gets, and none can be pinned.
     public func ribbon(over row: CGRect, key: CGFloat, openedAt: TimeInterval) -> YapEmojiRibbon {
         // What was read a moment ago is not shown on the strength of that alone.
-        let isOwn = mayUsePrivateContent(), mine = isOwn ? favourites : YapEmojiFavourites()
+        // Without Full Access there is what was picked since this keyboard came up.
+        let canPin = mayUsePrivateContent(), isOwn = canPin || (!isPrivacyLocked && !canStoreEmoji)
+        let mine = isOwn ? favourites : YapEmojiFavourites()
         return YapEmojiRibbon(
             row: row, key: key,
             favourites: mine.favourites(YapEmojiRibbon.slotCount(width: row.width), recents: isOwn ? recents.recent : []),
-            pinned: mine.pinned, canPin: isOwn, openedAt: openedAt
+            pinned: mine.pinned, canPin: canPin, openedAt: openedAt
         )
     }
+
+    /// Whether emoji can be pinned: not under Privacy Lock, and not without Full Access.
+    public var canPinEmoji: Bool { canStoreEmoji && !isPrivacyLocked }
 
     /// A pin came down onto an emoji, or off it. Returns whether that is so: Privacy Lock may
     /// have gone on.
     @discardableResult
     public func setPinned(_ isPinned: Bool, _ emoji: YapEmoji) -> Bool {
         guard mayUsePrivateContent(), let store else { return false }
-        favourites.setPinned(isPinned, emoji.character)
+        remember { _, favourites in favourites.setPinned(isPinned, emoji.character) }
         work { try? YapEmojiFavouritesStore(store: store).setPinned(isPinned, emoji.character) }
         return true
     }
@@ -377,11 +505,16 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         if open == nil, searchQuery == nil { letGo() }
     }
 
-    /// "Reset Keyboard Dictionary": the pins and the counts go, here and from the file. A read
-    /// from before is dropped, and what is on screen is read again.
+    /// "Reset Keyboard Dictionary": the pins, the counts, the recent ones and every skin tone go,
+    /// here and from both files. A read from before is dropped, and what is on screen is read again.
     public func forgetFavourites() {
-        letGo()
-        if let store { work { try? YapEmojiFavouritesStore(store: store).clear() } }
+        letGo(ofEverything: true)
+        if let store {
+            work {
+                try? YapEmojiFavouritesStore(store: store).clear()
+                _ = try? YapEmojiRecentsStore(store: store).clear()
+            }
+        }
         if let open {
             load(open)
         } else if searchQuery != nil {

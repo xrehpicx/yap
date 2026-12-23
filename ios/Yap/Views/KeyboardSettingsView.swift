@@ -526,7 +526,7 @@ struct KeyboardSettingsView: View {
                     YapHaptics.success()
                 }
             } message: {
-                Text("Yap Keyboard forgets the words and sentences it has learned, the corrections you turned down, and which emoji you pinned and use most. Your settings, vocabulary and snippets stay.")
+                Text("Yap Keyboard forgets the words and sentences it has learned, the corrections you turned down, and which emoji you pinned, picked lately and use most, with their skin tones. Your settings, vocabulary and snippets stay.")
             }
 
             Button("Reset Keyboard Settings", role: .destructive) {
