@@ -65,7 +65,7 @@ struct AmbientTimelineView: View {
     private var unlockingId: String? { unlockRequest?.sessionID }
     @State private var unlockErrorId: String?
     @State private var unlockErrorMessage: String?
-    /// The synced photo open large, as a sheet over the page.
+    /// The synced photo open in the media viewer.
     @State private var lightboxPhoto: AmbientSyncedPhoto?
     /// Adaptive 3-stop palette extracted from the selected day's `512×512` cover art.
     @State private var activeDayCoverDayKey: String? = nil
@@ -476,9 +476,9 @@ struct AmbientTimelineView: View {
         } message: { _ in
             Text("Deletes its audio, transcript, photos, open loops and room cues from this Mac. This can’t be undone.")
         }
-        .sheet(item: $lightboxPhoto) { photo in
-            AmbientPhotoLightboxView(photo: photo, previewImage: previewImage(for: photo)) { lightboxPhoto = nil }
-        }
+        .mediaViewer(
+            $lightboxPhoto, store: store, previews: store.ambientPreview?.photoImages ?? [:], unlocked: unlockedSession,
+            selected: { selectedVisual })
         .onChange(of: store.ambientSyncedMedia) { _, photos in
             // A photo that was forgotten, or belongs to a moment locked again, closes if open.
             if let open = lightboxPhoto, store.ambientPreview == nil, !photos.contains(where: { $0.id == open.id }) {
@@ -1140,6 +1140,14 @@ struct AmbientTimelineView: View {
     private var pickedVisual: DeckVisual? {
         guard let ledgerPick else { return nil }
         return page.visuals.first { $0.id == ledgerPick && owner(of: $0) == nil }
+    }
+
+    /// What Space opens: the picture picked in the inspector, or the one at the top of the open moment.
+    private var selectedVisual: DeckVisual? {
+        guard activity.isActive, focus == nil else { return nil }
+        guard let m = expandedMoment else { return pickedVisual }
+        let shown = isLocked(m) ? [] : visuals(in: m)
+        return shown.first { $0.id == ledgerPick } ?? shown.first
     }
 
     private var pickedMeeting: MeetingSessionRecord? {

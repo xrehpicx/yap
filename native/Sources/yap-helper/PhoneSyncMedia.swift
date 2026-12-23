@@ -584,6 +584,8 @@ struct PhoneSyncMediaEnvironment: Sendable {
     /// decides. Any thread. Nil means the values above are the live ones.
     var live: (@Sendable () -> Live)?
     var quota = PhoneSyncMediaQuota()
+    /// How a newer version of a photo that was redacted or locked on this Mac is protected.
+    var protection = MediaMomentEnvironment()
     /// Writes one file, replacing what was there. Tests make it fail.
     var write: @Sendable (Data, URL) -> Bool = { PhoneSyncMediaFiles.write($0, to: $1) }
 
@@ -679,7 +681,18 @@ enum PhoneSyncMediaFiles {
         return PhoneSyncFiles.writePrivate(data, to: url)
     }
 
+    /// The record in a sidecar. That of a locked photo tells no word of it, even when the lock was
+    /// cut short before they were taken out.
     static func record(at url: URL) -> PhoneSyncMediaRecord? {
+        guard var found = recordAsWritten(at: url) else { return nil }
+        if MediaMomentFiles.isLocked(sidecar: url) {
+            found.caption = nil
+            found.ocrText = nil
+        }
+        return found
+    }
+
+    static func recordAsWritten(at url: URL) -> PhoneSyncMediaRecord? {
         PhoneSyncFileStamp.read(url, limit: PhoneSyncMedia.sidecarBytes)
             .flatMap { try? JSONDecoder().decode(PhoneSyncMediaRecord.self, from: $0) }
     }
@@ -714,18 +727,22 @@ enum PhoneSyncMediaFiles {
         return self.record(inSidecar: "\(record.id).json", of: directory) != nil
     }
 
-    /// Removes one kept photo: its sidecar first, so a photo is never left described by nothing
-    /// but its absence, then the photo, then the day cover made from it, then its day's folder
-    /// if that is now empty. `record` must have come from `record(inSidecar:of:)`. True when
-    /// it took a cover out of its day, whether or not that was the day's cover: the day must be
-    /// read again either way (see `PhoneSyncMediaDayCover.withdraw`).
+    /// Removes one kept photo: the untouched original of a redacted one first, so that it never
+    /// outlives the photo, then its sidecar, so a photo is never left described by nothing but its
+    /// absence, then the photo, then all else kept beside it (`MediaMomentFiles`), then the day
+    /// cover made from it, then its day's folder if that is now empty. `record` must have come
+    /// from `record(inSidecar:of:)`. True when it took a cover out of its day, whether or not that
+    /// was the day's cover: the day must be read again either way
+    /// (see `PhoneSyncMediaDayCover.withdraw`).
     @discardableResult
     static func remove(
         _ record: PhoneSyncMediaRecord, from directory: URL, environment: PhoneSyncMediaEnvironment
     ) -> Bool {
         withSidecarLock {
+            MediaMomentFiles.removeHidden(of: record.id, in: directory, keepingSeal: true)
             unlink(directory.appendingPathComponent("\(record.id).json").path)
             unlink(directory.appendingPathComponent(record.fileName).path)
+            MediaMomentFiles.removeHidden(of: record.id, in: directory)
             let wasCover = record.dayCoverFileName.map {
                 PhoneSyncMediaDayCover.withdraw(fileName: $0, dayKey: record.dateKey, environment: environment)
             } ?? false
@@ -922,6 +939,7 @@ enum PhoneSyncMediaFiles {
                 if remove(record, from: directory, environment: environment) { changedDays.insert(record.dateKey) }
                 pruned.removedCount += 1
             }
+            MediaMomentFiles.removeOrphans(in: environment.root)
             pruned.withdrewDayCover = !changedDays.isEmpty
             return (pruned, changedDays)
         }
@@ -980,6 +998,7 @@ enum PhoneSyncMediaFiles {
                     changedDays.insert(record.dateKey)
                 }
             }
+            MediaMomentFiles.removeOrphans(in: environment.root)
             pruned.withdrewDayCover = !changedDays.isEmpty
             return (pruned, changedDays)
         }
@@ -1047,6 +1066,7 @@ enum PhoneSyncMediaFiles {
                 if remove(record, from: directory, environment: environment) { coverDays.insert(record.dateKey) }
                 removed.append(record)
             }
+            MediaMomentFiles.removeOrphans(in: environment.root)
             return (removed, coverDays)
         }
     }
@@ -1571,6 +1591,7 @@ enum PhoneSyncMediaPruner {
                         unlink(url.path)
                         unlink(directory.appendingPathComponent("\(stem).jpg").path)
                         unlink(directory.appendingPathComponent("\(stem).png").path)
+                        MediaMomentFiles.removeHidden(of: stem, in: directory)
                         continue
                     }
                     var bytes = Int(image.size + sidecar.size)
@@ -1821,8 +1842,27 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
             Log.info("phone sync: could not save visual media kind=\(upload.kind.rawValue) bytes=\(photo.count)")
             return failed
         }
+        // A newer version of a photo that was redacted or locked here arrives whole. It is
+        // redacted or locked as that one was before any of it is written, and when that cannot be
+        // done it is not kept: the version before stays, and the iPhone sends this one again.
+        var arrival: MediaMomentStore.Arrival?
+        if let moment = upload.momentId {
+            do {
+                if let inherited = try MediaMomentStore.inherited(moment: moment, except: upload.id, root: environment.root) {
+                    arrival = try MediaMomentStore.protect(
+                        photo, id: upload.id, fileExtension: (fileName as NSString).pathExtension, moment: moment,
+                        caption: upload.caption, ocrText: upload.ocrText, as: inherited, environment: environment.protection)
+                }
+            } catch {
+                Log.info("phone sync: a newer version could not be protected (code=\(AmbientVault.failureCode(error)))")
+                return couldNotSave()
+            }
+        }
+        let shown = arrival?.picture ?? photo
+        // A cover would show what the protected photo does not.
+        let wantsDayCover = upload.wantsDayCover && arrival == nil
         guard PhoneSyncMediaFiles.ensureDirectory(environment.root), PhoneSyncMediaFiles.ensureDirectory(directory),
-              environment.write(photo, imageURL)
+              environment.write(shown, imageURL)
         else { return couldNotSave() }
 
         var cover: PhoneSyncMediaDayCover.Change?
@@ -1838,6 +1878,7 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         /// Takes back everything this upload wrote: the cover and its manifest entry, the photo.
         func undo() {
             unstageCover()
+            MediaMomentFiles.removeHidden(of: upload.id, in: directory)
             unlink(imageURL.path)
             rmdir(directory.path)
         }
@@ -1850,7 +1891,7 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         // staged again for where it belongs now.
         var settled = false
         for _ in 0..<max(1, PhoneSyncMedia.maxTargetAttempts) {
-            if upload.wantsDayCover {
+            if wantsDayCover {
                 cover = PhoneSyncMediaDayCover.apply(
                     image: upload.image, id: upload.id, dayKey: dateKey, caption: upload.caption,
                     capturedAt: upload.capturedAt,
@@ -1871,7 +1912,7 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
             }
             target = current
             // Nothing staged says where the photo belongs: it simply goes where it belongs now.
-            guard upload.wantsDayCover else {
+            guard wantsDayCover else {
                 settled = true
                 break
             }
@@ -1887,14 +1928,28 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         var record = PhoneSyncMediaRecord(
             id: upload.id, momentId: upload.momentId, capturedAt: PhoneSyncDictations.timestamp(upload.capturedAt),
             receivedAt: PhoneSyncDictations.timestamp(now), kind: upload.kind.rawValue, dateKey: dateKey,
-            caption: upload.caption, ocrText: upload.ocrText, attachedTo: target.attachment.rawValue,
+            caption: arrival == nil ? upload.caption : arrival?.caption,
+            ocrText: arrival == nil ? upload.ocrText : arrival?.ocrText, attachedTo: target.attachment.rawValue,
             sessionId: target.sessionId, useAsDayCover: upload.wantsDayCover, mimeType: upload.format.contentType,
-            fileName: fileName, bytes: photo.count, deviceId: device.deviceId, dayCoverFileName: cover?.applied.fileName,
+            fileName: fileName, bytes: shown.count, deviceId: device.deviceId, dayCoverFileName: cover?.applied.fileName,
             // Said only of a photo that belongs to both: every other sidecar is as it always was.
             alsoAttachedToAmbient: target.alsoAmbient ? true : nil, ambientSessionId: target.ambientSessionId)
         // The sidecar, the versions it replaces and the quota are one change to the folder:
         // a first slice's photos being given their session, or a Forget, waits for all of it.
+        var protectionChanged = false
         let replaced: [PhoneSyncMediaRecord]? = PhoneSyncMediaFiles.withSidecarLock {
+            // Redacted, locked or unlocked while this version was being made ready: made ready again.
+            if let moment = upload.momentId,
+               !MediaMomentStore.isStill(arrival?.inherited, moment: moment, except: upload.id, root: environment.root)
+            {
+                protectionChanged = true
+                return nil
+            }
+            if let arrival {
+                guard arrival.install(
+                    beside: MediaMomentFiles(id: upload.id, media: imageURL), write: environment.write)
+                else { return nil }
+            }
             guard let data = PhoneSyncMediaFiles.encoded(record),
                   environment.write(data, directory.appendingPathComponent("\(upload.id).json"))
             else { return nil }
@@ -1907,6 +1962,7 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         guard let replaced else {
             // No sidecar, so no photo: and no cover, colours or manifest entry left pointing at one.
             undo()
+            if protectionChanged { return .error(503, "Busy with other photos", headers: ["Retry-After": "2"]) }
             return couldNotSave()
         }
         // Sizes and counts only: never a caption, never a word that was on the whiteboard.

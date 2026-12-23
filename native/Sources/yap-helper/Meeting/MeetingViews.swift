@@ -1910,11 +1910,7 @@ struct HomeNotetakerView: View {
         }
         .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: store.attachments) }
         .background { QuickCaptureShortcutButton(store: store) }
-        .sheet(item: $deckLightboxPhoto) { photo in
-            AmbientPhotoLightboxView(photo: photo, previewImage: store.meetingPhotoPreviewImages[photo.id]) {
-                deckLightboxPhoto = nil
-            }
-        }
+        .mediaViewer($deckLightboxPhoto, store: store, previews: store.meetingPhotoPreviewImages)
         .animation(.easeOut(duration: 0.15), value: liveDropTargeted)
     }
 
@@ -3110,11 +3106,7 @@ struct HomeNotetakerView: View {
         }
         }
         .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: store.attachments) }
-        .sheet(item: $deckLightboxPhoto) { photo in
-            AmbientPhotoLightboxView(photo: photo, previewImage: store.meetingPhotoPreviewImages[photo.id]) {
-                deckLightboxPhoto = nil
-            }
-        }
+        .mediaViewer($deckLightboxPhoto, store: store, previews: store.meetingPhotoPreviewImages)
         .background(alignment: .top) {
             // When `sideBySideNotesActive` is true, `HomeView` hoists `AppleMusicCoverBackdrop`
             // onto the full-width outer container spanning both Meeting Detail and the Notes rail.

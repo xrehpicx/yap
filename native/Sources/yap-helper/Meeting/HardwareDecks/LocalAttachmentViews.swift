@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Quartz
 import QuickLookThumbnailing
 import SwiftUI
@@ -18,6 +19,39 @@ enum AmbientAttachmentThumbnailCache {
         cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
+
+    private struct Withdrawals {
+        /// Goes up each time an attachment is evicted: a picture begun before that is never kept.
+        var rounds: [String: Int] = [:]
+        /// Attachments being locked or redacted right now. Nothing is drawn of them meanwhile.
+        var withheld: Set<String> = []
+    }
+
+    private static let withdrawals = OSAllocatedUnfairLock(initialState: Withdrawals())
+
+    /// Told, with the identifiers of the attachments, when what was drawn of them must leave the
+    /// screen now. Posted on the main thread.
+    static let withdrawn = Notification.Name("yapAmbientAttachmentsWithdrawn")
+
+    /// Makes the picture of a file, at most this many pixels on its longest edge.
+    typealias Drawing = @Sendable (_ attachment: AmbientLocalAttachment, _ url: URL, _ maxPixels: Int) async -> NSImage?
+
+    /// To be asked before an attachment is read: what `keep` wants to know afterwards, or nil
+    /// while it is withheld and must not be read.
+    static func begin(_ attachment: AmbientLocalAttachment) -> Int? {
+        withdrawals.withLock { $0.withheld.contains(attachment.id) ? nil : $0.rounds[attachment.id, default: 0] }
+    }
+
+    /// Runs `store` only if the attachment was neither evicted nor withheld since `begin`. False
+    /// when it was: what was read of it is then not to be kept or shown. An eviction cannot come
+    /// between the check and `store`.
+    static func keep(_ attachment: AmbientLocalAttachment, begun: Int, _ store: () -> Void) -> Bool {
+        withdrawals.withLockUnchecked {
+            guard !$0.withheld.contains(attachment.id), $0.rounds[attachment.id, default: 0] == begun else { return false }
+            store()
+            return true
+        }
+    }
 
     static func key(_ attachment: AmbientLocalAttachment, maxPixels: Int) -> NSString {
         "\(attachment.id)|\(attachment.bytes)|\(maxPixels)" as NSString
@@ -40,33 +74,54 @@ enum AmbientAttachmentThumbnailCache {
     }
 
     /// The thumbnail, made on a background queue and kept. Nil for a withheld attachment, a
-    /// file that is gone, or a kind Quick Look cannot draw.
+    /// file that is gone, a kind Quick Look cannot draw, or one evicted while it was being made.
     static func image(
         for attachment: AmbientLocalAttachment, privacy: AmbientLocalAttachmentPrivacy,
-        maxPixels: Int = thumbnailPixels
+        maxPixels: Int = thumbnailPixels, draw: Drawing = quickLook
     ) async -> NSImage? {
         if let hit = cached(attachment, privacy: privacy, maxPixels: maxPixels) { return hit }
-        guard let url = source(for: attachment, privacy: privacy) else { return nil }
+        guard let begun = begin(attachment), let url = source(for: attachment, privacy: privacy),
+              let image = await draw(attachment, url, maxPixels), !Task.isCancelled
+        else { return nil }
+        let isKept = keep(attachment, begun: begun) {
+            cache.setObject(
+                image, forKey: key(attachment, maxPixels: maxPixels),
+                cost: Int(image.size.width * image.size.height) * 4)
+        }
+        return isKept ? image : nil
+    }
+
+    static let quickLook: Drawing = { attachment, url, maxPixels in
         let request = QLThumbnailGenerator.Request(
             fileAt: url, size: CGSize(width: maxPixels, height: maxPixels), scale: 1,
             representationTypes: attachment.media == .audio || attachment.media == .other ? .icon : .thumbnail)
-        guard let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request),
-              !Task.isCancelled
-        else { return nil }
-        let image = representation.nsImage
-        cache.setObject(
-            image, forKey: key(attachment, maxPixels: maxPixels),
-            cost: Int(image.size.width * image.size.height) * 4)
-        return image
+        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
     }
 
-    /// Drops what was drawn for these attachments: removed, or locked again.
+    /// Drops what was drawn for these attachments, and takes it off the screen: removed, or
+    /// locked again.
     static func evict(_ attachments: [AmbientLocalAttachment]) {
+        guard !attachments.isEmpty else { return }
+        withdrawals.withLock { state in
+            for attachment in attachments { state.rounds[attachment.id, default: 0] += 1 }
+        }
         for attachment in attachments {
             for size in [thumbnailPixels, previewPixels] {
                 cache.removeObject(forKey: key(attachment, maxPixels: size))
             }
         }
+        NotificationCenter.default.post(name: withdrawn, object: Set(attachments.map(\.id)))
+    }
+
+    /// Evicts one that is about to be locked or redacted, and keeps it away until `release`.
+    static func withhold(_ attachment: AmbientLocalAttachment) {
+        withdrawals.withLock { _ = $0.withheld.insert(attachment.id) }
+        evict([attachment])
+    }
+
+    static func release(_ attachment: AmbientLocalAttachment) {
+        withdrawals.withLock { _ = $0.withheld.remove(attachment.id) }
+        evict([attachment])
     }
 }
 
@@ -82,16 +137,22 @@ struct AmbientAttachmentThumbnail: View {
     var previewImage: NSImage? = nil
     /// How sharp to draw it: one of the cache's own sizes, so that locking it evicts it.
     var maxPixels = AmbientAttachmentThumbnailCache.thumbnailPixels
+    var draw = AmbientAttachmentThumbnailCache.quickLook
 
     @Environment(\.colorScheme) private var scheme
-    @State private var image: NSImage?
+    /// What was drawn, and which attachment it is a picture of.
+    @State private var loaded: (id: String, image: NSImage)?
+    /// Goes up when what was drawn has to leave the screen, and be drawn again.
+    @State private var round = 0
 
     private var allowed: Bool { privacy.allows(attachment) }
 
     private var shown: NSImage? {
         guard allowed else { return nil }
-        return previewImage ?? image
-            ?? AmbientAttachmentThumbnailCache.cached(attachment, privacy: privacy, maxPixels: maxPixels)
+        if let previewImage { return previewImage }
+        // Another file's picture never stands in for this one, not even for one frame.
+        if let loaded, loaded.id == attachment.id { return loaded.image }
+        return AmbientAttachmentThumbnailCache.cached(attachment, privacy: privacy, maxPixels: maxPixels)
     }
 
     var body: some View {
@@ -124,15 +185,19 @@ struct AmbientAttachmentThumbnail: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
         )
-        .task(id: "\(attachment.id)|\(allowed)") {
-            guard previewImage == nil, allowed else {
-                image = nil
-                return
-            }
-            // Another file's picture never stands in for this one while it loads.
-            image = nil
-            let loaded = await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: privacy, maxPixels: maxPixels)
-            if !Task.isCancelled { image = loaded }
+        .task(id: "\(attachment.id)|\(allowed)|\(round)") {
+            loaded = nil
+            guard previewImage == nil, allowed else { return }
+            let id = attachment.id, begun = round
+            let image = await AmbientAttachmentThumbnailCache.image(
+                for: attachment, privacy: privacy, maxPixels: maxPixels, draw: draw)
+            // Withdrawn on its way here: this task may not have been cancelled for it yet.
+            if !Task.isCancelled, round == begun { loaded = image.map { (id, $0) } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AmbientAttachmentThumbnailCache.withdrawn)) { note in
+            guard (note.object as? Set<String>)?.contains(attachment.id) == true else { return }
+            loaded = nil
+            round += 1
         }
         .accessibilityHidden(true)
     }
@@ -185,6 +250,8 @@ enum AmbientAttachmentActions {
 
     static func quickLook(_ attachment: AmbientLocalAttachment, privacy: AmbientLocalAttachmentPrivacy) {
         guard let url = file(attachment, privacy: privacy) else { return }
+        // Pictures and clips open in Yap's own viewer. Every other file is Quick Look's.
+        if MainActor.assumeIsolated({ MediaViewerController.shared.toggle(attachment) }) { return }
         AttachmentQuickLook.shared.toggle(url)
     }
 

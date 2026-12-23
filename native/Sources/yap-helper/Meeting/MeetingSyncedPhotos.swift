@@ -12,9 +12,11 @@ enum MeetingSyncedPhotos {
     /// (`meetingId`) and the Ambient moment it belongs to (`sessionId`). `photos(for:in:)` picks
     /// one meeting's out of it.
     ///
-    /// Read-only and as careful as the Ambient loader: only what the endpoint wrote, the newest
-    /// version of an edited photo, never through a link. A `dayCover` is a picture chosen for a
-    /// day, not a meeting's.
+    /// As careful as the Ambient loader: only what the endpoint wrote, the newest version of an
+    /// edited photo, never through a link. A `dayCover` is a picture chosen for a day, not a
+    /// meeting's. A photo that was redacted or locked is already so in the folder, and so is a newer
+    /// version of it. All that is changed here is what a crash left behind: a lock that was not
+    /// finished, and what was kept beside a photo that is gone (`MediaMomentStore.sweepSyncedMedia`).
     ///
     /// The Ambient Vault still decides what is Ambient's. While it is locked an `ambientPhoto`
     /// is not returned even when it was kept with a meeting, and neither is anything kept with
@@ -28,6 +30,9 @@ enum MeetingSyncedPhotos {
         isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) },
         calendar: Calendar = .current
     ) -> [AmbientSyncedPhoto] {
+        if MediaMomentStore.sweepSyncedMedia(root: root) {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .yapMediaMomentsChanged, object: nil) }
+        }
         var sealed: [String: Bool] = [:]
         var photos: [AmbientSyncedPhoto] = []
         for (record, directory) in AmbientTimelineStore.newestSyncedRecords(root: root, calendar: calendar) {
@@ -71,6 +76,7 @@ enum MeetingSyncedPhotos {
         environment.root = mediaRoot
         environment.meetingsRoot = meetingsRoot
         environment.homeCovers = homeCovers
+        // A redacted photo's original, and a locked one's sealed copy, go with the photo.
         return PhoneSyncMediaFiles.pruneMeeting(id: id, environment: environment)
     }
 
@@ -82,7 +88,7 @@ enum MeetingSyncedPhotos {
 
 /// The pictures an iPhone took for a meeting, as one calm row under the meeting's title: a small
 /// heading, then each picture with what kind it is and when it was taken. Clicking one opens it
-/// large, in the same lightbox Ambient uses. Draws nothing when there are none.
+/// large, in the same viewer Ambient uses. Draws nothing when there are none.
 struct MeetingSyncedPhotosBar: View {
     let photos: [AmbientSyncedPhoto]
     /// Pictures supplied by a preview, so an off-screen render never reads a file.
@@ -114,9 +120,7 @@ struct MeetingSyncedPhotosBar: View {
                     .padding(.vertical, 1)
                 }
             }
-            .sheet(item: $lightboxPhoto) { photo in
-                AmbientPhotoLightboxView(photo: photo, previewImage: previewImages[photo.id]) { lightboxPhoto = nil }
-            }
+            .mediaViewer($lightboxPhoto, among: photos, previews: previewImages)
             .onChange(of: photos.map(\.id)) { _, ids in
                 // Taken back by the iPhone, or gone with a Forget, while it was open.
                 if let open = lightboxPhoto, !ids.contains(open.id) { lightboxPhoto = nil }

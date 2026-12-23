@@ -79,6 +79,9 @@ struct AmbientSyncedPhoto: Identifiable, Equatable, Sendable {
     let bytes: Int
     /// The meeting it is kept with, when it is a meeting's picture.
     var meetingId: String? = nil
+    /// Which picture its file holds, and whether it is locked. Another one of the same size is
+    /// another revision.
+    var revision: String = ""
 
     var kindLabel: String {
         switch kind {
@@ -1077,13 +1080,15 @@ extension AmbientTimelineStore {
               let taken = QuickRecapCollector.parseISO8601(record.capturedAt)
         else { return nil }
         let imageURL = directory.appendingPathComponent(record.fileName, isDirectory: false)
-        guard PhoneSyncFileStamp.of(imageURL) != nil else { return nil }
+        guard let stamp = PhoneSyncFileStamp.of(imageURL) else { return nil }
+        let locked = MediaMomentFiles(id: record.id, media: imageURL).isLocked
         return AmbientSyncedPhoto(
             id: record.id, momentId: record.momentId, capturedAt: taken,
             receivedAt: QuickRecapCollector.parseISO8601(record.receivedAt) ?? taken, kind: kind,
-            dateKey: record.dateKey, caption: record.caption, ocrText: record.ocrText,
+            dateKey: record.dateKey, caption: locked ? nil : record.caption, ocrText: locked ? nil : record.ocrText,
             attachedTo: record.attachedTo, sessionId: record.ambientSession, imageURL: imageURL, bytes: record.bytes,
-            meetingId: record.meetingSession)
+            meetingId: record.meetingSession,
+            revision: "\(stamp.inode)-\(stamp.size)-\(stamp.modified)\(locked ? "-locked" : "")")
     }
 
     /// The moment a photo is shown in, or nil when it stands on the rail by itself.
