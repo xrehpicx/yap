@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Nothing of Yap's leaves this phone by way of Android: not to a Google account, and not to another
+  phone when you set one up. android:allowBackup="false" stops the first, but since Android 12 not
+  always the second, so both are spelled out.
+
+  It all lives in files/yap_store: notes.json, history.json, turns.json and bookmarks.json (what was
+  said around you), clipboard.json, keyboard_learned.json, key_reachability.json, emoji.json,
+  voices.json (voice prints), settings.json (vocabulary and snippets) and sync.json, whose token is
+  also the key sync with your Mac is encrypted with. Everything is left out, not a list of files, so
+  a store added later is left out too.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

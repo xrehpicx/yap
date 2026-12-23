@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Yap</string>
+    <string name="ime_name">Yap Keyboard</string>
+    <string name="ime_subtype_en_us">English (US) · Voice</string>
+    <string name="tile_dictate_label">Yap Dictate</string>
+    <string name="widget_pill_label">Yap Quick Dictate</string>
+    <string name="widget_pill_description">One-tap voice dictation pill with live status and Mac auto-paste.</string>
+    <string name="widget_dashboard_label">Yap Voice &amp; Catch-Up</string>
+    <string name="widget_dashboard_description">Quick Dictate, recent transcript copy, and live Quick Catch-Up summary.</string>
+</resources>

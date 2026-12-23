@@ -1,0 +1,6 @@
+campplus_en_voxceleb_16k.onnx: CAM++ speaker verification model from 3D-Speaker
+(https://github.com/modelscope/3D-Speaker), Apache License 2.0, as exported to ONNX by
+the sherpa-onnx project (https://github.com/k2-fsa/sherpa-onnx, Apache License 2.0).
+
+app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar: sherpa-onnx (Apache License 2.0),
+statically linking ONNX Runtime (MIT License).

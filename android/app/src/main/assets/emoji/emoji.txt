@@ -1,0 +1,1914 @@
+#smileys
+😀||Grinning face|smile,happy,hi|grin
+😃||Grinning face with big eyes||mouth,open,smile
+😄||Grinning face with smiling eyes||eye,mouth,open,smile
+😁||Beaming face with smiling eyes||eye,grin,smile
+😆||Grinning squinting face|haha,xd|laugh,mouth,satisfied,smile
+😅||Grinning face with sweat|phew,nervous laugh|cold,open,smile
+🤣||Rolling on the floor laughing|rofl,lmao,lol,haha|face,laugh,rotfl
+😂||Face with tears of joy|laugh,lol,lmao,haha,laughing,crying laughing|tear
+🙂||Slightly smiling face|smiley|smile
+🙃||Upside-down face|upside down,sarcasm|
+🫠||Melting face|melting|disappear,dissolve,liquid,melt
+😉||Winking face|wink|
+😊||Smiling face with smiling eyes|blushing,happy|blush,eye,smile
+😇||Smiling face with halo|innocent,angel|fantasy
+🥰||Smiling face with hearts|love,adore|crush,in love
+😍||Smiling face with heart-eyes|love,heart eyes,crush|eye,smile
+🤩||Star-struck||eyes,face,grinning
+😘||Face blowing a kiss|kiss,love|
+😗||Kissing face||kiss
+☺️||Smiling face||outlined,relaxed,smile
+😚||Kissing face with closed eyes||eye,kiss
+😙||Kissing face with smiling eyes||eye,kiss,smile
+🥲||Smiling face with tear||grateful,proud,relieved,touched
+😋||Face savoring food|yum|delicious,savouring,smile
+😛||Face with tongue||
+😜||Winking face with tongue||eye,joke,wink
+🤪||Zany face||eye,goofy,large,small
+😝||Squinting face with tongue||eye,horrible,taste
+🤑||Money-mouth face|rich,money|
+🤗||Smiling face with open hands|hug|hugging
+🤭||Face with hand over mouth||whoops
+🫢||Face with open eyes and hand over mouth||amazement,awe,disbelief,embarrass,scared,surprise
+🫣||Face with peeking eye|peek|captivated,peep,stare
+🤫||Shushing face|shh,quiet|shush
+🤔||Thinking face|hmm,think|
+🫡||Saluting face|salute,yes sir|ok,sunny,troops,yes
+🤐||Zipper-mouth face|secret|zip
+🤨||Face with raised eyebrow|sus,skeptical|distrust,skeptic
+😐||Neutral face|meh|deadpan
+😑||Expressionless face|meh|inexpressive,unexpressive
+😶||Face without mouth||quiet,silent
+🫥||Dotted line face||depressed,disappear,hide,introvert,invisible
+😶‍🌫️||Face in clouds||absentminded,face in the fog,head in clouds
+😏||Smirking face|smug|smirk
+😒||Unamused face||unhappy
+🙄||Face with rolling eyes|eye roll,whatever|eyeroll
+😬||Grimacing face|yikes,awkward|grimace
+😮‍💨||Face exhaling||exhale,gasp,groan,relief,whisper,whistle
+🤥||Lying face||lie,pinocchio
+🫨||Shaking face||earthquake,shock,vibrate
+😌||Relieved face||
+😔||Pensive face|sad|dejected
+😪||Sleepy face||good night,sleep
+🤤||Drooling face|drool,hungry|
+😴||Sleeping face|zzz,tired,sleep|good night
+😷||Face with medical mask|sick,mask|cold,doctor
+🤒||Face with thermometer|sick,fever|ill
+🤕||Face with head-bandage||hurt,injury
+🤢||Nauseated face|gross,sick|vomit
+🤮||Face vomiting|puke,vomit,gross|sick
+🤧||Sneezing face||gesundheit,sneeze
+🥵||Hot face|hot|feverish,heat stroke,red-faced,sweating
+🥶||Cold face|cold,freezing|blue-faced,frostbite,icicles
+🥴||Woozy face||dizzy,intoxicated,tipsy,uneven eyes,wavy mouth
+😵||Face with crossed-out eyes||dead,knocked out
+😵‍💫||Face with spiral eyes||dizzy,hypnotized,trouble,whoa
+🤯||Exploding head|mind blown,wow|shocked
+🤠||Cowboy hat face||cowgirl
+🥳||Partying face|party,birthday,celebrate|celebration,hat,horn
+🥸||Disguised face||disguise,glasses,incognito,nose
+😎||Smiling face with sunglasses|cool,sunglasses|bright,sun
+🤓||Nerd face|nerd,geek|
+🧐||Face with monocle||stuffy
+😕||Confused face||meh
+🫤||Face with diagonal mouth||disappointed,meh,skeptical,unsure
+😟||Worried face||
+🙁||Slightly frowning face||frown
+☹️||Frowning face||frown
+😮||Face with open mouth||sympathy
+😯||Hushed face||stunned,surprised
+😲||Astonished face||shocked,totally
+😳||Flushed face|embarrassed,flushed|dazed
+🥺||Pleading face|please,puppy eyes,begging|mercy
+🥹||Face holding back tears||angry,cry,proud,resist,sad
+😦||Frowning face with open mouth||frown
+😧||Anguished face||
+😨||Fearful face||fear,scared
+😰||Anxious face with sweat||blue,cold,rushed
+😥||Sad but relieved face||disappointed,whew
+😢||Crying face|crying,sad,tear|cry
+😭||Loudly crying face|crying,sob,bawling|cry,sad,tear
+😱||Face screaming in fear|omg,scream|munch,scared
+😖||Confounded face||
+😣||Persevering face||persevere
+😞||Disappointed face|sad|
+😓||Downcast face with sweat||cold
+😩||Weary face||tired
+😫||Tired face||
+🥱||Yawning face|tired,bored|yawn
+😤||Face with steam from nose||triumph,won
+😡||Enraged face|mad,angry|pouting,rage,red
+😠||Angry face|mad|anger
+🤬||Face with symbols on mouth|swearing,cursing|
+😈||Smiling face with horns||fairy tale,fantasy,smile
+👿||Angry face with horns||demon,devil,fantasy,imp
+💀||Skull|dead,lol|death,face,fairy tale,monster
+☠️||Skull and crossbones|danger,poison|death,face,monster
+💩||Pile of poo|poop,crap|dung,face,monster
+🤡||Clown face|clown|
+👹||Ogre||creature,face,fairy tale,fantasy,monster
+👺||Goblin||creature,face,fairy tale,fantasy,monster
+👻||Ghost|boo,halloween|creature,face,fairy tale,fantasy,monster
+👽||Alien|ufo|creature,extraterrestrial,face,fantasy
+👾||Alien monster||creature,extraterrestrial,face,ufo
+🤖||Robot|ai|face,monster
+😺||Grinning cat||face,mouth,open,smile
+😸||Grinning cat with smiling eyes||eye,face,grin,smile
+😹||Cat with tears of joy||face,tear
+😻||Smiling cat with heart-eyes||eye,face,love,smile
+😼||Cat with wry smile||face,ironic
+😽||Kissing cat||eye,face,kiss
+🙀||Weary cat||face,oh,surprised
+😿||Crying cat||cry,face,sad,tear
+😾||Pouting cat||face
+🙈||See-no-evil monkey|see no evil,shy|face,forbidden
+🙉||Hear-no-evil monkey||face,forbidden
+🙊||Speak-no-evil monkey||face,forbidden
+💌||Love letter||heart,mail
+💘||Heart with arrow||cupid
+💝||Heart with ribbon||valentine
+💖||Sparkling heart||excited,sparkle
+💗||Growing heart||excited,nervous,pulse
+💓||Beating heart||heartbeat,pulsating
+💞||Revolving hearts||
+💕||Two hearts|hearts|love
+💟||Heart decoration||
+❣️||Heart exclamation||mark,punctuation
+💔||Broken heart|heartbreak,breakup|break
+❤️‍🔥||Heart on fire||burn,love,lust,sacred heart
+❤️‍🩹||Mending heart||healthier,improving,recovering,recuperating,well
+❤️||Red heart|heart,love|
+🩷||Pink heart||cute,like,love
+🧡||Orange heart||
+💛||Yellow heart||
+💚||Green heart||
+💙||Blue heart||
+🩵||Light blue heart||cyan,teal
+💜||Purple heart||
+🤎||Brown heart||
+🖤||Black heart||evil,wicked
+🩶||Grey heart||gray,silver,slate
+🤍||White heart||
+💋||Kiss mark||lips
+💯||Hundred points|hundred,perfect,100|full,score
+💢||Anger symbol||angry,comic,mad
+💥||Collision|boom|comic
+💫||Dizzy||comic,star
+💦||Sweat droplets||comic,splashing
+💨||Dashing away||comic,dash,running
+🕳️||Hole||
+💬||Speech balloon|chat,message|bubble,comic,dialog
+👁️‍🗨️||Eye in speech bubble||balloon,witness
+🗨️||Left speech bubble||balloon,dialog
+🗯️||Right anger bubble||angry,balloon,mad
+💭||Thought balloon||bubble,comic
+💤||ZZZ|sleep,sleeping|comic,good night
+🫫||Cracking face||breaking,crumbling,masking,resilience,reveal,tension,transformation
+🙂‍↔️||Head shaking horizontally||head,horizontally,no,shake,shaking
+🙂‍↕️||Head shaking vertically||head,nod,shaking,vertically,yes
+🫩||Face with bags under eyes||bags,bored,exhausted,eyes,face,fatigued,late,sleepy,tired,weary
+🫪||Distorted face||anxiety,bloated,panic,shocked,surprised,vulnerable
+🫯||Fight cloud||argument,brawl,debate,disagreement,fight,ruckus,wrestle
+#people
+👋|👋🏻|Waving hand|hi,hello,bye,wave|
+🤚|🤚🏻|Raised back of hand||backhand
+🖐️|🖐🏻|Hand with fingers splayed||finger
+✋|✋🏻|Raised hand||high 5,high five
+🖖|🖖🏻|Vulcan salute||finger,hand,spock
+🫱|🫱🏻|Rightwards hand||right,rightward
+🫲|🫲🏻|Leftwards hand||left,leftward
+🫳|🫳🏻|Palm down hand||dismiss,drop,shoo
+🫴|🫴🏻|Palm up hand||beckon,catch,come,offer
+🫷|🫷🏻|Leftwards pushing hand||high five,leftward,push,refuse,stop,wait
+🫸|🫸🏻|Rightwards pushing hand||high five,push,refuse,rightward,stop,wait
+👌|👌🏻|OK hand|ok,perfect|
+🤌|🤌🏻|Pinched fingers|italian|hand gesture,interrogation,sarcastic
+🤏|🤏🏻|Pinching hand||small amount
+✌️|✌🏻|Victory hand|peace|v
+🤞|🤞🏻|Crossed fingers|good luck,fingers crossed|cross,finger,hand,luck
+🫰|🫰🏻|Hand with index finger and thumb crossed||expensive,heart,love,money,snap
+🤟|🤟🏻|Love-you gesture|love you,ily|hand
+🤘|🤘🏻|Sign of the horns|rock on,metal|finger,hand,rock-on
+🤙|🤙🏻|Call me hand|call me,shaka|hang loose
+👈|👈🏻|Backhand index pointing left||finger,hand,point
+👉|👉🏻|Backhand index pointing right|this|finger,hand,point
+👆|👆🏻|Backhand index pointing up||finger,hand,point
+🖕|🖕🏻|Middle finger||hand
+👇|👇🏻|Backhand index pointing down||finger,hand,point
+☝️|☝🏻|Index pointing up||finger,hand,point
+🫵|🫵🏻|Index pointing at the viewer||point,you
+👍|👍🏻|Thumbs up|+1,thumbsup,like,yes,ok,good,approve|hand,thumb
+👎|👎🏻|Thumbs down|-1,thumbsdown,dislike,no,bad|hand,thumb
+✊|✊🏻|Raised fist|solidarity|clenched,hand,punch
+👊|👊🏻|Oncoming fist|fist bump,punch|clenched,hand
+🤛|🤛🏻|Left-facing fist|fist bump|leftwards
+🤜|🤜🏻|Right-facing fist|fist bump|rightwards
+👏|👏🏻|Clapping hands|clap,bravo,applause|hand
+🙌|🙌🏻|Raising hands|hooray,praise,yay|celebration,gesture,hand,raised
+🫶|🫶🏻|Heart hands|love|
+👐|👐🏻|Open hands||hand
+🤲|🤲🏻|Palms up together||prayer
+🤝|🤝🏻|Handshake|deal,agreement|hand,meeting,shake
+🙏|🙏🏻|Folded hands|please,thank you,thanks,ty,pray,namaste|ask,hand,high 5,high five
+✍️|✍🏻|Writing hand|writing|write
+💅|💅🏻|Nail polish||care,cosmetics,manicure
+🤳|🤳🏻|Selfie||camera,phone
+💪|💪🏻|Flexed biceps|strong,flex,gym,muscle|comic
+🦾||Mechanical arm||accessibility,prosthetic
+🦿||Mechanical leg||accessibility,prosthetic
+🦵|🦵🏻|Leg||kick,limb
+🦶|🦶🏻|Foot||kick,stomp
+👂|👂🏻|Ear||body
+🦻|🦻🏻|Ear with hearing aid||accessibility,hard of hearing
+👃|👃🏻|Nose||body
+🧠||Brain|smart,mind|intelligent
+🫀||Anatomical heart||cardiology,organ,pulse
+🫁||Lungs||breath,exhalation,inhalation,organ,respiration
+🦷||Tooth||dentist
+🦴||Bone||skeleton
+👀||Eyes|look|eye,face
+👁️||Eye||body
+👅||Tongue||body
+👄||Mouth||lips
+🫦||Biting lip||anxious,fear,flirting,nervous,uncomfortable,worried
+👶|👶🏻|Baby||young
+🧒|🧒🏻|Child||gender-neutral,unspecified gender,young
+👦|👦🏻|Boy||young
+👧|👧🏻|Girl||virgo,young,zodiac
+🧑|🧑🏻|Person||adult,gender-neutral,unspecified gender
+👱|👱🏻|Person: blond hair||blond-haired person
+👨|👨🏻|Man||adult
+🧔|🧔🏻|Person: beard||
+🧔‍♂️|🧔🏻‍♂️|Man: beard||
+🧔‍♀️|🧔🏻‍♀️|Woman: beard||
+👨‍🦰|👨🏻‍🦰|Man: red hair||adult
+👨‍🦱|👨🏻‍🦱|Man: curly hair||adult
+👨‍🦳|👨🏻‍🦳|Man: white hair||adult
+👨‍🦲|👨🏻‍🦲|Man: bald||adult
+👩|👩🏻|Woman||adult
+👩‍🦰|👩🏻‍🦰|Woman: red hair||adult
+🧑‍🦰|🧑🏻‍🦰|Person: red hair||adult,gender-neutral,unspecified gender
+👩‍🦱|👩🏻‍🦱|Woman: curly hair||adult
+🧑‍🦱|🧑🏻‍🦱|Person: curly hair||adult,gender-neutral,unspecified gender
+👩‍🦳|👩🏻‍🦳|Woman: white hair||adult
+🧑‍🦳|🧑🏻‍🦳|Person: white hair||adult,gender-neutral,unspecified gender
+👩‍🦲|👩🏻‍🦲|Woman: bald||adult
+🧑‍🦲|🧑🏻‍🦲|Person: bald||adult,gender-neutral,unspecified gender
+👱‍♀️|👱🏻‍♀️|Woman: blond hair||blond-haired woman,blonde
+👱‍♂️|👱🏻‍♂️|Man: blond hair||blond-haired man
+🧓|🧓🏻|Older person||adult,gender-neutral,old,unspecified gender
+👴|👴🏻|Old man||adult
+👵|👵🏻|Old woman||adult
+🙍|🙍🏻|Person frowning||frown,gesture
+🙍‍♂️|🙍🏻‍♂️|Man frowning||gesture
+🙍‍♀️|🙍🏻‍♀️|Woman frowning||gesture
+🙎|🙎🏻|Person pouting||gesture
+🙎‍♂️|🙎🏻‍♂️|Man pouting||gesture
+🙎‍♀️|🙎🏻‍♀️|Woman pouting||gesture
+🙅|🙅🏻|Person gesturing NO||forbidden,gesture,hand,prohibited
+🙅‍♂️|🙅🏻‍♂️|Man gesturing NO||forbidden,gesture,hand,prohibited
+🙅‍♀️|🙅🏻‍♀️|Woman gesturing NO||forbidden,gesture,hand,prohibited
+🙆|🙆🏻|Person gesturing OK||gesture,hand
+🙆‍♂️|🙆🏻‍♂️|Man gesturing OK||gesture,hand
+🙆‍♀️|🙆🏻‍♀️|Woman gesturing OK||gesture,hand
+💁|💁🏻|Person tipping hand||help,information,sassy
+💁‍♂️|💁🏻‍♂️|Man tipping hand||sassy
+💁‍♀️|💁🏻‍♀️|Woman tipping hand||sassy
+🙋|🙋🏻|Person raising hand||gesture,happy,raised
+🙋‍♂️|🙋🏻‍♂️|Man raising hand||gesture
+🙋‍♀️|🙋🏻‍♀️|Woman raising hand||gesture
+🧏|🧏🏻|Deaf person||accessibility,ear,hear
+🧏‍♂️|🧏🏻‍♂️|Deaf man||
+🧏‍♀️|🧏🏻‍♀️|Deaf woman||
+🙇|🙇🏻|Person bowing||apology,bow,gesture,sorry
+🙇‍♂️|🙇🏻‍♂️|Man bowing||apology,favor,gesture,sorry
+🙇‍♀️|🙇🏻‍♀️|Woman bowing||apology,favor,gesture,sorry
+🤦|🤦🏻|Person facepalming|facepalm|disbelief,exasperation,face,palm
+🤦‍♂️|🤦🏻‍♂️|Man facepalming|facepalm|disbelief,exasperation
+🤦‍♀️|🤦🏻‍♀️|Woman facepalming|facepalm|disbelief,exasperation
+🤷|🤷🏻|Person shrugging|shrug,idk,dunno|doubt,ignorance,indifference
+🤷‍♂️|🤷🏻‍♂️|Man shrugging|shrug,idk,dunno|doubt,ignorance,indifference
+🤷‍♀️|🤷🏻‍♀️|Woman shrugging|shrug,idk,dunno|doubt,ignorance,indifference
+🧑‍⚕️|🧑🏻‍⚕️|Health worker||doctor,healthcare,nurse,therapist
+👨‍⚕️|👨🏻‍⚕️|Man health worker||doctor,healthcare,nurse,therapist
+👩‍⚕️|👩🏻‍⚕️|Woman health worker||doctor,healthcare,nurse,therapist
+🧑‍🎓|🧑🏻‍🎓|Student||graduate
+👨‍🎓|👨🏻‍🎓|Man student||graduate
+👩‍🎓|👩🏻‍🎓|Woman student||graduate
+🧑‍🏫|🧑🏻‍🏫|Teacher||instructor,lecturer,professor
+👨‍🏫|👨🏻‍🏫|Man teacher||instructor,lecturer,professor
+👩‍🏫|👩🏻‍🏫|Woman teacher||instructor,lecturer,professor
+🧑‍⚖️|🧑🏻‍⚖️|Judge||justice,law,scales
+👨‍⚖️|👨🏻‍⚖️|Man judge||justice,law,scales
+👩‍⚖️|👩🏻‍⚖️|Woman judge||justice,law,scales
+🧑‍🌾|🧑🏻‍🌾|Farmer||gardener,rancher
+👨‍🌾|👨🏻‍🌾|Man farmer||gardener,rancher
+👩‍🌾|👩🏻‍🌾|Woman farmer||gardener,rancher
+🧑‍🍳|🧑🏻‍🍳|Cook||chef
+👨‍🍳|👨🏻‍🍳|Man cook||chef
+👩‍🍳|👩🏻‍🍳|Woman cook||chef
+🧑‍🔧|🧑🏻‍🔧|Mechanic||electrician,plumber,tradesperson
+👨‍🔧|👨🏻‍🔧|Man mechanic||electrician,plumber,tradesperson
+👩‍🔧|👩🏻‍🔧|Woman mechanic||electrician,plumber,tradesperson
+🧑‍🏭|🧑🏻‍🏭|Factory worker||assembly,industrial
+👨‍🏭|👨🏻‍🏭|Man factory worker||assembly,industrial
+👩‍🏭|👩🏻‍🏭|Woman factory worker||assembly,industrial
+🧑‍💼|🧑🏻‍💼|Office worker||architect,business,manager,white-collar
+👨‍💼|👨🏻‍💼|Man office worker||architect,business,manager,white-collar
+👩‍💼|👩🏻‍💼|Woman office worker||architect,business,manager,white-collar
+🧑‍🔬|🧑🏻‍🔬|Scientist||biologist,chemist,engineer,physicist
+👨‍🔬|👨🏻‍🔬|Man scientist||biologist,chemist,engineer,physicist
+👩‍🔬|👩🏻‍🔬|Woman scientist||biologist,chemist,engineer,physicist
+🧑‍💻|🧑🏻‍💻|Technologist||coder,developer,inventor,software
+👨‍💻|👨🏻‍💻|Man technologist||coder,developer,inventor,software
+👩‍💻|👩🏻‍💻|Woman technologist||coder,developer,inventor,software
+🧑‍🎤|🧑🏻‍🎤|Singer||actor,entertainer,rock,star
+👨‍🎤|👨🏻‍🎤|Man singer||actor,entertainer,rock,star
+👩‍🎤|👩🏻‍🎤|Woman singer||actor,entertainer,rock,star
+🧑‍🎨|🧑🏻‍🎨|Artist||palette
+👨‍🎨|👨🏻‍🎨|Man artist||palette
+👩‍🎨|👩🏻‍🎨|Woman artist||palette
+🧑‍✈️|🧑🏻‍✈️|Pilot||plane
+👨‍✈️|👨🏻‍✈️|Man pilot||plane
+👩‍✈️|👩🏻‍✈️|Woman pilot||plane
+🧑‍🚀|🧑🏻‍🚀|Astronaut||rocket
+👨‍🚀|👨🏻‍🚀|Man astronaut||rocket
+👩‍🚀|👩🏻‍🚀|Woman astronaut||rocket
+🧑‍🚒|🧑🏻‍🚒|Firefighter||fire,firetruck
+👨‍🚒|👨🏻‍🚒|Man firefighter||firetruck
+👩‍🚒|👩🏻‍🚒|Woman firefighter||firetruck
+👮|👮🏻|Police officer||cop
+👮‍♂️|👮🏻‍♂️|Man police officer||cop
+👮‍♀️|👮🏻‍♀️|Woman police officer||cop
+🕵️|🕵🏻|Detective||sleuth,spy
+🕵️‍♂️|🕵🏻‍♂️|Man detective||sleuth,spy
+🕵️‍♀️|🕵🏻‍♀️|Woman detective||sleuth,spy
+💂|💂🏻|Guard||
+💂‍♂️|💂🏻‍♂️|Man guard||
+💂‍♀️|💂🏻‍♀️|Woman guard||
+🥷|🥷🏻|Ninja||fighter,hidden,stealth
+👷|👷🏻|Construction worker||hat
+👷‍♂️|👷🏻‍♂️|Man construction worker||
+👷‍♀️|👷🏻‍♀️|Woman construction worker||
+🫅|🫅🏻|Person with crown||monarch,noble,regal,royalty
+🤴|🤴🏻|Prince||
+👸|👸🏻|Princess||fairy tale,fantasy
+👳|👳🏻|Person wearing turban||
+👳‍♂️|👳🏻‍♂️|Man wearing turban||
+👳‍♀️|👳🏻‍♀️|Woman wearing turban||
+👲|👲🏻|Person with skullcap||cap,gua pi mao,hat
+🧕|🧕🏻|Woman with headscarf||hijab,mantilla,tichel
+🤵|🤵🏻|Person in tuxedo||groom
+🤵‍♂️|🤵🏻‍♂️|Man in tuxedo||
+🤵‍♀️|🤵🏻‍♀️|Woman in tuxedo||
+👰|👰🏻|Person with veil||bride,wedding
+👰‍♂️|👰🏻‍♂️|Man with veil||
+👰‍♀️|👰🏻‍♀️|Woman with veil||
+🤰|🤰🏻|Pregnant woman||
+🫃|🫃🏻|Pregnant man||belly,bloated,full
+🫄|🫄🏻|Pregnant person||belly,bloated,full
+🤱|🤱🏻|Breast-feeding||baby,nursing
+👩‍🍼|👩🏻‍🍼|Woman feeding baby||nursing
+👨‍🍼|👨🏻‍🍼|Man feeding baby||nursing
+🧑‍🍼|🧑🏻‍🍼|Person feeding baby||nursing
+👼|👼🏻|Baby angel||face,fairy tale,fantasy
+🎅|🎅🏻|Santa Claus||celebration,christmas,father
+🤶|🤶🏻|Mrs. Claus||celebration,christmas,mother
+🧑‍🎄|🧑🏻‍🎄|Mx claus||christmas
+🦸|🦸🏻|Superhero||good,hero,heroine,superpower
+🦸‍♂️|🦸🏻‍♂️|Man superhero||good,hero,superpower
+🦸‍♀️|🦸🏻‍♀️|Woman superhero||good,hero,heroine,superpower
+🦹|🦹🏻|Supervillain||criminal,evil,superpower,villain
+🦹‍♂️|🦹🏻‍♂️|Man supervillain||criminal,evil,superpower,villain
+🦹‍♀️|🦹🏻‍♀️|Woman supervillain||criminal,evil,superpower,villain
+🧙|🧙🏻|Mage||sorcerer,sorceress,witch,wizard
+🧙‍♂️|🧙🏻‍♂️|Man mage||sorcerer,wizard
+🧙‍♀️|🧙🏻‍♀️|Woman mage||sorceress,witch
+🧚|🧚🏻|Fairy||oberon,puck,titania
+🧚‍♂️|🧚🏻‍♂️|Man fairy||oberon,puck
+🧚‍♀️|🧚🏻‍♀️|Woman fairy||titania
+🧛|🧛🏻|Vampire||dracula,undead
+🧛‍♂️|🧛🏻‍♂️|Man vampire||dracula,undead
+🧛‍♀️|🧛🏻‍♀️|Woman vampire||undead
+🧜|🧜🏻|Merperson||mermaid,merman,merwoman
+🧜‍♂️|🧜🏻‍♂️|Merman||triton
+🧜‍♀️|🧜🏻‍♀️|Mermaid||merwoman
+🧝|🧝🏻|Elf||magical
+🧝‍♂️|🧝🏻‍♂️|Man elf||magical
+🧝‍♀️|🧝🏻‍♀️|Woman elf||magical
+🧞||Genie||djinn
+🧞‍♂️||Man genie||djinn
+🧞‍♀️||Woman genie||djinn
+🧟||Zombie||undead,walking dead
+🧟‍♂️||Man zombie||undead,walking dead
+🧟‍♀️||Woman zombie||undead,walking dead
+🧌||Troll||fairy tale,fantasy,monster
+💆|💆🏻|Person getting massage||face,salon
+💆‍♂️|💆🏻‍♂️|Man getting massage||face
+💆‍♀️|💆🏻‍♀️|Woman getting massage||face
+💇|💇🏻|Person getting haircut||barber,beauty,parlor
+💇‍♂️|💇🏻‍♂️|Man getting haircut||
+💇‍♀️|💇🏻‍♀️|Woman getting haircut||
+🚶|🚶🏻|Person walking||hike,walk
+🚶‍♂️|🚶🏻‍♂️|Man walking||hike,walk
+🚶‍♀️|🚶🏻‍♀️|Woman walking||hike,walk
+🧍|🧍🏻|Person standing||stand
+🧍‍♂️|🧍🏻‍♂️|Man standing||
+🧍‍♀️|🧍🏻‍♀️|Woman standing||
+🧎|🧎🏻|Person kneeling||kneel
+🧎‍♂️|🧎🏻‍♂️|Man kneeling||
+🧎‍♀️|🧎🏻‍♀️|Woman kneeling||
+🧑‍🦯|🧑🏻‍🦯|Person with white cane||accessibility,blind
+👨‍🦯|👨🏻‍🦯|Man with white cane||accessibility,blind
+👩‍🦯|👩🏻‍🦯|Woman with white cane||accessibility,blind
+🧑‍🦼|🧑🏻‍🦼|Person in motorized wheelchair||accessibility
+👨‍🦼|👨🏻‍🦼|Man in motorized wheelchair||accessibility
+👩‍🦼|👩🏻‍🦼|Woman in motorized wheelchair||accessibility
+🧑‍🦽|🧑🏻‍🦽|Person in manual wheelchair||accessibility
+👨‍🦽|👨🏻‍🦽|Man in manual wheelchair||accessibility
+👩‍🦽|👩🏻‍🦽|Woman in manual wheelchair||accessibility
+🏃|🏃🏻|Person running|run|marathon
+🏃‍♂️|🏃🏻‍♂️|Man running||marathon,racing
+🏃‍♀️|🏃🏻‍♀️|Woman running||marathon,racing
+💃|💃🏻|Woman dancing|dance,party|
+🕺|🕺🏻|Man dancing|dance,party|
+🕴️|🕴🏻|Person in suit levitating||business
+👯|👯🏻|People with bunny ears||bunny ear,dancer,partying
+👯‍♂️|👯🏻‍♂️|Men with bunny ears||bunny ear,dancer,partying
+👯‍♀️|👯🏻‍♀️|Women with bunny ears||bunny ear,dancer,partying
+🧖|🧖🏻|Person in steamy room||sauna,steam room
+🧖‍♂️|🧖🏻‍♂️|Man in steamy room||sauna,steam room
+🧖‍♀️|🧖🏻‍♀️|Woman in steamy room||sauna,steam room
+🧗|🧗🏻|Person climbing||climber
+🧗‍♂️|🧗🏻‍♂️|Man climbing||climber
+🧗‍♀️|🧗🏻‍♀️|Woman climbing||climber
+🤺||Person fencing||fencer,sword
+🏇|🏇🏻|Horse racing||jockey,racehorse
+⛷️||Skier||ski,snow
+🏂|🏂🏻|Snowboarder||ski,snow,snowboard
+🏌️|🏌🏻|Person golfing||ball,golf
+🏌️‍♂️|🏌🏻‍♂️|Man golfing||golf
+🏌️‍♀️|🏌🏻‍♀️|Woman golfing||golf
+🏄|🏄🏻|Person surfing||
+🏄‍♂️|🏄🏻‍♂️|Man surfing||
+🏄‍♀️|🏄🏻‍♀️|Woman surfing||
+🚣|🚣🏻|Person rowing boat||rowboat
+🚣‍♂️|🚣🏻‍♂️|Man rowing boat||rowboat
+🚣‍♀️|🚣🏻‍♀️|Woman rowing boat||rowboat
+🏊|🏊🏻|Person swimming||swim
+🏊‍♂️|🏊🏻‍♂️|Man swimming||swim
+🏊‍♀️|🏊🏻‍♀️|Woman swimming||swim
+⛹️|⛹🏻|Person bouncing ball||
+⛹️‍♂️|⛹🏻‍♂️|Man bouncing ball||
+⛹️‍♀️|⛹🏻‍♀️|Woman bouncing ball||
+🏋️|🏋🏻|Person lifting weights||lifter,weight
+🏋️‍♂️|🏋🏻‍♂️|Man lifting weights||weight lifter
+🏋️‍♀️|🏋🏻‍♀️|Woman lifting weights||weight lifter
+🚴|🚴🏻|Person biking||bicycle,cyclist
+🚴‍♂️|🚴🏻‍♂️|Man biking||bicycle,cyclist
+🚴‍♀️|🚴🏻‍♀️|Woman biking||bicycle,cyclist
+🚵|🚵🏻|Person mountain biking||bicycle,bicyclist,bike,cyclist
+🚵‍♂️|🚵🏻‍♂️|Man mountain biking||bicycle,bike,cyclist
+🚵‍♀️|🚵🏻‍♀️|Woman mountain biking||bicycle,bike,cyclist
+🤸|🤸🏻|Person cartwheeling||cartwheel,gymnastics
+🤸‍♂️|🤸🏻‍♂️|Man cartwheeling||cartwheel,gymnastics
+🤸‍♀️|🤸🏻‍♀️|Woman cartwheeling||cartwheel,gymnastics
+🤼|🤼🏻|People wrestling||wrestle,wrestler
+🤼‍♂️|🤼🏻‍♂️|Men wrestling||wrestle
+🤼‍♀️|🤼🏻‍♀️|Women wrestling||wrestle
+🤽|🤽🏻|Person playing water polo||
+🤽‍♂️|🤽🏻‍♂️|Man playing water polo||
+🤽‍♀️|🤽🏻‍♀️|Woman playing water polo||
+🤾|🤾🏻|Person playing handball||ball
+🤾‍♂️|🤾🏻‍♂️|Man playing handball||
+🤾‍♀️|🤾🏻‍♀️|Woman playing handball||
+🤹|🤹🏻|Person juggling||balance,juggle,multitask,skill
+🤹‍♂️|🤹🏻‍♂️|Man juggling||multitask
+🤹‍♀️|🤹🏻‍♀️|Woman juggling||multitask
+🧘|🧘🏻|Person in lotus position||meditation,yoga
+🧘‍♂️|🧘🏻‍♂️|Man in lotus position||meditation,yoga
+🧘‍♀️|🧘🏻‍♀️|Woman in lotus position||meditation,yoga
+🛀|🛀🏻|Person taking bath||bathtub
+🛌|🛌🏻|Person in bed||good night,hotel,sleep
+🧑‍🤝‍🧑|🧑🏻‍🤝‍🧑🏻|People holding hands||couple,hand,hold,person
+👭|👭🏻|Women holding hands||couple,hand
+👫|👫🏻|Woman and man holding hands||couple,hand,hold
+👬|👬🏻|Men holding hands||couple,gemini,man,twins,zodiac
+💏|💏🏻|Kiss||couple
+👩‍❤️‍💋‍👨|👩🏻‍❤️‍💋‍👨🏻|Kiss: woman, man||couple
+👨‍❤️‍💋‍👨|👨🏻‍❤️‍💋‍👨🏻|Kiss: man, man||couple
+👩‍❤️‍💋‍👩|👩🏻‍❤️‍💋‍👩🏻|Kiss: woman, woman||couple
+💑|💑🏻|Couple with heart||love
+👩‍❤️‍👨|👩🏻‍❤️‍👨🏻|Couple with heart: woman, man||love
+👨‍❤️‍👨|👨🏻‍❤️‍👨🏻|Couple with heart: man, man||love
+👩‍❤️‍👩|👩🏻‍❤️‍👩🏻|Couple with heart: woman, woman||love
+👪||Family||
+👨‍👩‍👦||Family: man, woman, boy||
+👨‍👩‍👧||Family: man, woman, girl||
+👨‍👩‍👧‍👦||Family: man, woman, girl, boy||
+👨‍👩‍👦‍👦||Family: man, woman, boy, boy||
+👨‍👩‍👧‍👧||Family: man, woman, girl, girl||
+👨‍👨‍👦||Family: man, man, boy||
+👨‍👨‍👧||Family: man, man, girl||
+👨‍👨‍👧‍👦||Family: man, man, girl, boy||
+👨‍👨‍👦‍👦||Family: man, man, boy, boy||
+👨‍👨‍👧‍👧||Family: man, man, girl, girl||
+👩‍👩‍👦||Family: woman, woman, boy||
+👩‍👩‍👧||Family: woman, woman, girl||
+👩‍👩‍👧‍👦||Family: woman, woman, girl, boy||
+👩‍👩‍👦‍👦||Family: woman, woman, boy, boy||
+👩‍👩‍👧‍👧||Family: woman, woman, girl, girl||
+👨‍👦||Family: man, boy||
+👨‍👦‍👦||Family: man, boy, boy||
+👨‍👧||Family: man, girl||
+👨‍👧‍👦||Family: man, girl, boy||
+👨‍👧‍👧||Family: man, girl, girl||
+👩‍👦||Family: woman, boy||
+👩‍👦‍👦||Family: woman, boy, boy||
+👩‍👧||Family: woman, girl||
+👩‍👧‍👦||Family: woman, girl, boy||
+👩‍👧‍👧||Family: woman, girl, girl||
+🗣️||Speaking head||face,silhouette,speak
+👤||Bust in silhouette||
+👥||Busts in silhouette||bust
+🫂||People hugging||goodbye,hello,hug,thanks
+👣||Footprints||clothing,footprint,print
+🫹|🫹🏻|Leftwards thumb sign||grip,left,neutral,point,that,this
+🫺|🫺🏻|Rightwards thumb sign||grip,neutral,point,right,that,this
+🫈||Hairy creature||bigfoot,cryptid,forest,giant,hairy,sasquatch,woodwose,yeti
+🧑‍🩰|🧑🏻‍🩰|Ballet dancer||ballet,dancer
+🧑‍🧑‍🧒||Family: adult, adult, child||adult,child,family
+🧑‍🧑‍🧒‍🧒||Family: adult, adult, child, child||adult,child,family
+🧑‍🧒||Family: adult, child||adult,child,family
+🧑‍🧒‍🧒||Family: adult, child, child||adult,child,family
+🫆||Fingerprint||clue,crime,detective,forensics,identity,mystery,print,safety,trace
+#animals
+🐵||Monkey face||
+🐒||Monkey||
+🦍||Gorilla||
+🦧||Orangutan||ape
+🐶||Dog face|dog,puppy|pet
+🐕||Dog||pet
+🦮||Guide dog||accessibility,blind
+🐕‍🦺||Service dog||accessibility,assistance
+🐩||Poodle||dog
+🐺||Wolf||face
+🦊||Fox||face
+🦝||Raccoon||curious,sly
+🐱||Cat face|cat,kitten,kitty|pet
+🐈||Cat||pet
+🐈‍⬛||Black cat||unlucky
+🦁||Lion||face,leo,zodiac
+🐯||Tiger face||
+🐅||Tiger||
+🐆||Leopard||
+🐴||Horse face||
+🫎||Moose||animal,antlers,elk,mammal
+🫏||Donkey||animal,ass,burro,mammal,mule,stubborn
+🐎||Horse||equestrian,racehorse,racing
+🦄||Unicorn|magic|face
+🦓||Zebra||stripe
+🦌||Deer||
+🦬||Bison||buffalo,herd,wisent
+🐮||Cow face||
+🐂||Ox||bull,taurus,zodiac
+🐃||Water buffalo||
+🐄||Cow||
+🐷||Pig face||
+🐖||Pig||sow
+🐗||Boar||pig
+🐽||Pig nose||face
+🐏||Ram||aries,male,sheep,zodiac
+🐑||Ewe||female,sheep
+🐐||Goat|greatest of all time|capricorn,zodiac
+🐪||Camel||dromedary,hump
+🐫||Two-hump camel||bactrian
+🦙||Llama||alpaca,guanaco,vicuna,wool
+🦒||Giraffe||spots
+🐘||Elephant||
+🦣||Mammoth||extinction,large,tusk,woolly
+🦏||Rhinoceros||
+🦛||Hippopotamus||hippo
+🐭||Mouse face||
+🐁||Mouse||
+🐀||Rat||
+🐹||Hamster||face,pet
+🐰||Rabbit face||bunny,pet
+🐇||Rabbit||bunny,pet
+🐿️||Chipmunk||squirrel
+🦫||Beaver||dam
+🦔||Hedgehog||spiny
+🦇||Bat||vampire
+🐻||Bear||face
+🐻‍❄️||Polar bear||arctic,white
+🐨||Koala||face,marsupial
+🐼||Panda||face
+🦥||Sloth||lazy,slow
+🦦||Otter||fishing,playful
+🦨||Skunk||stink
+🦘||Kangaroo||joey,jump,marsupial
+🦡||Badger||honey badger,pester
+🐾||Paw prints||feet,print
+🦃||Turkey||bird
+🐔||Chicken||bird
+🐓||Rooster||bird
+🐣||Hatching chick||baby,bird
+🐤||Baby chick||bird
+🐥||Front-facing baby chick||bird
+🐦||Bird||
+🐧||Penguin||bird
+🕊️||Dove||bird,fly,peace
+🦅||Eagle||bird
+🦆||Duck||bird
+🦢||Swan||bird,cygnet,ugly duckling
+🦉||Owl||bird,wise
+🦤||Dodo||extinction,large,mauritius
+🪶||Feather||bird,flight,light,plumage
+🦩||Flamingo||flamboyant,tropical
+🦚||Peacock||bird,ostentatious,peahen,proud
+🦜||Parrot||bird,pirate,talk
+🪽||Wing||angelic,aviation,bird,flying,mythology
+🐦‍⬛||Black bird||crow,raven,rook
+🪿||Goose||bird,fowl,honk,silly
+🐸||Frog||face
+🐊||Crocodile||
+🐢||Turtle||terrapin,tortoise
+🦎||Lizard||reptile
+🐍||Snake||bearer,ophiuchus,serpent,zodiac
+🐲||Dragon face||fairy tale
+🐉||Dragon||fairy tale
+🦕||Sauropod||brachiosaurus,brontosaurus,diplodocus
+🦖||T-Rex||tyrannosaurus rex
+🐳||Spouting whale||face
+🐋||Whale||
+🐬||Dolphin||flipper
+🦭||Seal||sea lion
+🐟||Fish||pisces,zodiac
+🐠||Tropical fish||
+🐡||Blowfish||fish
+🦈||Shark||fish
+🐙||Octopus||
+🐚||Spiral shell||
+🪸||Coral||ocean,reef
+🪼||Jellyfish||burn,invertebrate,jelly,marine,ouch,stinger
+🐌||Snail||
+🦋||Butterfly||insect,pretty
+🐛||Bug||insect
+🐜||Ant||insect
+🐝||Honeybee||bee,insect
+🪲||Beetle||bug,insect
+🐞||Lady beetle||insect,ladybird,ladybug
+🦗||Cricket||grasshopper
+🪳||Cockroach||insect,pest,roach
+🕷️||Spider||insect
+🕸️||Spider web||
+🦂||Scorpion||scorpio,zodiac
+🦟||Mosquito||disease,fever,malaria,pest,virus
+🪰||Fly||disease,maggot,pest,rotting
+🪱||Worm||annelid,earthworm,parasite
+🦠||Microbe||amoeba,bacteria,virus
+💐||Bouquet|flowers|flower
+🌸||Cherry blossom|flower,sakura|
+💮||White flower||
+🪷||Lotus||buddhism,flower,hinduism,purity
+🏵️||Rosette||plant
+🌹||Rose|flower|
+🥀||Wilted flower||
+🌺||Hibiscus||flower
+🌻||Sunflower||flower,sun
+🌼||Blossom||flower
+🌷||Tulip||flower
+🪻||Hyacinth||bluebonnet,flower,lavender,lupine,snapdragon
+🌱||Seedling||young
+🪴||Potted plant||boring,grow,house,nurturing,useless
+🌲||Evergreen tree||
+🌳||Deciduous tree||shedding
+🌴||Palm tree||
+🌵||Cactus||plant
+🌾||Sheaf of rice||ear,grain
+🌿||Herb||leaf
+☘️||Shamrock||plant
+🍀||Four leaf clover||4
+🍁||Maple leaf||falling
+🍂||Fallen leaf||falling
+🍃||Leaf fluttering in wind||blow,flutter
+🪹||Empty nest||nesting
+🪺||Nest with eggs||nesting
+🍄||Mushroom||toadstool
+🐦‍🔥||Phoenix||ascend,ascension,emerge,fantasy,firebird,glory,immortal,rebirth,reincarnation,reinvent,renewal,revival,revive,rise,transform
+🫍||Orca||marine,ocean,whale
+🫌||Monarch butterfly||caterpillar,change,fragile,hope,insect,metamorphosis,migration,transformation
+🪾||Leafless tree||bare,barren,branches,dead,drought,leafless,tree,trunk,winter,wood
+#food
+🍇||Grapes||fruit,grape
+🍈||Melon||fruit
+🍉||Watermelon||fruit
+🍊||Tangerine||fruit,orange
+🍋||Lemon||citrus,fruit
+🍌||Banana||fruit
+🍍||Pineapple||fruit
+🥭||Mango||fruit,tropical
+🍎||Red apple||fruit
+🍏||Green apple||fruit
+🍐||Pear||fruit
+🍑||Peach|butt|fruit
+🍒||Cherries||berries,cherry,fruit,red
+🍓||Strawberry||berry,fruit
+🫐||Blueberries||berry,bilberry,blue,blueberry
+🥝||Kiwi fruit||food
+🍅||Tomato||fruit,vegetable
+🫒||Olive||food
+🥥||Coconut||palm,pina colada
+🥑||Avocado||food,fruit
+🍆||Eggplant|aubergine|vegetable
+🥔||Potato||food,vegetable
+🥕||Carrot||food,vegetable
+🌽||Ear of corn||maize,maze
+🌶️||Hot pepper||
+🫑||Bell pepper||capsicum,vegetable
+🥒||Cucumber||food,pickle,vegetable
+🥬||Leafy green||bok choy,cabbage,kale,lettuce
+🥦||Broccoli||wild cabbage
+🧄||Garlic||flavoring
+🧅||Onion||flavoring
+🥜||Peanuts||food,nut,peanut,vegetable
+🫘||Beans||food,kidney,legume
+🌰||Chestnut||plant
+🫚||Ginger root||beer,spice
+🫛||Pea pod||beans,edamame,legume,vegetable
+🍞||Bread||loaf
+🥐||Croissant||bread,breakfast,food,french,roll
+🥖||Baguette bread||food,french
+🫓||Flatbread||arepa,lavash,naan,pita
+🥨||Pretzel||twisted
+🥯||Bagel||bakery,breakfast,schmear
+🥞||Pancakes||breakfast,crepe,food,hotcake,pancake
+🧇||Waffle||breakfast,indecisive,iron
+🧀||Cheese wedge||
+🍖||Meat on bone||
+🍗||Poultry leg||bone,chicken,drumstick
+🥩||Cut of meat||chop,lambchop,porkchop,steak
+🥓||Bacon||breakfast,food,meat
+🍔||Hamburger|burger|
+🍟||French fries|fries|
+🍕||Pizza||cheese,slice
+🌭||Hot dog||frankfurter,hotdog,sausage
+🥪||Sandwich||bread
+🌮||Taco||mexican
+🌯||Burrito||mexican,wrap
+🫔||Tamale||mexican,wrapped
+🥙||Stuffed flatbread||falafel,food,gyro,kebab
+🧆||Falafel||chickpea,meatball
+🥚||Egg||breakfast,food
+🍳||Cooking||breakfast,egg,frying,pan
+🥘||Shallow pan of food||casserole,paella
+🍲||Pot of food||stew
+🫕||Fondue||cheese,chocolate,melted,pot,swiss
+🥣||Bowl with spoon||breakfast,cereal,congee
+🥗||Green salad||food
+🍿||Popcorn||
+🧈||Butter||dairy
+🧂||Salt||condiment,shaker
+🥫||Canned food||can
+🍱||Bento box||
+🍘||Rice cracker||
+🍙||Rice ball||japanese
+🍚||Cooked rice||
+🍛||Curry rice||
+🍜||Steaming bowl|ramen,noodles|noodle
+🍝||Spaghetti||pasta
+🍠||Roasted sweet potato||
+🍢||Oden||kebab,seafood,skewer,stick
+🍣||Sushi||
+🍤||Fried shrimp||prawn,tempura
+🍥||Fish cake with swirl||pastry
+🥮||Moon cake||autumn,festival,yuebing
+🍡||Dango||dessert,japanese,skewer,stick,sweet
+🥟||Dumpling||empanada,gyoza,jiaozi,pierogi,potsticker
+🥠||Fortune cookie||prophecy
+🥡||Takeout box||oyster pail
+🦀||Crab||cancer,zodiac
+🦞||Lobster||bisque,claws,seafood
+🦐||Shrimp||food,shellfish,small
+🦑||Squid||food,molusc
+🦪||Oyster||diving,pearl
+🍦||Soft ice cream||dessert,icecream,sweet
+🍧||Shaved ice||dessert,sweet
+🍨||Ice cream||dessert,sweet
+🍩||Doughnut||breakfast,dessert,donut,sweet
+🍪||Cookie||dessert,sweet
+🎂||Birthday cake|cake,birthday|celebration,dessert,pastry,sweet
+🍰||Shortcake||cake,dessert,pastry,slice,sweet
+🧁||Cupcake||bakery,sweet
+🥧||Pie||filling,pastry
+🍫||Chocolate bar||dessert,sweet
+🍬||Candy||dessert,sweet
+🍭||Lollipop||candy,dessert,sweet
+🍮||Custard||dessert,pudding,sweet
+🍯||Honey pot||honeypot,sweet
+🍼||Baby bottle||drink,milk
+🥛||Glass of milk||drink
+☕||Hot beverage|coffee,tea,cafe|drink,steaming
+🫖||Teapot||drink,pot,tea
+🍵||Teacup without handle||beverage,cup,drink,tea
+🍶||Sake||bar,beverage,bottle,cup,drink
+🍾||Bottle with popping cork||bar,drink
+🍷||Wine glass|wine|bar,beverage,drink
+🍸||Cocktail glass||bar,drink
+🍹||Tropical drink||bar
+🍺||Beer mug|beer,drink|bar
+🍻||Clinking beer mugs|cheers|bar,clink,drink,mug
+🥂||Clinking glasses|cheers,celebrate,toast|clink,drink,glass
+🥃||Tumbler glass||liquor,shot,whisky
+🫗||Pouring liquid||drink,empty,glass,spill
+🥤||Cup with straw||juice,soda
+🧋||Bubble tea||milk,pearl
+🧃||Beverage box||juice,straw,sweet
+🧉||Mate||drink
+🧊||Ice||cold,ice cube,iceberg
+🥢||Chopsticks||hashi
+🍽️||Fork and knife with plate||cooking
+🍴||Fork and knife||cooking,cutlery
+🥄||Spoon||tableware
+🔪||Kitchen knife||cooking,hocho,tool,weapon
+🫙||Jar||condiment,container,empty,sauce,store
+🏺||Amphora||aquarius,cooking,drink,jug,zodiac
+🍋‍🟩||Lime||acidity,citrus,cocktail,fruit,garnish,key,margarita,mojito,refreshing,salsa,sour,tangy,tequila,tropical,zest
+🫝||Pickle||brine,condiment,cucumber,ferment,gherkin,relish,trouble
+🍄‍🟫||Brown mushroom||food,fungi,fungus,mushroom,nature,pizza,portobello,shiitake,shroom,spore,sprout,toppings,truffle,vegetable,vegetarian,veggie
+🫜||Root vegetable||beet,food,garden,radish,root,salad,turnip,vegetable,vegetarian
+#activities
+🎃||Jack-o-lantern|halloween,pumpkin|celebration
+🎄||Christmas tree|xmas,christmas|celebration
+🎆||Fireworks||celebration
+🎇||Sparkler||celebration,fireworks,sparkle
+🧨||Firecracker||dynamite,explosive,fireworks
+✨||Sparkles|sparkle,magic,shiny,new|*,star
+🎈||Balloon|birthday,party|celebration
+🎉||Party popper|party,tada,celebrate,congrats,congratulations|celebration
+🎊||Confetti ball|party,celebrate,congrats|celebration
+🎋||Tanabata tree||banner,celebration,japanese
+🎍||Pine decoration||bamboo,celebration,japanese
+🎎||Japanese dolls||celebration,doll,festival
+🎏||Carp streamer||celebration
+🎐||Wind chime||bell,celebration
+🎑||Moon viewing ceremony||celebration
+🧧||Red envelope||gift,good luck,hongbao,lai see,money
+🎀||Ribbon||celebration
+🎁||Wrapped gift|gift,present,birthday|box,celebration
+🎗️||Reminder ribbon||celebration
+🎟️||Admission tickets||ticket
+🎫||Ticket||admission
+🎖️||Military medal||celebration
+🏆||Trophy|winner,win,champion|prize
+🏅||Sports medal||
+🥇||1st place medal|first,winner,gold|
+🥈||2nd place medal||second,silver
+🥉||3rd place medal||bronze,third
+⚽||Soccer ball|football,soccer|
+⚾||Baseball||ball
+🥎||Softball||ball,glove,underarm
+🏀||Basketball||ball,hoop
+🏐||Volleyball||ball,game
+🏈||American football|football|ball
+🏉||Rugby football||ball
+🎾||Tennis||ball,racquet
+🥏||Flying disc||ultimate
+🎳||Bowling||ball,game
+🏏||Cricket game||ball,bat
+🏑||Field hockey||ball,game,stick
+🏒||Ice hockey||game,puck,stick
+🥍||Lacrosse||ball,goal,stick
+🏓||Ping pong||ball,bat,game,paddle,table tennis
+🏸||Badminton||birdie,game,racquet,shuttlecock
+🥊||Boxing glove||
+🥋||Martial arts uniform||judo,karate,taekwondo
+🥅||Goal net||
+⛳||Flag in hole||golf
+⛸️||Ice skate||
+🎣||Fishing pole||fish
+🤿||Diving mask||scuba,snorkeling
+🎽||Running shirt||athletics,sash
+🎿||Skis||ski,snow
+🛷||Sled||sledge,sleigh
+🥌||Curling stone||game,rock
+🎯||Bullseye||dart,direct hit,game,hit,target
+🪀||Yo-yo||fluctuate,toy
+🪁||Kite||fly,soar
+🔫||Water pistol||gun,handgun,revolver,tool,weapon
+🎱||Pool 8 ball||billiard,eight,game
+🔮||Crystal ball||fairy tale,fantasy,fortune,tool
+🪄||Magic wand||witch,wizard
+🎮||Video game|gaming|controller
+🕹️||Joystick||game,video game
+🎰||Slot machine||game
+🎲||Game die||dice
+🧩||Puzzle piece||clue,interlocking,jigsaw
+🧸||Teddy bear||plaything,plush,stuffed,toy
+🪅||Piñata||celebration,party
+🪩||Mirror ball||dance,disco,glitter,party
+🪆||Nesting dolls||doll,russia
+♠️||Spade suit||card,game
+♥️||Heart suit||card,game
+♦️||Diamond suit||card,game
+♣️||Club suit||card,game
+♟️||Chess pawn||dupe,expendable
+🃏||Joker||card,game,wildcard
+🀄||Mahjong red dragon||game
+🎴||Flower playing cards||card,game,japanese
+🎭||Performing arts||art,mask,theater,theatre
+🖼️||Framed picture||art,frame,museum,painting
+🎨||Artist palette||art,museum,painting
+🧵||Thread||needle,sewing,spool,string
+🪡||Sewing needle||embroidery,stitches,sutures,tailoring
+🧶||Yarn||ball,crochet,knit
+🪢||Knot||rope,tangled,tie,twine,twist
+#travel
+🌍||Globe showing Europe-Africa|world,globe|earth
+🌎||Globe showing Americas|world,globe|earth
+🌏||Globe showing Asia-Australia|world,globe|earth
+🌐||Globe with meridians||earth,world
+🗺️||World map||
+🗾||Map of Japan||
+🧭||Compass||magnetic,navigation,orienteering
+🏔️||Snow-capped mountain||cold
+⛰️||Mountain||
+🌋||Volcano||eruption,mountain
+🗻||Mount fuji||mountain
+🏕️||Camping||
+🏖️||Beach with umbrella|vacation,holiday|
+🏜️||Desert||
+🏝️||Desert island||
+🏞️||National park||
+🏟️||Stadium||
+🏛️||Classical building||
+🏗️||Building construction||
+🧱||Brick||bricks,clay,mortar,wall
+🪨||Rock||boulder,heavy,solid,stone
+🪵||Wood||log,lumber,timber
+🛖||Hut||house,roundhouse,yurt
+🏘️||Houses||
+🏚️||Derelict house||
+🏠||House|home|
+🏡||House with garden||home
+🏢||Office building||
+🏣||Japanese post office||
+🏤||Post office||european
+🏥||Hospital||doctor,medicine
+🏦||Bank||building
+🏨||Hotel||building
+🏩||Love hotel||
+🏪||Convenience store||
+🏫||School||building
+🏬||Department store||
+🏭||Factory||building
+🏯||Japanese castle||
+🏰||Castle||european
+💒||Wedding||chapel,romance
+🗼||Tokyo tower||
+🗽||Statue of Liberty||
+⛪||Church||christian,cross,religion
+🕌||Mosque||islam,muslim,religion
+🛕||Hindu temple||
+🕍||Synagogue||jew,jewish,religion,temple
+⛩️||Shinto shrine||religion
+🕋||Kaaba||islam,muslim,religion
+⛲||Fountain||
+⛺||Tent||camping
+🌁||Foggy||fog
+🌃||Night with stars||star
+🏙️||Cityscape||city
+🌄||Sunrise over mountains||morning,mountain,sun
+🌅||Sunrise||morning,sun
+🌆||Cityscape at dusk||city,evening,landscape,sunset
+🌇||Sunset||dusk,sun
+🌉||Bridge at night||
+♨️||Hot springs||hotsprings,steaming
+🎠||Carousel horse||
+🛝||Playground slide||amusement park,play,theme park
+🎡||Ferris wheel||amusement park,theme park
+🎢||Roller coaster||amusement park,theme park
+💈||Barber pole||haircut
+🎪||Circus tent||
+🚂||Locomotive||engine,railway,steam,train
+🚃||Railway car||electric,train,tram,trolleybus
+🚄||High-speed train||railway,shinkansen
+🚅||Bullet train||railway,shinkansen,speed
+🚆||Train||railway
+🚇||Metro||subway
+🚈||Light rail||railway
+🚉||Station||railway,train
+🚊||Tram||trolleybus
+🚝||Monorail||vehicle
+🚞||Mountain railway||car
+🚋||Tram car||trolleybus
+🚌||Bus||vehicle
+🚍||Oncoming bus||
+🚎||Trolleybus||bus,tram,trolley
+🚐||Minibus||bus
+🚑||Ambulance||vehicle
+🚒||Fire engine||truck
+🚓||Police car||patrol
+🚔||Oncoming police car||
+🚕||Taxi||vehicle
+🚖||Oncoming taxi||
+🚗||Automobile|car,drive|
+🚘||Oncoming automobile||car
+🚙||Sport utility vehicle||recreational
+🛻||Pickup truck||pick-up
+🚚||Delivery truck||
+🚛||Articulated lorry||semi,truck
+🚜||Tractor||vehicle
+🏎️||Racing car||
+🏍️||Motorcycle||racing
+🛵||Motor scooter||
+🦽||Manual wheelchair||accessibility
+🦼||Motorized wheelchair||accessibility
+🛺||Auto rickshaw||tuk tuk
+🚲||Bicycle||bike
+🛴||Kick scooter||
+🛹||Skateboard||board
+🛼||Roller skate||
+🚏||Bus stop||
+🛣️||Motorway||highway,road
+🛤️||Railway track||train
+🛢️||Oil drum||
+⛽||Fuel pump||diesel,fuelpump,gas,station
+🛞||Wheel||circle,tire,turn
+🚨||Police car light||beacon,revolving
+🚥||Horizontal traffic light||signal
+🚦||Vertical traffic light||signal
+🛑||Stop sign||octagonal
+🚧||Construction||barrier
+⚓||Anchor||ship,tool
+🛟||Ring buoy||float,life preserver,life saver,rescue,safety
+⛵||Sailboat||boat,resort,sea,yacht
+🛶||Canoe||boat
+🚤||Speedboat||boat
+🛳️||Passenger ship||
+⛴️||Ferry||boat,passenger
+🛥️||Motor boat||motorboat
+🚢||Ship||boat,passenger
+✈️||Airplane|plane,travel,flight|aeroplane
+🛩️||Small airplane||aeroplane
+🛫||Airplane departure||aeroplane,check-in,departures
+🛬||Airplane arrival||aeroplane,arrivals,arriving,landing
+🪂||Parachute||hang-glide,parasail,skydive
+💺||Seat||chair
+🚁||Helicopter||vehicle
+🚟||Suspension railway||
+🚠||Mountain cableway||cable,gondola
+🚡||Aerial tramway||cable,car,gondola
+🛰️||Satellite||space
+🚀||Rocket|launch,ship,ship it|space
+🛸||Flying saucer||ufo
+🛎️||Bellhop bell||hotel
+🧳||Luggage||packing,travel
+⌛||Hourglass done||sand,timer
+⏳||Hourglass not done|waiting,time|sand,timer
+⌚||Watch||clock
+⏰||Alarm clock|alarm,time|
+⏱️||Stopwatch||clock
+⏲️||Timer clock||
+🕰️||Mantelpiece clock||
+🕛||Twelve o’clock||00,12,1200,clock
+🕧||Twelve-thirty||12,1230,clock
+🕐||One o’clock||00,1,100,clock
+🕜||One-thirty||1,130,clock
+🕑||Two o’clock||00,2,200,clock
+🕝||Two-thirty||2,230,clock
+🕒||Three o’clock||00,3,300,clock
+🕞||Three-thirty||3,330,clock
+🕓||Four o’clock||00,4,400,clock
+🕟||Four-thirty||4,430,clock
+🕔||Five o’clock||00,5,500,clock
+🕠||Five-thirty||5,530,clock
+🕕||Six o’clock||00,6,600,clock
+🕡||Six-thirty||6,630,clock
+🕖||Seven o’clock||00,7,700,clock
+🕢||Seven-thirty||7,730,clock
+🕗||Eight o’clock||00,8,800,clock
+🕣||Eight-thirty||8,830,clock
+🕘||Nine o’clock||00,9,900,clock
+🕤||Nine-thirty||9,930,clock
+🕙||Ten o’clock||00,10,1000,clock
+🕥||Ten-thirty||10,1030,clock
+🕚||Eleven o’clock||00,11,1100,clock
+🕦||Eleven-thirty||11,1130,clock
+🌑||New moon||dark
+🌒||Waxing crescent moon||
+🌓||First quarter moon||
+🌔||Waxing gibbous moon||
+🌕||Full moon||
+🌖||Waning gibbous moon||
+🌗||Last quarter moon||
+🌘||Waning crescent moon||
+🌙||Crescent moon|moon|
+🌚||New moon face||
+🌛||First quarter moon face||
+🌜||Last quarter moon face||
+🌡️||Thermometer||weather
+☀️||Sun|sunny|bright,rays
+🌝||Full moon face||bright
+🌞||Sun with face|sun|bright
+🪐||Ringed planet||saturn,saturnine
+⭐||Star|favorite|
+🌟||Glowing star|star|glittery,glow,shining,sparkle
+🌠||Shooting star||falling
+🌌||Milky way||space
+☁️||Cloud||weather
+⛅||Sun behind cloud||
+⛈️||Cloud with lightning and rain||thunder
+🌤️||Sun behind small cloud||
+🌥️||Sun behind large cloud||
+🌦️||Sun behind rain cloud||
+🌧️||Cloud with rain|rainy|
+🌨️||Cloud with snow||cold
+🌩️||Cloud with lightning||
+🌪️||Tornado||cloud,whirlwind
+🌫️||Fog||cloud
+🌬️||Wind face||blow,cloud
+🌀||Cyclone||dizzy,hurricane,twister,typhoon
+🌈||Rainbow|pride|rain
+🌂||Closed umbrella||clothing,rain
+☂️||Umbrella||clothing,rain
+☔||Umbrella with rain drops||clothing,drop
+⛱️||Umbrella on ground||rain,sun
+⚡||High voltage||danger,electric,lightning,zap
+❄️||Snowflake|snow,cold,winter|
+☃️||Snowman||cold,snow
+⛄||Snowman without snow|winter|cold
+☄️||Comet||space
+🔥||Fire|lit,hot,flame|tool
+💧||Droplet||cold,comic,drop,sweat
+🌊||Water wave||ocean
+🛘||Landslide||avalanche,danger,disaster,earthquake,mountain,mudslide,rocks
+🛙||Lighthouse||beacon,enlightenment,guidance,hope,light,maritime,navigation,sea,signal
+🪋||Meteor||apocalypse,falling,fireball,gravity,rock,space,star
+#objects
+👓||Glasses||clothing,eye,eyeglasses,eyewear
+🕶️||Sunglasses||dark,eye,eyewear,glasses
+🥽||Goggles||eye protection,swimming,welding
+🥼||Lab coat||doctor,experiment,scientist
+🦺||Safety vest||emergency
+👔||Necktie||clothing,tie
+👕||T-shirt||clothing,tshirt
+👖||Jeans||clothing,pants,trousers
+🧣||Scarf||neck
+🧤||Gloves||hand
+🧥||Coat||jacket
+🧦||Socks||stocking
+👗||Dress||clothing
+👘||Kimono||clothing
+🥻||Sari||clothing,dress
+🩱||One-piece swimsuit||bathing suit
+🩲||Briefs||bathing suit,one-piece,swimsuit,underwear
+🩳||Shorts||bathing suit,pants,underwear
+👙||Bikini||clothing,swim
+👚||Woman’s clothes||clothing,woman
+🪭||Folding hand fan||cooling,dance,flutter,hot,shy
+👛||Purse||clothing,coin
+👜||Handbag||bag,clothing,purse
+👝||Clutch bag||clothing,pouch
+🛍️||Shopping bags||bag,hotel
+🎒||Backpack||bag,rucksack,satchel,school
+🩴||Thong sandal||beach sandals,sandals,thong sandals,thongs,zori
+👞||Man’s shoe||clothing,man
+👟||Running shoe||athletic,clothing,sneaker
+🥾||Hiking boot||backpacking,camping
+🥿||Flat shoe||ballet flat,slip-on,slipper
+👠||High-heeled shoe||clothing,heel,woman
+👡||Woman’s sandal||clothing,shoe,woman
+🩰||Ballet shoes||dance
+👢||Woman’s boot||clothing,shoe,woman
+🪮||Hair pick||afro,comb
+👑||Crown||clothing,king,queen
+👒||Woman’s hat||clothing,woman
+🎩||Top hat||clothing,tophat
+🎓||Graduation cap||celebration,clothing,hat
+🧢||Billed cap||baseball cap
+🪖||Military helmet||army,soldier,warrior
+⛑️||Rescue worker’s helmet||aid,cross,face,hat
+📿||Prayer beads||clothing,necklace,religion
+💄||Lipstick||cosmetics,makeup
+💍||Ring||diamond
+💎||Gem stone||diamond,jewel
+🔇||Muted speaker||mute,quiet,silent
+🔈||Speaker low volume||soft
+🔉||Speaker medium volume||
+🔊||Speaker high volume||loud
+📢||Loudspeaker||loud,public address
+📣||Megaphone||cheering
+📯||Postal horn||post
+🔔||Bell||
+🔕||Bell with slash||forbidden,mute,quiet,silent
+🎼||Musical score||music
+🎵||Musical note|music|
+🎶||Musical notes|music|note
+🎙️||Studio microphone||mic,music
+🎚️||Level slider||music
+🎛️||Control knobs||music
+🎤||Microphone|mic,karaoke|
+🎧||Headphone|music,listening|earbud
+📻||Radio||video
+🎷||Saxophone||instrument,music,sax
+🪗||Accordion||concertina,squeeze box
+🎸||Guitar||instrument,music
+🎹||Musical keyboard||instrument,music,piano
+🎺||Trumpet||instrument,music
+🎻||Violin||instrument,music
+🪕||Banjo||music,stringed
+🥁||Drum||drumsticks,music
+🪘||Long drum||beat,conga,rhythm
+🪇||Maracas||instrument,music,percussion,rattle,shake
+🪈||Flute||fife,music,pipe,recorder,woodwind
+📱||Mobile phone|phone,iphone,cell|telephone
+📲||Mobile phone with arrow||cell,receive
+☎️||Telephone||phone
+📞||Telephone receiver|phone,call|
+📟||Pager||
+📠||Fax machine||
+🔋||Battery||
+🪫||Low battery||electronic,low energy
+🔌||Electric plug||electricity
+💻||Laptop|computer,work|pc,personal
+🖥️||Desktop computer||
+🖨️||Printer||computer
+⌨️||Keyboard|typing|computer
+🖱️||Computer mouse||
+🖲️||Trackball||computer
+💽||Computer disk||minidisk,optical
+💾||Floppy disk||computer
+💿||Optical disk||cd,computer
+📀||Dvd||blu-ray,computer,disk,optical
+🧮||Abacus||calculation
+🎥||Movie camera||cinema
+🎞️||Film frames||cinema,movie
+📽️||Film projector||cinema,movie,video
+🎬||Clapper board|movie,action|
+📺||Television||tv,video
+📷||Camera|photo|video
+📸||Camera with flash|photo|video
+📹||Video camera||
+📼||Videocassette||tape,vhs,video
+🔍||Magnifying glass tilted left|search,find|tool
+🔎||Magnifying glass tilted right||search,tool
+🕯️||Candle||light
+💡||Light bulb|idea|comic,electric
+🔦||Flashlight||electric,light,tool,torch
+🏮||Red paper lantern||bar,light
+🪔||Diya lamp||oil
+📔||Notebook with decorative cover||book,decorated
+📕||Closed book||
+📖||Open book||
+📗||Green book||
+📘||Blue book||
+📙||Orange book||
+📚||Books||book
+📓||Notebook||
+📒||Ledger||notebook
+📃||Page with curl||document
+📜||Scroll||paper
+📄||Page facing up||document
+📰||Newspaper||news,paper
+🗞️||Rolled-up newspaper||news,paper
+📑||Bookmark tabs||mark,marker
+🔖||Bookmark||mark
+🏷️||Label||
+💰||Money bag|money,rich|dollar,moneybag
+🪙||Coin||gold,metal,money,silver,treasure
+💴||Yen banknote||bill,currency,money,note
+💵||Dollar banknote|cash,money|bill,currency,note
+💶||Euro banknote||bill,currency,money,note
+💷||Pound banknote||bill,currency,money,note
+💸||Money with wings|money,spend|banknote,bill,fly
+💳||Credit card||money
+🧾||Receipt||accounting,bookkeeping,evidence,proof
+💹||Chart increasing with yen||graph,growth,money
+✉️||Envelope|email,mail,letter|
+📧||E-mail|email,mail|letter
+📨||Incoming envelope||e-mail,email,letter,receive
+📩||Envelope with arrow||e-mail,email,outgoing
+📤||Outbox tray||box,letter,mail,sent
+📥||Inbox tray||box,letter,mail,receive
+📦||Package||box,parcel
+📫||Closed mailbox with raised flag||mail,postbox
+📪||Closed mailbox with lowered flag||mail,postbox
+📬||Open mailbox with raised flag||mail,postbox
+📭||Open mailbox with lowered flag||mail,postbox
+📮||Postbox||mail,mailbox
+🗳️||Ballot box with ballot||
+✏️||Pencil|edit,write|
+✒️||Black nib||pen
+🖋️||Fountain pen||
+🖊️||Pen||ballpoint
+🖌️||Paintbrush||painting
+🖍️||Crayon||
+📝||Memo|note,notes,write|pencil
+💼||Briefcase||
+📁||File folder||
+📂||Open file folder||
+🗂️||Card index dividers||
+📅||Calendar|date,schedule|
+📆||Tear-off calendar||
+🗒️||Spiral notepad||note,pad
+🗓️||Spiral calendar||pad
+📇||Card index||rolodex
+📈||Chart increasing|growth,up|graph,trend,upward
+📉||Chart decreasing|down|graph,trend
+📊||Bar chart||graph
+📋||Clipboard||
+📌||Pushpin|pin|
+📍||Round pushpin|pin,location,map|
+📎||Paperclip|attachment|
+🖇️||Linked paperclips||link,paperclip
+📏||Straight ruler||straight edge
+📐||Triangular ruler||set,triangle
+✂️||Scissors||cutting,tool
+🗃️||Card file box||
+🗄️||File cabinet||filing
+🗑️||Wastebasket||
+🔒||Locked|lock,private,secure|closed
+🔓||Unlocked||lock,open,unlock
+🔏||Locked with pen||ink,lock,nib,privacy
+🔐||Locked with key||closed,lock,secure
+🔑||Key|password|lock
+🗝️||Old key||clue,lock
+🔨||Hammer||tool
+🪓||Axe||chop,hatchet,split,wood
+⛏️||Pick||mining,tool
+⚒️||Hammer and pick||tool
+🛠️||Hammer and wrench||spanner,tool
+🗡️||Dagger||knife,weapon
+⚔️||Crossed swords||weapon
+💣||Bomb||comic
+🪃||Boomerang||rebound,repercussion
+🏹||Bow and arrow||archer,sagittarius,zodiac
+🛡️||Shield||weapon
+🪚||Carpentry saw||carpenter,lumber,tool
+🔧||Wrench||spanner,tool
+🪛||Screwdriver||screw,tool
+🔩||Nut and bolt||tool
+⚙️||Gear||cog,cogwheel,tool
+🗜️||Clamp||compress,tool,vice
+⚖️||Balance scale||justice,libra,zodiac
+🦯||White cane||accessibility,blind
+🔗||Link|url|
+⛓️||Chains||chain
+🪝||Hook||catch,crook,curve,ensnare,selling point
+🧰||Toolbox||chest,mechanic,tool
+🧲||Magnet||attraction,horseshoe,magnetic
+🪜||Ladder||climb,rung,step
+⚗️||Alembic||chemistry,tool
+🧪||Test tube||chemist,chemistry,experiment,lab,science
+🧫||Petri dish||bacteria,biologist,biology,culture,lab
+🧬||Dna||biologist,evolution,gene,genetics,life
+🔬||Microscope||science,tool
+🔭||Telescope||science,tool
+📡||Satellite antenna||dish
+💉||Syringe||medicine,needle,shot,sick
+🩸||Drop of blood||bleed,blood donation,injury,medicine,menstruation
+💊||Pill||doctor,medicine,sick
+🩹||Adhesive bandage||
+🩼||Crutch||cane,disability,hurt,mobility aid,stick
+🩺||Stethoscope||doctor,heart,medicine
+🩻||X-ray||bones,doctor,medical,skeleton
+🚪||Door||
+🛗||Elevator||accessibility,hoist,lift
+🪞||Mirror||reflection,reflector,speculum
+🪟||Window||frame,fresh air,opening,transparent,view
+🛏️||Bed||hotel,sleep
+🛋️||Couch and lamp||hotel
+🪑||Chair||seat,sit
+🚽||Toilet||
+🪠||Plunger||force cup,plumber,suction,toilet
+🚿||Shower||water
+🛁||Bathtub||bath
+🪤||Mouse trap||bait,mousetrap,snare
+🪒||Razor||sharp,shave
+🧴||Lotion bottle||moisturizer,shampoo,sunscreen
+🧷||Safety pin||diaper,punk rock
+🧹||Broom||cleaning,sweeping,witch
+🧺||Basket||farming,laundry,picnic
+🧻||Roll of paper||paper towels,toilet paper
+🪣||Bucket||cask,pail,vat
+🧼||Soap||bar,bathing,cleaning,lather,soapdish
+🫧||Bubbles||burp,clean,soap,underwater
+🪥||Toothbrush||bathroom,brush,clean,dental,hygiene,teeth
+🧽||Sponge||absorbing,cleaning,porous
+🧯||Fire extinguisher||extinguish,quench
+🛒||Shopping cart||trolley
+🚬||Cigarette||smoking
+⚰️||Coffin||death
+🪦||Headstone||cemetery,grave,graveyard,tombstone
+⚱️||Funeral urn||ashes,death
+🧿||Nazar amulet||bead,charm,evil-eye,talisman
+🪬||Hamsa||amulet,fatima,hand,mary,miriam,protection
+🗿||Moai||face,moyai,statue
+🪧||Placard||demonstration,picket,protest,sign
+🪪||Identification card||credentials,id,license,security
+🪊||Trombone||brass,instrument,jazz,music,sad,slide
+🪉||Harp||cupid,instrument,love,music,orchestra
+🪎||Treasure chest||gem,gold,jewels,loot,money,prize,silver,valuables,wealth
+🪌||Eraser||correction,delete,drawing,erase,error,mistake,remove,rub,undo,writing
+🪍||Net with handle||catch,collect,mesh,trap
+⛓️‍💥||Broken chain||break,breaking,broken,chain,cuffs,freedom
+🪏||Shovel||bury,dig,garden,hole,plant,scoop,snow,spade
+#symbols
+🏧||ATM sign||automated,bank,teller
+🚮||Litter in bin sign||
+🚰||Potable water||drinking
+♿||Wheelchair symbol||access
+🚹||Men’s room||bathroom,lavatory,man,restroom,toilet,wc
+🚺||Women’s room||bathroom,lavatory,restroom,toilet,wc,woman
+🚻||Restroom||bathroom,lavatory,toilet,wc
+🚼||Baby symbol||changing
+🚾||Water closet||bathroom,lavatory,restroom,toilet,wc
+🛂||Passport control||
+🛃||Customs||
+🛄||Baggage claim||
+🛅||Left luggage||baggage,locker
+⚠️||Warning|caution,alert|
+🚸||Children crossing||child,pedestrian,traffic
+⛔||No entry||forbidden,not,prohibited,traffic
+🚫||Prohibited|no,forbidden|entry,not
+🚳||No bicycles||bicycle,bike,forbidden,prohibited
+🚭||No smoking||forbidden,not,prohibited
+🚯||No littering||forbidden,litter,not,prohibited
+🚱||Non-potable water||non-drinking
+🚷||No pedestrians||forbidden,not,pedestrian,prohibited
+📵||No mobile phones||cell,forbidden,phone
+🔞||No one under eighteen||18,age restriction,prohibited,underage
+☢️||Radioactive||sign
+☣️||Biohazard||sign
+⬆️||Up arrow||cardinal,direction,north
+↗️||Up-right arrow||direction,intercardinal,northeast
+➡️||Right arrow|next|cardinal,direction,east
+↘️||Down-right arrow||direction,intercardinal,southeast
+⬇️||Down arrow||cardinal,direction,south
+↙️||Down-left arrow||direction,intercardinal,southwest
+⬅️||Left arrow||cardinal,direction,west
+↖️||Up-left arrow||direction,intercardinal,northwest
+↕️||Up-down arrow||
+↔️||Left-right arrow||
+↩️||Right arrow curving left||
+↪️||Left arrow curving right||
+⤴️||Right arrow curving up||
+⤵️||Right arrow curving down||
+🔃||Clockwise vertical arrows||arrow,reload
+🔄||Counterclockwise arrows button|refresh,sync|anticlockwise,arrow,withershins
+🔙||BACK arrow||
+🔚||END arrow||
+🔛||ON! arrow||mark,on!
+🔜||SOON arrow||
+🔝||TOP arrow||up
+🛐||Place of worship||religion
+⚛️||Atom symbol||atheist
+🕉️||Om||hindu,religion
+✡️||Star of David||jew,jewish,religion
+☸️||Wheel of dharma||buddhist,religion
+☯️||Yin yang||religion,tao,taoist
+✝️||Latin cross||christian,religion
+☦️||Orthodox cross||christian,religion
+☪️||Star and crescent||islam,muslim,religion
+☮️||Peace symbol||
+🕎||Menorah||candelabrum,candlestick,religion
+🔯||Dotted six-pointed star||fortune
+🪯||Khanda||religion,sikh
+♈||Aries||ram,zodiac
+♉||Taurus||bull,ox,zodiac
+♊||Gemini||twins,zodiac
+♋||Cancer||crab,zodiac
+♌||Leo||lion,zodiac
+♍||Virgo||zodiac
+♎||Libra||balance,justice,scales,zodiac
+♏||Scorpio||scorpion,scorpius,zodiac
+♐||Sagittarius||archer,zodiac
+♑||Capricorn||goat,zodiac
+♒||Aquarius||bearer,water,zodiac
+♓||Pisces||fish,zodiac
+⛎||Ophiuchus||bearer,serpent,snake,zodiac
+🔀||Shuffle tracks button||arrow,crossed
+🔁||Repeat button||arrow,clockwise
+🔂||Repeat single button||arrow,clockwise,once
+▶️||Play button||arrow,right,triangle
+⏩||Fast-forward button||arrow,double
+⏭️||Next track button||arrow,next scene,triangle
+⏯️||Play or pause button||arrow,right,triangle
+◀️||Reverse button||arrow,left,triangle
+⏪||Fast reverse button||arrow,double,rewind
+⏮️||Last track button||arrow,previous scene,previous track,triangle
+🔼||Upwards button||arrow
+⏫||Fast up button||arrow,double
+🔽||Downwards button||arrow,down
+⏬||Fast down button||arrow,double
+⏸️||Pause button||bar,double,vertical
+⏹️||Stop button||square
+⏺️||Record button||circle
+⏏️||Eject button||
+🎦||Cinema||camera,film,movie
+🔅||Dim button||brightness,low
+🔆||Bright button||brightness
+📶||Antenna bars||bar,cell,mobile,phone
+🛜||Wireless||computer,internet,network,wi-fi,wifi
+📳||Vibration mode||cell,mobile,phone,telephone
+📴||Mobile phone off||cell,telephone
+♀️||Female sign||woman
+♂️||Male sign||man
+⚧️||Transgender symbol||
+✖️||Multiply||cancel,multiplication,sign,x
+➕||Plus|add|+,math,sign
+➖||Minus||-,math,sign
+➗||Divide||division,math,sign
+🟰||Heavy equals sign||equality,math
+♾️||Infinity||forever,unbounded,universal
+‼️||Double exclamation mark||!,!!,bangbang
+⁉️||Exclamation question mark||!,!?,?,interrobang,punctuation
+❓||Red question mark|question|?,punctuation
+❔||White question mark||?,outlined,punctuation
+❕||White exclamation mark||!,outlined,punctuation
+❗||Red exclamation mark|important|!,punctuation
+〰️||Wavy dash||punctuation
+💱||Currency exchange||bank,money
+💲||Heavy dollar sign||currency,money
+⚕️||Medical symbol||aesculapius,medicine,staff
+♻️||Recycling symbol|recycle|
+⚜️||Fleur-de-lis||
+🔱||Trident emblem||anchor,ship,tool
+📛||Name badge||
+🔰||Japanese symbol for beginner||chevron,leaf
+⭕||Hollow red circle||large,o
+✅||Check mark button|done,check,yes,complete|
+☑️||Check box with check||
+✔️||Check mark|done,yes|
+❌||Cross mark|no,wrong,x,cancel|multiplication,multiply
+❎||Cross mark button||square,x
+➰||Curly loop||curl
+➿||Double curly loop||curl
+〽️||Part alternation mark||
+✳️||Eight-spoked asterisk||*
+✴️||Eight-pointed star||*
+❇️||Sparkle||*
+©️||Copyright||c
+®️||Registered||r
+™️||Trade mark||tm,trademark
+#️⃣||Keycap: #||
+*️⃣||Keycap: *||
+0️⃣||Keycap: 0||
+1️⃣||Keycap: 1||
+2️⃣||Keycap: 2||
+3️⃣||Keycap: 3||
+4️⃣||Keycap: 4||
+5️⃣||Keycap: 5||
+6️⃣||Keycap: 6||
+7️⃣||Keycap: 7||
+8️⃣||Keycap: 8||
+9️⃣||Keycap: 9||
+🔟||Keycap: 10||
+🔠||Input latin uppercase||abcd,letters
+🔡||Input latin lowercase||abcd,letters
+🔢||Input numbers||1234
+🔣||Input symbols||
+🔤||Input latin letters||abc,alphabet
+🅰️||A button (blood type)||
+🆎||AB button (blood type)||
+🅱️||B button (blood type)||
+🆑||CL button||
+🆒||COOL button||
+🆓||FREE button||
+ℹ️||Information||i
+🆔||ID button||identity
+Ⓜ️||Circled M||circle
+🆕||NEW button||
+🆖||NG button||
+🅾️||O button (blood type)||
+🆗||OK button|okay|
+🅿️||P button||parking
+🆘||SOS button||help
+🆙||UP! button||mark,up!
+🆚||VS button||versus
+🈁||Japanese “here” button||katakana
+🈂️||Japanese “service charge” button||katakana
+🈷️||Japanese “monthly amount” button||ideograph
+🈶||Japanese “not free of charge” button||ideograph
+🈯||Japanese “reserved” button||ideograph
+🉐||Japanese “bargain” button||ideograph
+🈹||Japanese “discount” button||ideograph
+🈚||Japanese “free of charge” button||ideograph
+🈲||Japanese “prohibited” button||ideograph
+🉑||Japanese “acceptable” button||ideograph
+🈸||Japanese “application” button||ideograph
+🈴||Japanese “passing grade” button||ideograph
+🈳||Japanese “vacancy” button||ideograph
+㊗️||Japanese “congratulations” button||ideograph
+㊙️||Japanese “secret” button||ideograph
+🈺||Japanese “open for business” button||ideograph
+🈵||Japanese “no vacancy” button||ideograph
+🔴||Red circle||geometric
+🟠||Orange circle||
+🟡||Yellow circle||
+🟢||Green circle||
+🔵||Blue circle||geometric
+🟣||Purple circle||
+🟤||Brown circle||
+⚫||Black circle||geometric
+⚪||White circle||geometric
+🟥||Red square||
+🟧||Orange square||
+🟨||Yellow square||
+🟩||Green square||
+🟦||Blue square||
+🟪||Purple square||
+🟫||Brown square||
+⬛||Black large square||geometric
+⬜||White large square||geometric
+◼️||Black medium square||geometric
+◻️||White medium square||geometric
+◾||Black medium-small square||geometric
+◽||White medium-small square||geometric
+▪️||Black small square||geometric
+▫️||White small square||geometric
+🔶||Large orange diamond||geometric
+🔷||Large blue diamond||geometric
+🔸||Small orange diamond||geometric
+🔹||Small blue diamond||geometric
+🔺||Red triangle pointed up||geometric
+🔻||Red triangle pointed down||geometric
+💠||Diamond with a dot||comic,geometric,inside
+🔘||Radio button||geometric
+🔳||White square button||geometric,outlined
+🔲||Black square button||geometric
+🫟||Splatter||drip,holi,ink,liquid,mess,paint,spill,stain
+#flags
+🏁||Chequered flag|finish,race|checkered,racing
+🚩||Triangular flag||post
+🎌||Crossed flags||celebration,cross,japanese
+🏴||Black flag||waving
+🏳️||White flag||waving
+🏳️‍🌈||Rainbow flag|pride,lgbt|
+🏳️‍⚧️||Transgender flag|trans,pride|light blue,pink,white
+🏴‍☠️||Pirate flag|pirate|jolly roger,plunder,treasure
+🇦🇨||Flag: Ascension Island|ac|
+🇦🇩||Flag: Andorra|ad|
+🇦🇪||Flag: United Arab Emirates|ae|
+🇦🇫||Flag: Afghanistan|af|
+🇦🇬||Flag: Antigua & Barbuda|ag|
+🇦🇮||Flag: Anguilla|ai|
+🇦🇱||Flag: Albania|al|
+🇦🇲||Flag: Armenia|am|
+🇦🇴||Flag: Angola|ao|
+🇦🇶||Flag: Antarctica|aq|
+🇦🇷||Flag: Argentina|ar|
+🇦🇸||Flag: American Samoa|as|
+🇦🇹||Flag: Austria|at|
+🇦🇺||Flag: Australia|au|
+🇦🇼||Flag: Aruba|aw|
+🇦🇽||Flag: Åland Islands|ax|
+🇦🇿||Flag: Azerbaijan|az|
+🇧🇦||Flag: Bosnia & Herzegovina|ba|
+🇧🇧||Flag: Barbados|bb|
+🇧🇩||Flag: Bangladesh|bd|
+🇧🇪||Flag: Belgium|be|
+🇧🇫||Flag: Burkina Faso|bf|
+🇧🇬||Flag: Bulgaria|bg|
+🇧🇭||Flag: Bahrain|bh|
+🇧🇮||Flag: Burundi|bi|
+🇧🇯||Flag: Benin|bj|
+🇧🇱||Flag: St. Barthélemy|bl|
+🇧🇲||Flag: Bermuda|bm|
+🇧🇳||Flag: Brunei|bn|
+🇧🇴||Flag: Bolivia|bo|
+🇧🇶||Flag: Caribbean Netherlands|bq|
+🇧🇷||Flag: Brazil|br|
+🇧🇸||Flag: Bahamas|bs|
+🇧🇹||Flag: Bhutan|bt|
+🇧🇻||Flag: Bouvet Island|bv|
+🇧🇼||Flag: Botswana|bw|
+🇧🇾||Flag: Belarus|by|
+🇧🇿||Flag: Belize|bz|
+🇨🇦||Flag: Canada|ca|
+🇨🇨||Flag: Cocos (Keeling) Islands|cc|
+🇨🇩||Flag: Congo - Kinshasa|cd|
+🇨🇫||Flag: Central African Republic|cf|
+🇨🇬||Flag: Congo - Brazzaville|cg|
+🇨🇭||Flag: Switzerland|ch|
+🇨🇮||Flag: Côte d’Ivoire|ci|
+🇨🇰||Flag: Cook Islands|ck|
+🇨🇱||Flag: Chile|cl|
+🇨🇲||Flag: Cameroon|cm|
+🇨🇳||Flag: China|cn|
+🇨🇴||Flag: Colombia|co|
+🇨🇵||Flag: Clipperton Island|cp|
+🇨🇷||Flag: Costa Rica|cr|
+🇨🇺||Flag: Cuba|cu|
+🇨🇻||Flag: Cape Verde|cv|
+🇨🇼||Flag: Curaçao|cw|
+🇨🇽||Flag: Christmas Island|cx|
+🇨🇾||Flag: Cyprus|cy|
+🇨🇿||Flag: Czechia|cz|
+🇩🇪||Flag: Germany|de|
+🇩🇬||Flag: Diego Garcia|dg|
+🇩🇯||Flag: Djibouti|dj|
+🇩🇰||Flag: Denmark|dk|
+🇩🇲||Flag: Dominica|dm|
+🇩🇴||Flag: Dominican Republic|do|
+🇩🇿||Flag: Algeria|dz|
+🇪🇦||Flag: Ceuta & Melilla|ea|
+🇪🇨||Flag: Ecuador|ec|
+🇪🇪||Flag: Estonia|ee|
+🇪🇬||Flag: Egypt|eg|
+🇪🇭||Flag: Western Sahara|eh|
+🇪🇷||Flag: Eritrea|er|
+🇪🇸||Flag: Spain|es|
+🇪🇹||Flag: Ethiopia|et|
+🇪🇺||Flag: European Union|eu|
+🇫🇮||Flag: Finland|fi|
+🇫🇯||Flag: Fiji|fj|
+🇫🇰||Flag: Falkland Islands|fk|
+🇫🇲||Flag: Micronesia|fm|
+🇫🇴||Flag: Faroe Islands|fo|
+🇫🇷||Flag: France|fr|
+🇬🇦||Flag: Gabon|ga|
+🇬🇧||Flag: United Kingdom|gb,uk,britain,england|
+🇬🇩||Flag: Grenada|gd|
+🇬🇪||Flag: Georgia|ge|
+🇬🇫||Flag: French Guiana|gf|
+🇬🇬||Flag: Guernsey|gg|
+🇬🇭||Flag: Ghana|gh|
+🇬🇮||Flag: Gibraltar|gi|
+🇬🇱||Flag: Greenland|gl|
+🇬🇲||Flag: Gambia|gm|
+🇬🇳||Flag: Guinea|gn|
+🇬🇵||Flag: Guadeloupe|gp|
+🇬🇶||Flag: Equatorial Guinea|gq|
+🇬🇷||Flag: Greece|gr|
+🇬🇸||Flag: South Georgia & South Sandwich Islands|gs|
+🇬🇹||Flag: Guatemala|gt|
+🇬🇺||Flag: Guam|gu|
+🇬🇼||Flag: Guinea-Bissau|gw|
+🇬🇾||Flag: Guyana|gy|
+🇭🇰||Flag: Hong Kong SAR China|hk|
+🇭🇲||Flag: Heard & McDonald Islands|hm|
+🇭🇳||Flag: Honduras|hn|
+🇭🇷||Flag: Croatia|hr|
+🇭🇹||Flag: Haiti|ht|
+🇭🇺||Flag: Hungary|hu|
+🇮🇨||Flag: Canary Islands|ic|
+🇮🇩||Flag: Indonesia|id|
+🇮🇪||Flag: Ireland|ie|
+🇮🇱||Flag: Israel|il|
+🇮🇲||Flag: Isle of Man|im|
+🇮🇳||Flag: India|in|
+🇮🇴||Flag: British Indian Ocean Territory|io|
+🇮🇶||Flag: Iraq|iq|
+🇮🇷||Flag: Iran|ir|
+🇮🇸||Flag: Iceland|is|
+🇮🇹||Flag: Italy|it|
+🇯🇪||Flag: Jersey|je|
+🇯🇲||Flag: Jamaica|jm|
+🇯🇴||Flag: Jordan|jo|
+🇯🇵||Flag: Japan|jp|
+🇰🇪||Flag: Kenya|ke|
+🇰🇬||Flag: Kyrgyzstan|kg|
+🇰🇭||Flag: Cambodia|kh|
+🇰🇮||Flag: Kiribati|ki|
+🇰🇲||Flag: Comoros|km|
+🇰🇳||Flag: St. Kitts & Nevis|kn|
+🇰🇵||Flag: North Korea|kp|
+🇰🇷||Flag: South Korea|kr|
+🇰🇼||Flag: Kuwait|kw|
+🇰🇾||Flag: Cayman Islands|ky|
+🇰🇿||Flag: Kazakhstan|kz|
+🇱🇦||Flag: Laos|la|
+🇱🇧||Flag: Lebanon|lb|
+🇱🇨||Flag: St. Lucia|lc|
+🇱🇮||Flag: Liechtenstein|li|
+🇱🇰||Flag: Sri Lanka|lk|
+🇱🇷||Flag: Liberia|lr|
+🇱🇸||Flag: Lesotho|ls|
+🇱🇹||Flag: Lithuania|lt|
+🇱🇺||Flag: Luxembourg|lu|
+🇱🇻||Flag: Latvia|lv|
+🇱🇾||Flag: Libya|ly|
+🇲🇦||Flag: Morocco|ma|
+🇲🇨||Flag: Monaco|mc|
+🇲🇩||Flag: Moldova|md|
+🇲🇪||Flag: Montenegro|me|
+🇲🇫||Flag: St. Martin|mf|
+🇲🇬||Flag: Madagascar|mg|
+🇲🇭||Flag: Marshall Islands|mh|
+🇲🇰||Flag: North Macedonia|mk|
+🇲🇱||Flag: Mali|ml|
+🇲🇲||Flag: Myanmar (Burma)|mm|
+🇲🇳||Flag: Mongolia|mn|
+🇲🇴||Flag: Macao SAR China|mo|
+🇲🇵||Flag: Northern Mariana Islands|mp|
+🇲🇶||Flag: Martinique|mq|
+🇲🇷||Flag: Mauritania|mr|
+🇲🇸||Flag: Montserrat|ms|
+🇲🇹||Flag: Malta|mt|
+🇲🇺||Flag: Mauritius|mu|
+🇲🇻||Flag: Maldives|mv|
+🇲🇼||Flag: Malawi|mw|
+🇲🇽||Flag: Mexico|mx|
+🇲🇾||Flag: Malaysia|my|
+🇲🇿||Flag: Mozambique|mz|
+🇳🇦||Flag: Namibia|na|
+🇳🇨||Flag: New Caledonia|nc|
+🇳🇪||Flag: Niger|ne|
+🇳🇫||Flag: Norfolk Island|nf|
+🇳🇬||Flag: Nigeria|ng|
+🇳🇮||Flag: Nicaragua|ni|
+🇳🇱||Flag: Netherlands|nl|
+🇳🇴||Flag: Norway|no|
+🇳🇵||Flag: Nepal|np|
+🇳🇷||Flag: Nauru|nr|
+🇳🇺||Flag: Niue|nu|
+🇳🇿||Flag: New Zealand|nz|
+🇴🇲||Flag: Oman|om|
+🇵🇦||Flag: Panama|pa|
+🇵🇪||Flag: Peru|pe|
+🇵🇫||Flag: French Polynesia|pf|
+🇵🇬||Flag: Papua New Guinea|pg|
+🇵🇭||Flag: Philippines|ph|
+🇵🇰||Flag: Pakistan|pk|
+🇵🇱||Flag: Poland|pl|
+🇵🇲||Flag: St. Pierre & Miquelon|pm|
+🇵🇳||Flag: Pitcairn Islands|pn|
+🇵🇷||Flag: Puerto Rico|pr|
+🇵🇸||Flag: Palestinian Territories|ps|
+🇵🇹||Flag: Portugal|pt|
+🇵🇼||Flag: Palau|pw|
+🇵🇾||Flag: Paraguay|py|
+🇶🇦||Flag: Qatar|qa|
+🇷🇪||Flag: Réunion|re|
+🇷🇴||Flag: Romania|ro|
+🇷🇸||Flag: Serbia|rs|
+🇷🇺||Flag: Russia|ru|
+🇷🇼||Flag: Rwanda|rw|
+🇸🇦||Flag: Saudi Arabia|sa|
+🇸🇧||Flag: Solomon Islands|sb|
+🇸🇨||Flag: Seychelles|sc|
+🇸🇩||Flag: Sudan|sd|
+🇸🇪||Flag: Sweden|se|
+🇸🇬||Flag: Singapore|sg|
+🇸🇭||Flag: St. Helena|sh|
+🇸🇮||Flag: Slovenia|si|
+🇸🇯||Flag: Svalbard & Jan Mayen|sj|
+🇸🇰||Flag: Slovakia|sk|
+🇸🇱||Flag: Sierra Leone|sl|
+🇸🇲||Flag: San Marino|sm|
+🇸🇳||Flag: Senegal|sn|
+🇸🇴||Flag: Somalia|so|
+🇸🇷||Flag: Suriname|sr|
+🇸🇸||Flag: South Sudan|ss|
+🇸🇹||Flag: São Tomé & Príncipe|st|
+🇸🇻||Flag: El Salvador|sv|
+🇸🇽||Flag: Sint Maarten|sx|
+🇸🇾||Flag: Syria|sy|
+🇸🇿||Flag: Eswatini|sz|
+🇹🇦||Flag: Tristan da Cunha|ta|
+🇹🇨||Flag: Turks & Caicos Islands|tc|
+🇹🇩||Flag: Chad|td|
+🇹🇫||Flag: French Southern Territories|tf|
+🇹🇬||Flag: Togo|tg|
+🇹🇭||Flag: Thailand|th|
+🇹🇯||Flag: Tajikistan|tj|
+🇹🇰||Flag: Tokelau|tk|
+🇹🇱||Flag: Timor-Leste|tl|
+🇹🇲||Flag: Turkmenistan|tm|
+🇹🇳||Flag: Tunisia|tn|
+🇹🇴||Flag: Tonga|to|
+🇹🇷||Flag: Turkey|tr|flag turkiye
+🇹🇹||Flag: Trinidad & Tobago|tt|
+🇹🇻||Flag: Tuvalu|tv|
+🇹🇼||Flag: Taiwan|tw|
+🇹🇿||Flag: Tanzania|tz|
+🇺🇦||Flag: Ukraine|ua|
+🇺🇬||Flag: Uganda|ug|
+🇺🇲||Flag: U.S. Outlying Islands|um|
+🇺🇳||Flag: United Nations|un|
+🇺🇸||Flag: United States|us,usa,america|
+🇺🇾||Flag: Uruguay|uy|
+🇺🇿||Flag: Uzbekistan|uz|
+🇻🇦||Flag: Vatican City|va|
+🇻🇨||Flag: St. Vincent & Grenadines|vc|
+🇻🇪||Flag: Venezuela|ve|
+🇻🇬||Flag: British Virgin Islands|vg|
+🇻🇮||Flag: U.S. Virgin Islands|vi|
+🇻🇳||Flag: Vietnam|vn|
+🇻🇺||Flag: Vanuatu|vu|
+🇼🇫||Flag: Wallis & Futuna|wf|
+🇼🇸||Flag: Samoa|ws|
+🇽🇰||Flag: Kosovo|xk|
+🇾🇪||Flag: Yemen|ye|
+🇾🇹||Flag: Mayotte|yt|
+🇿🇦||Flag: South Africa|za|
+🇿🇲||Flag: Zambia|zm|
+🇿🇼||Flag: Zimbabwe|zw|
+🏴󠁧󠁢󠁥󠁮󠁧󠁿||Flag: England||
+🏴󠁧󠁢󠁳󠁣󠁴󠁿||Flag: Scotland||
+🏴󠁧󠁢󠁷󠁬󠁳󠁿||Flag: Wales||
+🇨🇶||Flag: Sark||

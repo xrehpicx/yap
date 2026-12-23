@@ -37,3 +37,20 @@ drawn from:
 The swipe decoder's weights were fitted to, and its tests include, recordings from
 swipe.futo.org (https://huggingface.co/datasets/futo-org/swipe.futo.org),
 Copyright (c) 2025 FUTO, licensed under the MIT License.
+
+Yap for Android (android/) also includes:
+  - sherpa-onnx (https://github.com/k2-fsa/sherpa-onnx), Apache License 2.0, with ONNX Runtime,
+    MIT License. Fetched when the app is built.
+  - The CAM++ speaker model from 3D-Speaker (https://github.com/modelscope/3D-Speaker),
+    Apache License 2.0. Fetched when the app is built.
+  - A word list from AOSP LatinIME, Copyright The Android Open Source Project, Apache License 2.0.
+  - Next-word statistics counted from the English sentences of Tatoeba (https://tatoeba.org),
+    by its contributors, CC BY 2.0 FR.
+  - The swipe word list and word pairs of Yap for iPhone, drawn from SCOWL
+    (http://wordlist.aspell.net), Copyright 2000-2018 by Kevin Atkinson; Google Books Ngrams
+    (https://books.google.com/ngrams), CC BY 3.0; and Tatoeba, CC BY 2.0 FR. The full notice is in
+    android/app/src/main/assets/dict/ATTRIBUTION.txt.
+  - Swipe decoder weights fitted to, and test recordings from, swipe.futo.org
+    (https://huggingface.co/datasets/futo-org/swipe.futo.org), Copyright (c) 2025 FUTO, MIT License.
+  - Emoji names and aliases from Unicode and CLDR, Copyright 1991-2026 Unicode, Inc., Unicode
+    License v3. The license is in android/app/src/main/assets/emoji/ATTRIBUTION.txt.

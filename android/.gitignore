@@ -1,0 +1,12 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+captures/
+# Fetched and checked by app/build.gradle.kts
+app/libs/*.aar
+app/src/main/assets/models/*.onnx
+*.part

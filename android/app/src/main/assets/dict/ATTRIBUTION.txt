@@ -1,0 +1,19 @@
+en_words.tsv and en_shortcuts.tsv are derived from the AOSP LatinIME English (US)
+word list (packages/inputmethods/LatinIME/dictionaries/en_US_wordlist.combined.gz),
+Copyright The Android Open Source Project, licensed under the Apache License 2.0.
+
+en_next.tsv holds next-word statistics counted by tools/build_next_words.py from the English
+sentences of Tatoeba (https://tatoeba.org), by its contributors, released under CC BY 2.0 FR
+(https://creativecommons.org/licenses/by/2.0/fr/). No sentences are included.
+
+en_glide.txt and en_pairs.txt are the word list and word pairs behind Slide to Type in Yap for
+iPhone, copied by tools/import_keyboard_data.py. They are drawn from:
+  - SCOWL (http://wordlist.aspell.net), Copyright 2000-2018 by Kevin Atkinson. Permission to use,
+    copy, modify, distribute and sell these word lists, the associated scripts, the output created
+    from the scripts, and its documentation for any purpose is hereby granted without fee, provided
+    that the above copyright notice appears in all copies and that both that copyright notice and
+    this permission notice appear in supporting documentation. Kevin Atkinson makes no
+    representations about the suitability of this array for any purpose. It is provided "as is"
+    without express or implied warranty.
+  - Word counts from Google Books Ngrams (https://books.google.com/ngrams), CC BY 3.0
+  - Word and word pair counts from the English sentences of Tatoeba, CC BY 2.0 FR

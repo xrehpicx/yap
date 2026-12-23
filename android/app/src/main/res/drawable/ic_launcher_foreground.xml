@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Concentric subtle pulse rings -->
+    <path
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#28FF5A1F" />
+    <path
+        android:pathData="M54,32 A22,22 0 1,0 54,76 A22,22 0 1,0 54,32 Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#50FF5A1F" />
+    <!-- Flowing sound bars into the signature Yap orange text cursor -->
+    <path
+        android:fillColor="#E8DFD6"
+        android:pathData="M31,47 C31,45.34 32.34,44 34,44 C35.66,44 37,45.34 37,47 L37,61 C37,62.66 35.66,64 34,64 C32.34,64 31,62.66 31,61 Z" />
+    <path
+        android:fillColor="#F5EFE9"
+        android:pathData="M42,39 C42,37.34 43.34,36 45,36 C46.66,36 48,37.34 48,39 L48,69 C48,70.66 46.66,72 45,72 C43.34,72 42,70.66 42,69 Z" />
+    <path
+        android:fillColor="#E8DFD6"
+        android:pathData="M53,43 C53,41.34 54.34,40 56,40 C57.66,40 59,41.34 59,43 L59,65 C59,66.66 57.66,68 56,68 C54.34,68 53,66.66 53,65 Z" />
+    <!-- Signature glowing orange caret -->
+    <path
+        android:fillColor="#FF5A1F"
+        android:pathData="M67,33 C67,31.07 68.57,29.5 70.5,29.5 C72.43,29.5 74,31.07 74,33 L74,75 C74,76.93 72.43,78.5 70.5,78.5 C68.57,78.5 67,76.93 67,75 Z" />
+</vector>
