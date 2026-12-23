@@ -305,6 +305,86 @@ final class YapArtworkCacheTests: XCTestCase {
         XCTAssertEqual(unchanged, .notModified)
     }
 
+    /// A cover allowed with no version could be any version of it: it keeps none, on disk, in
+    /// memory or for the widgets.
+    func testACoverAllowedWithoutAVersionKeepsNothingUnderTheLock() async throws {
+        _ = saveVibes()
+        for missing in [nil, ""] as [String?] {
+            for isDecoded in [true, false] {
+                await fill([2, 3])
+                XCTAssertEqual(Set(store.widgetArtworkIDs()), Set([2, 3].map(id)))
+                if !isDecoded { cache = YapArtworkCache(directory: folder.appendingPathComponent("covers"), widgetStore: store) }
+                let done = cache.seal(allowing: [ref(2, missing), ref(3)])
+                XCTAssertNil(cache.memoryImage(for: ref(2)), "out of memory before anything is awaited")
+                XCTAssertNil(cache.memoryThumbnail(for: ref(2), maxPixel: 168))
+                await done.value
+                XCTAssertEqual([2, 3].filter(onDisk), [3])
+                XCTAssertEqual(store.widgetArtworkIDs(), [id(3)])
+                await cache.seal(allowing: nil).value
+            }
+        }
+
+        // Nor does a file that has lost its version stay for a cover allowed without one.
+        await fill([2])
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("covers/\(id(2)).etag"))
+        cache = YapArtworkCache(directory: folder.appendingPathComponent("covers"), widgetStore: store)
+        await cache.seal(allowing: [ref(2, nil), ref(3)]).value
+        XCTAssertEqual([2, 3].filter(onDisk), [3])
+        XCTAssertEqual(store.widgetArtworkIDs(), [id(3)])
+    }
+
+    /// Asked for with no version, a cover that is here is not found.
+    func testACoverAskedForWithoutAVersionIsNotFound() async throws {
+        _ = saveVibes()
+        await fill([2])
+        for missing in [nil, ""] as [String?] {
+            let reference = ref(2, missing)
+            for isDecoded in [true, false] {
+                if !isDecoded { cache = YapArtworkCache(directory: folder.appendingPathComponent("covers"), widgetStore: store) }
+                XCTAssertNil(cache.memoryImage(for: reference))
+                for pixels in [168, 1024] {
+                    XCTAssertNil(cache.memoryThumbnail(for: reference, maxPixel: pixels))
+                    let seen = await cache.thumbnail(for: reference, maxPixel: pixels, fetch: nil)
+                    XCTAssertNil(seen)
+                }
+                let whole = await cache.cachedImage(for: reference)
+                XCTAssertNil(whole)
+                let isCurrent = await cache.isCurrent(reference)
+                XCTAssertFalse(isCurrent)
+            }
+            // The one that is named is still there.
+            let named = await cache.thumbnail(for: ref(2), maxPixel: 168, fetch: nil)
+            XCTAssertNotNil(named)
+        }
+    }
+
+    /// Nothing is kept unless the version asked for and the one that came are both there and
+    /// the same.
+    func testADownloadWithoutAVersionIsThrownAway() async throws {
+        _ = saveVibes()
+        for (named, sent) in [(nil, nil), (nil, "v"), ("", ""), ("", "v"), ("v", nil), ("v", "")] as [(String?, String?)] {
+            let reference = ref(2, named), label = "\(named ?? "nil") / \(sent ?? "nil")"
+            for policy in [YapArtworkCache.Policy.ifStale, .revalidate] {
+                let (image, outcome) = await cache.load(reference, policy: policy, fetch: answering(.image(picture(), etag: sent)))
+                XCTAssertNil(image, label)
+                XCTAssertEqual(outcome, .failed, label)
+                let ahead = await cache.prefetch(reference, policy: policy, fetch: answering(.image(picture(), etag: sent)))
+                XCTAssertEqual(ahead, .failed, label)
+            }
+            let thumbnail = await cache.thumbnail(for: reference, maxPixel: 168, fetch: answering(.image(picture(), etag: sent)))
+            XCTAssertNil(thumbnail, label)
+            XCTAssertFalse(onDisk(2), label)
+            for version in [named, sent, "v"] { XCTAssertNil(cache.memoryImage(for: ref(2, version)), label) }
+            XCTAssertEqual(store.widgetArtworkIDs(), [], label)
+        }
+        // With no version to hold the answer against, the Mac is not even asked.
+        let (_, outcome) = await cache.load(ref(2, nil)) { id, _ in
+            XCTFail("asked the Mac for \(id)")
+            return nil
+        }
+        XCTAssertEqual(outcome, .failed)
+    }
+
     /// Two versions asked for at once are two requests: neither is given the other's picture.
     func testTwoVersionsOfACoverDoNotShareARequest() async throws {
         let data = picture(), asked = cache!

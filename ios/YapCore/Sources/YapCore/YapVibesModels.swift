@@ -880,6 +880,18 @@ public struct YapArtworkReference: Equatable, Hashable, Sendable {
         self.id = id
         self.etag = etag
     }
+
+    /// Whether this says which version of the cover it means. One that does not could mean any,
+    /// a cover made from Ambient Listening among them, and so stands for none.
+    public var namesAVersion: Bool {
+        etag.map(YapArtwork.isValidEtag) ?? false
+    }
+
+    /// Whether a picture of this version is the very one named here. Never when either side has
+    /// no version: a missing one is not a match for anything, another missing one included.
+    public func names(version: String?) -> Bool {
+        namesAVersion && version == etag
+    }
 }
 
 /// What `GET /v1/artwork/<id>` answered.

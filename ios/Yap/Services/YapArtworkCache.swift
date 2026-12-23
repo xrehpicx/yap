@@ -15,6 +15,7 @@ import YapCore
 /// differ in nothing but the `ETag`. A picture is only read, shown, kept or copied for a
 /// reference whose version is the picture's own: another version on disk is not shown in its
 /// place, and one the Mac answers with instead is thrown away. The newest Vibes will name it.
+/// A version that is missing, on either side, matches nothing (`YapArtworkReference.names`).
 ///
 /// The directory is in Caches, so iOS may empty
 /// it when space is short and it is never part of a backup; Yap itself keeps it under
@@ -174,7 +175,7 @@ actor YapArtworkCache {
         }
 
         private func isHeld(_ reference: YapArtworkReference) -> Bool {
-            versions[reference.id].map { YapArtworkCache.isVersion($0, of: reference) } ?? false
+            versions[reference.id].map { reference.names(version: $0) } ?? false
         }
 
         /// The sizes of another version go first.
@@ -205,20 +206,14 @@ actor YapArtworkCache {
             lock.withLock { allowed != nil }
         }
 
-        /// Whether this very version may be here. One allowed with no version named is allowed
-        /// in any.
+        /// Whether this very version may be here. One allowed with no version named allows
+        /// nothing, and a picture whose version is not known is not allowed.
         func allows(_ reference: YapArtworkReference) -> Bool {
             lock.withLock {
                 guard let allowed else { return true }
-                return allowed.contains(reference) || allowed.contains(YapArtworkReference(id: reference.id))
+                return reference.namesAVersion && allowed.contains(reference)
             }
         }
-    }
-
-    /// Whether a picture of this version is what `reference` names. A reference with no version,
-    /// from a Mac that sent none, names whatever there is.
-    private static func isVersion(_ version: String?, of reference: YapArtworkReference) -> Bool {
-        reference.etag == nil || version == reference.etag
     }
 
     /// - Parameter widgetStore: the shared container the widgets' copies are kept in. Left
@@ -332,7 +327,7 @@ actor YapArtworkCache {
     /// Whether the cover on disk is the version `reference` names.
     func isCurrent(_ reference: YapArtworkReference) -> Bool {
         guard YapArtwork.isValidID(reference.id), hasFile(reference.id) else { return false }
-        return Self.isVersion(storedEtag(reference.id), of: reference)
+        return reference.names(version: storedEtag(reference.id))
     }
 
     private func hasFile(_ id: String) -> Bool {
@@ -359,7 +354,8 @@ actor YapArtworkCache {
         if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: reference) {
             return (image, .cached)
         }
-        guard let fetch else {
+        // With no version named, nothing the Mac could answer would be kept: it is not asked.
+        guard let fetch, reference.namesAVersion else {
             let image = cachedImage(for: reference)
             return (image, image == nil ? .failed : .cached)
         }
@@ -414,7 +410,7 @@ actor YapArtworkCache {
         case .image(let data, let newEtag)?:
             // The Mac sends what the cover is now, which may have been painted from something
             // else since the Vibes named this version of it. That is not kept, and not shown.
-            guard Self.isVersion(newEtag, of: reference), let image = Self.decode(data) else {
+            guard reference.names(version: newEtag), let image = Self.decode(data) else {
                 return (cachedImage(for: reference), .failed)
             }
             store(data, etag: newEtag, id: id)

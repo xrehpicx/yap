@@ -595,6 +595,28 @@ final class YapVibesCoverParityTests: XCTestCase {
         XCTAssertEqual(snapshot(mac([], days: [unnamed])).days[0].artworkId, artwork(2))
     }
 
+    /// A missing version is no wildcard, on either side, and not even for another missing one.
+    func testOnlyTheVersionThatIsNamedIsAMatch() throws {
+        func names(_ named: String?, _ version: String?) -> Bool {
+            YapArtworkReference(id: artwork(1), etag: named).names(version: version)
+        }
+        XCTAssertTrue(names("v1", "v1"))
+        for (named, version) in [
+            ("v1", "v2"), ("v1", nil), ("v1", ""), (nil, "v1"), ("", "v1"), (nil, nil), ("", ""), (nil, ""), ("", nil),
+        ] as [(String?, String?)] {
+            XCTAssertFalse(names(named, version), "\(named ?? "nil") / \(version ?? "nil")")
+        }
+        XCTAssertFalse(YapArtworkReference(id: artwork(1)).namesAVersion)
+
+        // The cache goes by that alone: what is here, what Privacy Lock leaves, what is downloaded.
+        let cache = try code("Yap/Services/YapArtworkCache.swift")
+        XCTAssertTrue(cache.contains("return reference.namesAVersion && allowed.contains(reference)"))
+        XCTAssertTrue(cache.contains("return reference.names(version: storedEtag(reference.id))"))
+        XCTAssertTrue(cache.contains("guard reference.names(version: newEtag), let image"))
+        XCTAssertFalse(cache.contains("etag == nil"))
+        XCTAssertFalse(cache.contains("YapArtworkReference(id: reference.id)"))
+    }
+
     /// A photo that may be shown, on a day whose cover the Mac made from Ambient: the day has the
     /// photo's colors, or none. The hero and the day's page wash themselves in what is there.
     func testNoColorOfAnAmbientCoverIsLeftUnderAPhoto() throws {
