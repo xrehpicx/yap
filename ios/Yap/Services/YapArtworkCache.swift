@@ -8,7 +8,15 @@ import YapCore
 ///
 /// Each cover is two files in `Caches/vibes-artwork/`: the image as the Mac sent it, and the
 /// validator (`ETag`) it came with. A cover already on disk is asked for with
-/// `If-None-Match`, and a `304` costs no bytes. The directory is in Caches, so iOS may empty
+/// `If-None-Match`, and a `304` costs no bytes.
+///
+/// A cover is its id and its version together. The Mac calls a day's cover the same whatever
+/// it was painted from, so one made from Ambient Listening and one made from what was dictated
+/// differ in nothing but the `ETag`. A picture is only read, shown, kept or copied for a
+/// reference whose version is the picture's own: another version on disk is not shown in its
+/// place, and one the Mac answers with instead is thrown away. The newest Vibes will name it.
+///
+/// The directory is in Caches, so iOS may empty
 /// it when space is short and it is never part of a backup; Yap itself keeps it under
 /// `maxImages` covers and `maxBytes`, removing the ones looked at longest ago.
 ///
@@ -16,8 +24,9 @@ import YapCore
 /// is one the Mac answers it does not have (`YapArtworkResponse.gone`): it was deleted there,
 /// or what it was painted from has been locked. A Mac that is out of reach removes nothing.
 ///
-/// Privacy Lock seals the covers it hides (`seal`): they are removed from here and from the
-/// widgets' container, and none of them is fetched or kept again until the lock is off.
+/// Privacy Lock leaves the covers it is told it may (`seal`), by id and version. Everything
+/// else is removed from here and from the widgets' container, whether or not anybody knows
+/// what it is a cover of, and none of it is fetched or kept again until the lock is off.
 ///
 /// Views draw thumbnails (`thumbnail`), decoded at the size they are drawn at.
 ///
@@ -71,7 +80,8 @@ actor YapArtworkCache {
         case downloaded
         /// `404` or `410`: the Mac has no such cover any more, and now neither has this iPhone.
         case gone
-        /// The Mac could not be reached or sent something that is not an image.
+        /// The Mac could not be reached, or sent something that is not an image or not the
+        /// version that was asked for.
         case failed
     }
 
@@ -80,14 +90,14 @@ actor YapArtworkCache {
     private let widgetStore: YapSharedStore?
     private let fileManager = FileManager.default
     private let memory = Memory()
-    private var inFlight: [String: Task<(UIImage?, Outcome), Never>] = [:]
+    private var inFlight: [YapArtworkReference: Task<(UIImage?, Outcome), Never>] = [:]
     /// Goes up when the cache is emptied, so a download that was under way is not kept.
     private var generation = 0
     /// Covers that were purged while a request for them was under way: what comes back is
     /// not kept.
-    private var unwanted = Set<String>()
-    /// The covers Privacy Lock hides. Read and changed without waiting for the actor.
-    private let sealed = Sealed()
+    private var unwanted = Set<YapArtworkReference>()
+    /// What Privacy Lock leaves. Read and changed without waiting for the actor.
+    private let lock = PrivacyLock()
     /// The covers Today's Vibe draws, as the last saved Vibes name them. Read once, and
     /// again after a purge.
     private var widgetIDs: Set<String>?
@@ -102,9 +112,11 @@ actor YapArtworkCache {
 
         private let whole = Memory.cache(bytes: wholeBytes)
         private let small = Memory.cache(bytes: YapArtworkCache.maxMemoryBytes - wholeBytes)
-        /// Which covers were ever put in here: `NSCache` does not say what it holds.
+        /// Which covers were ever put in here, and the version of each: `NSCache` does not say
+        /// what it holds. There is one version of a cover at a time. Held for every look, so a
+        /// picture is never taken for another version of it.
         private let lock = NSLock()
-        private var known = Set<String>()
+        private var versions: [String: String?] = [:]
 
         private static func cache(bytes: Int) -> NSCache<NSString, UIImage> {
             let cache = NSCache<NSString, UIImage>()
@@ -121,59 +133,92 @@ actor YapArtworkCache {
             "\(id)@\(size)" as NSString
         }
 
-        func image(_ id: String) -> UIImage? {
-            whole.object(forKey: id as NSString)
+        func image(_ reference: YapArtworkReference) -> UIImage? {
+            lock.withLock { isHeld(reference) ? whole.object(forKey: reference.id as NSString) : nil }
         }
 
-        func set(_ image: UIImage, id: String) {
-            _ = lock.withLock { known.insert(id) }
-            whole.setObject(image, forKey: id as NSString, cost: Self.cost(image))
+        func set(_ image: UIImage, id: String, version: String?) {
+            lock.withLock {
+                hold(id, version)
+                whole.setObject(image, forKey: id as NSString, cost: Self.cost(image))
+            }
         }
 
-        func thumbnail(_ id: String, size: Int) -> UIImage? {
-            small.object(forKey: Self.key(id, size))
+        func thumbnail(_ reference: YapArtworkReference, size: Int) -> UIImage? {
+            lock.withLock { isHeld(reference) ? small.object(forKey: Self.key(reference.id, size)) : nil }
         }
 
-        func setThumbnail(_ image: UIImage, id: String, size: Int) {
-            _ = lock.withLock { known.insert(id) }
-            small.setObject(image, forKey: Self.key(id, size), cost: Self.cost(image))
+        func setThumbnail(_ image: UIImage, id: String, version: String?, size: Int) {
+            lock.withLock {
+                hold(id, version)
+                small.setObject(image, forKey: Self.key(id, size), cost: Self.cost(image))
+            }
         }
 
-        func ids() -> Set<String> {
-            lock.withLock { known }
+        /// What is held, each as the reference that names exactly that.
+        func references() -> [YapArtworkReference] {
+            lock.withLock { versions.map { YapArtworkReference(id: $0.key, etag: $0.value) } }
         }
 
         /// Every size of a cover.
         func remove(_ id: String) {
-            _ = lock.withLock { known.remove(id) }
+            lock.withLock { drop(id) }
+        }
+
+        func removeAll() {
+            lock.withLock {
+                versions.removeAll()
+                whole.removeAllObjects()
+                small.removeAllObjects()
+            }
+        }
+
+        private func isHeld(_ reference: YapArtworkReference) -> Bool {
+            versions[reference.id].map { YapArtworkCache.isVersion($0, of: reference) } ?? false
+        }
+
+        /// The sizes of another version go first.
+        private func hold(_ id: String, _ version: String?) {
+            if let held = versions[id], held != version { drop(id) }
+            versions[id] = .some(version)
+        }
+
+        private func drop(_ id: String) {
+            versions[id] = nil
             whole.removeObject(forKey: id as NSString)
             for size in YapArtworkCache.thumbnailSizes {
                 small.removeObject(forKey: Self.key(id, size))
             }
         }
+    }
 
-        func removeAll() {
-            lock.withLock { known.removeAll() }
-            whole.removeAllObjects()
-            small.removeAllObjects()
+    /// The covers there may be while Privacy Lock is on; `nil` while it is off.
+    private final class PrivacyLock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var allowed: Set<YapArtworkReference>?
+
+        func set(_ next: Set<YapArtworkReference>?) {
+            lock.withLock { allowed = next }
+        }
+
+        var isOn: Bool {
+            lock.withLock { allowed != nil }
+        }
+
+        /// Whether this very version may be here. One allowed with no version named is allowed
+        /// in any.
+        func allows(_ reference: YapArtworkReference) -> Bool {
+            lock.withLock {
+                guard let allowed else { return true }
+                return allowed.contains(reference) || allowed.contains(YapArtworkReference(id: reference.id))
+            }
         }
     }
 
-    private final class Sealed: @unchecked Sendable {
-        private let lock = NSLock()
-        private var ids = Set<String>()
-
-        func set(_ next: Set<String>) {
-            lock.withLock { ids = next }
-        }
-
-        func all() -> Set<String> {
-            lock.withLock { ids }
-        }
-
-        func contains(_ id: String) -> Bool {
-            lock.withLock { ids.contains(id) }
-        }
+    /// Whether a picture of this version is what `reference` names. A reference with no version,
+    /// from a Mac that sent none, names whatever there is.
+    private static func isVersion(_ version: String?, of reference: YapArtworkReference) -> Bool {
+        reference.etag == nil || version == reference.etag
     }
 
     /// - Parameter widgetStore: the shared container the widgets' copies are kept in. Left
@@ -189,26 +234,37 @@ actor YapArtworkCache {
     // MARK: - Reading
 
     /// A cover that is already decoded, without waiting.
-    nonisolated func memoryImage(for id: String) -> UIImage? {
-        memory.image(id)
+    nonisolated func memoryImage(for reference: YapArtworkReference) -> UIImage? {
+        lock.allows(reference) ? memory.image(reference) : nil
     }
 
-    /// Privacy Lock hides these covers, and no others. From this call on none of them is
-    /// fetched, read or copied for the widgets, and none is in memory; their files, and the
-    /// widgets' copies, go as soon as the cache gets to it. An empty set is the lock switched
-    /// off: a cover is then fetched again when it is looked at.
+    /// Privacy Lock leaves these covers, in these versions, and no others. From this call on
+    /// nothing else is fetched, read or copied for the widgets, and nothing else is in memory;
+    /// the files, and the widgets' copies, go as soon as the cache gets to it. An empty set
+    /// leaves none, which is right when it is not known what the covers here are of. `nil` is
+    /// the lock switched off: a cover is then fetched again when it is looked at.
     @discardableResult
-    nonisolated func seal(_ ids: Set<String>) -> Task<Void, Never> {
-        sealed.set(ids)
-        ids.forEach(memory.remove)
+    nonisolated func seal(allowing allowed: Set<YapArtworkReference>?) -> Task<Void, Never> {
+        lock.set(allowed)
+        for held in memory.references() where !lock.allows(held) { memory.remove(held.id) }
         return Task { await self.removeSealed() }
     }
 
     /// Also what was being written, or decoded, while the covers were sealed: that was done by
     /// the time this has its turn.
     private func removeSealed() {
-        for id in sealed.all() where YapArtwork.isValidID(id) {
-            removeFiles(id)
+        guard lock.isOn else { return }
+        let held = memory.references()
+        for reference in held where !lock.allows(reference) { memory.remove(reference.id) }
+        let left = Set(memory.references().map(\.id))
+        let files = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
+        let ids = Set(files.map { ($0 as NSString).deletingPathExtension })
+            .union(widgetStore?.widgetArtworkIDs() ?? [])
+        for id in ids where YapArtwork.isValidID(id) {
+            // The widgets' copy was made from the file, or, with the file gone, from the decoded
+            // cover. With neither there is nothing to say which version it is.
+            let isAllowed = hasFile(id) ? lock.allows(YapArtworkReference(id: id, etag: storedEtag(id))) : left.contains(id)
+            if !isAllowed { removeFiles(id) }
         }
     }
 
@@ -218,45 +274,50 @@ actor YapArtworkCache {
     }
 
     /// A cover that is already decoded at this size, without waiting.
-    nonisolated func memoryThumbnail(for id: String, maxPixel: Int) -> UIImage? {
+    nonisolated func memoryThumbnail(for reference: YapArtworkReference, maxPixel: Int) -> UIImage? {
         let size = Self.thumbnailSize(for: maxPixel)
-        return size == Self.maxPixels ? memoryImage(for: id) : memory.thumbnail(id, size: size)
+        guard size < Self.maxPixels else { return memoryImage(for: reference) }
+        return lock.allows(reference) ? memory.thumbnail(reference, size: size) : nil
     }
 
     /// The cover for `reference`, decoded no larger than it is drawn. From disk when that is
-    /// the version the Vibes named, and from the Mac otherwise. A Mac that cannot be reached
-    /// leaves whatever is here; `nil` means there is no cover, and one that was shown is to
-    /// be taken down.
+    /// the version the Vibes named, and from the Mac otherwise. `nil` means there is no such
+    /// cover here, and one that was shown is to be taken down; a Mac that cannot be reached
+    /// removes nothing.
     func thumbnail(for reference: YapArtworkReference, maxPixel: Int, fetch: Fetcher?) async -> UIImage? {
-        guard YapArtwork.isValidID(reference.id), !sealed.contains(reference.id) else { return nil }
+        guard YapArtwork.isValidID(reference.id), lock.allows(reference) else { return nil }
         if let fetch, !isCurrent(reference) {
             _ = await load(reference, fetch: fetch)
         }
-        return cachedThumbnail(for: reference.id, size: Self.thumbnailSize(for: maxPixel))
+        return cachedThumbnail(for: reference, size: Self.thumbnailSize(for: maxPixel))
     }
 
-    private func cachedThumbnail(for id: String, size: Int) -> UIImage? {
-        guard size < Self.maxPixels else { return cachedImage(for: id) }
-        if let image = memory.thumbnail(id, size: size) {
+    private func cachedThumbnail(for reference: YapArtworkReference, size: Int) -> UIImage? {
+        guard size < Self.maxPixels else { return cachedImage(for: reference) }
+        guard lock.allows(reference) else { return nil }
+        let id = reference.id
+        if let image = memory.thumbnail(reference, size: size) {
             // The smallest is too small to make the widgets' copy from.
             refreshWidgetCopy(of: id, decoded: size >= YapWidgetArtwork.maxPixels ? image : nil)
             return image
         }
-        guard let data = try? Data(contentsOf: imageURL(id), options: .mappedIfSafe) else { return nil }
+        guard isCurrent(reference),
+              let data = try? Data(contentsOf: imageURL(id), options: .mappedIfSafe) else { return nil }
         guard let image = Self.decode(data, maxPixels: size) else {
             removeFiles(id)
             return nil
         }
-        memory.setThumbnail(image, id: id, size: size)
+        memory.setThumbnail(image, id: id, version: storedEtag(id), size: size)
         touch(id)
         refreshWidgetCopy(of: id, data: data)
         return image
     }
 
-    /// The cover on disk, whatever its version, without asking the Mac.
-    func cachedImage(for id: String) -> UIImage? {
-        guard YapArtwork.isValidID(id), !sealed.contains(id) else { return nil }
-        if let image = memory.image(id) {
+    /// The cover that is here, in the version `reference` names, without asking the Mac.
+    func cachedImage(for reference: YapArtworkReference) -> UIImage? {
+        let id = reference.id
+        guard YapArtwork.isValidID(id), lock.allows(reference) else { return nil }
+        if let image = memory.image(reference) {
             // Decoded already, so the file is not read, and the widgets' copy would be
             // forgotten: never marked as used, and never made again once it had to make
             // room. A cover Yap goes on showing from memory stays a cover on the widget,
@@ -264,20 +325,23 @@ actor YapArtworkCache {
             refreshWidgetCopy(of: id, decoded: image)
             return image
         }
+        guard isCurrent(reference) else { return nil }
         return loadFromDisk(id)
     }
 
     /// Whether the cover on disk is the version `reference` names.
     func isCurrent(_ reference: YapArtworkReference) -> Bool {
-        guard YapArtwork.isValidID(reference.id), fileManager.fileExists(atPath: imageURL(reference.id).path) else {
-            return false
-        }
-        guard let wanted = reference.etag else { return true }
-        return storedEtag(reference.id) == wanted
+        guard YapArtwork.isValidID(reference.id), hasFile(reference.id) else { return false }
+        return Self.isVersion(storedEtag(reference.id), of: reference)
+    }
+
+    private func hasFile(_ id: String) -> Bool {
+        fileManager.fileExists(atPath: imageURL(id).path)
     }
 
     /// The cover for `reference`: from disk when that is good enough, from the Mac otherwise.
-    /// When the Mac cannot be reached, whatever is on disk is still returned.
+    /// When the Mac cannot be reached, the cover on disk is still returned if it is the version
+    /// that was asked for.
     func image(for reference: YapArtworkReference, policy: Policy = .ifStale, fetch: Fetcher?) async -> UIImage? {
         await load(reference, policy: policy, fetch: fetch).0
     }
@@ -290,29 +354,31 @@ actor YapArtworkCache {
     ) async -> (UIImage?, Outcome) {
         let id = reference.id
         // An id that is not 32 lowercase hex characters never becomes a file name or a path.
-        guard YapArtwork.isValidID(id), !sealed.contains(id) else { return (nil, .failed) }
+        guard YapArtwork.isValidID(id), lock.allows(reference) else { return (nil, .failed) }
 
-        if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id) {
+        if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: reference) {
             return (image, .cached)
         }
         guard let fetch else {
-            let image = cachedImage(for: id)
+            let image = cachedImage(for: reference)
             return (image, image == nil ? .failed : .cached)
         }
-        // Several views asking for the same cover share one request.
-        if let running = inFlight[id] {
+        // Several views asking for the same cover share one request. Another version of it is
+        // another cover.
+        if let running = inFlight[reference] {
             return await running.value
         }
-        let task = Task { await self.download(id, fetch: fetch) }
-        inFlight[id] = task
+        let task = Task { await self.download(reference, fetch: fetch) }
+        inFlight[reference] = task
         let result = await task.value
-        inFlight[id] = nil
+        inFlight[reference] = nil
         return result
     }
 
     /// Has the cover on disk, ready for when it is looked at. One that is there in the right
     /// version is not decoded for it.
     func prefetch(_ reference: YapArtworkReference, policy: Policy = .ifStale, fetch: Fetcher?) async -> Outcome {
+        guard lock.allows(reference) else { return .failed }
         if policy == .ifStale, isCurrent(reference) {
             touch(reference.id)
             refreshWidgetCopy(of: reference.id)
@@ -321,35 +387,42 @@ actor YapArtworkCache {
         return await load(reference, policy: policy, fetch: fetch).1
     }
 
-    private func download(_ id: String, fetch: Fetcher) async -> (UIImage?, Outcome) {
-        let onDisk = fileManager.fileExists(atPath: imageURL(id).path)
+    private func download(_ reference: YapArtworkReference, fetch: Fetcher) async -> (UIImage?, Outcome) {
+        let id = reference.id
         // Only a cover that is really there may be answered with "not modified".
-        let etag = onDisk ? storedEtag(id) : nil
+        let etag = hasFile(id) ? storedEtag(id) : nil
         let startedIn = generation
         let response = await fetch(id, etag)
         // Emptied while the request was under way (unpaired): this cover is not wanted.
         guard startedIn == generation else { return (nil, .failed) }
         // The Vibes stopped naming it meanwhile: neither is this one.
-        guard unwanted.remove(id) == nil else { return (nil, .failed) }
+        guard unwanted.remove(reference) == nil else { return (nil, .failed) }
         // Privacy Lock came on meanwhile, and hides it.
-        guard !sealed.contains(id) else { return (nil, .failed) }
+        guard lock.allows(reference) else { return (nil, .failed) }
         switch response {
         case .notModified?:
             touch(id)
-            // Reading it sees to the widgets' copy as well, from memory or from the file.
-            if let image = cachedImage(for: id) {
+            // Reading it sees to the widgets' copy as well, from memory or from the file. It is
+            // not read when it is the copy here, and not the version asked for, that the Mac
+            // still has.
+            if let image = cachedImage(for: reference) {
                 return (image, .notModified)
             }
             // The file went missing between the two: nothing to show this time.
-            removeFiles(id)
+            if !hasFile(id) { removeFiles(id) }
             return (nil, .failed)
         case .image(let data, let newEtag)?:
-            guard let image = Self.decode(data) else { return (cachedImage(for: id), .failed) }
+            // The Mac sends what the cover is now, which may have been painted from something
+            // else since the Vibes named this version of it. That is not kept, and not shown.
+            guard Self.isVersion(newEtag, of: reference), let image = Self.decode(data) else {
+                return (cachedImage(for: reference), .failed)
+            }
             store(data, etag: newEtag, id: id)
             // The smaller ones in memory are of the version before.
             memory.remove(id)
-            memory.set(image, id: id)
-            mirrorForWidgets(data, id: id)
+            memory.set(image, id: id, version: newEtag)
+            // Nor does the widgets' copy stay one of the version before.
+            if !mirrorForWidgets(data, id: id) { removeWidgetCopy(id) }
             return (image, .downloaded)
         case .gone?:
             // Off the disk, out of memory and out of the widgets' container, now.
@@ -357,7 +430,7 @@ actor YapArtworkCache {
             NotificationCenter.default.post(name: Self.artworkGone, object: id)
             return (nil, .gone)
         case nil:
-            return (cachedImage(for: id), .failed)
+            return (cachedImage(for: reference), .failed)
         }
     }
 
@@ -384,7 +457,7 @@ actor YapArtworkCache {
             removeFiles(id)
             return nil
         }
-        memory.set(image, id: id)
+        memory.set(image, id: id, version: storedEtag(id))
         touch(id)
         refreshWidgetCopy(of: id, data: data)
         return image
@@ -392,15 +465,18 @@ actor YapArtworkCache {
 
     private func store(_ data: Data, etag: String?, id: String) {
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The version goes first and comes last: if Yap ends in between, the picture there is
+        // has none, and is not taken for the one before.
+        try? fileManager.removeItem(at: etagURL(id))
         do {
             try data.write(to: imageURL(id), options: .atomic)
         } catch {
+            // The one before is not left to be taken for this one.
+            try? fileManager.removeItem(at: imageURL(id))
             return
         }
         if let etag, YapArtwork.isValidEtag(etag) {
             try? Data(etag.utf8).write(to: etagURL(id), options: .atomic)
-        } else {
-            try? fileManager.removeItem(at: etagURL(id))
         }
         prune(keeping: id)
     }
@@ -410,10 +486,13 @@ actor YapArtworkCache {
         try? fileManager.removeItem(at: etagURL(id))
         memory.remove(id)
         // A cover that is gone is not left behind for the widgets.
-        if let widgetStore, widgetStore.hasWidgetArtwork(id: id) {
-            widgetStore.removeWidgetArtwork(id: id)
-            announceWidgetArtworkChange()
-        }
+        removeWidgetCopy(id)
+    }
+
+    private func removeWidgetCopy(_ id: String) {
+        guard let widgetStore, widgetStore.hasWidgetArtwork(id: id) else { return }
+        widgetStore.removeWidgetArtwork(id: id)
+        announceWidgetArtworkChange()
     }
 
     /// Marks a cover as just used, which is what the pruning goes by.
@@ -438,7 +517,7 @@ actor YapArtworkCache {
                 continue
             }
             guard file.pathExtension == "img" else {
-                if !fileManager.fileExists(atPath: imageURL(id).path) { try? fileManager.removeItem(at: file) }
+                if !hasFile(id) { try? fileManager.removeItem(at: file) }
                 continue
             }
             let values = try? file.resourceValues(forKeys: Set(keys))
@@ -463,10 +542,10 @@ actor YapArtworkCache {
     /// widgets' container, which keeps no more than the covers Today's Vibe draws. Called with
     /// what the Mac's newest Vibes name, once they are saved.
     func purge(keeping keep: Set<String>) {
-        unwanted.formUnion(inFlight.keys.filter { !keep.contains($0) })
+        unwanted.formUnion(inFlight.keys.filter { !keep.contains($0.id) })
         let files = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
         // In memory too, with no file: iOS may have emptied Caches under a cover still decoded.
-        let ids = Set(files.map { ($0 as NSString).deletingPathExtension }).union(memory.ids())
+        let ids = Set(files.map { ($0 as NSString).deletingPathExtension }).union(memory.references().map(\.id))
         for id in ids where YapArtwork.isValidID(id) && !keep.contains(id) {
             removeFiles(id)
         }
@@ -529,7 +608,6 @@ actor YapArtworkCache {
     @discardableResult
     private func mirrorForWidgets(_ data: Data, id: String) -> Bool {
         guard let widgetStore else { return false }
-        guard !sealed.contains(id) else { return false }
         // The Mac made this cover from a photo Privacy Lock hides: no copy, lock on or off.
         let privateIDs = widgetStore.privateCoverArtworkIDs()
         guard !privateIDs.contains(id) else {

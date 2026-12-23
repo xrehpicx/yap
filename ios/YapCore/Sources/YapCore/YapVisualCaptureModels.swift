@@ -295,7 +295,12 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     /// Privacy Lock keeps this photo off a day's cover: it shows words, or it is an Ambient
     /// moment. Only a picture taken to be a cover is left.
     public var isHiddenByPrivacyLock: Bool {
-        showsWriting || kind == .ambientPhoto || macReceipt?.attachedTo == YapMediaReceipt.ambientAttachment
+        showsWriting || isFromAmbient
+    }
+
+    /// Taken in an Ambient moment, or filed under one by the Mac.
+    var isFromAmbient: Bool {
+        kind == .ambientPhoto || macReceipt?.attachedTo == YapMediaReceipt.ambientAttachment
     }
 
     /// The Mac makes this photo its day's cover when it arrives: the Mac goes by the switch
@@ -1368,10 +1373,11 @@ public extension YapLocalVibesBuilder {
     /// there is a Mac, so a cover lands on the same day the Mac files it under.
     ///
     /// With Privacy Lock on, a photo with writing in it, or of an Ambient moment, is not
-    /// shown (`isHiddenByPrivacyLock`): the day keeps its colors and loses the picture and
-    /// the caption. That goes for the Mac's cover of the day as well. Once such a photo was
-    /// sent, the Mac's cover of that day is a copy of it, and `GET /v1/vibes` names it like
-    /// any other artwork; it would be drawn the moment the photo here is held back.
+    /// shown (`isHiddenByPrivacyLock`): the day keeps its colors, unless they are Ambient's,
+    /// and loses the picture and the caption. That goes for the Mac's cover of the day as
+    /// well. Once such a photo was sent, the Mac's cover of that day is a copy of it, and
+    /// `GET /v1/vibes` names it like any other artwork; it would be drawn the moment the
+    /// photo here is held back.
     ///
     /// With "Real-Photo Day Covers" off (`useRealPhotoDayCovers`), no photo is a cover: a
     /// day keeps the cover the Mac painted for it, or its colors when there is none. The
@@ -1411,6 +1417,9 @@ public extension YapLocalVibesBuilder {
         calendar: Calendar = .current
     ) -> YapVibesSnapshot {
         var copy = snapshot
+        // First, while the colors on a day are still the Mac's: a photo that has none of its own
+        // would otherwise leave those of an Ambient cover on it.
+        if privacyLockEnabled { copy.days = copy.days.map(\.withoutAmbientCover) }
         var lockedArtwork = Set<String>()
         var lockedDays = Set<String>()
         // The Mac's cover of a day is still the photo as it was, until the Mac has dropped it or
@@ -1506,7 +1515,9 @@ public extension YapLocalVibesBuilder {
                     title: date.map { YapVibesDates.dayTitle(for: $0, calendar: calendar) } ?? key
                 )
             }
-            if let palette = moment.dominantPalette {
+            // The colors of writing say nothing about what was written. Those of a photo taken
+            // while listening are Ambient's, and stay behind the lock with it.
+            if let palette = moment.dominantPalette, !(hidden && moment.isFromAmbient) {
                 day.palette = palette
             }
             if !hidden {

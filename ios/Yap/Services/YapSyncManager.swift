@@ -1056,12 +1056,14 @@ final class YapSyncManager: ObservableObject {
 
         artworkUnreachableUntil = nil
         store.saveVibesSnapshot(snapshot)
+        // Under Privacy Lock nothing made from Ambient Listening is kept or fetched ahead. The
+        // cache knows which covers those are before anything shows these Vibes.
+        let sealing = sealArtwork(of: snapshot)
         if snapshot != macVibes {
             macVibes = snapshot
         }
-        // Under Privacy Lock nothing made from Ambient Listening is kept or fetched ahead.
-        let sealed = sealArtwork(of: snapshot)
-        await artwork.purge(keeping: snapshot.referencedArtworkIDs().subtracting(sealed))
+        await sealing.value
+        await artwork.purge(keeping: snapshot.referencedArtworkIDs())
         let shown = hidesPrivateArtwork ? YapLocalVibesBuilder.redacted(snapshot) : snapshot
         let covers = await prefetchArtwork(for: shown, policy: reason == .userRefresh ? .revalidate : .ifStale)
         // Counts only: never a title, a caption or a summary.
@@ -1110,19 +1112,15 @@ final class YapSyncManager: ObservableObject {
         isPrivacyLocked ?? store.loadPrivacyLockEnabled()
     }
 
-    /// Has the cache refuse the covers Privacy Lock hides: the ones made from Ambient moments,
-    /// and from the photos it keeps off a day. Returns which those are; none with the lock off.
+    /// With Privacy Lock on, has the cache keep nothing but the covers these Vibes say are not
+    /// made from Ambient moments, nor from the photos the lock keeps off a day. With no Vibes on
+    /// file nothing says what a cover that is still here was made from, and all of them go.
     @discardableResult
-    private func sealArtwork(of snapshot: YapVibesSnapshot?) -> Set<String> {
-        var ids = Set<String>()
-        if hidesPrivateArtwork {
-            let known = store.privateCoverArtworkIDs()
-            ids = snapshot?.artworkIDsSealedByPrivacyLock(
-                privateCoverArtworkIDs: known, privateCoverDays: store.privateCoverDays()
-            ) ?? known
-        }
-        artwork.seal(ids)
-        return ids
+    private func sealArtwork(of snapshot: YapVibesSnapshot?) -> Task<Void, Never> {
+        guard hidesPrivateArtwork else { return artwork.seal(allowing: nil) }
+        return artwork.seal(allowing: snapshot?.artworkAllowedUnderPrivacyLock(
+            privateCoverArtworkIDs: store.privateCoverArtworkIDs(), privateCoverDays: store.privateCoverDays()
+        ) ?? [])
     }
 
     /// Fetches one cover from the paired Mac, conditionally when `cachedEtag` is given.

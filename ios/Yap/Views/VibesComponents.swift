@@ -154,6 +154,18 @@ struct YapArtworkView: View {
         "photo:\(filename)"
     }
 
+    /// The version is part of it: the Mac calls a day's cover the same whatever is on it.
+    private static func coverID(_ reference: YapArtworkReference) -> String {
+        "\(reference.id)@\(reference.etag ?? "")"
+    }
+
+    /// Whether the picture that is up is one this view was given, and not one of a cover it was
+    /// given before.
+    private var isShowingItsOwn: Bool {
+        guard let shownID else { return false }
+        return shownID == localCoverFilename.map(Self.localID) || shownID == reference.map(Self.coverID)
+    }
+
     init(
         reference: YapArtworkReference?,
         palette: YapVibesPalette,
@@ -172,16 +184,16 @@ struct YapArtworkView: View {
             _image = State(initialValue: photo)
             _shownID = State(initialValue: Self.localID(localCoverFilename))
         } else {
-            let ready = reference.flatMap { YapArtworkCache.shared.memoryThumbnail(for: $0.id, maxPixel: maxPixel) }
+            let ready = reference.flatMap { YapArtworkCache.shared.memoryThumbnail(for: $0, maxPixel: maxPixel) }
             _image = State(initialValue: ready)
-            _shownID = State(initialValue: ready == nil ? nil : reference?.id)
+            _shownID = State(initialValue: ready == nil ? nil : reference.map(Self.coverID))
         }
     }
 
     var body: some View {
         VibePaletteGradient(palette: palette)
             .overlay {
-                if let image {
+                if let image, isShowingItsOwn {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
@@ -197,7 +209,8 @@ struct YapArtworkView: View {
                 NotificationCenter.default.publisher(for: YapArtworkCache.artworkGone).receive(on: DispatchQueue.main)
             ) { note in
                 // The Mac has taken it back: it does not stay up here either.
-                guard let shownID, note.object as? String == shownID else { return }
+                guard let reference, note.object as? String == reference.id,
+                      shownID == Self.coverID(reference) else { return }
                 withAnimation(.easeInOut(duration: 0.35)) { image = nil }
             }
     }
@@ -230,12 +243,14 @@ struct YapArtworkView: View {
             return
         }
         let cache = sync.artwork
-        if shownID != reference.id {
-            // A different cover: never leave the last one up under a new title.
-            image = cache.memoryThumbnail(for: reference.id, maxPixel: maxPixel)
-            shownID = reference.id
+        let id = Self.coverID(reference)
+        if shownID != id {
+            // A different cover, or another version of it: never leave the last one up under a
+            // new title.
+            image = cache.memoryThumbnail(for: reference, maxPixel: maxPixel)
+            shownID = id
         }
-        // What is on this iPhone first, whatever its version.
+        // What is on this iPhone first.
         if let cached = await cache.thumbnail(for: reference, maxPixel: maxPixel, fetch: nil), !Task.isCancelled {
             show(cached)
         }

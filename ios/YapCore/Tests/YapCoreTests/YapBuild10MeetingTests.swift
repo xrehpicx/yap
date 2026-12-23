@@ -1360,14 +1360,14 @@ final class YapBuild10MeetingTests: XCTestCase {
         _ = await files.make(meetingID: "e", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("e".utf8) }
         XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "e.jpg", "e.sig"])
 
-        // More kept hold of than there is room for: they stay, all of them, and are
-        // not composed again; everything else goes. (The app never names that many.)
+        // More kept hold of than there is room for: the room is what counts, and the most
+        // wanted have it, after the one just made. (The app never names that many.)
         files.keep(["c", "d", "e", "f"])
         _ = await files.make(meetingID: "f", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("f".utf8) }
         _ = await files.make(meetingID: "g", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("g".utf8) }
-        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "e.jpg", "e.sig", "f.jpg", "f.sig", "g.jpg", "g.sig"])
+        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "g.jpg", "g.sig"])
         _ = await files.make(meetingID: "h", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("h".utf8) }
-        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "e.jpg", "e.sig", "f.jpg", "f.sig", "h.jpg", "h.sig"])
+        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "h.jpg", "h.sig"])
 
         // No more than `maxKept` are held on to, the first ones named.
         let (wide, cleanupWide) = makeCoverFiles()
@@ -1496,14 +1496,16 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertEqual(files.record(for: "iphone-a"), "0:s2:#000000:#111111:#222222")
         XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
 
-        // The picture's bytes are written before `disk` is taken and never after, and
-        // under a name in the covers' own directory.
+        // The picture's bytes are written with `disk` held and never before, and under a
+        // name in the covers' own directory.
         let source = code(try source("YapCore/Sources/YapCore/YapMeetingCoverFiles.swift"))
         let write = block(in: source, from: "private nonisolated func write(_ data: Data, record: String, name: String, token: Token) -> URL? {")
         let heldAt = try XCTUnwrap(write.range(of: "disk.withLock"))
-        XCTAssertEqual(write.components(separatedBy: "data.write(").count, 2)
-        XCTAssertTrue(write[..<heldAt.lowerBound].contains("try data.write(to: staged)"))
-        XCTAssertFalse(write[heldAt.lowerBound...].contains("data.write("))
+        XCTAssertEqual(write.components(separatedBy: "stage(data, staged)").count, 2)
+        for onDisk in ["createDirectory(", "stage(", "place(", ".write("] {
+            XCTAssertFalse(write[..<heldAt.lowerBound].contains(onDisk), onDisk)
+            XCTAssertTrue(write[heldAt.lowerBound...].contains(onDisk), onDisk)
+        }
         XCTAssertTrue(write.contains("let staged = directory.appendingPathComponent("))
         XCTAssertFalse(source.contains("temporaryDirectory"))
     }
@@ -1628,8 +1630,8 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertEqual(again, files.coverURL(for: "iphone-3"))
         XCTAssertEqual(onDisk(files), ["iphone-2.jpg", "iphone-2.sig", "iphone-3.jpg", "iphone-3.sig"])
 
-        // The directory is read with nothing held, and so is the picture written: what
-        // `remove` can wait for is a rename, or one cover being removed.
+        // The directory is read with nothing held: what `remove` can wait for is one picture
+        // being written, or one cover being removed.
         let source = code(try source("YapCore/Sources/YapCore/YapMeetingCoverFiles.swift"))
         let prune = block(in: source, from: "private nonisolated func prune(keeping made: String) {")
         let firstHeld = try XCTUnwrap(prune.range(of: "disk.withLock"))
@@ -1642,10 +1644,14 @@ final class YapBuild10MeetingTests: XCTestCase {
             XCTAssertFalse(body.contains("contentsOfDirectory") || body.contains("for "), body)
         }
         let write = block(in: source, from: "private nonisolated func write(_ data: Data, record: String, name: String, token: Token) -> URL? {")
-        let stagedAt = try XCTUnwrap(write.range(of: "data.write(to: staged)"))
+        // The token is looked at first of all in there: nothing is on disk before it.
         let heldAt = try XCTUnwrap(write.range(of: "disk.withLock"))
-        XCTAssertLessThan(stagedAt.lowerBound, heldAt.lowerBound)
-        XCTAssertTrue(write[heldAt.lowerBound...].contains("guard ledger.isCurrent(token, name) else { return nil }"))
+        let looked = try XCTUnwrap(write.range(of: "guard ledger.isCurrent(token, name) else { return nil }"))
+        let createdAt = try XCTUnwrap(write.range(of: "createDirectory("))
+        let stagedAt = try XCTUnwrap(write.range(of: "stage(data, staged)"))
+        XCTAssertLessThan(heldAt.lowerBound, looked.lowerBound)
+        XCTAssertLessThan(looked.lowerBound, createdAt.lowerBound)
+        XCTAssertLessThan(createdAt.lowerBound, stagedAt.lowerBound)
         XCTAssertTrue(write[heldAt.lowerBound...].contains("guard place(staged.path, url.path) == 0 else { return nil }"))
         // What is known of a cover is not read from disk under the lock a removal takes.
         let record = block(in: source, from: "func record(_ name: String, read: () -> String?) -> String? {")

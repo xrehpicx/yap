@@ -410,7 +410,7 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
     /// day's Ambient moments, or a photo taken in one. One it says nothing about is taken for
     /// one of those on a day that had any.
     public var hasAmbientCover: Bool {
-        guard artworkId != nil || caption != nil else { return false }
+        guard artworkId != nil || caption != nil || artworkSource != nil else { return false }
         switch artworkSource {
         case "home": return false
         case "ambient": return true
@@ -418,17 +418,30 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
         }
     }
 
-    /// The day as Privacy Lock lists it: with no cover made from Ambient Listening, nothing of
-    /// its caption or its colors, and the lock in place of any cover that would be composed.
-    public var sealingCover: YapVibesDay {
+    /// The day without the cover the Mac made from Ambient Listening: nothing of its caption or
+    /// of its colors either, whatever else is on the day. A photo is put on it after this, with
+    /// its own colors or with none (`YapLocalVibesBuilder.applyingDayCovers`).
+    public var withoutAmbientCover: YapVibesDay {
+        guard hasAmbientCover else { return self }
         var day = self
-        if hasAmbientCover {
+        day.artworkId = nil
+        day.artworkEtag = nil
+        day.artworkSource = nil
+        day.caption = nil
+        day.palette = nil
+        return day
+    }
+
+    /// The day as Privacy Lock lists it: with no cover made from Ambient Listening, and the
+    /// lock in place of any cover that would be composed.
+    ///
+    /// The Mac calls a day's cover the same whatever it was made from, and only its version
+    /// tells one from the other. A cover with no version could be either, and is not shown.
+    public var sealingCover: YapVibesDay {
+        var day = withoutAmbientCover
+        if day.artworkEtag == nil {
             day.artworkId = nil
-            day.artworkEtag = nil
             day.artworkSource = nil
-            day.caption = nil
-            // A photo that may be shown has put its own colors on the day.
-            if localCoverFilename == nil { day.palette = nil }
         }
         day.isCoverSealed = day.artworkId == nil && day.localCoverFilename == nil
         return day
@@ -799,27 +812,38 @@ public struct YapVibesSnapshot: Codable, Equatable, Sendable {
         meetings.filter { $0.date == date }
     }
 
-    /// Every cover this snapshot names. A cover the last snapshot of the Mac does not name is
-    /// not kept on this iPhone. A locked moment has none, whatever it says.
-    public func referencedArtworkIDs() -> Set<String> {
-        var ids = days.map(\.artworkId) + meetings.filter { !$0.isLocked }.map(\.artworkId)
-        ids.append(persona?.artworkId)
-        return Set(ids.compactMap { $0 }.filter(YapArtwork.isValidID))
+    /// Every cover this snapshot names, and the version of it. A locked moment has none,
+    /// whatever it says.
+    public func referencedArtwork() -> Set<YapArtworkReference> {
+        var named = days.map { ($0.artworkId, $0.artworkEtag) }
+            + meetings.filter { !$0.isLocked }.map { ($0.artworkId, $0.artworkEtag) }
+        named.append((persona?.artworkId, persona?.artworkEtag))
+        return Set(named.compactMap { id, etag in
+            id.flatMap { YapArtwork.isValidID($0) ? YapArtworkReference(id: $0, etag: etag) : nil }
+        })
     }
 
-    /// The covers of this snapshot that Privacy Lock takes away: those of Ambient moments, those
-    /// of days that were made from Ambient Listening, and those the Mac made, or may have made,
-    /// from a photo the lock hides (`YapSharedStore.privateCoverArtworkIDs`, `privateCoverDays`).
-    public func artworkIDsSealedByPrivacyLock(
+    /// The ids of those. A cover the last snapshot of the Mac does not name is not kept on
+    /// this iPhone.
+    public func referencedArtworkIDs() -> Set<String> {
+        Set(referencedArtwork().map(\.id))
+    }
+
+    /// The covers of this snapshot that Privacy Lock leaves, by version. Everything else is
+    /// hidden: the covers of Ambient moments, those of days that were made from Ambient
+    /// Listening, and those the Mac made, or may have made, from a photo the lock hides
+    /// (`YapSharedStore.privateCoverArtworkIDs`, `privateCoverDays`). Said this way round, a
+    /// cover nothing is known about is one that is hidden.
+    public func artworkAllowedUnderPrivacyLock(
         privateCoverArtworkIDs: Set<String> = [], privateCoverDays: [YapPrivateCoverDay] = []
-    ) -> Set<String> {
+    ) -> Set<YapArtworkReference> {
         var calendar = Calendar.current
         if let zone = TimeZone(identifier: timeZone) { calendar.timeZone = zone }
         let left = YapLocalVibesBuilder.redacted(YapLocalVibesBuilder.applyingDayCovers(
             to: self, moments: [], privacyLockEnabled: true, privateCoverArtworkIDs: privateCoverArtworkIDs,
             privateCoverDays: privateCoverDays, calendar: calendar
         ))
-        return referencedArtworkIDs().subtracting(left.referencedArtworkIDs()).union(privateCoverArtworkIDs)
+        return left.referencedArtwork().filter { !privateCoverArtworkIDs.contains($0.id) }
     }
 
     /// The covers Today's Vibe draws, and the only ones the widgets get a copy of: the

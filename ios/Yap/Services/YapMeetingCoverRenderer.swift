@@ -85,8 +85,19 @@ enum YapMeetingCoverRenderer {
         return context.createCGImage(finish(cover, recipe: recipe, side: side), from: extent, format: .RGBA8, colorSpace: colorSpace)
     }
 
-    /// The cover as a JPEG, for the disk.
-    static func jpegData(_ image: CGImage, quality: Double = 0.9) -> Data? {
+    /// The cover as a JPEG, for the disk: as good as fits in the room there is for each one,
+    /// so that as many as are kept hold of do fit (`YapMeetingCoverFiles.maxPictureBytes`).
+    static func jpegData(_ image: CGImage, maxBytes: Int = YapMeetingCoverFiles.maxPictureBytes) -> Data? {
+        var smallest: Data?
+        for quality in [0.9, 0.8, 0.7, 0.55, 0.4] {
+            guard let data = jpegData(image, quality: quality) else { return nil }
+            if data.count <= maxBytes { return data }
+            smallest = data
+        }
+        return smallest
+    }
+
+    private static func jpegData(_ image: CGImage, quality: Double) -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil

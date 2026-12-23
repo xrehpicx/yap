@@ -220,7 +220,10 @@ final class YapVibes2DesignTests: XCTestCase {
         XCTAssertLessThan(removed.lowerBound, said.lowerBound)
         let view = block(in: try code("Yap/Views/VibesComponents.swift"), from: "struct YapArtworkView: View {")
         XCTAssertTrue(view.contains("publisher(for: YapArtworkCache.artworkGone)"))
-        XCTAssertTrue(view.contains("guard let shownID, note.object as? String == shownID else { return }"))
+        XCTAssertTrue(view.contains("note.object as? String == reference.id"))
+        // Nor is another version of a day's cover: the picture that is up is the one named.
+        XCTAssertTrue(view.contains("if let image, isShowingItsOwn {"))
+        XCTAssertTrue(view.contains(#""\(reference.id)@\(reference.etag ?? "")""#))
     }
 
     func testNothingIsBehindALockedRow() throws {

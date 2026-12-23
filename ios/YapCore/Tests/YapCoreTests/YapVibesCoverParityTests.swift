@@ -167,7 +167,7 @@ final class YapVibesCoverParityTests: XCTestCase {
         let meetings = (0..<80).map { "m\($0)" }, days = (0..<16).map { "day-\($0)" }
         files.keep(meetings)
         files.keep(days: days)
-        for id in days + meetings + ["old-1", "old-2"] {
+        for id in ["old-1"] + days + meetings {
             let made = await make(id, in: files)
             XCTAssertNotNil(made, id)
         }
@@ -175,7 +175,12 @@ final class YapVibesCoverParityTests: XCTestCase {
         XCTAssertNil(files.record(for: "old-1"))
         // Naming the meetings again does not let go of the days, nor the other way round.
         files.keep(meetings)
-        _ = await make("old-3", in: files)
+        // One nobody named, as when what is wanted changed while it was drawn, takes the place
+        // of the least wanted until that one is composed again. Then it is as before.
+        _ = await make("old-2", in: files)
+        XCTAssertEqual((days + meetings).filter { files.record(for: $0) == nil }, ["day-15"])
+        _ = await make("day-15", in: files)
+        XCTAssertNil(files.record(for: "old-2"))
         for id in days + meetings { XCTAssertNotNil(files.record(for: id), id) }
     }
 
@@ -217,6 +222,184 @@ final class YapVibesCoverParityTests: XCTestCase {
         let again = await make("iphone-meeting", in: files)
         XCTAssertNotNil(again)
         XCTAssertEqual(files.count(), 1)
+    }
+
+    private final class Box<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+        init(_ value: Value) { self.value = value }
+        func get() -> Value { lock.withLock { value } }
+        func set(_ change: (inout Value) -> Void) { lock.withLock { change(&value) } }
+    }
+
+    private func coverDirectory() -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-covers-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    private let line = "0:s:#000000:#111111:#222222"
+
+    /// The writer has its picture and is about to write it when the lock comes on, all of it:
+    /// what it does after that is nothing. Not a directory, not a picture under another name.
+    func testNothingIsStagedOnceEveryCoverIsRemoved() async {
+        let directory = coverDirectory()
+        let staged = Box(0), placed = Box(0), files = Box<YapMeetingCoverFiles?>(nil)
+        let covers = YapMeetingCoverFiles(
+            directory: directory,
+            willWrite: { files.get()?.removeAll() },
+            stage: { data, url in
+                staged.set { $0 += 1 }
+                try data.write(to: url)
+            },
+            place: { from, to in
+                placed.set { $0 += 1 }
+                return rename(from, to)
+            }
+        )
+        files.set { $0 = covers }
+        let made = await covers.make(meetingID: "private", signature: "s", record: line) { Data("private".utf8) }
+        XCTAssertNil(made)
+        XCTAssertEqual(staged.get(), 0, "bytes reached the disk after the removal")
+        XCTAssertEqual(placed.get(), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "the directory was made again")
+        // One meeting removed is the same.
+        files.set { $0 = nil }
+        let one = Box<YapMeetingCoverFiles?>(nil)
+        let single = YapMeetingCoverFiles(
+            directory: directory, willWrite: { one.get()?.remove(meetingID: "private") }, stage: { _, _ in staged.set { $0 += 1 } }
+        )
+        one.set { $0 = single }
+        let none = await single.make(meetingID: "private", signature: "s", record: line) { Data("private".utf8) }
+        XCTAssertNil(none)
+        XCTAssertEqual(staged.get(), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    /// The other way round: bytes are on their way to the disk when the lock comes on. The
+    /// removal waits for them, and takes them with it.
+    func testRemovingEveryCoverWaitsForTheOneBeingWrittenAndTakesIt() async {
+        let directory = coverDirectory()
+        let writing = DispatchSemaphore(value: 0), goOn = DispatchSemaphore(value: 0)
+        let removed = expectation(description: "removed")
+        let isBack = Box(false), wasBack = Box(true), after = Box<Bool?>(nil)
+        let covers = YapMeetingCoverFiles(directory: directory, stage: { data, url in
+            try data.write(to: url)
+            writing.signal()
+            _ = goOn.wait(timeout: .now() + 20)
+            wasBack.set { $0 = isBack.get() }
+        })
+        Thread {
+            _ = writing.wait(timeout: .now() + 20)
+            Thread {
+                covers.removeAll()
+                isBack.set { $0 = true }
+                after.set { $0 = FileManager.default.fileExists(atPath: directory.path) }
+                removed.fulfill()
+            }.start()
+            // Time for a removal that does not wait to come back.
+            Thread.sleep(forTimeInterval: 0.2)
+            goOn.signal()
+        }.start()
+        _ = await covers.make(meetingID: "private", signature: "s", record: line) { Data("private".utf8) }
+        await fulfillment(of: [removed], timeout: 30)
+        XCTAssertFalse(wasBack.get(), "the removal came back with a picture half written")
+        XCTAssertEqual(after.get(), false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertEqual(covers.count(), 0)
+    }
+
+    /// Many times over with nothing arranged: from the moment `removeAll` is back there is
+    /// never a file of a cover that was asked for before it.
+    func testNoFileOfACoverAppearsAfterEveryCoverIsRemoved() async {
+        for round in 0..<60 {
+            let directory = coverDirectory()
+            let covers = YapMeetingCoverFiles(directory: directory)
+            let tokens = (0..<6).map { covers.token(for: "m\($0)") }
+            let seen = Box<[String]>([])
+            await withTaskGroup(of: Void.self) { group in
+                for (index, token) in tokens.enumerated() {
+                    group.addTask {
+                        _ = await covers.make(meetingID: "m\(index)", signature: "s", record: self.line, token: token) {
+                            Data(repeating: 7, count: 40_000)
+                        }
+                    }
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .microseconds(round * 40))
+                    covers.removeAll()
+                    for _ in 0..<40 {
+                        let found = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+                        if !found.isEmpty { seen.set { $0 += found } }
+                        await Task.yield()
+                    }
+                }
+            }
+            XCTAssertEqual(seen.get(), [], "round \(round)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "round \(round)")
+        }
+    }
+
+    /// The pictures and their lines, all of them.
+    private func bytes(_ directory: URL) -> Int {
+        ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+            .reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+    }
+
+    func testTheDirectoryIsNeverOverItsBoundsWhateverIsKeptHoldOf() async throws {
+        // Every place kept hold of and taken, and one more cover that nobody named.
+        let files = files()
+        let meetings = (0..<80).map { "m\($0)" }, days = (0..<16).map { "day-\($0)" }
+        files.keep(meetings)
+        files.keep(days: days)
+        for id in days + meetings {
+            _ = await make(id, in: files)
+            XCTAssertLessThanOrEqual(files.count(), 96)
+        }
+        XCTAssertEqual(files.count(), 96)
+        let extra = await make("extra", in: files)
+        XCTAssertNotNil(extra)
+        XCTAssertNotNil(files.record(for: "extra"), "the one just made stays")
+        XCTAssertEqual(files.count(), 96)
+        XCTAssertNil(files.record(for: "day-15"), "the least wanted of them made room")
+        for id in meetings + days.dropLast() { XCTAssertNotNil(files.record(for: id), id) }
+
+        // 48 MB, with pictures a build before this one let take 800 KB each: 96 would be 75 MB.
+        let directory = coverDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let big = Data(repeating: 1, count: 800 * 1024)
+        let full = YapMeetingCoverFiles(directory: directory)
+        full.keep(meetings)
+        full.keep(days: days)
+        for id in (meetings + days).dropLast() {
+            try big.write(to: full.coverURL(for: id))
+            try Data(line.utf8).write(to: full.recordURL(for: id))
+        }
+        XCTAssertGreaterThan(bytes(directory), YapMeetingCoverFiles.maxBytes)
+        let small = Data(repeating: 2, count: YapMeetingCoverFiles.maxPictureBytes)
+        // Each one that went is composed again, within its share: that settles, and is never
+        // over either bound on the way.
+        var composed: [String] = []
+        for _ in 0..<3 {
+            for id in meetings + days where full.record(for: id) == nil {
+                _ = await full.make(meetingID: id, signature: "s", record: line) { small }
+                composed.append(id)
+                XCTAssertNotNil(full.record(for: id), id)
+                XCTAssertLessThanOrEqual(full.count(), YapMeetingCoverFiles.maxImages)
+                XCTAssertLessThanOrEqual(bytes(directory), YapMeetingCoverFiles.maxBytes)
+            }
+        }
+        XCTAssertEqual(composed.count, Set(composed).count, "none was composed twice")
+        for id in meetings + days { XCTAssertNotNil(full.record(for: id), id) }
+
+        // One that is over all by itself is not kept at all.
+        let tiny = YapMeetingCoverFiles(directory: coverDirectory(), maxBytes: 100)
+        let refused = await tiny.make(meetingID: "a", signature: "s", record: line) { Data(count: 101) }
+        XCTAssertNil(refused)
+        XCTAssertEqual(tiny.count(), 0)
+        // The app encodes a cover to fit its share.
+        XCTAssertTrue(try code("Yap/Services/YapMeetingCoverRenderer.swift")
+            .contains("maxBytes: Int = YapMeetingCoverFiles.maxPictureBytes"))
     }
 
     // MARK: - Days
@@ -391,13 +574,69 @@ final class YapVibesCoverParityTests: XCTestCase {
             days: [painted("2027-01-15", "ambient", 1, ambient: 1), painted("2027-01-14", "home", 2), painted("2027-01-13", "home", 3)],
             persona: YapVibesPersona(title: "Builder", summary: "", artworkId: artwork(9))
         )
-        XCTAssertEqual(source.artworkIDsSealedByPrivacyLock(), Set([1, 10].map(artwork)))
+        func left(_ versions: [Int: String?]) -> Set<YapArtworkReference> {
+            Set(versions.map { YapArtworkReference(id: artwork($0.key), etag: $0.value) })
+        }
+        XCTAssertEqual(source.artworkAllowedUnderPrivacyLock(), left([2: "e2", 3: "e3", 9: nil, 11: "e"]))
         // And the ones made from a photo the lock hides, answered for or not.
         let sent = YapPrivateCoverDay(dateKey: "2027-01-13", earliest: now.addingTimeInterval(-2 * 86_400), latest: now.addingTimeInterval(-2 * 86_400))
         XCTAssertEqual(
-            source.artworkIDsSealedByPrivacyLock(privateCoverArtworkIDs: [artwork(2)], privateCoverDays: [sent]),
-            Set([1, 2, 3, 10].map(artwork))
+            source.artworkAllowedUnderPrivacyLock(privateCoverArtworkIDs: [artwork(2)], privateCoverDays: [sent]),
+            left([9: nil, 11: "e"])
         )
+        XCTAssertEqual(mac([]).artworkAllowedUnderPrivacyLock(), [])
+
+        // The same day, called the same: only the version says which cover it is. With none, a
+        // day's cover could be either, and is not shown.
+        var unnamed = painted("2027-01-14", "home", 2)
+        unnamed.artworkEtag = nil
+        XCTAssertEqual(mac([], days: [unnamed]).artworkAllowedUnderPrivacyLock(), [])
+        XCTAssertTrue(snapshot(mac([], days: [unnamed]), locked: true).days[0].hidesCover)
+        XCTAssertEqual(snapshot(mac([], days: [unnamed])).days[0].artworkId, artwork(2))
+    }
+
+    /// A photo that may be shown, on a day whose cover the Mac made from Ambient: the day has the
+    /// photo's colors, or none. The hero and the day's page wash themselves in what is there.
+    func testNoColorOfAnAmbientCoverIsLeftUnderAPhoto() throws {
+        let ambient = painted("2027-01-15", "ambient", 1, ambient: 2)
+        let ofCover = try XCTUnwrap(ambient.palette)
+        let ofPhoto = YapLocalVibesBuilder.palette(for: .sad, seed: "photo")
+        XCTAssertNotEqual(ofCover, ofPhoto)
+        func locked(
+            _ day: YapVibesDay, kind: YapVisualMomentKind = .dayCover, colors: YapVibesPalette?, lock: Bool = true
+        ) throws -> YapVibesDay {
+            let photo = YapVisualMoment(
+                capturedAt: now, kind: kind, imageFilename: "a.jpg", dateKey: "2027-01-15", useAsDayCover: true, dominantPalette: colors
+            )
+            return try XCTUnwrap(YapLocalVibesBuilder.snapshot(
+                mac: mac([], days: [day]), turns: [], dictations: [], visualMoments: [photo], privacyLockEnabled: lock, now: now, calendar: utc
+            ).days.first)
+        }
+        let plain = try locked(ambient, colors: nil)
+        XCTAssertEqual(plain.localCoverFilename, "a.jpg")
+        XCTAssertFalse(plain.hidesCover, "its colors are drawn")
+        XCTAssertNil(plain.palette, "the photo has none, and the ones of the Ambient cover do not stand in")
+        XCTAssertEqual(try locked(ambient, colors: ofPhoto).palette, ofPhoto)
+
+        // The colors of a photo taken while listening are Ambient's too.
+        let overheard = try locked(ambient, kind: .ambientPhoto, colors: ofPhoto)
+        XCTAssertNil(overheard.localCoverFilename)
+        XCTAssertNil(overheard.palette)
+        XCTAssertTrue(overheard.hidesCover)
+
+        // A cover made from what was dictated leaves its colors, and so does the lock when off.
+        XCTAssertEqual(try locked(painted("2027-01-15", "home", 1, ambient: 2), colors: nil).palette, ofCover)
+        XCTAssertEqual(try locked(ambient, colors: nil, lock: false).palette, ofCover)
+
+        // Sealed as it stands, with a photo on it already, the day keeps none either; nor when
+        // all that is left of the cover is its colors.
+        var dressed = ambient
+        dressed.localCoverFilename = "a.jpg"
+        XCTAssertNil(dressed.sealingCover.palette)
+        XCTAssertEqual(dressed.sealingCover.localCoverFilename, "a.jpg")
+        var faded = ambient
+        (faded.artworkId, faded.artworkEtag, faded.caption) = (nil, nil, nil)
+        XCTAssertNil(faded.sealingCover.palette)
     }
 
     // MARK: - Which Cover
@@ -554,8 +793,10 @@ final class YapVibesCoverParityTests: XCTestCase {
         let sync = try code("Yap/Services/YapSyncManager.swift")
         let fetch = block(in: sync, from: "private func fetchVibes(reason: VibesReason) async {")
         let saved = try XCTUnwrap(fetch.range(of: "store.saveVibesSnapshot(snapshot)"))
-        let sealed = try XCTUnwrap(fetch.range(of: "let sealed = sealArtwork(of: snapshot)"))
-        let purged = try XCTUnwrap(fetch.range(of: "await artwork.purge(keeping: snapshot.referencedArtworkIDs().subtracting(sealed))"))
+        let sealed = try XCTUnwrap(fetch.range(of: "let sealing = sealArtwork(of: snapshot)"))
+        let purged = try XCTUnwrap(fetch.range(of: "await sealing.value\n        await artwork.purge(keeping: snapshot.referencedArtworkIDs())"))
+        let shown = try XCTUnwrap(fetch.range(of: "macVibes = snapshot\n"))
+        XCTAssertLessThan(sealed.lowerBound, shown.lowerBound, "known to the cache before anything asks for a cover")
         let fetched = try XCTUnwrap(fetch.range(of: "await prefetchArtwork(for: shown"))
         XCTAssertLessThan(saved.lowerBound, sealed.lowerBound)
         XCTAssertLessThan(sealed.lowerBound, purged.lowerBound)
