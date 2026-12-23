@@ -47,8 +47,9 @@ struct YapLipReadingSheet: View {
         .onChange(of: scenePhase) { _, phase in
             // The camera is off whenever Yap is not on screen.
             if phase == .background { service.stop() }
-            if phase == .active, service.status == .idle { service.start() }
+            if phase == .active, service.status == .idle || service.status == .locked { service.start() }
         }
+        .onChange(of: service.status) { _, status in if status == .locked { isCalibrating = false } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lip_reading_sheet")
     }
@@ -136,7 +137,7 @@ struct YapLipReadingSheet: View {
             if let sentence = service.sentence {
                 YapGlanceChangeBar(service: service, glance: service.glance, sentence: sentence)
             }
-            if model.keyboardPreferences.customization.silent.isOn(.lipTaps) { YapLipSyncStripView(service: service) }
+            if service.takesTaps { YapLipSyncStripView(service: service) }
             HStack(spacing: 10) {
                 YapLipTalkControl(service: service, live: service.live)
                 Button {
@@ -350,6 +351,12 @@ private struct YapLipStage: View {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
             }
+        case .locked:
+            Label("Lip-reading is off while Privacy Lock is on.", systemImage: "lock")
+                .font(.yap(14, relativeTo: .subheadline))
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(24)
+                .accessibilityIdentifier("lip_locked")
         case .failed(let reason):
             offer(reason) { Button("Try Again") { service.start() } }
         }

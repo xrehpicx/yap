@@ -34,6 +34,7 @@ private struct YapSilentTypingPage: View {
             resetSection
         }
         .yapSettingsPage()
+        .onChange(of: hasSensorOn, initial: true) { saveLockForSensors() }
     }
 
     // MARK: - Shorthand
@@ -118,8 +119,8 @@ private struct YapSilentTypingPage: View {
         } footer: {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Murmur and Backbeat need Full Access, and the microphone and motion sensor that only Yap has. In other apps they work while Voice Bridge or Ambient Listening is on.")
-                if config.isOn(.murmur), model.settings.privacyLockEnabled {
-                    warning("Murmur doesn’t listen while Privacy Lock is on.")
+                if hasSensorOn, model.settings.privacyLockEnabled {
+                    warning("None of these work while Privacy Lock is on.")
                 }
                 if config.isOn(.backbeat) {
                     warning("If Double Tap is set in iOS Settings → Accessibility → Touch → Back Tap, two quick taps do that as well as type a period. Turn it off there, or use Backbeat for single Spaces.")
@@ -130,6 +131,14 @@ private struct YapSilentTypingPage: View {
                 }
             }
         }
+    }
+
+    private var hasSensorOn: Bool { [.murmur, .lipTaps, .glance, .backbeat].contains { config.isOn($0) } }
+
+    /// The sensors go by a Privacy Lock that is saved as off. On a new install nothing is saved yet, and
+    /// they would never start: what Yap goes by, with the lock off, is saved then.
+    private func saveLockForSensors() {
+        if hasSensorOn, model.store.hasNeverSavedSettings, !model.settings.privacyLockEnabled { model.saveSettings() }
     }
 
     private func warning(_ text: String) -> some View {

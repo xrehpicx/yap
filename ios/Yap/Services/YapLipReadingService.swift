@@ -171,6 +171,8 @@ final class YapLipReadingService: ObservableObject {
         case running
         /// The camera was refused in Settings.
         case cameraDenied
+        /// Privacy Lock is on. The camera is off, and nothing is read.
+        case locked
         case failed(String)
     }
 
@@ -259,9 +261,11 @@ final class YapLipReadingService: ObservableObject {
         requestID = link?.requestID
         showsWayBack = false
         yapLog(.app, "lip.open", ["keyboard": isFromKeyboard, "truedepth": YapLipTrueDepthSource.isSupported])
-        privacyObservation = app.$settings.map(\.privacyLockEnabled).removeDuplicates().dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.privacyLockChanged() }
+        privacyObservation = app.$settings.map(\.privacyLockEnabled).removeDuplicates().dropFirst().sink { [weak self] isLocked in
+            // In the turn the lock goes on in. The setting itself changes after this.
+            if isLocked { self?.lock() }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.privacyLockChanged() } }
+        }
         guard !isPresented else { return }
 
         // Only one thing can cover the app at a time.
@@ -297,13 +301,30 @@ final class YapLipReadingService: ObservableObject {
         try? Self.demoStore.clearAll()
     }
 
-    private func privacyLockChanged() {
-        // What was recorded, and what the user wrote before, is behind the lock.
-        lineNumber += 1
-        if app?.settings.privacyLockEnabled == true, calibration != nil { endCalibration() }
+    /// Privacy Lock is on: the camera, and with it the eyes, is off before this returns. What was read
+    /// is gone, and what is still being read goes nowhere.
+    private func lock() {
+        stop()
+        calibration = nil
+        demoScript.prompt = nil
         candidates = []
         taps.clear()
-        refreshCalibration()
+        verdict = nil
+        note = nil
+        // They know the user's own lines.
+        decoders?.cancel()
+        decoders = nil
+        calibrationSummary = YapLipCalibrationStore.Summary()
+        status = .locked
+    }
+
+    private func privacyLockChanged() {
+        guard isPresented else { return }
+        if isPrivacyLocked { return lock() }
+        guard status == .locked else { return }
+        status = .idle
+        // Otherwise the page starts it when Yap is back.
+        if UIApplication.shared.applicationState != .background { start() }
     }
 
     // MARK: Running
@@ -323,6 +344,7 @@ final class YapLipReadingService: ObservableObject {
 
     func start() {
         guard status != .running, status != .starting else { return }
+        guard !isPrivacyLocked else { return lock() }
         let hasCamera = !wantsDemo && YapLipCameraSource.camera != nil
         // Both engines learn from the same line while calibrating, whichever is being used.
         plan = YapLipEnginePlan.resolve(
@@ -382,6 +404,8 @@ final class YapLipReadingService: ObservableObject {
     }
 
     private func run(_ started: Int) {
+        // It may have gone on while iOS asked for the camera.
+        guard !isPrivacyLocked else { return lock() }
         let pipeline = YapLipPipeline(engines: plan.engines, isAutomatic: isAutomatic) { [weak self] event in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -468,6 +492,7 @@ final class YapLipReadingService: ObservableObject {
     }
 
     private func decode(_ lines: [YapLipEngineKind: YapLipUtterance]) {
+        guard !isPrivacyLocked else { return lock() }
         lineNumber += 1
         let number = lineNumber, engines = plan.engines
         // Letters leave out what the lips alone thought likeliest.
@@ -485,6 +510,7 @@ final class YapLipReadingService: ObservableObject {
                 return found
             }.value
             guard self.lineNumber == number else { return }
+            guard !self.isPrivacyLocked else { return self.lock() }
             let metrics = pipeline.recordDecoding(found)
             if engines.count == 2 {
                 self.show(YapLipDecoder.merge(found[engines[0]] ?? [], found[engines[1]] ?? [], limit: limit))
@@ -517,8 +543,13 @@ final class YapLipReadingService: ObservableObject {
 
     private var silent: YapSilentTypingConfig { app?.keyboardPreferences.customization.silent ?? .default }
     /// The strip of letters is shown. Not while calibrating, where the line is known.
-    var takesTaps: Bool { silent.isOn(.lipTaps) && calibration == nil }
-    var repairsByGlance: Bool { silent.isOn(.glance) && calibration == nil }
+    var takesTaps: Bool { runs(.lipTaps) }
+    var repairsByGlance: Bool { runs(.glance) }
+
+    private func runs(_ sensor: YapSilentFeature) -> Bool {
+        guard calibration == nil, let app, !app.settings.privacyLockEnabled, silent.isOn(sensor) else { return false }
+        return silent.runs(sensor, isPrivacyLockConfirmedOff: app.store.isPrivacyLockConfirmedOff())
+    }
 
     func tap(_ letter: Character) { changeTaps { $0.tap(letter, at: ProcessInfo.processInfo.systemUptime) } }
     func deleteTap() { changeTaps { $0.delete() } }
@@ -532,7 +563,7 @@ final class YapLipReadingService: ObservableObject {
 
     /// Changes the word that is looked at, or the one a finger is put on.
     func changeWord(_ index: Int? = nil) {
-        guard let index = index ?? glance.word, sentence?.cycle(index) == true else { return }
+        guard repairsByGlance, let index = index ?? glance.word, sentence?.cycle(index) == true else { return }
         YapHaptics.light()
     }
 
@@ -560,6 +591,8 @@ final class YapLipReadingService: ObservableObject {
         // Another line was read in the moment before the finger came down: what it lands on is
         // not what the user saw.
         guard let app, Date().timeIntervalSince(candidatesChangedAt) > 0.35 else { return }
+        // Neither the clipboard nor the App Group is given a word under the lock.
+        guard !isPrivacyLocked else { return lock() }
         UIPasteboard.general.string = candidate.text
         let session = app.store.stageLipReadText(
             candidate.text, requestID: requestID, isDictating: app.isDictating || app.isPolishingDictation
@@ -592,7 +625,11 @@ final class YapLipReadingService: ObservableObject {
         plan.isDemo ? Self.demoStore : app.map { YapLipCalibrationStore(store: $0.store) }
     }
 
-    var isPrivacyLocked: Bool { app?.settings.privacyLockEnabled ?? true }
+    /// By Yap and by what is saved. On, too, when what is saved cannot be read.
+    var isPrivacyLocked: Bool {
+        guard let app else { return true }
+        return app.settings.privacyLockEnabled || app.store.isPrivacyLockOnOrUnknown
+    }
 
     /// - Parameter phrases: the ten prompts, or a line of the user's own.
     func startCalibration(phrases: [String] = YapLipCalibrationStore.prompts) {

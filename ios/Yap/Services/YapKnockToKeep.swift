@@ -51,7 +51,8 @@ private extension OperationQueue {
 /// Backbeat: hears single taps on the back of the iPhone for the keyboard, which has no motion
 /// framework, and says when each one was. `YapBackbeatDetector` says what a tap is.
 ///
-/// Motion is read while a keyboard asks for it (`YapMurmurService`), or while the grip is learned.
+/// Motion is read while a keyboard asks for it (`YapMurmurService`), or while the grip is learned, and
+/// for neither with Privacy Lock on.
 @MainActor
 final class YapBackbeatListener {
     static let shared = YapBackbeatListener()
@@ -68,6 +69,8 @@ final class YapBackbeatListener {
     /// Goes up with every start and stop: a tap that was on its way then is not used.
     private var generation = 0
     private var stoppedAt: TimeInterval = -.infinity
+    /// Whether Privacy Lock is known to be off. Until somebody says so, it is not.
+    var isLockConfirmedOff: @MainActor () -> Bool = { false }
 
     private init() {}
 
@@ -100,11 +103,20 @@ final class YapBackbeatListener {
         settle()
     }
 
+    /// Nothing is read for anybody any more, before this returns.
+    func stop() {
+        learning = nil
+        listen(false, sensitivity: 0)
+        settle()
+    }
+
     /// Whether the taps at `time` were the keyboard's.
     func wasListening(at time: TimeInterval) -> Bool { keyboardTuning != nil || time <= stoppedAt }
 
     private func settle() {
-        let next = learning?.tuning ?? keyboardTuning
+        let wanted = learning?.tuning ?? keyboardTuning
+        // The only place that starts motion here, and so the one that asks.
+        let next = wanted != nil && isLockConfirmedOff() ? wanted : nil
         guard next != running else { return }
         generation += 1
         motion.stopDeviceMotionUpdates()
@@ -125,6 +137,7 @@ final class YapBackbeatListener {
 
     private func take(_ tap: YapBackbeatTap, from started: Int) {
         guard started == generation else { return }
+        guard isLockConfirmedOff() else { return stop() }
         if let learning { learning.take(tap) } else { channel.post(tap.at.bitPattern) }
     }
 }

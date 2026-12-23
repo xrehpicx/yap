@@ -24,8 +24,7 @@ final class YapSensorLane: YapSilentLane {
     private var atEarUntil: TimeInterval?
     private var touchedAt: TimeInterval = -.infinity
     /// A finger was on the keys in this field, so this is the keyboard that is up. iOS keeps one that
-    /// went for a while, and its settings are still read: it must not take the taps as well. Murmur
-    /// needs no such sign: for a keyboard that went, Privacy Lock counts as on.
+    /// went for a while, and its settings are still read: it must not take the taps as well.
     private var wasTouched = false
     /// A finger was typing when the iPhone was taken for being at the ear: not before this again.
     private var murmurRefusedUntil: TimeInterval = -.infinity
@@ -38,7 +37,8 @@ final class YapSensorLane: YapSilentLane {
     init(host: YapSilentTypingCoordinator) {
         self.host = host
         backbeat.onTap = { [weak self] in
-            guard let self, !self.isAtEar, self.host.session?.voicePhase.isCapturing != true else { return }
+            guard let self, !self.isAtEar, self.host.session?.voicePhase.isCapturing != true,
+                  YapSensorLease.wants(allowedBy: self.host.gate).contains(.backbeat) else { return }
             self.host.typeSpace()
         }
     }
@@ -148,15 +148,21 @@ final class YapSensorLane: YapSilentLane {
 
     private func listenForMurmur() {
         guard murmur == nil else { return }
+        // Words that are there already are for a field that is gone.
+        handoff?.remove()
         let channel = YapSensorChannel(.murmur)
         channel.observe { [weak self] in self?.take(YapMurmurSignal($0, now: YapKeyboardTypingSession.now())) }
         murmur = channel
     }
 
+    /// The field, the keyboard or Privacy Lock says so. Words that were not fetched stay nowhere.
     private func leaveMurmur() {
+        if murmur != nil { handoff?.remove() }
         murmur = nil
         lowered()
     }
+
+    private var handoff: YapMurmurHandoff? { host.store.map { YapMurmurHandoff(directory: $0.containerURL) } }
 
     private func lowered() {
         atEarUntil = nil
@@ -189,9 +195,9 @@ final class YapSensorLane: YapSilentLane {
     /// The words wait behind Insert and Discard: they were heard, and not typed.
     private func fetch() {
         let gate = host.gate
-        guard let store = host.store, YapSensorLease.wants(allowedBy: gate).contains(.murmur),
-              let words = YapMurmurHandoff(directory: store.containerURL).take(for: field, isPrivacyLocked: gate.isPrivacyLocked)
-        else { return }
+        let isAllowed = YapSensorLease.wants(allowedBy: gate).contains(.murmur)
+        // Taken away also when they may not be read.
+        guard let words = handoff?.take(for: field, isPrivacyLocked: !isAllowed) else { return }
         host.apply(YapSilentEdit(source: .murmur, with: words, commit: .staged))
     }
 }

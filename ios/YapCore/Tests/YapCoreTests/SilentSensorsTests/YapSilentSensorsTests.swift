@@ -24,7 +24,8 @@ final class YapSilentSensorsTests: XCTestCase {
         XCTAssertEqual(YapSensorLease.wants(allowedBy: gate([.murmur, .backbeat])), [.murmur, .backbeat])
         XCTAssertEqual(YapSensorLease.wants(allowedBy: gate([.murmur, .backbeat], sensitive: true)), [])
         XCTAssertEqual(YapSensorLease.wants(allowedBy: gate([.murmur, .backbeat], fullAccess: false)), [])
-        XCTAssertEqual(YapSensorLease.wants(allowedBy: gate([.murmur, .backbeat], locked: true)), .backbeat, "no words under the lock")
+        XCTAssertEqual(YapSensorLease.wants(allowedBy: gate([.murmur, .backbeat], locked: true)), [], "no sensor under the lock")
+        XCTAssertEqual(YapSensorLease.wants(allowedBy: gate([.backbeat], locked: true)), [])
         XCTAssertEqual(YapSensorLease.wants(allowedBy: .closed), [])
     }
 
@@ -64,25 +65,183 @@ final class YapSilentSensorsTests: XCTestCase {
         XCTAssertEqual(heard.value, tap.bitPattern)
     }
 
-    func testTheWordsOfAMurmurAreReadOnceAndOnlyForTheirField() throws {
+    // MARK: - The words on their way
+
+    private func folder() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let handoff = YapMurmurHandoff(directory: folder)
-        func isEmpty() throws -> Bool { try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty }
-        let now = Date()
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
 
-        XCTAssertTrue(handoff.leave("on my way", for: 3, isPrivacyLocked: false, now: now))
+    private func store(in folder: URL) throws -> YapSharedStore {
+        let suite = "yap.tests.sensors.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        return YapSharedStore(
+            customContainerURL: folder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)), enableDarwinNotifications: false)
+    }
+
+    private func files(in folder: URL) throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: folder.path) }
+
+    func testTheWordsOfAMurmurAreReadOnceAndOnlyForTheirField() throws {
+        let folder = try folder(), handoff = YapMurmurHandoff(directory: folder), now = Date()
+        XCTAssertEqual(YapMurmurHandoff.lifetime, 5)
+
+        XCTAssertTrue(handoff.leave("on my way", for: 3, now: now) { true })
+        XCTAssertEqual(try files(in: folder).count, 1)
         XCTAssertEqual(handoff.take(for: 3, isPrivacyLocked: false, now: now), "on my way")
+        XCTAssertEqual(try files(in: folder), [], "gone as it is read")
         XCTAssertNil(handoff.take(for: 3, isPrivacyLocked: false, now: now))
-        for (field, isLocked, later) in [(UInt32(4), false, 0.0), (3, true, 0), (3, false, 21), (3, false, -30)] {
-            XCTAssertTrue(handoff.leave("on my way", for: 3, isPrivacyLocked: false, now: now))
+        for (field, isLocked, later) in [(UInt32(4), false, 0.0), (3, true, 0), (3, false, 5.5), (3, false, -30)] {
+            XCTAssertTrue(handoff.leave("on my way", for: 3, now: now) { true })
             XCTAssertNil(handoff.take(for: field, isPrivacyLocked: isLocked, now: now.addingTimeInterval(later)))
-            XCTAssertTrue(try isEmpty(), "and it is gone")
+            XCTAssertEqual(try files(in: folder), [], "and it is gone")
         }
-        XCTAssertTrue(handoff.leave("on my way", for: 3, isPrivacyLocked: false))
-        XCTAssertFalse(handoff.leave("something else", for: 3, isPrivacyLocked: true))
-        XCTAssertTrue(try isEmpty(), "nothing is left under the lock, nor what was there")
+        try Data("{".utf8).write(to: folder.appendingPathComponent("yap.shared.murmurWords.v1.json"))
+        XCTAssertNil(handoff.take(for: 3, isPrivacyLocked: false))
+        XCTAssertEqual(try files(in: folder), [], "nor does one stay that cannot be read")
+    }
+
+    func testNoWordsAreLeftUnderTheLock() throws {
+        let folder = try folder(), handoff = YapMurmurHandoff(directory: folder)
+        XCTAssertTrue(handoff.leave("on my way", for: 3) { true })
+        XCTAssertFalse(handoff.leave("something else", for: 3) { false })
+        XCTAssertEqual(try files(in: folder), [], "nor what was there")
+        // It goes on while they are written.
+        var asked = 0
+        XCTAssertFalse(handoff.leave("on my way", for: 3) {
+            asked += 1
+            return asked == 1
+        })
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(try files(in: folder), [])
+
+        // By what is saved, and not by what anybody remembers.
+        let store = try store(in: folder.appendingPathComponent("store"))
+        let saved = YapMurmurHandoff(directory: store.containerURL)
+        func leave() -> Bool { saved.leave("on my way", for: 3, isPrivacyLockConfirmedOff: store.isPrivacyLockConfirmedOff) }
+        XCTAssertFalse(leave(), "nobody knows")
+        var settings = YapSettings()
+        settings.privacyLockEnabled = false
+        store.saveSettings(settings)
+        XCTAssertTrue(leave())
+        settings.privacyLockEnabled = true
+        store.saveSettings(settings)
+        XCTAssertFalse(leave())
+        XCTAssertFalse(try files(in: store.containerURL).contains { $0.contains("murmur") })
+    }
+
+    // MARK: - What Yap listens for
+
+    private func circumstances(
+        _ on: [YapSilentFeature] = [.murmur, .backbeat], lockOff: Bool = true, up: Bool = true, voice: Bool = false
+    ) -> YapSensorHost.Circumstances {
+        YapSensorHost.Circumstances(config: gate(on).config, isPrivacyLockConfirmedOff: lockOff, isKeyboardUp: up, hasVoiceSession: voice)
+    }
+
+    private func lease(_ field: UInt32, _ wants: YapSensorLease.Wants = [.backbeat, .murmur], at now: TimeInterval) -> UInt64 {
+        YapSensorLease(field: field, wants: wants, until: now + YapSensorLease.duration).rawValue
+    }
+
+    func testNoSensorIsReadUnderTheLock() {
+        var host = YapSensorHost(isInFront: true)
+        host.asked(lease(1, at: 10), at: 10)
+        XCTAssertEqual(host.listening(at: 10) { circumstances() }, .init(hearsTaps: true, murmur: .raise))
+        XCTAssertEqual(host.listening(at: 10) { circumstances(lockOff: false) }, .nothing, "Backbeat no more than Murmur")
+        host.locked()
+        XCTAssertEqual(host.listening(at: 10) { circumstances() }, .nothing)
+        XCTAssertNil(host.lease)
+        // One that still asks gets nothing either, with Voice Bridge on and behind another app.
+        for isInFront in [true, false] {
+            var host = YapSensorHost(isInFront: isInFront)
+            host.asked(lease(1, at: 10), at: 10)
+            XCTAssertEqual(host.listening(at: 10) { circumstances(lockOff: false, voice: true) }, .nothing)
+        }
+        for sensor in [YapSilentFeature.murmur, .backbeat, .lipTaps, .glance] {
+            XCTAssertTrue(gate([sensor]).config.runs(sensor, isPrivacyLockConfirmedOff: true), sensor.rawValue)
+            XCTAssertFalse(gate([sensor]).config.runs(sensor, isPrivacyLockConfirmedOff: false), sensor.rawValue)
+            XCTAssertFalse(gate([]).config.runs(sensor, isPrivacyLockConfirmedOff: true), sensor.rawValue)
+        }
+        XCTAssertFalse(gate([.pocket]).config.runs(.pocket, isPrivacyLockConfirmedOff: true), "no sensor")
+    }
+
+    func testNothingRunsAfterYapWentToTheBackground() {
+        for voice in [false, true] {
+            var host = YapSensorHost(isInFront: true)
+            host.asked(lease(1, at: 10), at: 10)
+            XCTAssertNotEqual(host.listening(at: 10) { circumstances(voice: voice) }, .nothing)
+            host.moved(toFront: false)
+            XCTAssertNil(host.lease)
+            XCTAssertEqual(host.listening(at: 10.1) { circumstances(voice: voice) }, .nothing)
+            // The keyboard that was up in Yap asks once more.
+            host.asked(lease(1, at: 11), at: 11)
+            XCTAssertEqual(host.listening(at: 11) { circumstances(voice: voice) }, .nothing)
+            // Another, in another app.
+            host.asked(lease(2, at: 12), at: 12)
+            XCTAssertEqual(
+                host.listening(at: 12) { circumstances(voice: voice) }, voice ? .init(hearsTaps: true, murmur: .flip) : .nothing)
+            XCTAssertEqual(host.lease == nil, !voice, "it is not kept for later")
+            host.asked(lease(1, at: 12), at: 12)
+            XCTAssertEqual(host.lease?.field, voice ? 2 : nil, "the one that is gone does not end it")
+        }
+        var host = YapSensorHost(isInFront: false)
+        host.asked(lease(2, at: 10), at: 10)
+        XCTAssertNotEqual(host.listening(at: 10) { circumstances(voice: true) }, .nothing)
+        XCTAssertEqual(host.listening(at: 11) { circumstances(voice: false) }, .nothing, "Voice Bridge ended")
+        XCTAssertEqual(host.listening(at: 11) { circumstances(voice: true) }, .nothing, "and nobody asked since")
+        // Back in front, and in the same field of Yap as before.
+        host.asked(lease(2, at: 12), at: 12)
+        host.moved(toFront: true)
+        XCTAssertEqual(host.listening(at: 12) { circumstances() }, .nothing)
+        host.asked(lease(1, at: 13), at: 13)
+        XCTAssertEqual(host.listening(at: 13) { circumstances() }, .init(hearsTaps: true, murmur: .raise))
+    }
+
+    func testOnlyWhatIsAskedForAndSwitchedOnIsRead() {
+        var host = YapSensorHost(isInFront: true)
+        XCTAssertEqual(host.listening(at: 1) {
+            XCTFail("nobody asks, and no file is read")
+            return circumstances()
+        }, .nothing)
+        host.asked(lease(1, .backbeat, at: 10), at: 10)
+        XCTAssertEqual(host.listening(at: 10) { circumstances() }, .init(hearsTaps: true))
+        XCTAssertEqual(host.listening(at: 10) { circumstances([.murmur]) }, .nothing)
+        XCTAssertEqual(host.listening(at: 10) { circumstances(up: false) }, .nothing)
+        XCTAssertEqual(host.listening(at: 15.1) { circumstances() }, .nothing)
+        XCTAssertNil(host.lease)
+        host.asked(lease(1, at: 20), at: 20)
+        host.asked(0, at: 21)
+        XCTAssertNil(host.lease)
+    }
+
+    /// A new install has saved nothing: no sensor yet, but nobody locked anything either.
+    func testWhatIsSavedOfTheLock() throws {
+        let store = try store(in: folder())
+        XCTAssertTrue(store.hasNeverSavedSettings)
+        XCTAssertFalse(store.isPrivacyLockOnOrUnknown)
+        XCTAssertNotNil(store.stageLipReadText("On my way", requestID: nil))
+        var settings = YapSettings()
+        for isOn in [true, false] {
+            settings.privacyLockEnabled = isOn
+            store.saveSettings(settings)
+            XCTAssertFalse(store.hasNeverSavedSettings)
+            XCTAssertEqual(store.isPrivacyLockOnOrUnknown, isOn)
+        }
+        try Data("{".utf8).write(to: store.containerURL.appendingPathComponent("yap.shared.settings.v1.json"))
+        XCTAssertTrue(store.isPrivacyLockOnOrUnknown, "there is no telling")
+    }
+
+    func testALipReadLineIsNotStagedUnderTheLock() throws {
+        let store = try store(in: folder())
+        var settings = YapSettings()
+        settings.privacyLockEnabled = true
+        store.saveSettings(settings)
+        XCTAssertNil(store.stageLipReadText("On my way", requestID: UUID()))
+        XCTAssertNil(store.loadPendingKeyboardRequest())
+        XCTAssertNil(store.loadKeyboardSession().finalText)
+        settings.privacyLockEnabled = false
+        store.saveSettings(settings)
+        XCTAssertNotNil(store.stageLipReadText("On my way", requestID: nil))
     }
 
     // MARK: - Murmur
@@ -539,6 +698,65 @@ final class YapSilentSensorsTests: XCTestCase {
             let imports = try source("\(folder)/\(file)").split(separator: "\n").filter { $0.hasPrefix("import ") }
             XCTAssertTrue(imports.allSatisfy { ["import Foundation", "import CoreGraphics", "import notify"].contains($0) }, file)
         }
+    }
+
+    /// The body of a function, by the line it starts with.
+    private func body(_ start: String, in source: String) throws -> String {
+        let from = try XCTUnwrap(source.range(of: "\n    \(start)"), start)
+        let to = try XCTUnwrap(source.range(of: "\n    }\n", range: from.upperBound..<source.endIndex))
+        return String(source[from.lowerBound..<to.upperBound])
+    }
+
+    /// `YapSensorHost` says when; that Yap does so, in the same turn, is read here.
+    func testYapStopsAllOfItInTheBackgroundUnderTheLockAndAsItStarts() throws {
+        let service = try source("Yap/Services/YapMurmurService.swift")
+        let stop = try body("private func stopEverything()", in: service)
+        for call in ["end()", "watch(nil)", "YapBackbeatListener.shared.stop()"] { XCTAssertTrue(stop.contains(call), call) }
+        let moved = try body("private func moved(toFront", in: service)
+        XCTAssertTrue(moved.contains("guard isInFront else { return stopEverything() }"))
+        XCTAssertFalse(moved.contains("settle()"), "nothing starts as the app in front changes")
+        XCTAssertTrue(try body("private func end()", in: service).contains("handoff?.remove()"))
+        let attach = try body("func attach(to model", in: service)
+        XCTAssertTrue(attach.contains("self.model = model\n        // What a Yap that was ended left on its way to the keyboard.\n        handoff?.remove()"))
+        XCTAssertTrue(attach.contains("self.host.locked()\n            self.stopEverything()"))
+        XCTAssertTrue(service.contains("model.store.isPrivacyLockConfirmedOff()"))
+
+        // Motion for Backbeat is started in one place, which asks for the lock itself. So does the page.
+        let knock = try source("Yap/Services/YapKnockToKeep.swift")
+        let listener = String(knock[try XCTUnwrap(knock.range(of: "final class YapBackbeatListener")).lowerBound...])
+        XCTAssertEqual(listener.components(separatedBy: "startDeviceMotionUpdates(").count, 2)
+        let settle = try body("private func settle()", in: listener)
+        XCTAssertTrue(settle.contains("startDeviceMotionUpdates(") && settle.contains("isLockConfirmedOff() ? wanted : nil"))
+        XCTAssertTrue(listener.contains("var isLockConfirmedOff: @MainActor () -> Bool = { false }"))
+        let page = try source("Yap/Views/YapBackbeatCalibrationView.swift")
+        XCTAssertTrue(page.contains("calibrator.grip == nil && !isLocked }"))
+        XCTAssertTrue(page.contains("!model.store.isPrivacyLockConfirmedOff()"))
+    }
+
+    func testTheKeyboardLeavesNoWordsBehind() throws {
+        let lane = try source("Shared/Keyboard/YapSensorLane.swift")
+        XCTAssertTrue(try body("private func leaveMurmur()", in: lane).contains("handoff?.remove()"))
+        XCTAssertTrue(try body("private func stopAsking()", in: lane).contains("leaveMurmur()"))
+        XCTAssertTrue(try body("func forget()", in: lane).contains("stopAsking()"))
+    }
+
+    func testLipReadingStopsUnderTheLock() throws {
+        let service = try source("Yap/Services/YapLipReadingService.swift")
+        XCTAssertTrue(service.contains("if isLocked { self?.lock() }"), "in the turn it goes on in")
+        let lock = try body("private func lock()", in: service)
+        for call in ["stop()", "candidates = []", "taps.clear()", "decoders = nil"] { XCTAssertTrue(lock.contains(call), call) }
+        for start in ["func start()", "private func run(", "private func decode("] {
+            XCTAssertTrue(try body(start, in: service).contains("guard !isPrivacyLocked else { return lock() }"), start)
+        }
+        XCTAssertTrue(try body("private func decode(", in: service).contains("guard !self.isPrivacyLocked else { return self.lock() }"))
+        let insert = try body("func insert(", in: service)
+        let asked = try XCTUnwrap(insert.range(of: "guard !isPrivacyLocked else { return lock() }"))
+        for write in ["UIPasteboard.general.string =", "stageLipReadText("] {
+            XCTAssertLessThan(asked.upperBound, try XCTUnwrap(insert.range(of: write)).lowerBound, write)
+        }
+        XCTAssertTrue(service.contains("var takesTaps: Bool { runs(.lipTaps) }"))
+        XCTAssertTrue(service.contains("var repairsByGlance: Bool { runs(.glance) }"))
+        XCTAssertTrue(try body("private func runs(", in: service).contains("app.store.isPrivacyLockConfirmedOff()"))
     }
 
     func testAMurmurIsKeptNowhere() throws {

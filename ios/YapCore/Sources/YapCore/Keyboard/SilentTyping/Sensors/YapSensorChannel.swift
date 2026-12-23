@@ -80,13 +80,13 @@ public struct YapSensorLease: Equatable, Sendable {
     /// What of the suite's sensors a keyboard may ask for.
     ///
     /// Both take Full Access: without it Yap has no word from the App Group that a keyboard is up,
-    /// and listens for none. Murmur ends in words, so it also takes a Privacy Lock that is known to
-    /// be off. A tap on the back has none.
+    /// and listens for none. And both take a Privacy Lock that is known to be off: under it Yap reads
+    /// no sensor for a keyboard.
     public static func wants(allowedBy gate: YapSilentGate) -> Wants {
         var wants: Wants = []
-        guard gate.hasFullAccess else { return wants }
+        guard gate.hasFullAccess, !gate.isPrivacyLocked else { return wants }
         if gate.allows(YapSilentFeature.backbeat) { wants.insert(.backbeat) }
-        if gate.allows(YapSilentFeature.murmur), !gate.isPrivacyLocked { wants.insert(.murmur) }
+        if gate.allows(YapSilentFeature.murmur) { wants.insert(.murmur) }
         return wants
     }
 }
@@ -179,11 +179,14 @@ public final class YapSensorChannel {
 
 /// The words of a Murmur on their way to the keyboard: one file, read once.
 ///
-/// It is for the field that the iPhone was lifted from and for no other, not for longer than it takes
-/// to get there, and never with Privacy Lock on.
+/// Two processes share no memory, so the words are on the disk for the moment it takes the keyboard
+/// to fetch them, and it is told at once that they are there. They are for the field that the iPhone
+/// was lifted from and for no other. The file goes as it is read, whatever comes of it, and Yap takes
+/// it away as it starts, as it goes to the background, when Privacy Lock goes on and after `lifetime`;
+/// the keyboard does as it goes, and before it first listens.
 public struct YapMurmurHandoff: Sendable {
     /// Older than this, the words were not fetched in time.
-    public static let lifetime: TimeInterval = 20
+    public static let lifetime: TimeInterval = 5
 
     private struct Words: Codable {
         var field: UInt32
@@ -197,19 +200,27 @@ public struct YapMurmurHandoff: Sendable {
         file = directory.appendingPathComponent("yap.shared.murmurWords.v1.json")
     }
 
+    /// - Parameter isPrivacyLockConfirmedOff: asked right before the words are written, and again
+    ///   after: a lock that went on in between finds none.
     /// - Returns: whether the words are there to be fetched.
-    public func leave(_ text: String, for field: UInt32, isPrivacyLocked: Bool, now: Date = Date()) -> Bool {
+    public func leave(_ text: String, for field: UInt32, now: Date = Date(), isPrivacyLockConfirmedOff: () -> Bool) -> Bool {
         remove()
-        guard !isPrivacyLocked, !text.isEmpty,
-              let data = try? JSONEncoder().encode(Words(field: field, savedAt: now, text: text)) else { return false }
-        return (try? data.write(to: file, options: [.atomic, .completeFileProtection])) != nil
+        // Not `.atomic`: that writes another file first, which nobody would take away if Yap were ended
+        // in the middle of it. Nobody reads this one before it is told that it is whole.
+        guard !text.isEmpty, let data = try? JSONEncoder().encode(Words(field: field, savedAt: now, text: text)),
+              isPrivacyLockConfirmedOff(),
+              (try? data.write(to: file, options: .completeFileProtection)) != nil, isPrivacyLockConfirmedOff() else {
+            remove()
+            return false
+        }
+        return true
     }
 
-    /// The words, when they are for `field`. The file goes, whoever they are for.
+    /// The words, when they are for `field`. The file goes first, whoever they are for.
     public func take(for field: UInt32, isPrivacyLocked: Bool, now: Date = Date()) -> String? {
-        defer { remove() }
-        guard !isPrivacyLocked, let data = try? Data(contentsOf: file),
-              let words = try? JSONDecoder().decode(Words.self, from: data), words.field == field,
+        let data = isPrivacyLocked ? nil : try? Data(contentsOf: file)
+        remove()
+        guard let data, let words = try? JSONDecoder().decode(Words.self, from: data), words.field == field,
               (-1...Self.lifetime).contains(now.timeIntervalSince(words.savedAt)) else { return nil }
         return words.text
     }

@@ -4,6 +4,7 @@ import YapCore
 /// Ten taps on the back of the iPhone, to learn how this one is held: how hard a tap is, which way it
 /// goes first and how far it slips to the side. Three numbers are kept, on this iPhone.
 struct YapBackbeatCalibrationView: View {
+    @EnvironmentObject private var model: YapAppModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var calibrator = YapBackbeatCalibrator()
@@ -12,11 +13,18 @@ struct YapBackbeatCalibrationView: View {
     @State private var isOnScreen = false
 
     private var listener: YapBackbeatListener { .shared }
-    private var isLearning: Bool { isOnScreen && scenePhase == .active && calibrator.grip == nil }
+    private var isLearning: Bool { isOnScreen && scenePhase == .active && calibrator.grip == nil && !isLocked }
+    private var isLocked: Bool { model.settings.privacyLockEnabled || !model.store.isPrivacyLockConfirmedOff() }
 
     var body: some View {
         Group {
-            if listener.isAvailable {
+            if isLocked {
+                ContentUnavailableView(
+                    "Paused by Privacy Lock", systemImage: "lock",
+                    description: Text("Backbeat doesn’t listen while Privacy Lock is on. Turn the lock off in Settings to calibrate.")
+                )
+                .accessibilityIdentifier("backbeat_locked")
+            } else if listener.isAvailable {
                 page
             } else {
                 ContentUnavailableView(

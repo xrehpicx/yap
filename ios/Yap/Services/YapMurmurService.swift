@@ -10,7 +10,7 @@ import YapCore
 /// Nothing is read until a keyboard asks for it (`YapSensorLease`), and only for as long as it goes
 /// on asking. A Darwin notification is no proof of anything, so the keyboard's own word in the App
 /// Group, that it is up in an ordinary field, is asked for as well, and the switch and Privacy Lock
-/// as they are saved.
+/// as they are saved. `YapSensorHost` puts all of that together.
 ///
 /// Murmur: lifted to the ear, Yap listens; lowered, the words go to the keyboard's bar and wait there
 /// behind Insert and Discard. The microphone is the dictation's (`YapAppModel.startMurmur`), and is
@@ -24,21 +24,24 @@ final class YapMurmurService {
     private let calls = CXCallObserver()
     private let asked = YapSensorChannel(.lease)
     private let said = YapSensorChannel(.murmur)
-    private var lease: YapSensorLease?
     private var pose = YapMurmurPose()
     private var session = YapMurmurSession()
     private var watching: YapPoseWatch?
     private var housekeeping: Task<Void, Never>?
     private var cleanUp: Task<Void, Never>?
     private var lock: AnyCancellable?
+    private var voice: AnyCancellable?
     private var following: Set<AnyCancellable> = []
     private var observers: [NSObjectProtocol] = []
     private var saidAt: TimeInterval = 0
+    /// The field that was told last. It is told of the end too, when nobody asks for it any more.
+    private var toldField: UInt32?
     private var readAt: TimeInterval = 0
     /// Of what is being murmured now: the recognizer, or the detector of voices, had something.
     private var hasHeardSpeech = false
-    /// By the notifications, and not asked: iOS still calls Yap active as it tells it that it is not.
-    private var isInFront = UIApplication.shared.applicationState == .active
+    /// In front by the notifications, and not asked: iOS still calls Yap active as it tells it that it
+    /// is not.
+    private var host = YapSensorHost(isInFront: UIApplication.shared.applicationState == .active)
 
     private init() {}
 
@@ -46,28 +49,56 @@ final class YapMurmurService {
 
     func attach(to model: YapAppModel) {
         self.model = model
+        // What a Yap that was ended left on its way to the keyboard.
         handoff?.remove()
+        YapBackbeatListener.shared.isLockConfirmedOff = { [weak self] in self?.isLockOff ?? false }
         asked.observe { [weak self] in self?.keyboardAsked($0) }
-        // In the turn the lock goes on in, before the setting itself has changed.
+        // In the turn the lock goes on in, before the setting itself has changed: so all of it is
+        // stopped here, and nothing is asked again.
         lock = model.$settings.map(\.privacyLockEnabled).removeDuplicates().sink { [weak self] isLocked in
             guard isLocked, let self else { return }
-            self.end()
-            self.watch(nil)
+            self.host.locked()
+            self.stopEverything()
         }
+        // Behind another app nothing outlives what it was allowed by.
+        voice = Publishers.Merge3(
+            model.$isAmbientListening, model.$bridgeWarmUntil.map { $0 != nil }, model.speechService.$isEngineHot
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.settle() }
         guard observers.isEmpty else { return }
         for (name, isInFront) in [
             (UIApplication.didBecomeActiveNotification, true), (UIApplication.didEnterBackgroundNotification, false)
         ] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.isInFront != isInFront else { return }
-                    // Another app is in front now, and with it another field.
-                    self.isInFront = isInFront
-                    self.end()
-                    self.settle()
+                    self?.moved(toFront: isInFront)
                 }
             })
         }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.stopEverything() } })
+    }
+
+    /// Another app is in front now, or Yap is, and with it another field. Nothing is started here: a
+    /// keyboard that is up says so again within two seconds.
+    private func moved(toFront isInFront: Bool) {
+        guard host.isInFront != isInFront else { return }
+        host.moved(toFront: isInFront)
+        guard isInFront else { return stopEverything() }
+        // The page that learns the grip may have started again already.
+        end()
+        watch(nil)
+        YapBackbeatListener.shared.listen(false, sensitivity: 0)
+    }
+
+    /// Before this returns no motion is read for anybody here, the microphone is let go of, and no
+    /// words are on their way.
+    private func stopEverything() {
+        end()
+        watch(nil)
+        YapBackbeatListener.shared.stop()
     }
 
     private var handoff: YapMurmurHandoff? { model.map { YapMurmurHandoff(directory: $0.store.containerURL) } }
@@ -75,9 +106,9 @@ final class YapMurmurService {
     // MARK: - What the Keyboard Asks
 
     private func keyboardAsked(_ rawValue: UInt64) {
-        lease = YapSensorLease(rawValue, now: Self.now())
+        host.asked(rawValue, at: Self.now())
         settle()
-        guard lease != nil, housekeeping == nil else { return }
+        guard host.lease != nil, housekeeping == nil else { return }
         housekeeping = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(self?.session.phase == .idle ? 1 : 0.25))
@@ -95,25 +126,30 @@ final class YapMurmurService {
         carryOut(session.tick(at: now, hasHeardSpeech: hasHeardSpeech))
         if session.phase == .listening, now - saidAt >= YapMurmurSignal.renewal { say(.listening) }
         settle()
-        guard lease == nil else { return true }
+        guard host.lease == nil else { return true }
         housekeeping = nil
         return false
     }
 
     /// Reads what is asked for and may be read, and nothing else.
     private func settle() {
-        if let held = lease, Self.now() >= held.until { lease = nil }
-        let silent = model?.keyboardPreferences.customization.silent ?? .default
-        let isKeyboardUp = lease != nil && model?.store.loadActiveKeyboardPresence()?.canReceive() == true
-        let wants = isKeyboardUp ? lease?.wants ?? [] : []
+        let next = host.listening(at: Self.now()) { circumstances }
+        YapBackbeatListener.shared.listen(next.hearsTaps, sensitivity: silent.backbeatSensitivity)
+        if next.murmur == nil || session.phase != .idle && session.field != host.lease?.field { end() }
+        watch(next.murmur)
+    }
 
-        let hearsTaps = wants.contains(.backbeat) && silent.isOn(.backbeat)
-        YapBackbeatListener.shared.listen(hearsTaps, sensitivity: silent.backbeatSensitivity)
+    private var silent: YapSilentTypingConfig { model?.keyboardPreferences.customization.silent ?? .default }
 
-        let murmurs = wants.contains(.murmur) && silent.isOn(.murmur) && isLockOff
-        if !murmurs || session.phase != .idle && session.field != lease?.field { end() }
-        // In front the proximity sensor is there to be asked. Behind another app iOS does not run it.
-        watch(murmurs ? (isInFront ? .raise : .flip) : nil)
+    private var circumstances: YapSensorHost.Circumstances {
+        YapSensorHost.Circumstances(
+            config: silent, isPrivacyLockConfirmedOff: isLockOff,
+            isKeyboardUp: model?.store.loadActiveKeyboardPresence()?.canReceive() == true,
+            // Not `isVoiceBridgeWarm`: its time may run out in the middle of a Murmur, which it waits for.
+            hasVoiceSession: model.map {
+                $0.isAmbientListening || $0.bridgeWarmUntil != nil && $0.speechService.isEngineHot
+            } ?? false
+        )
     }
 
     private var isLockOff: Bool {
@@ -148,13 +184,12 @@ final class YapMurmurService {
     }
 
     private func raised() {
-        guard let model, let lease, lease.wants.contains(.murmur) else { return }
-        let silent = model.keyboardPreferences.customization.silent
+        guard let model, let lease = host.lease, lease.wants.contains(.murmur) else { return }
         let circumstances = YapMurmurCircumstances(
             isSwitchedOn: silent.isOn(.murmur), isPrivacyLockConfirmedOff: isLockOff,
             // Never asked for from here: a prompt is no use to someone with the iPhone at the ear.
             isMicrophoneAllowed: AVAudioApplication.shared.recordPermission == .granted,
-            canStartMicrophone: isInFront || model.speechService.isEngineHot,
+            canStartMicrophone: host.isInFront || model.speechService.isEngineHot,
             isOnCall: calls.calls.contains { !$0.hasEnded },
             isAudioPlaying: YapAudiblePlayback.shared.isPlaying || AVAudioSession.sharedInstance().isOtherAudioPlaying,
             isDictating: model.isDictating || model.isPolishingDictation, isRecordingMeeting: model.activeMeeting != nil,
@@ -169,8 +204,8 @@ final class YapMurmurService {
             end()
             return
         }
-        yapLog(.app, "murmur.started", ["front": isInFront])
-        if isInFront { YapScreenAwakeCoordinator.shared.holdAtEar(true) }
+        yapLog(.app, "murmur.started", ["front": host.isInFront])
+        if host.isInFront { YapScreenAwakeCoordinator.shared.holdAtEar(true) }
         say(.listening)
         model.$audioLevel.sink { [weak self] in self?.session.level($0, at: Self.now()) }.store(in: &following)
         model.dictationMoments.sink { [weak self] moment in
@@ -203,7 +238,7 @@ final class YapMurmurService {
         guard !following.isEmpty else { return }
         following = []
         YapScreenAwakeCoordinator.shared.holdAtEar(false)
-        say(.none)
+        say(.none, field: toldField)
     }
 
     /// Whatever is going on is over, and nothing of it is kept.
@@ -217,8 +252,8 @@ final class YapMurmurService {
 
     private func wordsArrived(_ text: String?) {
         letGoOfEar()
-        guard let field = session.wordsArrived(isEmpty: text?.isEmpty ?? true), let text, field == lease?.field,
-              handoff?.leave(text, for: field, isPrivacyLocked: !isLockOff) == true else { return }
+        guard let field = session.wordsArrived(isEmpty: text?.isEmpty ?? true), let text, field == host.lease?.field,
+              handoff?.leave(text, for: field, isPrivacyLockConfirmedOff: { isLockOff }) == true else { return }
         say(.ready, field: field)
         // A keyboard that did not fetch them will not.
         cleanUp?.cancel()
@@ -229,8 +264,9 @@ final class YapMurmurService {
     }
 
     private func say(_ phase: YapMurmurSignal.Phase, field: UInt32? = nil) {
-        guard let field = field ?? lease?.field else { return }
+        guard let field = field ?? host.lease?.field else { return }
         saidAt = Self.now()
+        toldField = field
         said.post(YapMurmurSignal(field: field, phase: phase, until: saidAt + YapMurmurSignal.duration).rawValue)
     }
 }
