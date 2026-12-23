@@ -685,6 +685,220 @@ final class YapTraceTests: XCTestCase {
         }
     }
 
+    /// One old day, one old visit, one old event in the inbox.
+    private func aged() throws -> YapTraceStore {
+        let store = makeStore()
+        store.open()
+        store.write([place("Mitte", 0, 60)])
+        store.setListensToVisits(true)
+        store.hold(YapTraceVisit(name: .unnamed, tokens: ["t"], arrived: clock.date))
+        let event = try JSONEncoder().encode(place("Wedding", 100, 200))
+        try YapTraceFolder(root: root).write(event, to: "inbox/one.json")
+        clock.advance(20 * 86_400)
+        return store
+    }
+
+    private let oldDay = "days/2026-12-23.json"
+    private let broken = Data("[{\"label\":\"Mit".utf8)
+
+    func testNothingUnreadableOrDamagedGoesForBeingOld() throws {
+        for isDamaged in [false, true] {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            let running = try aged()
+            let names = files().keys.filter { $0.contains("/") }
+            XCTAssertEqual(names.count, 3)
+            if isDamaged { for name in names { try YapTraceFolder(root: root).write(broken, to: name) } }
+            let before = files()
+            if !isDamaged { try setReadable(false, names) }
+            for store in [running, again()] {
+                store.prune()
+                store.open()
+                store.update { $0.showsWorkInAll.toggle() }
+                store.prune()
+                // It holds nothing up either.
+                store.write([place("Pankow", 20 * 86_400 - 60, 20 * 86_400 - 30)])
+                XCTAssertEqual(store.allEvents.map { $0.place?.label }, ["Pankow"], "damaged \(isDamaged)")
+                XCTAssertNotNil(store.request(for: "m", identity: phone))
+                XCTAssertEqual(store.isDamaged, isDamaged)
+                store.forget(ids: store.allEvents.map(\.id))
+            }
+            if !isDamaged { try setReadable(true, names) }
+            for name in names { XCTAssertEqual(files()[name], before[name], "\(name), damaged \(isDamaged)") }
+
+            // Once it can be seen what it is, or somebody asks.
+            let next = again()
+            next.open()
+            if isDamaged {
+                XCTAssertEqual(Set(files().keys).intersection(names).count, 3)
+                next.removeDamaged()
+            }
+            XCTAssertNil(files()[oldDay])
+            XCTAssertFalse(files().keys.contains { $0.hasPrefix("inbox/") })
+        }
+    }
+
+    func testADayThatIsKeptForLongerAfterAllIsReadBeforeAnythingIsWritten() throws {
+        let store = makeStore()
+        store.open()
+        var long = place("Mitte", 0, 60)
+        long.expires = nine + 30 * 86_400
+        store.write([long])
+        clock.advance(20 * 86_400)
+        try setReadable(false, [oldDay])
+        store.prune()
+        store.update { $0.retentionDays = 30 }
+        XCTAssertEqual(store.allEvents, [])
+        try setReadable(true, [oldDay])
+        // Another event of that day, before anybody has looked at it again.
+        var other = place("Wedding", 100, 200)
+        other.expires = long.expires
+        store.write([other])
+        XCTAssertTrue(files()[oldDay]?.contains("Mitte") == true)
+        store.open()
+        XCTAssertEqual(store.allEvents.map { $0.place?.label }, ["Mitte", "Wedding"])
+        let next = again()
+        next.open()
+        XCTAssertEqual(next.allEvents.map { $0.place?.label }, ["Mitte", "Wedding"])
+    }
+
+    func testNothingGoesForBeingOldUnderPrivacyLock() throws {
+        let store = try aged()
+        let before = files()
+        saved.isOn = true
+        // One that nobody told, one that somebody told, and one that starts with it.
+        let told = again()
+        told.setPrivacyLocked(true)
+        for store in [store, told, again()] {
+            store.prune()
+            store.open()
+            store.update { $0.showsWorkInAll.toggle() }
+            store.update { $0.retentionDays = $0.retentionDays == 7 ? 30 : 7 }
+            store.update { $0.retentionDays = 7 }
+            XCTAssertEqual(files().filter { $0.key.contains("/") }, before.filter { $0.key.contains("/") })
+        }
+        // What is asked for still goes, and takes nothing else with it.
+        store.forget(ids: ["x"])
+        store.forgetMac("m")
+        XCTAssertTrue(files()[oldDay]?.contains("Mitte") == true)
+        saved.isOn = false
+        store.setPrivacyLocked(false)
+        store.open()
+        XCTAssertFalse(files().keys.contains { $0.contains("/") })
+    }
+
+    func testPrivacyLockComingOnWhilePruningRemovesNothing() throws {
+        final class Countdown: @unchecked Sendable {
+            private let lock = NSLock()
+            private var left = Int.max
+            func start(_ count: Int) { lock.withLock { left = count } }
+            func isOver() -> Bool {
+                lock.withLock {
+                    if left > 0 { left -= 1 }
+                    return left == 0
+                }
+            }
+        }
+        for count in 1...6 {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            _ = try aged()
+            // Still in its time, so it goes only by mistake.
+            try YapTraceFolder(root: root).write(
+                JSONEncoder().encode([place("Pankow", 19 * 86_400, 19 * 86_400 + 60)]), to: "days/2027-01-11.json")
+            let countdown = Countdown(), clock = clock!
+            let store = YapTraceStore(root: root, calendar: calendar, savedPrivacyLock: { countdown.isOver() }, now: { clock.date })
+            countdown.start(count)
+            store.open()
+            store.prune()
+            XCTAssertTrue(files()["days/2027-01-11.json"]?.contains("Pankow") == true, "\(count)")
+            if count == 1 { XCTAssertNotNil(files()[oldDay]) }
+        }
+    }
+
+    func testGoingToSessionLeavesWhatCannotBeReadOrIsDamaged() async throws {
+        for isDamaged in [false, true] {
+            try? FileManager.default.removeItem(at: root)
+            let store = filled()
+            _ = await exchange(store, Mac())
+            let event = try JSONEncoder().encode(place("Wedding", 100, 200))
+            try YapTraceFolder(root: root).write(event, to: "inbox/one.json")
+            let names = files().keys.filter { !["settings.json", "places.json"].contains($0) }
+            XCTAssertEqual(Set(names.map { $0.split(separator: "/")[0] }), ["days", "inbox", "visits", "forgotten.json", "sync.json"])
+            if isDamaged { for name in names { try YapTraceFolder(root: root).write(broken, to: name) } }
+            let before = files()
+            if !isDamaged { try setReadable(false, names) }
+            store.update { $0.retentionDays = 0 }
+            store.open()
+            XCTAssertFalse(store.listensToVisits, "also with something left in the folder")
+            XCTAssertFalse(again().listensToVisits)
+            if !isDamaged { try setReadable(true, names) }
+            for name in names { XCTAssertEqual(files()[name], before[name], "\(name), damaged \(isDamaged)") }
+            // It goes once it can be read, or when somebody asks.
+            store.open()
+            if isDamaged {
+                XCTAssertTrue(store.isDamaged)
+                for name in names { XCTAssertEqual(files()[name], before[name], name) }
+                store.removeDamaged()
+                store.open()
+            }
+            XCTAssertEqual(files().keys.sorted(), ["places.json", "settings.json"], "damaged \(isDamaged)")
+            store.update { $0.retentionDays = 7 }
+            store.setListensToVisits(true)
+            XCTAssertTrue(store.listensToVisits)
+        }
+    }
+
+    func testGoingToSessionUnderPrivacyLockRemovesNothingUntilItIsOff() throws {
+        for isForgotten in [false, true] {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            saved.isOn = false
+            let store = filled(), before = files()
+            clock.advance(600)
+            saved.isOn = true
+            // Nobody told the store: it has to look for itself.
+            store.update { $0.retentionDays = 0 }
+            for (name, text) in before where name.contains("/") || name == "forgotten.json" { XCTAssertEqual(files()[name], text, name) }
+            XCTAssertFalse(store.listensToVisits)
+            XCTAssertEqual(store.allEvents, [])
+            if isForgotten {
+                store.forgetAll()
+                XCTAssertFalse(files().values.contains { $0.contains("Mitte") }, "asked for, it goes at once")
+                store.update { $0.retentionDays = 7 }
+            }
+            saved.isOn = false
+            store.setPrivacyLocked(false)
+            store.open()
+            XCTAssertEqual(store.allEvents, [])
+            XCTAssertFalse(files().values.contains { $0.contains("Mitte") })
+            if !isForgotten { XCTAssertEqual(files().keys.sorted(), ["places.json", "settings.json"]) }
+        }
+    }
+
+    func testSwitchingPlacesOffLeavesAVisitThatCannotBeRead() throws {
+        for isLocked in [false, true] {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            saved.isOn = false
+            let store = filled()
+            store.hold(YapTraceVisit(name: .unnamed, tokens: ["second"], arrived: clock.date))
+            let visits = files().filter { $0.key.hasPrefix("visits/") }
+            let stuck = try XCTUnwrap(visits.keys.min())
+            try setReadable(false, [stuck])
+            saved.isOn = isLocked
+            store.update { $0.places = false }
+            XCTAssertFalse(store.listensToVisits)
+            try setReadable(true, [stuck])
+            XCTAssertEqual(files()[stuck], visits[stuck])
+            XCTAssertEqual(files().keys.filter { visits.keys.contains($0) }.count, isLocked ? 2 : 1)
+            saved.isOn = false
+            store.setPrivacyLocked(false)
+            store.open()
+            XCTAssertFalse(files().keys.contains { $0.hasPrefix("visits/") })
+        }
+    }
+
     // MARK: Damage
 
     func testADamagedFileIsNeitherTakenForEmptyNorWrittenOver() throws {
@@ -1202,6 +1416,45 @@ final class YapTraceTests: XCTestCase {
         XCTAssertEqual(store.request(for: "paired", identity: phone)?.body.events.count, 1, "and this is still to be sent")
         let requests = await mac.requests
         XCTAssertEqual(requests.map(\.events.count), [0, 1, 0])
+    }
+
+    func testAfterARefusalTheMacIsAskedWithNothingOfTheTrace() async {
+        let store = makeStore()
+        store.open()
+        _ = named("Office", in: store)
+        store.write([place("Mitte", 0, 600)])
+        let gone = place("Wedding", 700, 800).id
+        store.forget(ids: [gone])
+        store.forget(YapTraceRange(from: nine - 200, to: nine - 100))
+        let mac = Mac()
+        await mac.answer([], refusesEvents: true)
+        guard case .failed(.server(status: 503, _)) = await exchange(store, mac) else { return XCTFail("it was not kept") }
+        let requests = await mac.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].places.map(\.label), ["Office"])
+        XCTAssertEqual(requests[0].forgotten, [gone])
+        XCTAssertEqual(requests[0].forgottenRanges.count, 1)
+        XCTAssertEqual(requests[1], YapTraceSyncRequest(deviceId: phone.id, deviceName: phone.name, deviceClass: phone.deviceClass))
+    }
+
+    func testPrivacyLockComingOnBeforeTheSecondQuestionStopsIt() async {
+        for isTold in [false, true] {
+            saved.isOn = false
+            try? FileManager.default.removeItem(at: root)
+            let store = makeStore(), saved = saved!, mac = Mac()
+            store.open()
+            _ = named("Office", in: store)
+            store.write([place("Mitte", 0, 600)])
+            store.forget(ids: ["x"])
+            // Saved only, or the store told as well. The task is not cancelled in either.
+            await mac.answer([], refusesEvents: true, meanwhile: {
+                saved.isOn = true
+                if isTold { store.setPrivacyLocked(true) }
+            })
+            guard case .failed(.server(status: 503, _)) = await exchange(store, mac) else { return XCTFail("it was not kept") }
+            let requests = await mac.requests
+            XCTAssertEqual(requests.map(\.events.count), [1], "told \(isTold)")
+        }
     }
 
     func testAMacThatLocksTakesBackWhatItTold() async {

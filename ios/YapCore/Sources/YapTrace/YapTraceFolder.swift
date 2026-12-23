@@ -82,6 +82,11 @@ struct YapTraceFolder: Sendable {
         }
     }
 
+    /// Removes a folder in it that nothing is in, and leaves any other.
+    func removeIfEmpty(_ name: String) {
+        try? inFolder(of: name, creating: false) { folder, name in _ = unlinkat(folder, name, AT_REMOVEDIR) }
+    }
+
     /// One name for each file: only one process has this folder, and one thread at a time.
     private static func draft(of name: String) -> String { ".\(name).tmp" }
 

@@ -44,18 +44,21 @@ public struct YapTraceSettings: Codable, Equatable, Sendable {
 ///     Trace/days/<day>.json
 ///     Trace/inbox/<id>.json              events noted while no day could be opened
 ///     Trace/visits/<time>.json           visits from while not even the places could be. The folder
-///                                        is there for as long as Places is on
+///                                        is there for as long as Places is on, and with `.off` in it
+///                                        for as long as something in it could not go
 ///     Trace/forgotten.json, sync.json    ids, times and nothing else
 ///
 /// None of it can be read while the iPhone is locked, and a visit can wake Yap then. What comes in
 /// waits in one of the two, and `open` files it when somebody is looking.
 ///
 /// Under Privacy Lock nothing is noted, told, sent or taken in, and nothing but the settings is in
-/// memory. What was asked to be forgotten still goes, and what waits goes on waiting.
+/// memory. What was asked to be forgotten still goes, and what waits goes on waiting. Nothing goes by
+/// itself then, however old it is.
 ///
 /// A file that is damaged is not taken for an empty one. It is left as it is and nothing is written
 /// over it, and Trace does without, or stands still, until somebody has it deleted. Nor is anything
 /// written over one that cannot be read just now: what it was to say stays in memory until `open`.
+/// Neither goes for being old, or because Trace keeps nothing any more: only when somebody asks.
 ///
 /// Any thread.
 public final class YapTraceStore: @unchecked Sendable {
@@ -120,6 +123,9 @@ public final class YapTraceStore: @unchecked Sendable {
     private var damaged: Set<String> = []
     /// The files that say less than what is in memory, because they could not be written.
     private var unsaved: Set<String> = []
+    /// Days that had their time and could not be looked into, so they are still there and not in
+    /// memory. Nothing waits for them, nothing is written over them, and `pruneNow` tries again.
+    private var overdue: Set<String> = []
     /// Privacy Lock was looked at for what is being done now, which is done whole or not at all.
     private var isDecided = false
     private var isOutOfBackups = false
@@ -204,6 +210,10 @@ public final class YapTraceStore: @unchecked Sendable {
         return !isLocked
     }
 
+    /// Asked before anything goes by itself. Unlike `mayWork` it leaves what is in memory alone, so it
+    /// can be asked in the middle of something.
+    private var isLockOn: Bool { isLocked || !isDecided && savedPrivacyLock() }
+
     private func lockNow() {
         if let stay = placesFile.current { endStay(stay, at: time) }
         isLocked = true
@@ -218,6 +228,7 @@ public final class YapTraceStore: @unchecked Sendable {
         (isOpen, hasPlaces) = (false, false)
         damaged.formIntersection(["settings.json"])
         unsaved.formIntersection(["settings.json"])
+        overdue = []
     }
 
     private func endStay(_ stay: YapTraceEvent, at end: Double) {
@@ -244,11 +255,12 @@ public final class YapTraceStore: @unchecked Sendable {
     public func update(_ change: (inout YapTraceSettings) -> Void) {
         locked {
             guard loadSettings() else { return }
+            let mayWork = mayWork()
             var next = settingsValue
             change(&next)
             guard next != settingsValue else { return }
             if next.isOn, !settingsValue.isOn { (next.since, next.sinceBefore) = (time.rounded(.down), nil) }
-            let becameSession = next.isSession && !settingsValue.isSession
+            let wasSession = settingsValue.isSession
             // Switched off while somewhere: that is when the stay ended, as far as is known.
             if settingsValue.isOn, settingsValue.places, !(next.isOn && next.places) {
                 if let stay = placesFile.current { endStay(stay, at: time) }
@@ -258,13 +270,14 @@ public final class YapTraceStore: @unchecked Sendable {
             settingsValue = next
             write(next, "settings.json")
             // Also under Privacy Lock, when nobody else would.
-            if !(next.isOn && next.places) || next.isSession { listensToVisits = false }
-            if becameSession {
+            if !keepsVisits { listensToVisits = false }
+            if next.isSession, !wasSession {
                 // What there is stays until Yap quits. None of it is left on disk.
-                for name in ["days", "inbox", "forgotten.json", "sync.json"] { remove(name) }
-                if !isLocked { isOpen = true }
+                clearForSession()
+                if mayWork { isOpen = true }
                 if placesFile.current != nil { savePlaces() }
             } else if !next.isSession, isOpen {
+                if wasSession { write(forgottenFile, "forgotten.json") }
                 saveDays()
             }
             pruneNow()
@@ -275,16 +288,16 @@ public final class YapTraceStore: @unchecked Sendable {
     // MARK: - Opening
 
     /// Reads the days and files what waited in the inbox. Only while the iPhone is unlocked; does
-    /// nothing, and may be tried again, when it is not. Under Privacy Lock nothing is read, and only
-    /// the days that had their time go.
+    /// nothing, and may be tried again, when it is not. Under Privacy Lock nothing is read and nothing
+    /// goes.
     public func open() {
         let changed: Bool = locked {
             guard loadSettings() else { return false }
             if unsaved.contains("settings.json") { write(settingsValue, "settings.json") }
-            guard mayWork() else {
-                pruneNow()
-                return false
-            }
+            guard mayWork() else { return false }
+            // What could not go when the settings changed.
+            clearForSession()
+            if !keepsVisits { listensToVisits = false }
             guard loadPlaces(), load() else { return false }
             saveAgain()
             return true
@@ -295,21 +308,20 @@ public final class YapTraceStore: @unchecked Sendable {
     /// Whether everything there is is in memory now.
     private func load() -> Bool {
         guard loadSettings() else { return false }
-        guard !settingsValue.isSession else {
+        guard isOnDisk else {
             isOpen = true
             return true
         }
         if !isOpen {
-            // Being written when Yap ended.
-            for kind in ["days", "inbox"] {
-                for name in folder.names(in: kind) where name.hasPrefix(".") { remove("\(kind)/\(name)") }
-            }
+            if !isLockOn { for kind in ["days", "inbox"] { removeDrafts(in: kind) } }
+            let first = firstDay
             var found: [String: YapTraceEvent] = [:]
             var isWhole = true
             for name in names(in: "days") {
                 // Locked or damaged, and not empty: it must not be written over.
                 guard let day = load([YapTraceEvent](), "days/\(name)") else {
-                    isWhole = false
+                    // One that had its time holds up nothing. It is only not to go unseen.
+                    if name < first { overdue.insert(name) } else { isWhole = false }
                     continue
                 }
                 for event in day where event.rev >= (found[event.id]?.rev ?? 0) { found[event.id] = event }
@@ -362,12 +374,30 @@ public final class YapTraceStore: @unchecked Sendable {
 
     var hasHeldVisits: Bool { locked { !names(in: "visits").isEmpty } }
 
+    private var keepsVisits: Bool { settingsValue.isOn && settingsValue.places && !settingsValue.isSession }
+
     /// Whether visits are listened to, which can be told also when nothing here can be read.
     public private(set) var listensToVisits: Bool {
-        get { folder.hasFolder("visits") }
+        get { folder.hasFolder("visits") && !folder.names(in: "visits").contains(".off") }
         set {
-            guard newValue != folder.hasFolder("visits") else { return }
-            if newValue { try? folder.make("visits") } else { remove("visits") }
+            if newValue {
+                guard !listensToVisits else { return }
+                try? folder.make("visits")
+                remove("visits/.off")
+                return
+            }
+            guard folder.hasFolder("visits") else { return }
+            if !isLockOn {
+                removeDrafts(in: "visits")
+                for name in names(in: "visits") { removeIfSound("visits/\(name)", YapTraceVisit.self) }
+            }
+            // Something may have to stay. It is no reason to go on listening.
+            if folder.names(in: "visits").contains(where: { $0 != ".off" }) {
+                if listensToVisits { try? folder.write(Data(), to: "visits/.off") }
+            } else {
+                remove("visits/.off")
+                folder.removeIfEmpty("visits")
+            }
         }
     }
 
@@ -511,7 +541,7 @@ public final class YapTraceStore: @unchecked Sendable {
             placesFile.current = nil
             savePlaces()
         }
-        guard !settingsValue.isSession else { return }
+        guard isOnDisk else { return }
         write(forgottenFile, "forgotten.json")
         saveDays()
         for name in names(in: "inbox") {
@@ -525,36 +555,71 @@ public final class YapTraceStore: @unchecked Sendable {
 
     public func prune() {
         locked {
+            guard mayWork() else { return }
             pruneNow()
             if isOpen, !settingsValue.isSession { saveDays() }
         }
         onChange?()
     }
 
+    private var oldest: Double {
+        let today = calendar.startOfDay(for: now())
+        return calendar.date(byAdding: .day, value: -max(1, settingsValue.retentionDays), to: today)?.timeIntervalSince1970 ?? 0
+    }
+
+    private var firstDay: String { dayName(oldest) + ".json" }
+
+    /// Not under Privacy Lock: what has its time then goes when it is off. Nor does a file go that
+    /// nobody could look into.
     private func pruneNow() {
         // Without the settings it is not known for how long.
-        guard loadSettings() else { return }
+        guard loadSettings(), !isLockOn else { return }
         forgottenFile.forgotten.expire(at: time)
         forgottenFile.refs = forgottenFile.refs.filter { time - $0.value < YapTraceForgotten.lifetime }
-        let today = calendar.startOfDay(for: now())
-        let oldest = calendar.date(byAdding: .day, value: -max(1, settingsValue.retentionDays), to: today)?.timeIntervalSince1970 ?? 0
+        let oldest = oldest, first = firstDay
         events = events.filter { $0.value.expires > time && $0.value.start >= oldest }
         // By their names, so also what is not in memory.
-        let first = dayName(oldest) + ".json"
-        for name in names(in: "days") where name < first { remove("days/\(name)") }
-        // Under Privacy Lock no visit is touched. One that is too old then goes when it is off.
-        guard !isLocked else { return }
+        let days = names(in: "days")
+        overdue.formIntersection(days)
+        for name in days {
+            if name < first {
+                if !removeIfSound("days/\(name)", [YapTraceEvent].self) { overdue.insert(name) }
+            } else if overdue.contains(name), case .value(let day) = look([YapTraceEvent].self, "days/\(name)") {
+                // Kept for longer since, it has its time again.
+                for event in day where event.expires > time && !forgottenFile.forgotten.covers(event) { keep(event) }
+                overdue.remove(name)
+            }
+        }
         let firstVisit = String(format: "%014.0f", oldest * 1_000)
-        for name in names(in: "visits") where name < firstVisit { remove("visits/\(name)") }
+        for name in names(in: "visits") where name < firstVisit { removeIfSound("visits/\(name)", YapTraceVisit.self) }
+    }
+
+    /// Whether there are days on disk to be read and written. In `session` there are none, but for the
+    /// ones that Privacy Lock, which came first, has kept: somebody may want those forgotten.
+    private var isOnDisk: Bool {
+        !settingsValue.isSession || isLocked && !(names(in: "days").isEmpty && names(in: "inbox").isEmpty)
+    }
+
+    /// Takes off the disk what `session` keeps in memory only. What cannot go now goes at an `open`.
+    private func clearForSession() {
+        guard settingsValue.isSession, !isLockOn else { return }
+        for name in names(in: "days") { removeIfSound("days/\(name)", [YapTraceEvent].self) }
+        for name in names(in: "inbox") { removeIfSound("inbox/\(name)", YapTraceEvent.self) }
+        for kind in ["days", "inbox"] {
+            removeDrafts(in: kind)
+            folder.removeIfEmpty(kind)
+        }
+        removeIfSound("forgotten.json", ForgottenFile.self)
+        removeIfSound("sync.json", [String: Peer].self)
     }
 
     /// Writes the days that are different and removes the ones with nothing in them.
     @discardableResult
     private func saveDays() -> Bool {
-        guard !settingsValue.isSession else { return true }
+        guard isOnDisk else { return true }
         var isSaved = true
         let days = Dictionary(grouping: events.values) { dayName($0.start) + ".json" }
-        for name in names(in: "days") where days[name] == nil {
+        for name in names(in: "days") where days[name] == nil && !overdue.contains(name) {
             switch look([YapTraceEvent].self, "days/\(name)") {
             case .damaged: continue
             case .unreadable:
@@ -564,6 +629,11 @@ public final class YapTraceStore: @unchecked Sendable {
             }
         }
         for (name, day) in days {
+            guard !overdue.contains(name) else {
+                unsaved.insert("days/\(name)")
+                isSaved = false
+                continue
+            }
             let day = day.sorted { ($0.start, $0.id) < ($1.start, $1.id) }
             if load([YapTraceEvent](), "days/\(name)") == day {
                 unsaved.remove("days/\(name)")
@@ -753,7 +823,7 @@ public final class YapTraceStore: @unchecked Sendable {
             erasing {
                 guard let gone = peers.removeValue(forKey: mac) else { return }
                 events = events.filter { $0.value.deviceId != gone.macId }
-                guard !settingsValue.isSession else { return }
+                guard isOnDisk else { return }
                 savePeers()
             }
         }
@@ -829,6 +899,26 @@ public final class YapTraceStore: @unchecked Sendable {
         folder.remove(name)
         damaged = damaged.filter { $0 != name && !$0.hasPrefix(name + "/") }
         unsaved = unsaved.filter { $0 != name && !$0.hasPrefix(name + "/") }
+    }
+
+    /// For what goes without anybody having asked for it: not when it is damaged or cannot be read, and
+    /// not under Privacy Lock, which may have come on since the last one went. Says whether it is gone.
+    @discardableResult
+    private func removeIfSound<Value: Decodable>(_ name: String, _ type: Value.Type) -> Bool {
+        guard !isLockOn else { return false }
+        switch look(type, name) {
+        case .damaged, .unreadable: return false
+        case .value, .missing:
+            remove(name)
+            return true
+        }
+    }
+
+    /// Being written when Yap ended. What they were to replace is still there.
+    private func removeDrafts(in kind: String) {
+        for name in folder.names(in: kind) where name.hasPrefix(".") && name.hasSuffix(".tmp") {
+            if folder.read("\(kind)/\(name)") != .unreadable { remove("\(kind)/\(name)") }
+        }
     }
 
     private func names(in name: String) -> [String] {
