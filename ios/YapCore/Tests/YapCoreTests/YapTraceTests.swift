@@ -871,7 +871,7 @@ final class YapTraceTests: XCTestCase {
                 }
                 kept += 1
                 XCTAssertEqual(files()[day], before, "\(count)")
-                // The stay is put away for the lock, in a day of its own.
+                // The end of the stay waits with the places.
                 store.prune()
                 XCTAssertTrue(store.isPrivacyLocked)
                 XCTAssertEqual(files()[day], before, "\(count)")
@@ -889,6 +889,164 @@ final class YapTraceTests: XCTestCase {
             XCTAssertGreaterThan(kept, 2)
             XCTAssertGreaterThan(gone, 0)
         }
+    }
+
+    /// The days as they are when somebody is first told that Privacy Lock is on.
+    private final class DaysAtTheLock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var days: [String: String]?
+        var found: [String: String]? { lock.withLock { days } }
+        func note(_ now: [String: String]) { lock.withLock { if days == nil { days = now } } }
+    }
+
+    /// However late it comes on, no day is written or removed once anybody was told, and nothing that
+    /// was there is lost.
+    func testNoDayChangesOnceThePrivacyLockIsOn() throws {
+        func days() -> [String: String] { files().filter { $0.key.hasPrefix("days/") } }
+        func snap(_ ref: String, _ at: Double) -> YapTraceDeviceEvents.Made {
+            .init(type: .snap, ref: ref, start: nine + at, end: nine + at)
+        }
+        let day = 86_400.0, folder = YapTraceFolder(root: root)
+        let actions: [(String, (YapTraceStore) throws -> Void)] = [
+            ("filing", { store in
+                for (id, at) in [("one", 0), ("two", day), ("three", 2 * day)] {
+                    try folder.write(JSONEncoder().encode(self.place(id, at + 7_200, at + 7_260)), to: "inbox/\(id).json")
+                }
+                store.open()
+            }),
+            ("recording", { $0.write([self.place("one", 7_200, 7_260), self.place("two", day + 7_200, day + 7_260)]) }),
+            ("pruning", { store in
+                self.clock.advance(7 * day + 3_600)
+                store.prune()
+            }),
+            ("an item that is gone", { $0.reconcile([snap("old", 1), snap("new", 60)], identity: self.phone) }),
+            ("a Mac's answer", { store in
+                let request = YapTraceSyncRequest(deviceId: "phone", deviceName: "iPhone", deviceClass: .iphone, cursor: 0)
+                store.apply(
+                    YapTraceSyncResponse(
+                        macId: "mac", macName: "Mac Studio", cursor: 1, events: [self.work("Xcode", 60, 600)],
+                        forgottenRanges: [YapTraceRange(from: self.nine - 1, to: self.nine + 61)]),
+                    to: request, mac: "paired")
+            }),
+        ]
+        for (name, action) in actions {
+            var kept = 0, changed = 0
+            for count in 1...60 {
+                try? FileManager.default.removeItem(at: root)
+                clock = Clock(nine)
+                let first = makeStore()
+                first.open()
+                first.write([place("Mitte", 0, 60), place("Pankow", 10_800, 10_860), place("Wedding", day, day + 60)])
+                first.reconcile([snap("old", 1), snap("gone", 30)], identity: phone)
+                let before = days(), countdown = Countdown(), atTheLock = DaysAtTheLock()
+                let store = store(lock: {
+                    guard countdown.isOver() else { return false }
+                    atTheLock.note(days())
+                    return true
+                })
+                if name != "filing" { store.open() }
+                countdown.start(count)
+                try action(store)
+                guard let found = atTheLock.found else {
+                    XCTAssertNotEqual(days(), before, name)
+                    changed += 1
+                    break
+                }
+                kept += 1
+                XCTAssertEqual(days(), found, "\(name) \(count)")
+                // Neither does it by looking again, or by being told.
+                store.prune()
+                store.open()
+                store.setPrivacyLocked(true)
+                XCTAssertEqual(days(), found, "\(name) \(count)")
+                if name == "filing" {
+                    let next = again()
+                    next.open()
+                    XCTAssertEqual(
+                        next.allEvents.compactMap { $0.place?.label }.sorted(),
+                        ["Mitte", "Pankow", "Wedding", "one", "three", "two"], "\(count)")
+                }
+                // Asked for, it goes all the same.
+                clock.advance(3_600)
+                store.forget(YapTraceRange(from: nine - 10, to: nine + 70))
+                XCTAssertFalse(days().values.contains { $0.contains("Mitte") }, "\(name) \(count)")
+                XCTAssertTrue(days().values.contains { $0.contains("Wedding") }, "\(name) \(count)")
+            }
+            XCTAssertGreaterThan(kept, 1, name)
+            XCTAssertEqual(changed, 1, name)
+        }
+    }
+
+    func testAStayEndsWithTheLockAlsoWhenYapEndsUnderIt() throws {
+        for isSaidLate in [false, true] {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            saved.isOn = false
+            let store = makeStore()
+            store.open()
+            let office = named("Office", in: store), visits = Visits(), monitor = monitor(store, visits)
+            visits.onVisit?(.init(name: .named(office), tokens: ["t"], arrived: clock.date))
+            let request = try XCTUnwrap(store.request(for: "m", identity: phone)?.body)
+            XCTAssertEqual(request.events.count, 1)
+            store.apply(
+                YapTraceSyncResponse(
+                    macId: "mac", macName: "Mac Studio", cursor: 1),
+                to: request, mac: "m")
+            clock.advance(600)
+            let before = files().filter { $0.key.contains("/") }
+            saved.isOn = true
+            store.setPrivacyLocked(true)
+            XCTAssertEqual(files().filter { $0.key.contains("/") }, before)
+            clock.advance(600)
+            let next: YapTraceStore
+            if isSaidLate {
+                // Yap ended between the lock going off and the trace being told.
+                saved.isOn = false
+                next = again()
+            } else {
+                next = again()
+                saved.isOn = false
+                next.setPrivacyLocked(false)
+            }
+            next.open()
+            XCTAssertEqual(next.allEvents.map(\.end), [nine + 600])
+            XCTAssertNil(next.currentStay)
+            XCTAssertEqual(next.request(for: "m", identity: phone)?.body.events.map(\.end), [nine + 600], "a Mac is told as well")
+            withExtendedLifetime(monitor) {}
+        }
+    }
+
+    func testTheEndOfAStayIsNotLostWhenTheLockComesBackOn() throws {
+        var cut = 0
+        for count in 1...12 {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            let countdown = Countdown(), store = store(lock: { countdown.isOver() })
+            store.update { ($0.isOn, $0.places) = (true, true) }
+            store.open()
+            let stay = place("Mitte", 0)
+            store.write([stay])
+            store.setCurrentStay(stay)
+            clock.advance(600)
+            // Told before it is saved.
+            let before = files().filter { $0.key.hasPrefix("days/") }
+            XCTAssertEqual(before.count, 1)
+            store.setPrivacyLocked(true)
+            XCTAssertEqual(files().filter { $0.key.hasPrefix("days/") }, before)
+            clock.advance(600)
+            countdown.start(count)
+            store.setPrivacyLocked(false)
+            store.open()
+            if countdown.isTold { cut += 1 }
+            clock.advance(600)
+            store.setPrivacyLocked(true)
+            countdown.start(.max)
+            store.setPrivacyLocked(false)
+            store.open()
+            XCTAssertEqual(store.allEvents.map(\.end), [nine + 600], "\(count)")
+            XCTAssertNil(store.currentStay)
+        }
+        XCTAssertGreaterThan(cut, 2)
     }
 
     func testGoingToSessionLeavesWhatCannotBeReadOrIsDamaged() async throws {
@@ -1016,6 +1174,40 @@ final class YapTraceTests: XCTestCase {
         try FileManager.default.removeItem(at: mark)
         try FileManager.default.createDirectory(at: mark, withIntermediateDirectories: false)
         XCTAssertFalse(try listensWhenLocked())
+    }
+
+    /// It can be neither removed nor changed then, so it must not count, or it would for good.
+    func testAMarkThatIsKeptFromBeingRemovedIsNone() throws {
+        let mark = root.appendingPathComponent("visits/.on"), folder = YapTraceFolder(root: root)
+        defer { chflags(mark.path, 0) }
+        for flag in [UF_IMMUTABLE, UF_APPEND] {
+            let store = makeStore()
+            _ = named("Office", in: store)
+            store.setListensToVisits(true)
+            XCTAssertTrue(folder.isMarked("visits/.on"))
+            XCTAssertTrue(try listensWhenLocked())
+            XCTAssertEqual(chflags(mark.path, UInt32(flag)), 0)
+            XCTAssertFalse(folder.isMarked("visits/.on"))
+            XCTAssertFalse(try listensWhenLocked())
+            store.update { $0.places = false }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: mark.path))
+            XCTAssertEqual(try mode("visits/.on"), 0o600, "it is as it was")
+            XCTAssertFalse(store.listensToVisits)
+            XCTAssertFalse(try listensWhenLocked())
+            // It goes as soon as it can.
+            XCTAssertEqual(chflags(mark.path, 0), 0)
+            store.open()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: mark.path))
+        }
+    }
+
+    func testTakingTheMarkAwaySaysWhetherThereIsNone() throws {
+        let folder = YapTraceFolder(root: root)
+        XCTAssertTrue(folder.unmark("visits/.on"))
+        try folder.write(Data(), to: "visits/.on")
+        XCTAssertTrue(folder.isMarked("visits/.on"))
+        XCTAssertTrue(folder.unmark("visits/.on"))
+        XCTAssertFalse(folder.isMarked("visits/.on"))
     }
 
     /// Leave was taken away in the iPhone's Settings: Places is still on, and nobody listens.
@@ -1256,6 +1448,58 @@ final class YapTraceTests: XCTestCase {
             filed.insert(seen.count)
         }
         XCTAssertEqual(filed, [0, 1, 2, 3])
+    }
+
+    /// The same with what notes them: one that was not noted because the lock came on is filed after it.
+    func testAVisitThatThePrivacyLockCutShortIsFiledAfterIt() throws {
+        var cut = 0
+        for isOpen in [true, false] {
+            for count in 1...40 {
+                try? FileManager.default.removeItem(at: root)
+                clock = Clock(nine)
+                func events() -> [String: String] { files().filter { $0.key.hasPrefix("days/") || $0.key.hasPrefix("inbox/") } }
+                let countdown = Countdown(), atTheLock = DaysAtTheLock()
+                let store = store(lock: {
+                    guard countdown.isOver() else { return false }
+                    atTheLock.note(events())
+                    return true
+                })
+                store.update { ($0.isOn, $0.places) = (true, true) }
+                if isOpen { store.open() }
+                store.hold(.init(name: .area("Mitte", isCity: false), tokens: ["a"], arrived: clock.date, left: clock.date + 600))
+                store.hold(.init(name: .area("Pankow", isCity: false), tokens: ["b"], arrived: clock.date + 1_200, left: clock.date + 1_800))
+                clock.advance(3_600)
+                let monitor = monitor(store, Visits())
+                countdown.start(count)
+                monitor.catchUp()
+                let isCut = countdown.isTold
+                if isCut { XCTAssertEqual(events(), atTheLock.found, "\(isOpen) \(count)") }
+                store.setPrivacyLocked(true)
+                countdown.start(.max)
+                store.setPrivacyLocked(false)
+                store.open()
+                monitor.catchUp()
+                XCTAssertEqual(store.allEvents.compactMap { $0.place?.label }, ["Mitte", "Pankow"], "\(isOpen) \(count)")
+                XCTAssertFalse(files().keys.contains { $0.hasPrefix("visits/") })
+                if isCut { cut += 1 }
+            }
+        }
+        XCTAssertGreaterThan(cut, 10)
+    }
+
+    func testPrivacyLockComingOnInTheMiddleOfAVisitLeavesTheDaysAndTheVisit() {
+        let store = makeStore()
+        store.open()
+        store.write([place("Mitte", 0, 60)])
+        store.hold(.init(name: .unnamed, tokens: ["a"], arrived: clock.date))
+        let before = files()
+        store.fileHeldVisits { _ in
+            saved.isOn = true
+            store.write([place("Pankow", 100, 200)])
+        }
+        XCTAssertEqual(files(), before)
+        XCTAssertTrue(store.isPrivacyLocked)
+        XCTAssertEqual(files(), before)
     }
 
     func testPrivacyLockEmptiesMemoryAndStopsEveryWrite() throws {

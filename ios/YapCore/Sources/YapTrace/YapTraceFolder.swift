@@ -90,21 +90,28 @@ struct YapTraceFolder: Sendable {
     // MARK: Marks
 
     /// Whether there is an empty file by this name, just as `write` makes one. Can be told also while
-    /// the iPhone is locked, when no file can be opened. Anything else there, or a doubt, is a no.
+    /// the iPhone is locked, when no file can be opened. Anything else there, or a doubt, is a no, and
+    /// so is one that is kept from being removed: it would still be there after `unmark`.
     func isMarked(_ path: String) -> Bool {
         (try? inFolder(of: path, creating: false) { folder, name in
             var info = stat()
             _ = try Self.call { fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) }
+            guard info.st_flags & Self.staysPut == 0 else { return false }
             return info.st_mode == S_IFREG | 0o600 && info.st_uid == geteuid() && info.st_nlink == 1 && info.st_size == 0
         }) ?? false
     }
 
-    /// Takes the mark away. One that cannot be removed is made to be none.
-    func unmark(_ path: String) {
+    /// The flags with which a file can be neither removed nor changed.
+    private static let staysPut = UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND | SF_NOUNLINK)
+
+    /// Takes the mark away. One that cannot be removed is made to be none. Says whether there is none
+    /// now, which is looked at and not taken from what the calls said.
+    func unmark(_ path: String) -> Bool {
         try? inFolder(of: path, creating: false) { folder, name in
             unlinkat(folder, Self.draft(of: name), 0)
             if unlinkat(folder, name, 0) != 0, errno != ENOENT { fchmodat(folder, name, 0, AT_SYMLINK_NOFOLLOW) }
         }
+        return !isMarked(path)
     }
 
     /// One name for each file: only one process has this folder, and one thread at a time.
