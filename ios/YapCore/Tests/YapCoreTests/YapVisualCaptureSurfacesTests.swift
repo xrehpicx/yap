@@ -238,10 +238,166 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         XCTAssertFalse(hold.release(held.id), "sent off once")
         XCTAssertEqual(sendable(at: 0), [held.id, free.id])
         hold.hold(held.id, for: 4, now: now)
-        hold.hold(free.id, for: 4, now: now)
-        XCTAssertEqual(hold.releaseAll(), [held.id, free.id])
+        hold.drop(held.id)
         XCTAssertTrue(hold.isEmpty)
         XCTAssertGreaterThanOrEqual(YapCaptureUndo.uploadDelay, YapCaptureUndo.savedDuration)
+    }
+
+    func testLeavingTheScreenLetsNothingGo() {
+        let pill = UUID(), page = UUID(), blocks = UUID()
+        var hold = YapCaptureHold()
+        hold.hold(pill, for: 4, now: now)
+        hold.holdOpen(page)
+        hold.beginEditing(blocks)
+        hold.leave(now: now.addingTimeInterval(1))
+        XCTAssertTrue(hold.isAway)
+        let nextDay = now.addingTimeInterval(86_400)
+        for id in [pill, page, blocks] {
+            XCTAssertTrue(hold.isHeld(id, now: nextDay), "however long that is")
+        }
+        // Whatever says there that a pill or an editor is gone sends nothing off.
+        XCTAssertFalse(hold.release(pill))
+        XCTAssertFalse(hold.release(page))
+        XCTAssertFalse(hold.endEditing(blocks))
+        // One taken as Yap was leaving is held as well.
+        let late = UUID()
+        hold.hold(late, for: 4, now: nextDay)
+        for id in [pill, page, blocks, late] { XCTAssertTrue(hold.isHeld(id, now: nextDay.addingTimeInterval(3_600))) }
+
+        let left = hold.comeBack(now: nextDay)
+        XCTAssertEqual(Set(left.keys), [pill, page, blocks, late])
+        XCTAssertEqual(left[late], 4 + YapCaptureHold.slack)
+        XCTAssertTrue(hold.isHeld(pill, now: nextDay))
+        XCTAssertTrue(hold.release(pill))
+    }
+
+    func testAPillHasTheTimeItHadLeftOnceYapIsBack() {
+        let id = UUID()
+        var hold = YapCaptureHold()
+        hold.hold(id, for: 4, now: now)
+        hold.leave(now: now.addingTimeInterval(1))
+        let back = now.addingTimeInterval(500)
+        XCTAssertEqual(hold.comeBack(now: back), [id: 5])
+        XCTAssertTrue(hold.isHeld(id, now: back.addingTimeInterval(4.9)))
+        XCTAssertFalse(hold.isHeld(id, now: back.addingTimeInterval(5)))
+    }
+
+    func testAPhotoThatIsBeingCoveredIsHeldWhateverBecomesOfItsPill() {
+        let id = UUID()
+        var hold = YapCaptureHold()
+        hold.holdOpen(id)
+        hold.beginEditing(id)
+        XCTAssertTrue(hold.isHeld(id, now: now.addingTimeInterval(3_600)), "placing blocks takes as long as it takes")
+        XCTAssertFalse(hold.release(id))
+        XCTAssertTrue(hold.isHeld(id))
+        XCTAssertTrue(hold.endEditing(id))
+        XCTAssertFalse(hold.endEditing(id), "once")
+        // And opened from anywhere else, with no pill at all.
+        hold.beginEditing(id)
+        hold.leave(now: now)
+        XCTAssertEqual(hold.comeBack(now: now), [:])
+        XCTAssertTrue(hold.isHeld(id))
+    }
+
+    func testAPhotoThatCouldNotBeLockedWaitsForTheUsersWord() {
+        let id = UUID()
+        var hold = YapCaptureHold()
+        hold.hold(id, for: 4, now: now)
+        hold.keep(id, because: .lockFailed)
+        XCTAssertFalse(hold.release(id), "its pill going sends nothing off")
+        XCTAssertTrue(hold.isHeld(id, now: now.addingTimeInterval(86_400)))
+        hold.settle(id)
+        XCTAssertEqual(hold.reason(id), .lockFailed, "blocks are not the lock that was asked for")
+        XCTAssertTrue(hold.letGo(id))
+        XCTAssertFalse(hold.isHeld(id))
+        XCTAssertFalse(hold.letGo(id), "once")
+    }
+
+    func testWhatIsHeldOutlastsYapBeingEnded() throws {
+        let pill = moment(), page = moment(), blocks = moment(), failed = moment(), gone = UUID()
+        for photo in [pill, page, blocks, failed] { store.addVisualMoment(photo, jpegData: Data("photo".utf8)) }
+        XCTAssertNil(try store.loadCaptureHold())
+        var hold = YapCaptureHold()
+        hold.hold(pill.id, for: 4, now: now)
+        hold.hold(gone, for: 4, now: now)
+        hold.holdOpen(page.id)
+        hold.beginEditing(blocks.id)
+        hold.keep(failed.id, because: .lockFailed)
+        hold.leave(now: now)
+        store.saveCaptureHold(hold)
+
+        let next = YapSharedStore(
+            customContainerURL: store.containerURL, customDefaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)),
+            enableDarwinNotifications: false
+        )
+        var read = try XCTUnwrap(try next.loadCaptureHold())
+        XCTAssertTrue(read.isAway, "nothing goes before Yap is in front of the user")
+        XCTAssertEqual(read.sendable(next.pendingVisualMoments(), waitingRemovals: [], now: now.addingTimeInterval(86_400)), [])
+        XCTAssertEqual(read.ids, [pill.id, page.id, blocks.id, failed.id], "and no photo that is no longer there")
+        let later = now.addingTimeInterval(86_400)
+        XCTAssertEqual(Set(read.comeBack(now: later).keys), [pill.id], "a pill runs out")
+        for id in [page.id, blocks.id] { XCTAssertEqual(read.reason(id), .interrupted) }
+        XCTAssertEqual(read.reason(failed.id), .lockFailed)
+        XCTAssertEqual(read.sendable(next.pendingVisualMoments(), waitingRemovals: [], now: later.addingTimeInterval(86_400)).map(\.id), [pill.id])
+        // One the Mac has as it is has nothing to wait for.
+        next.markVisualMomentSynced(try XCTUnwrap(next.loadVisualMoments().first { $0.id == page.id }), at: now)
+        XCTAssertNil(try next.loadCaptureHold()?.reason(page.id))
+        // Covered now: that is what it was waiting for.
+        read.settle(blocks.id)
+        XCTAssertFalse(read.isHeld(blocks.id))
+        // Ended a second time, it is still waiting.
+        XCTAssertEqual(read.afterRelaunch(existing: [page.id]).reason(page.id), .interrupted)
+    }
+
+    // MARK: - Copies to Photos
+
+    func testACopyToPhotosIsGoodForOneVersionOfThePhoto() throws {
+        var settings = YapSettings()
+        settings.saveSnapsToPhotos = true
+        settings.privacyLockEnabled = false
+        let gate = YapPhotoSaveGate(settings: { settings })
+        var saves = YapMomentPhotoSaves(gate: gate)
+        let id = UUID(), other = UUID()
+        let first = try XCTUnwrap(gate.begin()), untouched = try XCTUnwrap(gate.begin())
+        saves.take(first, for: id)
+        saves.take(untouched, for: other)
+
+        // Covered while the first copy is with iOS: its bytes are from before the blocks.
+        XCTAssertEqual(saves.supersede(id), first)
+        var written: [String] = []
+        XCTAssertEqual(gate.performIfAuthorized(first) { written.append("original") }, .cancelled)
+        let second = try XCTUnwrap(saves.ticket(for: id))
+        XCTAssertNotEqual(second, first)
+        // The first save ending late does not take the second's place.
+        saves.ended(first)
+        XCTAssertEqual(saves.ticket(for: id), second)
+        XCTAssertNil(gate.performIfAuthorized(second) { written.append("blocks") })
+        XCTAssertEqual(written, ["blocks"])
+        // It has been copied: nothing sends another one after it.
+        XCTAssertEqual(saves.supersede(id), second)
+        XCTAssertNil(saves.ticket(for: id))
+
+        // Locked or deleted, there is no version to come.
+        XCTAssertEqual(saves.callOff(other), untouched)
+        XCTAssertNil(saves.ticket(for: other))
+        XCTAssertEqual(gate.performIfAuthorized(untouched) { written.append("locked") }, .cancelled)
+        XCTAssertEqual(written, ["blocks"])
+        XCTAssertEqual(gate.pendingCount, 0)
+    }
+
+    func testACopyPrivacyLockCalledOffDoesNotComeBackWithTheBlocks() throws {
+        var settings = YapSettings()
+        settings.saveSnapsToPhotos = true
+        settings.privacyLockEnabled = false
+        let gate = YapPhotoSaveGate(settings: { settings })
+        var saves = YapMomentPhotoSaves(gate: gate)
+        let id = UUID()
+        saves.take(try XCTUnwrap(gate.begin()), for: id)
+        gate.setPrivacyLock(true)
+        gate.setPrivacyLock(false)
+        saves.supersede(id)
+        XCTAssertNil(saves.ticket(for: id))
+        XCTAssertEqual(gate.pendingCount, 0)
     }
 
     func testUndoAndLockWhileThePillIsUpLeaveNothingToTakeBack() throws {
@@ -413,10 +569,41 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         let lines = [line("Launch plan", y: 0.1), line("Salary 120,000", y: 0.3), line("Ship Friday", y: 0.5)]
         let half = YapRedactionRecipe([YapRedactionRect(x: 0.5, y: 0.3, width: 0.3, height: 0.05)])
         XCTAssertEqual(YapRedactionText.visible(lines, under: half), "Launch plan\nShip Friday")
-        // The edge of a block that only grazes a line leaves it.
-        let graze = YapRedactionRecipe([YapRedactionRect(x: 0, y: 0.348, width: 1, height: 0.1)])
-        XCTAssertEqual(YapRedactionText.visible(lines, under: graze), "Launch plan\nSalary 120,000\nShip Friday")
+        // One that only grazes a line takes it as well, from any side.
+        let grazes = [
+            YapRedactionRect(x: 0, y: 0.3499, width: 1, height: 0.1), YapRedactionRect(x: 0, y: 0.2, width: 1, height: 0.1001),
+            YapRedactionRect(x: 0.6999, y: 0.25, width: 0.2, height: 0.15), YapRedactionRect(x: 0, y: 0.25, width: 0.1001, height: 0.15),
+        ]
+        for graze in grazes {
+            XCTAssertEqual(YapRedactionText.visible(lines, under: YapRedactionRecipe([graze])), "Launch plan\nShip Friday", "\(graze)")
+        }
+        // One that ends where the line begins covers nothing of it.
+        let beside = YapRedactionRecipe([YapRedactionRect(x: 0.75, y: 0.25, width: 0.25, height: 0.15)])
+        XCTAssertEqual(YapRedactionText.visible(lines, under: beside), "Launch plan\nSalary 120,000\nShip Friday")
+        let edge = YapRedactionRect(x: 0.5, y: 0, width: 0.25, height: 1)
+        XCTAssertFalse(edge.intersects(YapRedactionRect(x: 0.25, y: 0, width: 0.25, height: 1)))
         XCTAssertNil(YapRedactionText.visible(lines, under: YapRedactionRecipe([YapRedactionRect(x: 0, y: 0, width: 1, height: 1)])))
+    }
+
+    /// Four digits at the end of a long line: a hundredth of it, and all that was meant.
+    func testANarrowBlockOverAFewDigitsLeavesNoneOfTheirLine() throws {
+        let card = line("Visa 4242 4242 4242 9311 exp 04/29", y: 0.3, x: 0.02, width: 0.96)
+        let digits = YapRedactionRect(x: 0.5, y: 0.31, width: 0.02, height: 0.02)
+        XCTAssertLessThan(digits.overlap(with: card.rect) / card.rect.area, 0.01)
+        let recipe = YapRedactionRecipe([digits])
+        XCTAssertEqual(recipe.rects, [digits])
+        let visible = YapRedactionText.visible([line("Receipt", y: 0.1), card], under: recipe)
+        XCTAssertEqual(visible, "Receipt")
+
+        // Nor in the record, nor in what goes to the Mac.
+        let photo = moment(text: "Receipt\nVisa 4242 4242 4242 9311 exp 04/29")
+        store.addVisualMoment(photo, jpegData: Data("original".utf8))
+        let covered = try XCTUnwrap(store.redactVisualMoment(
+            id: photo.id, recipe: recipe, flattened: Data("blocks".utf8), visibleText: visible
+        ))
+        XCTAssertEqual(YapMediaUploadRequest(moment: covered, jpegData: Data("blocks".utf8)).ocrText, "Receipt")
+        let record = try Data(contentsOf: store.containerURL.appendingPathComponent("yap.shared.visualMoments.v1.json"))
+        XCTAssertFalse(String(decoding: record, as: UTF8.self).contains("9311"))
     }
 
     func testARecipeIsInsideThePhotoAndItsPixelsAreRoundedOutward() throws {
@@ -593,6 +780,108 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         XCTAssertNil(store.lockVisualMoment(id: photo.id, keys: keys))
         XCTAssertEqual(store.loadVisualMoments(), [photo])
         XCTAssertEqual(files, [])
+    }
+
+    /// The store as the next launch finds it.
+    private func relaunched() throws -> YapSharedStore {
+        YapSharedStore(
+            customContainerURL: store.containerURL, customDefaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)),
+            enableDarwinNotifications: false
+        )
+    }
+
+    func testALockYapWasEndedInTheMiddleOfIsFinishedAtTheNextLaunch() throws {
+        let mac = UUID()
+        var board = moment(text: "Salary 120,000")
+        board.uploadId = UUID()
+        board.syncedToMacAt = now
+        board.page = YapVisualPage(quad: .full, otherFilename: YapVisualMoment.imageFilename(for: UUID()))
+        let other = moment()
+        store.addVisualMoment(board, jpegData: Data("flat".utf8), otherJPEG: Data("whole".utf8))
+        store.addVisualMoment(other, jpegData: Data("other".utf8))
+        // Ended right after the record was written.
+        let committed = try XCTUnwrap(store.commitLock(of: board.id, keys: keys, macs: [mac]))
+        XCTAssertTrue(files.contains(board.imageFilename), "the photo from before is still there")
+        XCTAssertTrue(store.loadPendingMediaRemovals().isEmpty)
+
+        let next = try relaunched()
+        XCTAssertTrue(try XCTUnwrap(next.loadVisualMoments().first { $0.id == board.id }).isLocked)
+        XCTAssertTrue(next.finishProtectingVisualMoments())
+        XCTAssertFalse(files.contains(board.imageFilename))
+        XCTAssertFalse(files.contains(try XCTUnwrap(board.page?.otherFilename)))
+        XCTAssertEqual(files, Set(try XCTUnwrap(committed.protection).filenames + [other.imageFilename]), "and nothing else went")
+        XCTAssertEqual(next.visualMomentImageData(for: other), Data("other".utf8))
+        let removal = try XCTUnwrap(next.loadPendingMediaRemovals().entries.first)
+        XCTAssertEqual(removal.ids, [board.uploadId, board.id], "the version the Mac has, whose id the record no longer has")
+        XCTAssertEqual(removal.macID, mac)
+        XCTAssertEqual(removal.momentID, board.id)
+        let settled = try XCTUnwrap(next.loadVisualMoments().first { $0.id == board.id })
+        XCTAssertNil(settled.protection?.unfinished)
+        XCTAssertEqual(next.visualMomentImageData(for: settled, access: open(board.id)), Data("flat".utf8))
+        XCTAssertFalse(next.finishProtectingVisualMoments(), "once")
+        XCTAssertEqual(next.loadPendingMediaRemovals().entries.count, 1)
+    }
+
+    func testARedactionYapWasEndedInTheMiddleOfIsFinishedAtTheNextLaunch() throws {
+        let mac = UUID()
+        let photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("original".utf8))
+        let recipe = YapRedactionRecipe([YapRedactionRect(x: 0, y: 0, width: 1, height: 0.5)])
+        let committed = try XCTUnwrap(store.commitRedaction(
+            of: photo.id, recipe: recipe, flattened: Data("blocks".utf8), visibleText: nil, macs: [mac]
+        ))
+        XCTAssertTrue(files.contains(photo.imageFilename))
+        // The new version waits until the old one is on the list: the Mac drops both together.
+        XCTAssertEqual(YapCaptureHold().sendable(store.pendingVisualMoments(), waitingRemovals: []), [])
+        let next = try relaunched()
+        XCTAssertTrue(next.finishProtectingVisualMoments())
+        XCTAssertEqual(files, [committed.imageFilename, try XCTUnwrap(committed.protection?.original)])
+        XCTAssertEqual(next.loadPendingMediaRemovals().ids(forMoment: photo.id), [photo.id])
+        XCTAssertEqual(YapCaptureHold().sendable(next.pendingVisualMoments(), waitingRemovals: []).map(\.id), [photo.id])
+        XCTAssertEqual(next.unredactedImageData(of: committed, access: open(photo.id)), Data("original".utf8))
+    }
+
+    func testALockLeavesNothingToFinishAndAsksOnlyTheMacsThatMayHaveIt() throws {
+        let sent = moment(), kept = moment()
+        let mac = UUID()
+        for photo in [sent, kept] { store.addVisualMoment(photo, jpegData: Data("photo".utf8)) }
+        let first = try XCTUnwrap(store.lockVisualMoment(id: sent.id, keys: keys, macs: [mac]))
+        let second = try XCTUnwrap(store.lockVisualMoment(id: kept.id, keys: keys))
+        XCTAssertNil(first.protection?.unfinished)
+        XCTAssertNil(second.protection?.unfinished)
+        XCTAssertTrue(files.allSatisfy { $0.hasSuffix(".sealed") })
+        XCTAssertEqual(store.loadPendingMediaRemovals().entries.map(\.momentID), [sent.id])
+        XCTAssertFalse(store.finishProtectingVisualMoments())
+    }
+
+    func testANoteOfWhatIsLeftNeverDeletesAFileThatIsNeeded() throws {
+        let photo = moment(), other = moment()
+        for photo in [photo, other] { store.addVisualMoment(photo, jpegData: Data("photo".utf8)) }
+        var locked = try XCTUnwrap(store.lockVisualMoment(id: photo.id, keys: keys))
+        let outside = store.containerURL.appendingPathComponent("keep.json")
+        try Data("{}".utf8).write(to: outside)
+        let sealed = try XCTUnwrap(locked.protection?.photo)
+        locked.protection?.unfinished = YapVisualUnfinished(files: [other.imageFilename, sealed, "../keep.json"])
+        store.updateVisualMoment(locked)
+        XCTAssertTrue(store.finishProtectingVisualMoments())
+        XCTAssertNotNil(store.visualMomentImageData(for: other))
+        XCTAssertNotNil(store.visualMomentImageData(for: locked, access: open(photo.id)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertNil(store.loadVisualMoments().first { $0.id == photo.id }?.protection?.unfinished)
+    }
+
+    func testThePhotoFromBeforeItsBlocksTakesAGrantOfItsOwn() {
+        var photo = moment()
+        var access = YapMomentAccess()
+        XCTAssertTrue(access.allowsOriginal(of: photo), "without blocks there is nothing under any")
+        photo.redaction = YapRedactionRecipe([YapRedactionRect(x: 0, y: 0, width: 1, height: 0.5)])
+        XCTAssertTrue(access.allows(photo), "its page is open")
+        XCTAssertFalse(access.allowsOriginal(of: photo), "which does not say that the original may be shown")
+        access.grant(photo.id)
+        XCTAssertTrue(access.allowsOriginal(of: photo))
+        // Yap left the screen while it was being decoded.
+        access.closeAll()
+        XCTAssertFalse(access.allowsOriginal(of: photo))
     }
 
     func testTheKeyIsLostAndThePhotoIsNot() throws {
@@ -855,20 +1144,102 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         // Held before it is in the store, where a pass that is running would find it.
         assertInOrder(["holdCapture(moment.id, for: undoFor)", "store.addVisualMoment(", "if !hold.isHeld(moment.id) {", "saveToPhotos("], in: capture)
         let release = try block(service, "func releaseCapture(_ id: UUID) {")
+        assertInOrder(["guard hold.release(id) else { return }", "sendOff(id)"], in: release)
+        assertInOrder(["copyToPhotos(id)", "uploadPendingSoon("], in: try block(service, "private func sendOff(_ id: UUID) {"))
         // As it is by then, and not as it was taken.
-        assertInOrder(["hold.release(id)", "!current.isLocked", "store.visualMomentImageData(for: current)", "saveToPhotos(", "uploadPendingSoon("], in: release)
+        assertInOrder(
+            ["!current.isLocked", "store.visualMomentImageData(for: current)", "saveToPhotos("],
+            in: try block(service, "private func copyToPhotos(_ id: UUID) {")
+        )
 
         let sync = try code("Yap/Services/YapVisualMediaSync.swift")
         XCTAssertEqual(sync.components(separatedBy: "store.pendingVisualMoments()").count - 1, 1, "asked in one place")
         XCTAssertTrue(try block(sync, "private func sendable() -> [YapVisualMoment] {").contains("captureHold().sendable(store.pendingVisualMoments(), waitingRemovals: waiting)"))
     }
 
+    func testLeavingTheScreenSendsNothingOffAndWhatIsHeldIsReadBeforeAnythingIsSent() throws {
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        let leaves = try block(service, "NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)\n            .sink { [weak self] _ in")
+        XCTAssertTrue(leaves.contains("self.hold.leave()"))
+        for sends in ["releaseCapture", "sendOff", "uploadPendingSoon", "copyToPhotos"] {
+            XCTAssertFalse(leaves.contains(sends), sends)
+        }
+        let attach = try block(service, "func attach(to app: YapAppModel) {")
+        assertInOrder(["readHold()", "mediaSync.captureHold = {", "finishProtecting()", "mediaSync.takeBackPending()"], in: attach)
+        XCTAssertTrue(try block(service, "@Published private(set) var hold = YapCaptureHold() {").contains("store.saveCaptureHold(hold)"))
+
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        XCTAssertTrue(try block(camera, "private func open(_ moment: YapVisualMoment) {").contains("visual.holdOpenCapture(moment.id)"))
+        XCTAssertFalse(camera.contains("15 * 60"))
+        assertInOrder(["visual.hold.isAway { return }", "dropNotice()"], in: try block(camera, "private func dismissNotice(after seconds: TimeInterval) {"))
+        // Held from the tap on Redact on, and until the editor is gone, however it goes.
+        let page = try code("Yap/Views/YapVisualMomentViews.swift")
+        assertInOrder(["visual.beginEditing(moment.id)", "Task {"], in: try block(page, "private func startRedacting(_ moment: YapVisualMoment) {"))
+        XCTAssertTrue(try block(page, ".onChange(of: redacting == nil) { _, isOver in").contains("endHoldForBlocks()"))
+        XCTAssertTrue(try block(page, ".onDisappear {").contains("endHoldForBlocks()"))
+    }
+
+    func testACopyToPhotosIsCalledOffBeforeAPhotoIsCoveredLockedOrDeleted() throws {
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        assertInOrder(
+            ["supersedePhotoSave(of: moment.id)", "YapPageVision.paint(", "store.redactVisualMoment("],
+            in: try block(service, "func redact(_ moment: YapVisualMoment, with recipe: YapRedactionRecipe) async -> Bool {")
+        )
+        assertInOrder(
+            ["supersedePhotoSave(of: moment.id)", "store.lockVisualMoment(", "cancelPhotoSave(of: moment.id)"],
+            in: try block(service, "func lock(_ moment: YapVisualMoment) -> Bool {")
+        )
+        assertInOrder(["cancelPhotoSave(of: moment.id)", "store.deleteVisualMoment("], in: try block(service, "func delete(_ moment: YapVisualMoment) {"))
+        assertInOrder(["cancelPhotoSave(of: moment.id)", "store.clearVisualMoments()"], in: try block(service, "func clearTimelinePhotos() {"))
+        // The gate is what makes the request, and it is asked with the ticket.
+        XCTAssertTrue(service.contains("gate.performIfAuthorized(ticket)"))
+    }
+
+    func testALockThatFailedKeepsThePhotoAndOffersUndoAndAnotherTry() throws {
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        let lock = try block(service, "func lock(_ moment: YapVisualMoment) -> Bool {")
+        XCTAssertEqual(lock.components(separatedBy: "return false").count, lock.components(separatedBy: "lockFailed(current").count, "every way it can fail")
+        XCTAssertTrue(try block(service, "private func lockFailed(_ moment: YapVisualMoment, wasBeingCopied: Bool) {").contains("hold.keep(moment.id, because: .lockFailed)"))
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        let failed = try block(try block(camera, "private func lock(_ moment: YapVisualMoment) {"), "guard visual.lock(moment) else {")
+        for lets in ["dropNotice", "releaseCapture", "notice = nil", "dismissNotice"] {
+            XCTAssertFalse(failed.contains(lets), lets)
+        }
+        let pill = try block(camera, "private struct YapCaptureUndoPill: View {")
+        XCTAssertTrue(pill.contains("key(\"Retry\", filled: false)"))
+        XCTAssertTrue(pill.contains("key(\"Undo\", filled: true)"))
+    }
+
+    func testALockedMomentIsDrawnWithoutItsPhotoFromTheFirstFrameOn() throws {
+        let page = try code("Yap/Views/YapVisualMomentViews.swift")
+        let thumbnail = try block(page, "struct YapVisualThumbnail: View {")
+        assertInOrder(["if moment.isLocked {", "YapLockedMomentFace(", "} else {", "picture.shows(moment)", "Image(uiImage: picture.image)"], in: thumbnail)
+        let shows = try block(page, "func shows(_ moment: YapVisualMoment) -> Bool {")
+        XCTAssertTrue(shows.contains("!moment.isLocked && filename == moment.imageFilename"))
+        let face = try block(page, "struct YapLockedMomentFace: View {")
+        XCTAssertFalse(face.contains("uiImage"))
+        XCTAssertFalse(face.contains("blur"))
+        for part in [thumbnail, try block(page, "private struct YapMomentPoster: View {")] {
+            XCTAssertFalse(part.contains(".opacity)"), "nothing fades")
+            XCTAssertFalse(part.contains("withAnimation"))
+        }
+        let last = try block(try code("Yap/Views/YapCameraDecks.swift"), "private struct YapCameraLastCapture<Shape: InsettableShape>: View {")
+        assertInOrder(["if last.isLocked {", "YapLockedMomentFace(", "} else {", "YapDeckVisualThumb(", ".id(last.imageFilename)"], in: last)
+    }
+
+    func testTheEditorAsksForItsGrantAgainOnceThePhotoIsDecoded() throws {
+        let start = try block(try code("Yap/Views/YapVisualMomentViews.swift"), "private func startRedacting(_ moment: YapVisualMoment) {")
+        assertInOrder(["visual.openLocked(", "YapVisualImageProcessor.decode(data)", "visual.access.allowsOriginal(of: current)", "redacting = picture"], in: start)
+        XCTAssertEqual(start.components(separatedBy: "redacting = picture").count - 1, 1)
+    }
+
     func testLockingLetsGoOfEverythingAtOnceAndTakesItBackFromTheMac() throws {
         let service = try code("Yap/Services/YapVisualCaptureService.swift")
         assertInOrder([
-            "YapMomentAuthenticator.isAvailable", "store.lockVisualMoment(", "access.close(", "cancelPhotoSave(",
-            "images.forget(filename: current.imageFilename)", "mediaSync.deleteRemote(moment: current)", "mediaSync.callBack(", "reload()",
+            "YapMomentAuthenticator.isAvailable", "store.lockVisualMoment(", "macs: mediaSync.macs(thatMayHave: current)", "access.close(",
+            "cancelPhotoSave(", "dropHold(", "images.forget(filename: current.imageFilename)", "mediaSync.takeBack(", "reload()",
         ], in: try block(service, "func lock(_ moment: YapVisualMoment) -> Bool {"))
+        assertInOrder(["callBack(id)", "takeBackPending()"], in: try block(try code("Yap/Services/YapVisualMediaSync.swift"), "func takeBack(_ id: UUID) {"))
         XCTAssertTrue(try block(service, "func openLocked(_ moment: YapVisualMoment, reason: String = \"Open this locked moment.\") async -> Bool {")
             .contains("guard await YapMomentAuthenticator.authenticate(reason) else { return false }"))
         XCTAssertEqual(service.components(separatedBy: "access.grant(").count - 1, 1, "Face ID is the only way in")
@@ -897,7 +1268,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         let service = try code("Yap/Services/YapVisualCaptureService.swift")
         XCTAssertFalse(service.contains("mosaic"))
         let redact = try block(service, "func redact(_ moment: YapVisualMoment, with recipe: YapRedactionRecipe) async -> Bool {")
-        assertInOrder(["YapPageVision.paint(", "YapRedactionText.visible(", "store.redactVisualMoment(", "mediaSync.deleteRemote(moment: current)"], in: redact)
+        assertInOrder(["YapPageVision.paint(", "YapRedactionText.visible(", "store.redactVisualMoment(", "macs: mediaSync.macs(thatMayHave: current)", "mediaSync.takeBack("], in: redact)
         XCTAssertTrue(try code("Yap/Views/YapVisualMomentViews.swift").contains("isLiveTextEnabled: redacting == nil"))
     }
 

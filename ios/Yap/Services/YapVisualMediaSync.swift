@@ -160,9 +160,29 @@ final class YapVisualMediaSync {
         return sentElsewhere
     }
 
+    /// The Macs that may have `moment`, one it is on its way to right now included.
+    func macs(thatMayHave moment: YapVisualMoment) -> Set<UUID> {
+        var macs = sentTo[moment.id] ?? []
+        guard YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty) else { return [] }
+        if moment.isSyncedToMac || moment.macReceipt != nil,
+           let primary = store.loadSyncState().primaryMac?.id {
+            // What a photo's record says of the Mac is said of the Primary Sync Mac.
+            macs.insert(primary)
+        }
+        return macs
+    }
+
     /// `id` was locked or covered while it may be on its way: the upload is called off, and
-    /// what else was waiting goes after it. What the Mac got of it is taken back
-    /// (`deleteRemote`), which has been written down before this.
+    /// what else was waiting goes after it. What the Mac got of it is taken back, which was
+    /// written down together with the lock or the blocks.
+    func takeBack(_ id: UUID) {
+        // A version sent from here on is another one.
+        sentTo[id] = nil
+        callBack(id)
+        takeBackPending()
+    }
+
+    /// `id` is not to go after all, or not as it is.
     func callBack(_ id: UUID) {
         guard inFlightUploadMomentID == id else { return }
         uploadAgainWhenDone = true

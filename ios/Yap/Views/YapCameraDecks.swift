@@ -308,19 +308,24 @@ private struct YapCameraLastCapture<Shape: InsettableShape>: View {
     var body: some View {
         if let last = state.last {
             Button(action: action) {
-                YapDeckVisualThumb(moment: last, width: width, height: height, radius: radius, showsDuration: false)
-                    .clipShape(shape)
-                    .contentShape(shape)
-            }
-            .overlay {
-                if last.isLocked {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .allowsHitTesting(false)
+                ZStack {
+                    if last.isLocked {
+                        // Never the thumbnail, which would still have the photo it was decoded for.
+                        YapLockedMomentFace(moment: last, glyph: 13)
+                            .frame(width: width, height: height)
+                            .transition(.identity)
+                    } else {
+                        YapDeckVisualThumb(moment: last, width: width, height: height, radius: radius, showsDuration: false)
+                            // Another photo, or this one with blocks, is another thumbnail.
+                            .id(last.imageFilename)
+                            .transition(.identity)
+                    }
                 }
+                .clipShape(shape)
+                .contentShape(shape)
             }
             .buttonStyle(YapDeckPressStyle())
+            .transition(.identity)
             .yapMomentZoomSource("last-\(last.id)", in: state.zoom)
             .accessibilityLabel(last.isVideo ? "Last Clip" : "Last Photo")
             .accessibilityHint("Shows it, with its words, Redact, Lock and Delete")

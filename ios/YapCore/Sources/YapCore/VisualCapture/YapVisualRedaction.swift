@@ -54,6 +54,11 @@ public struct YapRedactionRect: Codable, Equatable, Hashable, Sendable {
         )
     }
 
+    /// Whether the two share anything at all, however thin. Two that only meet at an edge do not.
+    public func intersects(_ other: YapRedactionRect) -> Bool {
+        min(maxX, other.maxX) - max(x, other.x) > 0 && min(maxY, other.maxY) - max(y, other.y) > 0
+    }
+
     public func overlap(with other: YapRedactionRect) -> Double {
         max(0, min(maxX, other.maxX) - max(x, other.x)) * max(0, min(maxY, other.maxY) - max(y, other.y))
     }
@@ -150,18 +155,15 @@ public enum YapRedactionSnapper {
 }
 
 public enum YapRedactionText {
-    /// How much of a line a block may touch before the line counts as covered: the edge of a
-    /// block drawn round the line above it.
-    static let touch = 0.08
-
-    /// The text of the lines no block touches, in reading order. A line that is half covered
-    /// is left out whole: which half was meant to go is not for Yap to guess.
+    /// The text of the lines no block touches, in reading order. A line that is touched at all is
+    /// left out whole: four digits at the end of a long line are a small part of it and all that
+    /// mattered, and which part was meant to go is not for Yap to guess.
     ///
     /// - Parameter lines: every line of the photo as it was before the blocks, with where it is.
     public static func visible(_ lines: [YapRedactionTarget], under recipe: YapRedactionRecipe) -> String? {
         let kept = lines.filter { line in
             guard line.kind == .text, line.text != nil, line.rect.area > 0 else { return false }
-            return !recipe.rects.contains { $0.overlap(with: line.rect) / line.rect.area > touch }
+            return !recipe.rects.contains { $0.intersects(line.rect) }
         }
         return YapVisualOCRText.assemble(kept.map {
             YapRecognizedTextLine(

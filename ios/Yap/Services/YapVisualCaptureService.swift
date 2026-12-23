@@ -62,12 +62,21 @@ final class YapVisualCaptureService: ObservableObject {
     /// makes its request to the Photos library through the gate, in one step with being
     /// allowed to. All of them are called off when Privacy Lock comes on.
     private let photoSaves: YapPhotoSaveGate
+    /// Which copy to Photos is which photo's. Good for the photo as it is and no other version of
+    /// it: covering, locking or deleting it calls the copy off.
+    private var momentPhotoSaves: YapMomentPhotoSaves
     private var photoSaveTasks: [YapPhotoSaveGate.Ticket: Task<Void, Never>] = [:]
-    /// Which copy to Photos is which photo's, while it is under way: Undo calls it off.
-    private var photoSaveTickets: [UUID: YapPhotoSaveGate.Ticket] = [:]
-    /// The photos whose "Saved · Undo · Lock" is up. Neither the Mac nor Photos gets one of
-    /// them before it is gone.
-    private var hold = YapCaptureHold()
+    /// The photos that go nowhere for now, neither to the Mac nor to Photos: "Saved · Undo ·
+    /// Lock" is up, their page was opened from it, or blocks are being placed on them. Written
+    /// down each time it changes.
+    @Published private(set) var hold = YapCaptureHold() {
+        didSet {
+            guard hold != oldValue else { return }
+            store.saveCaptureHold(hold)
+        }
+    }
+    /// What was held as Yap was last ended has been read.
+    private var isHoldRead = false
     private var holdExpiry: [UUID: Task<Void, Never>] = [:]
 
     /// A voice caption is a short note: it ends by itself after a pause, and at the latest
@@ -78,7 +87,9 @@ final class YapVisualCaptureService: ObservableObject {
     init(store: YapSharedStore = .shared) {
         self.store = store
         self.mediaSync = YapVisualMediaSync(store: store)
-        self.photoSaves = YapPhotoSaveGate(settings: { store.loadSettings() })
+        let gate = YapPhotoSaveGate(settings: { store.loadSettings() })
+        self.photoSaves = gate
+        self.momentPhotoSaves = YapMomentPhotoSaves(gate: gate)
         self.moments = Array(store.loadVisualMoments().reversed())
         mediaSync.onRecordsChanged = { [weak self] in
             self?.reload()
@@ -96,8 +107,10 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.extraHost = { [weak app] in
             app?.sync.extraHost() ?? ""
         }
+        readHold()
         mediaSync.captureHold = { [weak self] in
-            self?.hold ?? YapCaptureHold()
+            self?.readHold()
+            return self?.hold ?? YapCaptureHold()
         }
         // Clips from the locked camera, which are too large to be handed over as photos are.
         YapLockedCaptureIntake.takeClip = { [weak self] url, file in
@@ -125,7 +138,9 @@ final class YapVisualCaptureService: ObservableObject {
                 }
             }
             .store(in: &subscriptions)
-        // And whatever was still to be taken back when Yap last ran.
+        // And whatever was still to be taken back when Yap last ran, with what a lock or blocks
+        // were still to be followed by.
+        finishProtecting()
         mediaSync.takeBackPending()
         // The gate goes by the lock as the app has it, from here on.
         privacyLockChanged(to: app.settings.privacyLockEnabled)
@@ -206,20 +221,34 @@ final class YapVisualCaptureService: ObservableObject {
                 self?.voiceCaptionWasPreempted()
             }
             .store(in: &subscriptions)
-        // Off the screen, no locked moment stays open, and no pill is up any more. Not already as
-        // Yap stops being active: Face ID's own prompt does that.
+        // Off the screen, no locked moment stays open. What is held stays held: Yap can go on
+        // running there, for a meeting or a sync, and nobody is looking at Undo and Lock. Not
+        // already as Yap stops being active: Face ID's own prompt does that.
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.closeLockedMoments()
-                for id in self.hold.ids { self.releaseCapture(id) }
+                self.holdExpiry.values.forEach { $0.cancel() }
+                self.holdExpiry.removeAll()
+                self.hold.leave()
             }
             .store(in: &subscriptions)
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
+                self?.finishProtecting()
                 self?.reload()
+                self?.resumeHolds()
             }
             .store(in: &subscriptions)
+    }
+
+    /// A lock or blocks that Yap was ended in the middle of: the photo from before is deleted,
+    /// and the Mac is asked to drop its copy.
+    private func finishProtecting() {
+        guard store.finishProtectingVisualMoments() else { return }
+        yapLog(.app, "camera.protecting_finished", [:])
+        reload()
+        mediaSync.takeBackPending()
     }
 
     func reload() {
@@ -400,8 +429,7 @@ final class YapVisualCaptureService: ObservableObject {
         if let undoFor { holdCapture(moment.id, for: undoFor) }
         guard store.addVisualMoment(moment, jpegData: photo.jpegData, otherJPEG: prepared.original?.jpegData) else {
             abandonPhotoSave(photoSave)
-            holdExpiry.removeValue(forKey: moment.id)?.cancel()
-            hold.release(moment.id)
+            dropHold(moment.id)
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store"])
             return nil
         }
@@ -423,7 +451,7 @@ final class YapVisualCaptureService: ObservableObject {
         // step of the save, and is no good any more if Privacy Lock came on meanwhile. While
         // its pill is up the ticket only waits: `releaseCapture` makes the copy.
         if let photoSave {
-            photoSaveTickets[moment.id] = photoSave
+            momentPhotoSaves.take(photoSave, for: moment.id)
             if !hold.isHeld(moment.id) {
                 saveToPhotos(jpegData: photo.jpegData, kind: kind, ticket: photoSave)
             }
@@ -478,42 +506,112 @@ final class YapVisualCaptureService: ObservableObject {
 
     // MARK: - While the Pill Is Up
 
+    /// What Yap was holding when it was last ended is held still. Asked again for as long as it
+    /// cannot be read, which is until the iPhone has been unlocked once.
+    private func readHold() {
+        guard !isHoldRead else { return }
+        do {
+            let saved = try store.loadCaptureHold()
+            isHoldRead = true
+            if let saved, hold.isEmpty { hold = saved }
+        } catch {}
+    }
+
     /// "Saved · Undo · Lock" is up for `id`. It goes nowhere until `releaseCapture`, or until
-    /// its time is up should nobody say so.
+    /// its time is up should nobody say so. That time only passes while Yap is on the screen.
     func holdCapture(_ id: UUID, for duration: TimeInterval) {
+        if UIApplication.shared.applicationState == .active { resumeHolds() }
         hold.hold(id, for: duration)
+        guard !hold.isAway else { return }
+        expireHold(id, after: duration + YapCaptureHold.slack)
+    }
+
+    /// The photo was opened from its pill: held until its page is closed, however long that is.
+    func holdOpenCapture(_ id: UUID) {
+        holdExpiry.removeValue(forKey: id)?.cancel()
+        hold.holdOpen(id)
+    }
+
+    private func expireHold(_ id: UUID, after seconds: TimeInterval) {
         holdExpiry[id]?.cancel()
         holdExpiry[id] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(duration + YapCaptureHold.slack))
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
             self?.releaseCapture(id)
         }
     }
 
-    /// The pill is gone: the photo goes to the Mac, and to Photos when it was to be copied
-    /// there. As it is now: one that was covered meanwhile goes with its blocks, and one that
-    /// was locked or undone does not go.
+    /// Yap is in front of the user again, and the pills go on where they were.
+    private func resumeHolds() {
+        readHold()
+        guard hold.isAway else { return }
+        for (id, left) in hold.comeBack() { expireHold(id, after: left) }
+    }
+
+    /// The pill is gone, or the page that was opened from it: the photo goes to the Mac, and to
+    /// Photos when it was to be copied there. Not while something else holds it, and never while
+    /// Yap is off the screen.
     func releaseCapture(_ id: UUID) {
-        holdExpiry.removeValue(forKey: id)?.cancel()
         guard hold.release(id) else { return }
-        if let ticket = photoSaveTickets[id], photoSaveTasks[ticket] == nil {
-            if let current = moment(id), !current.isLocked, !current.isVideo,
-               let jpeg = store.visualMomentImageData(for: current) {
-                saveToPhotos(jpegData: jpeg, kind: current.kind, ticket: ticket)
-            } else {
-                cancelPhotoSave(of: id)
-            }
-        }
+        holdExpiry.removeValue(forKey: id)?.cancel()
+        sendOff(id)
+    }
+
+    /// Blocks are being placed on it. Whatever else asks, it does not go without them.
+    func beginEditing(_ id: UUID) {
+        hold.beginEditing(id)
+    }
+
+    /// The blocks are on, or were given up.
+    func endEditing(_ id: UUID) {
+        guard hold.endEditing(id) else { return }
+        sendOff(id)
+    }
+
+    /// The user's word on a photo that waits for it (`YapCaptureHold.Reason`): it may go as it is.
+    func sendAsItIs(_ id: UUID) {
+        guard hold.letGo(id) else { return }
+        sendOff(id)
+    }
+
+    /// Undone, deleted or locked: it is not held any more, and does not go either.
+    private func dropHold(_ id: UUID) {
+        holdExpiry.removeValue(forKey: id)?.cancel()
+        hold.drop(id)
+    }
+
+    /// To Photos and to the Mac. As it is now: one that was covered meanwhile goes with its
+    /// blocks, and one that was locked or undone does not go.
+    private func sendOff(_ id: UUID) {
+        copyToPhotos(id)
         mediaSync.uploadPendingSoon(after: 0.3, reason: .afterCapture)
     }
 
-    /// Calls the copy to Photos off, when it has not been made yet.
+    /// Makes the copy to Photos the photo has a ticket for, unless it is being made.
+    private func copyToPhotos(_ id: UUID) {
+        guard let ticket = momentPhotoSaves.ticket(for: id), photoSaveTasks[ticket] == nil else { return }
+        if let current = moment(id), !current.isLocked, !current.isVideo,
+           let jpeg = store.visualMomentImageData(for: current) {
+            saveToPhotos(jpegData: jpeg, kind: current.kind, ticket: ticket)
+        } else {
+            cancelPhotoSave(of: id)
+        }
+    }
+
+    /// Calls the copy to Photos off, when it has not been made yet: the gate no longer knows the
+    /// ticket, and the save makes no request to the Photos library at whichever step it is.
     private func cancelPhotoSave(of id: UUID) {
-        guard let ticket = photoSaveTickets.removeValue(forKey: id) else { return }
-        // The gate no longer knows the ticket: the save stops at its next step, and
-        // makes no request to the Photos library.
-        photoSaves.finish(ticket)
+        guard let ticket = momentPhotoSaves.callOff(id) else { return }
         photoSaveTasks.removeValue(forKey: ticket)?.cancel()
+    }
+
+    /// The photo is about to be covered or locked: a copy that is under way has it as it was, and
+    /// is called off before anything else. Returns whether one was under way. The version that
+    /// comes has a ticket of its own, which nothing uses yet.
+    private func supersedePhotoSave(of id: UUID) -> Bool {
+        guard let old = momentPhotoSaves.supersede(id), let task = photoSaveTasks.removeValue(forKey: old) else { return false }
+        task.cancel()
+        return true
     }
 
     /// Stores the clip the camera just recorded and returns the new moment, already in
@@ -610,15 +708,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// back from the Mac too when it has gone there or is on its way (`delete`). While the
     /// pill is up nothing was sent, and nothing is asked of the Mac.
     func undoCapture(_ moment: YapVisualMoment) {
-        if let ticket = photoSaveTickets.removeValue(forKey: moment.id) {
-            // The gate no longer knows the ticket: the save stops at its next step, and
-            // makes no request to the Photos library.
-            photoSaves.finish(ticket)
-            photoSaveTasks.removeValue(forKey: ticket)?.cancel()
-        }
-        holdExpiry.removeValue(forKey: moment.id)?.cancel()
+        // Calls the copy to Photos off, and drops the hold.
         delete(moment)
-        hold.release(moment.id)
         yapLog(.app, "camera.undone", ["kind": moment.kind.rawValue])
     }
 
@@ -665,7 +756,7 @@ final class YapVisualCaptureService: ObservableObject {
             task.cancel()
         }
         photoSaveTasks.removeAll()
-        photoSaveTickets.removeAll()
+        momentPhotoSaves.removeAll()
         if cancelled > 0 {
             yapLog(.app, "camera.photos_save_cancelled", ["count": cancelled])
         }
@@ -685,7 +776,7 @@ final class YapVisualCaptureService: ObservableObject {
 
     private func photoSaveEnded(_ ticket: YapPhotoSaveGate.Ticket) {
         photoSaveTasks[ticket] = nil
-        photoSaveTickets = photoSaveTickets.filter { $0.value != ticket }
+        momentPhotoSaves.ended(ticket)
     }
 
     /// The save itself. Privacy Lock can come on during either of its two waits, so the
@@ -745,7 +836,7 @@ final class YapVisualCaptureService: ObservableObject {
             ])
             // Undone while it was being read: there is nothing left to add the text to.
             guard let current = self.moment(moment.id) else { return }
-            if let text, current.isRedacted == moment.isRedacted {
+            if let text, current.redaction == moment.redaction {
                 if current.isLocked {
                     // Locked meanwhile: the text goes where the rest of it is.
                     self.amendLockedWords(moment.id) { $0.ocrText = text }
@@ -796,6 +887,7 @@ final class YapVisualCaptureService: ObservableObject {
         let current = store.loadVisualMoments().first { $0.id == moment.id } ?? moment
         store.deleteVisualMoment(id: moment.id)
         mediaSync.deleteRemote(moment: current)
+        dropHold(moment.id)
         images.forget(filename: moment.imageFilename)
         readingIDs.remove(moment.id)
         reload()
@@ -810,33 +902,50 @@ final class YapVisualCaptureService: ObservableObject {
     /// Everything decoded of it is let go of here, and its page and its player are by whoever
     /// shows it, which follows `access` and the record. What the Mac has of it is taken back.
     /// Returns whether it is locked now. Not without a passcode on this iPhone, and not when it
-    /// could not be written.
+    /// could not be written. One that could not be locked goes nowhere either, until the user
+    /// says so (`sendAsItIs`): it was not meant to be seen.
     @discardableResult
     func lock(_ moment: YapVisualMoment) -> Bool {
         if self.moment(moment.id)?.isLocked == true {
             closeLockedMoment(moment.id)
             return true
         }
-        guard YapMomentAuthenticator.isAvailable else { return false }
+        // First of all: a copy that is on its way to Photos has the photo without its lock.
+        let wasBeingCopied = supersedePhotoSave(of: moment.id)
+        let current = store.loadVisualMoments().first { $0.id == moment.id } ?? moment
+        guard YapMomentAuthenticator.isAvailable else {
+            lockFailed(current, wasBeingCopied: wasBeingCopied)
+            return false
+        }
         if captioningID == moment.id {
             cancelVoiceCaption()
         }
-        let current = store.loadVisualMoments().first { $0.id == moment.id } ?? moment
-        guard store.lockVisualMoment(id: moment.id, keys: momentKeys) != nil else {
-            yapLog(.app, "camera.lock_failed", ["kind": current.kind.rawValue])
+        // What the Mac may have is written down to be taken back in one step with the lock, so
+        // that Yap being ended right after it changes nothing about that.
+        guard store.lockVisualMoment(id: moment.id, keys: momentKeys, macs: mediaSync.macs(thatMayHave: current)) != nil else {
+            lockFailed(current, wasBeingCopied: wasBeingCopied)
             return false
         }
         access.close(moment.id)
         cancelPhotoSave(of: moment.id)
-        holdExpiry.removeValue(forKey: moment.id)?.cancel()
-        hold.release(moment.id)
+        dropHold(moment.id)
         images.forget(filename: current.imageFilename)
-        mediaSync.deleteRemote(moment: current)
-        mediaSync.callBack(moment.id)
+        mediaSync.takeBack(moment.id)
         reload()
         app?.refreshCatchUp()
         yapLog(.app, "camera.locked", ["kind": current.kind.rawValue, "video": current.isVideo])
         return true
+    }
+
+    /// It stays as it is, and stays here: neither its pill going nor its page being closed sends
+    /// it off now.
+    private func lockFailed(_ moment: YapVisualMoment, wasBeingCopied: Bool) {
+        yapLog(.app, "camera.lock_failed", ["kind": moment.kind.rawValue])
+        if wasBeingCopied { cancelPhotoSave(of: moment.id) }
+        // One the Mac has already, or that goes nowhere anyway, has nothing to wait for.
+        guard moment.goesToMac, !moment.isSyncedToMac || momentPhotoSaves.ticket(for: moment.id) != nil else { return }
+        hold.keep(moment.id, because: .lockFailed)
+        mediaSync.callBack(moment.id)
     }
 
     /// Face ID, and the moment is open until its page is closed.
@@ -844,7 +953,9 @@ final class YapVisualCaptureService: ObservableObject {
         if access.open.contains(moment.id) { return true }
         guard await YapMomentAuthenticator.authenticate(reason) else { return false }
         // Privacy Lock may have come on, or the moment have gone, behind the prompt.
-        guard app?.settings.privacyLockEnabled == false, self.moment(moment.id) != nil else { return false }
+        // Or Yap have left the screen, which is when every grant ends.
+        guard app?.settings.privacyLockEnabled == false, self.moment(moment.id) != nil,
+              UIApplication.shared.applicationState != .background else { return false }
         access.grant(moment.id)
         return true
     }
@@ -914,6 +1025,14 @@ final class YapVisualCaptureService: ObservableObject {
         guard !moment.isLocked, !moment.isVideo else { return false }
         if recipe.isEmpty { return moment.isRedacted ? removeRedaction(moment) : true }
         guard let base = photoForRedaction(of: moment) else { return false }
+        // Now, and not once the blocks are painted: a copy that is on its way to Photos has the
+        // photo without them.
+        let wasBeingCopied = supersedePhotoSave(of: moment.id)
+        // The editor has said so already, and says itself when it is done: blocks that could not be
+        // painted leave it open.
+        let isHeldHere = !hold.isEditing(moment.id)
+        if isHeldHere { beginEditing(moment.id) }
+        defer { if isHeldHere { endEditing(moment.id) } }
         let made = await Task.detached(priority: .userInitiated) { () -> (jpeg: Data, text: String?)? in
             guard let image = YapVisualImageProcessor.decode(base),
                   let painted = YapPageVision.paint(recipe, on: image),
@@ -925,17 +1044,22 @@ final class YapVisualCaptureService: ObservableObject {
         }.value
         // As it is now: it may have been locked or deleted meanwhile.
         guard let made, let current = store.loadVisualMoments().first(where: { $0.id == moment.id }), !current.isLocked else {
+            if wasBeingCopied { cancelPhotoSave(of: moment.id) }
             return false
         }
         let keepsText = current.kind.readsText
             && (current.ocrText != nil || current.isRedacted || app?.settings.visualCaptureAutoOCR ?? true)
         guard store.redactVisualMoment(
-            id: moment.id, recipe: recipe, flattened: made.jpeg, visibleText: keepsText ? made.text : nil
-        ) != nil else { return false }
+            id: moment.id, recipe: recipe, flattened: made.jpeg, visibleText: keepsText ? made.text : nil,
+            macs: mediaSync.macs(thatMayHave: current)
+        ) != nil else {
+            if wasBeingCopied { cancelPhotoSave(of: moment.id) }
+            return false
+        }
         access.close(moment.id)
         images.forget(filename: current.imageFilename)
-        mediaSync.deleteRemote(moment: current)
-        mediaSync.callBack(moment.id)
+        mediaSync.takeBack(moment.id)
+        hold.settle(moment.id)
         reload()
         app?.refreshCatchUp()
         // How many blocks, and never where or over what.
@@ -977,6 +1101,8 @@ final class YapVisualCaptureService: ObservableObject {
         let count = moments.count
         cancelVoiceCaption()
         for moment in moments {
+            cancelPhotoSave(of: moment.id)
+            dropHold(moment.id)
             images.forget(filename: moment.imageFilename)
         }
         readingIDs.removeAll()

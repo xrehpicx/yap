@@ -14,7 +14,47 @@ import YapCore
 
 // MARK: - Pieces
 
-/// The decoded photo, or its own colors until it is.
+/// A decoded picture and the file it was decoded from. A moment whose photo is another one now, or
+/// is behind a lock, has another file name, and what was decoded before is not its picture.
+private struct YapDecodedPicture {
+    let filename: String
+    let image: UIImage
+
+    static func ready(for moment: YapVisualMoment, maxPixel: Int) -> YapDecodedPicture? {
+        guard !moment.isLocked else { return nil }
+        return YapVisualImageLoader.shared.memoryImage(filename: moment.imageFilename, maxPixel: maxPixel)
+            .map { YapDecodedPicture(filename: moment.imageFilename, image: $0) }
+    }
+
+    static func load(for moment: YapVisualMoment, maxPixel: Int) async -> YapDecodedPicture? {
+        guard !moment.isLocked else { return nil }
+        return await YapVisualImageLoader.shared.image(filename: moment.imageFilename, maxPixel: maxPixel)
+            .map { YapDecodedPicture(filename: moment.imageFilename, image: $0) }
+    }
+
+    func shows(_ moment: YapVisualMoment) -> Bool {
+        !moment.isLocked && filename == moment.imageFilename
+    }
+}
+
+/// All there is to see of a moment behind a lock: its colours, and the lock.
+struct YapLockedMomentFace: View {
+    let moment: YapVisualMoment
+    /// The size of the lock.
+    let glyph: CGFloat
+
+    var body: some View {
+        VibePaletteGradient(palette: moment.displayPalette)
+            .overlay {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: glyph, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+    }
+}
+
+/// The decoded photo, or its own colors until it is. Of a locked moment its colours and a lock,
+/// from the same update of the screen on that the lock is in: the photo does not fade out.
 struct YapVisualThumbnail: View {
     let moment: YapVisualMoment
     var side: CGFloat = 64
@@ -23,50 +63,45 @@ struct YapVisualThumbnail: View {
     /// Thumbnails share one decoded size, so a photo is decoded once for every place it is small.
     static let pixelSize = 320
 
-    @State private var image: UIImage?
+    @State private var picture: YapDecodedPicture?
 
     init(moment: YapVisualMoment, side: CGFloat = 64, cornerRadius: CGFloat = 12) {
         self.moment = moment
         self.side = side
         self.cornerRadius = cornerRadius
-        _image = State(initialValue: YapVisualImageLoader.shared.memoryImage(
-            filename: moment.imageFilename, maxPixel: Self.pixelSize
-        ))
+        _picture = State(initialValue: .ready(for: moment, maxPixel: Self.pixelSize))
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        VibePaletteGradient(palette: moment.displayPalette)
-            .overlay {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .transition(.opacity)
-                }
+        ZStack {
+            if moment.isLocked {
+                YapLockedMomentFace(moment: moment, glyph: max(10, side * 0.26))
+                    .transition(.identity)
+            } else {
+                VibePaletteGradient(palette: moment.displayPalette)
+                    .overlay {
+                        if let picture, picture.shows(moment) {
+                            Image(uiImage: picture.image)
+                                .resizable()
+                                .scaledToFill()
+                                .transition(.identity)
+                        }
+                    }
+                    .transition(.identity)
             }
-            .overlay {
-                if moment.isLocked {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: max(10, side * 0.26), weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                }
-            }
-            .frame(width: side, height: side)
-            .clipShape(shape)
-            .overlay {
-                shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-            }
-            .accessibilityHidden(true)
-            .task(id: moment.imageFilename) {
-                let loaded = await YapVisualImageLoader.shared.image(
-                    filename: moment.imageFilename, maxPixel: Self.pixelSize
-                )
-                guard !Task.isCancelled, loaded !== image else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    image = loaded
-                }
-            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        }
+        .accessibilityHidden(true)
+        .task(id: moment.imageFilename) {
+            let loaded = await YapDecodedPicture.load(for: moment, maxPixel: Self.pixelSize)
+            guard !Task.isCancelled else { return }
+            picture = loaded
+        }
     }
 }
 
@@ -310,6 +345,8 @@ struct YapVisualMomentDetailView: View {
     @State private var selection = ""
     /// The photo without blocks, while they are being placed.
     @State private var redacting: UIImage?
+    /// The photo that goes nowhere for as long as that takes.
+    @State private var heldForBlocks: UUID?
     @State private var notice: String?
     @State private var copied = false
     @State private var isSplittingReceipt = false
@@ -401,7 +438,12 @@ struct YapVisualMomentDetailView: View {
         .onChange(of: visual.access) { _, access in
             if redacting != nil, visual.moment(shownID)?.isRedacted == true, !access.open.contains(shownID) { redacting = nil }
         }
+        // The blocks are on, or were given up: nothing keeps the photo here any longer.
+        .onChange(of: redacting == nil) { _, isOver in
+            if isOver { endHoldForBlocks() }
+        }
         .onDisappear {
+            endHoldForBlocks()
             // A caption still being dictated for this photo ends with what was said.
             if visual.captioningID == shownID {
                 visual.finishVoiceCaption()
@@ -603,11 +645,13 @@ struct YapVisualMomentDetailView: View {
     private func page(_ moment: YapVisualMoment, isShown: Bool, bottomInset: CGFloat) -> some View {
         if !visual.access.allows(moment) {
             YapLockedMomentView(moment: moment) { unlock(moment) }
+                .transition(.identity)
         } else if isShown, moment.isVideo, let player {
             // The clip itself, with the system's own controls.
             YapClipPlayer(player: player, bottomInset: bottomInset)
                 .accessibilityLabel("\(moment.displayLabel), \(moment.video?.durationLabel ?? "")")
                 .accessibilityIdentifier("visual_detail_video")
+                .transition(.identity)
         } else if isShown, !moment.isVideo, let image {
             YapMomentCanvas(
                 image: image, lines: lines, isLiveTextEnabled: redacting == nil,
@@ -620,8 +664,10 @@ struct YapVisualMomentDetailView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("\(moment.kind.displayLabel) photo")
             .accessibilityIdentifier("visual_detail_photo")
+            .transition(.identity)
         } else {
             YapMomentPoster(moment: moment)
+                .transition(.identity)
         }
     }
 
@@ -815,8 +861,16 @@ struct YapVisualMomentDetailView: View {
     }
 
     /// The editor, on the photo as it was before any block. Seeing that again takes Face ID.
+    ///
+    /// From here on the photo goes nowhere until the editor is closed, wherever it was opened from
+    /// and whatever Yap is asked to send meanwhile.
     private func startRedacting(_ moment: YapVisualMoment) {
+        guard heldForBlocks == nil else { return }
+        heldForBlocks = moment.id
+        visual.beginEditing(moment.id)
         Task {
+            var isPlacing = false
+            defer { if !isPlacing { endHoldForBlocks() } }
             if moment.isRedacted {
                 guard await visual.openLocked(moment, reason: "Show the photo without its blocks.") else { return }
             }
@@ -824,9 +878,13 @@ struct YapVisualMomentDetailView: View {
             let picture = await Task.detached(priority: .userInitiated) {
                 YapVisualImageProcessor.decode(data).map { UIImage(cgImage: $0) }
             }.value
-            guard isOpen, shownID == moment.id, let picture else { return }
+            // As it is now. Yap may have left the screen while the photo was being decoded, and
+            // what Face ID allowed went with it: that the page is still open says nothing of that.
+            guard let picture, isOpen, shownID == moment.id, let current = visual.moment(moment.id),
+                  current.imageFilename == moment.imageFilename, visual.access.allowsOriginal(of: current) else { return }
             isDrawerOpen = false
             selection = ""
+            isPlacing = true
             redacting = picture
         }
     }
@@ -834,6 +892,12 @@ struct YapVisualMomentDetailView: View {
     private func endRedacting() {
         redacting = nil
         if visual.moment(shownID)?.isLocked == false { visual.closeLockedMoment(shownID) }
+    }
+
+    private func endHoldForBlocks() {
+        guard let id = heldForBlocks else { return }
+        heldForBlocks = nil
+        visual.endEditing(id)
     }
 
     private func restoreOriginal(_ moment: YapVisualMoment) {
@@ -866,6 +930,7 @@ struct YapVisualMomentDetailView: View {
     @ViewBuilder
     private func cards(_ moment: YapVisualMoment) -> some View {
         if isOpen {
+            if let reason = visual.hold.reason(moment.id) { heldCard(moment, reason) }
             // First, and not there at all when nothing was said. What was said about the photo is
             // the caption, under it, and never in it.
             if let transcript {
@@ -889,6 +954,27 @@ struct YapVisualMomentDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 4)
             .accessibilityIdentifier("visual_detail_footer")
+    }
+
+    /// A photo that waits for the user's word, and the way to give it.
+    private func heldCard(_ moment: YapVisualMoment, _ reason: YapCaptureHold.Reason) -> some View {
+        YapDrawerCard("Kept on this iPhone") {
+            Text(reason == .lockFailed
+                ? "It couldn't be locked, so it stays here until you say otherwise."
+                : "Yap closed while this was open, so it stays here until you say otherwise.")
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("visual_detail_held")
+            Button {
+                visual.sendAsItIs(moment.id)
+                say("No longer held")
+            } label: {
+                Label("Stop Holding It", systemImage: "arrow.up.circle")
+                    .modifier(YapDrawerKey())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Lets it go where your photos go")
+            .accessibilityIdentifier("visual_detail_stop_holding")
+        }
     }
 
     private func captionCard(_ moment: YapVisualMoment) -> some View {
@@ -1061,7 +1147,8 @@ struct YapVisualMomentDetailView: View {
             parts.append("Kept on this iPhone")
         } else if model.sync.isPaired {
             let name = model.sync.state.macName ?? "your Mac"
-            parts.append(moment.isSyncedToMac ? "Saved on \(name)" : "Waiting to sync")
+            // One that is held says so in a card of its own.
+            parts.append(visual.hold.reason(moment.id) != nil ? "Not sent" : moment.isSyncedToMac ? "Saved on \(name)" : "Waiting to sync")
         }
         return parts.joined(separator: " · ")
     }
@@ -1086,20 +1173,19 @@ private struct YapDrawerKey: ViewModifier {
 /// A moment beside the one that is shown, and the one that is shown until its picture is read.
 private struct YapMomentPoster: View {
     let moment: YapVisualMoment
-    @State private var image: UIImage?
+    @State private var picture: YapDecodedPicture?
 
     var body: some View {
         ZStack {
             Color.black
-            if let image {
-                Image(uiImage: image).resizable().scaledToFit()
+            if let picture, picture.shows(moment) {
+                Image(uiImage: picture.image).resizable().scaledToFit().transition(.identity)
             }
         }
         .task(id: moment.imageFilename) {
-            // None for a moment behind a lock: its name leads to no file.
-            image = await YapVisualImageLoader.shared.image(
-                filename: moment.imageFilename, maxPixel: YapVisualImageProcessor.maxLongEdge
-            )
+            let loaded = await YapDecodedPicture.load(for: moment, maxPixel: YapVisualImageProcessor.maxLongEdge)
+            guard !Task.isCancelled else { return }
+            picture = loaded
         }
         .accessibilityHidden(true)
     }

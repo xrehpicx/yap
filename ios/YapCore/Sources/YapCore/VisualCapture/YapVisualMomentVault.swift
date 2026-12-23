@@ -18,11 +18,32 @@ import Security
 //                 under the old name is never asked for again
 //   Mac           is not sent it (`goesToMac`), and is asked to drop what it has
 //
+// The record is what counts. It is written once everything is in the vault, in one step, and names
+// in that same step what is still to be done (`YapVisualUnfinished`): the files that are to go and
+// the copies a Mac may have. Yap can be ended anywhere in this. Before the record nothing has
+// changed, and after it the rest is done when Yap next runs (`finishProtectingVisualMoments`).
+//
 // Opening one takes Face ID or the passcode. The app asks (`YapMomentAuthenticator`) and the
 // answer is a grant in `YapMomentAccess`, without which nothing here gives anything back.
 //
 // It is a lock on this iPhone and is called that: "Locked with Face ID". The photo itself is
 // protected by iOS's data protection and not by a cipher of Yap's own.
+
+/// What is left to do once a moment's record says that it is locked, or covered. Written with that
+/// record and taken out of it when it is done.
+public struct YapVisualUnfinished: Codable, Equatable, Sendable {
+    /// The files from before, which show the photo to whoever opens them.
+    public var files: [String]
+    /// The ids a Mac may have it under, and the Macs that may.
+    public var ids: [UUID]
+    public var macs: [UUID]
+
+    public init(files: [String], ids: [UUID] = [], macs: [UUID] = []) {
+        self.files = files
+        self.ids = ids
+        self.macs = macs
+    }
+}
 
 /// What a moment has in the vault.
 public struct YapVisualProtection: Codable, Equatable, Sendable {
@@ -39,6 +60,8 @@ public struct YapVisualProtection: Codable, Equatable, Sendable {
     /// not the moment is locked.
     public var original: String?
     public var originalOther: String?
+    /// What is still to be done about how it was before. `nil` once it is.
+    public var unfinished: YapVisualUnfinished?
 
     public init(isLocked: Bool = false, lockedAt: Date? = nil) {
         self.isLocked = isLocked
@@ -46,7 +69,7 @@ public struct YapVisualProtection: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case isLocked, lockedAt, photo, other, clip, words, original, originalOther
+        case isLocked, lockedAt, photo, other, clip, words, original, originalOther, unfinished
     }
 
     /// Without a word on whether it is locked, it is.
@@ -63,6 +86,7 @@ public struct YapVisualProtection: Codable, Equatable, Sendable {
         words = name(.words)
         original = name(.original)
         originalOther = name(.originalOther)
+        unfinished = try? c.decodeIfPresent(YapVisualUnfinished.self, forKey: .unfinished)
     }
 
     public var filenames: [String] {
@@ -112,6 +136,15 @@ public struct YapMomentAccess: Equatable, Sendable {
     /// Whether the content of `moment` may be shown: it is not locked, or it is open.
     public func allows(_ moment: YapVisualMoment) -> Bool {
         !moment.isLocked || open.contains(moment.id)
+    }
+
+    /// Whether the photo blocks are placed on may be shown. Of a photo that has blocks that is the
+    /// one from before them, and takes a grant of its own, whether or not the moment is locked.
+    ///
+    /// Asked again once the photo has been decoded: Yap may have left the screen meanwhile, and
+    /// the grant with it.
+    public func allowsOriginal(of moment: YapVisualMoment) -> Bool {
+        moment.isRedacted ? open.contains(moment.id) : allows(moment)
     }
 
     @discardableResult
@@ -219,10 +252,21 @@ public extension YapSharedStore {
     ///
     /// Everything is copied into the vault first, then the record is changed in one step, and
     /// only then do the files it named before go. Ended in the middle, the moment is there as it
-    /// was or is locked, and never has lost anything; what is left over goes when the next photo
-    /// is saved (`pruneVisualMoments`).
+    /// was or is locked, and never has lost anything; what is left over goes when Yap next runs.
+    ///
+    /// - Parameter macs: the Macs that may have a copy. That they are to drop it is written down
+    ///   here (`loadPendingMediaRemovals`), together with the lock.
     @discardableResult
-    func lockVisualMoment(id: UUID, keys: YapMomentKeyStoring, now: Date = Date()) -> YapVisualMoment? {
+    func lockVisualMoment(
+        id: UUID, keys: YapMomentKeyStoring, macs: Set<UUID> = [], now: Date = Date()
+    ) -> YapVisualMoment? {
+        commitLock(of: id, keys: keys, macs: macs, now: now).map { finishProtecting($0) }
+    }
+
+    /// The lock up to its record, and nothing after it.
+    internal func commitLock(
+        of id: UUID, keys: YapMomentKeyStoring, macs: Set<UUID>, now: Date = Date()
+    ) -> YapVisualMoment? {
         guard let before = loadVisualMomentRecords().first(where: { $0.id == id }), !before.isLocked,
               let key = keys.key(creating: true) else { return nil }
         var made: [String] = []
@@ -264,13 +308,16 @@ public extension YapSharedStore {
         moment.useAsDayCover = false
         moment.settleCoverKind()
         moment.needsUploadAgain()
-        return replace(before, with: moment, made: made)
+        let unfinished = Self.unfinished(from: before, to: moment, macs: macs)
+        moment.protection?.unfinished = unfinished
+        return write(moment, made: made) ? moment : nil
     }
 
     /// Takes a moment out of the vault for good. Its words come back when the key is still
     /// there; without it the photo does all the same.
     @discardableResult
     func unlockVisualMoment(id: UUID, access: YapMomentAccess, keys: YapMomentKeyStoring) -> YapVisualMoment? {
+        finishProtectingVisualMoments()
         guard let before = loadVisualMomentRecords().first(where: { $0.id == id }), before.isLocked,
               access.allows(before), let protection = before.protection, let photo = protection.photo else { return nil }
         let words = sealedWords(of: before, access: access, keys: keys)
@@ -380,9 +427,18 @@ public extension YapSharedStore {
     /// - Parameters:
     ///   - flattened: the photo with `recipe` painted into it.
     ///   - visibleText: what the blocks leave to read.
+    ///   - macs: the Macs that may have it without the blocks, as in `lockVisualMoment`.
     @discardableResult
     func redactVisualMoment(
-        id: UUID, recipe: YapRedactionRecipe, flattened: Data, visibleText: String?
+        id: UUID, recipe: YapRedactionRecipe, flattened: Data, visibleText: String?, macs: Set<UUID> = []
+    ) -> YapVisualMoment? {
+        commitRedaction(of: id, recipe: recipe, flattened: flattened, visibleText: visibleText, macs: macs)
+            .map { finishProtecting($0) }
+    }
+
+    /// The blocks up to the record, and nothing after it.
+    internal func commitRedaction(
+        of id: UUID, recipe: YapRedactionRecipe, flattened: Data, visibleText: String?, macs: Set<UUID>
     ) -> YapVisualMoment? {
         guard !recipe.isEmpty, !flattened.isEmpty,
               let before = loadVisualMomentRecords().first(where: { $0.id == id }), !before.isLocked, !before.isVideo else {
@@ -420,7 +476,9 @@ public extension YapSharedStore {
         moment.redaction = recipe
         moment.ocrText = visibleText
         moment.needsUploadAgain()
-        return replace(before, with: moment, made: made)
+        let unfinished = Self.unfinished(from: before, to: moment, macs: macs)
+        moment.protection?.unfinished = unfinished
+        return write(moment, made: made) ? moment : nil
     }
 
     /// The photo from before its blocks. Only for an open moment, locked or not.
@@ -432,6 +490,7 @@ public extension YapSharedStore {
     /// Takes the blocks off again. Its text is to be read anew: `ocrText` is what they left.
     @discardableResult
     func removeRedaction(id: UUID, access: YapMomentAccess) -> YapVisualMoment? {
+        finishProtectingVisualMoments()
         guard access.open.contains(id), let before = loadVisualMomentRecords().first(where: { $0.id == id }), !before.isLocked,
               let original = before.protection?.original else { return nil }
         var made: [String] = []
@@ -461,16 +520,86 @@ public extension YapSharedStore {
         return replace(before, with: moment, made: made)
     }
 
+    // MARK: Finishing
+
+    /// Does what every lock and every redaction still has to do. Called as Yap starts and as it
+    /// comes back: one that Yap was ended in the middle of leaves the photo from before lying
+    /// there, and a copy on the Mac, that nothing else would ever come back for.
+    ///
+    /// Returns whether there was anything.
+    @discardableResult
+    func finishProtectingVisualMoments() -> Bool {
+        let waiting = loadVisualMomentRecords().filter { $0.protection?.unfinished != nil }
+        waiting.forEach { finishProtecting($0) }
+        return !waiting.isEmpty
+    }
+
+    /// Deletes what the record names of before, puts the Macs' copies among what is to be taken
+    /// back, and takes the note out of the record once both are seen to be so. What could not be
+    /// done stays in it, for the next time.
+    @discardableResult
+    private func finishProtecting(_ moment: YapVisualMoment) -> YapVisualMoment {
+        guard let unfinished = moment.protection?.unfinished else { return moment }
+        // By name, and never one that any record still has.
+        let named = Set(loadVisualMomentRecords().flatMap(\.filenames))
+        let files = unfinished.files.filter {
+            !named.contains($0) && (YapVisualMoment.isValidImageFilename($0) || YapVisualVideo.isValidFilename($0)
+                || YapVisualProtection.isValidFilename($0))
+        }
+        removeVisualMomentFiles(files)
+        updatePendingMediaRemovals { queue in
+            for mac in unfinished.macs {
+                queue.record(ids: unfinished.ids, momentID: moment.id, macID: mac, kind: moment.kind)
+            }
+        }
+        let queued = loadPendingMediaRemovals().entries.filter { $0.momentID == moment.id }
+        let left = YapVisualUnfinished(
+            files: files.filter(hasVisualMomentFile),
+            ids: unfinished.ids,
+            macs: unfinished.macs.filter { mac in
+                !Set(unfinished.ids).isSubset(of: queued.first { $0.macID == mac }?.ids ?? [])
+            }
+        )
+        var done = moment
+        done.protection?.unfinished = left.files.isEmpty && left.macs.isEmpty ? nil : left
+        guard done != moment, write(done, made: []) else { return moment }
+        return done
+    }
+
+    private static func unfinished(
+        from before: YapVisualMoment, to after: YapVisualMoment, macs: Set<UUID>
+    ) -> YapVisualUnfinished? {
+        let kept = Set(after.filenames)
+        let files = before.filenames.filter { !kept.contains($0) }
+        // One that a lock or a redaction before this one never got to stays on the list.
+        let earlier = before.protection?.unfinished
+        let all = YapVisualUnfinished(
+            files: files + (earlier?.files ?? []).filter { !files.contains($0) },
+            ids: YapVisualMediaRemoval.ids(for: before) + (earlier?.ids ?? []),
+            macs: macs.union(earlier?.macs ?? []).sorted { $0.uuidString < $1.uuidString }
+        )
+        return all.files.isEmpty && all.macs.isEmpty ? nil : all
+    }
+
+    private func hasVisualMomentFile(_ name: String) -> Bool {
+        (try? withSubfolder(Self.visualMomentsDirectoryName) { $0.hasFile(name) }) ?? false
+    }
+
     // MARK: Pieces
 
-    /// Writes the record, sees that it was written, and deletes the files `before` named and
-    /// `after` does not. A record that could not be written leaves `before` as it was, and what
-    /// was made for it goes.
-    private func replace(_ before: YapVisualMoment, with after: YapVisualMoment, made: [String]) -> YapVisualMoment? {
-        guard updateVisualMoment(after), loadVisualMomentRecords().contains(where: { $0.id == after.id && $0 == after }) else {
+    /// Writes the record and sees that it was written. One that could not be leaves the record
+    /// from before, and what was made for it goes.
+    private func write(_ moment: YapVisualMoment, made: [String]) -> Bool {
+        guard updateVisualMoment(moment), loadVisualMomentRecords().contains(where: { $0.id == moment.id && $0 == moment }) else {
             removeVisualMomentFiles(made)
-            return nil
+            return false
         }
+        return true
+    }
+
+    /// Writes the record, and deletes the files `before` named and `after` does not.
+    private func replace(_ before: YapVisualMoment, with after: YapVisualMoment, made: [String]) -> YapVisualMoment? {
+        guard write(after, made: made) else { return nil }
         let kept = Set(after.filenames)
         removeVisualMomentFiles(before.filenames.filter { !kept.contains($0) })
         return after

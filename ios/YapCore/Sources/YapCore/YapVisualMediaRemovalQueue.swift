@@ -78,6 +78,14 @@ public struct YapVisualMediaRemovalQueue: Equatable, Sendable {
         add(YapVisualMediaRemoval.ids(for: moment), momentID: moment.id, macID: macID, kind: moment.kind, now: now)
     }
 
+    /// The same for a photo that is still here, and whose version the Mac may have is not: one that
+    /// was locked or covered since.
+    public mutating func record(
+        ids: [UUID], momentID: UUID, macID: UUID, kind: YapVisualMomentKind, now: Date = Date()
+    ) {
+        add(ids, momentID: momentID, macID: macID, kind: kind, now: now)
+    }
+
     /// An upload of `sent` to `macID` has ended, however it ended. When the photo was
     /// deleted while it was on its way, the ids of the version that went join the ones
     /// written down at the deletion: the photo may have been changed in between, and the

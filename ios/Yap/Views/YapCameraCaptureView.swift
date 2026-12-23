@@ -1453,6 +1453,8 @@ struct YapCameraCaptureView: View {
     @State private var holdTimer: Task<Void, Never>?
     /// What the pill above the deck says: the photo just saved, or that it was undone.
     @State private var notice: YapCaptureNotice?
+    /// The clip that could not be locked.
+    @State private var lockFailedID: UUID?
     /// Takes the pill away again after a few seconds. Cancelled by Undo and by the next photo.
     @State private var noticeDismissal: Task<Void, Never>?
     @State private var viewing: YapVisualMoment?
@@ -1487,6 +1489,14 @@ struct YapCameraCaptureView: View {
     /// The pill is up: either "Saved" for a photo that still exists, or what became of it.
     private var isShowingNotice: Bool {
         notice == .undone || notice == .locked || savedNotice != nil
+    }
+
+    /// The photo the pill is about was to be locked, and is not. The pill stays for Undo and
+    /// another try, and the photo goes nowhere.
+    private var hasLockFailed: Bool {
+        guard let moment = savedNotice?.moment else { return false }
+        // A clip goes nowhere in any case, and is not held.
+        return visual.hold.reason(moment.id) == .lockFailed || (moment.isVideo && lockFailedID == moment.id)
     }
 
     /// What is being recorded, here and on the Mac a photo goes to. The same value the
@@ -1583,6 +1593,7 @@ struct YapCameraCaptureView: View {
             // Under a photo's own page this is only covered, and the photo is still held for it.
             guard viewing == nil || !visual.isCameraPresented else { return }
             dropNotice()
+            if let viewing { visual.releaseCapture(viewing.id) }
             visual.cancelVoiceCaption()
             // What was just taken goes to the Mac now, with whatever was added to it.
             visual.mediaSync.uploadPendingSoon(after: 0.5, reason: .afterCapture)
@@ -1614,19 +1625,28 @@ struct YapCameraCaptureView: View {
                 .yapMomentZoom(from: zoomSource(moment), in: zoom)
         }
         .yapMomentPresenter(viewing)
-        .onChange(of: viewing) { _, moment in
+        .onChange(of: viewing) { closed, moment in
             // The page the pill opened is closed. What was done there is done, and the photo goes,
             // once the page is back in the pill it came out of.
-            guard moment == nil, let saved = notice, savedNotice != nil else { return }
-            noticeDismissal?.cancel()
-            noticeDismissal = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(900))
-                guard !Task.isCancelled, notice == saved else { return }
-                dropNotice()
+            guard moment == nil else { return }
+            if let closed, savedNotice?.moment.id != closed.id {
+                // Another photo's pill took its place meanwhile, or it is locked now.
+                visual.releaseCapture(closed.id)
             }
+            guard savedNotice != nil, !hasLockFailed else { return }
+            dismissNotice(after: 0.9)
+        }
+        // Back from the background with the pill still up. Its photo has not gone anywhere, and
+        // Undo and Lock get their time again.
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guard let saved = savedNotice, viewing == nil, !hasLockFailed else { return }
+            let seconds = YapCaptureUndo.savedDuration(voiceOverRunning: UIAccessibility.isVoiceOverRunning)
+            if visual.hold.isHeld(saved.moment.id) { visual.holdCapture(saved.moment.id, for: seconds) }
+            dismissNotice(after: seconds)
         }
         .onChange(of: isPrivacyLocked, initial: true) { _, locked in
             if locked { viewing = nil }
+            if locked { flattening = nil }
         }
         .fullScreenCover(isPresented: $isScanningPages) {
             YapDocumentCamera { pages in
@@ -1743,7 +1763,7 @@ struct YapCameraCaptureView: View {
         // Opened from its pill: it goes nowhere while it is being looked at, so that blocks and
         // the lock still come before anything is sent.
         noticeDismissal?.cancel()
-        visual.holdCapture(moment.id, for: 15 * 60)
+        visual.holdOpenCapture(moment.id)
     }
 
     /// Out of the pill's thumbnail while that is up for the photo, and out of the deck's otherwise.
@@ -2032,12 +2052,15 @@ struct YapCameraCaptureView: View {
                 moment: saved.moment,
                 destination: saved.destination,
                 isLocked: isPrivacyLocked,
+                hasLockFailed: hasLockFailed,
                 zoom: zoom,
                 onThumbnailFrame: { pillThumbnailFrame = $0 },
                 onOpen: { open(saved.moment) },
                 onUndo: { undo(saved.moment) },
                 onLock: { lock(saved.moment) }
             )
+            // Undone or locked, it does not fade out with the photo in it.
+            .transition(.identity)
         } else if notice == .undone || notice == .locked {
             Label(
                 notice == .undone ? "Undone" : YapMomentAuthenticator.lockedLabel,
@@ -2057,16 +2080,26 @@ struct YapCameraCaptureView: View {
     private func show(_ notice: YapCaptureNotice, for seconds: TimeInterval) {
         noticeDismissal?.cancel()
         // The photo before this one has had its time: it goes to the Mac and to Photos now.
-        if case .saved(let id, _)? = self.notice { visual.releaseCapture(id) }
+        // Not one whose page is open: that goes as the page is closed.
+        if case .saved(let id, _)? = self.notice, viewing?.id != id { visual.releaseCapture(id) }
         self.notice = notice
+        dismissNotice(after: seconds)
+    }
+
+    private func dismissNotice(after seconds: TimeInterval) {
+        noticeDismissal?.cancel()
+        guard let notice else { return }
         noticeDismissal = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
             guard !Task.isCancelled, self.notice == notice else { return }
+            // Yap left the screen meanwhile: the pill is still there when it is back.
+            if case .saved = notice, visual.hold.isAway { return }
             dropNotice()
         }
     }
 
-    /// The pill goes, and the photo it was about with it, to wherever it is due.
+    /// The pill goes, and the photo it was about with it, to wherever it is due. One that could not
+    /// be locked is not due anywhere (`YapVisualCaptureService.lock`).
     private func dropNotice() {
         noticeDismissal?.cancel()
         if case .saved(let id, _)? = notice { visual.releaseCapture(id) }
@@ -2086,13 +2119,16 @@ struct YapCameraCaptureView: View {
     /// Lock: one tap, before anything has been sent anywhere.
     private func lock(_ moment: YapVisualMoment) {
         noticeDismissal?.cancel()
+        // Neither on its way into the pill, nor as the pill goes, is it seen after this.
+        flattening = nil
         guard visual.lock(moment) else {
-            dropNotice()
-            failureMessage = YapMomentAuthenticator.isAvailable
-                ? "That couldn't be locked." : "Set a passcode on this iPhone to lock photos."
+            // The pill stays, without a time to it, and so does the hold: Undo, or try again.
+            lockFailedID = moment.id
             YapHaptics.warning()
+            AccessibilityNotification.Announcement(YapCaptureUndoPill.lockFailure).post()
             return
         }
+        lockFailedID = nil
         YapHaptics.success()
         show(.locked, for: YapCaptureUndo.undoneDuration)
         AccessibilityNotification.Announcement(YapMomentAuthenticator.lockedLabel).post()
@@ -2466,12 +2502,18 @@ private struct YapCaptureUndoPill: View {
     let destination: String
     /// Privacy Lock is on: the photo is not shown, and Undo and Lock are still offered.
     let isLocked: Bool
+    /// It was to be locked and is not. It is kept here, and Lock is offered again.
+    let hasLockFailed: Bool
     let zoom: Namespace.ID
     /// Where the thumbnail is on the screen, for the page that is on its way to it.
     let onThumbnailFrame: (CGRect) -> Void
     let onOpen: () -> Void
     let onUndo: () -> Void
     let onLock: () -> Void
+
+    @MainActor static var lockFailure: String {
+        YapMomentAuthenticator.isAvailable ? "Couldn't lock it" : "Set a passcode to lock it"
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -2504,9 +2546,16 @@ private struct YapCaptureUndoPill: View {
                 .accessibilityLabel(moment.isVideo ? "View Clip" : "View Photo")
                 .accessibilityHint("Add a caption, cover something up, or delete it")
                 .accessibilityIdentifier("camera_undo_thumbnail")
+                .transition(.identity)
             }
 
-            Text("Saved to \(destination)")
+            Group {
+                if hasLockFailed {
+                    Text(Self.lockFailure)
+                } else {
+                    Text("Saved to \(destination)")
+                }
+            }
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
@@ -2522,10 +2571,14 @@ private struct YapCaptureUndoPill: View {
             .accessibilityIdentifier("camera_undo_button")
 
             Button(action: onLock) {
-                key("Lock", filled: false)
+                if hasLockFailed {
+                    key("Retry", filled: false)
+                } else {
+                    key("Lock", filled: false)
+                }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Lock with \(YapMomentAuthenticator.name)")
+            .accessibilityLabel(hasLockFailed ? "Try Locking Again" : "Lock with \(YapMomentAuthenticator.name)")
             .accessibilityHint("Nothing of it leaves this iPhone")
             .accessibilityIdentifier("camera_lock_button")
         }

@@ -640,7 +640,10 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // It goes away by itself, and the next photo or Undo cancels that.
         let show = block(in: camera, from: "private func show(_ notice: YapCaptureNotice, for seconds: TimeInterval) {")
         XCTAssertTrue(show.contains("noticeDismissal?.cancel()"))
-        XCTAssertTrue(show.contains("guard !Task.isCancelled, self.notice == notice else { return }"))
+        XCTAssertTrue(show.contains("dismissNotice(after: seconds)"))
+        let dismissal = block(in: camera, from: "private func dismissNotice(after seconds: TimeInterval) {")
+        XCTAssertTrue(dismissal.contains("noticeDismissal?.cancel()"))
+        XCTAssertTrue(dismissal.contains("guard !Task.isCancelled, self.notice == notice else { return }"))
         let undo = block(in: camera, from: "private func undo(_ moment: YapVisualMoment) {")
         let cancelled = try XCTUnwrap(undo.range(of: "noticeDismissal?.cancel()"))
         let undone = try XCTUnwrap(undo.range(of: "visual.undoCapture(moment)"))
@@ -681,13 +684,15 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(label.contains("captureDestination.label(for: kind)"))
 
         let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) {")
-        XCTAssertTrue(undo.contains("photoSaves.finish(ticket)"))
-        XCTAssertTrue(undo.contains("photoSaveTasks.removeValue(forKey: ticket)?.cancel()"))
         XCTAssertTrue(undo.contains("delete(moment)"))
+        let calledOff = block(in: service, from: "private func cancelPhotoSave(of id: UUID) {")
+        XCTAssertTrue(calledOff.contains("momentPhotoSaves.callOff(id)"))
+        XCTAssertTrue(calledOff.contains("photoSaveTasks.removeValue(forKey: ticket)?.cancel()"))
         // Deleting is what takes it back from the Mac, so Delete anywhere does too. A
         // caption being dictated for the photo is dropped first.
         let delete = block(in: service, from: "func delete(_ moment: YapVisualMoment) {")
         XCTAssertTrue(delete.contains("cancelVoiceCaption()"))
+        XCTAssertTrue(delete.contains("cancelPhotoSave(of: moment.id)"))
         let removed = try XCTUnwrap(delete.range(of: "store.deleteVisualMoment(id: moment.id)"))
         let takenBack = try XCTUnwrap(delete.range(of: "mediaSync.deleteRemote(moment: current)"))
         XCTAssertLessThan(removed.lowerBound, takenBack.lowerBound)
