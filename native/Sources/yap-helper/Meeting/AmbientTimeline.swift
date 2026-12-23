@@ -82,6 +82,8 @@ struct AmbientSyncedPhoto: Identifiable, Equatable, Sendable {
     /// Which picture its file holds, and whether it is locked. Another one of the same size is
     /// another revision.
     var revision: String = ""
+    /// The look the iPhone took it with. Only ever drawn: its file is the photo as it was taken.
+    var look: YapLookRecipe? = nil
 
     var kindLabel: String {
         switch kind {
@@ -1088,7 +1090,7 @@ extension AmbientTimelineStore {
             dateKey: record.dateKey, caption: locked ? nil : record.caption, ocrText: locked ? nil : record.ocrText,
             attachedTo: record.attachedTo, sessionId: record.ambientSession, imageURL: imageURL, bytes: record.bytes,
             meetingId: record.meetingSession,
-            revision: "\(stamp.inode)-\(stamp.size)-\(stamp.modified)\(locked ? "-locked" : "")")
+            revision: "\(stamp.inode)-\(stamp.size)-\(stamp.modified)\(locked ? "-locked" : "")", look: record.look)
     }
 
     /// The moment a photo is shown in, or nil when it stands on the rail by itself.

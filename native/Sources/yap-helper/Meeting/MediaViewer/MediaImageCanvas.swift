@@ -26,6 +26,8 @@ protocol MediaCanvasDelegate: AnyObject {
     func canvas(didSelectText text: String)
     /// A click on nothing in particular.
     func canvasWasTapped()
+    /// The picture is being pressed and held, away from its words, or no longer is.
+    func canvas(isHeld: Bool)
     func canvas(didDraw rect: CGRect)
     func canvas(didPressAt point: CGPoint)
 }
@@ -86,6 +88,9 @@ final class MediaCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private let redaction = MediaRedactionOverlay()
     private var monitor: Any?
     private var pressed: NSPoint?
+    /// Runs while the button is down, until it has been down for long enough to be a hold.
+    private var holdTimer: Timer?
+    private var isHeld = false
     private var pictureSize = CGSize.zero
 
     override init(frame: NSRect) {
@@ -242,7 +247,8 @@ final class MediaCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         if window == nil { removeMonitor() } else if monitor == nil {
             // Live Text takes the clicks on the picture for itself, so they are looked at before
             // it has them. Only clicks that land in this view, and not on a control over it.
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) {
+                [weak self] event in
                 let handled = MainActor.assumeIsolated { self?.handle(event) == true }
                 return handled ? nil : event
             }
@@ -252,10 +258,43 @@ final class MediaCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
     private func removeMonitor() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        endHold()
+    }
+
+    /// True when there was a hold to end.
+    @discardableResult
+    private func endHold() -> Bool {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        guard isHeld else { return false }
+        isHeld = false
+        delegate?.canvas(isHeld: false)
+        return true
+    }
+
+    private func beginHold() {
+        holdTimer?.invalidate()
+        holdTimer = Timer.scheduledTimer(withTimeInterval: YapLookPeek.holdSeconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.pressed != nil else { return }
+                self.isHeld = true
+                self.delegate?.canvas(isHeld: true)
+            }
+        }
     }
 
     /// True when the click was the canvas's own and goes no further.
     private func handle(_ event: NSEvent) -> Bool {
+        if event.type == .leftMouseDragged {
+            // It is moving the picture or selecting words, unless the picture is held already.
+            if !isHeld, let start = pressed, Self.distance(start, event.locationInWindow) > YapLookPeek.slop { endHold() }
+            return false
+        }
+        // Let go of wherever the pointer is by now, and not a click on top of it.
+        if event.type == .leftMouseUp, endHold() {
+            pressed = nil
+            return false
+        }
         guard event.window === window, redaction.isHidden, let content = window?.contentView,
               let hit = content.hitTest(content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow),
               hit === self || hit.isDescendant(of: self)
@@ -273,9 +312,10 @@ final class MediaCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
             return true
         case .leftMouseDown:
             pressed = event.locationInWindow
+            if !onText { beginHold() }
         case .leftMouseUp:
             if let start = pressed, !onText, event.clickCount == 1, selectedText.isEmpty,
-               hypot(start.x - event.locationInWindow.x, start.y - event.locationInWindow.y) < 4
+               Self.distance(start, event.locationInWindow) < 4
             {
                 delegate?.canvasWasTapped()
             }
@@ -284,6 +324,8 @@ final class MediaCanvasView: NSView, ImageAnalysisOverlayViewDelegate {
         }
         return false
     }
+
+    private static func distance(_ a: NSPoint, _ b: NSPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
 
     // MARK: Live Text
 

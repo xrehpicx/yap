@@ -107,7 +107,7 @@ final class YapScanModel: ObservableObject {
 
 struct YapScanSurfaceView: View {
     @ObservedObject var scan: YapScanModel
-    /// Under Privacy Lock a photo can be kept, as in Capture, and a receipt is not read out.
+    /// Under Privacy Lock a photo can be kept, as in Snap, and a receipt is not read out.
     let isPrivacyLocked: Bool
     let keepPhoto: (Data) -> Void
     /// Back to the other surface, from where this one cannot be used.
@@ -197,7 +197,7 @@ struct YapScanSurfaceView: View {
                 }
                 .buttonStyle(.bordered)
             } else {
-                Button("Use Capture", action: capture)
+                Button("Use Snap", action: capture)
                     .buttonStyle(.bordered)
             }
         }

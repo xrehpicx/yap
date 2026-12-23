@@ -315,6 +315,20 @@ enum MediaMomentStore {
         return record
     }
 
+    // MARK: Look
+
+    /// Keeps what the user chose for the look of a photo, in its sidecar. The photo's own file is
+    /// not touched. Nothing for a photo without a look.
+    static func setLook(_ item: MediaViewerItem, choice: YapLookChoice?) throws {
+        let files = try checked(item)
+        try PhoneSyncMediaFiles.withSidecarLock {
+            var record = try record(of: files)
+            guard let look = record.look, look.choice != choice else { return }
+            record.look = look.choosing(choice)
+            guard save(record, to: files) else { throw MediaMomentError.writeFailed }
+        }
+    }
+
     // MARK: Redaction
 
     /// Covers `rects` of a picture for good in every copy of it, and takes the covered words out

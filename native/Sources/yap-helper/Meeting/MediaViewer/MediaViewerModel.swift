@@ -28,8 +28,13 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
 
     @Published private(set) var strip = MediaFilmstrip()
     @Published private(set) var phase: Phase = .loading
-    /// The 1,600 px picture, and the full size once the user has zoomed in.
+    /// The 1,600 px picture, and the full size once the user has zoomed in. As it was taken: this is
+    /// what is read, and what is shown while it is held.
     @Published private(set) var image: NSImage?
+    /// The same picture in its look. Nil when it has none, or is to be shown without.
+    @Published private(set) var graded: NSImage?
+    /// The picture is held, to see it as it was taken.
+    @Published private(set) var isPeeking = false
     @Published private(set) var analysis: ImageAnalysis?
     @Published private(set) var textRegions: [CGRect] = []
     @Published private(set) var clip: MediaClipPlayback?
@@ -70,6 +75,10 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
     private var idleWork: DispatchWorkItem?
     private var audio: MeetingAudioPlayer?
     private var pointerOnChrome = false
+    /// What was chosen for a look is written down in the order it was chosen in.
+    private var lookWork: Task<Void, Never>?
+    /// The look `graded` is drawn in.
+    private var gradedIn: YapLookRecipe?
 
     init(store: AppStore?, lockKey: MediaLockCopy.Key = MediaLockCopy.currentKey()) {
         self.store = store
@@ -77,7 +86,7 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         railOpen = UserDefaults.standard.object(forKey: Self.railKey) as? Bool ?? true
         fullResolution.onReady = { [weak self] image in
             guard let self, self.draft == nil else { return }
-            self.image = image
+            self.start { isCurrent in _ = await self.put(image, while: isCurrent) }
         }
     }
 
@@ -129,7 +138,7 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         guard store != nil, let open = item else { return }
         let outcome = strip.reconcile(with: visibleItems, successor: successor)
         switch outcome {
-        case .unchanged: break
+        case .unchanged: applyLook()
         case .reload:
             successor = nil
             load()
@@ -148,6 +157,8 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         clip?.close()
         clip = nil
         image = nil
+        graded = nil
+        isPeeking = false
         analysis = nil
         textRegions = []
         draft = nil
@@ -197,6 +208,7 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         guard let item else { return }
         if let preview = previewImages[item.id] {
             image = preview
+            applyLook()
             phase = .ready
             loadTranscript(for: item)
             return
@@ -226,10 +238,95 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
             self.loadTranscript(for: item)
             let picture = await MediaImages.display(item)
             guard isCurrent() else { return }
-            self.image = picture
+            if let picture { guard await self.put(picture, while: isCurrent) else { return } }
             self.phase = picture == nil ? .failed : .ready
             if picture != nil { self.readPicture { MediaImages.read(item.fileURL) } }
         }
+    }
+
+    // MARK: Look
+
+    /// How the open photo is shown. Nil for one without a look, and for an attachment of this Mac.
+    var lookState: YapLookState? {
+        guard case .photo(let photo) = item?.content, phase == .ready else { return nil }
+        return photo.lookState(words: unlocked?.details.ocrText)
+    }
+
+    var lookOptions: [YapLookState] {
+        guard case .photo(let photo) = item?.content else { return [] }
+        return photo.lookOptions(words: unlocked?.details.ocrText)
+    }
+
+    private var drawnLook: YapLookRecipe? {
+        guard case .photo(let photo) = item?.content else { return nil }
+        return photo.drawnLook(words: unlocked?.details.ocrText)
+    }
+
+    /// What the canvas shows: the picture in its look, but while it is held or being redacted.
+    var shownImage: NSImage? { draft != nil || isPeeking ? image : graded ?? image }
+
+    private static func drawn(_ picture: CGImage, in look: YapLookRecipe) async -> NSImage {
+        let source = Picture(image: picture)
+        let drawn = await Task.detached(priority: .userInitiated) {
+            Picture(image: YapLookRenderer.image(source.image, in: look))
+        }.value
+        return MediaImages.nsImage(drawn.image)
+    }
+
+    /// Puts a picture up with its look on it already, so it is never seen changing. False when
+    /// another one was opened meanwhile.
+    private func put(_ picture: NSImage, while isCurrent: @MainActor () -> Bool) async -> Bool {
+        let look = drawnLook
+        var next: NSImage?
+        if let look, let source = picture.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            next = await Self.drawn(source, in: look)
+        }
+        guard isCurrent(), draft == nil else { return false }
+        image = picture
+        graded = next
+        gradedIn = look
+        // The look was changed while this was being drawn.
+        if drawnLook != look { applyLook() }
+        return true
+    }
+
+    /// Draws the open picture again, when its look is another one now.
+    private func applyLook() {
+        guard let image, draft == nil, drawnLook != gradedIn else { return }
+        guard drawnLook != nil else {
+            graded = nil
+            gradedIn = nil
+            return
+        }
+        start { [weak self] isCurrent in _ = await self?.put(image, while: isCurrent) }
+    }
+
+    /// Shows the photo in its look, or as it was taken, and keeps that beside it.
+    func setLook(_ state: YapLookState) {
+        guard let item, case .photo(let photo) = item.content, let look = photo.look, state != lookState else { return }
+        let choice = YapLookBypass.choice(for: state)
+        // What was drawn small in the look it had is not needed again.
+        AmbientPhotoImageCache.evict([photo])
+        strip.setLook(look.choosing(choice), of: item.id)
+        applyLook()
+        let store = store
+        let before = lookWork
+        lookWork = Task { [weak self, weak store] in
+            await before?.value
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try MediaMomentStore.setLook(item, choice: choice) }
+            }.value
+            if case .failure(let error) = result, let self {
+                self.strip.setLook(look, of: item.id)
+                self.applyLook()
+                self.say(error.localizedDescription, symbol: "exclamationmark.triangle")
+            }
+            store?.reloadSyncedMedia()
+        }
+    }
+
+    func canvas(isHeld: Bool) {
+        isPeeking = isHeld && draft == nil && graded != nil
     }
 
     private func show(_ playback: MediaClipPlayback, of item: MediaViewerItem) {
@@ -452,7 +549,7 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
     func insertOrCopy() {
         refreshVerdict()
         guard verdict.inserts(selectedText), case .insert(let name) = verdict, let insertion else {
-            copy()
+            copy(original: selectedText.isEmpty && NSEvent.modifierFlags.contains(.option))
             return
         }
         let text = selectedText
@@ -475,9 +572,10 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    /// ⌘C: the selected words, or the picture when none are selected.
-    func copy() {
-        if draft == nil, !selectedText.isEmpty {
+    /// ⌘C: the selected words, or the picture as it is shown when none are selected. `original` is
+    /// ⌥⌘C: the picture as it was taken, whatever is selected.
+    func copy(original: Bool = false) {
+        if draft == nil, !original, !selectedText.isEmpty {
             Self.putOnPasteboard(selectedText)
             say("Text copied", symbol: "doc.on.doc")
             return
@@ -491,16 +589,24 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
             return
         }
         start { [weak self] isCurrent in
-            guard let picture = await self?.exportPicture(), isCurrent() else { return }
+            guard let picture = await self?.exportPicture(original: original), isCurrent() else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.writeObjects([MediaImages.nsImage(picture)])
-            self?.say("Picture copied", symbol: "doc.on.doc")
+            self?.say(original && self?.drawnLook != nil ? "Original copied" : "Picture copied", symbol: "doc.on.doc")
         }
     }
 
     /// The picture as it leaves Yap, at its full size: every covered part is a solid block. What
-    /// Copy, Share and Export all use, also in the middle of redacting.
-    func exportPicture() async -> CGImage? {
+    /// Copy, Share and Export all use, also in the middle of redacting. In its look, unless the
+    /// `original` was asked for: that is the picture as it was taken, blocks and all.
+    func exportPicture(original: Bool = false) async -> CGImage? {
+        let look = original ? nil : drawnLook
+        guard let picture = await untouchedPicture() else { return nil }
+        guard let look else { return picture }
+        return await Self.drawn(picture, in: look).cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    private func untouchedPicture() async -> CGImage? {
         guard let item else { return nil }
         if let preview = previewImages[item.id] { return preview.cgImage(forProposedRect: nil, context: nil, hints: nil) }
         if let draft {
@@ -605,6 +711,9 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
             self.draft = MediaRedactionDraft(rects: recipe?.rects ?? [])
             self.mosaic = MediaRedactionRenderer.mosaic(picture)
             self.image = MediaImages.nsImage(picture)
+            self.graded = nil
+            self.gradedIn = nil
+            self.isPeeking = false
             self.selectedText = ""
             self.chromeVisible = true
             let regions = await Self.regions(in: picture)
@@ -692,9 +801,12 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         // Never put in a cache: it lasts as long as it is open here.
         let picture = await Self.picture(of: moment, maxPixels: AmbientPhotoImageCache.lightboxPixels)
         guard isCurrent() else { return }
-        image = picture.map(MediaImages.nsImage)
-        phase = picture == nil ? .failed : .ready
-        guard let picture else { return }
+        guard let picture else {
+            phase = .failed
+            return
+        }
+        guard await put(MediaImages.nsImage(picture), while: isCurrent) else { return }
+        phase = .ready
         let analysis = await MediaLiveText.analyze(picture)
         if isCurrent() { self.analysis = analysis }
     }

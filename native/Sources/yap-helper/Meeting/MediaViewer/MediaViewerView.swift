@@ -85,12 +85,24 @@ struct MediaViewerView: View {
             if let clip = model.clip {
                 // The player's own controls stay clear of the strip, whether or not it is showing.
                 MediaClipStage(clip: clip).padding(.bottom, model.strip.items.count > 1 ? 100 : 40)
-            } else if let image = model.image {
+            } else if let image = model.shownImage {
                 MediaImageCanvas(
                     image: image, analysis: model.analysis, textRegions: model.textRegions, draft: model.draft,
                     mosaic: model.mosaic, delegate: model, onMake: { model.attach($0) })
                 .id(model.item?.id)
                 .accessibilityLabel(model.item.map { $0.caption.isEmpty ? $0.kindLabel : $0.caption } ?? "")
+                .overlay(alignment: .top) {
+                    if model.isPeeking {
+                        Text("Original")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.black.opacity(0.72)))
+                            .padding(.top, 52)
+                            .allowsHitTesting(false)
+                    }
+                }
             }
         }
     }
@@ -270,7 +282,9 @@ struct MediaViewerToolbar: View {
                 .help(
                     model.verdict.inserts(model.selectedText)
                         ? "Put the selected text where you were typing (Return)"
-                        : model.selectedText.isEmpty ? "Copy the picture (⌘C)" : "Copy the selected text (⌘C)")
+                        : model.selectedText.isEmpty
+                            ? (model.graded == nil ? "Copy the picture (⌘C)" : "Copy the picture (⌘C), or the original (⌥⌘C)")
+                            : "Copy the selected text (⌘C)")
             Button { shareAnchor.view.map(model.share(from:)) } label: { Image(systemName: "square.and.arrow.up") }
                 .buttonStyle(MediaPillStyle())
                 .background { MediaShareAnchor(holder: shareAnchor) }
@@ -314,6 +328,7 @@ struct MediaViewerToolbar: View {
 
     private var more: some View {
         Menu {
+            if model.graded != nil { Button("Copy Original") { model.copy(original: true) } }
             Button("Export…") { model.export() }
             Button("Show in Finder") { model.revealInFinder() }.disabled(model.isUnlockedForNow)
             if model.clip == nil {
@@ -462,7 +477,7 @@ struct MediaViewerRail: View {
     @MainActor
     static func hasContent(_ model: MediaViewerModel) -> Bool {
         guard model.phase == .ready else { return false }
-        return model.transcript != nil || !model.allText.isEmpty || !caption(model).isEmpty
+        return model.transcript != nil || !model.allText.isEmpty || !caption(model).isEmpty || model.lookState != nil
     }
 
     @MainActor
@@ -491,6 +506,7 @@ struct MediaViewerRail: View {
                         }
                     }
                     if !model.allText.isEmpty { allText }
+                    if let state = model.lookState { MediaLookRow(state: state, options: model.lookOptions) { model.setLook($0) } }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 44)
@@ -539,6 +555,36 @@ struct MediaViewerRail: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+}
+
+/// `Look`, and how the photo is shown: its day, `Off · Document` or `Original`.
+private struct MediaLookRow: View {
+    let state: YapLookState
+    let options: [YapLookState]
+    let onPick: (YapLookState) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Look").onOneLine().font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Menu {
+                Picker("Look", selection: Binding(get: { state }, set: { onPick($0) })) {
+                    ForEach(options, id: \.self) { Text($0.label()).tag($0) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Text(state.label()).font(.system(size: 12))
+            }
+            .menuStyle(.button)
+            .buttonStyle(MediaPillStyle())
+            .fixedSize()
+        }
+        .help("Press and hold the picture to see it as it was taken")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Look")
+        .accessibilityValue(state.label())
     }
 }
 

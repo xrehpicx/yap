@@ -237,6 +237,7 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
         case .previous: model.step(by: -1)
         case .next: model.step(by: 1)
         case .copy: model.copy()
+        case .copyOriginal: model.copy(original: true)
         case .insert: if !model.selectedText.isEmpty { model.insertOrCopy() }
         case .zoomIn: model.zoom(by: 1.5)
         case .zoomOut: model.zoom(by: 1 / 1.5)

@@ -45,6 +45,11 @@ final class YapVisualCaptureService: ObservableObject {
     @Published private(set) var sealedRevision = 0
     /// Which surface the camera is asked to show. A link can ask while it is open.
     @Published var requestedSurface: YapCameraSurface = .capture
+    /// The look the camera takes photos in, as the lamp has it.
+    @Published var lookSelection = YapLookSelection(stored: UserDefaults.standard.string(forKey: lookKey) ?? "") {
+        didSet { UserDefaults.standard.set(lookSelection.stored, forKey: Self.lookKey) }
+    }
+    private static let lookKey = "yap.camera.look"
 
     /// The key to the words of locked moments.
     let momentKeys: YapMomentKeyStoring = YapKeychainMomentKey()
@@ -109,6 +114,7 @@ final class YapVisualCaptureService: ObservableObject {
         self.app = app
         subscriptions.removeAll()
         YapStagedMoment.removeLeftovers()
+        YapLookSwitches.shared.attach(to: app)
         mediaSync.isAutoSyncEnabled = { [weak app] in
             app?.settings.autoSyncEnabled ?? true
         }
@@ -380,6 +386,42 @@ final class YapVisualCaptureService: ObservableObject {
         ).label(for: kind)
     }
 
+    // MARK: - Look
+
+    /// The looks the lamp can be lit in: today's, and those of the last week. None under Privacy
+    /// Lock, and none while "Day Look" is off.
+    var looks: [YapLookRecipe] {
+        guard let app else { return [] }
+        return YapLookStrip.looks(
+            days: app.vibes.snapshot.days, calendar: .current, isPrivacyLocked: app.settings.privacyLockEnabled,
+            rules: YapLookRules(app.settings)
+        )
+    }
+
+    /// The look for a photo or a clip that is being kept. With the lamp out it still has its day's,
+    /// switched off, so that it can be turned on later.
+    ///
+    /// - Parameter date: when it was taken, for one that was not taken just now: a photo from the
+    ///   locked camera gets the look of its own day.
+    private func look(takenAt date: Date? = nil) -> YapLookRecipe? {
+        let looks = looks
+        let today = YapVibesDates.dayKey(for: Date(), calendar: .current)
+        if let date {
+            let key = YapVibesDates.dayKey(for: date, calendar: .current)
+            let ownDay = looks.first { $0.day == key }
+            return lookSelection == .original ? ownDay?.choosing(.off) : ownDay
+        }
+        guard lookSelection == .original else { return lookSelection.look(in: looks, today: today) }
+        return looks.first { $0.day == today }?.choosing(.off)
+    }
+
+    /// Shows a photo in its look, or as it was taken. Its file stays as it is either way.
+    func setLook(_ id: UUID, _ choice: YapLookChoice?) {
+        guard moment(id)?.look != nil else { return }
+        change(id) { $0.look?.choice = choice }
+        mediaSync.uploadPendingSoon(reason: .afterEdit)
+    }
+
     // MARK: - Capture
 
     /// Stores what the camera just took and returns the new moment, already in the timeline.
@@ -395,6 +437,7 @@ final class YapVisualCaptureService: ObservableObject {
     ///   has ended. `nil` is the meeting being recorded now, if any.
     /// - Parameter flattensPage: look for a page in it, and lay it flat. The original is kept
     ///   beside it. `nil` looks for one in a whiteboard or a slide, and nowhere else.
+    /// - Parameter subject: what it is of, when the caller knows.
     /// - Parameter undoFor: how long "Saved · Undo · Lock" will be up for it. The photo goes
     ///   nowhere until `releaseCapture`. `nil`, for a photo with no pill, holds nothing.
     @discardableResult
@@ -405,10 +448,15 @@ final class YapVisualCaptureService: ObservableObject {
         capturedAt: Date? = nil,
         meetingId recordedMeetingId: UUID? = nil,
         flattensPage: Bool? = nil,
+        subject knownSubject: YapVisualSubject? = nil,
         undoFor: TimeInterval? = nil
     ) async -> YapVisualMoment? {
         let startedAt = Date()
         let looksForPage = flattensPage ?? requestedKind.isMeetingMaterial
+        // What is kept on Scan was there to be read. As the lamp is while the shutter is pressed.
+        let subject = knownSubject
+            ?? (capturedAt == nil && isCameraPresented && requestedSurface == .scan ? .document : nil)
+        let look = look(takenAt: capturedAt)
         let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
         // "Save Snaps to Photos" is settled now, as the shutter is pressed, and not once
         // the photo has been prepared: Privacy Lock coming on in between calls the copy
@@ -436,7 +484,9 @@ final class YapVisualCaptureService: ObservableObject {
             meetingId: meetingId,
             useAsDayCover: useAsDayCover || kind == .dayCover,
             dominantPalette: palette,
-            page: prepared.quad.map { YapVisualPage(quad: $0, otherFilename: YapVisualMoment.imageFilename(for: UUID())) }
+            page: prepared.quad.map { YapVisualPage(quad: $0, otherFilename: YapVisualMoment.imageFilename(for: UUID())) },
+            look: look,
+            subject: subject
         )
         // Before it is in the store, where a pass that is running would find it.
         if let undoFor { holdCapture(moment.id, for: undoFor) }
@@ -730,7 +780,13 @@ final class YapVisualCaptureService: ObservableObject {
                 pixelHeight: prepared.pixelHeight,
                 hasAudio: clip.hasAudio,
                 byteCount: prepared.byteCount
-            )
+            ),
+            // The day's look, leaning to the room it was filmed in.
+            look: look().map {
+                YapRoomLook.recipe($0, liveliness: YapLookStrip.liveliness(
+                    turns: app?.turns ?? [], from: clip.startedAt, seconds: prepared.durationSeconds
+                ))
+            }
         )
         guard store.addVisualMoment(moment, posterJPEG: prepared.poster.jpegData, movieAt: clip.url) else {
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store", "video": true])
@@ -1424,38 +1480,43 @@ final class YapVisualImageLoader: @unchecked Sendable {
         cache.totalCostLimit = 72 * 1024 * 1024
         return cache
     }()
-    /// The sizes a photo was decoded at, so all of them can be dropped with the photo.
+    /// What a photo was decoded as, at each size and in each look, so all of it can be dropped with
+    /// the photo.
     private let lock = NSLock()
-    private var sizes: [String: Set<Int>] = [:]
+    private var kept: [String: Set<String>] = [:]
     /// How often each photo was dropped, so one decoded across a `forget` is not kept.
     private var forgotten: [String: Int] = [:]
 
-    private static func key(_ filename: String, _ maxPixel: Int) -> NSString {
-        "\(filename)@\(maxPixel)" as NSString
+    private static func key(_ filename: String, _ maxPixel: Int, _ look: YapLookRecipe?) -> String {
+        "\(filename)@\(maxPixel)" + (look.map { "|\($0.drawingKey)" } ?? "")
     }
 
     /// A photo that is already decoded, without waiting.
-    func memoryImage(filename: String, maxPixel: Int) -> UIImage? {
-        cache.object(forKey: Self.key(filename, maxPixel))
+    func memoryImage(filename: String, maxPixel: Int, look: YapLookRecipe? = nil) -> UIImage? {
+        cache.object(forKey: Self.key(filename, maxPixel, look) as NSString)
     }
 
-    /// The photo, at most `maxPixel` on its long edge. `nil` when its file is gone.
-    func image(filename: String, maxPixel: Int, store: YapSharedStore = .shared) async -> UIImage? {
-        if let ready = memoryImage(filename: filename, maxPixel: maxPixel) {
+    /// The photo, at most `maxPixel` on its long edge, drawn in `look` when there is one. `nil` when
+    /// its file is gone.
+    func image(
+        filename: String, maxPixel: Int, look: YapLookRecipe? = nil, store: YapSharedStore = .shared
+    ) async -> UIImage? {
+        if let ready = memoryImage(filename: filename, maxPixel: maxPixel, look: look) {
             return ready
         }
         let generation = forgetCount(filename)
         let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let data = store.visualMomentImageData(filename: filename),
                   let image = YapVisualImageProcessor.decode(data, maxPixel: maxPixel) else { return nil }
-            return UIImage(cgImage: image)
+            return UIImage(cgImage: YapLookRenderer.image(image, in: look))
         }.value
         guard let decoded else { return nil }
         // Deleted while it was being decoded: shown this once, and not kept.
         guard isCurrent(filename, generation) else { return decoded }
         let pixels = Int(decoded.size.width * decoded.scale) * Int(decoded.size.height * decoded.scale)
-        cache.setObject(decoded, forKey: Self.key(filename, maxPixel), cost: max(1, pixels * 4))
-        remember(filename, maxPixel)
+        let key = Self.key(filename, maxPixel, look)
+        cache.setObject(decoded, forKey: key as NSString, cost: max(1, pixels * 4))
+        remember(filename, key)
         // `forget` may have run between the check and the two lines above.
         if !isCurrent(filename, generation) {
             forget(filename: filename)
@@ -1466,11 +1527,11 @@ final class YapVisualImageLoader: @unchecked Sendable {
     /// Drops every decoded size of a photo that was deleted or pruned.
     func forget(filename: String) {
         lock.lock()
-        let known = sizes.removeValue(forKey: filename) ?? []
+        let known = kept.removeValue(forKey: filename) ?? []
         forgotten[filename, default: 0] += 1
         lock.unlock()
-        for size in known {
-            cache.removeObject(forKey: Self.key(filename, size))
+        for key in known {
+            cache.removeObject(forKey: key as NSString)
         }
     }
 
@@ -1484,9 +1545,9 @@ final class YapVisualImageLoader: @unchecked Sendable {
         forgetCount(filename) == generation
     }
 
-    private func remember(_ filename: String, _ maxPixel: Int) {
+    private func remember(_ filename: String, _ key: String) {
         lock.lock()
-        sizes[filename, default: []].insert(maxPixel)
+        kept[filename, default: []].insert(key)
         lock.unlock()
     }
 }

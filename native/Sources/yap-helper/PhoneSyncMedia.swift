@@ -229,9 +229,12 @@ struct PhoneSyncMediaRequest: Decodable, Sendable {
     /// `image/jpeg` or `image/png`.
     var mimeType: String
     var imageBase64: String
+    /// The look to draw it in. Left out by an iPhone that has none.
+    var look: YapLookRecipe?
 
     enum CodingKeys: String, CodingKey {
         case id, momentId, capturedAt, kind, dateKey, meetingId, caption, ocrText, useAsDayCover, mimeType, imageBase64
+        case look
     }
 
     init(from decoder: Decoder) throws {
@@ -253,6 +256,8 @@ struct PhoneSyncMediaRequest: Decodable, Sendable {
         useAsDayCover = (try? c.decodeIfPresent(Bool.self, forKey: .useAsDayCover)) ?? false
         mimeType = try c.decode(String.self, forKey: .mimeType)
         imageBase64 = try c.decode(String.self, forKey: .imageBase64)
+        // One that cannot be read does not cost the photo.
+        look = try? c.decodeIfPresent(YapLookRecipe.self, forKey: .look)
     }
 }
 
@@ -317,6 +322,8 @@ struct PhoneSyncMediaRecord: Codable, Equatable, Sendable {
     /// The Ambient moment such a photo is also kept with. Nil while that moment has no
     /// identifier yet, and when the photo was taken with Ambient on and no moment open.
     var ambientSessionId: String?
+    /// The look the photo is drawn in. Its file is as it was sent, whatever this says.
+    var look: YapLookRecipe?
 }
 
 extension PhoneSyncMediaRecord {
@@ -361,6 +368,7 @@ struct PhoneSyncMediaUpload: Sendable {
     var useAsDayCover: Bool
     var format: PhoneSyncArtwork.Format
     var image: Data
+    var look: YapLookRecipe?
 
     var wantsDayCover: Bool { kind == .dayCover || useAsDayCover }
 
@@ -413,7 +421,7 @@ struct PhoneSyncMediaUpload: Sendable {
             capturedAt: min(captured, now), kind: kind, dateKey: dateKey, meetingId: meetingId,
             caption: PhoneSyncMedia.text(body.caption, limit: PhoneSyncMedia.captionLength),
             ocrText: PhoneSyncMedia.text(body.ocrText, limit: PhoneSyncMedia.ocrLength),
-            useAsDayCover: body.useAsDayCover, format: format, image: image))
+            useAsDayCover: body.useAsDayCover, format: format, image: image, look: body.look))
     }
 }
 
@@ -1933,7 +1941,8 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
             sessionId: target.sessionId, useAsDayCover: upload.wantsDayCover, mimeType: upload.format.contentType,
             fileName: fileName, bytes: shown.count, deviceId: device.deviceId, dayCoverFileName: cover?.applied.fileName,
             // Said only of a photo that belongs to both: every other sidecar is as it always was.
-            alsoAttachedToAmbient: target.alsoAmbient ? true : nil, ambientSessionId: target.ambientSessionId)
+            alsoAttachedToAmbient: target.alsoAmbient ? true : nil, ambientSessionId: target.ambientSessionId,
+            look: upload.look)
         // The sidecar, the versions it replaces and the quota are one change to the folder:
         // a first slice's photos being given their session, or a Forget, waits for all of it.
         var protectionChanged = false

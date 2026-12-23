@@ -1029,7 +1029,7 @@ public extension YapSharedStore {
                 throw YapPrivateCoverError.dayNotRecorded
             }
         }
-        return YapMediaUploadRequest(moment: moment, jpegData: jpegData)
+        return YapMediaUploadRequest(moment: moment, jpegData: jpegData, looks: YapLookRules(loadSettings()))
     }
 
     /// Whether what is on disk says `moment` was sent to be its day's cover. Read back from
@@ -1870,6 +1870,9 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
     /// The picture has blocks painted over it, and the text is what they leave. Only sent when
     /// it is so. A locked photo has nothing to say here: it is not sent.
     public var isRedacted: Bool?
+    /// The look to draw it in. The picture in `imageBase64` never has it on. A Mac from before
+    /// looks leaves this unread, and shows the photo as it is.
+    public var look: YapLookRecipe?
     public var mimeType: String
     public var imageBase64: String
 
@@ -1889,6 +1892,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         ocrText: String? = nil,
         useAsDayCover: Bool = false,
         isRedacted: Bool? = nil,
+        look: YapLookRecipe? = nil,
         mimeType: String = YapMediaUploadRequest.jpegMimeType,
         imageBase64: String
     ) {
@@ -1901,11 +1905,12 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         self.ocrText = ocrText
         self.useAsDayCover = useAsDayCover
         self.isRedacted = isRedacted
+        self.look = look
         self.mimeType = mimeType
         self.imageBase64 = imageBase64
     }
 
-    public init(moment: YapVisualMoment, jpegData: Data) {
+    public init(moment: YapVisualMoment, jpegData: Data, looks: YapLookRules = YapLookRules()) {
         self.init(
             id: YapSyncID.string(from: moment.uploadId),
             momentId: YapSyncID.string(from: moment.id),
@@ -1916,6 +1921,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
             ocrText: moment.trimmedOCRText.map { String($0.prefix(YapVisualOCRText.maxCharacters)) },
             useAsDayCover: moment.useAsDayCover,
             isRedacted: moment.isRedacted ? true : nil,
+            look: looks.isOn ? moment.sentLook(staysOffDocuments: looks.staysOffDocuments) : nil,
             imageBase64: jpegData.base64EncodedString()
         )
     }

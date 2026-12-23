@@ -26,6 +26,18 @@ public final class YapStagedMoment: Sendable {
         guard try folder.copyOut(name, to: staging, as: copy) else { return nil }
     }
 
+    /// A picture made for sharing, such as a photo in its look, as a file for the share sheet. `nil`
+    /// when it cannot be written.
+    public init?(jpegData: Data, inTemporary temporary: URL = FileManager.default.temporaryDirectory) {
+        let directory = temporary.appendingPathComponent(Self.directoryName, isDirectory: true)
+        guard !jpegData.isEmpty, let found = try? YapDrawerFolder.descriptor(of: directory, creating: true) else { return nil }
+        defer { close(found) }
+        let name = "\(UUID().uuidString.lowercased()).jpg"
+        url = directory.appendingPathComponent(name, isDirectory: false)
+        let staging = YapDrawerDirectory(descriptor: found, protector: .sameAsFolder)
+        guard (try? staging.save(jpegData, as: name)) != nil else { return nil }
+    }
+
     deinit { remove() }
 
     public func remove() {
