@@ -65,14 +65,17 @@ enum MediaImages {
         if case .photo(let photo) = item.content {
             return await AmbientPhotoImageCache.image(for: photo, maxPixels: AmbientPhotoImageCache.lightboxPixels)
         }
-        guard !item.isClip else { return nil }
+        guard !item.isClip, case .attachment(let attachment) = item.content else { return nil }
         if let hit = cache.object(forKey: key(item)) { return hit }
-        guard let decoded = await decoded({ read(item.fileURL) }, maxPixels: AmbientPhotoImageCache.lightboxPixels) else {
+        guard let begun = AmbientAttachmentThumbnailCache.begin(attachment),
+              let decoded = await decoded({ read(item.fileURL) }, maxPixels: AmbientPhotoImageCache.lightboxPixels) else {
             return nil
         }
         let image = nsImage(decoded)
-        cache.setObject(image, forKey: key(item), cost: decoded.bytesPerRow * decoded.height)
-        return image
+        let isKept = AmbientAttachmentThumbnailCache.keep(attachment, begun: begun) {
+            cache.setObject(image, forKey: key(item), cost: decoded.bytesPerRow * decoded.height)
+        }
+        return isKept ? image : nil
     }
 
     /// The placeholder of a locked one, drawn from its vault file and never read from its own.
@@ -93,23 +96,34 @@ enum MediaImages {
 
     /// Drops every decoded size of `item`, in the viewer's cache and in the timeline's.
     static func evict(_ item: MediaViewerItem) {
-        cache.removeObject(forKey: key(item))
         switch item.content {
         case .photo(let photo): AmbientPhotoImageCache.evict([photo])
         case .attachment(let attachment): AmbientAttachmentThumbnailCache.evict([attachment])
         }
+        // After the above, from when on nothing already being decoded is kept.
+        cache.removeObject(forKey: key(item))
     }
 
     /// Drops `item`, and lets nothing decode it again until `release`: it is being locked or
     /// redacted, and its file is not yet what may be shown.
     static func withhold(_ item: MediaViewerItem) {
-        evict(item)
-        if case .photo(let photo) = item.content { AmbientPhotoImageCache.withhold(photo) }
+        switch item.content {
+        case .photo(let photo): AmbientPhotoImageCache.withhold(photo)
+        case .attachment(let attachment): AmbientAttachmentThumbnailCache.withhold(attachment)
+        }
+        cache.removeObject(forKey: key(item))
     }
 
-    static func release(_ item: MediaViewerItem) {
-        evict(item)
-        if case .photo(let photo) = item.content { AmbientPhotoImageCache.release(photo) }
+    /// The change is over: `id` is what `item` is kept under now, or nil when nothing changed. An
+    /// attachment that was replaced by another stays withheld for good. The lists still name it
+    /// until they are read again, and nothing may be drawn of it even if its file is still there.
+    static func release(_ item: MediaViewerItem, keptAs id: String?) {
+        switch item.content {
+        case .photo(let photo): AmbientPhotoImageCache.release(photo)
+        case .attachment(let attachment):
+            if id == nil || id == attachment.id { AmbientAttachmentThumbnailCache.release(attachment) }
+        }
+        cache.removeObject(forKey: key(item))
     }
 
     /// The viewer closed: nothing it decoded at its own size is kept.

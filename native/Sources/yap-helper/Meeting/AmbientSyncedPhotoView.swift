@@ -92,11 +92,15 @@ enum AmbientPhotoImageCache {
             guard let decoded, !Task.isCancelled else { return nil }
             let image = NSImage(
                 cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
-            // Something was evicted meanwhile, and it may have been this one: read again.
-            guard evictions.withLock({ $0.count == began }) else { continue }
-            cache(for: maxPixels).setObject(
-                image, forKey: key(photo, maxPixels: maxPixels), cost: decoded.image.bytesPerRow * decoded.image.height)
-            return image
+            // Something was evicted meanwhile, and it may have been this one: read again. Kept
+            // under the same lock, or an eviction could come between the check and the keeping.
+            let isKept = evictions.withLockUnchecked {
+                guard $0.count == began else { return false }
+                cache(for: maxPixels).setObject(
+                    image, forKey: key(photo, maxPixels: maxPixels), cost: decoded.image.bytesPerRow * decoded.image.height)
+                return true
+            }
+            if isKept { return image }
         }
         return nil
     }
@@ -186,9 +190,10 @@ struct AmbientPhotoThumbnail: View {
         .task(id: "\(revision)|\(round)") {
             guard previewImage == nil else { return }
             loaded = nil
-            let wanted = revision
+            let wanted = revision, begun = round
             let image = await AmbientPhotoImageCache.image(for: photo, maxPixels: maxPixels)
-            if !Task.isCancelled { loaded = image.map { (wanted, $0) } }
+            // Withdrawn on its way here: this task may not have been cancelled for it yet.
+            if !Task.isCancelled, round == begun { loaded = image.map { (wanted, $0) } }
         }
         .onReceive(NotificationCenter.default.publisher(for: AmbientPhotoImageCache.withdrawn)) { note in
             guard (note.object as? Set<String>)?.contains(photo.id) == true else { return }

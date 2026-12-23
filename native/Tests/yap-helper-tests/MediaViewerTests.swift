@@ -1149,6 +1149,164 @@ final class MediaViewerTests: XCTestCase {
         AmbientPhotoImageCache.evict([new, old])
     }
 
+    /// Draws only when it is let go on, so that what happens meanwhile is up to the test.
+    private actor HeldDrawing {
+        private var waiting: [CheckedContinuation<NSImage?, Never>] = []
+        private(set) var asked = 0
+        func draw() async -> NSImage? {
+            asked += 1
+            return await withCheckedContinuation { waiting.append($0) }
+        }
+        func finish(_ image: NSImage) {
+            waiting.forEach { $0.resume(returning: image) }
+            waiting = []
+        }
+    }
+
+    private func flat(_ color: NSColor) throws -> NSImage {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+            space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(color.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        return MediaImages.nsImage(try XCTUnwrap(context.makeImage()))
+    }
+
+    private func snap() throws -> AmbientLocalAttachment {
+        try AmbientLocalAttachmentStore.ingest(
+            data: try XCTUnwrap(PhoneSyncMediaImage.encoded(picture(), as: .png)), fileExtension: "png", as: .cameraPhoto,
+            target: .ambient(sessionId: nil), capturedAt: t0, root: files)
+    }
+
+    @MainActor
+    func testAnAttachmentThumbnailUnderWayWhenItIsWithheldIsNeverKept() async throws {
+        let attachment = try snap(), other = try snap()
+        let red = try flat(.red)
+        let cached = { AmbientAttachmentThumbnailCache.cached($0, privacy: .open) }
+        // Withheld until after it is drawn, or let go of again before: it began too early either way.
+        for releasesFirst in [false, true] {
+            let held = HeldDrawing()
+            let load = Task {
+                await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: .open) { _, _, _ in await held.draw() }
+            }
+            let bystander = Task {
+                await AmbientAttachmentThumbnailCache.image(for: other, privacy: .open) { _, _, _ in await held.draw() }
+            }
+            while await held.asked < 2 { try await Task.sleep(nanoseconds: 5_000_000) }
+            let told = expectation(forNotification: AmbientAttachmentThumbnailCache.withdrawn, object: nil) {
+                ($0.object as? Set<String>) == [attachment.id]
+            }
+            told.assertForOverFulfill = false
+            AmbientAttachmentThumbnailCache.withhold(attachment)
+            await fulfillment(of: [told], timeout: 5)
+            if releasesFirst { AmbientAttachmentThumbnailCache.release(attachment) }
+            await held.finish(red)
+            let late = await load.value, untouched = await bystander.value
+            XCTAssertNil(late, "what was read before is not handed out")
+            XCTAssertNil(cached(attachment), "nor kept")
+            XCTAssertNotNil(untouched, "another one's is")
+            XCTAssertNotNil(cached(other))
+            AmbientAttachmentThumbnailCache.evict([other])
+
+            // Nothing begins while it is withheld, and all is as before once it is not.
+            let again = HeldDrawing()
+            if !releasesFirst {
+                let refused = await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: .open) { _, _, _ in
+                    await again.draw()
+                }
+                XCTAssertNil(refused)
+                let asked = await again.asked
+                XCTAssertEqual(asked, 0, "its file is not even read")
+                AmbientAttachmentThumbnailCache.release(attachment)
+            }
+            let back = await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: .open) { _, _, _ in red }
+            XCTAssertNotNil(back)
+            XCTAssertNotNil(cached(attachment))
+            AmbientAttachmentThumbnailCache.evict([attachment])
+            XCTAssertNil(cached(attachment))
+        }
+    }
+
+    @MainActor
+    func testAnAttachmentThumbnailOnScreenGoesWhenItIsWithheldAndNoLateOneTakesItsPlace() async throws {
+        let attachment = try snap()
+        let held = HeldDrawing()
+        let host = NSHostingView(rootView: AmbientAttachmentThumbnail(
+            attachment: attachment, width: 60, height: 60, draw: { _, _, _ in await held.draw() }))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 60, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil }
+        /// Whether the red picture is on screen.
+        func isRed() -> Bool {
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            guard let color = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB) else { return false }
+            return color.alphaComponent > 0.9 && color.redComponent > 0.8 && color.blueComponent < 0.3
+        }
+        func asked(_ count: Int) async throws {
+            for _ in 0..<600 {
+                _ = isRed()
+                if await held.asked >= count { return }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTFail("never asked for drawing \(count)")
+        }
+        let red = try flat(.red)
+
+        // Under way when it is withheld.
+        try await asked(1)
+        AmbientAttachmentThumbnailCache.withhold(attachment)
+        await held.finish(red)
+        for _ in 0..<20 {
+            XCTAssertFalse(isRed(), "a late one never shows")
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNil(AmbientAttachmentThumbnailCache.cached(attachment, privacy: .open))
+
+        // Let go of, it is drawn again by itself. Then withheld while it is on screen.
+        AmbientAttachmentThumbnailCache.release(attachment)
+        try await asked(2)
+        await held.finish(red)
+        try await until("it is on screen") { isRed() }
+        AmbientAttachmentThumbnailCache.withhold(attachment)
+        try await until("it is gone", timeout: 5) { !isRed() }
+        for _ in 0..<20 {
+            XCTAssertFalse(isRed(), "and stays away")
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        AmbientAttachmentThumbnailCache.release(attachment)
+    }
+
+    @MainActor
+    func testAnAttachmentStaysWithheldOnceItWasReplacedAndIsLetGoOfWhenNothingChanged() async throws {
+        let attachment = try snap()
+        let item = try XCTUnwrap(MediaViewerItem(attachment))
+        let shown = await MediaImages.display(item)
+        XCTAssertNotNil(shown)
+        MediaImages.withhold(item)
+        let withheld = await MediaImages.display(item)
+        XCTAssertNil(withheld, "the viewer's own size is no way around it")
+        MediaImages.release(item, keptAs: nil)
+        let failed = await MediaImages.display(item)
+        XCTAssertNotNil(failed, "the lock failed: it is still there to be seen")
+        MediaImages.withhold(item)
+        MediaImages.release(item, keptAs: attachment.id)
+        XCTAssertNotNil(AmbientAttachmentThumbnailCache.begin(attachment))
+
+        // Sealed under another name. Even with its own file still there nothing is drawn of it.
+        MediaImages.withhold(item)
+        MediaImages.release(item, keptAs: UUID().uuidString)
+        XCTAssertTrue(exists(attachment.fileURL))
+        let replaced = await MediaImages.display(item)
+        XCTAssertNil(replaced)
+        let small = await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: .open)
+        XCTAssertNil(small)
+    }
+
     // MARK: - What was said around it
 
     func testOnlyWhatWasSaidWithinThirtySecondsShowsAndTheNearestLineIsMarked() {

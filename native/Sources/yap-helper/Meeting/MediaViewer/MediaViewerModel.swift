@@ -722,7 +722,7 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         let store = store
         Task { [weak self, weak store] in
             let result = await Task.detached(priority: .userInitiated) { Result { try body(environment) } }.value
-            MediaImages.release(item)
+            MediaImages.release(item, keptAs: try? result.get())
             MediaStaging.removeAll()
             // What agents were told of this moment's photos may name what has just been covered.
             if case .success = result, let session = item.ambientSessionId {
