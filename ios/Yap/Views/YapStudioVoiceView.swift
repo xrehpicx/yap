@@ -48,17 +48,14 @@ private struct YapStudioVoicePage: View {
                     if isOn { audition(.alphas) }
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Switch Voices")
-                    Text("Your keys sound like one of Yap’s sound packs")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Switch Voices", note: "Plays realistic mechanical key sounds as you type"
+                )
             }
             .yapSettingRow("studio_switch_voices")
 
             if voice.isEnabled {
-                YapStudioPicker("Voice", YapSoundPack.orNone, selection: Binding(
+                YapStudioPicker("Sound Pack", YapSoundPack.orNone, selection: Binding(
                     get: { voice.pack },
                     set: { pack in
                         session.change { $0.switchVoice.pack = pack }
@@ -76,12 +73,15 @@ private struct YapStudioVoicePage: View {
             NavigationLink {
                 YapStudioMixerPage(session: session, speaker: speaker)
             } label: {
-                LabeledContent("Zone Mixer", value: voice.mixer == YapKeyZoneMixer() ? "Standard" : "Custom")
+                YapStudioValueRow(
+                    title: "Zone Mixer", note: "Set the volume and pitch of letters, Space, Return and Delete separately",
+                    value: voice.mixer == YapKeyZoneMixer() ? "Standard" : "Custom"
+                )
             }
             .disabled(!voice.isEnabled)
             .yapSettingRow("studio_zone_mixer")
         } header: {
-            Text("Switch Voices")
+            Text("Key Sounds")
         } footer: {
             if voice.isEnabled {
                 Text("\(pack.displayName): \(pack.subtitle.lowercased()). Press the keys above to hear it.")
@@ -95,29 +95,24 @@ private struct YapStudioVoicePage: View {
 
     private var feelSection: some View {
         Section {
-            toggle("Recording-Aware Hush", "Silent while a meeting is recorded or Ambient listens", \.switchVoice.hushesWhileRecording)
+            toggle("Recording-Aware Hush", "Mutes key sounds while Yap records a meeting or Ambient is listening", \.switchVoice.hushesWhileRecording)
                 .yapSettingRow("studio_hush")
-            toggle("Headphones Only", "Switch voices are only heard on headphones", \.switchVoice.headphonesOnly)
+            toggle("Headphones Only", "Plays key sounds only when headphones are connected", \.switchVoice.headphonesOnly)
                 .yapSettingRow("studio_headphones_only")
-            toggle("Delete Geiger", "Holding Delete ticks faster and higher as it goes", \.switchVoice.deleteGeiger)
+            toggle("Delete Geiger", "Hold Delete and the ticks get faster and higher, like a Geiger counter", \.switchVoice.deleteGeiger)
                 .yapSettingRow("studio_delete_geiger")
-            toggle("Flow Fade", "Sound and taps soften while you type steadily", \.switchVoice.flowFade)
+            toggle("Flow Fade", "Sounds and haptics get softer while you type at a steady pace", \.switchVoice.flowFade)
                 .yapSettingRow("studio_flow_fade")
-            toggle("Strike Proxy", "Taps follow how hard a key seems to be hit", \.switchVoice.strikeProxy)
+            toggle("Strike Proxy", "Haptics feel stronger when you hit a key harder, judged by how much of your finger lands", \.switchVoice.strikeProxy)
                 .yapSettingRow("studio_strike_proxy")
         } header: {
-            Text("When and How Much")
+            Text("How Keys Sound and Feel")
         }
     }
 
     private func toggle(_ title: String, _ note: String, _ path: WritableKeyPath<YapKeyboardCustomization, Bool>) -> some View {
         Toggle(isOn: session.binding(path)) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                Text(note)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            YapStudioLabel(title: title, note: note)
         }
     }
 
@@ -129,16 +124,22 @@ private struct YapStudioVoicePage: View {
                 if let active = session.profileOverride {
                     YapStudioOverrideRow(active: active) { session.clearOverride() }
                 } else {
-                    LabeledContent("Shortcut or Focus Profile", value: "None")
+                    YapStudioValueRow(
+                        title: "Shortcut or Focus Profile", note: "Shows when the Shortcuts app or a Focus has changed your keyboard",
+                        value: "None"
+                    )
                 }
             }
             .yapSettingRow("studio_profile_override")
 
-            toggle("Suit the Field", "Relaxed where Return sends, and no capitals of its own in a search", \.fields.returnKeyProfiles)
+            toggle("Suit the Field", "Adjusts to where you type: relaxed in chats, no automatic capitals in search boxes", \.fields.returnKeyProfiles)
                 .yapSettingRow("studio_field_profiles")
 
             HStack {
-                LabeledContent("Remembered Fields", value: "\(session.rememberedFields)")
+                YapStudioValueRow(
+                    title: "Remembered Fields", note: "Yap can use different typing and learning rules for each kind of text box. To set one, touch and hold the smiley above the keys while you are in it.",
+                    value: "\(session.rememberedFields)"
+                )
                 if session.rememberedFields > 0 {
                     Button("Clear", role: .destructive) { isConfirmingForget = true }
                         .buttonStyle(.borderless)
@@ -153,26 +154,23 @@ private struct YapStudioVoicePage: View {
             }
             .yapSettingRow("studio_remembered_fields")
 
-            toggle("Meeting-Notes Profile", "While a meeting is recorded: bullets, and a timestamp key beside Space", \.fields.meetingNotesProfile)
+            toggle("Meeting-Notes Profile", "While Yap records a meeting, starts lines with bullets and adds a timestamp key beside Space", \.fields.meetingNotesProfile)
                 .yapSettingRow("studio_meeting_notes")
-            toggle("Learning Lamp", "A small light on the bar while Yap learns from what you type", \.fields.showsLearningLamp)
+            toggle("Learning Indicator", "A dot beside the smiley: green while Yap learns from what you type, orange when paused. Tap it on the keyboard to pause learning.", \.fields.showsLearningLamp)
                 .yapSettingRow("studio_learning_lamp")
         } header: {
-            Text("Context")
+            Text("Where You Are Typing")
         } footer: {
-            Text("With “Remember for fields like this” Yap keeps a choice by what kind of field it is, never by what is in it. A password field is never remembered.")
+            Text("Yap remembers what kind of text box it is, never what you wrote in it. Password boxes are never remembered.")
         }
     }
 
     private var nightSection: some View {
         Section {
             Toggle(isOn: session.binding(\.fields.darkroom.isEnabled, showing: .safelight)) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Darkroom Safelight")
-                    Text("A deep red keyboard at night, easy on dark-adapted eyes")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Darkroom Safelight", note: "Turns the keyboard deep red at night, to protect your night vision"
+                )
             }
             .yapSettingRow("studio_darkroom")
             if fields.darkroom.isEnabled {
@@ -202,28 +200,35 @@ private struct YapStudioVoicePage: View {
 
     private var voiceSection: some View {
         Section {
-            toggle("Voice Modifiers", "Hold a key while you talk to change how it is written", \.fusion.modifiers.isEnabled)
+            toggle("Voice Modifiers", "Hold a key while you dictate to change how your words are written", \.fusion.modifiers.isEnabled)
                 .yapSettingRow("studio_voice_modifiers")
             if fusion.modifiers.isEnabled {
                 ForEach(YapVoiceModifierKey.allCases) { key in
                     YapStudioPicker(key.studioTitle, YapVoiceModifierEffect.allCases, selection: Binding(
                         get: { fusion.modifiers[key] },
                         set: { effect in session.change { $0.fusion.modifiers[key] = effect } }
-                    ), name: \.studioTitle)
+                    ), note: fusion.modifiers[key].studioNote, name: \.studioTitle)
                 }
             }
-            toggle("Speak-to-Pick", "Say a suggestion, or “the second one”, to choose it", \.fusion.speakToPick)
+            toggle("Speak-to-Pick", "Say a suggested word, or “the second one”, to choose it without tapping", \.fusion.speakToPick)
                 .yapSettingRow("studio_speak_to_pick")
         } header: {
-            Text("Voice & Keys")
+            Text("Keys Held While Talking")
+        } footer: {
+            if fusion.modifiers.isEnabled {
+                Text("Hold Emoji needs an Emoji key beside Space: add it in Ergonomics, Reed & Layouts. Hold Code is the #+= key, or Ctrl in the Programmer and Terminal rows.")
+            }
         }
     }
 
     private var landingSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
-                LabeledContent("Tone Dial", value: fusion.tone?.title ?? "Follows Dictation")
-                    .accessibilityHidden(true)
+                YapStudioValueRow(
+                    title: "Tone Dial", note: "How much Yap tidies what you say. Drag the wheel or tap a name.",
+                    value: fusion.tone?.title ?? "Follows Dictation"
+                )
+                .accessibilityHidden(true)
                 YapStudioToneDial(tone: session.binding(\.fusion.tone))
             }
             .padding(.vertical, 4)
@@ -232,18 +237,33 @@ private struct YapStudioVoicePage: View {
                 Button("Follow Dictation Settings") { session.change { $0.fusion.tone = nil } }
             }
 
-            YapStudioPicker("Dictation Landing", YapLandingStyle.allCases, selection: session.binding(\.fusion.landing), name: \.studioTitle)
+            YapStudioPicker("Dictation Landing", YapLandingStyle.allCases, selection: session.binding(\.fusion.landing),
+                            note: "How a finished dictation goes into your text", name: \.studioTitle)
                 .yapSettingRow("studio_landing")
-            YapStudioPicker("Mic Cap", YapMicCapPersonality.orNone, selection: session.binding(\.fusion.micCap, showing: .voice)) {
+            YapStudioPicker("Mic Cap", YapMicCapPersonality.orNone, selection: session.binding(\.fusion.micCap, showing: .voice),
+                            note: "How the microphone button above the keys looks") {
                 $0?.studioTitle ?? "Microphone"
             }
             .yapSettingRow("studio_mic_cap")
-            toggle("Close the Shutter with Privacy Lock", "The microphone key closes, and does nothing, while the lock is on", \.fields.closesShutterWhenLocked)
+            toggle("Close the Shutter with Privacy Lock", "Turns off the microphone button while Privacy Lock is on", \.fields.closesShutterWhenLocked)
                 .yapSettingRow("studio_mic_shutter")
         } header: {
             Text("Dictation")
         } footer: {
-            Text("The dial sets how much a dictation is tidied: Verbatim keeps every word, Clean drops the ums, Polished rewrites, and Bullets makes a list.")
+            Text("Verbatim keeps every word, Clean drops the ums, Polished rewrites, and Bullets makes a list. To change it while you type, turn on Tone Dial in Command Bar & Gestures → Modules.")
+        }
+    }
+}
+
+extension YapVoiceModifierEffect {
+    /// What becomes of the words, by an example.
+    var studioNote: String {
+        switch self {
+        case .titleCase: return "Capitalizes Each Main Word"
+        case .literalDigits: return "“four one five” becomes 415"
+        case .spokenSymbols: return "“foo dot bar” becomes foo.bar"
+        case .emojiNames: return "“thumbs up” becomes 👍"
+        case .none: return "Holding it changes nothing"
         }
     }
 }
@@ -272,11 +292,15 @@ private struct YapStudioMixerPage: View {
                 }
             }
             Section {
-                Toggle("Stereo Pan", isOn: session.binding(\.switchVoice.pansStereo))
-                Toggle("Humanized Pitch", isOn: session.binding(\.switchVoice.humanizesPitch))
-                Toggle("Sound on Release", isOn: session.binding(\.switchVoice.playsUpStroke))
-            } footer: {
-                Text("With Stereo Pan a key on the left is heard on the left. Humanized Pitch makes no two presses quite the same.")
+                Toggle(isOn: session.binding(\.switchVoice.pansStereo)) {
+                    YapStudioLabel(title: "Stereo Pan", note: "Keys on the left sound from the left, and keys on the right from the right")
+                }
+                Toggle(isOn: session.binding(\.switchVoice.humanizesPitch)) {
+                    YapStudioLabel(title: "Humanized Pitch", note: "Varies each press a little, so no two sound the same")
+                }
+                Toggle(isOn: session.binding(\.switchVoice.playsUpStroke)) {
+                    YapStudioLabel(title: "Sound on Release", note: "Adds a second, softer sound when you lift your finger")
+                }
             }
             Section {
                 Button("Standard Mix") { session.change { $0.switchVoice.mixer = YapKeyZoneMixer() } }

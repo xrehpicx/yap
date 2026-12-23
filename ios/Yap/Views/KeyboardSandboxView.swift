@@ -858,7 +858,7 @@ struct KeyboardSandboxView: View {
         } header: {
             Text("Preview")
         } footer: {
-            Text("Voice is the default keyboard; Native is in beta. Which one other apps get is set in Settings → Keyboard. Needs Wake shows the keys as they are before Yap has the microphone.")
+            Text("Native Keyboard is the default. Which one other apps get is set in Settings → Keyboard. Needs Wake shows the keys as they are before Yap has the microphone.")
         }
     }
 

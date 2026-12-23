@@ -2,11 +2,14 @@ import SwiftUI
 import UIKit
 import YapCore
 
-// The keyboard as the Studio has it set, drawn while it is being set.
+// The keyboard as it is set, drawn while it is being set.
 //
-// Where the keys are comes from the keyboard's own `YapKeyLayoutEngine`, and what they are
-// made of from `YapKeycapCraftConfig.variant`, so a choice is seen here as soon as it is made.
-// It is a drawing and not the keyboard: nothing typed on it goes anywhere.
+// The keys are not a picture of the keyboard's: they are laid out by its own
+// `YapKeyLayoutEngine`, colored by its own `YapKeyboardSurfacePalette` and drawn by its own
+// `YapKeycapRenderer`, with the Studio's layers, the open space and the callouts over them.
+// The bar, Reed's strip and the dictation pad are SwiftUI and session-bound on the keyboard, so
+// they are painted here, by the measures of `YapKeyboardView` and `YapReedStripView` and in the
+// colors of the same `YapKeyboardPalette`. Nothing typed on it goes anywhere.
 
 // MARK: - What Is Drawn
 
@@ -25,14 +28,26 @@ enum YapStudioDemo: Equatable {
 struct YapStudioLook: Equatable {
     var customization = YapKeyboardCustomization.default
     var theme = YapKeyboardThemeID.defaultTheme
+    /// The theme is in its Dark.
     var isDark = false
+    /// The system's keyboard glass behind it is dark. `nil` is the same as the theme.
+    var systemIsDark: Bool?
     var trail = YapGlideTrailStyle.default
     var canvas = YapBlankCanvasMode.clean
     var showsNumberRow = false
     var wear = YapKeycapWear()
+    /// Shows keys after months of typing for as long as this iPhone has counted none.
+    var imaginesWear = false
     var posture = YapVoiceKeyBlend.Posture.fullQwerty
     /// Today's Vibes colors, for the wash. The accent's own when there are none.
     var wash: [YapThemeColor] = []
+    var blendsWithDock = true
+    /// Predictive Text Bar.
+    var showsSuggestions = true
+    /// Catch-Up and Snippets on the bar.
+    var showsExtras = true
+    /// Key Press Popup Callouts.
+    var showsCallouts = true
 
     /// The layout with the number row, which is kept apart from the rest of it.
     var layoutOptions: YapKeyLayoutOptions {
@@ -42,16 +57,30 @@ struct YapStudioLook: Equatable {
         }
         return options
     }
+
+    var hostIsDark: Bool { systemIsDark ?? isDark }
+}
+
+extension YapStudioLook {
+    /// The keyboard as the preferences have it.
+    init(_ prefs: YapKeyboardPreferences, isSystemDark: Bool) {
+        customization = prefs.customization
+        theme = prefs.themeID
+        isDark = prefs.themeAppearance.isDark(field: .default, fallbackIsDark: isSystemDark)
+        systemIsDark = isSystemDark
+        trail.color = prefs.glideTrailColor
+        blendsWithDock = prefs.blendWithBottomDock
+        showsSuggestions = prefs.predictiveTextBar
+        showsExtras = prefs.showToolbarExtras
+        showsCallouts = prefs.keyPressCallouts
+    }
 }
 
 /// What does change from frame to frame.
 struct YapStudioMoment {
     var time: TimeInterval = 0
     var pressed: YapKeyID?
-    /// The key pressed last, and how long ago.
-    var inked: (key: YapKeyID, age: TimeInterval)?
     var isListening = false
-    var isSafelit = false
     /// Where a finger has been on the preview, oldest first.
     var finger: [(point: CGPoint, time: TimeInterval)] = []
     /// The preview slides a word by itself.
@@ -59,8 +88,236 @@ struct YapStudioMoment {
     var holdsStill = false
 }
 
+// MARK: - The Keys
+
+/// What the keys are drawn from.
+struct YapStudioKeysState: Equatable {
+    var snapshot: YapKeyLayoutSnapshot
+    var palette: YapKeyboardSurfacePalette
+    var alphaLayout: YapKeyboardAlphaLayout
+    /// How much is left of each letter, on a keyboard that goes blank as it is learned.
+    var legendOpacities: [String: Double] = [:]
+    var spaceLegend: String?
+    /// How worn each key is, by what it types.
+    var shine: [String: Double] = [:]
+    var canvas = YapBlankCanvasMode.clean
+    var wash: [YapThemeColor] = []
+    var showsCallouts = true
+    var isListening = false
+
+    /// Only the keys that type `letters`, where they are on the whole deck.
+    func showing(only letters: [String]) -> YapStudioKeysState {
+        let keys = snapshot.keys.map { key -> YapKeySpec in
+            guard !letters.contains(key.output ?? "") else { return key }
+            // A blank cell is not drawn, and still counts as a key of its row.
+            var blank = key
+            blank.role = .blank
+            blank.action = nil
+            return blank
+        }
+        var some = self
+        some.canvas = .clean
+        some.snapshot = YapKeyLayoutSnapshot(
+            request: snapshot.request, metrics: snapshot.metrics, layer: snapshot.layer, size: snapshot.size,
+            accessoryBarFrame: snapshot.accessoryBarFrame, deckFrame: snapshot.deckFrame, keys: keys,
+            returnKey: snapshot.returnKey, isCollapsed: snapshot.isCollapsed
+        )
+        return some
+    }
+}
+
+/// The keyboard's own keys, at any size.
+struct YapStudioKeys: UIViewRepresentable {
+    let state: YapStudioKeysState
+    var pressed: YapKeyID?
+    /// How loud the voice is, 0 to 1, while the microphone is live.
+    var level = 0.0
+    var scale: CGFloat = 1
+    /// Where the deck's top left corner goes.
+    var origin = CGPoint.zero
+
+    func makeUIView(context: Context) -> YapStudioKeysView {
+        YapStudioKeysView(state: state)
+    }
+
+    func updateUIView(_ view: YapStudioKeysView, context: Context) {
+        view.place(scale: scale, origin: origin)
+        view.show(state)
+        view.press(pressed)
+        view.setLevel(level)
+    }
+}
+
+/// `YapKeyDeckSurfaceView` without the typing: the same renderer, layers and callouts, stacked
+/// in the same order.
+@MainActor
+final class YapStudioKeysView: UIView {
+    /// The deck at its real size. It is moved and scaled as one.
+    private let stage = UIView()
+    private let renderer = YapKeycapRenderer()
+    private let overlay: YapCalloutOverlayView
+    private var craft: YapKeycapCraftLayers?
+    private var canvas: YapBlankCanvasOverlayView?
+    private var state: YapStudioKeysState
+    private var pressed: YapKeyID?
+
+    private static let finger: UInt64 = 1
+
+    init(state: YapStudioKeysState) {
+        self.state = state
+        overlay = YapCalloutOverlayView(palette: state.palette)
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        accessibilityElementsHidden = true
+        backgroundColor = .clear
+        // A preview draws what it shows and no other cap.
+        renderer.prewarms = false
+        stage.layer.anchorPoint = .zero
+        stage.layer.addSublayer(renderer.capsContainer)
+        stage.layer.addSublayer(renderer.glyphContainer)
+        stage.addSubview(overlay)
+        addSubview(stage)
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: YapStudioKeysView, _: UITraitCollection) in
+            view.draw()
+        }
+        draw()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func place(scale: CGFloat, origin: CGPoint) {
+        let transform = CGAffineTransform(scaleX: scale, y: scale)
+        if stage.transform != transform { stage.transform = transform }
+        if stage.layer.position != origin { stage.layer.position = origin }
+    }
+
+    func show(_ next: YapStudioKeysState) {
+        guard next != state else { return }
+        state = next
+        draw()
+    }
+
+    func setLevel(_ level: Double) {
+        guard state.isListening else { return }
+        craft?.showVoice(phase: phase, level: level)
+        canvas?.setLevel(level)
+    }
+
+    // MARK: A press
+
+    func press(_ key: YapKeyID?) {
+        guard key != pressed else { return }
+        let released = pressed
+        pressed = key
+        if let released {
+            renderer.setPressed(false, keyID: released)
+            craft?.setPressTravel(0, for: released)
+        }
+        if let key {
+            renderer.setPressed(true, keyID: key)
+            craft?.pressed(key, shine: state.snapshot.key(key).map(shine(of:)) ?? 0)
+            craft?.setPressTravel(renderer.pressTravel, for: key)
+        }
+        showCallout()
+        // The small mark over a letter may only be there while it is held.
+        if state.palette.craft.subLegends == .onHold { draw() }
+    }
+
+    private func showCallout() {
+        guard state.showsCallouts, let key = pressed.flatMap({ state.snapshot.key($0) }) else {
+            overlay.dismissCallout(touchID: Self.finger, at: nil)
+            return
+        }
+        let label = key.label(shifted: false)
+        guard state.palette.theme.showsCallout(forLabel: label),
+              let geometry = YapKeyLayoutEngine.calloutGeometry(for: key, in: state.snapshot) else {
+            overlay.dismissCallout(touchID: Self.finger, at: nil)
+            return
+        }
+        overlay.showCallout(touchID: Self.finger, geometry: geometry, label: label)
+    }
+
+    // MARK: Drawing
+
+    private var phase: YapKeyboardVoicePhase { state.isListening ? .listening(hold: false) : .ready }
+
+    private func shine(of key: YapKeySpec) -> Double {
+        state.shine[YapKeycapCraftLayers.wearName(of: key)] ?? 0
+    }
+
+    private func draw() {
+        let snapshot = state.snapshot, palette = state.palette
+        let scale = max(traitCollection.displayScale, 1)
+        stage.bounds = CGRect(origin: .zero, size: snapshot.size)
+        overlay.frame = stage.bounds
+        overlay.palette = palette
+        drawCanvas()
+        var shown = YapKeycapRenderState(
+            palette: palette, shiftState: .off, isShiftHeld: false, isUppercase: false,
+            pressed: pressed.map { [$0] } ?? [], displayScale: scale, voicePhase: phase
+        )
+        shown.alphaLayout = state.alphaLayout
+        shown.legendOpacities = state.legendOpacities
+        shown.spaceLegend = state.spaceLegend
+        renderer.render(snapshot, state: shown)
+        drawCraft(scale: scale)
+        if pressed != nil { showCallout() }
+    }
+
+    private func drawCraft(scale: CGFloat) {
+        guard YapKeycapCraftLayers.isNeeded(for: state.palette.craft) else {
+            craft?.overCaps.removeFromSuperlayer()
+            craft?.underCaps.removeFromSuperlayer()
+            craft = nil
+            return
+        }
+        let layers = craft ?? {
+            let made = YapKeycapCraftLayers()
+            stage.layer.insertSublayer(made.overCaps, above: renderer.capsContainer)
+            stage.layer.insertSublayer(made.underCaps, below: renderer.capsContainer)
+            craft = made
+            return made
+        }()
+        let shine = state.shine
+        layers.render(state.snapshot, palette: state.palette, scale: scale) { shine[$0] ?? 0 }
+        layers.showVoice(phase: phase, level: 0.5)
+    }
+
+    /// What was chosen for the open space, on the letters of a theme that prints none.
+    private func drawCanvas() {
+        let snapshot = state.snapshot, palette = state.palette
+        guard state.canvas != .clean, palette.theme.hidesLetterLegends, !snapshot.letterKeyIndices.isEmpty else {
+            canvas?.removeFromSuperview()
+            canvas = nil
+            renderer.capsContainer.zPosition = 0
+            return
+        }
+        let canvas = self.canvas ?? {
+            let made = YapBlankCanvasOverlayView()
+            stage.insertSubview(made, at: 0)
+            self.canvas = made
+            return made
+        }()
+        // Caps that let nothing through go under it, and the marks on F and J stay over it.
+        let hidesWhatIsBehind = palette.surfaceStyle.isSculpted || palette.keyFill.cgColor.alpha > 0.99
+        renderer.capsContainer.zPosition = hidesWhatIsBehind ? -1 : 0
+        canvas.frame = snapshot.letterKeyIndices.reduce(CGRect.null) { $0.union(snapshot.keys[$1].visualFrame) }
+        let wash = state.wash.isEmpty ? [palette.theme.accent] : state.wash
+        canvas.show(YapBlankCanvasOverlayView.Look(
+            mode: state.canvas, ink: palette.label, wash: wash.map { UIColor($0) },
+            reduceMotion: palette.accessibility.reduceMotion
+        ))
+        canvas.setListening(state.isListening)
+    }
+}
+
 // MARK: - The Painter
 
+/// Paints what is round the keys, and says what they are drawn from.
 struct YapStudioPainter {
     /// An iPhone 16 Pro, and a Pro Max for a deck that has to be that wide to be split.
     static let width: CGFloat = 402
@@ -69,29 +326,105 @@ struct YapStudioPainter {
     private static let glideWord = ["v", "o", "i", "c", "e"]
     private static let glideDuration = 1.5
     private static let glideCycle = 2.6
+    /// The microphone's part of the bar, the drawers' key and the learning indicator's.
+    private static let barMicWidth: CGFloat = 50
+    private static let drawerKeyWidth: CGFloat = 36
+    private static let lampWidth: CGFloat = 20
 
     let look: YapStudioLook
     let variant: YapKeyboardThemeVariant
     let snapshot: YapKeyLayoutSnapshot
     let isSafelit: Bool
+    /// The colors the keys are drawn in.
+    let palette: YapKeyboardSurfacePalette
+    /// The colors the bar and the dictation pad are drawn in.
+    let bar: YapKeyboardPalette
+    /// The keys while nothing is going on.
+    let keys: YapStudioKeysState
+    private let reed: YapReedLayout?
+    /// The microphone's one-off keycap, and the ink on it.
+    private let micArtisan: (image: CGImage, ink: Color)?
 
+    @MainActor
     init(look: YapStudioLook, width: CGFloat? = nil, isSafelit: Bool = false) {
         self.look = look
         self.isSafelit = isSafelit
         let options = look.layoutOptions
-        variant = look.customization.craft.variant(theme: look.theme, isDark: look.isDark)
-        snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(
+        let craft = look.customization.craft
+        let variant = craft.variant(theme: look.theme, isDark: look.isDark)
+        let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(
             availableWidth: width ?? (options.splitsDeck ? Self.wideWidth : Self.width), options: options
         ))
+        let accessibility = YapKeyboardAccessibility.current
+        var palette = YapKeyboardSurfacePalette.resolve(
+            appearance: .default,
+            fallbackIsDark: look.hostIsDark,
+            overSystemBackdrop: true,
+            accessibility: accessibility,
+            theme: look.theme,
+            themeAppearance: look.isDark ? .dark : .light,
+            blendsWithDock: look.blendsWithDock,
+            glideTrailColor: look.trail.color,
+            glideTrailStyle: look.trail,
+            craft: craft,
+            isSafelit: isSafelit
+        )
+        // The keyboard's callouts are plain plates: glass is only for a screen of the app's own.
+        palette.usesGlassPlates = false
+        self.variant = variant
+        self.snapshot = snapshot
+        self.palette = palette
+        bar = Self.barPalette(look: look, variant: variant, isSafelit: isSafelit, accessibility: accessibility)
+        reed = look.posture == .reed ? YapReedLayoutEngine.layout(snapshot) : nil
+
+        let artisan = craft.artisans.mic
+        let micSize = Self.micSize(barHeight: snapshot.accessoryBarFrame.height)
+        if artisan != .none, let image = YapArtisanKeycap.image(
+            artisan, size: micSize, radius: micSize.height / 2, scale: 3
+        ) {
+            micArtisan = (image, Color(uiColor: YapArtisanKeycap.legend(on: artisan)))
+        } else {
+            micArtisan = nil
+        }
+
+        var keys = YapStudioKeysState(
+            snapshot: snapshot, palette: palette, alphaLayout: options.alphaLayout,
+            spaceLegend: craft.spacebar.legend(language: Locale.current.identifier),
+            canvas: look.canvas, wash: look.wash, showsCallouts: look.showsCallouts
+        )
+        if craft.legendStyle == .graduatedBlank { keys.legendOpacities = Self.legendOpacities(look) }
+        if craft.patinaEnabled { keys.shine = Self.shine(look, keys: snapshot.keys) }
+        self.keys = keys
+    }
+
+    /// As `YapKeyboardView.palette` has it.
+    @MainActor
+    private static func barPalette(
+        look: YapStudioLook, variant: YapKeyboardThemeVariant, isSafelit: Bool, accessibility: YapKeyboardAccessibility
+    ) -> YapKeyboardPalette {
+        if isSafelit { return YapKeyboardPalette.resolve(ColorScheme.dark).safelit }
+        let contrast = accessibility.increaseContrast
+        let solid = accessibility.reduceTransparency || contrast
+        let seated = variant.seated(hostIsDark: look.hostIsDark, solid: solid, blendsWithDock: look.blendsWithDock)
+        var palette = YapKeyboardPalette.resolve(
+            seated, increaseContrast: contrast, translucent: !solid && variant.isDark == look.hostIsDark
+        )
+        let craft = look.customization.craft
+        if craft.accents.space != nil { palette.spaceTone = YapKeycapTone(variant.space, increaseContrast: contrast) }
+        if craft.accents.delete != nil { palette.deleteTone = YapKeycapTone(variant.delete, increaseContrast: contrast) }
+        if craft.accents.action != nil { palette.returnTone = YapKeycapTone(variant.action, increaseContrast: contrast) }
+        if let radius = craft.seams.cornerRadius { palette.cornerRadius = CGFloat(radius) }
+        return palette
     }
 
     private var craft: YapKeycapCraftConfig { look.customization.craft }
 
     var size: CGSize {
+        let width = snapshot.size.width
         switch look.posture {
-        case .fullQwerty: return CGSize(width: snapshot.size.width, height: snapshot.size.height + 6)
-        case .reed: return CGSize(width: snapshot.size.width, height: 112)
-        case .voiceOnly: return CGSize(width: snapshot.size.width, height: 212)
+        case .fullQwerty: return CGSize(width: width, height: snapshot.size.height + 6)
+        case .reed: return CGSize(width: width, height: YapReedLayoutEngine.preferredHeight(isLandscape: false) + 6)
+        case .voiceOnly: return CGSize(width: width, height: YapKeyboardMetrics.voiceDeckHeight + 6)
         }
     }
 
@@ -99,165 +432,295 @@ struct YapStudioPainter {
 
     func color(_ color: YapThemeColor) -> Color {
         let color = isSafelit ? YapDarkroomSchedule.safelit(color) : color
-        return Color(.sRGB, red: color.red, green: color.green, blue: color.blue, opacity: color.alpha)
+        return Self.plain(color)
     }
 
-    var trayColor: Color { color(variant.trayBackdrop) }
+    /// As it is: the palettes are red already by a safelight.
+    private static func plain(_ color: YapThemeColor) -> Color {
+        Color(.sRGB, red: color.red, green: color.green, blue: color.blue, opacity: color.alpha)
+    }
 
-    // MARK: Drawing
+    /// The system's keyboard glass, over a plain page.
+    private var glass: YapThemeColor { YapKeyboardThemeVariant.systemBackdrop(isDark: look.hostIsDark) }
 
-    func draw(in context: inout GraphicsContext, moment: YapStudioMoment, trail: YapGlideTrailGeometry) {
-        drawTray(in: &context)
+    /// What is seen behind a key in the middle of the deck.
+    var trayColor: Color {
+        guard let tint = palette.tray.color else { return Self.plain(glass) }
+        return Self.plain(tint.composited(over: glass))
+    }
+
+    private var barIsDark: Bool { isSafelit || variant.trayIsDark }
+
+    // MARK: Behind the keys
+
+    /// The tray and all that is on it but the keys.
+    func drawBehind(in context: inout GraphicsContext, moment: YapStudioMoment) {
+        drawBackdrop(in: &context)
         switch look.posture {
         case .fullQwerty:
             drawBar(in: &context, frame: snapshot.accessoryBarFrame, moment: moment)
-            drawUnderglow(in: &context, moment: moment)
-            drawCanvas(in: &context, moment: moment)
-            for key in snapshot.keys { drawKey(key, in: &context, moment: moment) }
-            drawTrail(in: &context, moment: moment, geometry: trail)
-            drawCallout(in: &context, moment: moment)
+            drawBlendSlider(in: &context)
         case .reed:
-            drawBar(in: &context, frame: CGRect(x: 0, y: 2, width: size.width, height: 40), moment: moment)
-            drawReed(in: &context)
+            drawReed(in: &context, moment: moment)
         case .voiceOnly:
-            drawVoicePad(in: &context, moment: moment)
+            drawVoiceOnly(in: &context, moment: moment)
         }
     }
 
-    private func drawTray(in context: inout GraphicsContext) {
+    /// The system's glass, and the theme's tint of it as `YapKeyboardTrayView` lays it on.
+    private func drawBackdrop(in context: inout GraphicsContext) {
         let whole = CGRect(origin: .zero, size: size)
-        context.fill(Path(whole), with: .color(trayColor))
-        guard let frost = craft.seams.frostTint else { return }
-        // More of the tray's own color as it is turned up, and more of the light behind it as
-        // it is turned down.
-        let veil = variant.trayIsDark ? YapThemeColor.white : YapThemeColor.white.mixed(with: variant.accent, 0.12)
+        context.fill(Path(whole), with: .color(Self.plain(glass)))
+        guard let tint = palette.tray.color else { return }
+        let stops = palette.tray.stops(height: Double(whole.height)).map { stop -> Gradient.Stop in
+            let shade = tint.opacity(tint.alpha * stop.strength)
+            return Gradient.Stop(color: Self.plain(shade), location: CGFloat(stop.location))
+        }
         context.fill(Path(whole), with: .linearGradient(
-            Gradient(colors: [color(veil.opacity((1 - frost) * 0.3)), color(veil.opacity(0))]),
-            startPoint: .zero, endPoint: CGPoint(x: 0, y: whole.maxY)
+            Gradient(stops: stops), startPoint: .zero, endPoint: CGPoint(x: 0, y: whole.maxY)
         ))
     }
 
     // MARK: The bar
 
-    /// The modules in their order, with every one of them having something to show.
+    /// `YapKeyboardView.accessoryBar`: the drawers' key, the learning indicator, the words or
+    /// the modules, and the microphone.
     private func drawBar(in context: inout GraphicsContext, frame: CGRect, moment: YapStudioMoment) {
-        let bar = look.customization.commandBar
-        let everything = YapCommandBarLayout.Context(canUndo: true, hasMathResult: true, hasClipboard: true)
-        let ink = color(variant.trayLabel(increaseContrast: false))
-        let quiet = color(variant.traySecondaryLabel(increaseContrast: false))
-        for place in bar.placements(in: everything, size: frame.size) {
-            let rect = place.frame.offsetBy(dx: frame.minX, dy: frame.minY)
-            switch place.module {
-            case .suggestions:
-                if moment.isListening {
-                    drawInstrument(bar.waveform, in: rect.insetBy(dx: 14, dy: 7), context: &context, time: moment.time)
-                } else {
-                    drawSuggestions(in: rect, context: &context)
-                }
-            case .mic: drawMic(at: rect, context: &context, moment: moment)
-            case .tapeUndo: symbol("arrow.uturn.backward", at: rect, size: 15, ink: ink, context: &context)
-            case .snippets: symbol("text.badge.plus", at: rect, size: 15, ink: ink, context: &context)
-            case .catchUp: symbol("clock.arrow.circlepath", at: rect, size: 15, ink: ink, context: &context)
-            case .cursorNudge: symbol("arrow.left.and.right", at: rect, size: 15, ink: ink, context: &context)
-            case .toneDial:
-                let tone = look.customization.fusion.tone ?? .clean
-                text(tone.title, at: CGPoint(x: rect.midX, y: rect.midY), font: .system(size: 12, weight: .semibold), ink: quiet, context: &context)
-            case .mathResult:
-                text("= 42", at: CGPoint(x: rect.midX, y: rect.midY), font: .system(size: 14, weight: .medium).monospacedDigit(), ink: ink, context: &context)
-            case .clipboardPeek:
-                symbol("doc.on.clipboard", at: rect, size: 14, ink: quiet, context: &context)
-            }
-        }
-    }
-
-    private func drawSuggestions(in rect: CGRect, context: inout GraphicsContext) {
-        let words = ["Yap", "keyboard", "yours"]
-        let cell = rect.width / CGFloat(words.count)
-        let ink = color(variant.trayLabel(increaseContrast: false))
-        let quiet = color(variant.candidateLabel(increaseContrast: false))
-        for (index, word) in words.enumerated() {
-            let area = CGRect(x: rect.minX + CGFloat(index) * cell, y: rect.minY, width: cell, height: rect.height)
-                .insetBy(dx: 3, dy: 7)
-            let isMain = index == 1
-            let shown = craft.suggestionDress.display(word)
-            let center = CGPoint(x: area.midX, y: area.midY)
-            switch craft.suggestionDress {
-            case .pills:
-                if isMain { context.fill(Path(roundedRect: area, cornerRadius: area.height / 2), with: .color(ink.opacity(0.1))) }
-                text(shown, at: center, font: .system(size: 15), ink: isMain ? ink : quiet, context: &context, fitting: area.width - 8)
-            case .underlines:
-                text(shown, at: center, font: .system(size: 15), ink: isMain ? ink : quiet, context: &context, fitting: area.width - 8)
-                let line = CGRect(x: area.midX - 18, y: area.maxY - 3, width: 36, height: isMain ? 2 : 1)
-                context.fill(Path(line), with: .color(isMain ? color(variant.accent) : quiet.opacity(0.4)))
-            case .embossedLabelMaker:
-                let tape = area.insetBy(dx: 1, dy: 3)
-                context.fill(Path(roundedRect: tape, cornerRadius: 2), with: .color(color(isMain ? YapThemeColor(0xB3261E) : YapThemeColor(0x22252B))))
-                text(shown, at: center, font: .system(size: 12, weight: .bold, design: .monospaced), ink: .white, context: &context, fitting: tape.width - 6)
-            }
-        }
-    }
-
-    private func drawMic(at rect: CGRect, context: inout GraphicsContext, moment: YapStudioMoment) {
-        let phase: YapKeyboardVoicePhase = moment.isListening ? .listening(hold: false) : .ready
-        let level = Self.voiceLevel(at: moment.time)
-        let side = min(rect.width, rect.height, 34)
-        let disc = CGRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
-        let ink = color(variant.trayLabel(increaseContrast: false))
-        let material = craft.artisans.mic
-        if material != .none { drawArtisan(material, in: disc, radius: side / 2, context: &context) }
-        guard let personality = look.customization.fusion.micCap else {
-            let live = moment.isListening
-            if live { context.fill(Path(ellipseIn: disc), with: .color(color(YapThemeColor(0xFF6B2C)))) }
-            symbol("mic.fill", at: disc, size: 15, ink: live ? .white : ink, context: &context)
+        let start = drawBarStart(in: &context, frame: frame, isListening: moment.isListening)
+        let rest = CGRect(x: start, y: frame.minY, width: frame.maxX - start, height: frame.height)
+        var layout = look.customization.commandBar
+        guard layout.slots != YapCommandBarLayout.defaultSlots else {
+            let mic = CGRect(x: rest.maxX - Self.barMicWidth, y: rest.minY, width: Self.barMicWidth, height: rest.height)
+            let middle = CGRect(x: rest.minX, y: rest.minY, width: mic.minX - rest.minX, height: rest.height)
+            drawMiddle(in: middle, context: &context, moment: moment)
+            drawMic(in: mic, context: &context, moment: moment)
             return
         }
-        let lamp = personality.lamp(phase: phase, level: level)
-        switch personality {
-        case .recButton:
-            context.stroke(Path(ellipseIn: disc.insetBy(dx: 2, dy: 2)), with: .color(ink.opacity(0.35)), lineWidth: 1.5)
-            let red = YapThemeColor(0xE5342B).mixed(with: .black, 0.25 * (1 - lamp))
-            context.fill(Path(ellipseIn: disc.insetBy(dx: 7, dy: 7)), with: .color(color(red)))
-        case .shutterRelease:
-            context.fill(Path(ellipseIn: disc.insetBy(dx: 2, dy: 2)), with: .linearGradient(
-                Gradient(colors: [color(YapThemeColor(0xF0F1F3)), color(YapThemeColor(0x9A9DA3))]),
-                startPoint: CGPoint(x: disc.midX, y: disc.minY), endPoint: CGPoint(x: disc.midX, y: disc.maxY)
-            ))
-            context.stroke(
-                Path(ellipseIn: disc.insetBy(dx: 7, dy: 7)),
-                with: .color(lamp > 0 ? color(YapThemeColor(0xE5342B)).opacity(lamp + 0.3) : .black.opacity(0.25)), lineWidth: 1.5
-            )
-        case .warmthLampRing:
-            let warm = color(YapThemeColor(0xFFA24A))
-            context.stroke(Path(ellipseIn: disc.insetBy(dx: 2, dy: 2)), with: .color(warm.opacity(0.2 + 0.8 * lamp)), lineWidth: 3)
-            symbol("mic.fill", at: disc, size: 13, ink: ink, context: &context)
+        if moment.isListening {
+            // A dictation has all of the bar but the microphone's place.
+            for module in YapCommandBarModule.allCases where module != .mic {
+                layout.set(module, isOn: module == .suggestions)
+            }
+        }
+        // Every module with something to show, so it can be seen where it stands.
+        let everything = YapCommandBarLayout.Context(
+            showsExtras: look.showsExtras, canUndo: true, hasMathResult: true, hasClipboard: true
+        )
+        for place in layout.placements(in: everything, size: rest.size) {
+            let rect = place.frame.offsetBy(dx: rest.minX, dy: rest.minY)
+            switch place.module {
+            case .suggestions: drawMiddle(in: rect, context: &context, moment: moment)
+            case .mic: drawMic(in: rect, context: &context, moment: moment)
+            default: drawModule(place.module, in: rect, context: &context)
+            }
         }
     }
 
-    // MARK: Behind the keys
-
-    private func drawUnderglow(in context: inout GraphicsContext, moment: YapStudioMoment) {
-        guard moment.isListening, let glow = craft.underglow.glow(
-            phase: .listening(hold: false), isDark: variant.trayIsDark, time: moment.time,
-            level: Self.voiceLevel(at: moment.time), reducesMotion: moment.holdsStill
-        ) else { return }
-        let deck = snapshot.deckFrame
-        context.fill(Path(deck), with: .radialGradient(
-            Gradient(colors: [color(glow.color.opacity(glow.intensity * 0.9)), color(glow.color.opacity(0))]),
-            center: CGPoint(x: deck.midX, y: deck.maxY - 20), startRadius: 0, endRadius: deck.width * 0.62
-        ))
+    /// The smiling key and the learning indicator, which make way for a dictation. Returns where
+    /// the rest of the bar begins.
+    private func drawBarStart(in context: inout GraphicsContext, frame: CGRect, isListening: Bool) -> CGFloat {
+        guard !isListening else { return frame.minX }
+        let drawers = CGRect(x: frame.minX + 4, y: frame.minY, width: Self.drawerKeyWidth, height: frame.height)
+        symbol("face.smiling", at: drawers, size: 18, ink: bar.secondaryLabel, context: &context)
+        guard look.customization.fields.showsLearningLamp else { return drawers.maxX }
+        let lamp = CGRect(x: drawers.maxX + Self.lampWidth / 2 - 3.5, y: frame.midY - 3.5, width: 7, height: 7)
+        context.fill(Path(ellipseIn: lamp), with: .color(YapTheme.success))
+        return drawers.maxX + Self.lampWidth
     }
 
-    /// The letters' part of the deck: what a blank keyboard leaves open.
-    private var openSpace: CGRect {
-        snapshot.keys.filter(\.isLetter).reduce(CGRect.null) { $0.union($1.visualFrame) }
+    private func drawMiddle(in rect: CGRect, context: inout GraphicsContext, moment: YapStudioMoment) {
+        if moment.isListening {
+            drawRecordingStrip(in: rect, context: &context, time: moment.time)
+        } else if look.showsSuggestions {
+            drawSuggestions(in: rect, context: &context)
+        }
     }
 
-    private func drawCanvas(in context: inout GraphicsContext, moment: YapStudioMoment) {
-        guard variant.hidesLetterLegends, look.canvas != .clean else { return }
-        let frame = openSpace
-        guard !frame.isNull else { return }
-        drawCanvasMode(look.canvas, in: frame, context: &context, time: moment.time, isLive: moment.isListening)
+    private func drawModule(_ module: YapCommandBarModule, in rect: CGRect, context: inout GraphicsContext) {
+        switch module {
+        case .mic, .suggestions: break
+        case .tapeUndo: symbol("arrow.uturn.backward", at: rect, size: 16, ink: bar.label, context: &context)
+        case .snippets: symbol("text.badge.plus", at: rect, size: 16, ink: bar.label, context: &context)
+        case .catchUp: symbol("sparkles", at: rect, size: 16, ink: bar.label, context: &context)
+        case .cursorNudge:
+            let halves = rect.divided(atDistance: rect.width / 2, from: .minXEdge)
+            symbol("chevron.left", at: halves.slice, size: 16, ink: bar.label, context: &context)
+            symbol("chevron.right", at: halves.remainder, size: 16, ink: bar.label, context: &context)
+        case .toneDial: drawToneDial(in: rect, context: &context)
+        case .mathResult: drawChip("= 42", in: rect, context: &context)
+        case .clipboardPeek: drawChip("Copied", in: rect, context: &context)
+        }
     }
+
+    private func drawChip(_ string: String, in rect: CGRect, context: inout GraphicsContext) {
+        let height = capsuleHeight(barHeight: rect.height)
+        let chip = CGRect(x: rect.minX, y: rect.midY - height / 2, width: rect.width, height: height)
+        context.fill(Path(roundedRect: chip, cornerRadius: height / 2), with: .color(bar.activeCandidateFill))
+        text(
+            string, at: CGPoint(x: chip.midX, y: chip.midY), font: .system(size: 13, weight: .medium).monospacedDigit(),
+            ink: bar.activeCandidateLabel, context: &context, fitting: chip.width - 16
+        )
+    }
+
+    private func drawToneDial(in rect: CGRect, context: inout GraphicsContext) {
+        let tone = look.customization.fusion.tone ?? .clean
+        text(
+            tone.title, at: CGPoint(x: rect.midX, y: rect.midY - 6), font: .system(size: 11, weight: .semibold),
+            ink: bar.label, context: &context, fitting: rect.width
+        )
+        let wheel = CGRect(x: rect.minX, y: rect.midY + 3, width: rect.width, height: 9)
+        context.fill(Path(roundedRect: wheel, cornerRadius: 3), with: .color(bar.functionKey))
+        let count = 15
+        for index in 0..<count {
+            let turn: Double = Double(index) / Double(count) * Double.pi
+            let across: CGFloat = CGFloat(cos(turn)) * wheel.width / 2
+            let strength: Double = 0.15 + 0.45 * sin(turn)
+            let rib = CGRect(x: wheel.midX - across - 0.5, y: wheel.minY, width: 1, height: wheel.height)
+            context.fill(Path(rib), with: .color(bar.label.opacity(strength)))
+        }
+        let all = YapToneDialSetting.allCases
+        let place = CGFloat(all.firstIndex(of: tone) ?? 0) / CGFloat(max(all.count - 1, 1))
+        let marker = CGRect(x: wheel.minX + 3 + place * (wheel.width - 8), y: wheel.minY, width: 2, height: wheel.height)
+        context.fill(Path(marker), with: .color(YapTheme.accent))
+    }
+
+    /// 34 pt with 5 over it and under it, as the microphone beside it.
+    private func capsuleHeight(barHeight: CGFloat) -> CGFloat {
+        let height = min(34, max(barHeight - 10, 22))
+        guard let blend = look.customization.fusion.blend else { return height }
+        return height * CGFloat(YapVoiceKeyBlend.layout(blend).barProportion)
+    }
+
+    /// `YapKeyboardView.quickTypeBar` with one word that Space would put in. As there, a
+    /// hairline stands between two ordinary words and not beside the capsule.
+    private func drawSuggestions(in rect: CGRect, context: inout GraphicsContext) {
+        let words = ["this", "is", "great"]
+        let applied = 0
+        let inner = rect.insetBy(dx: 4, dy: 0)
+        let slot = (inner.width - 2) / 3
+        let height = capsuleHeight(barHeight: rect.height)
+        for (index, word) in words.enumerated() {
+            let left = inner.minX + CGFloat(index) * (slot + 1)
+            if index > 0, index != applied, index - 1 != applied {
+                let hairline = CGRect(x: left - 1, y: rect.midY - 10, width: 1, height: 20)
+                context.fill(Path(hairline), with: .color(bar.divider))
+            }
+            let area = CGRect(x: left + 3, y: rect.midY - height / 2, width: slot - 6, height: height)
+            drawSuggestion(word, isApplied: index == applied, in: area, context: &context)
+        }
+    }
+
+    private func drawSuggestion(_ word: String, isApplied: Bool, in area: CGRect, context: inout GraphicsContext) {
+        let dress = craft.suggestionDress
+        let center = CGPoint(x: area.midX, y: area.midY)
+        var font = Font.system(size: 16)
+        var ink = bar.candidateLabel
+        switch dress {
+        case .pills:
+            if isApplied {
+                context.fill(Path(roundedRect: area, cornerRadius: area.height / 2), with: .color(bar.activeCandidateFill))
+                ink = bar.activeCandidateLabel
+            }
+        case .underlines:
+            let weight: CGFloat = isApplied ? 2 : 1
+            let line = CGRect(x: area.midX - 18, y: area.maxY - 2 - weight, width: 36, height: weight)
+            context.fill(Path(line), with: .color(isApplied ? color(variant.accent) : bar.divider))
+        case .embossedLabelMaker:
+            let tape = area.insetBy(dx: 0, dy: 3)
+            let red = YapThemeColor(0xB3261E), black = YapThemeColor(0x22252B)
+            context.fill(Path(roundedRect: tape, cornerRadius: 2), with: .color(color(isApplied ? red : black)))
+            font = .system(size: 13, weight: .bold, design: .monospaced)
+            ink = .white
+        }
+        text(dress.display(word), at: center, font: font, ink: ink, context: &context, fitting: area.width - 16)
+    }
+
+    /// `YapKeyboardView.recordingStrip`, hands-free.
+    private func drawRecordingStrip(in rect: CGRect, context: inout GraphicsContext, time: TimeInterval) {
+        let dot = CGRect(x: rect.minX + 12, y: rect.midY - 4, width: 8, height: 8)
+        context.fill(Path(ellipseIn: dot), with: .color(YapTheme.accent))
+        let meterHeight = min(26, rect.height - 12)
+        let meter = CGRect(x: dot.maxX + 8, y: rect.midY - meterHeight / 2, width: 52, height: meterHeight)
+        drawInstrument(look.customization.commandBar.waveform, in: meter, context: &context, time: time)
+
+        let cancel = CGRect(x: rect.maxX - 40, y: rect.minY, width: 36, height: rect.height)
+        symbol("xmark.circle.fill", at: cancel, size: 20, ink: bar.secondaryLabel, context: &context)
+        let done = CGRect(x: cancel.minX - 8 - 58, y: rect.midY - 14, width: 58, height: 28)
+        context.fill(Path(roundedRect: done, cornerRadius: 14), with: .color(YapTheme.accent))
+        text("Done", at: CGPoint(x: done.midX, y: done.midY), font: .system(size: 14, weight: .semibold), ink: .white, context: &context)
+        let words = CGPoint(x: meter.maxX + 8, y: rect.midY)
+        text("Listening…", at: words, font: .system(size: 15), ink: bar.secondaryLabel, context: &context, anchor: .leading)
+    }
+
+    // MARK: The microphone
+
+    private static func micSize(barHeight: CGFloat) -> CGSize {
+        let height = min(34, max(barHeight - 10, 22))
+        return CGSize(width: height + 6, height: height)
+    }
+
+    /// `YapKeyboardView.barMicKey`: the glyph in its well, or the cap that was chosen for it.
+    private func drawMic(in rect: CGRect, context: inout GraphicsContext, moment: YapStudioMoment) {
+        let isLive = moment.isListening
+        let personality = look.customization.fusion.micCap
+        let base = Self.micSize(barHeight: rect.height)
+        let enlarged = look.customization.fusion.blend.map { min(CGFloat(YapVoiceKeyBlend.layout($0).micScale), 1.25) } ?? 1
+        let well = CGRect(
+            x: rect.midX - base.width * enlarged / 2, y: rect.midY - base.height * enlarged / 2,
+            width: base.width * enlarged, height: base.height * enlarged
+        )
+        let round = well.insetBy(dx: (well.width - well.height) / 2, dy: 0)
+        if let personality { drawMicCap(personality, in: round, context: &context, moment: moment) }
+        if let micArtisan, !isLive {
+            context.draw(Image(decorative: micArtisan.image, scale: 3), in: well)
+        } else if personality == nil || (isLive && personality == .warmthLampRing) {
+            let shape = Path(roundedRect: well, cornerRadius: well.height / 2)
+            context.fill(shape.offsetBy(dx: 0, dy: 1), with: .color(bar.keyShadow))
+            context.fill(shape, with: .color(isLive ? YapTheme.accent : bar.functionKey))
+        }
+        // A record button and a shutter release say what they do by themselves.
+        guard personality == nil || personality == .warmthLampRing else { return }
+        let ink = isLive ? Color.white : micArtisan?.ink ?? bar.functionKeyLabel
+        symbol("mic.fill", at: well, size: 16 * enlarged, weight: .medium, ink: ink, context: &context)
+    }
+
+    private func drawMicCap(
+        _ personality: YapMicCapPersonality, in disc: CGRect, context: inout GraphicsContext, moment: YapStudioMoment
+    ) {
+        let phase: YapKeyboardVoicePhase = moment.isListening ? .listening(hold: false) : .ready
+        let lamp = personality.lamp(phase: phase, level: Self.voiceLevel(at: moment.time))
+        switch personality {
+        case .recButton:
+            context.stroke(Path(ellipseIn: disc.insetBy(dx: 0.75, dy: 0.75)), with: .color(bar.label.opacity(0.35)), lineWidth: 1.5)
+            let inset: CGFloat = moment.isListening ? 9 : 5
+            let button = disc.insetBy(dx: inset, dy: inset)
+            let red = Color(red: 0.9, green: 0.2, blue: 0.17).opacity(0.7 + 0.3 * lamp)
+            context.fill(
+                Path(roundedRect: button, cornerRadius: moment.isListening ? 3 : button.height / 2, style: .continuous), with: .color(red)
+            )
+        case .shutterRelease:
+            context.fill(Path(ellipseIn: disc), with: .linearGradient(
+                Gradient(colors: [Color(white: 0.95), Color(white: 0.62)]),
+                startPoint: CGPoint(x: disc.midX, y: disc.minY), endPoint: CGPoint(x: disc.midX, y: disc.maxY)
+            ))
+            let ring = lamp > 0 ? Color.red.opacity(min(lamp + 0.3, 1)) : Color.black.opacity(0.25)
+            context.stroke(Path(ellipseIn: disc.insetBy(dx: 6.75, dy: 6.75)), with: .color(ring), lineWidth: 1.5)
+        case .warmthLampRing:
+            let warm = Color(red: 1, green: 0.64, blue: 0.29).opacity(0.2 + 0.8 * lamp)
+            context.stroke(Path(ellipseIn: disc.insetBy(dx: 1.5, dy: 1.5)), with: .color(warm), lineWidth: 3)
+        }
+    }
+
+    /// The slider on the bar's top edge, for someone who has set the blend.
+    private func drawBlendSlider(in context: inout GraphicsContext) {
+        guard let blend = look.customization.fusion.blend else { return }
+        let track = CGRect(x: size.width / 2 - 66, y: 4.5, width: 132, height: 2)
+        context.fill(Path(roundedRect: track, cornerRadius: 1), with: .color(bar.label.opacity(0.14)))
+        let thumb = CGRect(x: track.minX + CGFloat(blend) * (track.width - 26), y: 3.5, width: 26, height: 4)
+        context.fill(Path(roundedRect: thumb, cornerRadius: 2), with: .color(bar.label.opacity(0.5)))
+    }
+
+    // MARK: The open space, on a card
 
     /// One of the canvas modes, also for the cards it is chosen from. `emphasis` makes what is
     /// meant to be hardly there visible at the size of a card.
@@ -265,7 +728,7 @@ struct YapStudioPainter {
         _ mode: YapBlankCanvasMode, in frame: CGRect, context: inout GraphicsContext, time: TimeInterval,
         isLive: Bool, emphasis: Double = 1
     ) {
-        let ink = color(variant.alpha.legend.opacity(1))
+        let ink = Color(uiColor: palette.label)
         let strength = min((isLive ? mode.liveOpacity : mode.restOpacity) * emphasis, 1)
         func path(_ points: [CGPoint], closed: Bool = false) -> Path {
             var path = Path()
@@ -280,7 +743,7 @@ struct YapStudioPainter {
             let points = YapBlankCanvasGeometry.wave(
                 in: frame.size, level: isLive ? Self.voiceLevel(at: time) : (emphasis > 1 ? 0.35 : 0), phase: isLive ? time * 7 : 1
             )
-            context.stroke(path(points), with: .color((isLive ? color(YapThemeColor(0xFF6B2C)) : ink).opacity(strength)), lineWidth: 1)
+            context.stroke(path(points), with: .color((isLive ? YapTheme.accent : ink).opacity(strength)), lineWidth: 1)
         case .topographic:
             context.drawLayer { layer in
                 layer.clip(to: Path(frame))
@@ -327,218 +790,6 @@ struct YapStudioPainter {
         }
     }
 
-    // MARK: Keys
-
-    private func role(of key: YapKeySpec) -> YapKeycapRoleStyle {
-        switch key.role {
-        case .character: return .alpha
-        case .space: return .space
-        case .delete: return .delete
-        case .return: return variant.accentsPlainReturn ? .action : .modifier
-        case .shift, .layerToggle, .globe, .mic, .blank: return .modifier
-        }
-    }
-
-    /// Counted from the first row of letters: the rows over them are less than 0.
-    private func letterRow(of key: YapKeySpec) -> Int { key.row - (snapshot.rows.count - 4) }
-
-    func drawKey(_ key: YapKeySpec, in context: inout GraphicsContext, moment: YapStudioMoment) {
-        guard key.role != .blank || key.action != nil else { return }
-        let isPressed = moment.pressed == key.id
-        let role = role(of: key)
-        var frame = key.visualFrame
-        if isPressed { frame.origin.y += craft.callout.keyTravel }
-        let finish = variant.finish(role)
-        let material = craft.artisans.material(for: key.role)
-
-        if key.role == .mic {
-            drawCap(in: frame, finish: finish, isPressed: isPressed, letterRow: 1, context: &context)
-            let mic = CGRect(x: frame.midX - 22, y: frame.midY - 22, width: 44, height: 44)
-            drawMic(at: mic, context: &context, moment: moment)
-            return
-        }
-        if !(variant.hidesKeycaps && role == .alpha && !isPressed) {
-            drawCap(in: frame, finish: finish, isPressed: isPressed, letterRow: letterRow(of: key), context: &context)
-        }
-        if material != .none {
-            drawArtisan(material, in: frame, radius: min(CGFloat(variant.cornerRadius), frame.height / 2), context: &context)
-        }
-        if craft.patinaEnabled, key.role == .character || key.role == .space {
-            drawShine(shine(of: key), in: frame, context: &context)
-        }
-        let legend = material == .none ? finish.legend : Self.legend(on: material)
-        if key.isLetter {
-            drawLetter(key, in: frame, ink: legend, isPressed: isPressed, context: &context, moment: moment)
-        } else {
-            drawFunction(key, in: frame, ink: material == .none ? variant.functionLegend(role, increaseContrast: false) : legend, context: &context, moment: moment)
-        }
-    }
-
-    /// A keycap by itself, also for the tiles the shapes are chosen from.
-    func drawCap(in frame: CGRect, finish: YapKeycapFinish, isPressed: Bool, letterRow: Int, context: inout GraphicsContext) {
-        let fill = isPressed ? finish.pressedFill : finish.fill
-        let radius = min(CGFloat(variant.cornerRadius), min(frame.width, frame.height) / 2)
-        let cap = Path(roundedRect: frame, cornerRadius: radius, style: .continuous)
-        func vertical(_ colors: [YapThemeColor], in rect: CGRect) -> GraphicsContext.Shading {
-            .linearGradient(
-                Gradient(colors: colors.map(color)), startPoint: CGPoint(x: rect.midX, y: rect.minY),
-                endPoint: CGPoint(x: rect.midX, y: rect.maxY)
-            )
-        }
-        let isPale = YapKeycapDishTop.isPale(fill)
-        switch variant.surface {
-        case .flatGlass:
-            if fill.alpha > 0.9 {
-                context.fill(cap.offsetBy(dx: 0, dy: 1), with: .color(.black.opacity(0.22)))
-            }
-            context.fill(cap, with: .color(color(fill)))
-        case .sculptedBevel:
-            context.fill(cap.offsetBy(dx: 0, dy: isPressed ? 0.5 : 2), with: .color(color(fill.darkened(isPale ? 0.28 : 0.5).opacity(1))))
-            context.fill(cap, with: vertical([fill.lightened(isPale ? 0.5 : 0.16), fill.darkened(0.1)], in: frame))
-            let dish = frame.insetBy(dx: 2, dy: 2)
-            context.fill(
-                Path(roundedRect: dish, cornerRadius: max(radius - 2, 0), style: .continuous),
-                with: vertical([fill.darkened(0.03), fill.lightened(isPale ? 0.35 : 0.06)], in: dish)
-            )
-        case .pbtDish:
-            context.fill(cap.offsetBy(dx: 0, dy: isPressed ? 0 : 1), with: .color(.black.opacity(0.35)))
-            context.fill(cap, with: vertical([fill.darkened(isPale ? 0.08 : 0.12), fill.darkened(isPale ? 0.2 : 0.4)], in: frame))
-            let top = CGRect(x: frame.minX + 3, y: frame.minY + 1.5, width: max(frame.width - 6, 1), height: max(frame.height - 9, 1))
-            let dish = YapKeycapDishTop(fill: fill)
-            context.fill(
-                Path(roundedRect: top, cornerRadius: max(radius - 1.5, 0), style: .continuous),
-                with: vertical([dish.upper, dish.lower], in: top)
-            )
-        case .hairline:
-            context.fill(cap, with: .color(color(fill)))
-            let stroke = variant.stroke ?? finish.legend.opacity(0.28)
-            context.stroke(
-                Path(roundedRect: frame.insetBy(dx: 0.375, dy: 0.375), cornerRadius: radius, style: .continuous),
-                with: .color(color(stroke)), lineWidth: 0.75
-            )
-        }
-        // A cap that leans takes the light on one edge and loses it on the other.
-        let lean = craft.rowSculpt.shading(letterRow: letterRow)
-        guard abs(lean) > 0.01, !(variant.hidesKeycaps && fill.alpha == 0) else { return }
-        let light = Color.white.opacity(0.34 * abs(lean)), shade = Color.black.opacity(0.26 * abs(lean))
-        context.fill(cap, with: .linearGradient(
-            Gradient(colors: lean > 0 ? [light, .clear, shade] : [shade, .clear, light]),
-            startPoint: CGPoint(x: frame.midX, y: frame.minY), endPoint: CGPoint(x: frame.midX, y: frame.maxY)
-        ))
-    }
-
-    // MARK: Legends
-
-    private func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        guard let pack = craft.legendFont else {
-            return .system(size: size, weight: weight, design: variant.legendDesign == .monospaced ? .monospaced : .default)
-        }
-        if let name = pack.fontName { return .custom(name, fixedSize: size * pack.sizeFactor) }
-        let design: Font.Design
-        switch pack {
-        case .system, .condensedDIN: design = .default
-        case .monospaced: design = .monospaced
-        case .rounded: design = .rounded
-        case .serif: design = .serif
-        }
-        return .system(size: size, weight: weight, design: design)
-    }
-
-    private var shape: YapKeycapProfile {
-        craft.profile ?? YapKeycapProfile.allCases.first { $0.surface == variant.surface } ?? .flatGlass
-    }
-
-    private func drawLetter(
-        _ key: YapKeySpec, in frame: CGRect, ink: YapThemeColor, isPressed: Bool,
-        context: inout GraphicsContext, moment: YapStudioMoment
-    ) {
-        guard let letter = key.output else { return }
-        guard variant.showsLegend(forCharacterLabel: letter) else {
-            // The marks go under the index fingers, whichever letters are there.
-            guard look.customization.layout.alphaLayout.homingKeys.contains(letter) else { return }
-            let mark = color(variant.homingMark(increaseContrast: false))
-            switch variant.homingMarkShape {
-            case .dot:
-                context.fill(Path(ellipseIn: CGRect(x: frame.midX - 2, y: frame.midY - 2, width: 4, height: 4)), with: .color(mark))
-            case .dash, .hairline:
-                let height: CGFloat = variant.homingMarkShape == .dash ? 2 : 1
-                context.fill(Path(CGRect(x: frame.midX - 6, y: frame.maxY - 9, width: 12, height: height)), with: .color(mark))
-            }
-            return
-        }
-        let style = (craft.legendStyle ?? .centered).resolved(for: shape)
-        let printed: (text: String, scale: Double) = craft.caseBehavior?.legend(for: letter, isShifted: false)
-            ?? (variant.printedLegend(for: letter), 1)
-        let opacity = style == .graduatedBlank ? fade(of: letter) : 1
-        let point = CGPoint(x: frame.minX + frame.width * style.anchor.x, y: frame.minY + frame.height * style.anchor.y)
-        // The front wall is in the shade: what is printed there is a step lighter or darker.
-        let size = 22.5 * style.scale * printed.scale
-        let legend = Font.Weight.regular
-        text(printed.text, at: point, font: font(size, weight: variant.usesMediumLegends ? .medium : legend),
-             ink: color(ink).opacity(opacity), context: &context)
-
-        if let inked = moment.inked, inked.key == key.id {
-            let strength = craft.reactiveInk.intensity(at: inked.age)
-            if strength > 0 {
-                context.drawLayer { layer in
-                    layer.addFilter(.blur(radius: craft.reactiveInk == .inkBleed ? 1 + 3 * strength : 4))
-                    layer.opacity = strength
-                    var glow = layer
-                    text(printed.text, at: point, font: font(size, weight: .semibold),
-                         ink: craft.reactiveInk == .inkBleed ? color(ink) : color(variant.accent), context: &glow)
-                }
-            }
-        }
-        drawSubLegend(for: letter, in: frame, ink: ink, isPressed: isPressed, context: &context)
-    }
-
-    private func drawSubLegend(for letter: String, in frame: CGRect, ink: YapThemeColor, isPressed: Bool, context: inout GraphicsContext) {
-        let alpha = look.customization.layout.alphaLayout
-        let mark: String?
-        if let density = craft.subLegends {
-            mark = density.isShown(isHeld: isPressed) ? alpha.flickSymbol(for: letter) : nil
-        } else {
-            mark = variant.showsTopRowNumerals ? alpha.topRowNumeral(for: letter) : nil
-        }
-        guard let mark else { return }
-        text(mark, at: CGPoint(x: frame.maxX - 7.5, y: frame.minY + 8.5), font: font(9, weight: .medium),
-             ink: color(ink).opacity(0.6), context: &context)
-    }
-
-    private func drawFunction(
-        _ key: YapKeySpec, in frame: CGRect, ink: YapThemeColor, context: inout GraphicsContext, moment: YapStudioMoment
-    ) {
-        let center = CGPoint(x: frame.midX, y: frame.midY)
-        switch key.role {
-        case .shift: symbol("shift", at: frame, size: 17, ink: color(ink), context: &context)
-        case .delete: symbol("delete.left", at: frame, size: 17, ink: color(ink), context: &context)
-        case .globe: symbol("globe", at: frame, size: 17, ink: color(ink), context: &context)
-        case .return: symbol("return", at: frame, size: 16, ink: color(ink), context: &context)
-        case .layerToggle: text(key.label, at: center, font: font(16), ink: color(ink), context: &context)
-        case .space:
-            let engraved = craft.spacebar
-            if let legend = engraved.legend(language: Locale.current.identifier) {
-                text(legend, at: center, font: font(13), ink: color(ink).opacity(0.7), context: &context, fitting: frame.width - 12)
-            }
-            let phase: YapKeyboardVoicePhase = moment.isListening ? .listening(hold: false) : .ready
-            if let share = engraved.hairline(level: Self.voiceLevel(at: moment.time), phase: phase) {
-                let line = CGRect(x: frame.midX - frame.width * share / 2, y: frame.midY - 0.75, width: frame.width * share, height: 1.5)
-                context.fill(Path(roundedRect: line, cornerRadius: 0.75), with: .color(moment.isListening ? color(YapThemeColor(0xFF6B2C)) : color(ink).opacity(0.5)))
-            }
-        case .character:
-            let label = key.output ?? key.label
-            text(label, at: center, font: font(label.count > 1 ? 13 : 20), ink: color(ink), context: &context, fitting: frame.width - 4)
-        case .blank:
-            guard let action = key.action else { return }
-            if let name = action.studioSymbol {
-                symbol(name, at: frame, size: 15, ink: color(ink), context: &context)
-            } else {
-                text(action.label, at: center, font: font(13), ink: color(ink), context: &context, fitting: frame.width - 4)
-            }
-        case .mic: break
-        }
-    }
-
     // MARK: Wear
 
     /// How often each letter is typed in English, against the most common. What the keys are
@@ -549,123 +800,31 @@ struct YapStudioPainter {
         "v": 0.08, "k": 0.06, "j": 0.01, "x": 0.01, "q": 0.01, "z": 0.01
     ]
 
-    private func shine(of key: YapKeySpec) -> Double {
+    @MainActor
+    private static func shine(_ look: YapStudioLook, keys: [YapKeySpec]) -> [String: Double] {
+        var shine: [String: Double] = [:]
         if look.wear.patina.counts.isEmpty {
-            return key.role == .space ? 0.9 : Self.usage[key.output ?? ""] ?? 0
+            guard look.imaginesWear else { return [:] }
+            shine = usage
+            shine["space"] = 0.9
+            return shine
         }
         var patina = look.wear.patina
         patina.isEnabled = true
-        return patina.shine(for: key.role == .space ? "space" : key.output ?? "")
-    }
-
-    private func fade(of letter: String) -> Double {
-        guard look.wear.accuracy.records.isEmpty else {
-            return YapGraduatedBlankCalculator.opacity(for: look.wear.accuracy.record(for: letter))
+        for key in keys {
+            let name = YapKeycapCraftLayers.wearName(of: key)
+            shine[name] = patina.shine(for: name)
         }
-        return 1 - min((Self.usage[letter] ?? 0) * 1.5, 0.94)
+        return shine
     }
 
-    private func drawShine(_ shine: Double, in frame: CGRect, context: inout GraphicsContext) {
-        guard shine > 0.02 else { return }
-        let spot = CGRect(
-            x: frame.midX - min(frame.width * 0.42, 60), y: frame.minY + frame.height * 0.1,
-            width: min(frame.width * 0.84, 120), height: frame.height * 0.62
-        )
-        context.drawLayer { layer in
-            layer.clip(to: Path(roundedRect: frame, cornerRadius: CGFloat(variant.cornerRadius), style: .continuous))
-            layer.fill(Path(ellipseIn: spot), with: .radialGradient(
-                Gradient(colors: [
-                    Color.white.opacity((YapKeycapDishTop.isPale(variant.alpha.fill) ? 0.85 : 0.3) * shine), .white.opacity(0)
-                ]),
-                center: CGPoint(x: spot.midX, y: spot.midY), startRadius: 0, endRadius: spot.width / 2
-            ))
-        }
-    }
-
-    // MARK: Artisans
-
-    private static func legend(on material: YapArtisanMaterial) -> YapThemeColor {
-        switch material {
-        case .none, .shutterButton: return YapThemeColor(0x33363B)
-        case .knurledBrass: return YapThemeColor(0x3A2A08)
-        case .resin: return .white
-        }
-    }
-
-    func drawArtisan(_ material: YapArtisanMaterial, in frame: CGRect, radius: CGFloat, context: inout GraphicsContext) {
-        let cap = Path(roundedRect: frame, cornerRadius: radius, style: .continuous)
-        func across(_ colors: [UInt32]) -> GraphicsContext.Shading {
-            .linearGradient(
-                Gradient(colors: colors.map { color(YapThemeColor($0)) }),
-                startPoint: CGPoint(x: frame.minX, y: frame.minY), endPoint: CGPoint(x: frame.maxX, y: frame.maxY)
+    private static func legendOpacities(_ look: YapStudioLook) -> [String: Double] {
+        guard look.wear.accuracy.records.isEmpty, look.imaginesWear else {
+            return YapGraduatedBlankCalculator.opacities(
+                history: look.wear.accuracy, layout: look.customization.layout.alphaLayout
             )
         }
-        switch material {
-        case .none: break
-        case .knurledBrass:
-            context.fill(cap, with: across([0xF3D98B, 0xC79A3B, 0xE9C76E, 0xA87A24]))
-            context.drawLayer { layer in
-                layer.clip(to: cap)
-                var knurl = Path()
-                for x in stride(from: frame.minX - frame.height, to: frame.maxX, by: 4) {
-                    knurl.move(to: CGPoint(x: x, y: frame.maxY))
-                    knurl.addLine(to: CGPoint(x: x + frame.height, y: frame.minY))
-                    knurl.move(to: CGPoint(x: x, y: frame.minY))
-                    knurl.addLine(to: CGPoint(x: x + frame.height, y: frame.maxY))
-                }
-                layer.stroke(knurl, with: .color(.black.opacity(0.14)), lineWidth: 0.6)
-            }
-        case .resin:
-            context.fill(cap, with: across([0x1B5F6B, 0x3FA7A0, 0x7C5BB0, 0x2B3F7A]))
-            context.fill(
-                Path(roundedRect: CGRect(x: frame.minX + 2, y: frame.minY + 2, width: frame.width - 4, height: frame.height * 0.36), cornerRadius: max(radius - 2, 0)),
-                with: .color(.white.opacity(0.22))
-            )
-        case .shutterButton:
-            context.fill(cap, with: across([0xF4F5F6, 0xB9BCC1, 0xE3E5E8, 0x8F9298]))
-            let ring = CGRect(x: frame.midX - 13, y: frame.midY - 13, width: 26, height: 26)
-            context.stroke(Path(ellipseIn: ring), with: .color(.black.opacity(0.22)), lineWidth: 1)
-        }
-        context.stroke(cap, with: .color(.white.opacity(0.35)), lineWidth: 0.5)
-    }
-
-    // MARK: Callout
-
-    func drawCallout(in context: inout GraphicsContext, moment: YapStudioMoment) {
-        guard let id = moment.pressed, let key = snapshot.key(id), key.isLetter, craft.callout.showsCallout,
-              variant.showsCallout(forLabel: key.label), let letter = key.output else { return }
-        let cap = key.visualFrame
-        let shown = craft.caseBehavior?.legend(for: letter, isShifted: false).text ?? variant.printedLegend(for: letter)
-        let side: CGFloat = 46
-        let x = min(max(cap.midX, side / 2 + 4), snapshot.size.width - side / 2 - 4)
-        let bubble = CGRect(x: x - side / 2, y: max(cap.minY - side - 4, 2), width: side, height: side)
-        let center = CGPoint(x: bubble.midX, y: bubble.midY)
-        var shadowed = context
-        shadowed.addFilter(.shadow(color: .black.opacity(0.28), radius: 5, y: 2))
-        let fill = color(variant.alpha.fill.composited(over: variant.trayBackdrop))
-        switch craft.callout {
-        case .noneDeepTravel: break
-        case .balloon:
-            shadowed.fill(Path(roundedRect: bubble, cornerRadius: 12, style: .continuous), with: .color(fill))
-            text(shown, at: center, font: font(30), ink: color(variant.alpha.legend), context: &context)
-        case .roundLoupe:
-            shadowed.fill(Path(ellipseIn: bubble), with: .color(fill))
-            context.stroke(Path(ellipseIn: bubble.insetBy(dx: 1, dy: 1)), with: .color(color(variant.alpha.legend).opacity(0.3)), lineWidth: 2)
-            text(shown, at: center, font: font(28), ink: color(variant.alpha.legend), context: &context)
-        case .splitFlap:
-            shadowed.fill(Path(roundedRect: bubble, cornerRadius: 5), with: .color(color(YapThemeColor(0x1C1D20))))
-            text(shown.uppercased(), at: center, font: .system(size: 30, weight: .semibold), ink: color(YapThemeColor(0xF4EFE3)), context: &context)
-            context.fill(Path(CGRect(x: bubble.minX, y: bubble.midY - 0.75, width: bubble.width, height: 1.5)), with: .color(.black))
-        case .nixie:
-            shadowed.fill(Path(roundedRect: bubble, cornerRadius: 16, style: .continuous), with: .color(color(YapThemeColor(0x1A100B))))
-            let glow = color(YapThemeColor(0xFF7A2E))
-            context.drawLayer { layer in
-                layer.addFilter(.blur(radius: 5))
-                var soft = layer
-                text(shown, at: center, font: .system(size: 30, weight: .light), ink: glow, context: &soft)
-            }
-            text(shown, at: center, font: .system(size: 30, weight: .thin), ink: color(YapThemeColor(0xFFC58F)), context: &context)
-        }
+        return usage.mapValues { 1 - min($0 * 1.5, 0.94) }
     }
 
     // MARK: The trail
@@ -690,7 +849,7 @@ struct YapStudioPainter {
         return CGPoint(x: curve(p0.x, p1.x, p2.x, p3.x), y: curve(p0.y, p1.y, p2.y, p3.y))
     }
 
-    private func drawTrail(in context: inout GraphicsContext, moment: YapStudioMoment, geometry: YapGlideTrailGeometry) {
+    func drawTrail(in context: inout GraphicsContext, moment: YapStudioMoment, geometry: YapGlideTrailGeometry) {
         geometry.reset()
         geometry.lifetime = look.trail.lifetime
         geometry.reducesMotion = moment.holdsStill
@@ -748,6 +907,8 @@ struct YapStudioPainter {
         }
         context.drawLayer { layer in
             layer.opacity = style.renderedOpacity
+            // On open glass there are no keys for it to stand out from.
+            if self.palette.glideTrailGlows { layer.addFilter(.shadow(color: Color(uiColor: self.palette.glideTrailFill), radius: 6)) }
             if style.shape.edgeSoftness > 0 { layer.addFilter(.blur(radius: style.shape.edgeSoftness)) }
             if style.shape.isContinuous {
                 let isLaser = style.shape == .laser
@@ -780,51 +941,199 @@ struct YapStudioPainter {
         }
     }
 
-    // MARK: Reed and Voice-Only
+    // MARK: Reed
 
-    /// Reed: the letters stay over one another where the thumb knows them, in one row's height.
-    private func drawReed(in context: inout GraphicsContext) {
-        let strip = CGRect(x: 6, y: 46, width: size.width - 12, height: 60)
-        drawCap(in: strip, finish: variant.alpha.fill.alpha == 0 ? variant.modifier : variant.alpha, isPressed: false, letterRow: 1, context: &context)
-        let ink = color(variant.alpha.legend)
-        for tier in 1...2 {
-            let y = strip.minY + CGFloat(tier) * 20
-            context.fill(Path(CGRect(x: strip.minX + 10, y: y - 0.25, width: strip.width - 20, height: 0.5)), with: .color(ink.opacity(0.1)))
+    /// `YapReedStripView`: a bar with three words in it over one strip with all 26 letters.
+    private func drawReed(in context: inout GraphicsContext, moment: YapStudioMoment) {
+        guard let reed else { return }
+        let style = YapReedVisualStyle(theme: variant.themeID)
+        let label = Color(uiColor: palette.label)
+        let barLabel = style.isGlass ? label : bar.label
+        drawReedBar(reed, ink: barLabel, in: &context, moment: moment)
+
+        let plate = reed.stripFrame.insetBy(dx: 3, dy: 0)
+        let shape = Path(roundedRect: plate, cornerRadius: palette.cornerRadius, style: .continuous)
+        if style != .phantom {
+            if !style.isGlass {
+                context.fill(shape.offsetBy(dx: 0, dy: 1), with: .color(.black.opacity(palette.isDark ? 0.5 : 0.2)))
+            }
+            context.fill(shape, with: .color(Color(uiColor: palette.keyFill)))
         }
-        for key in snapshot.keys where key.isLetter {
-            guard let letter = key.output, variant.showsLegend(forCharacterLabel: letter) else { continue }
-            let shown = craft.caseBehavior?.legend(for: letter, isShifted: false).text ?? variant.printedLegend(for: letter)
-            text(shown, at: CGPoint(x: key.visualFrame.midX, y: strip.minY + 10 + CGFloat(letterRow(of: key)) * 20),
-                 font: font(13, weight: .medium), ink: ink, context: &context)
+        if let stroke = palette.keyStroke {
+            context.stroke(shape, with: .color(Color(uiColor: stroke)), lineWidth: palette.keyStrokeWidth)
+        }
+        if style.showsTierLines {
+            for tier in reed.tierFrames.dropFirst() {
+                let line = CGRect(x: plate.minX + 7, y: tier.minY, width: plate.width - 14, height: 0.5)
+                context.fill(Path(line), with: .color(label.opacity(0.14)))
+            }
+        }
+        guard style.showsLetters else { return }
+        for (index, frame) in reed.letterFrames.enumerated() {
+            let letter = String(UnicodeScalar(UInt8(97 + index)))
+            let pointSize = min(15, max(10, frame.height * 0.7))
+            text(
+                variant.printsCapitals ? letter.uppercased() : letter, at: CGPoint(x: frame.midX, y: frame.midY),
+                font: Font(palette.legendFont(ofSize: pointSize) as CTFont), ink: label, context: &context
+            )
         }
     }
 
-    private func drawVoicePad(in context: inout GraphicsContext, moment: YapStudioMoment) {
-        let pad = CGRect(x: 10, y: 10, width: size.width - 20, height: 142)
-        let ink = color(variant.trayLabel(increaseContrast: false))
-        context.fill(Path(roundedRect: pad, cornerRadius: 22, style: .continuous), with: .color(ink.opacity(0.06)))
-        drawInstrument(
-            look.customization.commandBar.waveform, in: CGRect(x: pad.midX - 80, y: pad.maxY - 48, width: 160, height: 30),
-            context: &context, time: moment.time, isListening: moment.isListening
-        )
-        drawMic(at: CGRect(x: pad.midX - 24, y: pad.minY + 26, width: 48, height: 48), context: &context, moment: moment)
-        var x: CGFloat = 6
-        for (label, share, role) in [
-            (",", 0.11, YapKeycapRoleStyle.alpha), ("?", 0.11, .alpha), ("space", 0.44, .space), ("return", 0.17, .action), ("delete", 0.17, .delete)
-        ] {
-            let width = (size.width - 12 - 4 * 6) * share
-            let frame = CGRect(x: x, y: 162, width: width, height: 43)
-            let role = role == .action && !variant.accentsPlainReturn ? .modifier : role
-            let finish = variant.finish(role)
-            drawCap(in: frame, finish: finish, isPressed: false, letterRow: 3, context: &context)
-            switch label {
-            case "return": symbol("return", at: frame, size: 16, ink: color(finish.legend), context: &context)
-            case "delete": symbol("delete.left", at: frame, size: 17, ink: color(finish.legend), context: &context)
-            case "space": break
-            default: text(label, at: CGPoint(x: frame.midX, y: frame.midY), font: font(20), ink: color(finish.legend), context: &context)
-            }
-            x += width + 6
+    private func drawReedBar(_ reed: YapReedLayout, ink: Color, in context: inout GraphicsContext, moment: YapStudioMoment) {
+        let grip = CGRect(x: reed.barFrame.midX - 18, y: 3, width: 36, height: 3)
+        context.fill(Path(roundedRect: grip, cornerRadius: 1.5), with: .color(ink.opacity(0.28)))
+        // The microphone stands beside Delete, and the words share what is left.
+        let mic = CGRect(x: reed.deleteFrame.minX - 44, y: reed.barFrame.minY, width: 44, height: reed.barFrame.height)
+        drawMic(in: mic, context: &context, moment: moment)
+        guard !moment.isListening else {
+            let strip = CGRect(x: 0, y: 0, width: mic.minX, height: reed.barFrame.height)
+            drawRecordingStrip(in: strip, context: &context, time: moment.time)
+            return
         }
+        symbol("delete.left", at: reed.deleteFrame, size: 18, ink: ink, context: &context)
+        let lamp = CGRect(x: reed.lampFrame.midX - 3.5, y: reed.lampFrame.midY - 3.5, width: 7, height: 7)
+        context.stroke(Path(ellipseIn: lamp), with: .color(ink.opacity(0.35)), lineWidth: 1)
+        let slot = (mic.minX - reed.lampFrame.maxX) / 3
+        for (index, word) in ["this", "is", "great"].enumerated() {
+            let place = CGRect(
+                x: reed.lampFrame.maxX + CGFloat(index) * slot, y: reed.barFrame.minY, width: slot, height: reed.barFrame.height
+            )
+            let isChosen = index == 0
+            if isChosen {
+                let capsule = place.insetBy(dx: 3, dy: 5)
+                context.fill(Path(roundedRect: capsule, cornerRadius: capsule.height / 2), with: .color(Color(uiColor: palette.functionFill)))
+            }
+            text(
+                word, at: CGPoint(x: place.midX, y: place.midY),
+                font: Font(palette.legendFont(ofSize: 16, weight: isChosen ? .medium : .regular) as CTFont),
+                ink: isChosen ? Color(uiColor: palette.functionLabel) : ink, context: &context, fitting: place.width - 12
+            )
+        }
+    }
+
+    // MARK: Voice-Only
+
+    /// `YapKeyboardView.voiceDeck`: the status pill, the dictation pad and one row of keys.
+    private func drawVoiceOnly(in context: inout GraphicsContext, moment: YapStudioMoment) {
+        let whole = CGRect(x: 0, y: 0, width: size.width, height: YapKeyboardMetrics.voiceDeckHeight)
+        let frame = CGRect(x: 0, y: 0, width: whole.width, height: YapKeyboardMetrics.barHeight)
+        drawVoiceBar(in: &context, frame: frame, isListening: moment.isListening)
+        let row = CGRect(
+            x: 0, y: whole.maxY - YapKeyboardMetrics.keyHeight, width: whole.width, height: YapKeyboardMetrics.keyHeight
+        )
+        let top = frame.maxY + YapKeyboardMetrics.topInset
+        let pad = CGRect(
+            x: YapKeyboardMetrics.keyGap / 2, y: top, width: whole.width - YapKeyboardMetrics.keyGap,
+            height: row.minY - YapKeyboardMetrics.rowGap - top
+        )
+        drawPad(in: pad, context: &context, moment: moment)
+        drawUtilityStrip(in: row, context: &context)
+    }
+
+    private func drawVoiceBar(in context: inout GraphicsContext, frame: CGRect, isListening: Bool) {
+        let start = drawBarStart(in: &context, frame: frame, isListening: isListening)
+        let phase: YapKeyboardVoicePhase = isListening ? .listening(hold: false) : .ready
+        let title = Text(verbatim: phase.statusTitle).font(.system(size: 13, weight: .semibold)).foregroundColor(bar.keyLabel)
+        let resolved = context.resolve(title)
+        let measured = resolved.measure(in: CGSize(width: 300, height: 40))
+        let pill = CGRect(x: start + 10, y: frame.midY - 14, width: measured.width + 38, height: 28)
+        let shape = Path(roundedRect: pill, cornerRadius: 14)
+        context.fill(shape, with: .color(bar.key))
+        context.stroke(shape, with: .color(isListening ? YapTheme.accent.opacity(0.6) : bar.divider), lineWidth: isListening ? 1 : 0.5)
+        let dot = CGRect(x: pill.minX + 11, y: pill.midY - 4, width: 8, height: 8)
+        context.fill(Path(ellipseIn: dot), with: .color(isListening ? YapTheme.accent : YapTheme.success))
+        context.draw(resolved, at: CGPoint(x: pill.minX + 27, y: pill.midY), anchor: .leading)
+
+        if isListening {
+            let cancel = CGRect(x: frame.maxX - 42, y: frame.minY, width: 36, height: frame.height)
+            symbol("xmark.circle.fill", at: cancel, size: 20, ink: bar.secondaryLabel, context: &context)
+        } else if look.showsExtras {
+            let right = CGPoint(x: frame.maxX - 14, y: frame.midY)
+            text("Snippets", at: right, font: .system(size: 15), ink: bar.secondaryLabel, context: &context, anchor: .trailing)
+            let divider = CGRect(x: frame.maxX - 84, y: frame.midY - 10, width: 1, height: 20)
+            context.fill(Path(divider), with: .color(bar.divider))
+            let left = CGPoint(x: divider.minX - 8, y: frame.midY)
+            text("Catch-Up", at: left, font: .system(size: 15), ink: bar.secondaryLabel, context: &context, anchor: .trailing)
+        }
+    }
+
+    private func drawPad(in pad: CGRect, context: inout GraphicsContext, moment: YapStudioMoment) {
+        let isLive = moment.isListening
+        let shape = Path(roundedRect: pad, cornerRadius: 22, style: .continuous)
+        context.fill(shape.offsetBy(dx: 0, dy: 1), with: .color(.black.opacity(barIsDark ? 0.35 : 0.12)))
+        context.fill(shape, with: .color(bar.key))
+        // Lit from above, as a raised key is.
+        context.fill(shape, with: .linearGradient(
+            Gradient(colors: [Color.white.opacity(barIsDark ? 0.07 : 0.6), Color.white.opacity(0)]),
+            startPoint: CGPoint(x: pad.midX, y: pad.minY), endPoint: CGPoint(x: pad.midX, y: pad.midY)
+        ))
+        context.stroke(shape, with: .color(isLive ? YapTheme.accent.opacity(0.85) : bar.divider), lineWidth: isLive ? 1.5 : 0.5)
+        let caption = CGPoint(x: pad.midX, y: pad.midY + 35)
+        guard !isLive else {
+            let meter = CGRect(x: pad.midX - 88, y: pad.midY - 44, width: 176, height: 40)
+            drawInstrument(look.customization.commandBar.waveform, in: meter, context: &context, time: moment.time)
+            let words = CGPoint(x: pad.midX, y: pad.midY + 12)
+            text("Listening…", at: words, font: .system(size: 15), ink: bar.keySecondaryLabel, context: &context)
+            text("Tap to finish", at: caption, font: .system(size: 13, weight: .medium), ink: bar.keySecondaryLabel, context: &context)
+            return
+        }
+        let well = CGRect(x: pad.midX - 25, y: pad.midY - 37, width: 50, height: 50)
+        context.fill(Path(ellipseIn: well), with: .color(bar.keyLabel.opacity(barIsDark ? 0.10 : 0.06)))
+        context.stroke(Path(ellipseIn: well), with: .color(bar.divider), lineWidth: 0.5)
+        symbol("mic.fill", at: well, size: 22, weight: .medium, ink: bar.keyLabel, context: &context)
+        drawRestingLevel(beside: well, context: &context)
+        text(
+            "Hold to Talk  ·  Tap for Hands-Free", at: caption, font: .system(size: 13, weight: .medium),
+            ink: bar.keySecondaryLabel, context: &context
+        )
+    }
+
+    /// The level meter at rest, fading away from the microphone on both sides.
+    private func drawRestingLevel(beside well: CGRect, context: inout GraphicsContext) {
+        let heights: [CGFloat] = [14, 22, 10, 17, 8, 12, 6, 8, 4]
+        for (index, height) in heights.enumerated() {
+            let share: Double = Double(index) / Double(heights.count - 1)
+            let ink = bar.keyLabel.opacity(0.22 - 0.15 * share)
+            let away: CGFloat = 14 + CGFloat(index) * 6.5
+            for x in [well.maxX + away, well.minX - away - 3] {
+                let line = CGRect(x: x, y: well.midY - height / 2, width: 3, height: height)
+                context.fill(Path(roundedRect: line, cornerRadius: 1.5), with: .color(ink))
+            }
+        }
+    }
+
+    /// Comma, period, question mark, Space, Delete and Return.
+    private func drawUtilityStrip(in row: CGRect, context: inout GraphicsContext) {
+        let gap = YapKeyboardMetrics.keyGap
+        var x = row.minX + gap
+        func next(_ cell: CGFloat) -> CGRect {
+            let key = CGRect(x: x, y: row.minY, width: cell - gap, height: row.height)
+            x += cell
+            return key
+        }
+        for mark in [",", ".", "?"] {
+            let key = next(38)
+            drawPlainCap(in: key, fill: bar.key, context: &context)
+            let lift: CGFloat = mark == "?" ? 0 : 5
+            text(mark, at: CGPoint(x: key.midX, y: key.midY - lift), font: .system(size: 22), ink: bar.keyLabel, context: &context)
+        }
+        let space = next(row.width - gap - 3 * 38 - 50 - 64)
+        drawPlainCap(in: space, fill: bar.spaceTone?.fill ?? bar.key, context: &context)
+        let caption = bar.spaceTone?.caption ?? bar.keySecondaryLabel
+        text("space", at: CGPoint(x: space.midX, y: space.midY), font: .system(size: 16), ink: caption, context: &context)
+        let delete = next(50)
+        drawPlainCap(in: delete, fill: bar.deleteTone?.fill ?? bar.functionKey, context: &context)
+        symbol("delete.left", at: delete, size: 21, ink: bar.deleteTone?.label ?? bar.functionKeyLabel, context: &context)
+        let back = next(64)
+        drawPlainCap(in: back, fill: bar.returnTone?.fill ?? bar.functionKey, context: &context)
+        symbol("return", at: back, size: 19, ink: bar.returnTone?.label ?? bar.functionKeyLabel, context: &context)
+    }
+
+    /// `YapKeycapShape`.
+    func drawPlainCap(in frame: CGRect, fill: Color, context: inout GraphicsContext) {
+        let cap = Path(roundedRect: frame, cornerRadius: bar.cornerRadius, style: .continuous)
+        context.fill(cap.offsetBy(dx: 0, dy: 1), with: .color(bar.keyShadow))
+        context.fill(cap, with: .color(fill))
     }
 
     // MARK: Instruments
@@ -845,17 +1154,22 @@ struct YapStudioPainter {
             let then = time - Double(YapInstrumentMeter.historyLength - step) / 30
             meter.advance(level: isListening ? Self.voiceLevel(at: then) : 0.04, by: 1.0 / 30)
         }
-        let ink = color(variant.trayLabel(increaseContrast: false))
-        let hot = color(YapThemeColor(0xFF6B2C))
+        let ink = bar.label
+        let hot = YapTheme.accent
         switch instrument {
         case nil:
-            let count = 24, pitch = rect.width / CGFloat(count)
+            // Loudest in the middle, as `YapWaveformView` has it.
+            let count = rect.width > 120 ? 27 : 9
+            let pitch: CGFloat = rect.width / CGFloat(count)
+            let center: Double = Double(count - 1) / 2
             for (index, level) in meter.history.suffix(count).enumerated() {
-                let height = max(rect.height * level, 2)
-                context.fill(
-                    Path(roundedRect: CGRect(x: rect.minX + CGFloat(index) * pitch, y: rect.midY - height / 2, width: min(pitch * 0.5, 3), height: height), cornerRadius: 1.5),
-                    with: .color(ink.opacity(0.8))
+                let distance: Double = abs(Double(index) - center) / center
+                let envelope: Double = max(0.3, 1 - distance * 0.6)
+                let height: CGFloat = max(rect.height * CGFloat(level * envelope), 3)
+                let line = CGRect(
+                    x: rect.minX + CGFloat(index) * pitch, y: rect.midY - height / 2, width: min(pitch * 0.5, 3), height: height
                 )
+                context.fill(Path(roundedRect: line, cornerRadius: 1.5), with: .color(hot.opacity(0.9)))
             }
         case .vuNeedle:
             let pivot = CGPoint(x: rect.midX, y: rect.maxY + rect.height * 0.25)
@@ -876,15 +1190,14 @@ struct YapStudioPainter {
             var needle = Path()
             needle.move(to: tip(meter.needleAngle, reach * 0.24))
             needle.addLine(to: tip(meter.needleAngle, reach - 2))
-            context.stroke(needle, with: .color(ink), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            context.stroke(needle, with: .color(hot), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
         case .ledLadder:
             let count = 14, pitch = rect.width / CGFloat(count)
             let ladder = meter.ladder(of: count)
             for index in 0..<count {
                 let lamp = CGRect(x: rect.minX + CGFloat(index) * pitch + 1, y: rect.midY - rect.height * 0.28, width: max(pitch - 2.5, 1), height: rect.height * 0.56)
                 let isLit = index < ladder.lit || index == ladder.peak
-                let tint = index > 11 ? YapThemeColor(0xE5342B) : index > 8 ? YapThemeColor(0xF7A531) : YapThemeColor(0x35B46A)
-                context.fill(Path(roundedRect: lamp, cornerRadius: 1.5), with: .color(isLit ? color(tint) : ink.opacity(0.12)))
+                context.fill(Path(roundedRect: lamp, cornerRadius: 1.5), with: .color(isLit ? hot : ink.opacity(0.15)))
             }
         case .dotMatrix:
             let rows = 5, pitch = min(rect.height / CGFloat(rows), rect.width / 12)
@@ -904,11 +1217,11 @@ struct YapStudioPainter {
             line.addLines(trace.enumerated().map { index, value in
                 CGPoint(x: rect.minX + rect.width * CGFloat(index) / CGFloat(max(trace.count - 1, 1)), y: rect.midY - rect.height / 2 * value)
             })
-            context.stroke(line, with: .color(color(YapThemeColor(0x35B46A))), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+            context.stroke(line, with: .color(hot), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
         case .spinningPlatter:
             let side = min(rect.height, rect.width)
             let disc = CGRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
-            context.fill(Path(ellipseIn: disc), with: .color(color(YapThemeColor(0x1B1C1F))))
+            context.fill(Path(ellipseIn: disc), with: .color(ink.opacity(0.85)))
             for groove in 1...3 {
                 context.stroke(Path(ellipseIn: disc.insetBy(dx: side * 0.08 * CGFloat(groove), dy: side * 0.08 * CGFloat(groove))), with: .color(.white.opacity(0.14)), lineWidth: 0.5)
             }
@@ -926,12 +1239,13 @@ struct YapStudioPainter {
     // MARK: Words and symbols
 
     private func text(
-        _ string: String, at point: CGPoint, font: Font, ink: Color, context: inout GraphicsContext, fitting width: CGFloat? = nil
+        _ string: String, at point: CGPoint, font: Font, ink: Color, context: inout GraphicsContext,
+        fitting width: CGFloat? = nil, anchor: UnitPoint = .center
     ) {
         let resolved = context.resolve(Text(verbatim: string).font(font).foregroundColor(ink))
         let measured = resolved.measure(in: CGSize(width: 1_000, height: 200))
         guard let width, measured.width > width, width > 0 else {
-            context.draw(resolved, at: point)
+            context.draw(resolved, at: point, anchor: anchor)
             return
         }
         // Smaller, rather than cut short or broken over two lines.
@@ -939,32 +1253,51 @@ struct YapStudioPainter {
         let scale = width / measured.width
         scaled.translateBy(x: point.x, y: point.y)
         scaled.scaleBy(x: scale, y: scale)
-        scaled.draw(resolved, at: .zero)
+        scaled.draw(resolved, at: .zero, anchor: anchor)
     }
 
-    private func symbol(_ name: String, at rect: CGRect, size: CGFloat, ink: Color, context: inout GraphicsContext) {
-        text(Text(Image(systemName: name)), at: CGPoint(x: rect.midX, y: rect.midY), font: .system(size: size), ink: ink, context: &context)
-    }
-
-    private func text(_ text: Text, at point: CGPoint, font: Font, ink: Color, context: inout GraphicsContext) {
-        context.draw(context.resolve(text.font(font).foregroundColor(ink)), at: point)
-    }
-}
-
-extension YapKeyAction {
-    /// The symbol for a key that is better drawn than spelled out.
-    var studioSymbol: String? {
-        switch self {
-        case .emoji: return "face.smiling"
-        case .undo: return "arrow.uturn.backward"
-        case .snippet: return "text.badge.plus"
-        case .timestamp: return "clock"
-        default: return nil
-        }
+    private func symbol(
+        _ name: String, at rect: CGRect, size: CGFloat, weight: Font.Weight = .regular, ink: Color, context: inout GraphicsContext
+    ) {
+        let glyph = Text(Image(systemName: name)).font(.system(size: size, weight: weight)).foregroundColor(ink)
+        context.draw(context.resolve(glyph), at: CGPoint(x: rect.midX, y: rect.midY))
     }
 }
 
 // MARK: - The Preview
+
+/// The whole keyboard at `scale`: the tray and the bar, the keys over them, and the trail over
+/// those.
+struct YapStudioDeckLayers: View {
+    let painter: YapStudioPainter
+    let scale: CGFloat
+    let moment: YapStudioMoment
+    let trail: YapGlideTrailGeometry
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Canvas { context, _ in
+                context.scaleBy(x: scale, y: scale)
+                painter.drawBehind(in: &context, moment: moment)
+            }
+            if painter.look.posture == .fullQwerty {
+                YapStudioKeys(
+                    state: keys, pressed: moment.pressed, level: YapStudioPainter.voiceLevel(at: moment.time), scale: scale
+                )
+                Canvas { context, _ in
+                    context.scaleBy(x: scale, y: scale)
+                    painter.drawTrail(in: &context, moment: moment, geometry: trail)
+                }
+            }
+        }
+    }
+
+    private var keys: YapStudioKeysState {
+        var keys = painter.keys
+        keys.isListening = moment.isListening
+        return keys
+    }
+}
 
 /// As wide as there is room for, and no taller than `maxHeight`. It takes up no more than it
 /// fills: Reed's one row is one row here too.
@@ -988,14 +1321,14 @@ private final class YapStudioTrail {
     let geometry = YapGlideTrailGeometry()
 }
 
-/// The keyboard over every page of the Studio. Press a key for its callout, or slide across
-/// the letters for the trail.
+/// The keyboard over every page of the Studio, and on the card that leads there. Press a key
+/// for its callout, or slide across the letters for the trail.
 struct YapStudioDeckPreview: View {
     let look: YapStudioLook
     var demo: YapStudioDemo?
     /// Slides a word over and over, for the page the trail is chosen on.
     var showsGlide = false
-    var maxHeight: CGFloat = 230
+    var maxHeight: CGFloat = 240
     var isInteractive = true
     /// A key went down.
     var onPress: ((YapKeySpec, YapKeyLayoutSnapshot) -> Void)?
@@ -1005,7 +1338,11 @@ struct YapStudioDeckPreview: View {
     @State private var finger: [(point: CGPoint, time: TimeInterval)] = []
     @State private var origin: CGPoint?
     @State private var pressed: YapKeyID?
-    @State private var inked: (key: YapKeyID, time: TimeInterval)?
+
+    /// Round at the top as the system's sheet is, and round the last row of keys at the bottom.
+    private static let shape = UnevenRoundedRectangle(
+        topLeadingRadius: 20, bottomLeadingRadius: 12, bottomTrailingRadius: 12, topTrailingRadius: 20, style: .continuous
+    )
 
     var body: some View {
         let painter = YapStudioPainter(look: look, isSafelit: demo == .safelight)
@@ -1015,49 +1352,50 @@ struct YapStudioDeckPreview: View {
                 let scale = place.size.width / max(size.width, 1)
                 // Still while there is nothing to see move.
                 TimelineView(.animation(minimumInterval: 1 / 30, paused: !isMoving)) { timeline in
-                    Canvas { context, _ in
-                        context.scaleBy(x: scale, y: scale)
-                        painter.draw(in: &context, moment: moment(at: timeline.date, painter), trail: trail.geometry)
-                    }
+                    YapStudioDeckLayers(
+                        painter: painter, scale: scale, moment: moment(at: timeline.date), trail: trail.geometry
+                    )
                 }
                 .contentShape(Rectangle())
                 .gesture(isInteractive ? touch(scale: scale, painter: painter) : nil)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color(uiColor: .separator).opacity(0.6), lineWidth: 1 / 3)
-        }
-        .task(id: inked?.time) {
-            guard inked != nil else { return }
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
-            inked = nil
-        }
+        .clipShape(Self.shape)
+        .overlay { rim }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(.isImage)
     }
 
+    /// The edge of the system's glass: light along the top, where it catches it.
+    private var rim: some View {
+        let shape = Self.shape
+        let light = Color.white.opacity(look.hostIsDark ? 0.22 : 0.9)
+        return ZStack {
+            shape.strokeBorder(Color(uiColor: .separator).opacity(0.6), lineWidth: 1 / 3)
+            shape.strokeBorder(
+                LinearGradient(colors: [light, light.opacity(0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.25)),
+                lineWidth: 0.75
+            )
+        }
+        .allowsHitTesting(false)
+    }
+
     private var isMoving: Bool {
-        if origin != nil || inked != nil { return true }
+        if origin != nil { return true }
         return !reduceMotion && (demo == .voice || demo == .press || showsGlide)
     }
 
-    private func moment(at date: Date, _ painter: YapStudioPainter) -> YapStudioMoment {
+    private func moment(at date: Date) -> YapStudioMoment {
         let now = date.timeIntervalSinceReferenceDate
         var moment = YapStudioMoment(
-            time: now, pressed: pressed, isListening: demo == .voice, isSafelit: demo == .safelight,
-            finger: finger, showsGlide: showsGlide, holdsStill: reduceMotion
+            time: now, pressed: pressed, isListening: demo == .voice, finger: finger, showsGlide: showsGlide,
+            holdsStill: reduceMotion
         )
-        if let inked { moment.inked = (inked.key, max(now - inked.time, 0)) }
         if demo == .press, pressed == nil {
             // Down for half of each beat, so both what rises and what lingers are seen.
             let beat = now.truncatingRemainder(dividingBy: 1.4)
-            let key = YapKeyID.character("g")
-            if reduceMotion || beat < 0.6 { moment.pressed = key }
-            moment.inked = (key, reduceMotion ? 0.15 : beat)
+            if reduceMotion || beat < 0.6 { moment.pressed = YapKeyID.character("g") }
         }
         return moment
     }
@@ -1072,7 +1410,6 @@ struct YapStudioDeckPreview: View {
                     finger = []
                     guard look.posture == .fullQwerty, let key = painter.snapshot.visualKey(at: point) else { return }
                     pressed = key.id
-                    inked = (key.id, time)
                     YapHaptics.light()
                     onPress?(key, painter.snapshot)
                 }

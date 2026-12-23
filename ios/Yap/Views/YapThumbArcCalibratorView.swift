@@ -29,11 +29,15 @@ struct YapThumbArcCalibratorView: View {
                 let painter = YapStudioPainter(look: look, width: place.size.width)
                 let deck = CGPoint(x: 0, y: place.size.height - painter.size.height)
                 ZStack(alignment: .top) {
+                    YapStudioDeckLayers(
+                        painter: painter, scale: 1, moment: YapStudioMoment(holdsStill: true), trail: YapGlideTrailGeometry()
+                    )
+                    .frame(width: painter.size.width, height: painter.size.height)
+                    .opacity(isSweeping ? 0.45 : 1)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .accessibilityHidden(true)
+
                     Canvas { context, _ in
-                        var keys = context
-                        keys.translateBy(x: deck.x, y: deck.y)
-                        keys.opacity = isSweeping ? 0.45 : 1
-                        painter.draw(in: &keys, moment: YapStudioMoment(holdsStill: true), trail: YapGlideTrailGeometry())
                         drawSweep(in: &context, deck: deck)
                     }
                     .contentShape(Rectangle())

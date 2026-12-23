@@ -44,7 +44,7 @@ private struct YapStudioCraftPage: View {
     private var colorwaySection: some View {
         Section {
             YapStudioStrip(
-                title: "Colorway", options: YapKeyboardThemeID.allCases,
+                title: "Colorway", note: "The colors of the whole keyboard. This is the same choice as Theme.", options: YapKeyboardThemeID.allCases,
                 selection: Binding(get: { look.theme }, set: { session.setTheme($0) }), name: \.displayName
             ) { theme in
                 // F has the mark to find home by, where there are no letters.
@@ -62,7 +62,7 @@ private struct YapStudioCraftPage: View {
                 YapBlankCanvasStrip(look: look, mode: Binding(get: { session.canvas }, set: { session.setCanvas($0) }))
             }
         } footer: {
-            Text("Phantom keeps the Space, Return and utility keys of Glass Blank, and leaves the letters as open glass with no outline around them.")
+            Text("Glass Blank, Phantom and Blank print no letters, for typing by touch. Phantom hides the letter keys completely; only Space, Return and the other function keys show.")
         }
     }
 
@@ -71,7 +71,7 @@ private struct YapStudioCraftPage: View {
     private var capSection: some View {
         Section {
             YapStudioStrip(
-                title: "Cap Profile", options: YapKeycapProfile.orNone,
+                title: "Cap Profile", note: profileNote, options: YapKeycapProfile.orNone,
                 selection: session.binding(\.craft.profile), name: { $0?.studioTitle ?? "Theme’s Own" }
             ) { profile in
                 YapStudioKeyTile(look: look {
@@ -96,32 +96,35 @@ private struct YapStudioCraftPage: View {
                 sculpt("Bottom Row", \.bottom)
                 sculpt("Space Row", \.space)
             } label: {
-                LabeledContent("Row Sculpt", value: sculptName)
+                YapStudioValueRow(
+                    title: "Row Sculpt", note: "Shades each row so it looks angled, like the keys of a mechanical keyboard",
+                    value: sculptName
+                )
             }
             .yapSettingRow("studio_row_sculpt")
 
             DisclosureGroup {
-                seam("Gap Between Keys", \.keyGap, YapKeyLayoutOptions.keyGapRange, usual: 6) { "\(Self.points($0))" }
-                seam("Corner Radius", \.cornerRadius, YapSeamTuning.cornerRadiusRange, usual: variant.cornerRadius) { "\(Self.points($0))" }
-                seam("Frost & Tint", \.frostTint, 0...1, usual: 0.5) { "\(Int(($0 * 100).rounded()))%" }
+                seam("Gap Between Keys", "The space from one key to the next", \.keyGap, YapKeyLayoutOptions.keyGapRange, usual: 6) { "\(Self.points($0))" }
+                seam("Corner Radius", "How round the corners of the keys are", \.cornerRadius, YapSeamTuning.cornerRadiusRange, usual: variant.cornerRadius) { "\(Self.points($0))" }
+                seam("Frost & Tint", "How much of the theme’s color covers the glass behind the keys", \.frostTint, 0...1, usual: 0.5) { "\(Int(($0 * 100).rounded()))%" }
                 Button("Use the Theme’s Own") { session.change { $0.craft.seams = YapSeamTuning() } }
                     .disabled(craft.seams == YapSeamTuning())
             } label: {
-                LabeledContent("Seams & Corners", value: craft.seams == YapSeamTuning() ? "Theme’s Own" : "Custom")
+                YapStudioValueRow(
+                    title: "Seams & Corners", note: "Key spacing, corner roundness and background tint",
+                    value: craft.seams == YapSeamTuning() ? "Theme’s Own" : "Custom"
+                )
             }
             .yapSettingRow("studio_seams")
 
             Toggle(isOn: Binding(get: { craft.patinaEnabled }, set: { session.setPatina($0) })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Patina")
-                    Text("Keys take on a shine where you press them most")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Patina", note: "Keycap wear: the keys you press most slowly take on a polished shine, like a well-loved keyboard"
+                )
             }
             .yapSettingRow("studio_patina")
             if craft.patinaEnabled {
-                Button("Put On New Keycaps") {
+                Button("Start Over with New Keycaps") {
                     YapHaptics.light()
                     session.polishKeys()
                 }
@@ -136,6 +139,18 @@ private struct YapStudioCraftPage: View {
                     : "Only how often each key is pressed is counted, on this iPhone, and never in a password field.")
             }
         }
+    }
+
+    private var profileNote: String {
+        let what: String
+        switch craft.profile {
+        case nil: what = "as the theme has it"
+        case .flatGlass: what = "smooth and flat, like the iPhone’s own keys"
+        case .sculptedBevel: what = "raised keys with sloped edges"
+        case .pbtDish: what = "thick plastic keys with a hollow top and a front wall"
+        case .hairline: what = "flat keys with a thin outline"
+        }
+        return "The shape of every key: \(what)."
     }
 
     private var sculptName: String {
@@ -155,11 +170,11 @@ private struct YapStudioCraftPage: View {
     }
 
     private func seam(
-        _ title: String, _ value: WritableKeyPath<YapSeamTuning, Double?>, _ range: ClosedRange<Double>, usual: Double,
+        _ title: String, _ note: String, _ value: WritableKeyPath<YapSeamTuning, Double?>, _ range: ClosedRange<Double>, usual: Double,
         text: (Double) -> String
     ) -> some View {
         YapStudioSlider(
-            title: title, value: craft.seams[keyPath: value].map(text) ?? "Theme’s Own",
+            title: title, note: note, value: craft.seams[keyPath: value].map(text) ?? "Theme’s Own",
             position: Binding(
                 get: { craft.seams[keyPath: value] ?? usual },
                 set: { position in session.change(isContinuous: true) { $0.craft.seams[keyPath: value] = position } }
@@ -179,7 +194,7 @@ private struct YapStudioCraftPage: View {
     private var legendSection: some View {
         Section {
             YapStudioStrip(
-                title: "Legend Pack", options: YapLegendFontPack.orNone,
+                title: "Legend Pack", note: "The typeface of the letters on the keys", options: YapLegendFontPack.orNone,
                 selection: session.binding(\.craft.legendFont), name: { $0?.studioTitle ?? "Theme’s Own" }
             ) { pack in
                 // R is where the faces differ most.
@@ -188,7 +203,7 @@ private struct YapStudioCraftPage: View {
             .yapSettingRow("studio_legend_pack")
 
             YapStudioStrip(
-                title: "Legend Position", options: [nil, .centered, .cherryTopLeft, .bottomCenter, .sidePrint],
+                title: "Legend Position", note: "Where on each key its letter is printed", options: [nil, .centered, .cherryTopLeft, .bottomCenter, .sidePrint],
                 selection: Binding(
                     get: { isGraduated ? .centered : craft.legendStyle },
                     set: { style in session.change { $0.craft.legendStyle = style } }
@@ -203,12 +218,14 @@ private struct YapStudioCraftPage: View {
             }
             .yapSettingRow("studio_legend_position")
 
-            YapStudioPicker("Letter Case", YapLegendCaseBehavior.orNone, selection: session.binding(\.craft.caseBehavior)) {
+            YapStudioPicker("Letter Case", YapLegendCaseBehavior.orNone, selection: session.binding(\.craft.caseBehavior),
+                            note: "Whether the keys show capitals or small letters. What you type stays the same.") {
                 $0?.studioTitle ?? "Theme’s Own"
             }
             .yapSettingRow("studio_letter_case")
 
-            YapStudioPicker("Sub-Legends", YapSubLegendDensity.orNone, selection: session.binding(\.craft.subLegends)) {
+            YapStudioPicker("Sub-Legends", YapSubLegendDensity.orNone, selection: session.binding(\.craft.subLegends),
+                            note: "Prints a small number or symbol in the corner of the letter keys. For looks: 123 still types them.") {
                 $0?.studioTitle ?? "Theme’s Own"
             }
             .yapSettingRow("studio_sub_legends")
@@ -217,16 +234,13 @@ private struct YapStudioCraftPage: View {
                 get: { isGraduated },
                 set: { isOn in session.change { $0.craft.legendStyle = isOn ? .graduatedBlank : nil } }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Graduated Blank")
-                    Text("Each letter fades as you learn where it is")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Graduated Blank", note: "Fades each letter off its key as you get better at hitting it, to teach you to type by touch"
+                )
             }
             .yapSettingRow("studio_graduated_blank")
         } header: {
-            Text("Legends")
+            Text("Letters on the Keys")
         } footer: {
             Text(legendNote)
         }
@@ -237,7 +251,7 @@ private struct YapStudioCraftPage: View {
         if craft.legendStyle == .sidePrint, !profile.hasFrontWall {
             return "Side Print needs a keycap with a front wall. On \(profile.studioTitle) the letters sit along the near edge instead; choose PBT Dish or Sculpted Bevel for the real thing."
         }
-        return "Choosing a position prints letters on the blank themes too. Sub-legends are the number or mark you get by flicking down on a letter."
+        return "“Legend” is the keyboard maker’s word for what is printed on a key. Choosing a position prints letters on the blank themes too."
     }
 
     /// The look for a tile that is about its legend, which a blank theme would not show.
@@ -264,7 +278,7 @@ private struct YapStudioCraftPage: View {
         } header: {
             Text("Artisans & Accents")
         } footer: {
-            Text("An artisan is a one-off keycap in brass, resin or steel. An accent recolors one key, whatever the colorway.")
+            Text("An artisan turns one key into brass, resin or a camera’s steel shutter button. An accent changes the color of one key and leaves the rest of the theme alone.")
         }
     }
 
@@ -303,9 +317,12 @@ private struct YapStudioCraftPage: View {
 
     private var lightSection: some View {
         Section {
-            YapStudioPicker("Reactive Ink", YapReactiveInk.allCases, selection: session.binding(\.craft.reactiveInk, showing: .press), name: \.studioTitle)
+            YapStudioPicker("Reactive Ink", YapReactiveInk.allCases, selection: session.binding(\.craft.reactiveInk, showing: .press),
+                note: "The key you just tapped glows for a moment", name: \.studioTitle)
                 .yapSettingRow("studio_reactive_ink")
-            Toggle("Underglow", isOn: session.binding(\.craft.underglow.isEnabled, showing: .voice))
+            Toggle(isOn: session.binding(\.craft.underglow.isEnabled, showing: .voice)) {
+                YapStudioLabel(title: "Underglow", note: "Soft light behind the keys while Yap is listening to you")
+            }
                 .yapSettingRow("studio_underglow")
             if craft.underglow.isEnabled {
                 YapStudioSlider(
@@ -319,7 +336,7 @@ private struct YapStudioCraftPage: View {
         } footer: {
             Text(craft.underglow.isEnabled && !variant.trayIsDark
                 ? "Underglow only shows on a dark keyboard. This theme is light just now."
-                : "Reactive Ink is what a letter does after you press it. Underglow lights the keys from below while Yap is listening.")
+                : "Choose one to see it on the keyboard above. Underglow only shows on a dark keyboard.")
         }
     }
 
@@ -333,7 +350,7 @@ private struct YapStudioCraftPage: View {
                     session.change { $0.craft.spacebar.mode = mode }
                     if mode == .liveVUHairline { session.show(.voice) }
                 }
-            ), name: \.studioTitle)
+            ), note: "What is printed on Space: nothing, your own words, the language, or a line that moves with your voice", name: \.studioTitle)
                 .yapSettingRow("studio_spacebar")
             if craft.spacebar.mode == .customText {
                 TextField("Engraving", text: Binding(
@@ -345,7 +362,7 @@ private struct YapStudioCraftPage: View {
             }
 
             YapStudioStrip(
-                title: "Callout Style", options: YapKeyCalloutStyle.allCases,
+                title: "Callout Style", note: "The bubble that pops up above a key when you tap it", options: YapKeyCalloutStyle.allCases,
                 selection: session.binding(\.craft.callout, showing: .press), tile: CGSize(width: 68, height: 84),
                 name: \.studioTitle
             ) { style in
@@ -353,16 +370,14 @@ private struct YapStudioCraftPage: View {
             }
             .yapSettingRow("studio_callout")
 
-            YapStudioPicker("Suggestion Bar", YapSuggestionBarDress.allCases, selection: session.binding(\.craft.suggestionDress), name: \.studioTitle)
+            YapStudioPicker("Suggestion Bar", YapSuggestionBarDress.allCases, selection: session.binding(\.craft.suggestionDress),
+                note: "How the suggested words above the keys are drawn", name: \.studioTitle)
                 .yapSettingRow("studio_suggestion_dress")
 
             Toggle(isOn: session.binding(\.craft.hapticHoming)) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Haptic Homing")
-                    Text("A tick as your finger passes \(homingKeys)")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Haptic Homing", note: "Feel a tick as your finger slides over \(homingKeys), so you know where you are without looking"
+                )
             }
             .yapSettingRow("studio_haptic_homing")
         } header: {
@@ -444,8 +459,8 @@ private struct YapStudioCanvasPage: View {
             Text("Blank Canvas")
         } footer: {
             Text(isBlank
-                ? "It lies behind the open space where the letters would be, and is meant to be hardly there."
-                : "It shows on a keyboard with no letters. Yours has them just now: choose a blank theme to see it.")
+                ? "It is faint on purpose, so it never gets in the way of typing."
+                : "Only blank themes show this, and yours prints letters. Choose a blank theme above to see it.")
         }
     }
 
@@ -454,7 +469,7 @@ private struct YapStudioCanvasPage: View {
     private var trailSection: some View {
         Section {
             YapStudioStrip(
-                title: "Swipe Trail Style", options: Self.shapes,
+                title: "Swipe Trail Style", note: "The ribbon that follows your finger when you swipe to type", options: Self.shapes,
                 selection: Binding(get: { session.trail.shape }, set: { shape in session.changeTrail { $0.shape = shape } }),
                 tile: CGSize(width: 84, height: 56), name: \.title
             ) { shape in
@@ -476,7 +491,7 @@ private struct YapStudioCanvasPage: View {
                 }
             } label: {
                 HStack {
-                    Text("Make It Subtle")
+                    YapStudioLabel(title: "Make It Subtle", note: "Switches to a thin, faint trail. Your color stays.")
                     Spacer()
                     if isSubtle {
                         Image(systemName: "checkmark").foregroundStyle(YapTheme.accent)
@@ -493,7 +508,7 @@ private struct YapStudioCanvasPage: View {
         } header: {
             Text("Swipe Trail")
         } footer: {
-            Text("Hairline, Mist, Whisper Dots, Key Wake and Graphite are the quiet ones: they never glow, however far they are turned up.")
+            Text("For a quiet trail that never glows, choose Hairline, Mist, Whisper Dots, Key Wake or Graphite.")
         }
     }
 
@@ -514,30 +529,25 @@ private struct YapStudioCanvasPage: View {
             )) {
                 ForEach(YapGlideTrailWidth.allCases) { Text($0.title).tag($0) }
             }
-            slider("Opacity", \.opacity, YapGlideTrailPhysics.opacityRange) { "\(Int(($0 * 100).rounded()))%" }
+            slider("Opacity", "How solid the trail looks", \.opacity, YapGlideTrailPhysics.opacityRange) { "\(Int(($0 * 100).rounded()))%" }
                 .yapSettingRow("studio_trail_physics")
-            slider("Decay", \.decaySeconds, YapGlideTrailPhysics.decayRange) { "\(Int(($0 * 1_000).rounded())) ms" }
-            slider("Taper", \.taper, YapGlideTrailPhysics.taperRange) { "\(Int(($0 * 100).rounded()))%" }
+            slider("Decay", "How long it stays before it fades away", \.decaySeconds, YapGlideTrailPhysics.decayRange) { "\(Int(($0 * 1_000).rounded())) ms" }
+            slider("Taper", "How much it thins out toward its tail", \.taper, YapGlideTrailPhysics.taperRange) { "\(Int(($0 * 100).rounded()))%" }
             Toggle(isOn: session.binding(\.craft.glideTrailNodes)) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Glide Trail Nodes")
-                    Text("A ring opens at each letter Yap reads from your slide")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(title: "Glide Trail Nodes", note: "After a swipe, a ring opens on each letter Yap read from it")
             }
             .yapSettingRow("studio_trail_nodes")
         } header: {
-            Text("How It Moves")
+            Text("How the Trail Looks and Fades")
         }
     }
 
     private func slider(
-        _ title: String, _ value: WritableKeyPath<YapGlideTrailPhysics, Double>, _ range: ClosedRange<Double>,
+        _ title: String, _ note: String, _ value: WritableKeyPath<YapGlideTrailPhysics, Double>, _ range: ClosedRange<Double>,
         text: (Double) -> String
     ) -> some View {
         YapStudioSlider(
-            title: title, value: text(session.trail.physics[keyPath: value]),
+            title: title, note: note, value: text(session.trail.physics[keyPath: value]),
             position: Binding(
                 get: { session.trail.physics[keyPath: value] },
                 set: { position in session.changeTrail(isContinuous: true) { $0.physics[keyPath: value] = position } }

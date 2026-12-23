@@ -46,18 +46,16 @@ private struct YapStudioErgonomicsPage: View {
                 get: { isReed },
                 set: { isOn in session.change { $0.fusion.blend = isOn ? Self.reedBlend : nil } }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Reed One-Row Mode")
-                    Text("One row of keys. Most of your screen back.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Reed One-Row Mode", note: "Shrinks the keyboard to one compact row, to see more of your app"
+                )
             }
             .yapSettingRow("studio_reed")
 
             VStack(alignment: .leading, spacing: 4) {
-                LabeledContent(
-                    "Voice and Keys", value: session.customization.fusion.blend == nil ? "Follows Keyboard Mode" : posture.studioTitle
+                YapStudioValueRow(
+                    title: "Voice and Keys", note: "Drag toward the side you use more: a big dictation pad, or all the letters",
+                    value: session.customization.fusion.blend == nil ? "Follows Keyboard Mode" : posture.studioTitle
                 )
                 .accessibilityHidden(true)
                 Slider(value: Binding(
@@ -77,7 +75,7 @@ private struct YapStudioErgonomicsPage: View {
                     Spacer()
                     Text("Reed")
                     Spacer()
-                    Text("Full QWERTY")
+                    Text("Full Keyboard")
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -90,7 +88,7 @@ private struct YapStudioErgonomicsPage: View {
                 Button("Follow Keyboard Mode") { session.change { $0.fusion.blend = nil } }
             }
         } footer: {
-            Text("Reed opens the full keyboard by itself wherever every character counts, as in passwords, addresses and codes, and comes back after.")
+            Text("On the keyboard, pull down on the suggestion bar to shrink to Reed’s row, and pull up for the full keyboard. In passwords, web addresses and codes the full keyboard opens by itself.")
         }
     }
 
@@ -98,9 +96,10 @@ private struct YapStudioErgonomicsPage: View {
 
     private var lettersSection: some View {
         Section {
-            YapStudioPicker("Letter Layout", YapKeyboardAlphaLayout.allCases, selection: session.binding(\.layout.alphaLayout), name: \.title)
+            YapStudioPicker("Letter Layout", YapKeyboardAlphaLayout.allCases, selection: session.binding(\.layout.alphaLayout),
+                            note: "The order of the letters, such as QWERTY or Dvorak", name: \.title)
                 .yapSettingRow("studio_letter_layout")
-            YapStudioPicker("Top Row", TopRow.allCases, selection: topRow, name: \.title)
+            YapStudioPicker("Top Row", TopRow.allCases, selection: topRow, note: "An extra row of keys above the letters", name: \.title)
                 .yapSettingRow("studio_top_row")
             if topRow.wrappedValue == .pinned {
                 TextField("Pinned Keys", text: $pinnedText, prompt: Text("— … → @me"))
@@ -185,7 +184,7 @@ private struct YapStudioErgonomicsPage: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Thumb Arc")
                             .foregroundStyle(YapTheme.textPrimary)
-                        Text("Sweep your thumb once, and the letters bend to it")
+                        Text("Curves the letter rows to follow your thumb. Tap, then sweep your thumb once to set it.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -202,23 +201,20 @@ private struct YapStudioErgonomicsPage: View {
             .yapSettingRow("studio_thumb_arc")
 
             Toggle(isOn: session.binding(\.layout.splitsDeck)) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Split Deck")
-                    Text("Two halves, with the microphone between them")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Split Deck", note: "Moves the keys to the left and right edges for two thumbs, with the microphone between them. Needs a Pro Max, or an iPhone on its side."
+                )
             }
             .yapSettingRow("studio_split_deck")
 
             YapStudioSlider(
-                title: "Keyboard Height", value: "\(Int((layout.heightScale * 100).rounded()))%",
+                title: "Keyboard Height", note: "Makes every key taller or shorter", value: "\(Int((layout.heightScale * 100).rounded()))%",
                 position: session.binding(\.layout.heightScale, isContinuous: true), range: YapKeyLayoutOptions.heightScaleRange,
                 onEnd: session.flush
             )
             .yapSettingRow("studio_height")
             YapStudioSlider(
-                title: "Chin-Lift", value: "\(Int(layout.chinLiftPt.rounded())) pt",
+                title: "Chin-Lift", note: "Adds space below the bottom row, so your thumb doesn’t have to bend as far", value: "\(Int(layout.chinLiftPt.rounded())) pt",
                 position: session.binding(\.layout.chinLiftPt, isContinuous: true), range: YapKeyLayoutOptions.chinLiftRange,
                 onEnd: session.flush
             )
@@ -235,27 +231,25 @@ private struct YapStudioErgonomicsPage: View {
                 YapStudioKeySizePage(session: session)
             } label: {
                 let count = layout.keySizeBias.count
-                LabeledContent("Key-Size Bias", value: count == 0 ? "Off" : count == 1 ? "1 key" : "\(count) keys")
+                YapStudioValueRow(
+                    title: "Key-Size Bias", note: "Gives letters you often miss a bigger touch area. The keys look the same.",
+                    value: count == 0 ? "Off" : count == 1 ? "1 key" : "\(count) keys"
+                )
             }
             .yapSettingRow("studio_key_size_bias")
         } header: {
             Text("Reach")
         } footer: {
-            Text(reachNote)
+            if layout.splitsDeck, layout.thumbArc != nil {
+                Text("While the keys are split, they don’t follow your Thumb Arc.")
+            }
         }
-    }
-
-    private var reachNote: String {
-        if layout.splitsDeck {
-            return "The deck splits on a Pro Max held upright, and on any iPhone on its side. Elsewhere the keys stay together. A split deck does not follow the Thumb Arc."
-        }
-        return "Chin-Lift raises the keys off the bottom of the screen. Key-Size Bias makes the letters you miss easier to hit, without moving them."
     }
 
     // MARK: - Space
 
     private var rowSection: some View {
-        Section("Beside Space") {
+        Section {
             YapStudioPicker("Left of Space", YapBottomRowSlot.orNone, selection: session.binding(\.layout.leftOfSpace)) {
                 $0?.studioTitle ?? "None"
             }
@@ -263,6 +257,10 @@ private struct YapStudioErgonomicsPage: View {
             YapStudioPicker("Right of Space", YapBottomRowSlot.orNone, selection: session.binding(\.layout.rightOfSpace)) {
                 $0?.studioTitle ?? "None"
             }
+        } header: {
+            Text("Beside Space")
+        } footer: {
+            Text("Adds a key next to the space bar for something you type a lot. Space gets a little narrower.")
         }
     }
 
@@ -283,7 +281,7 @@ private struct YapStudioErgonomicsPage: View {
         } header: {
             Text("Radial Punctuation Key")
         } footer: {
-            Text("Tap it for the mark in the middle, or slide toward one of the eight around it and let go. Tap a mark here to change it.")
+            Text("One key for nine punctuation marks. Tap it for the mark in the middle, or press, slide toward one of the eight around it and let go. Tap a mark above to change it.")
         }
     }
 }
@@ -357,7 +355,7 @@ private struct YapStudioKeySizePage: View {
                 }
                 .padding(.vertical, 6)
             } footer: {
-                Text("Tap a letter to make it a little easier to hit, again for more, and once more to put it back. The keycaps stay where they are; only the line between two of them moves.")
+                Text("Tap a letter you often miss to make it easier to hit, tap again for more, and once more to put it back. The keys look the same; only the area that counts as a hit grows.")
             }
             Section {
                 Button("Use What You Miss Most") {
@@ -433,12 +431,15 @@ private struct YapStudioCommandBarPage: View {
             NavigationLink {
                 YapStudioModulesPage(session: session)
             } label: {
-                LabeledContent("Modules", value: "\(bar.slots.filter(\.isOn).count) on")
+                YapStudioValueRow(
+                    title: "Modules", note: "Choose which quick tools sit above the keys, beside the suggestions and the microphone",
+                    value: "\(bar.slots.filter(\.isOn).count) on"
+                )
             }
             .yapSettingRow("studio_modules")
 
             YapStudioStrip(
-                title: "Waveform Instrument", options: YapWaveformInstrument.orNone,
+                title: "Waveform Instrument", note: "The meter that moves with your voice while you dictate", options: YapWaveformInstrument.orNone,
                 selection: session.binding(\.commandBar.waveform, showing: .voice), tile: CGSize(width: 104, height: 52),
                 name: { $0?.studioTitle ?? "Waveform" }
             ) { instrument in
@@ -450,36 +451,36 @@ private struct YapStudioCommandBarPage: View {
                 get: { session.customization.fusion.landing == .proofStrip },
                 set: { isOn in session.change { $0.fusion.landing = isOn ? .proofStrip : .allAtOnce } }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Proof Strip")
-                    Text("A dictation waits on the bar: flick down to insert it, left to throw it away")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Proof Strip", note: "Check a dictation before it goes in: it waits above the keys. Flick it down to insert it, or left to throw it away."
+                )
             }
             .yapSettingRow("studio_proof_strip")
 
             Toggle(isOn: session.binding(\.commandBar.breathes)) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Breathing Bar")
-                    Text("Slims down while you type fast, and comes back when you pause")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                YapStudioLabel(
+                    title: "Breathing Bar", note: "The suggestion bar gets slimmer and fainter while you type fast, and comes back when you pause"
+                )
             }
             .yapSettingRow("studio_breathing_bar")
 
             NavigationLink {
                 YapStudioPillsPage(session: session)
             } label: {
-                LabeledContent("Selection Pills", value: "\(bar.selectionPills.count)")
+                YapStudioValueRow(
+                    title: "Selection Pills", note: "Buttons that appear above the keys when you select text, such as Copy or Bold",
+                    value: "\(bar.selectionPills.count)"
+                )
             }
             .yapSettingRow("studio_selection_pills")
 
             NavigationLink {
                 YapStudioDrawersPage(session: session)
             } label: {
-                LabeledContent("Drawer Tabs", value: bar.drawerTabs.tabs(isPrivacyLocked: false).map(\.title).first.map { "\($0) first" } ?? "")
+                YapStudioValueRow(
+                    title: "Drawer Tabs", note: "What opens when you tap the smiley above the keys: emoji, clipboard and more",
+                    value: bar.drawerTabs.tabs(isPrivacyLocked: false).first.map { "\($0.title) first" } ?? ""
+                )
             }
             .yapSettingRow("studio_drawer_tabs")
         } header: {
@@ -507,19 +508,25 @@ private struct YapStudioCommandBarPage: View {
                 YapStudioGesturesPage(session: session)
             } label: {
                 let count = YapKeyboardGesture.allCases.filter { session.customization.gestures[$0] != .none }.count
-                LabeledContent("Gesture Map", value: count == 0 ? "Off" : "\(count) set")
+                YapStudioValueRow(
+                    title: "Gesture Map", note: "Give flicks on Space, Delete, Return or Shift, and two-finger taps, a job such as Undo or Paste",
+                    value: count == 0 ? "Off" : "\(count) set"
+                )
             }
             .yapSettingRow("studio_gesture_map")
             NavigationLink {
                 YapStudioLeaderPage(session: session)
             } label: {
-                LabeledContent("Space-Leader Chords", value: session.customization.spaceLeader.isEnabled ? "On" : "Off")
+                YapStudioValueRow(
+                    title: "Space-Leader Chords", note: "Hold Space, slide up to a letter and let go to type saved text, such as your email",
+                    value: session.customization.spaceLeader.isEnabled ? "On" : "Off"
+                )
             }
             .yapSettingRow("studio_space_leader")
         } header: {
             Text("Power Gestures")
         } footer: {
-            Text("Every key does what it always did until you give it something else to do.")
+            Text("Nothing changes on your keyboard until you set one of these up.")
         }
     }
 }
@@ -532,10 +539,12 @@ private struct YapStudioModulesPage: View {
         YapStudioPage(title: "Modules", session: session) {
             Section {
                 ForEach(session.customization.commandBar.slots, id: \.module) { slot in
-                    Toggle(slot.module.title, isOn: Binding(
+                    Toggle(isOn: Binding(
                         get: { session.customization.commandBar.isOn(slot.module) },
                         set: { isOn in session.change { $0.commandBar.set(slot.module, isOn: isOn) } }
-                    ))
+                    )) {
+                        YapStudioLabel(title: slot.module.title, note: slot.module.studioNote)
+                    }
                 }
                 .onMove { from, to in
                     let modules = session.customization.commandBar.slots.map(\.module)
@@ -543,7 +552,7 @@ private struct YapStudioModulesPage: View {
                     session.change { $0.commandBar.move(modules[source], to: to > source ? to - 1 : to) }
                 }
             } footer: {
-                Text("Drag to reorder. On a narrow bar the modules that matter least step aside first, and the microphone never does. Undo, Math Result and Clipboard Peek only show when they have something to offer.")
+                Text("Drag to reorder. If there isn’t room for all of them, some are left out; the microphone always stays. Tape Undo, Math Result and Clipboard Peek only show when there is something to undo, solve or paste.")
             }
         }
         .environment(\.editMode, .constant(.active))
@@ -629,7 +638,7 @@ private struct YapStudioGesturesPage: View {
     var body: some View {
         YapStudioPage(title: "Gesture Map", session: session) {
             Section {
-                Button("Use the Suggested Map") {
+                Button("Use the Suggested Gestures") {
                     YapHaptics.light()
                     session.change { $0.gestures = .suggested }
                 }
@@ -637,7 +646,7 @@ private struct YapStudioGesturesPage: View {
                 Button("Clear All") { session.change { $0.gestures = YapGestureMapConfig() } }
                     .disabled(map.isEmpty)
             } footer: {
-                Text("Suggested: flick up on Delete to take out a sentence and down to bring it back, tap with two fingers to undo, and slide up on Return for a new line where Return sends.")
+                Text("Choose what each gesture does. “As Usual” leaves the key alone. Suggested: flick up on Delete to take out a sentence and down to bring it back, tap with two fingers to undo, and slide up on Return for a new line where Return sends.")
             }
             ForEach(Self.groups, id: \.title) { group in
                 Section(group.title) {
@@ -759,5 +768,22 @@ private struct YapStudioLeaderPage: View {
                 session.change { $0.spaceLeader.bind(letter, to: binding) }
             }
         )
+    }
+}
+
+extension YapCommandBarModule {
+    /// What it does on the bar.
+    var studioNote: String {
+        switch self {
+        case .mic: return "Hold to talk, or tap for hands-free"
+        case .suggestions: return "The words Yap thinks you want next"
+        case .tapeUndo: return "Takes back your last edit. Hold it for Redo."
+        case .cursorNudge: return "Two arrows that move the cursor one character"
+        case .snippets: return "Your saved text, one tap away"
+        case .catchUp: return "A recap of what was just said around you"
+        case .toneDial: return "Drag to change how much a dictation is tidied"
+        case .mathResult: return "Type a sum and tap its answer"
+        case .clipboardPeek: return "Shows what you copied last. Tap to paste it."
+        }
     }
 }

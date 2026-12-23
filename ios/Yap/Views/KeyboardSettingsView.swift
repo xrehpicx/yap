@@ -9,7 +9,7 @@ import YapCore
 ///                             under Setup for as long as there is something to set up
 ///   Setup                     whether the keyboard is added and has Full Access
 ///   Keyboard Sandbox          the keyboard itself, full screen, to try out
-///   Keyboard Mode             Voice-Only, the default, or Native Keyboard (Beta)
+///   Keyboard Mode             Native Keyboard, the default, or Voice-Only
 ///   Theme                     what the keys look like, in Light and in Dark, the trail
 ///                             behind a swipe, and what a blank keyboard shows
 ///   Preset                    six of the switches below, set together in one tap
@@ -167,7 +167,7 @@ struct KeyboardSettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Try Keyboard Sandbox")
                             .foregroundStyle(YapTheme.textPrimary)
-                        Text("Try the live keyboard, or preview both modes")
+                        Text("Type on your keyboard here before you use it in other apps")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -207,7 +207,7 @@ struct KeyboardSettingsView: View {
         } header: {
             Text("Keyboard Mode")
         } footer: {
-            Text("Native Keyboard is the default: a full letter keyboard with a push-to-talk microphone on the bar over the keys, so the letters never leave the screen. Switch to Voice-Only for a dedicated dictation pad.")
+            Text("Native Keyboard is the default: type as usual, or hold the microphone above the keys to talk. Choose Voice-Only if you mostly dictate: it swaps the letters for one large pad to hold and talk.")
         }
     }
 
@@ -253,16 +253,22 @@ struct KeyboardSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Blank Canvas & Trails")
                         .foregroundStyle(YapTheme.textPrimary)
-                    Text(canvasAndTrail)
+                    Text("What shows behind blank keys, and the ribbon behind a swipe")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("Now: \(canvasAndTrail)")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
             .accessibilityIdentifier("keyboard_canvas_and_trails")
 
-            toggle("Blend with Bottom Dock", \.blendWithBottomDock, id: "blend_dock")
+            toggle(
+                "Blend with Bottom Dock", "Fades the keyboard’s color into the strip with the Globe key. Off, it ends in a crisp edge.",
+                \.blendWithBottomDock, id: "blend_dock"
+            )
         } footer: {
-            Text("Sixteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote) Blend with Bottom Dock fades the theme’s background into the system’s strip under the keys. Turn it off for a solid background with a crisp edge. Swipe Trail Color is the trail behind your finger when you slide to type.")
+            Text("A theme changes the color and shape of the keys. There are sixteen, each with a Light and a Dark. \(themeAppearanceNote)")
         }
     }
 
@@ -294,7 +300,7 @@ struct KeyboardSettingsView: View {
             .accessibilityElement(children: .contain)
             .yapSettingRow("keyboard_pref_presets")
         } footer: {
-            Text(active?.summary ?? "Your own mix. Choosing a preset sets correction, capitals, punctuation, clicks and haptics, and leaves everything else alone.")
+            Text(active?.summary ?? "Your own mix. A preset sets correction, capitals, punctuation, clicks and haptics in one tap, and leaves everything else alone.")
         }
     }
 
@@ -334,14 +340,26 @@ struct KeyboardSettingsView: View {
 
     private var typingSection: some View {
         Section {
-            toggle("Auto-Capitalization", \.autoCapitalization, id: "auto_capitalization")
-            toggle("Auto-Correction", \.autoCorrection, id: "auto_correction")
-            toggle("Predictive Text Bar", \.predictiveTextBar, id: "predictive_bar")
-            toggle("Slide to Type", \.glideTyping, id: "glide_typing")
+            toggle(
+                "Auto-Capitalization", "Starts each sentence with a capital, and writes “I” for “i”",
+                \.autoCapitalization, id: "auto_capitalization"
+            )
+            toggle(
+                "Auto-Correction", "Fixes a likely typo when you tap Space or a punctuation mark",
+                \.autoCorrection, id: "auto_correction"
+            )
+            toggle(
+                "Predictive Text Bar", "Shows up to three suggested words above the keys. Tap one to type it.",
+                \.predictiveTextBar, id: "predictive_bar"
+            )
+            toggle(
+                "Slide to Type", "Swipe typing: glide one finger from letter to letter, then lift to type the word",
+                \.glideTyping, id: "glide_typing"
+            )
         } header: {
             Text("Typing & Autocorrect")
         } footer: {
-            Text("Slide to Type lets you slide one finger from letter to letter to enter a word; the bar offers the other words it could have been, and Delete takes the whole word back out.")
+            Text("After a swipe, the bar shows other words it could have been. Tap one to swap it in, or tap Delete once to remove the whole word.")
         }
     }
 
@@ -349,20 +367,36 @@ struct KeyboardSettingsView: View {
 
     private var feedbackSection: some View {
         Section {
-            toggle("Keyboard Clicks", \.keyboardClicks, id: "clicks")
-            toggle("Haptic Feedback", \.hapticFeedbackEnabled, id: "haptics")
+            toggle("Keyboard Clicks", "Plays a click for every key you press", \.keyboardClicks, id: "clicks")
+            toggle("Haptic Feedback", "Small taps you feel while typing", \.hapticFeedbackEnabled, id: "haptics")
             if prefs.hapticFeedbackEnabled {
-                toggle("Key Press Haptics", \.hapticKeyPress, id: "haptic_keys", indented: true)
-                toggle("Modifier & Delete Haptics", \.hapticModifiers, id: "haptic_modifiers", indented: true)
-                toggle("Trackpad Haptics", \.hapticTrackpad, id: "haptic_trackpad", indented: true)
+                toggle("Key Press Haptics", "For letters and Space", \.hapticKeyPress, id: "haptic_keys", indented: true)
+                toggle(
+                    "Modifier & Delete Haptics", "For Shift, 123, Delete, Return and the microphone",
+                    \.hapticModifiers, id: "haptic_modifiers", indented: true
+                )
+                toggle(
+                    "Trackpad Haptics", "While you move the cursor with the space bar",
+                    \.hapticTrackpad, id: "haptic_trackpad", indented: true
+                )
             }
-            toggle("Key Press Popup Callouts", \.keyPressCallouts, id: "callouts")
-            toggle("Spacebar Cursor Trackpad", \.spacebarTrackpad, id: "trackpad")
-            toggle("Spacebar Slide & Swipe Delete", \.gboardGestures, id: "gboard_gestures")
+            toggle(
+                "Key Press Popup Callouts", "Shows the letter in a bubble above your finger as you press it",
+                \.keyPressCallouts, id: "callouts"
+            )
+            toggle(
+                "Spacebar Cursor Trackpad", "Touch and hold Space, then drag to move the cursor",
+                \.spacebarTrackpad, id: "trackpad"
+            )
+            toggle(
+                "Spacebar Slide & Swipe Delete",
+                "Slide along Space to move the cursor without waiting, or drag left from ⌫ to delete whole words",
+                \.gboardGestures, id: "gboard_gestures"
+            )
         } header: {
             Text("Touch, Sound & Feedback")
         } footer: {
-            Text("Touch and hold the space bar to slide the cursor. With Spacebar Slide & Swipe Delete on, sliding along the space bar moves the cursor straight away, and sliding left from Delete removes whole words: slide back to restore them, or tap Undo afterwards.")
+            Text("Deleted too much with a swipe? Slide back to the right before you lift to restore words, or tap Undo above the keys.")
         }
     }
 
@@ -372,16 +406,15 @@ struct KeyboardSettingsView: View {
         Section {
             VoiceBridgeToggleRow()
 
-            toggle("Auto-Listen on Keyboard Open", \.autoListenOnKeyboardOpen, id: "auto_listen")
+            toggle(
+                "Auto-Listen on Keyboard Open", "Starts dictating as soon as the keyboard appears, while Voice Bridge is on",
+                \.autoListenOnKeyboardOpen, id: "auto_listen"
+            )
 
-            Picker("Stay Ready For", selection: Binding(
+            YapStudioPicker("Stay Ready For", YapSettings.keepWarmChoices, selection: Binding(
                 get: { model.settings.bridgeKeepWarmMinutes },
                 set: { model.setKeepWarmMinutes($0) }
-            )) {
-                ForEach(YapSettings.keepWarmChoices, id: \.self) { minutes in
-                    Text(YapSettings.keepWarmLabel(minutes)).tag(minutes)
-                }
-            }
+            ), note: "How long Voice Bridge stays on", name: { YapSettings.keepWarmLabel($0) })
             .accessibilityIdentifier("keyboard_pref_keep_warm")
         } header: {
             Text("Voice & Layout")
@@ -392,7 +425,7 @@ struct KeyboardSettingsView: View {
                         .foregroundStyle(YapTheme.danger)
                         .accessibilityIdentifier("voice_bridge_message")
                 }
-                Text("Voice Bridge lets you dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you’re dictating. While Yap is open, the last second stays in memory so your first word isn’t cut off, unless Privacy Lock is on.")
+                Text("Voice Bridge lets the keyboard’s microphone work in any app without opening Yap first. The microphone stays on; audio is discarded unless you’re dictating. While Yap is open, the last second stays in memory so your first word isn’t cut off, unless Privacy Lock is on.")
             }
         }
     }
@@ -401,17 +434,36 @@ struct KeyboardSettingsView: View {
 
     private var fineTuneSection: some View {
         YapFineTuneSection(page: .keyboard) {
-            toggle("Check Spelling", \.checkSpelling, id: "check_spelling")
-            toggle("Enable Caps Lock", \.enableCapsLock, id: "caps_lock")
-            toggle("Smart Punctuation", \.smartPunctuation, id: "smart_punctuation")
-            toggle("“.” Shortcut", \.periodShortcut, id: "period_shortcut")
-            toggle("Adaptive Hitboxes", \.adaptiveHitboxes, id: "adaptive_hitboxes")
-            toggle("Long-Press Accents & Alternates", \.longPressAlternates, id: "alternates")
-            toggle("One-Shot 123 & Shift Chords", \.slideChords, id: "slide_chords")
-            toggle("Show Catch-Up & Snippets Bar", \.showToolbarExtras, id: "toolbar_extras")
-            toggle("Auto-Return 123 to ABC", \.autoReturnToLetters, id: "auto_return")
+            toggle("Check Spelling", "Looks for misspelled words as you type", \.checkSpelling, id: "check_spelling")
+            toggle("Enable Caps Lock", "Double-tap Shift to keep typing in capitals", \.enableCapsLock, id: "caps_lock")
+            toggle(
+                "Smart Punctuation", "Turns straight quotes into curly ones, and two hyphens into a dash",
+                \.smartPunctuation, id: "smart_punctuation"
+            )
+            toggle("“.” Shortcut", "Double-tap Space to type a period and a space", \.periodShortcut, id: "period_shortcut")
+            toggle(
+                "Adaptive Hitboxes", "Makes the letters you are likely to type next easier to hit. The keys look the same.",
+                \.adaptiveHitboxes, id: "adaptive_hitboxes"
+            )
+            toggle(
+                "Long-Press Accents & Alternates", "Hold a key to pick an accented letter, number or symbol, such as é on E",
+                \.longPressAlternates, id: "alternates"
+            )
+            toggle(
+                "One-Shot 123 & Shift Chords",
+                "Press Shift or 123, slide onto a key and lift: one capital or symbol, then back to letters",
+                \.slideChords, id: "slide_chords"
+            )
+            toggle(
+                "Show Catch-Up & Snippets Bar", "Buttons above the Voice-Only pad for a recap of what was said, and your saved text",
+                \.showToolbarExtras, id: "toolbar_extras"
+            )
+            toggle(
+                "Auto-Return 123 to ABC", "Goes back to letters after a space, Return or an apostrophe",
+                \.autoReturnToLetters, id: "auto_return"
+            )
         } footer: {
-            Text("“.” Shortcut: double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next. With One-Shot Chords, hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back. Auto-Return switches back to letters after a space, Return or an apostrophe.")
+            Text("These are on from the start. Turn one off if it gets in your way.")
         }
     }
 
@@ -467,11 +519,14 @@ struct KeyboardSettingsView: View {
 
     private func toggle(
         _ title: String,
+        _ note: String,
         _ keyPath: WritableKeyPath<YapKeyboardPreferences, Bool>,
         id: String,
         indented: Bool = false
     ) -> some View {
-        Toggle(title, isOn: model.keyboardBinding(keyPath))
+        Toggle(isOn: model.keyboardBinding(keyPath)) {
+            YapStudioLabel(title: title, note: note)
+        }
             .padding(.leading, indented ? 18 : 0)
             .yapSettingRow("keyboard_pref_\(id)")
     }
@@ -491,7 +546,7 @@ struct SwipeTrailColorRow: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Swipe Trail Color")
                             .foregroundStyle(YapTheme.textPrimary)
-                        Text(isGlideOn ? color.title : "\(color.title) · Slide to Type is off")
+                        Text(isGlideOn ? "The ribbon behind your finger: \(color.title)" : "\(color.title) · Slide to Type is off")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

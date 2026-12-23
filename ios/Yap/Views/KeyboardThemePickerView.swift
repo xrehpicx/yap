@@ -47,7 +47,7 @@ struct KeyboardThemePickerView: View {
                         card(theme)
                     }
                 }
-                Text("Themes dress the letter keys of Native Keyboard, and color the bar and the dictation pad of Voice-Only. Every theme has a Light and a Dark of its own. Glass Blank and Phantom print no letters; 123 still shows every number and symbol.")
+                Text("Tap a theme to use it right away. It colors both Native Keyboard and Voice-Only. Auto follows Light and Dark with the app you are typing in; Light and Dark keep the theme there. Glass Blank, Phantom and Blank print no letters, for typing by touch; 123 still shows every number and symbol.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -69,7 +69,7 @@ struct KeyboardThemePickerView: View {
     /// What shows where the letters would be. Saved at once, as a theme is.
     private var canvasPicker: some View {
         YapBlankCanvasStrip(
-            look: YapStudioLook(customization: prefs.customization, theme: prefs.themeID, isDark: showsDark),
+            look: YapStudioLook(prefs, isSystemDark: colorScheme == .dark),
             mode: Binding(
                 get: { canvas },
                 set: { mode in

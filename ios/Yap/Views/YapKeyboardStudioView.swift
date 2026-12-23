@@ -24,35 +24,45 @@ private struct YapStudioFrontPage: View {
     @State private var isConfirmingReset = false
 
     var body: some View {
-        YapStudioPage(title: "Keyboard Studio", session: session, followsBlend: true) {
+        YapStudioPage(title: "Keyboard Studio", session: session, followsMode: true) {
             if let active = session.profileOverride {
                 Section {
                     YapStudioOverrideRow(active: active) { session.clearOverride() }
                 }
             }
             Section {
-                link("Keycap Craft & Legends", keycaps, systemImage: "square.grid.3x1.below.line.grid.1x2") {
+                link(
+                    "Keycap Craft & Legends", "The color, shape and lettering of the keys",
+                    now: keycaps, systemImage: "square.grid.3x1.below.line.grid.1x2") {
                     YapStudioCraftView()
                 }
                 .yapSettingRow("studio_keycaps")
-                link("Blank Canvas & Trails", canvas, systemImage: "scribble.variable") {
+                link(
+                    "Blank Canvas & Trails", "What shows behind blank keys, and the ribbon behind a swipe",
+                    now: canvas, systemImage: "scribble.variable") {
                     YapStudioCanvasView()
                 }
                 .yapSettingRow("studio_canvas_and_trails")
-                link("Ergonomics, Reed & Layouts", layout, systemImage: "hand.point.up.left") {
+                link(
+                    "Ergonomics, Reed & Layouts", "Keyboard size, letter order and one-handed reach",
+                    now: layout, systemImage: "hand.point.up.left") {
                     YapStudioErgonomicsView()
                 }
                 .yapSettingRow("studio_ergonomics")
-                link("Command Bar & Gestures", bar, systemImage: "slider.horizontal.below.rectangle") {
+                link(
+                    "Command Bar & Gestures", "Tools above the keys, and shortcuts for flicks and taps",
+                    now: bar, systemImage: "slider.horizontal.below.rectangle") {
                     YapStudioCommandBarView()
                 }
                 .yapSettingRow("studio_command_bar")
-                link("Sound, Context & Voice", sound, systemImage: "waveform.and.mic") {
+                link(
+                    "Sound, Context & Voice", "Key sounds, per-app behavior and dictation style",
+                    now: sound, systemImage: "waveform.and.mic") {
                     YapStudioVoiceView()
                 }
                 .yapSettingRow("studio_voice")
             } footer: {
-                Text("Press the keyboard above to see a key go down, or slide across it for the trail.")
+                Text("Every change shows on the keyboard above right away. Press its keys to try them, or slide across them to see the swipe trail.")
             }
             Section {
                 Button("Reset Keyboard Studio", role: .destructive) { isConfirmingReset = true }
@@ -74,16 +84,20 @@ private struct YapStudioFrontPage: View {
     }
 
     private func link<Page: View>(
-        _ title: String, _ summary: String, systemImage: String, @ViewBuilder page: @escaping () -> Page
+        _ title: String, _ what: String, now: String, systemImage: String, @ViewBuilder page: @escaping () -> Page
     ) -> some View {
         NavigationLink(destination: page) {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .foregroundStyle(YapTheme.textPrimary)
-                    Text(summary)
+                    Text(what)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Now: \(now)")
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
             } icon: {
@@ -133,9 +147,12 @@ private struct YapStudioFrontPage: View {
 struct YapKeyboardStudioHero: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    /// What is kept beside the preferences.
+    @State private var kept = YapStudioKeptLook()
 
     var body: some View {
-        let prefs = model.keyboardPreferences
+        let look = self.look
         ZStack {
             // Behind the card, so the row has no arrow of its own squeezing it.
             NavigationLink {
@@ -147,26 +164,22 @@ struct YapKeyboardStudioHero: View {
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 12) {
-                YapStudioDeckPreview(
-                    look: YapStudioLook(
-                        customization: prefs.customization, theme: prefs.themeID,
-                        isDark: prefs.themeAppearance.isDark(field: .default, fallbackIsDark: colorScheme == .dark),
-                        posture: prefs.customization.fusion.blend.map { YapVoiceKeyBlend.posture($0) } ?? .fullQwerty
-                    ),
-                    maxHeight: 180, isInteractive: false
-                )
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
+                YapStudioDeckPreview(look: look, maxHeight: 290, isInteractive: false)
+                    .frame(maxWidth: .infinity)
+                    .allowsHitTesting(false)
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Keyboard Studio")
                             .font(.headline)
                             .foregroundStyle(YapTheme.textPrimary)
-                        Text("Keycaps, layouts, gestures and sound, made yours")
+                        Text(Self.purpose)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                        Text(now(look))
+                            .font(.footnote)
+                            .foregroundStyle(.tertiary)
                     }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.forward")
@@ -176,9 +189,78 @@ struct YapKeyboardStudioHero: View {
             }
         }
         .padding(.vertical, 6)
+        .onAppear { refresh() }
+        .onChange(of: model.keyboardPreferences) { _, _ in refresh() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refresh() }
+        }
+        .task {
+            // A page that is left saves what was still waiting, a moment after this is back.
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled { refresh() }
+        }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Keyboard Studio. Keycaps, layouts, gestures and sound, made yours")
+        .accessibilityLabel("Keyboard Studio. \(Self.purpose). Now: \(now(look))")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private static let purpose = "Change how your keyboard looks, sounds and works"
+
+    private var look: YapStudioLook {
+        let prefs = model.keyboardPreferences
+        var look = YapStudioLook(prefs, isSystemDark: colorScheme == .dark)
+        kept.dress(&look)
+        look.posture = prefs.shownPosture
+        return look
+    }
+
+    private func now(_ look: YapStudioLook) -> String {
+        let keyboard = look.posture == .fullQwerty ? YapKeyboardDeckMode.abc.baseTitle : look.posture.studioTitle
+        return "\(look.theme.displayName) · \(keyboard)"
+    }
+
+    private func refresh() {
+        let next = YapStudioKeptLook(store: model.store)
+        if next != kept { kept = next }
+    }
+}
+
+/// How the keyboard looks as far as it is kept outside its preferences: the trail and the number
+/// row, the open space, the wear of the keys, and today's Vibes colors.
+struct YapStudioKeptLook: Equatable {
+    var trail = YapGlideTrailStyle.default
+    var showsNumberRow = false
+    var canvas = YapBlankCanvasMode.clean
+    var wear = YapKeycapWear()
+    var wash: [YapThemeColor] = []
+
+    init() {}
+
+    init(store: YapSharedStore) {
+        let powerPack = store.loadKeyboardPowerPackPreferences()
+        trail = powerPack.glideTrail
+        showsNumberRow = powerPack.ergonomics.showsNumberRow
+        canvas = store.loadBlankCanvasStyle().mode
+        wear = store.loadKeycapWear()
+        wash = YapBlankCanvasWash.colors(from: store.loadVibesSnapshot()) ?? []
+    }
+
+    func dress(_ look: inout YapStudioLook) {
+        // The trail's color is one of the preferences.
+        let color = look.trail.color
+        look.trail = trail
+        look.trail.color = color
+        look.showsNumberRow = showsNumberRow
+        look.canvas = canvas
+        look.wear = wear
+        look.wash = wash
+    }
+}
+
+extension YapKeyboardPreferences {
+    /// The keyboard that comes up: the Studio's blend, or Keyboard Mode where there is none.
+    var shownPosture: YapVoiceKeyBlend.Posture {
+        YapVoiceKeyBlend.posture(customization.fusion.blend(for: defaultDeckMode))
     }
 }
 
@@ -462,6 +544,8 @@ struct YapStudioPage<Rows: View>: View {
     /// Shows Reed or Voice-Only when the blend is set to one. The other pages are about the
     /// keys, and always show them.
     var followsBlend = false
+    /// Shows the keyboard that comes up, Voice-Only by Keyboard Mode as well.
+    var followsMode = false
     var showsGlide = false
     var onPress: ((YapKeySpec, YapKeyLayoutSnapshot) -> Void)?
     @ViewBuilder var rows: Rows
@@ -491,6 +575,7 @@ struct YapStudioPage<Rows: View>: View {
 
     private var preview: some View {
         var look = session.look(model: model, isSystemDark: colorScheme == .dark, followsBlend: followsBlend)
+        if followsMode { look.posture = model.keyboardPreferences.shownPosture }
         // The safelight is for a keyboard that is dark already, unless it was asked for on any.
         if session.demo == .safelight, session.customization.fields.darkroom.requiresDarkAppearance { look.isDark = true }
         return YapStudioDeckPreview(
@@ -511,30 +596,73 @@ struct YapStudioPage<Rows: View>: View {
     /// Smaller where the rows need the room: an iPhone on its side, and very large type.
     private var previewHeight: CGFloat {
         if verticalSizeClass == .compact { return 120 }
-        return dynamicTypeSize.isAccessibilitySize ? 150 : 220
+        return dynamicTypeSize.isAccessibilitySize ? 150 : 236
     }
 }
 
 extension YapStudioSession {
     func look(model: YapAppModel, isSystemDark: Bool, followsBlend: Bool = false) -> YapStudioLook {
-        let prefs = model.keyboardPreferences
-        var trail = trail
-        trail.color = prefs.glideTrailColor
-        return YapStudioLook(
-            customization: customization, theme: prefs.themeID,
-            isDark: prefs.themeAppearance.isDark(field: .default, fallbackIsDark: isSystemDark),
-            trail: trail, canvas: canvas, showsNumberRow: showsNumberRow, wear: wear,
-            posture: followsBlend ? customization.fusion.blend.map { YapVoiceKeyBlend.posture($0) } ?? .fullQwerty : .fullQwerty,
-            wash: wash
-        )
+        var look = YapStudioLook(model.keyboardPreferences, isSystemDark: isSystemDark)
+        look.customization = customization
+        let color = look.trail.color
+        look.trail = trail
+        look.trail.color = color
+        look.canvas = canvas
+        look.showsNumberRow = showsNumberRow
+        look.wear = wear
+        look.imaginesWear = true
+        look.wash = wash
+        if followsBlend, let blend = customization.fusion.blend { look.posture = YapVoiceKeyBlend.posture(blend) }
+        return look
     }
 }
 
 // MARK: - Rows
 
+/// The name of a setting, and under it what it does and how it is used.
+struct YapStudioLabel: View {
+    let title: String
+    var note: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            if let note { YapStudioNote(text: note) }
+        }
+    }
+}
+
+/// What a setting does, under its name.
+struct YapStudioNote: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The name of a setting with its value beside it, and what it does under both. The note is kept
+/// out of the label: a label of several lines sends the value to a line of its own.
+struct YapStudioValueRow: View {
+    let title: String
+    let note: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            LabeledContent(title, value: value)
+            YapStudioNote(text: note)
+        }
+    }
+}
+
 /// A slider with its name and its value over it.
 struct YapStudioSlider: View {
     let title: String
+    var note: String?
     let value: String
     @Binding var position: Double
     let range: ClosedRange<Double>
@@ -542,8 +670,11 @@ struct YapStudioSlider: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            LabeledContent(title) {
-                Text(value).monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                LabeledContent(title) {
+                    Text(value).monospacedDigit()
+                }
+                if let note { YapStudioNote(text: note) }
             }
             .accessibilityHidden(true)
             Slider(value: $position, in: range) { isEditing in
@@ -551,6 +682,7 @@ struct YapStudioSlider: View {
             }
             .accessibilityLabel(title)
             .accessibilityValue(value)
+            .accessibilityHint(note ?? "")
         }
         .padding(.vertical, 2)
     }
@@ -559,22 +691,29 @@ struct YapStudioSlider: View {
 /// A choice from a menu.
 struct YapStudioPicker<Option: Hashable>: View {
     let title: String
+    let note: String?
     let options: [Option]
     @Binding var selection: Option
     let name: (Option) -> String
 
-    init(_ title: String, _ options: [Option], selection: Binding<Option>, name: @escaping (Option) -> String) {
+    init(
+        _ title: String, _ options: [Option], selection: Binding<Option>, note: String? = nil, name: @escaping (Option) -> String
+    ) {
         self.title = title
+        self.note = note
         self.options = options
         _selection = selection
         self.name = name
     }
 
     var body: some View {
-        Picker(title, selection: $selection) {
-            ForEach(options, id: \.self) { option in
-                Text(name(option)).tag(option)
+        VStack(alignment: .leading, spacing: 0) {
+            Picker(title, selection: $selection) {
+                ForEach(options, id: \.self) { option in
+                    Text(name(option)).tag(option)
+                }
             }
+            if let note { YapStudioNote(text: note) }
         }
     }
 }
@@ -582,6 +721,7 @@ struct YapStudioPicker<Option: Hashable>: View {
 /// A choice from pictures of it, side by side.
 struct YapStudioStrip<Option: Hashable, Sample: View>: View {
     let title: String
+    var note: String?
     let options: [Option]
     @Binding var selection: Option
     var tile = CGSize(width: 62, height: 62)
@@ -590,8 +730,11 @@ struct YapStudioStrip<Option: Hashable, Sample: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            LabeledContent(title, value: name(selection))
-                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                LabeledContent(title, value: name(selection))
+                    .accessibilityHidden(true)
+                if let note { YapStudioNote(text: note) }
+            }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 10) {
@@ -655,8 +798,16 @@ struct YapStudioKeyTile: View {
 
     var body: some View {
         let painter = YapStudioPainter(look: look)
-        Canvas { context, size in
-            painter.drawDetail(of: letters, in: size, isPressed: isPressed, context: &context)
+        let focus = letters.first.flatMap { painter.snapshot.key(typing: $0) }
+        GeometryReader { place in
+            let scale: CGFloat = letters.count > 1 ? 0.76 : 1.1
+            // Lower while it is pressed: the callout needs the room over it.
+            let height: CGFloat = place.size.height * (isPressed ? 0.74 : 0.5)
+            let key = focus?.visualFrame ?? .zero
+            YapStudioKeys(
+                state: painter.keys.showing(only: letters), pressed: isPressed ? focus?.id : nil, scale: scale,
+                origin: CGPoint(x: place.size.width / 2 - key.midX * scale, y: height - key.midY * scale)
+            )
         }
         .background(painter.trayColor)
         .accessibilityHidden(true)
@@ -705,14 +856,13 @@ struct YapBlankCanvasStrip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             YapStudioStrip(
-                title: "Blank Canvas", options: YapBlankCanvasMode.allCases, selection: $mode,
+                title: "Blank Canvas",
+                note: "What shows behind the keys when your theme prints no letters: \(mode.summary.prefix(1).lowercased() + mode.summary.dropFirst())",
+                options: YapBlankCanvasMode.allCases, selection: $mode,
                 tile: CGSize(width: 104, height: 62), name: \.title
             ) { mode in
                 YapStudioCanvasTile(look: look, mode: mode)
             }
-            Text(mode.summary)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
     }
 }
@@ -754,39 +904,21 @@ struct YapStudioOverrideRow: View {
 // MARK: - Tiles, Painted
 
 extension YapStudioPainter {
-    /// A few of the keys, the first of `letters` in the middle.
-    func drawDetail(of letters: [String], in size: CGSize, isPressed: Bool, context: inout GraphicsContext) {
-        guard let focus = letters.first.flatMap(snapshot.key(typing:)) else { return }
-        var context = context
-        let scale: CGFloat = letters.count > 1 ? 0.76 : 1.1
-        context.translateBy(x: size.width / 2, y: size.height * (isPressed ? 0.74 : 0.5))
-        context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -focus.visualFrame.midX, y: -focus.visualFrame.midY)
-        let moment = YapStudioMoment(pressed: isPressed ? focus.id : nil)
-        for letter in letters {
-            guard let key = snapshot.key(typing: letter) else { continue }
-            drawKey(key, in: &context, moment: moment)
-        }
-        drawCallout(in: &context, moment: moment)
-    }
-
     /// The trail in an S across a tile, all of it as it is just as the finger arrives.
     func drawTrailSample(in size: CGSize, context: inout GraphicsContext) {
         let cap = CGRect(origin: .zero, size: size).insetBy(dx: 7, dy: 9)
-        if variant.alpha.fill.alpha > 0 {
-            drawCap(in: cap, finish: variant.alpha, isPressed: false, letterRow: 1, context: &context)
+        if !palette.hidesKeycaps {
+            drawPlainCap(in: cap, fill: Color(uiColor: palette.keyFill), context: &context)
         }
         let geometry = YapGlideTrailGeometry(lifetime: look.trail.lifetime)
         geometry.reducesMotion = true
         let steps = 40
         for step in 0...steps {
-            let share = Double(step) / Double(steps)
-            geometry.append(
-                CGPoint(
-                    x: size.width * (0.16 + 0.68 * share), y: size.height * (0.5 + 0.2 * sin(share * 2 * .pi))
-                ),
-                at: share * geometry.lifetime * 0.96
-            )
+            let share: Double = Double(step) / Double(steps)
+            let sway: Double = sin(share * 2 * Double.pi)
+            let x: CGFloat = size.width * CGFloat(0.16 + 0.68 * share)
+            let y: CGFloat = size.height * CGFloat(0.5 + 0.2 * sway)
+            geometry.append(CGPoint(x: x, y: y), at: share * geometry.lifetime * 0.96)
         }
         geometry.update(style: look.trail, now: geometry.lifetime * 0.96)
         draw(geometry, in: &context)
