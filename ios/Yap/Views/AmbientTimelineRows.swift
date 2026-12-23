@@ -200,6 +200,8 @@ struct AmbientRailRow: View {
     let isPrivacyLocked: Bool
     /// The day's color, for the wash behind an opened moment.
     var wash: Color?
+    /// `While at Office · Xcode · MediaViewer.swift`, when Trace knows. Never under Privacy Lock.
+    var context: String?
     let onToggle: () -> Void
     let onOpenPhoto: (YapVisualMoment) -> Void
     let onOpenSaved: (YapShareTimelineCard) -> Void
@@ -330,6 +332,14 @@ struct AmbientRailRow: View {
                                 .multilineTextAlignment(.leading)
                         }
                         metaLine(episode)
+                        if let context {
+                            Text(context)
+                                .font(.yap(12, relativeTo: .caption1))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(isExpanded ? 2 : 1)
+                                .truncationMode(.middle)
+                                .accessibilityIdentifier("ambient_trace_context")
+                        }
                         ForEach(Array(episode.openLoops.prefix(isExpanded ? 3 : 1).enumerated()), id: \.offset) { _, loop in
                             openLoop(loop)
                         }
@@ -648,7 +658,7 @@ struct AmbientRailRow: View {
 
 /// A stretch with nothing in it, set into the rail where it began: its time in the gutter,
 /// and what it was on a rule across the rest.
-private struct AmbientRailBreak<Rule: View>: View {
+struct AmbientRailBreak<Rule: View>: View {
     let time: Date
     @ViewBuilder var rule: Rule
 
@@ -668,7 +678,7 @@ private struct AmbientRailBreak<Rule: View>: View {
 
 /// `──── 42m quiet · nothing saved ────`, drawn as `YapTimelineGapHairlineView` draws a gap
 /// that Yap knows the reason for.
-private struct AmbientQuietRule: View {
+struct AmbientQuietRule: View {
     let label: String
 
     var body: some View {

@@ -71,6 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             BilingualSubtitles.engine.setLocked(.vault, config.ambientEncryptWithSecureEnclave)
             store?.peopleVoices.gate.setVaultOn(config.ambientEncryptWithSecureEnclave)
             BilingualSubtitles.configure(config)
+            // Held to the settings as they are the moment they change, however that came about.
+            if config != oldValue { store?.trace.apply(config) }
             if config.ambientEncryptWithSecureEnclave, !oldValue.ambientEncryptWithSecureEnclave { dropPendingEdit() }
         }
     }
@@ -128,6 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
               self.ambientController.activeMutedPeers.isEmpty else { return false }
         return AmbientSearchStream.screenAllowed(excluded: self.config.ambientExcludedApps)
     }
+    /// Ambient is muted because of where this Mac is.
+    private var mutedByPlace = false
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
     private var meetingHUDMinimized = false
@@ -590,6 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupLearned()
 
         setupStoreAndWindow()
+        setupTrace()
         setupHooksAndPanels()
         setupUpdater()
         tellAgentContextOfAmbientVault()
@@ -760,7 +765,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime ?? readBackSpanStartUptime)
         speaker.shutdown()
+        store?.trace.engine?.stop()
+        store?.trace.places?.willSleep()
+        AmbientTraceStore.shared.flush()
         onUpdater { $0.installOnQuitIfReady() }
+    }
+
+    // MARK: Ambient Trace
+
+    /// Starts Trace, which does nothing until it is switched on but let go of what has had its time.
+    private func setupTrace() {
+        guard let trace = store?.trace else { return }
+        let identity = AmbientTraceEngine.Identity(
+            id: PhoneSyncNetwork.macID, name: PhoneSyncNetwork.macName, deviceClass: MacBattery.level == nil ? .mac : .macPortable)
+        let engine = AmbientTraceEngine(
+            environment: .live(ambientMuted: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe }),
+            store: .shared, identity: identity)
+        let places = AmbientTracePlaces(environment: .live(), store: .shared, identity: identity)
+        places.onPolicy = { [weak self, weak engine] policy in
+            engine?.setPausedByPlace(policy != .record)
+            let pausing = policy == .pause
+            guard let self else { return }
+            // Ambient is only let listen again by leaving if arriving is what muted it.
+            if pausing, !self.ambientController.isPrivacyMutedOrAboutToBe {
+                self.mutedByPlace = true
+                self.ambientController.setPrivacyMuted(true, durationSeconds: nil)
+            } else if !pausing, self.mutedByPlace {
+                self.mutedByPlace = false
+                self.ambientController.setPrivacyMuted(false, durationSeconds: nil)
+            }
+        }
+        trace.update = { [weak store] change in store?.updateConfig(change) }
+        trace.start(engine: engine, places: places, identity: identity, config: config)
+
+        func on(_ center: NotificationCenter, _ names: [Notification.Name], _ body: @escaping () -> Void) {
+            for name in names { center.addObserver(forName: name, object: nil, queue: .main) { _ in body() } }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        on(workspace, [NSWorkspace.didActivateApplicationNotification]) { [weak engine] in engine?.appActivated() }
+        on(workspace, [NSWorkspace.willSleepNotification]) { [weak places] in places?.willSleep() }
+        on(workspace, [NSWorkspace.didWakeNotification]) { [weak places] in places?.didWake() }
+        let away = [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification]
+        on(workspace, away) { [weak engine] in engine?.suspend() }
+        let back = [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification]
+        on(workspace, back) { [weak engine] in engine?.resume() }
+        on(DistributedNotificationCenter.default(), [Notification.Name("com.apple.screenIsLocked")]) { [weak engine, weak trace] in
+            engine?.suspend()
+            trace?.relock()
+        }
+        on(DistributedNotificationCenter.default(), [Notification.Name("com.apple.screenIsUnlocked")]) { [weak engine] in engine?.resume() }
+        on(.default, [.NSCalendarDayChanged]) { AmbientTraceStore.shared.prune() }
+    }
+
+    /// Trace for a paired iPhone.
+    private func phoneSyncTraceHost() -> PhoneSyncTraceHost {
+        PhoneSyncTraceHost(
+            store: .shared,
+            state: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return PhoneSyncTraceHost.State() }
+                    return PhoneSyncTraceHost.State(
+                        enabled: self.config.traceEnabled, keepsDeviceEvents: self.config.tracePhoneEvents,
+                        vaultLocked: self.config.ambientEncryptWithSecureEnclave)
+                }
+            },
+            received: { [weak self] request, isNearby in
+                await MainActor.run {
+                    self?.store?.trace.somethingWasForgotten()
+                    if isNearby { self?.store?.trace.places?.adopt(from: request.events) }
+                }
+            })
     }
 
     // MARK: Same Place (Handoff from the iPhone)
@@ -2379,6 +2453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             parity: phoneSyncParityHost(),
             remote: phoneSyncRemoteHost(),
             selectionEnvironment: .live(),
+            trace: phoneSyncTraceHost(),
             // Settings → Models shows an iPhone's samples as they come in.
             phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
         )
@@ -4723,6 +4798,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(rewrite)
         }
 
+        if config.traceEnabled, let trace = store?.trace {
+            menu.addItem(.separator())
+            let root = menuItem(trace.statusLine, symbol: AmbientLedgerKind.activity.symbol)
+            let sub = NSMenu()
+            if trace.isPaused {
+                sub.addItem(menuItem("Resume Activity", symbol: "play.circle", action: #selector(resumeTraceFromMenu)))
+            } else {
+                sub.addItem(menuItem("Pause for 15 Minutes", symbol: "clock", action: #selector(pauseTrace15mFromMenu)))
+                sub.addItem(menuItem("Pause for 1 Hour", symbol: "clock", action: #selector(pauseTrace1hFromMenu)))
+                sub.addItem(menuItem("Pause Until Tomorrow", symbol: "moon", action: #selector(pauseTraceTomorrowFromMenu)))
+            }
+            // The app in front stays in front while Yap's menu is open.
+            if let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier, let name = app.localizedName,
+               id != Bundle.main.bundleIdentifier, !config.traceExcludedApps.contains(id)
+            {
+                sub.addItem(.separator())
+                let exclude = menuItem("Exclude \(Self.truncated(name, to: 30))", symbol: "eye.slash", action: #selector(excludeFromTraceFromMenu(_:)))
+                exclude.representedObject = id
+                sub.addItem(exclude)
+            }
+            root.submenu = sub
+            menu.addItem(root)
+        }
+
         if config.ambientEnabled {
             menu.addItem(.separator())
             let ambSnap = ambientController.snapshot
@@ -5056,6 +5155,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 hud.show(.speaking(paused: true, rate: speaker.playbackRate))
             }
         }
+    }
+
+    @objc private func pauseTrace15mFromMenu() { store?.trace.pause(for: 15 * 60) }
+    @objc private func pauseTrace1hFromMenu() { store?.trace.pause(for: 60 * 60) }
+    @objc private func pauseTraceTomorrowFromMenu() { store?.trace.pauseUntilTomorrow() }
+    @objc private func resumeTraceFromMenu() { store?.trace.resume() }
+    @objc private func excludeFromTraceFromMenu(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { store?.trace.excludeApp(id) }
     }
 
     @objc private func copyDictation(_ sender: NSMenuItem) {
@@ -5500,7 +5607,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.editObserver.cancel()
                 }
                 if self.store?.ambientSnapshot != snapshot {
+                    let wasMuted = self.store?.ambientSnapshot.isPrivacyMuted
                     self.store?.ambientSnapshot = snapshot
+                    if wasMuted != snapshot.isPrivacyMuted { self.store?.trace.engine?.privacyChanged() }
                 }
                 if self.store?.activeAmbientMutedPeers != snapshot.activeMutedPeerNames {
                     self.store?.activeAmbientMutedPeers = snapshot.activeMutedPeerNames

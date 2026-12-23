@@ -448,6 +448,29 @@ struct Config: Codable, Equatable {
     /// Encrypt Ambient moments on disk with this Mac's Secure Enclave chip (Apple Silicon / T2)
     /// and require Touch ID per access to decrypt and view.
     var ambientEncryptWithSecureEnclave = false
+    /// Ambient Trace: which app and document was in front, and nothing that was in it. Off until
+    /// it is switched on, and so are Places and Neighbourhood Names, each by itself.
+    var traceEnabled = false
+    var tracePlaces = false
+    /// Asks Apple Maps what a place nobody named is called, with a position blurred to about 1 km.
+    var traceNeighborhoodNames = false
+    /// One to three terms from what is on screen, read once and thrown away. Off is Strict: the
+    /// contents of a window are never read.
+    var traceTopics = true
+    var traceWebsiteNames = true
+    /// Bundle identifiers left out of Trace only. `ambientExcludedApps` are left out of it as well.
+    var traceExcludedApps: [String] = []
+    /// `github.com`, and every site under it.
+    var traceExcludedHosts: [String] = []
+    /// 7 or 30. 0 keeps Trace in memory until Yap quits, and nothing of it is written or synced.
+    var traceRetentionDays = 7
+    var traceShowInAll = false
+    /// Snaps, scans, dictations and places from a paired iPhone.
+    var tracePhoneEvents = true
+    /// What to call where a Mac that never moves stands.
+    var traceDeskLabel = ""
+    /// Seconds since 1970. Outlives a relaunch, or quitting Yap would end a pause.
+    var tracePausedUntil: Double = 0
     /// Broadcast a lightweight Bonjour/AWDL presence flag (`amb=1`) while Ambient is actively
     /// listening so nearby Yap users know and can self-mute without pairing.
     var broadcastAmbientPresence = true
@@ -614,6 +637,19 @@ struct Config: Codable, Equatable {
         ambientExcludedApps = decode([String].self, forKey: .ambientExcludedApps, default: ambientExcludedApps)
         ambientEncryptWithSecureEnclave = decode(
             Bool.self, forKey: .ambientEncryptWithSecureEnclave, default: ambientEncryptWithSecureEnclave)
+        traceEnabled = decode(Bool.self, forKey: .traceEnabled, default: false)
+        tracePlaces = decode(Bool.self, forKey: .tracePlaces, default: false)
+        traceNeighborhoodNames = decode(Bool.self, forKey: .traceNeighborhoodNames, default: false)
+        traceTopics = decode(Bool.self, forKey: .traceTopics, default: true)
+        traceWebsiteNames = decode(Bool.self, forKey: .traceWebsiteNames, default: true)
+        traceExcludedApps = decode([String].self, forKey: .traceExcludedApps, default: [])
+        traceExcludedHosts = decode([String].self, forKey: .traceExcludedHosts, default: [])
+        let retention = decode(Int.self, forKey: .traceRetentionDays, default: 7)
+        traceRetentionDays = [0, 7, 30].contains(retention) ? retention : 7
+        traceShowInAll = decode(Bool.self, forKey: .traceShowInAll, default: false)
+        tracePhoneEvents = decode(Bool.self, forKey: .tracePhoneEvents, default: true)
+        traceDeskLabel = String(decode(String.self, forKey: .traceDeskLabel, default: "").prefix(48))
+        tracePausedUntil = decode(Double.self, forKey: .tracePausedUntil, default: 0)
         broadcastAmbientPresence = decode(
             Bool.self, forKey: .broadcastAmbientPresence, default: broadcastAmbientPresence)
         let decodedBudget = decode(Double.self, forKey: .meetingStorageBudgetGB, default: meetingStorageBudgetGB)

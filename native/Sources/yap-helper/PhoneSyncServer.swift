@@ -166,6 +166,20 @@ enum PhoneSyncNetwork {
     }
 
     /// `100.64.0.0/10` (RFC 6598), the range Tailscale hands out.
+    /// Two private IPv4 addresses with the first three numbers in common. Not over Tailscale, which
+    /// reaches this Mac from anywhere.
+    static func isSameNetwork(_ one: NWEndpoint.Host, _ other: NWEndpoint.Host) -> Bool {
+        func octets(_ host: NWEndpoint.Host) -> [UInt8]? {
+            switch host {
+            case .ipv4(let address): return Array(address.rawValue)
+            case .ipv6(let address): return address.asIPv4.map { Array($0.rawValue) }
+            default: return nil
+            }
+        }
+        guard let one = octets(one), let other = octets(other), isPrivateIPv4(one), !isTailscaleIPv4(one) else { return false }
+        return one.prefix(3) == other.prefix(3)
+    }
+
     static func isTailscaleIPv4(_ octets: [UInt8]) -> Bool {
         octets.count == 4 && octets[0] == 100 && (octets[1] & 0xC0) == 64
     }
@@ -734,6 +748,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             info.isLinkLocal = PhoneSyncNetwork.isLinkLocal(remote) || (dialed.map(PhoneSyncNetwork.isLinkLocal) ?? false)
             info.isPeerToPeer = PhoneSyncNetwork.isPeerToPeer(
                 remote, interfaces: session.connection.currentPath?.availableInterfaces.map(\.name) ?? [])
+            info.isSameNetwork = dialed.map { PhoneSyncNetwork.isSameNetwork($0, remote) } ?? false
         }
         // A whole take, a piece of a stream or the end of one: the recognizer or the LLM is asked.
         let isCompute = PhoneSyncComputeRoute.isWork(request.path) || PhoneSyncParityExtraRoute.isServed(request.path)

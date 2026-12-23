@@ -57,6 +57,10 @@
 	<string>Yap can optionally use Apple's built-in on-device speech recognition as a local fallback.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Protect your Ambient transcripts and Quick Catch-Up summaries with Privacy Lock.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>With Places on, Yap notes when you arrive at or leave a place you have named, so your Ambient timeline can say where a moment happened. Only the place's name is kept, never your position. If Neighbourhood Names is on, a position blurred to about a kilometre is sent to Apple Maps to look up the name.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>With Places on, Yap notes arrivals and departures even when it is closed, so your Ambient timeline can say where a moment happened. Only the place's name is kept, never your position. If Neighbourhood Names is on, a position blurred to about a kilometre is sent to Apple Maps to look up the name.</string>
 	<key>NSUserActivityTypes</key>
 	<array>
 		<string>com.yap-dictate.activity.meeting-playback</string>

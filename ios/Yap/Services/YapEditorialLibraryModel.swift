@@ -131,6 +131,16 @@ final class YapEditorialLibraryModel: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] next in self?.updateAmbient { $0.update(gaps: next) } }
             .store(in: &subscriptions)
+
+        let trace = YapTraceService.shared
+        trace.$events.combineLatest(trace.$settings, privacyLock)
+            .map {
+                YapAmbientTimeline.traceByDay(
+                    $0, isPrivacyLocked: $2, showsPlacesInAll: $1.showsPlacesInAll, showsWorkInAll: $1.showsWorkInAll)
+            }
+            .removeDuplicates()
+            .sink { [weak self] next in self?.updateAmbient { $0.update(trace: next) } }
+            .store(in: &subscriptions)
     }
 
     private func updateSavedCards(_ cards: [YapShareTimelineCard]) {

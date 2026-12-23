@@ -157,7 +157,13 @@ final class SessionFolder {
         }
         defer { closedir(stream) }
         var names: [String] = []
-        while let entry = readdir(stream) {
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                // The end, or as far as it got: half a list must not pass for all of it.
+                guard errno == 0 else { throw Failure.io(errno) }
+                break
+            }
             let name = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
                 String(decoding: bytes.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
             }
@@ -169,6 +175,14 @@ final class SessionFolder {
     /// The folder called `name` in this one, or nil when there is no real folder of that name.
     func subfolder(_ name: String) -> SessionFolder? {
         Self.isSafeName(name) ? listedSubfolder(name) : nil
+    }
+
+    /// `subfolder` that says why there is none to open.
+    func openSubfolder(_ name: String) throws -> SessionFolder {
+        guard Self.isSafeName(name) else { throw Failure.unsafeName }
+        let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard child >= 0 else { throw Failure.io(errno) }
+        return SessionFolder(descriptor: child)
     }
 
     /// `subfolder` for a name that came from `names()`: an entry of this folder whatever it looks like.

@@ -742,6 +742,29 @@ final class YapPhoneSyncE2EETests: XCTestCase {
         XCTAssertEqual(old.acted, [])
     }
 
+    /// The strict one seals from the first request, and what it learns counts for the others.
+    func testTheStrictTransportSealsAtOnceAndSharesWhatItKnows() async throws {
+        let mac = FakeMac(token: token, sealing: true, now: at)
+        let transport = transport(mac), strict = transport.requiringEncryption
+        let answer = try await strict.send(request("/v1/trace"), to: self.mac, timeout: 5)
+        XCTAssertEqual(String(decoding: answer.body, as: UTF8.self), "sealed:private words")
+        assertNothingWasSentInTheClear(mac.requests)
+        _ = try await send(request("/v1/sync"), transport)
+        XCTAssertEqual(mac.requests.map(\.path), [E2EE.helloPath, "/v1/trace", "/v1/sync"])
+        assertNothingWasSentInTheClear(mac.requests)
+
+        let old = FakeMac(token: token, sealing: false, now: at)
+        let mixed = self.transport(old)
+        do {
+            _ = try await mixed.requiringEncryption.send(request("/v1/trace"), to: self.mac, timeout: 5)
+            XCTFail("sent to a Mac that cannot open it")
+        } catch { XCTAssertEqual(error as? YapPeerSyncError, YapPhoneSyncE2EETransport.noLongerSealed) }
+        XCTAssertEqual(old.acted, [])
+        // What may go to such a Mac still does.
+        let plain = try await send(request("/v1/sync"), mixed)
+        XCTAssertEqual(plain, "plain:private words")
+    }
+
     func testAForgedHintDoesNotLockOutABuild12Mac() async throws {
         let old = FakeMac(token: token, sealing: false, now: at)
         old.tamper = { _, answer in

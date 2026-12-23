@@ -1,0 +1,2493 @@
+{
+ "about": "Ambient Trace, version 1. Read by YapTraceContractTests and AmbientTraceContractTests: both platforms give exactly these answers.",
+ "v": 1,
+ "keys": {
+  "event": [
+   "v",
+   "id",
+   "kind",
+   "start",
+   "end",
+   "rev",
+   "expires",
+   "deviceId",
+   "deviceName",
+   "deviceClass",
+   "work",
+   "place",
+   "device"
+  ],
+  "work": [
+   "appId",
+   "app",
+   "title",
+   "host",
+   "topic",
+   "depth",
+   "switches"
+  ],
+  "place": [
+   "placeId",
+   "label",
+   "precision",
+   "devices"
+  ],
+  "device": [
+   "type",
+   "ref",
+   "count",
+   "words"
+  ],
+  "placeName": [
+   "id",
+   "label",
+   "symbol",
+   "policy",
+   "rev",
+   "deleted"
+  ],
+  "range": [
+   "from",
+   "to"
+  ],
+  "request": [
+   "v",
+   "deviceId",
+   "deviceName",
+   "deviceClass",
+   "cursor",
+   "events",
+   "forgotten",
+   "forgottenRanges",
+   "places"
+  ],
+  "response": [
+   "v",
+   "macId",
+   "macName",
+   "cursor",
+   "events",
+   "forgotten",
+   "forgottenRanges",
+   "places",
+   "more",
+   "locked"
+  ]
+ },
+ "events": [
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000001",
+   "kind": "work",
+   "start": 1797930000,
+   "rev": 1797930840,
+   "expires": 1798534800,
+   "deviceId": "mac-studio-1",
+   "deviceName": "Mac Studio",
+   "deviceClass": "mac",
+   "end": 1797930840,
+   "work": {
+    "appId": "com.apple.dt.Xcode",
+    "app": "Xcode",
+    "depth": "topic",
+    "switches": 3,
+    "title": "MediaViewer.swift",
+    "topic": "AVPlayer, HDR"
+   }
+  },
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000002",
+   "kind": "work",
+   "start": 1797930900,
+   "rev": 1797931440,
+   "expires": 1798535700,
+   "deviceId": "mac-studio-1",
+   "deviceName": "Mac Studio",
+   "deviceClass": "mac",
+   "end": 1797931440,
+   "work": {
+    "appId": "com.apple.Safari",
+    "app": "Safari",
+    "depth": "metadata",
+    "switches": 0,
+    "host": "github.com"
+   }
+  },
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000003",
+   "kind": "work",
+   "start": 1797931500,
+   "rev": 1797931800,
+   "expires": 1798536300,
+   "deviceId": "mac-studio-1",
+   "deviceName": "Mac Studio",
+   "deviceClass": "mac",
+   "work": {
+    "appId": "com.apple.Terminal",
+    "app": "Terminal",
+    "depth": "metadata",
+    "switches": 0,
+    "title": "yap"
+   }
+  },
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000004",
+   "kind": "place",
+   "start": 1797929400,
+   "rev": 1797929400,
+   "expires": 1798534200,
+   "deviceId": "iphone-1",
+   "deviceName": "iPhone",
+   "deviceClass": "iphone",
+   "place": {
+    "placeId": "00000000-0000-4000-8000-000000000900",
+    "label": "Office",
+    "precision": "named",
+    "devices": [
+     "iphone-1"
+    ]
+   }
+  },
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000005",
+   "kind": "place",
+   "start": 1797929700,
+   "rev": 1797960000,
+   "expires": 1798534500,
+   "deviceId": "macbook-1",
+   "deviceName": "MacBook Pro",
+   "deviceClass": "macPortable",
+   "end": 1797960000,
+   "place": {
+    "label": "Mitte",
+    "precision": "neighborhood",
+    "devices": [
+     "macbook-1"
+    ]
+   }
+  },
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000006",
+   "kind": "device",
+   "start": 1797930060,
+   "rev": 1797930060,
+   "expires": 1798534860,
+   "deviceId": "iphone-1",
+   "deviceName": "iPhone",
+   "deviceClass": "iphone",
+   "end": 1797930060,
+   "device": {
+    "type": "snap",
+    "ref": "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+   }
+  },
+  {
+   "v": 1,
+   "id": "00000000-0000-4000-8000-000000000007",
+   "kind": "device",
+   "start": 1797930120,
+   "rev": 1797930180,
+   "expires": 1798534920,
+   "deviceId": "iphone-1",
+   "deviceName": "iPhone",
+   "deviceClass": "iphone",
+   "end": 1797930180,
+   "device": {
+    "type": "dictation",
+    "count": 2,
+    "words": 57
+   }
+  }
+ ],
+ "cleaning": [
+  {
+   "name": "keys that are not in the contract are not read",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR",
+     "path": "/Users/a/b.swift",
+     "query": "q",
+     "clipboard": "copied",
+     "body": "page"
+    },
+    "latitude": 52.5,
+    "longitude": 13.4,
+    "url": "https://x.test/?q=1",
+    "text": "everything on screen"
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   }
+  },
+  {
+   "name": "a browser never has a title",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "work",
+    "start": 1797930900,
+    "rev": 1797931440,
+    "expires": 1798535700,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797931440,
+    "work": {
+     "appId": "com.apple.Safari",
+     "app": "Safari",
+     "depth": "metadata",
+     "switches": 0,
+     "host": "github.com",
+     "title": "Pull requests"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "work",
+    "start": 1797930900,
+    "rev": 1797931440,
+    "expires": 1798535700,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797931440,
+    "work": {
+     "appId": "com.apple.Safari",
+     "app": "Safari",
+     "depth": "metadata",
+     "switches": 0,
+     "host": "github.com"
+    }
+   }
+  },
+  {
+   "name": "a page's whole address becomes its host",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "work",
+    "start": 1797930900,
+    "rev": 1797931440,
+    "expires": 1798535700,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797931440,
+    "work": {
+     "appId": "com.apple.Safari",
+     "app": "Safari",
+     "depth": "metadata",
+     "switches": 0,
+     "host": "https://www.github.com/yap/pull/3?tab=files#diff"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "work",
+    "start": 1797930900,
+    "rev": 1797931440,
+    "expires": 1798535700,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797931440,
+    "work": {
+     "appId": "com.apple.Safari",
+     "app": "Safari",
+     "depth": "metadata",
+     "switches": 0,
+     "host": "github.com"
+    }
+   }
+  },
+  {
+   "name": "a host with a port is dropped",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "work",
+    "start": 1797930900,
+    "rev": 1797931440,
+    "expires": 1798535700,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797931440,
+    "work": {
+     "appId": "com.apple.Safari",
+     "app": "Safari",
+     "depth": "metadata",
+     "switches": 0,
+     "host": "http://github.com:8080/a"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "work",
+    "start": 1797930900,
+    "rev": 1797931440,
+    "expires": 1798535700,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797931440,
+    "work": {
+     "appId": "com.apple.Safari",
+     "app": "Safari",
+     "depth": "metadata",
+     "switches": 0
+    }
+   }
+  },
+  {
+   "name": "a title about a password is dropped",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "metadata",
+     "switches": 0,
+     "title": "Reset your password"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "metadata",
+     "switches": 0
+    }
+   }
+  },
+  {
+   "name": "strict has no topic",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "metadata",
+     "switches": 0,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "metadata",
+     "switches": 0,
+     "title": "MediaViewer.swift"
+    }
+   }
+  },
+  {
+   "name": "a page's words are not a reference",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000006",
+    "kind": "device",
+    "start": 1797930060,
+    "rev": 1797930060,
+    "expires": 1798534860,
+    "deviceId": "iphone-1",
+    "deviceName": "iPhone",
+    "deviceClass": "iphone",
+    "end": 1797930060,
+    "device": {
+     "type": "snap",
+     "ref": "notes from the whiteboard"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000006",
+    "kind": "device",
+    "start": 1797930060,
+    "rev": 1797930060,
+    "expires": 1798534860,
+    "deviceId": "iphone-1",
+    "deviceName": "iPhone",
+    "deviceClass": "iphone",
+    "end": 1797930060,
+    "device": {
+     "type": "snap"
+    }
+   }
+  },
+  {
+   "name": "a place that is a position is not one",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000004",
+    "kind": "place",
+    "start": 1797929400,
+    "rev": 1797929400,
+    "expires": 1798534200,
+    "deviceId": "iphone-1",
+    "deviceName": "iPhone",
+    "deviceClass": "iphone",
+    "place": {
+     "label": "52.5200, 13.4050",
+     "precision": "named",
+     "devices": [
+      "iphone-1"
+     ]
+    }
+   },
+   "out": null
+  },
+  {
+   "name": "nothing is kept longer than 30 days",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1832490000,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1800522000,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   }
+  },
+  {
+   "name": "an id is a UUID",
+   "in": {
+    "v": 1,
+    "id": "MediaViewer.swift",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": null
+  },
+  {
+   "name": "another version",
+   "in": {
+    "v": 2,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": null
+  },
+  {
+   "name": "a kind without its part",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797930840
+   },
+   "out": null
+  },
+  {
+   "name": "only a Mac has work",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "iphone",
+    "end": 1797930840,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": null
+  },
+  {
+   "name": "an end before the start",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1797929999,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": null
+  },
+  {
+   "name": "work longer than a day",
+   "in": {
+    "v": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "work",
+    "start": 1797930000,
+    "rev": 1797930840,
+    "expires": 1798534800,
+    "deviceId": "mac-studio-1",
+    "deviceName": "Mac Studio",
+    "deviceClass": "mac",
+    "end": 1798102800,
+    "work": {
+     "appId": "com.apple.dt.Xcode",
+     "app": "Xcode",
+     "depth": "topic",
+     "switches": 3,
+     "title": "MediaViewer.swift",
+     "topic": "AVPlayer, HDR"
+    }
+   },
+   "out": null
+  }
+ ],
+ "titles": [
+  {
+   "in": "MediaViewer.swift \u2014 yap",
+   "out": "MediaViewer.swift \u2014 yap"
+  },
+  {
+   "in": "  Two\nlines\tand\u0007 a bell ",
+   "out": "Two lines and a bell"
+  },
+  {
+   "in": "Cafe\u0301 plan",
+   "out": "Caf\u00e9 plan"
+  },
+  {
+   "in": "plan\u202e\u200b.md",
+   "out": "plan.md"
+  },
+  {
+   "in": "~/work/client/plan.md",
+   "out": "plan.md"
+  },
+  {
+   "in": "Inbox maya@example.com",
+   "out": "Inbox"
+  },
+  {
+   "in": "maya@example.com",
+   "out": null
+  },
+  {
+   "in": "notes https://example.com/a?page=2",
+   "out": "notes"
+  },
+  {
+   "in": "example.com/orders?id=7 orders",
+   "out": "orders"
+  },
+  {
+   "in": "Your code is 482913",
+   "out": "Your code is"
+  },
+  {
+   "in": "Build 4821 failed",
+   "out": "Build failed"
+  },
+  {
+   "in": "sk-abcdEFGH1234ijkl notes",
+   "out": "notes"
+  },
+  {
+   "in": "1Password \u2014 Vault",
+   "out": null
+  },
+  {
+   "in": "Enter your one-time code",
+   "out": null
+  },
+  {
+   "in": "API key settings",
+   "out": null
+  },
+  {
+   "in": "482 913",
+   "out": null
+  },
+  {
+   "in": "\u2014",
+   "out": null
+  },
+  {
+   "in": "",
+   "out": null
+  },
+  {
+   "in": "notes https://example.com/a?token=abc",
+   "out": null
+  },
+  {
+   "in": "/Users/maya/Secret Project/x",
+   "out": null
+  },
+  {
+   "in": "/Users/maya/Client Project/x",
+   "out": "x"
+  }
+ ],
+ "hosts": [
+  {
+   "in": "https://www.GitHub.com/yap/pull/3?tab=files#diff",
+   "out": "github.com"
+  },
+  {
+   "in": "docs.swift.org",
+   "out": "docs.swift.org"
+  },
+  {
+   "in": "http://example.com:8080/",
+   "out": null
+  },
+  {
+   "in": "https://user:pass@example.com/",
+   "out": null
+  },
+  {
+   "in": "https://127.0.0.1/",
+   "out": null
+  },
+  {
+   "in": "http://[::1]/",
+   "out": null
+  },
+  {
+   "in": "http://localhost/admin",
+   "out": null
+  },
+  {
+   "in": "localhost",
+   "out": null
+  },
+  {
+   "in": "192.168.1.4",
+   "out": null
+  },
+  {
+   "in": "0x7f.0.0.0x1",
+   "out": null
+  },
+  {
+   "in": "printer.local",
+   "out": null
+  },
+  {
+   "in": "file:///Users/maya/x.html",
+   "out": null
+  },
+  {
+   "in": "about:blank",
+   "out": null
+  },
+  {
+   "in": "example.com:443",
+   "out": null
+  },
+  {
+   "in": "example.com/path",
+   "out": null
+  },
+  {
+   "in": "user@example.com",
+   "out": null
+  },
+  {
+   "in": "3f2504e04f8911d39a0c0305e82c3301.example.com",
+   "out": null
+  },
+  {
+   "in": "intranet",
+   "out": null
+  },
+  {
+   "in": "",
+   "out": null
+  }
+ ],
+ "labels": [
+  {
+   "in": "Office",
+   "out": "Office"
+  },
+  {
+   "in": " Blue\nBottle ",
+   "out": "Blue Bottle"
+  },
+  {
+   "in": "52.5200, 13.4050",
+   "out": null
+  },
+  {
+   "in": "48.137154 11.576124",
+   "out": null
+  },
+  {
+   "in": "52\u00b0 31\u2032 N",
+   "out": null
+  },
+  {
+   "in": "",
+   "out": null
+  },
+  {
+   "in": "\u00b7\u00b7\u00b7",
+   "out": null
+  },
+  {
+   "in": "Room 12",
+   "out": "Room 12"
+  }
+ ],
+ "wire": {
+  "request": {
+   "v": 1,
+   "deviceId": "iphone-1",
+   "deviceName": "iPhone",
+   "deviceClass": "iphone",
+   "cursor": 1797843600,
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000004",
+     "kind": "place",
+     "start": 1797929400,
+     "rev": 1797929400,
+     "expires": 1798534200,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "place": {
+      "placeId": "00000000-0000-4000-8000-000000000900",
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ]
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000006",
+     "kind": "device",
+     "start": 1797930060,
+     "rev": 1797930060,
+     "expires": 1798534860,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797930060,
+     "device": {
+      "type": "snap",
+      "ref": "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000007",
+     "kind": "device",
+     "start": 1797930120,
+     "rev": 1797930180,
+     "expires": 1798534920,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797930180,
+     "device": {
+      "type": "dictation",
+      "count": 2,
+      "words": 57
+     }
+    }
+   ],
+   "forgotten": [
+    "00000000-0000-4000-8000-000000000050"
+   ],
+   "forgottenRanges": [
+    {
+     "from": 1797922800,
+     "to": 1797926400
+    }
+   ],
+   "places": [
+    {
+     "id": "00000000-0000-4000-8000-000000000900",
+     "label": "Office",
+     "symbol": "building.2",
+     "policy": "record",
+     "rev": 1797930000,
+     "deleted": false
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000901",
+     "label": "Home",
+     "symbol": "house",
+     "policy": "pause",
+     "rev": 1797930000,
+     "deleted": false
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000902",
+     "label": "",
+     "symbol": "mappin.and.ellipse",
+     "policy": "record",
+     "rev": 1797930005,
+     "deleted": true
+    }
+   ]
+  },
+  "response": {
+   "v": 1,
+   "macId": "mac-studio-1",
+   "macName": "Mac Studio",
+   "cursor": 1797931800,
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000001",
+     "kind": "work",
+     "start": 1797930000,
+     "rev": 1797930840,
+     "expires": 1798534800,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930840,
+     "work": {
+      "appId": "com.apple.dt.Xcode",
+      "app": "Xcode",
+      "depth": "topic",
+      "switches": 3,
+      "title": "MediaViewer.swift",
+      "topic": "AVPlayer, HDR"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000002",
+     "kind": "work",
+     "start": 1797930900,
+     "rev": 1797931440,
+     "expires": 1798535700,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797931440,
+     "work": {
+      "appId": "com.apple.Safari",
+      "app": "Safari",
+      "depth": "metadata",
+      "switches": 0,
+      "host": "github.com"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000003",
+     "kind": "work",
+     "start": 1797931500,
+     "rev": 1797931800,
+     "expires": 1798536300,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "work": {
+      "appId": "com.apple.Terminal",
+      "app": "Terminal",
+      "depth": "metadata",
+      "switches": 0,
+      "title": "yap"
+     }
+    }
+   ],
+   "more": false,
+   "locked": false,
+   "forgotten": [
+    "00000000-0000-4000-8000-000000000050"
+   ],
+   "forgottenRanges": [
+    {
+     "from": 1797922800,
+     "to": 1797926400
+    }
+   ],
+   "places": [
+    {
+     "id": "00000000-0000-4000-8000-000000000900",
+     "label": "Office",
+     "symbol": "building.2",
+     "policy": "record",
+     "rev": 1797930000,
+     "deleted": false
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000901",
+     "label": "Home",
+     "symbol": "house",
+     "policy": "pause",
+     "rev": 1797930000,
+     "deleted": false
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000902",
+     "label": "",
+     "symbol": "mappin.and.ellipse",
+     "policy": "record",
+     "rev": 1797930005,
+     "deleted": true
+    }
+   ]
+  },
+  "lockedResponse": {
+   "v": 1,
+   "macId": "mac-studio-1",
+   "macName": "Mac Studio",
+   "cursor": 0,
+   "events": [],
+   "more": false,
+   "locked": true,
+   "forgotten": [
+    "00000000-0000-4000-8000-000000000050"
+   ],
+   "forgottenRanges": [
+    {
+     "from": 1797922800,
+     "to": 1797926400
+    }
+   ],
+   "places": [
+    {
+     "id": "00000000-0000-4000-8000-000000000900",
+     "label": "Office",
+     "symbol": "building.2",
+     "policy": "record",
+     "rev": 1797930000,
+     "deleted": false
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000901",
+     "label": "Home",
+     "symbol": "house",
+     "policy": "pause",
+     "rev": 1797930000,
+     "deleted": false
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000902",
+     "label": "",
+     "symbol": "mappin.and.ellipse",
+     "policy": "record",
+     "rev": 1797930005,
+     "deleted": true
+    }
+   ]
+  }
+ },
+ "work": [
+  {
+   "name": "a look at something else is one switch",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode",
+     "title": "A.swift"
+    },
+    {
+     "at": 1797930060,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack"
+    },
+    {
+     "at": 1797930063,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode",
+     "title": "A.swift"
+    },
+    {
+     "at": 1797930100,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930100,
+     "switches": 1,
+     "title": "A.swift"
+    }
+   ]
+  },
+  {
+   "name": "under five seconds was never there",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack"
+    },
+    {
+     "at": 1797930004,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": []
+  },
+  {
+   "name": "five seconds is enough",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack"
+    },
+    {
+     "at": 1797930005,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Slack",
+     "start": 1797930000,
+     "end": 1797930005,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "five seconds elsewhere is not a glance",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930060,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack"
+    },
+    {
+     "at": 1797930065,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930100,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930060,
+     "switches": 0
+    },
+    {
+     "app": "Slack",
+     "start": 1797930060,
+     "end": 1797930065,
+     "switches": 0
+    },
+    {
+     "app": "Xcode",
+     "start": 1797930065,
+     "end": 1797930100,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "several glances within twenty seconds are one switch",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930060,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack"
+    },
+    {
+     "at": 1797930064,
+     "do": "focus",
+     "app": "Mail",
+     "appId": "app.mail"
+    },
+    {
+     "at": 1797930068,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930100,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930100,
+     "switches": 1
+    }
+   ]
+  },
+  {
+   "name": "resuming within two minutes is the same span",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": true
+    },
+    {
+     "at": 1797930170,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930200,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930200,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "resuming after two minutes is another",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": true
+    },
+    {
+     "at": 1797930181,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930200,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930060,
+     "switches": 0
+    },
+    {
+     "app": "Xcode",
+     "start": 1797930181,
+     "end": 1797930200,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "a pause is never covered",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": false
+    },
+    {
+     "at": 1797930070,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930100,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930060,
+     "switches": 0
+    },
+    {
+     "app": "Xcode",
+     "start": 1797930070,
+     "end": 1797930100,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "another document is other work",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode",
+     "title": "A.swift"
+    },
+    {
+     "at": 1797930030,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode",
+     "title": "B.swift"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930030,
+     "switches": 0,
+     "title": "A.swift"
+    },
+    {
+     "app": "Xcode",
+     "start": 1797930030,
+     "end": 1797930060,
+     "switches": 0,
+     "title": "B.swift"
+    }
+   ]
+  },
+  {
+   "name": "a title that spins, or counts, is one title",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Terminal",
+     "appId": "app.terminal",
+     "title": "* build yap"
+    },
+    {
+     "at": 1797930002,
+     "do": "focus",
+     "app": "Terminal",
+     "appId": "app.terminal",
+     "title": "\u2733 Build yap"
+    },
+    {
+     "at": 1797930004,
+     "do": "focus",
+     "app": "Terminal",
+     "appId": "app.terminal",
+     "title": "build yap \u2022"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": true
+    },
+    {
+     "at": 1797930300,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack",
+     "title": "(3) general"
+    },
+    {
+     "at": 1797930310,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack",
+     "title": "(12) general"
+    },
+    {
+     "at": 1797930400,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Terminal",
+     "start": 1797930000,
+     "end": 1797930060,
+     "switches": 0,
+     "title": "* build yap"
+    },
+    {
+     "app": "Slack",
+     "start": 1797930300,
+     "end": 1797930400,
+     "switches": 0,
+     "title": "(3) general"
+    }
+   ]
+  },
+  {
+   "name": "another number is another title",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Preview",
+     "appId": "app.preview",
+     "title": "Chapter 1"
+    },
+    {
+     "at": 1797930030,
+     "do": "focus",
+     "app": "Preview",
+     "appId": "app.preview",
+     "title": "Chapter 2"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Preview",
+     "start": 1797930000,
+     "end": 1797930030,
+     "switches": 0,
+     "title": "Chapter 1"
+    },
+    {
+     "app": "Preview",
+     "start": 1797930030,
+     "end": 1797930060,
+     "switches": 0,
+     "title": "Chapter 2"
+    }
+   ]
+  },
+  {
+   "name": "another site is other work",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Safari",
+     "appId": "app.safari",
+     "host": "github.com"
+    },
+    {
+     "at": 1797930030,
+     "do": "focus",
+     "app": "Safari",
+     "appId": "app.safari",
+     "host": "docs.swift.org"
+    },
+    {
+     "at": 1797930060,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Safari",
+     "start": 1797930000,
+     "end": 1797930030,
+     "switches": 0,
+     "host": "github.com"
+    },
+    {
+     "app": "Safari",
+     "start": 1797930030,
+     "end": 1797930060,
+     "switches": 0,
+     "host": "docs.swift.org"
+    }
+   ]
+  },
+  {
+   "name": "midnight splits",
+   "steps": [
+    {
+     "at": 1797983400,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797984300,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797983400,
+     "end": 1797984000,
+     "switches": 0
+    },
+    {
+     "app": "Xcode",
+     "start": 1797984000,
+     "end": 1797984300,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "a checkpoint keeps what there is",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930300,
+     "do": "checkpoint"
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930300,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "a topic stays with its span",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930030,
+     "do": "checkpoint"
+    },
+    {
+     "at": 1797930030,
+     "do": "topic",
+     "topic": "AVPlayer"
+    },
+    {
+     "at": 1797930060,
+     "do": "focus",
+     "app": "Slack",
+     "appId": "app.slack"
+    },
+    {
+     "at": 1797930090,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": [
+    {
+     "app": "Xcode",
+     "start": 1797930000,
+     "end": 1797930060,
+     "switches": 0,
+     "topic": "AVPlayer"
+    },
+    {
+     "app": "Slack",
+     "start": 1797930060,
+     "end": 1797930090,
+     "switches": 0
+    }
+   ]
+  },
+  {
+   "name": "idle is noticed late",
+   "steps": [
+    {
+     "at": 1797930000,
+     "do": "focus",
+     "app": "Xcode",
+     "appId": "app.xcode"
+    },
+    {
+     "at": 1797930003,
+     "do": "close",
+     "resumable": true
+    }
+   ],
+   "spans": []
+  }
+ ],
+ "stays": [
+  {
+   "name": "two devices at one place",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797960000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797960000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930240,
+     "rev": 1797961000,
+     "expires": 1798535040,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797961000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "macbook-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    }
+   ],
+   "stays": [
+    {
+     "id": "00000000-0000-4000-8000-000000000020",
+     "label": "Office",
+     "precision": "named",
+     "start": 1797930000,
+     "devices": [
+      "iphone-1",
+      "macbook-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000020",
+      "00000000-0000-4000-8000-000000000021"
+     ],
+     "end": 1797961000,
+     "placeId": "00000000-0000-4000-8000-000000000900"
+    }
+   ]
+  },
+  {
+   "name": "ten minutes apart is one stay",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797933000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797933000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797933600,
+     "rev": 1797937200,
+     "expires": 1798538400,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797937200,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    }
+   ],
+   "stays": [
+    {
+     "id": "00000000-0000-4000-8000-000000000020",
+     "label": "Office",
+     "precision": "named",
+     "start": 1797930000,
+     "devices": [
+      "iphone-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000020",
+      "00000000-0000-4000-8000-000000000021"
+     ],
+     "end": 1797937200,
+     "placeId": "00000000-0000-4000-8000-000000000900"
+    }
+   ]
+  },
+  {
+   "name": "more than ten minutes apart is two",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797933000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797933000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797933601,
+     "rev": 1797937200,
+     "expires": 1798538401,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797937200,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    }
+   ],
+   "stays": [
+    {
+     "id": "00000000-0000-4000-8000-000000000020",
+     "label": "Office",
+     "precision": "named",
+     "start": 1797930000,
+     "devices": [
+      "iphone-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000020"
+     ],
+     "end": 1797933000,
+     "placeId": "00000000-0000-4000-8000-000000000900"
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000021",
+     "label": "Office",
+     "precision": "named",
+     "start": 1797933601,
+     "devices": [
+      "iphone-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000021"
+     ],
+     "end": 1797937200,
+     "placeId": "00000000-0000-4000-8000-000000000900"
+    }
+   ]
+  },
+  {
+   "name": "the same label and precision are the same place",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797933000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797933000,
+     "place": {
+      "label": "Mitte",
+      "precision": "neighborhood",
+      "devices": [
+       "iphone-1"
+      ]
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930060,
+     "rev": 1797934000,
+     "expires": 1798534860,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797934000,
+     "place": {
+      "label": "mitte",
+      "precision": "neighborhood",
+      "devices": [
+       "macbook-1"
+      ]
+     }
+    }
+   ],
+   "stays": [
+    {
+     "id": "00000000-0000-4000-8000-000000000020",
+     "label": "Mitte",
+     "precision": "neighborhood",
+     "start": 1797930000,
+     "devices": [
+      "iphone-1",
+      "macbook-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000020",
+      "00000000-0000-4000-8000-000000000021"
+     ],
+     "end": 1797934000
+    }
+   ]
+  },
+  {
+   "name": "different places at one time stay two",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797939000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930060,
+     "rev": 1797934000,
+     "expires": 1798534860,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797934000,
+     "place": {
+      "label": "Home",
+      "precision": "named",
+      "devices": [
+       "macbook-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000901"
+     }
+    }
+   ],
+   "stays": [
+    {
+     "id": "00000000-0000-4000-8000-000000000020",
+     "label": "Office",
+     "precision": "named",
+     "start": 1797930000,
+     "devices": [
+      "iphone-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000020"
+     ],
+     "end": 1797939000,
+     "placeId": "00000000-0000-4000-8000-000000000900"
+    },
+    {
+     "id": "00000000-0000-4000-8000-000000000021",
+     "label": "Home",
+     "precision": "named",
+     "start": 1797930060,
+     "devices": [
+      "macbook-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000021"
+     ],
+     "end": 1797934000,
+     "placeId": "00000000-0000-4000-8000-000000000901"
+    }
+   ]
+  },
+  {
+   "name": "one that goes on keeps the stay open",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797930000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930060,
+     "rev": 1797934000,
+     "expires": 1798534860,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797934000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "macbook-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    }
+   ],
+   "stays": [
+    {
+     "id": "00000000-0000-4000-8000-000000000020",
+     "label": "Office",
+     "precision": "named",
+     "start": 1797930000,
+     "devices": [
+      "iphone-1",
+      "macbook-1"
+     ],
+     "eventIds": [
+      "00000000-0000-4000-8000-000000000020",
+      "00000000-0000-4000-8000-000000000021"
+     ],
+     "placeId": "00000000-0000-4000-8000-000000000900"
+    }
+   ]
+  }
+ ],
+ "contexts": [
+  {
+   "name": "the longest work and this device's place",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797939000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797939000,
+     "place": {
+      "label": "Home",
+      "precision": "named",
+      "devices": [
+       "macbook-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000901"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000022",
+     "kind": "work",
+     "start": 1797930000,
+     "rev": 1797930600,
+     "expires": 1798534800,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930600,
+     "work": {
+      "appId": "com.apple.dt.Xcode",
+      "app": "Xcode",
+      "depth": "metadata",
+      "switches": 0,
+      "title": "MediaViewer.swift"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000023",
+     "kind": "work",
+     "start": 1797930600,
+     "rev": 1797930660,
+     "expires": 1798535400,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930660,
+     "work": {
+      "appId": "com.apple.Safari",
+      "app": "Safari",
+      "depth": "metadata",
+      "switches": 0,
+      "host": "github.com"
+     }
+    }
+   ],
+   "from": 1797930060,
+   "to": 1797930640,
+   "deviceId": "iphone-1",
+   "context": "While at Office \u00b7 Xcode \u00b7 MediaViewer.swift",
+   "summary": "Home \u00b7 Xcode 9m \u00b7 Safari <1m"
+  },
+  {
+   "name": "the other device's place",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797939000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797939000,
+     "place": {
+      "label": "Home",
+      "precision": "named",
+      "devices": [
+       "macbook-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000901"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000022",
+     "kind": "work",
+     "start": 1797930000,
+     "rev": 1797930600,
+     "expires": 1798534800,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930600,
+     "work": {
+      "appId": "com.apple.dt.Xcode",
+      "app": "Xcode",
+      "depth": "metadata",
+      "switches": 0,
+      "title": "MediaViewer.swift"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000023",
+     "kind": "work",
+     "start": 1797930600,
+     "rev": 1797930660,
+     "expires": 1798535400,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930660,
+     "work": {
+      "appId": "com.apple.Safari",
+      "app": "Safari",
+      "depth": "metadata",
+      "switches": 0,
+      "host": "github.com"
+     }
+    }
+   ],
+   "from": 1797930610,
+   "to": 1797930650,
+   "deviceId": "macbook-1",
+   "context": "While at Home \u00b7 Safari \u00b7 github.com",
+   "summary": "Home \u00b7 Safari <1m"
+  },
+  {
+   "name": "only work",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000022",
+     "kind": "work",
+     "start": 1797930000,
+     "rev": 1797930600,
+     "expires": 1798534800,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930600,
+     "work": {
+      "appId": "com.apple.dt.Xcode",
+      "app": "Xcode",
+      "depth": "metadata",
+      "switches": 0,
+      "title": "MediaViewer.swift"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000023",
+     "kind": "work",
+     "start": 1797930600,
+     "rev": 1797930660,
+     "expires": 1798535400,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930660,
+     "work": {
+      "appId": "com.apple.Safari",
+      "app": "Safari",
+      "depth": "metadata",
+      "switches": 0,
+      "host": "github.com"
+     }
+    }
+   ],
+   "from": 1797930000,
+   "to": 1797930660,
+   "context": "Xcode \u00b7 MediaViewer.swift",
+   "summary": "Xcode 10m \u00b7 Safari 1m"
+  },
+  {
+   "name": "nothing",
+   "events": [
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000020",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "iphone-1",
+     "deviceName": "iPhone",
+     "deviceClass": "iphone",
+     "end": 1797939000,
+     "place": {
+      "label": "Office",
+      "precision": "named",
+      "devices": [
+       "iphone-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000900"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000021",
+     "kind": "place",
+     "start": 1797930000,
+     "rev": 1797939000,
+     "expires": 1798534800,
+     "deviceId": "macbook-1",
+     "deviceName": "MacBook Pro",
+     "deviceClass": "macPortable",
+     "end": 1797939000,
+     "place": {
+      "label": "Home",
+      "precision": "named",
+      "devices": [
+       "macbook-1"
+      ],
+      "placeId": "00000000-0000-4000-8000-000000000901"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000022",
+     "kind": "work",
+     "start": 1797930000,
+     "rev": 1797930600,
+     "expires": 1798534800,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930600,
+     "work": {
+      "appId": "com.apple.dt.Xcode",
+      "app": "Xcode",
+      "depth": "metadata",
+      "switches": 0,
+      "title": "MediaViewer.swift"
+     }
+    },
+    {
+     "v": 1,
+     "id": "00000000-0000-4000-8000-000000000023",
+     "kind": "work",
+     "start": 1797930600,
+     "rev": 1797930660,
+     "expires": 1798535400,
+     "deviceId": "mac-studio-1",
+     "deviceName": "Mac Studio",
+     "deviceClass": "mac",
+     "end": 1797930660,
+     "work": {
+      "appId": "com.apple.Safari",
+      "app": "Safari",
+      "depth": "metadata",
+      "switches": 0,
+      "host": "github.com"
+     }
+    }
+   ],
+   "from": 1797950000,
+   "to": 1797950060,
+   "context": null,
+   "summary": null
+  }
+ ],
+ "forgotten": [
+  {
+   "name": "reaches into it",
+   "event": [
+    1797930000,
+    1797930600
+   ],
+   "range": [
+    1797930500,
+    1797930900
+   ],
+   "covered": true
+  },
+  {
+   "name": "only touches it",
+   "event": [
+    1797930000,
+    1797930600
+   ],
+   "range": [
+    1797930600,
+    1797930900
+   ],
+   "covered": false
+  },
+  {
+   "name": "still going on",
+   "event": [
+    1797930000,
+    null
+   ],
+   "range": [
+    1797935000,
+    1797936000
+   ],
+   "covered": true
+  },
+  {
+   "name": "before it",
+   "event": [
+    1797930000,
+    1797930600
+   ],
+   "range": [
+    1797929100,
+    1797930000
+   ],
+   "covered": false
+  }
+ ]
+}

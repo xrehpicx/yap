@@ -53,6 +53,17 @@ final class YapSyncManager: ObservableObject {
 
     /// Called after a sync changed local data, so the app can reload it.
     var onDataMerged: (() -> Void)?
+    /// The way to the Primary Sync Mac that a sync has just gone.
+    struct SyncedRoute {
+        var macID: UUID
+        var endpoint: YapSyncEndpoint
+        var token: String
+    }
+
+    /// Called after each sync that worked, for what goes to the Mac in a request of its own.
+    var onSynced: ((SyncedRoute) async -> Void)?
+    /// Called with the Macs that are no longer paired.
+    var onUnpaired: ((Set<UUID>) -> Void)?
     /// Whether automatic sync is switched on in Settings.
     var isAutoSyncEnabled: () -> Bool = { true }
     /// An extra host for reaching the Mac away from its Wi-Fi, usually its Tailscale name.
@@ -711,6 +722,13 @@ final class YapSyncManager: ObservableObject {
             Task { @MainActor [weak self] in
                 await self?.flushResourceTelemetry(reason: .afterSync, preferred: reached)
             }
+            if let mac = cursor.primaryMac {
+                Task { @MainActor [weak self] in
+                    // Unpaired since: it is told nothing more.
+                    guard let self, self.state.primaryMac?.id == mac.id else { return }
+                    await self.onSynced?(SyncedRoute(macID: mac.id, endpoint: reached, token: token))
+                }
+            }
         } catch let error as YapPeerSyncError {
             yapLog(.sync, "sync.failed", ["code": error.diagnosticCode, "full": full])
             if error == .unauthorized {
@@ -1278,6 +1296,7 @@ final class YapSyncManager: ObservableObject {
             // A Mac that is gone is owed nothing: its watermark goes, and so does the leave
             // an upload already on its way to it had to write one.
             telemetryStore.retainWatermarks(forMacIDs: pairedMacs)
+            onUnpaired?(previousMacs.subtracting(pairedMacs))
         }
         if let upload = telemetryUpload, !pairedMacs.contains(upload.macID) || next.primaryMac?.id != upload.macID {
             cancelTelemetryUpload()

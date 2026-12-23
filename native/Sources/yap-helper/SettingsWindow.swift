@@ -205,6 +205,8 @@ final class AppStore: ObservableObject {
     let settingsNavigation = SettingsNavigationModel()
     let coverBackdrops = CoverBackdropModel()
     let ambientNavigation = AmbientNavigationModel()
+    /// Ambient Trace. An object of its own, so a new span redraws only what shows it.
+    let trace = AmbientTraceModel()
 
     var selectedTab: Tab {
         get { tabSelection.selectedTab }
@@ -6195,6 +6197,7 @@ private struct SettingsView: View {
         case .ambient: ambientSection
         case .ambientPrivacy: ambientPrivacySection
         case .subtitles: BilingualSubtitleSection(store: store)
+        case .trace: AmbientTraceSettingsSection(store: store)
         case .ambientNotices: ambientNoticesSection
         case .ambientPower: ambientPowerSection
         case .tts: readAloudVoiceSection

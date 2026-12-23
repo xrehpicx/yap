@@ -515,6 +515,62 @@ final class AmbientLedgerTimelineTests: XCTestCase {
         try render(Self.store(layout: .deck), size, dark: true, "deck")
     }
 
+    // MARK: Ambient Trace
+
+    private static func traced(
+        pick: String? = nil, kind: AmbientLedgerKind = .activity, inAll: Bool = false, vault: Bool = false
+    ) throws -> AppStore {
+        let store = try store(pick: pick, kind: kind, cover: false)
+        store.config.traceEnabled = true
+        store.config.traceShowInAll = inAll
+        func event(
+            _ n: Int, _ from: Date, _ to: Date?, _ device: AmbientTraceEvent.DeviceClass = .mac, work: AmbientTraceEvent.Work? = nil,
+            place: AmbientTraceEvent.Place? = nil, made: AmbientTraceEvent.DeviceEvent? = nil
+        ) -> AmbientTraceEvent {
+            AmbientTraceEvent(
+                id: String(format: "00000000-0000-4000-8000-%012d", n), kind: work != nil ? .work : place != nil ? .place : .device,
+                start: from.timeIntervalSince1970, end: to?.timeIntervalSince1970, rev: from.timeIntervalSince1970,
+                expires: from.timeIntervalSince1970 + 7 * 86_400, deviceId: device.isMac ? "mac" : "phone",
+                deviceName: device.isMac ? "Mac Studio" : "Raj’s iPhone", deviceClass: device, work: work, place: place, device: made)
+        }
+        let events = vault ? [] : [
+            event(1, at(8, 10), at(8, 40), .iphone, place: .init(label: "Blue Bottle", precision: .named, devices: ["phone"])),
+            event(2, at(9, 14), nil, .iphone, place: .init(label: "Office", precision: .named, devices: ["phone", "mac"])),
+            event(3, at(9, 20), at(10, 14), work: .init(
+                appId: "com.apple.dt.Xcode", app: "Xcode", title: "AmbientLedgerTimelineView.swift", topic: "AVPlayer, HDR", depth: .topic, switches: 4)),
+            event(4, at(10, 14), at(10, 23), work: .init(appId: "com.apple.Safari", app: "Safari", host: "github.com")),
+            event(5, at(10, 44), at(10, 44), .iphone, made: .init(type: .snap)),
+            event(6, at(10, 50), at(12, 4), work: .init(appId: "com.apple.Terminal", app: "Terminal", title: "swift test")),
+            event(7, at(12, 10), at(12, 11), .iphone, made: .init(type: .dictation, count: 2, words: 57)),
+            event(8, at(12, 30), at(12, 52), work: .init(appId: "com.apple.dt.Xcode", app: "Xcode", title: "Pricing.md")),
+        ]
+        let day = calendar.dateComponents([.year, .month, .day], from: Date())
+        let name = String(format: "%04d-%02d-%02d", day.year ?? 0, day.month ?? 0, day.day ?? 0)
+        store.trace.showPreview(
+            .init(events: events, locked: vault ? [name: 23] : [:]), currentApp: "Xcode",
+            identity: .init(id: "mac", name: "Mac Studio", deviceClass: .mac))
+        return store
+    }
+
+    func testActivityIsDrawnAsAList() throws {
+        let size = CGSize(width: 1080, height: 720)
+        try render(Self.traced(), size, dark: true, "activity_dark")
+        try render(Self.traced(pick: "t-00000000-0000-4000-8000-000000000003"), size, dark: false, "activity_detail")
+        try render(Self.traced(vault: true), size, dark: true, "activity_locked")
+        try render(Self.traced(), CGSize(width: 580, height: 620), dark: false, "activity_narrow")
+        try render(Self.traced(pick: "mtg-mtg-sync", kind: .all, inAll: true), size, dark: true, "activity_in_all")
+    }
+
+    func testTheActivityPillIsOnlyThereForTrace() throws {
+        let store = try Self.store()
+        XCTAssertFalse(store.config.traceEnabled)
+        let source = try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper/Meeting/AmbientLedgerTimelineView.swift"),
+            encoding: .utf8)
+        XCTAssertTrue(source.contains("$0 != .activity || content.showsActivity"))
+    }
+
     /// Two locked days that differ only in what was said draw the very same picture, even when the
     /// record in memory still carries its words.
     func testALockedMomentDrawsNothingOfWhatWasSaid() throws {

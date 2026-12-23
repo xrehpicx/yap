@@ -12,6 +12,9 @@ struct YapApp: App {
         // The Action Button can launch Yap in the background, with no window: the model
         // has to exist before the intent's `perform()` asks it to start recording.
         YapIntentRouter.shared.attach(YapAppModel.shared)
+        // So can a visit: iOS starts Yap for it, and hands it to whoever asked for visits by
+        // the end of launch. Does nothing while Places is off.
+        YapTraceService.shared.start(app: YapAppModel.shared)
         // Photos taken in the locked camera while Yap was not running are waiting in the
         // folders the system kept for it. They come in from the first moment Yap runs.
         if #available(iOS 18.0, *) {
@@ -42,6 +45,7 @@ struct YapApp: App {
             if phase == .active {
                 model.sceneDidBecomeActive()
                 model.people.appOpened()
+                YapTraceService.shared.becameActive()
                 model.sync.resumeBrowsing()
                 YapShareInboxCoordinator.shared.refresh()
             }

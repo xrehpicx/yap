@@ -20,7 +20,7 @@ enum AmbientLayoutMode: String, CaseIterable, Identifiable {
 
 /// What the timeline shows. `saved` spans every day; the others are the day in view.
 enum AmbientLedgerKind: String, CaseIterable, Identifiable {
-    case all, visuals, meetings, saved
+    case all, visuals, meetings, activity, saved
 
     var id: String { rawValue }
 
@@ -29,6 +29,7 @@ enum AmbientLedgerKind: String, CaseIterable, Identifiable {
         case .all: return "All"
         case .visuals: return "Visuals"
         case .meetings: return "Meetings"
+        case .activity: return "Activity"
         case .saved: return "Saved"
         }
     }
@@ -38,6 +39,7 @@ enum AmbientLedgerKind: String, CaseIterable, Identifiable {
         case .all: return "list.bullet"
         case .visuals: return "photo.on.rectangle"
         case .meetings: return "person.2"
+        case .activity: return "macwindow.on.rectangle"
         case .saved: return "bookmark"
         }
     }
@@ -84,6 +86,8 @@ enum AmbientLedgerCard: Identifiable, Equatable {
     case visual(DeckVisual, owner: String?)
     case cue(AmbientTimelineCue)
     case quote(MeetingMoment, in: AmbientTimelineMoment)
+    /// What was worked on in an hour, on one line (`Ambient Trace`).
+    case trace(AmbientTraceHour)
 
     var id: String {
         switch self {
@@ -92,6 +96,7 @@ enum AmbientLedgerCard: Identifiable, Equatable {
         case .visual(let v, _): return v.id
         case .cue(let c): return "c-\(c.id)"
         case .quote(let q, let m): return "q-\(m.id)-\(q.id)"
+        case .trace(let hour): return hour.id
         }
     }
 
@@ -102,6 +107,7 @@ enum AmbientLedgerCard: Identifiable, Equatable {
         case .visual(let v, _): return v.capturedAt
         case .cue(let c): return c.at
         case .quote(let q, let m): return m.start.addingTimeInterval(q.timestampSeconds)
+        case .trace(let hour): return hour.start
         }
     }
 }
@@ -160,9 +166,11 @@ enum AmbientLedgerSections {
     /// shown with it.
     static func cards(
         items: [AmbientTimelineItem], kind: AmbientLedgerKind, foldedCues: Set<String> = [],
-        visuals: (AmbientTimelineMoment) -> [DeckVisual]
+        trace: [AmbientTraceHour] = [], visuals: (AmbientTimelineMoment) -> [DeckVisual]
     ) -> [AmbientLedgerCard] {
-        var out: [AmbientLedgerCard] = []
+        // Activity is a list of its own, not cards.
+        guard kind != .activity else { return [] }
+        var out: [AmbientLedgerCard] = kind == .all ? trace.map(AmbientLedgerCard.trace) : []
         for item in items {
             switch item {
             case .moment(let m):
@@ -319,6 +327,7 @@ enum AmbientSheetArrangement {
         case .meeting: return AmbientSheetBasis(width: 236, stretches: true)
         case .quote: return AmbientSheetBasis(width: 256, stretches: true)
         case .cue: return AmbientSheetBasis(width: 132, stretches: false)
+        case .trace: return AmbientSheetBasis(width: 196, stretches: false)
         case .visual(let visual, _): return AmbientSheetBasis(width: (height * visual.aspect).rounded())
         }
     }

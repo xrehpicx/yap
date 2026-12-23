@@ -634,9 +634,11 @@ enum ScreenContext {
 
     /// Visible text of the frontmost window, gathered within `budget` seconds: first the element
     /// being typed into, then everything on screen in the window, skipping content scrolled out
-    /// of view. Safe to call off the main thread.
+    /// of view. Safe to call off the main thread. Without `includeFocusedField` nothing is read of
+    /// what is being typed into, wherever in the window it turns up.
     static func visibleText(
-        of target: NSRunningApplication? = nil, budget: TimeInterval = 0.15, maxCharacters: Int = 40_000
+        of target: NSRunningApplication? = nil, budget: TimeInterval = 0.15, maxCharacters: Int = 40_000,
+        includeFocusedField: Bool = true
     ) -> [String] {
         let deadline = Date().addingTimeInterval(budget)
         guard let app = target ?? NSWorkspace.shared.frontmostApplication,
@@ -655,9 +657,30 @@ enum ScreenContext {
             characters += clipped.count
         }
 
+        // Left out: the focused element, and a field it is a part of.
+        var withheld: [AXUIElement] = []
+        if !includeFocusedField {
+            var answer: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &answer)
+            // Not knowing which field that is, none of the window can be read without the risk.
+            guard [.success, .noValue, .attributeUnsupported].contains(error) else { return [] }
+            if error == .success, let answer, CFGetTypeID(answer) == AXUIElementGetTypeID() {
+                var current: AXUIElement? = (answer as! AXUIElement)
+                while let next = current, withheld.count < 4 {
+                    withheld.append(next)
+                    current = element(next, kAXParentAttribute)
+                }
+                let fields = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, "AXSearchField"]
+                withheld = withheld.enumerated().filter { index, item in
+                    let role = string(item, kAXRoleAttribute) ?? ""
+                    return index == 0 ? role != "AXWebArea" : fields.contains(role)
+                }.map(\.element)
+            }
+        }
+
         // What the user is typing into, and what surrounds the cursor, matters most.
         // Never read secure password fields (`AXSecureTextField`).
-        if let focused = element(appElement, kAXFocusedUIElementAttribute),
+        if includeFocusedField, let focused = element(appElement, kAXFocusedUIElementAttribute),
             string(focused, kAXSubroleAttribute) != "AXSecureTextField"
         {
             add(text(of: focused, role: string(focused, kAXRoleAttribute) ?? "", value: string(focused, kAXValueAttribute)))
@@ -680,6 +703,7 @@ enum ScreenContext {
                     kAXPositionAttribute, kAXSizeAttribute])
             // Never read password / secure fields anywhere in the accessibility tree.
             if (values[1] as? String) == "AXSecureTextField" { continue }
+            if withheld.contains(where: { CFEqual($0, current) }) { continue }
             // Content scrolled out of view (older messages, the rest of a long page) is skipped
             // along with everything inside it.
             if let bounds, let rect = frame(position: values[5], size: values[6]), !rect.isEmpty,
@@ -690,7 +714,8 @@ enum ScreenContext {
             let role = values[0] as? String ?? ""
             // Browsers, Electron apps and web views can hand over a whole page in one call,
             // which is far faster than visiting its hundreds of elements one by one.
-            if role == "AXWebArea", let page = pageText(current) {
+            // Not with a field to leave out: the page's text has what was typed into it.
+            if role == "AXWebArea", withheld.isEmpty, let page = pageText(current) {
                 add(page)
                 continue
             }

@@ -17,7 +17,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Meetings
     case meetings, recordedApps, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingAdvanced
     // Ambient
-    case ambient, subtitles, ambientPrivacy, ambientNotices, ambientPower
+    case ambient, subtitles, trace, ambientPrivacy, ambientNotices, ambientPower
     // Read Aloud & LYLA
     case tts, lyla
     // iPhone & Nearby
@@ -39,7 +39,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .text, .cleanup, .translation, .accuracy, .voicecommands, .autosend: return .dictation
         case .learned, .vocabulary, .replacements, .snippets: return .vocabulary
         case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingAdvanced: return .meetings
-        case .ambient, .subtitles, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
+        case .ambient, .subtitles, .trace, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
         case .tts, .lyla: return .voice
         case .iphone, .nearby: return .devices
         case .ai, .agentContext: return .agents
@@ -184,6 +184,9 @@ enum MacSettingsCatalog {
         // Ambient
         Entry("ambient-recording", .ambient, "Always-On Ambient Recording", "ambient always on listening background capture conversations timeline airpods"),
         Entry("ambient-subtitles", .subtitles, "Offline subtitles", "bilingual subtitles translation translate language captions foreign meetings pack"),
+        Entry("ambient-trace", .trace, "Ambient Trace", "activity trace recall app window document title topic website exclude strict timeline what was i doing"),
+        Entry("ambient-trace-places", .trace, "Named places & this Mac’s desk", "places location where office home neighbourhood neighborhood arrive leave desk"),
+        Entry("ambient-trace-keep", .trace, "Keep or forget trace", "retention days session forget delete erase history activity places"),
         Entry("ambient-privacy", .ambientPrivacy, "Ambient privacy controls", "privacy lock mute snooze forget erase delete pause last 15 minutes hour episode"),
         Entry("ambient-vault", .ambientPrivacy, "Encrypt Ambient moments with Touch ID", "vault privacy lock encryption encrypted secure enclave touchid locked decrypt security"),
         Entry("ambient-presence", .ambientPrivacy, "Let nearby Yappers know when Ambient is listening", "presence broadcast nearby privacy wifi"),
