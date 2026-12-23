@@ -80,7 +80,11 @@ private enum Synth {
     }
 
     static func mix(_ a: [Float], _ b: [Float]) -> [Float] {
-        (0..<max(a.count, b.count)).map { ($0 < a.count ? a[$0] : 0) + ($0 < b.count ? b[$0] : 0) }
+        (0..<max(a.count, b.count)).map { idx in
+            let lhs: Float = idx < a.count ? a[idx] : 0
+            let rhs: Float = idx < b.count ? b[idx] : 0
+            return lhs + rhs
+        }
     }
 }
 

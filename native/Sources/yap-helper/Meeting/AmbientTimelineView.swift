@@ -419,7 +419,7 @@ struct AmbientTimelineView: View {
         }
     }
 
-    var body: some View {
+    private var observedRootContent: some View {
         rootContent
             .onChange(of: expandedId) { old, new in
             // A closed drawer has no pause button, so its audio never keeps playing unseen.
@@ -462,6 +462,10 @@ struct AmbientTimelineView: View {
         }
         .onAppear { consumeJump() }
         .onChange(of: store.meetingsRevision) { _, _ in consumeJump() }
+    }
+
+    var body: some View {
+        observedRootContent
         // A voice sample in a speaker popover never plays over the moment.
         .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
             if player.isPlaying { player.togglePlayPause() }

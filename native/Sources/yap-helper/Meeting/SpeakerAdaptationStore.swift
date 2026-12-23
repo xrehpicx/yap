@@ -434,10 +434,17 @@ struct SpeakerAdaptationStore {
             }
         }
         out.pauses = Array(out.pauses.sorted().prefix(500))
-        out.terms = terms.values.map { .init(text: $0.text, count: $0.count, heardConfidence: $0.heard / Double($0.count)) }
-            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.text < $1.text }.prefix(80)
-            + phrases.filter { $0.value >= 3 }.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .prefix(20).map { .init(text: $0.key, count: $0.value, heardConfidence: minTermConfidence, isPhrase: true) }
+        let topTerms: [SpeakerAdaptationProfile.Observation.TermCount] = terms.values
+            .map { .init(text: $0.text, count: $0.count, heardConfidence: $0.heard / Double($0.count)) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.text < $1.text }
+            .prefix(80)
+            .map { $0 }
+        let topPhrases: [SpeakerAdaptationProfile.Observation.TermCount] = phrases
+            .filter { $0.value >= 3 }
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .prefix(20)
+            .map { .init(text: $0.key, count: $0.value, heardConfidence: minTermConfidence, isPhrase: true) }
+        out.terms = topTerms + topPhrases
         return out
     }
 

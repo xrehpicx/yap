@@ -215,7 +215,7 @@ final class SelectionRewriteCapsule {
         let head = original.prefix(while: isSpace)
         guard head.count < original.count else { return original }
         let tail = original.reversed().prefix(while: isSpace).reversed()
-        return head + answer.trimmingCharacters(in: space) + String(tail)
+        return String(head) + answer.trimmingCharacters(in: space) + String(tail)
     }
 
     /// The model that polishes dictation, with the same checks on what it may change. It is started
