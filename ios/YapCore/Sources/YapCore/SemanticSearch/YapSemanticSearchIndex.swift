@@ -312,9 +312,14 @@ public final class YapSemanticSearchIndex: @unchecked Sendable {
     /// `version` is the one about to be taken in, where there is one.
     private func allows(_ id: String, version: Int? = nil, _ ticket: Ticket) -> Bool {
         guard !isLocked, ticket.generation >= clearedAt, ticket.generation >= evictedAt[id] ?? 0 else { return false }
-        guard let retained, ticket.generation < retained.at else { return true }
-        guard let known = retained.documents[id], ticket.generation >= known.since else { return false }
-        return version == nil || version == known.version
+        // Tickets taken before the latest `retain(only:)` MUST match what `retain` kept (same id,
+        // `ticket.generation >= known.since`, and same version when taking in). Tickets taken at or
+        // after `retained.at` already reflect that retain pass.
+        if let retained, ticket.generation < retained.at {
+            guard let known = retained.documents[id], ticket.generation >= known.since else { return false }
+            return version == nil || version == known.version
+        }
+        return true
     }
 
     private func clear() {
