@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.88 · Dec 23, 2026
+
+- **Zero-Download Local Semantic Search (`NLEmbedding`):** Search Meetings and Ambient by meaning as well as exact words, with a subtle **Related** section below keyword matches, strictly in-memory vector caching, and full `AmbientVault` / Touch ID privacy gating.
+- **100% Offline Bilingual Live Subtitles & Dictation Translation:** Translate dictations as you speak (Canary direct speech translation or Apple on-device Translation packs) and view live bilingual subtitles beneath Ambient and meeting turns—never touching the network and clearing immediately on lock or Forget.
+- **Configurable AirPods Stem Pinch (Default OFF) & Live Mic Picker:** Opt in under **Settings → Meetings** to single-pinch mute/unmute or double-pinch to mark a moment with AirPods, and switch live meeting or Ambient microphones mid-session directly from the hardware deck.
+- **Zero-Wi-Fi Mac ↔ iPhone Proximity Sync:** Pair and sync directly over Apple AWDL peer-to-peer Wi-Fi when away from shared Wi-Fi, with mutual-auth match codes, Keychain-pinned E2EE, and strict fail-closed multi-interface checks.
+- **macOS Ambient ASR Parity, Speaker Adaptation & CLI Tools:** Brings ambient ASR parity, phonetic name callouts, diarization guards, speaker adaptation, and new `yap speakers` / `yap sync` CLI commands.
+- **Pre-AI Deterministic Formatter Distillation:** Faster, cleaner pre-AI formatting with improved `?` voice-command handling and offline rule mining.
+- **Yap for Android (PR #5) & APK CI:** Adds initial Yap for Android alongside automated GitHub Actions APK builds.
+- **Yap for iOS `0.1.87` (Builds 17–18):**
+  - **Two-Surface Camera (`Snap`/`Scan`) & Full-Bleed Live Text Media Viewer:** Dedicated **Snap** and **Scan** modes with one-tap keyboard delivery through the zero-permission Incoming Chip, plus a full-bleed Live Text viewer with synchronized transcript rail, non-destructive redaction, and per-item Touch ID lock.
+  - **Offline Translation, Semantic Search, AirPods Stem Pinch & Live Mic Picker:** Full mobile parity for offline bilingual subtitles, keyboard live translate, semantic **Related** search, AirPods stem pinch (default OFF), and live mic switching.
+  - **Live Ink, CoreHaptics & Zero-Wi-Fi Sync:** Live marked-text dictation with 3 CoreHaptics patterns, zero-permission Incoming Chips, silent field-aware lexicon, and AWDL peer-to-peer Mac sync.
+
 ## 0.1.87 · Dec 23, 2026
 
 - **Caret Capsule, Selection Rewrite & Scan-to-Cursor:** The dictation pill now anchors directly beside your live text caret (`AXUIElement`) without stealing focus, lets you dictate a rewrite over selected text, and adds Continuity Camera **Scan-to-Cursor** to shoot text on your iPhone and insert it straight at your Mac caret (with safe Copy fallback on password/changed fields).

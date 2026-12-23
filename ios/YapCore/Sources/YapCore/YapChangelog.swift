@@ -210,6 +210,18 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 18,
+            date: "2026-12-23",
+            headline: "Two-surface Snap and Scan camera with full-bleed Live Text viewer, 100% offline bilingual subtitles and translation, zero-download semantic search, and AirPods stem pinch with live mic switching.",
+            highlights: [
+                YapChangelogHighlight("Snap and Scan Camera with Live Text Viewer", "Switch cleanly between Snap and Scan to capture documents or whiteboards straight to the keyboard Incoming Chip, and inspect synced photos in a full-bleed Live Text viewer with non-destructive redaction and per-item lock.", category: .capture),
+                YapChangelogHighlight("100% Offline Bilingual Subtitles and Translation", "See live translated subtitles beneath Ambient and meeting turns and translate keyboard drafts offline using Apple’s on-device language packs, always respecting Privacy Lock.", category: .ambient),
+                YapChangelogHighlight("Zero-Download Local Semantic Search", "Search Meetings and Ambient by idea as well as exact words, with a Related section below keyword hits computed strictly in memory on this iPhone.", category: .meetings),
+                YapChangelogHighlight("AirPods Stem Pinch and Live Mic Picker", "Opt in to AirPods stem pinch controls for mute and moment marking, and switch live microphones mid-session directly from the recorder deck.", category: .meetings)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 17,
             date: "2026-12-23",
             headline: "Live Ink dictation with tactile CoreHaptics, zero-banner Incoming Chips, silent field-aware vocabulary, and direct zero-Wi-Fi Mac proximity sync.",
