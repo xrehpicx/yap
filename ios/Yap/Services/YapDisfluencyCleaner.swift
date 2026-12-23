@@ -238,7 +238,7 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
         }
 
         var result = kept.map(\.text).joined(separator: " ")
-        result = result.replacingOccurrences(of: #" +([,;:!?]|\.(?![A-Za-z_]))"#, with: "$1", options: .regularExpression)
+        result = YapMacFormatter.closingUpPunctuation(result)
         return result
     }
 
@@ -365,6 +365,15 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
         "to", "the", "this", "these", "those", "a", "an", "my", "your", "our", "his", "her", "their",
         "no", "not", "only", "just", "literally", "specifically", "both", "all", "every", "each", "some", "any",
         "about", "for", "with", "in", "on", "at", "like", "because", "since",
+        "him", "them", "us", "one", "first", "second", "third", "last", "next", "other", "business", "everything",
+        "something", "nothing", "today", "tomorrow", "tonight", "yesterday",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    ]
+
+    /// Words before "I mean" that leave it no choice but to be the verb: "what I mean is", "if I mean it".
+    private static let iMeanGovernors: Set<String> = [
+        "what", "whatever", "which", "who", "whom", "how", "when", "where", "why", "if", "whether", "that", "do", "did",
+        "all", "thing", "everything", "because", "as", "than", "until",
     ]
 
     /// Words that turn a sentence into a broken subordinate fragment if a leading `"I mean,"` is stripped.
@@ -429,10 +438,32 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
                 if !hasCommaAfter && iMeanComplementStarters.contains(nextBare) {
                     return true
                 }
+                // "what I mean is", "that's what I mean when…": the verb of its own clause. A pause on
+                // either side ("the thing, I mean, is broken") makes it a filler again.
+                if !hasCommaAfter && index > sentStart, let before = words[index - 1].last, !",;:—–".contains(before),
+                    iMeanGovernors.contains(words[index - 1].lowercased().trimmingCharacters(in: .punctuationCharacters))
+                {
+                    return true
+                }
+                // "I mean it when I say…", "I mean it, stop": an object. "I mean it works" is a hedge.
+                if !hasCommaAfter && nextBare == "it" {
+                    let following = index + 3 <= sentEnd
+                        ? words[index + 3].lowercased().trimmingCharacters(in: .punctuationCharacters) : ""
+                    if index + 2 == sentEnd || words[index + 2].hasSuffix(",")
+                        || ["when", "this", "every", "and", "but", "so", "seriously", "sincerely", "with"].contains(following)
+                    {
+                        return true
+                    }
+                }
                 // Even with a comma ("I mean, where these bugs live."), never strip leading "I mean,"
                 // if what follows is a non-question subordinate/prepositional fragment.
                 let isQuestion = words[sentEnd].trimmingCharacters(in: CharacterSet(charactersIn: "\"')]")).hasSuffix("?")
                 if index == sentStart && !isQuestion && fragmentStarters.contains(nextBare) {
+                    return true
+                }
+                // "I mean, when are you doing?": opening a question, it presses the point being asked
+                // and retracts nothing. Without it the question reads as a new, unrelated one.
+                if index == sentStart && isQuestion {
                     return true
                 }
             } else if firstBare == "you" && secondBare == "know" {
@@ -782,7 +813,7 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
             out += token
         }
 
-        out = out.replacingOccurrences(of: #" +([,;:!?]|\.(?![A-Za-z_]))"#, with: "$1", options: .regularExpression)
+        out = YapMacFormatter.closingUpPunctuation(out)
         return out
     }
 

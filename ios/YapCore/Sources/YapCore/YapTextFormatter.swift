@@ -54,52 +54,9 @@ public struct YapTextFormatter: Sendable {
         // The Mac's rules read the punctuation Parakeet writes. A recognizer that leaves it
         // out ("meet at 3 pm wait no 4 pm") still gets its corrections honored.
         if config.cleanSelfRepairs {
-            output = repairUnpunctuatedCorrections(output)
+            output = YapMacFormatter.repairUnpunctuatedCorrections(output)
         }
         return YapMacFormatter.tidy(output, capitalize: config.autoCapitalize)
-    }
-
-    /// The correction cues the Mac's formatter resolves when they are set off by
-    /// punctuation, for text that has none at all.
-    private static let unpunctuatedCues = ["wait no", "no wait", "i meant", "or rather"]
-
-    /// Words after "I meant" that make it part of the sentence instead of a correction:
-    /// "that's what I meant to say", "I meant it".
-    private static let meantContinuations: Set<String> = [
-        "to", "it", "that", "this", "what", "was", "is", "by", "for", "when", "every", "all", "no", "well",
-    ]
-
-    private static let sentencePunctuation = CharacterSet(charactersIn: ",.?!;:\n")
-
-    /// "meet at 3 pm wait no 4 pm" → "meet at 4 pm". Only for text with no punctuation in it
-    /// anywhere, which is what a recognizer that does not punctuate hands over: in punctuated
-    /// text "there's actually no way" and "that's what I meant" are ordinary sentences, and
-    /// real corrections are set off by commas the Mac's rules already read.
-    private func repairUnpunctuatedCorrections(_ text: String) -> String {
-        guard text.rangeOfCharacter(from: Self.sentencePunctuation) == nil else { return text }
-        var output = text
-        for cue in Self.unpunctuatedCues {
-            let escaped = NSRegularExpression.escapedPattern(for: cue).replacingOccurrences(of: " ", with: #"[ \t]+"#)
-            // The slot being corrected is the word (or "3 pm") right before the cue, and a
-            // replacement has to follow it.
-            let pattern = #"(?i)(?<![\p{L}\p{N}])(\d+[ \t]*(?:am|pm)|[\p{L}\p{N}'’-]+(?:[ \t]+(?:am|pm))?)[ \t]+"#
-                + escaped + #"[ \t]+(?=([\p{L}\p{N}'’-]+))"#
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            for _ in 0..<4 {
-                let range = NSRange(output.startIndex..., in: output)
-                guard let match = regex.firstMatch(in: output, range: range),
-                      let whole = Range(match.range, in: output),
-                      let slot = Range(match.range(at: 1), in: output),
-                      let next = Range(match.range(at: 2), in: output) else { break }
-                if cue == "i meant", Self.meantContinuations.contains(output[next].lowercased()) { break }
-                // The slot never reaches back over the cue itself ("no wait no wait").
-                if cue.split(separator: " ").contains(where: { $0 == output[slot].lowercased() }) { break }
-                output.replaceSubrange(whole, with: "")
-            }
-        }
-        // "wait no" with nothing before it to correct: only the cue goes.
-        output = replaceRegex(#"(?i)^[ \t]*wait[ \t]+no[ \t]+(?=\S)"#, in: output, with: "")
-        return output
     }
 
     // MARK: - Step 2: Snippets, Vocabulary & Learned Corrections
@@ -200,16 +157,20 @@ public struct YapTextFormatter: Sendable {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let unspacedMark = try! NSRegularExpression(pattern: #"\S*[,;]\p{L}\S*"#)
+
     private func normalizeWhitespaceAndPunctuation(_ text: String) -> String {
         var output = text
         output = replaceRegex(#"[ \t]{2,}"#, in: output, with: " ")
-        output = replaceRegex(#"[ \t]+([,;:!?])"#, in: output, with: "$1")
-        // A period only loses the space before it when it ends something: " .env" stays.
-        output = replaceRegex(#"[ \t]+\.(?![\p{L}\p{N}_./])"#, in: output, with: ".")
-        // A missing space after a comma or semicolon. Numbers ("1,000") are left alone.
-        output = replaceRegex(#"([,;])(\p{L})"#, in: output, with: "$1 $2")
+        output = YapMacFormatter.closingUpPunctuation(output)
+        // A missing space after a comma or semicolon. Numbers ("1,000"), URLs and code are left alone.
+        output = YapMacFormatter.editing(Self.unspacedMark, in: output) { match, source in
+            let token = source.substring(with: match.range)
+            if YapMacFormatter.isLiteralToken(token) || token.contains("(") { return nil }
+            return token.replacingOccurrences(of: #"([,;])(\p{L})"#, with: "$1 $2", options: .regularExpression)
+        }
         output = replaceRegex(#"^[,;:\s]+"#, in: output, with: "")
-        output = replaceRegex(#",[ \t]*([.!?])"#, in: output, with: "$1")
+        output = replaceRegex(#",[ \t]*([.!?])(?=[\s"'”’)\]]|$)"#, in: output, with: "$1")
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -221,19 +182,27 @@ public struct YapTextFormatter: Sendable {
             let ch = chars[i]
             if shouldCapitalize && ch.isLetter {
                 // A line that opens with a filename or an address keeps its own spelling.
-                if !Self.startsLiteralToken(chars, at: i) {
+                if !Self.startsLiteralToken(chars, at: i),
+                   ch.isUppercase || !YapMacFormatter.opensCommand(Substring(String(chars[i...]))) {
                     let upper = String(ch).uppercased()
                     if let first = upper.first, upper.count == 1 {
                         chars[i] = first
                     }
                 }
                 shouldCapitalize = false
-            } else if ch == "!" || ch == "?" || ch == "\n" {
+            } else if ch == "\n" {
                 shouldCapitalize = true
+            } else if ch == "!" || ch == "?" {
+                // Not inside a URL's query or an operator.
+                if i + 1 < chars.count, chars[i + 1].isWhitespace, !Self.staysInSentence(chars, at: i) {
+                    shouldCapitalize = true
+                }
             } else if ch == "." {
                 // Only capitalize after a period if followed by whitespace/newline (not inside emails/URLs).
                 let nextIndex = i + 1
-                if nextIndex < chars.count && (chars[nextIndex].isWhitespace || chars[nextIndex].isNewline) {
+                if nextIndex < chars.count && (chars[nextIndex].isWhitespace || chars[nextIndex].isNewline)
+                    && !Self.staysInSentence(chars, at: i)
+                {
                     shouldCapitalize = true
                 }
             } else if !ch.isWhitespace && ch != "\"" && ch != "'" && ch != "(" && ch != "“" && ch != "‘" {
@@ -241,16 +210,18 @@ public struct YapTextFormatter: Sendable {
             }
         }
 
-        var output = String(chars)
-        // Capitalize standalone pronoun "i" and contractions "i'm", "i'll", "i've", "i'd".
-        // Never inside an address, a path or "i.e.".
-        output = replaceRegex(#"(?<![\p{L}\p{N}_.@/'’-])i(?![\p{L}\p{N}_@/'’-]|\.\p{L})"#, in: output, with: "I")
-        output = replaceRegex(#"(?<![\p{L}\p{N}_.@/'’-])i(['’])(m|ll|ve|d)\b"#, in: output, with: "I$1$2")
-        return output
+        return YapMacFormatter.capitalizingPronoun(String(chars))
+    }
+
+    /// Whether the word whose last mark is at `index` ends no sentence ("e.g.", "..").
+    private static func staysInSentence(_ chars: [Character], at index: Int) -> Bool {
+        let start = chars[...index].lastIndex(where: \.isWhitespace).map { $0 + 1 } ?? 0
+        return start <= index && YapMacFormatter.staysInSentence(String(chars[start...index]))
     }
 
     /// Whether the word starting at `index` is something written exactly as it is: an email
-    /// address, a URL, a filename or a path ("package.json", "raj@yap.app", "src/main.swift").
+    /// address, a URL, a filename, a path or a name with its own capitals ("package.json",
+    /// "raj@yap.app", "src/main.swift", "iPhone", "t3").
     private static func startsLiteralToken(_ chars: [Character], at index: Int) -> Bool {
         var end = index
         while end < chars.count, !chars[end].isWhitespace { end += 1 }
@@ -258,6 +229,9 @@ public struct YapTextFormatter: Sendable {
         while let last = token.last, ".,!?;:".contains(last) { token.removeLast() }
         guard token.count > 1 else { return false }
         if token.contains("@") || token.contains("/") || token.contains("_") { return true }
+        if token.contains(where: \.isNumber) || token.range(of: #"\p{Ll}\p{Lu}"#, options: .regularExpression) != nil {
+            return true
+        }
         // A dot inside the word: "package.json", "fal.ai". Not "e.g" style initials.
         if let dot = token.firstIndex(of: "."), dot != token.startIndex {
             let after = token[token.index(after: dot)...]
@@ -266,44 +240,9 @@ public struct YapTextFormatter: Sendable {
         return false
     }
 
+    /// The closing mark. What asks a question and what is too open to close is the Mac's rule too.
     private func applySmartPunctuation(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let last = trimmed.last else { return "" }
-        if ".!?\"')]:”’…".contains(last) {
-            return trimmed
-        }
-        // A list or several paragraphs is laid out on purpose: leave its last line alone.
-        if trimmed.contains("\n") {
-            return trimmed
-        }
-
-        // Check if the final sentence looks like a question.
-        let lastSentence = trimmed
-            .components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
-            .last?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? trimmed.lowercased()
-
-        let questionStarters = [
-            "who ", "what ", "where ", "when ", "why ", "how ",
-            "is ", "are ", "was ", "were ", "can ", "could ",
-            "would ", "should ", "do ", "does ", "did ", "will ", "have ", "has "
-        ]
-        if questionStarters.contains(where: { lastSentence.hasPrefix($0) }) {
-            return trimmed + "?"
-        }
-
-        // "I can just talk and then": the speaker stopped mid-thought, so nothing closes it.
-        if YapMacFormatter.endsOpen(trimmed) {
-            return trimmed
-        }
-
-        // Only add a period if there are at least 3 words (avoid over-punctuating single-word inputs).
-        let words = trimmed.split(whereSeparator: { $0.isWhitespace })
-        if words.count >= 3 {
-            return trimmed + "."
-        }
-        return trimmed
+        YapMacFormatter.closingSentence(text, anyThreeWords: true)
     }
 
     private func replaceRegex(_ pattern: String, in text: String, with template: String) -> String {

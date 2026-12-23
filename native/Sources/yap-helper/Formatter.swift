@@ -39,8 +39,11 @@ enum Formatter {
             text = prefixRepairs(text)
         }
         if options.removeFillers {
-            text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
-            text = commaStutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+            text = collapseGreetings(text)
+            // A repeat inside a quotation is what was said, not a stutter.
+            for repeated in [stutters, commaStutters] {
+                text = editing(repeated, in: text) { match, source in source.substring(with: match.range(at: 1)) }
+            }
         }
         if options.cleanRestarts {
             text = cleanDoubleTo(text)
@@ -53,6 +56,7 @@ enum Formatter {
         text = slashPaths(text)
         text = repairTechHomophones(text)
         text = canonicalBrands(text)
+        text = canonicalNames(text)
         text = indefiniteArticles(text)
         text = consistentAcronyms(text)
         text = spokenNumbers(text)
@@ -60,6 +64,7 @@ enum Formatter {
         text = quantities(text)
         text = list(text)
         text = spokenSeries(text)
+        text = announcedSeries(text)
         return tidy(text, capitalize: options.capitalizeSentences)
     }
 
@@ -343,7 +348,7 @@ enum Formatter {
     /// `"Write the tests"`). Only when the clause continues after the repeat, and never for words
     /// people repeat on purpose (`"no, no"`, `"very, very"`, `"wait, wait"`, `"far, far away"`).
     private static let commaStutters = regex(
-        #"\b(?!(?:had|that|very|bye|ha|no|yes|so|really|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|wait|okay|ok|please|go|come|stop|hey|hi|well|right|sure|yeah|yep|nope|now|again|more|never|always|too|much|many|far|long|little|why|what|how|where|when|who|look|listen|hold|slowly|quickly|faster|harder|knock|day|bit|step|over|round|around|out|up|down|away|ever|on|off)\b)([a-z]{2,16}|i)\s*,\s+\1\b(?=\s+[a-z0-9'])"#)
+        #"\b(?!(?:had|that|very|bye|ha|no|yes|so|really|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|wait|okay|ok|please|go|come|stop|hello|hey|hi|well|right|sure|yeah|yep|nope|now|again|more|never|always|too|much|many|far|long|little|why|what|how|where|when|who|look|listen|hold|slowly|quickly|faster|harder|knock|day|bit|step|over|round|around|out|up|down|away|ever|on|off)\b)([a-z]{2,16}|i)\s*,\s+\1\b(?=\s+[a-z0-9'])"#)
 
     /// Collapse "to to" only when NOT preceded by a verb/particle that legitimately takes a
     /// prepositional "to" object followed by an infinitive ("talking to to rename", "going to to get").
@@ -782,7 +787,7 @@ enum Formatter {
     /// "that okay, the user is away": "okay" introducing what someone should understand.
     private static let quotedOkay = regex(
         #"(?<!\b(?:is|was|isn't|wasn't|if|whether|hope|all)\s)\bthat,?\s+okay(?:,\s+(?=\w)|\s+(?=(?:the|it|it's|they|there|there's|we|you|i|i'm|he|she|a|an|this|these|those)\b))"#)
-    private static let trailingFiller = regex(#",?\s+(?:i mean|basically)(?=\s*(?:[.!?]|$))"#)
+    private static let trailingFiller = regex(#",?\s+basically(?=\s*(?:[.!?]|$))"#)
     /// "So" opening a sentence as a filler. Kept where it carries meaning: "So that…", "So far…",
     /// "So do I", "So what?".
     private static let openingSo = regex(
@@ -796,6 +801,7 @@ enum Formatter {
     private static func fillerWords(_ input: String) -> String {
         var text = quotedOkay.stringByReplacingMatches(in: input, range: input.fullRange, withTemplate: "that ")
         text = trailingFiller.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        text = dropTrailingIMean(text)
         text = openingSo.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
         for (pattern, written) in casual {
             for match in pattern.matches(in: text, range: text.fullRange).reversed() {
@@ -1200,6 +1206,8 @@ enum Formatter {
                 let repBody = String(text[repRange]).trimmingCharacters(in: .whitespaces)
                 let repToks = slotTokenMatches(in: repBody)
                 guard (1...4).contains(repToks.count) else { continue }
+                // "That's wrong. That's what I mean." corrects nothing.
+                if iMeanCompletes(repBody) { continue }
                 let s1Term = isCommaSep ? "" : String(sep.prefix(1))
                 let repTerm = String(text[termRange])
 
@@ -1298,9 +1306,12 @@ enum Formatter {
                 if match.range(at: 2).location != NSNotFound, let stRange = Range(match.range(at: 2), in: text) {
                     let stumble = text[stRange].lowercased()
                     if !iMeanStumbleWords.contains(stumble) && !w1.contains(stumble) { continue }
+                    if iMeanCompletes(stumble) { continue }
                 }
 
                 let rawRep = String(text[repRange]).trimmingCharacters(in: .whitespaces)
+                // "We went to Paris. I mean to say hi." goes on; it takes nothing back.
+                if cueLower == "i mean" || cueLower == "i meant", iMeanTakesObject(rawRep) { continue }
                 let repTerm: String = rawRep.last.map({ ".!?".contains($0) ? String($0) : "" }) ?? ""
                 var repBody = repTerm.isEmpty ? rawRep : String(rawRep.dropLast()).trimmingCharacters(in: .whitespaces)
 
@@ -1769,6 +1780,8 @@ enum Formatter {
     /// ("Let's meet at five. So I can show you.", "We started at 9. In the morning...") can NEVER form an email!
     private static let spokenEmailRegex = regex(
         #"(?:^|(?<=[ \t(\["':,]))([A-Za-z0-9._+-]+(?:[ \t]+(?:(?:dot|underscore|dash|hyphen|plus)[ \t]+)?[A-Za-z0-9._+-]+){0,5})[ \t]+(at|@)[ \t]+([A-Za-z0-9-]+(?:(?:\.(?!\s)|[ \t]+\bdot\b[ \t]+)[A-Za-z0-9-]+)*(?:\.(?!\s)|[ \t]+\bdot\b[ \t]+)(?:"# + emailTLDs + #"))\b"#)
+    /// What every spoken address has in it, looked for first because the pattern above is slow to fail.
+    private static let emailAt = regex(#"[ \t](?:at|@)[ \t]"#)
     private static let emailBoundaryWords: Set<String> = [
         "my", "your", "his", "her", "their", "our", "the", "a", "an", "is", "was", "are", "be", "am", "i", "i'm", "we", "we're", "you", "you're", "they", "they're",
         "email", "address", "mail", "to", "from", "for", "of", "on", "in", "at", "with", "by",
@@ -1785,7 +1798,8 @@ enum Formatter {
     /// Does NOT turn ordinary prose ("I am at apple.com", "shop at amazon.com", "team at Linear dot app") into an email.
     private static func spokenEmails(_ input: String) -> String {
         var text = input
-        for match in spokenEmailRegex.matches(in: text, range: text.fullRange).reversed() {
+        let mayHoldEmail = emailAt.firstMatch(in: input, range: input.fullRange) != nil
+        for match in mayHoldEmail ? spokenEmailRegex.matches(in: text, range: text.fullRange).reversed() : [] {
             guard let fullRange = Range(match.range, in: text),
                 let localRange = Range(match.range(at: 1), in: text),
                 let atRange = Range(match.range(at: 2), in: text),
@@ -1905,7 +1919,12 @@ enum Formatter {
         (regex(#"\bnode[ \t]+js\b"#), "Node.js"),
     ]
 
+    /// The first word of every pattern above: without one there is nothing to look for.
+    private static let brandOpening = regex(
+        #"\b(?:open|git|chat|type|java|you|whats|linked|mac|fast|cloud|post|lang|tan|supa|next|node)[ \t]"#)
+
     private static func canonicalBrands(_ input: String) -> String {
+        guard brandOpening.firstMatch(in: input, range: input.fullRange) != nil else { return input }
         var text = input
         for (pattern, canonical) in brandPatterns {
             text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: canonical)
@@ -1928,6 +1947,7 @@ enum Formatter {
     private static let slashWord = regex(#"\s+slash\s+"#)
 
     private static func slashPaths(_ input: String) -> String {
+        guard input.range(of: "slash", options: .caseInsensitive) != nil else { return input }
         var text = input
         let proseSlashBlockers: Set<String> = [
             "we", "to", "they", "you", "i", "will", "should", "can", "could", "must", "and", "or",
@@ -2428,17 +2448,22 @@ enum Formatter {
         (regex(#"[ \t]+"#), " "),
         (regex(#" *\n *"#), "\n"),
         (regex(#"\n{3,}"#), "\n\n"),
-        (regex(#"(?m)^(?:[,;:]+|\.(?![A-Za-z_./])) *"#), ""),
-        (regex(#" +([,;:!?]|\.(?![A-Za-z_]))"#), "$1"),
+        (regex(#"(?m)^(?:[,;:]+|\.(?![A-Za-z0-9_./])) *"#), ""),
+    ]
+    /// Run after `closingUpPunctuation`, on the marks it brought together.
+    private static let tidyMarks: [(NSRegularExpression, String)] = [
         (regex(#",(?: *,)+"#), ","),
         (regex(#"[,;:]([.!?])"#), "$1"),
-        (regex(#"([.!?]),"#), "$1"),
-        (regex(#"\?{2,}"#), "?"),
+        // The period of "3 p.m., then" and "etc., and" belongs to the word.
+        (regex(#"([.!?]),(?<!\b(?:a\.m|p\.m|etc|e\.g|i\.e|vs|inc|ltd|corp|jr|sr|u\.s|u\.k)\.,)"#), "$1"),
+        (regex(#"(?<! )\?{2,}"#), "?"),
         (regex(#"!{2,}"#), "!"),
     ]
 
     /// Sentence starts that the edits above may have left lowercase (skips emails/filenames like `raj.fps2000@gmail.com` or `package.json`).
-    private static let sentenceStart = regex(#"(?:^|[.!?] +|\n)(\p{Ll}+)(?=[\s,;!?']|\.(?![A-Za-z0-9_])|$)"#, caseSensitive: true)
+    private static let sentenceStart = regex(
+        #"(?:^|[.!?](?<!\s[.?!][.?!])(?<!\b(?:e\.g|i\.e|vs|approx)\.) +|\n)(\p{Ll}+)(?=[\s,;!?'’]|:(?=\s|$)|\.(?![A-Za-z0-9_])|$)"#,
+        caseSensitive: true)
 
     private static let companyNouns: Set<String> = [
         "account", "app", "company", "dashboard", "domain", "email", "folder", "headquarters",
@@ -2452,6 +2477,10 @@ enum Formatter {
         for (pattern, template) in tidyRules {
             text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: template)
         }
+        text = closingUpPunctuation(text)
+        for (pattern, template) in tidyMarks {
+            text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: template)
+        }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard capitalize else { return indefiniteArticles(text) }
         for match in sentenceStart.matches(in: text, range: text.fullRange).reversed() {
@@ -2461,6 +2490,8 @@ enum Formatter {
                 let left = text[..<word.lowerBound].suffix(6)
                 if left.hasSuffix(" Inc. ") || left.hasSuffix(" Ltd. ") { continue }
             }
+            // "git push origin main" is typed as it is.
+            if opensCommand(text[word.lowerBound...]) { continue }
             text.replaceSubrange(word, with: capitalizedFirst(String(text[word])))
         }
         return indefiniteArticles(text)

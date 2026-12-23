@@ -1,0 +1,981 @@
+{
+ "format": [
+  {
+   "said": "That's what I mean.",
+   "written": "That's what I mean."
+  },
+  {
+   "said": "You know what I mean?",
+   "written": "You know what I mean?"
+  },
+  {
+   "said": "You see what I mean.",
+   "written": "You see what I mean."
+  },
+  {
+   "said": "That's wrong. That's what I mean.",
+   "written": "That's wrong. That's what I mean."
+  },
+  {
+   "said": "We went to Paris. I mean to say hi.",
+   "written": "We went to Paris. I mean to say hi."
+  },
+  {
+   "said": "I said it twice. I mean it.",
+   "written": "I said it twice. I mean it."
+  },
+  {
+   "said": "I mean where the bug is",
+   "written": "I mean where the bug is"
+  },
+  {
+   "said": "I mean the second one",
+   "written": "I mean the second one"
+  },
+  {
+   "said": "I mean it",
+   "written": "I mean it"
+  },
+  {
+   "said": "I mean to say we should wait.",
+   "written": "I mean to say we should wait."
+  },
+  {
+   "said": "What I mean is we ship on Friday.",
+   "written": "What I mean is we ship on Friday."
+  },
+  {
+   "said": "Do you know what I mean?",
+   "written": "Do you know what I mean?"
+  },
+  {
+   "said": "It's not what I mean.",
+   "written": "It's not what I mean."
+  },
+  {
+   "said": "He said \"it works, I mean\" and left.",
+   "written": "He said \"it works, I mean\" and left."
+  },
+  {
+   "said": "Once it is, I mean.",
+   "written": "Once it is."
+  },
+  {
+   "said": "It works on my machine, I mean.",
+   "written": "It works on my machine."
+  },
+  {
+   "said": "Open my notes, I mean, my meeting notes.",
+   "written": "Open my meeting notes."
+  },
+  {
+   "said": "Send it to John. I mean Sarah.",
+   "written": "Send it to Sarah."
+  },
+  {
+   "said": "Hello, hello, this is a test",
+   "written": "Hello, this is a test"
+  },
+  {
+   "said": "Hey, hey can you check",
+   "written": "Hey, can you check"
+  },
+  {
+   "said": "hello, hello this is a test",
+   "written": "Hello, this is a test"
+  },
+  {
+   "said": "Hey, hey Sam, look at this.",
+   "written": "Hey Sam, look at this."
+  },
+  {
+   "said": "Hi, hi there everyone.",
+   "written": "Hi there everyone."
+  },
+  {
+   "said": "Hello. Hello, can you hear me?",
+   "written": "Hello. Hello, can you hear me?"
+  },
+  {
+   "said": "She said \"hello, hello there\" and left.",
+   "written": "She said \"hello, hello there\" and left."
+  },
+  {
+   "said": "Hello, Hello Kitty is cute.",
+   "written": "Hello, Hello Kitty is cute."
+  },
+  {
+   "said": "Hello, hello!",
+   "written": "Hello, hello!"
+  },
+  {
+   "said": "Say hello, hello world is the text.",
+   "written": "Say hello, hello world is the text."
+  },
+  {
+   "said": "He typed \"the the\" by mistake.",
+   "written": "He typed \"the the\" by mistake."
+  },
+  {
+   "said": "Use hello_hello in the test.",
+   "written": "Use hello_hello in the test."
+  },
+  {
+   "said": "Review this , tomorrow",
+   "written": "Review this, tomorrow"
+  },
+  {
+   "said": "Is it done ?",
+   "written": "Is it done?"
+  },
+  {
+   "said": "Ship it now .",
+   "written": "Ship it now."
+  },
+  {
+   "said": "Milk ,eggs and bread",
+   "written": "Milk, eggs and bread"
+  },
+  {
+   "said": "Run ./build.sh now.",
+   "written": "Run ./build.sh now."
+  },
+  {
+   "said": "It took .5 seconds.",
+   "written": "It took .5 seconds."
+  },
+  {
+   "said": "Open .env and .gitignore.",
+   "written": "Open .env and .gitignore."
+  },
+  {
+   "said": "Return if x != nil today.",
+   "written": "Return if x != nil today."
+  },
+  {
+   "said": "Meet at 3 p.m., then call.",
+   "written": "Meet at 3 p.m., then call."
+  },
+  {
+   "said": "Bring pens, paper, etc., and a bag.",
+   "written": "Bring pens, paper, etc., and a bag."
+  },
+  {
+   "said": "Set color to red !important here.",
+   "written": "Set color to red !important here."
+  },
+  {
+   "said": "Check package.json, .env and run it.",
+   "written": "Check package.json, .env and run it."
+  },
+  {
+   "said": "Go to ../config and look.",
+   "written": "Go to ../config and look."
+  },
+  {
+   "said": "Visit https://x.com/?q=a,b today.",
+   "written": "Visit https://x.com/?q=a,b today."
+  },
+  {
+   "said": "Run git push --force-with-lease origin main",
+   "written": "Run git push --force-with-lease origin main"
+  },
+  {
+   "said": "Version 1.2.3 is out.",
+   "written": "Version 1.2.3 is out."
+  },
+  {
+   "said": "It is -5 degrees.",
+   "written": "It is -5 degrees."
+  },
+  {
+   "said": "See e.g. foo in the notes.",
+   "written": "See e.g. foo in the notes."
+  },
+  {
+   "said": "open github and check the api",
+   "written": "Open GitHub and check the API"
+  },
+  {
+   "said": "The json is on Github.",
+   "written": "The JSON is on GitHub."
+  },
+  {
+   "said": "I O Simulator is slow.",
+   "written": "I/O Simulator is slow."
+  },
+  {
+   "said": "Fix the file i o errors.",
+   "written": "Fix the file I/O errors."
+  },
+  {
+   "said": "The I O S Simulator is slow.",
+   "written": "The iOS Simulator is slow."
+  },
+  {
+   "said": "the ios build is up",
+   "written": "The ios build is up"
+  },
+  {
+   "said": "Open T three code now.",
+   "written": "Open T3 code now."
+  },
+  {
+   "said": "Use v s code for that.",
+   "written": "Use VS Code for that."
+  },
+  {
+   "said": "Transcriber dot swift is long.",
+   "written": "Transcriber.swift is long."
+  },
+  {
+   "said": "t3 code is great.",
+   "written": "t3 code is great."
+  },
+  {
+   "said": "T3 code is great.",
+   "written": "T3 code is great."
+  },
+  {
+   "said": "Open github.com/api/url now.",
+   "written": "Open github.com/api/url now."
+  },
+  {
+   "said": "Mail api@github.com today.",
+   "written": "Mail api@github.com today."
+  },
+  {
+   "said": "She said \"use the api\" today.",
+   "written": "She said \"use the api\" today."
+  },
+  {
+   "said": "Rename api_url to apiUrl.",
+   "written": "Rename api_url to apiUrl."
+  },
+  {
+   "said": "The GITHUB_TOKEN is set.",
+   "written": "The GITHUB_TOKEN is set."
+  },
+  {
+   "said": "Open src/api/json.swift now.",
+   "written": "Open src/api/json.swift now."
+  },
+  {
+   "said": "The flag --json is new.",
+   "written": "The flag --json is new."
+  },
+  {
+   "said": "I owe you one.",
+   "written": "I owe you one."
+  },
+  {
+   "said": "I O you nothing.",
+   "written": "I O you nothing."
+  },
+  {
+   "said": "Use `github` as the key.",
+   "written": "Use `github` as the key."
+  },
+  {
+   "said": "Rename api.json to url.json.",
+   "written": "Rename api.json to url.json."
+  },
+  {
+   "said": "The github-api package is old.",
+   "written": "The github-api package is old."
+  },
+  {
+   "said": "Let url be the first page",
+   "written": "Let url be the first page"
+  },
+  {
+   "said": "Write <html> at the top.",
+   "written": "Write <html> at the top."
+  },
+  {
+   "said": "Set url = base + path",
+   "written": "Set url = base + path"
+  },
+  {
+   "said": "iPhone apps are fun.",
+   "written": "iPhone apps are fun."
+  },
+  {
+   "said": "note: the build is green",
+   "written": "Note: the build is green"
+  },
+  {
+   "said": "git push origin main",
+   "written": "git push origin main"
+  },
+  {
+   "said": "npm run build",
+   "written": "npm run build"
+  },
+  {
+   "said": "ls -la",
+   "written": "ls -la"
+  },
+  {
+   "said": "go test it now",
+   "written": "Go test it now"
+  },
+  {
+   "said": "touch base with the team",
+   "written": "Touch base with the team"
+  },
+  {
+   "said": "git is broken again",
+   "written": "Git is broken again"
+  },
+  {
+   "said": "we are done. then we ship",
+   "written": "We are done. Then we ship"
+  },
+  {
+   "said": "Use Tuesday, no, Wednesday",
+   "written": "Use Wednesday"
+  },
+  {
+   "said": "Meet at 3, wait no, 4",
+   "written": "Meet at 4"
+  },
+  {
+   "said": "Meet at 3, no wait, 4.",
+   "written": "Meet at 4."
+  },
+  {
+   "said": "John, not Sarah",
+   "written": "John, not Sarah"
+  },
+  {
+   "said": "Send it to John, not Sarah.",
+   "written": "Send it to John, not Sarah."
+  },
+  {
+   "said": "It takes 3 to 4 days.",
+   "written": "It takes 3 to 4 days."
+  },
+  {
+   "said": "Pages 3-4, not 5.",
+   "written": "Pages 3-4, not 5."
+  },
+  {
+   "said": "Use App.swift, not Updater.swift.",
+   "written": "Use App.swift, not Updater.swift."
+  },
+  {
+   "said": "Open https://a.com/3, no rush.",
+   "written": "Open https://a.com/3, no rush."
+  },
+  {
+   "said": "three things milk eggs bread",
+   "written": "Three things: milk, eggs, bread."
+  },
+  {
+   "said": "I need three things milk eggs and bread",
+   "written": "I need three things: milk, eggs, and bread."
+  },
+  {
+   "said": "I need three things, milk, eggs, bread.",
+   "written": "I need three things: milk, eggs, bread."
+  },
+  {
+   "said": "Three things happened yesterday morning",
+   "written": "Three things happened yesterday morning"
+  },
+  {
+   "said": "Three things break production daily",
+   "written": "Three things break production daily"
+  },
+  {
+   "said": "Three things define good software",
+   "written": "Three things define good software"
+  },
+  {
+   "said": "Three things need fixing today",
+   "written": "Three things need fixing today"
+  },
+  {
+   "said": "Three things worry me lately",
+   "written": "Three things worry me lately"
+  },
+  {
+   "said": "Three items remain open now",
+   "written": "Three items remain open now"
+  },
+  {
+   "said": "I have three things left to do.",
+   "written": "I have three things left to do."
+  },
+  {
+   "said": "Three things: milk.",
+   "written": "Three things: milk."
+  },
+  {
+   "said": "The three options are fine.",
+   "written": "The three options are fine."
+  },
+  {
+   "said": "Three items main.swift app.swift url.swift",
+   "written": "Three items main.swift app.swift url.swift"
+  }
+ ],
+ "closing": [
+  {
+   "said": "Hello can you hear me",
+   "closed": "Hello, can you hear me?",
+   "anyThreeWords": "Hello, can you hear me?"
+  },
+  {
+   "said": "Hey are you there",
+   "closed": "Hey, are you there?",
+   "anyThreeWords": "Hey, are you there?"
+  },
+  {
+   "said": "Hey, can you check",
+   "closed": "Hey, can you check?",
+   "anyThreeWords": "Hey, can you check?"
+  },
+  {
+   "said": "Can you check this",
+   "closed": "Can you check this?",
+   "anyThreeWords": "Can you check this?"
+  },
+  {
+   "said": "Hey Sam can you look at this",
+   "closed": "Hey Sam, can you look at this?",
+   "anyThreeWords": "Hey Sam, can you look at this?"
+  },
+  {
+   "said": "Hi there is it ready",
+   "closed": "Hi there, is it ready?",
+   "anyThreeWords": "Hi there, is it ready?"
+  },
+  {
+   "said": "Hello can you hear me? I am here.",
+   "closed": "Hello, can you hear me? I am here.",
+   "anyThreeWords": "Hello, can you hear me? I am here."
+  },
+  {
+   "said": "Do you know the answer",
+   "closed": "Do you know the answer?",
+   "anyThreeWords": "Do you know the answer?"
+  },
+  {
+   "said": "What is this for",
+   "closed": "What is this for?",
+   "anyThreeWords": "What is this for?"
+  },
+  {
+   "said": "What time is it",
+   "closed": "What time is it?",
+   "anyThreeWords": "What time is it?"
+  },
+  {
+   "said": "How do we ship this",
+   "closed": "How do we ship this?",
+   "anyThreeWords": "How do we ship this?"
+  },
+  {
+   "said": "Why don't we ship it now",
+   "closed": "Why don't we ship it now?",
+   "anyThreeWords": "Why don't we ship it now?"
+  },
+  {
+   "said": "How many people are there",
+   "closed": "How many people are there?",
+   "anyThreeWords": "How many people are there?"
+  },
+  {
+   "said": "Is there season two",
+   "closed": "Is there season two?",
+   "anyThreeWords": "Is there season two?"
+  },
+  {
+   "said": "Is the build ready to ship",
+   "closed": "Is the build ready to ship?",
+   "anyThreeWords": "Is the build ready to ship?"
+  },
+  {
+   "said": "Does it work on the phone",
+   "closed": "Does it work on the phone?",
+   "anyThreeWords": "Does it work on the phone?"
+  },
+  {
+   "said": "Did the deploy finish",
+   "closed": "Did the deploy finish?",
+   "anyThreeWords": "Did the deploy finish?"
+  },
+  {
+   "said": "Where are you from",
+   "closed": "Where are you from?",
+   "anyThreeWords": "Where are you from?"
+  },
+  {
+   "said": "What does it look like",
+   "closed": "What does it look like?",
+   "anyThreeWords": "What does it look like?"
+  },
+  {
+   "said": "When can we meet",
+   "closed": "When can we meet?",
+   "anyThreeWords": "When can we meet?"
+  },
+  {
+   "said": "Should we run the tests",
+   "closed": "Should we run the tests?",
+   "anyThreeWords": "Should we run the tests?"
+  },
+  {
+   "said": "We are done. Can you check this",
+   "closed": "We are done. Can you check this?",
+   "anyThreeWords": "We are done. Can you check this?"
+  },
+  {
+   "said": "Okay, can you send it",
+   "closed": "Okay, can you send it?",
+   "anyThreeWords": "Okay, can you send it?"
+  },
+  {
+   "said": "So can you send me the file",
+   "closed": "So can you send me the file?",
+   "anyThreeWords": "So can you send me the file?"
+  },
+  {
+   "said": "Is Raj coming today",
+   "closed": "Is Raj coming today?",
+   "anyThreeWords": "Is Raj coming today?"
+  },
+  {
+   "said": "What do you think is wrong",
+   "closed": "What do you think is wrong?",
+   "anyThreeWords": "What do you think is wrong?"
+  },
+  {
+   "said": "How is it going",
+   "closed": "How is it going?",
+   "anyThreeWords": "How is it going?"
+  },
+  {
+   "said": "Would it help",
+   "closed": "Would it help?",
+   "anyThreeWords": "Would it help?"
+  },
+  {
+   "said": "Can you check",
+   "closed": "Can you check?",
+   "anyThreeWords": "Can you check?"
+  },
+  {
+   "said": "Can you type \"hello world\" for me",
+   "closed": "Can you type \"hello world\" for me?",
+   "anyThreeWords": "Can you type \"hello world\" for me?"
+  },
+  {
+   "said": "Can't we just ship it",
+   "closed": "Can't we just ship it?",
+   "anyThreeWords": "Can't we just ship it?"
+  },
+  {
+   "said": "What about the tests",
+   "closed": "What about the tests?",
+   "anyThreeWords": "What about the tests?"
+  },
+  {
+   "said": "How many moons does Jupiter have",
+   "closed": "How many moons does Jupiter have?",
+   "anyThreeWords": "How many moons does Jupiter have?"
+  },
+  {
+   "said": "How old is Earth",
+   "closed": "How old is Earth?",
+   "anyThreeWords": "How old is Earth?"
+  },
+  {
+   "said": "What happened with the audio",
+   "closed": "What happened with the audio?",
+   "anyThreeWords": "What happened with the audio?"
+  },
+  {
+   "said": "What I meant was the other one",
+   "closed": "What I meant was the other one.",
+   "anyThreeWords": "What I meant was the other one."
+  },
+  {
+   "said": "How it works is simple",
+   "closed": "How it works is simple.",
+   "anyThreeWords": "How it works is simple."
+  },
+  {
+   "said": "What we need is more time",
+   "closed": "What we need is more time.",
+   "anyThreeWords": "What we need is more time."
+  },
+  {
+   "said": "Will do that tomorrow",
+   "closed": "Will do that tomorrow",
+   "anyThreeWords": "Will do that tomorrow."
+  },
+  {
+   "said": "Can do that tomorrow",
+   "closed": "Can do that tomorrow",
+   "anyThreeWords": "Can do that tomorrow."
+  },
+  {
+   "said": "Ship it tomorrow",
+   "closed": "Ship it tomorrow",
+   "anyThreeWords": "Ship it tomorrow."
+  },
+  {
+   "said": "We shipped it",
+   "closed": "We shipped it",
+   "anyThreeWords": "We shipped it."
+  },
+  {
+   "said": "Thanks. Sounds good",
+   "closed": "Thanks. Sounds good",
+   "anyThreeWords": "Thanks. Sounds good."
+  },
+  {
+   "said": "So did they last year",
+   "closed": "So did they last year",
+   "anyThreeWords": "So did they last year."
+  },
+  {
+   "said": "Mail it to raj@yap.app",
+   "closed": "Mail it to raj@yap.app",
+   "anyThreeWords": "Mail it to raj@yap.app."
+  },
+  {
+   "said": "Do it again tomorrow",
+   "closed": "Do it again tomorrow",
+   "anyThreeWords": "Do it again tomorrow."
+  },
+  {
+   "said": "Have a look at this",
+   "closed": "Have a look at this",
+   "anyThreeWords": "Have a look at this."
+  },
+  {
+   "said": "Swift concurrency notes",
+   "closed": "Swift concurrency notes",
+   "anyThreeWords": "Swift concurrency notes."
+  },
+  {
+   "said": "John, not Sarah",
+   "closed": "John, not Sarah",
+   "anyThreeWords": "John, not Sarah."
+  },
+  {
+   "said": "Run ./build.sh now",
+   "closed": "Run ./build.sh now",
+   "anyThreeWords": "Run ./build.sh now."
+  },
+  {
+   "said": "Can do",
+   "closed": "Can do",
+   "anyThreeWords": "Can do"
+  },
+  {
+   "said": "What was broken is now fixed",
+   "closed": "What was broken is now fixed",
+   "anyThreeWords": "What was broken is now fixed"
+  },
+  {
+   "said": "What is done is over",
+   "closed": "What is done is over",
+   "anyThreeWords": "What is done is over"
+  },
+  {
+   "said": "Should you need anything let me know",
+   "closed": "Should you need anything let me know",
+   "anyThreeWords": "Should you need anything let me know"
+  },
+  {
+   "said": "Should we need more time let me know",
+   "closed": "Should we need more time let me know",
+   "anyThreeWords": "Should we need more time let me know"
+  },
+  {
+   "said": "Did that yesterday",
+   "closed": "Did that yesterday",
+   "anyThreeWords": "Did that yesterday"
+  },
+  {
+   "said": "Did it again",
+   "closed": "Did it again",
+   "anyThreeWords": "Did it again"
+  },
+  {
+   "said": "Does it for me",
+   "closed": "Does it for me",
+   "anyThreeWords": "Does it for me"
+  },
+  {
+   "said": "Was there for an hour",
+   "closed": "Was there for an hour",
+   "anyThreeWords": "Was there for an hour"
+  },
+  {
+   "said": "Is what it is",
+   "closed": "Is what it is",
+   "anyThreeWords": "Is what it is"
+  },
+  {
+   "said": "Had I known I would have called",
+   "closed": "Had I known I would have called",
+   "anyThreeWords": "Had I known I would have called"
+  },
+  {
+   "said": "Were we to lose it",
+   "closed": "Were we to lose it",
+   "anyThreeWords": "Were we to lose it"
+  },
+  {
+   "said": "Which is why I left",
+   "closed": "Which is why I left",
+   "anyThreeWords": "Which is why I left"
+  },
+  {
+   "said": "How to install Yap",
+   "closed": "How to install Yap",
+   "anyThreeWords": "How to install Yap"
+  },
+  {
+   "said": "What a mess",
+   "closed": "What a mess",
+   "anyThreeWords": "What a mess"
+  },
+  {
+   "said": "What's new",
+   "closed": "What's new",
+   "anyThreeWords": "What's new"
+  },
+  {
+   "said": "What's new in Yap",
+   "closed": "What's new in Yap",
+   "anyThreeWords": "What's new in Yap"
+  },
+  {
+   "said": "What happened yesterday was odd",
+   "closed": "What happened yesterday was odd",
+   "anyThreeWords": "What happened yesterday was odd"
+  },
+  {
+   "said": "What happened with the audio is unclear",
+   "closed": "What happened with the audio is unclear",
+   "anyThreeWords": "What happened with the audio is unclear"
+  },
+  {
+   "said": "How old is irrelevant",
+   "closed": "How old is irrelevant",
+   "anyThreeWords": "How old is irrelevant"
+  },
+  {
+   "said": "Is the one that broke",
+   "closed": "Is the one that broke",
+   "anyThreeWords": "Is the one that broke"
+  },
+  {
+   "said": "Has the same bug",
+   "closed": "Has the same bug",
+   "anyThreeWords": "Has the same bug"
+  },
+  {
+   "said": "Hey sam can you look at this",
+   "closed": "Hey sam can you look at this",
+   "anyThreeWords": "Hey sam can you look at this"
+  },
+  {
+   "said": "The build is broken can you fix it",
+   "closed": "The build is broken can you fix it",
+   "anyThreeWords": "The build is broken can you fix it"
+  },
+  {
+   "said": "Can you check this let me know",
+   "closed": "Can you check this let me know",
+   "anyThreeWords": "Can you check this let me know"
+  },
+  {
+   "said": "Does the backup every night",
+   "closed": "Does the backup every night",
+   "anyThreeWords": "Does the backup every night"
+  },
+  {
+   "said": "Can you open package.json",
+   "closed": "Can you open package.json",
+   "anyThreeWords": "Can you open package.json"
+  },
+  {
+   "said": "Can you check https://a.com/b",
+   "closed": "Can you check https://a.com/b",
+   "anyThreeWords": "Can you check https://a.com/b"
+  },
+  {
+   "said": "Can you run --verbose",
+   "closed": "Can you run --verbose",
+   "anyThreeWords": "Can you run --verbose"
+  },
+  {
+   "said": "Can you rename userId",
+   "closed": "Can you rename userId",
+   "anyThreeWords": "Can you rename userId"
+  },
+  {
+   "said": "git push origin main",
+   "closed": "git push origin main",
+   "anyThreeWords": "git push origin main"
+  },
+  {
+   "said": "npm run build",
+   "closed": "npm run build",
+   "anyThreeWords": "npm run build"
+  },
+  {
+   "said": "ls -la",
+   "closed": "ls -la",
+   "anyThreeWords": "ls -la"
+  },
+  {
+   "said": "cd ..",
+   "closed": "cd ..",
+   "anyThreeWords": "cd .."
+  },
+  {
+   "said": "We moved it to src/main.swift",
+   "closed": "We moved it to src/main.swift",
+   "anyThreeWords": "We moved it to src/main.swift"
+  },
+  {
+   "said": "It lives at ~/projects/yap",
+   "closed": "It lives at ~/projects/yap",
+   "anyThreeWords": "It lives at ~/projects/yap"
+  },
+  {
+   "said": "docker run hello world",
+   "closed": "docker run hello world",
+   "anyThreeWords": "docker run hello world"
+  },
+  {
+   "said": "We use fetch_data",
+   "closed": "We use fetch_data",
+   "anyThreeWords": "We use fetch_data"
+  },
+  {
+   "said": "Review this, tomorrow",
+   "closed": "Review this, tomorrow.",
+   "anyThreeWords": "Review this, tomorrow."
+  },
+  {
+   "said": "We should ship it today",
+   "closed": "We should ship it today.",
+   "anyThreeWords": "We should ship it today."
+  },
+  {
+   "said": "I think it's fine now",
+   "closed": "I think it's fine now.",
+   "anyThreeWords": "I think it's fine now."
+  },
+  {
+   "said": "The build is broken",
+   "closed": "The build is broken.",
+   "anyThreeWords": "The build is broken."
+  },
+  {
+   "said": "Please check the logs",
+   "closed": "Please check the logs.",
+   "anyThreeWords": "Please check the logs."
+  },
+  {
+   "said": "It took .5 seconds",
+   "closed": "It took .5 seconds.",
+   "anyThreeWords": "It took .5 seconds."
+  },
+  {
+   "said": "The team is up 25%",
+   "closed": "The team is up 25%.",
+   "anyThreeWords": "The team is up 25%."
+  },
+  {
+   "said": "That's what I meant to say",
+   "closed": "That's what I meant to say.",
+   "anyThreeWords": "That's what I meant to say."
+  },
+  {
+   "said": "Let's meet at 4 pm tomorrow",
+   "closed": "Let's meet at 4 pm tomorrow.",
+   "anyThreeWords": "Let's meet at 4 pm tomorrow."
+  },
+  {
+   "said": "I went to the",
+   "closed": "I went to the",
+   "anyThreeWords": "I went to the"
+  },
+  {
+   "said": "We try dictation, it will like",
+   "closed": "We try dictation, it will like",
+   "anyThreeWords": "We try dictation, it will like"
+  },
+  {
+   "said": "I can just talk and then",
+   "closed": "I can just talk and then",
+   "anyThreeWords": "I can just talk and then"
+  },
+  {
+   "said": "Is it ready?",
+   "closed": "Is it ready?",
+   "anyThreeWords": "Is it ready?"
+  },
+  {
+   "said": "Ship it now!",
+   "closed": "Ship it now!",
+   "anyThreeWords": "Ship it now!"
+  },
+  {
+   "said": "We are done.",
+   "closed": "We are done.",
+   "anyThreeWords": "We are done."
+  },
+  {
+   "said": "Milk",
+   "closed": "Milk",
+   "anyThreeWords": "Milk"
+  },
+  {
+   "said": "Two words",
+   "closed": "Two words",
+   "anyThreeWords": "Two words"
+  },
+  {
+   "said": "Shopping:\n1. Milk\n2. Eggs",
+   "closed": "Shopping:\n1. Milk\n2. Eggs",
+   "anyThreeWords": "Shopping:\n1. Milk\n2. Eggs"
+  },
+  {
+   "said": "He said \"we are done\"",
+   "closed": "He said \"we are done\"",
+   "anyThreeWords": "He said \"we are done\""
+  },
+  {
+   "said": "Use `yap logs`",
+   "closed": "Use `yap logs`",
+   "anyThreeWords": "Use `yap logs`"
+  },
+  {
+   "said": "",
+   "closed": "",
+   "anyThreeWords": ""
+  },
+  {
+   "said": "What is the",
+   "closed": "What is the",
+   "anyThreeWords": "What is the"
+  },
+  {
+   "said": "Can you send it to the",
+   "closed": "Can you send it to the",
+   "anyThreeWords": "Can you send it to the"
+  }
+ ]
+}

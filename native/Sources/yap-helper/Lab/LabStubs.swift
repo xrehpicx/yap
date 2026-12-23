@@ -7,7 +7,27 @@ import Foundation
 // MARK: - Formatting cost breakdown
 
 enum LabFormat {
+    /// `lab format --stdin [--rules-only]`: one JSON string per line in, its formatted text as one JSON
+    /// string per line out. No LLM runs, and nothing is logged or stored. For `scripts/mine-preai-from-polish.py`.
+    static func lines(rulesOnly: Bool) throws {
+        while let line = readLine() {
+            let said = try JSONDecoder().decode(String.self, from: Data(line.utf8))
+            let done = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var text = said
+            Task.detached {
+                text = await Dictation.finalizeDetailed(
+                    from: said, format: true, localPolish: false, useFDT: !rulesOnly, screen: nil
+                ).text
+                done.signal()
+            }
+            done.wait()
+            print(String(decoding: try JSONEncoder().encode(text), as: UTF8.self))
+            fflush(stdout)
+        }
+    }
+
     static func run(_ args: [String]) throws {
+        if args.contains("--stdin") { return try lines(rulesOnly: args.contains("--rules-only")) }
         let manifest = value(of: "--manifest", in: args) ?? "/tmp/yap-lab/manifest.json"
         let data = try Data(contentsOf: URL(fileURLWithPath: manifest))
         let rows = try JSONSerialization.jsonObject(with: data) as! [[String: Any]]
