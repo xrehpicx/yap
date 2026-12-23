@@ -397,14 +397,14 @@ struct KeyboardSettingsView: View {
             )
             toggle(
                 "Spacebar Slide & Swipe Delete",
-                "Slide along Space to move the cursor without waiting, or drag left from ⌫ to delete whole words",
+                "Slide along Space to move the cursor without waiting, or drag left from ⌫ to delete: slowly by the letter, quickly by the word",
                 \.gboardGestures, id: "gboard_gestures"
             )
             deleteSwipeSensitivity
         } header: {
             Text("Touch, Sound & Feedback")
         } footer: {
-            Text("Deleted too much with a swipe? Slide back to the right before you lift to restore words, or tap Undo above the keys.")
+            Text("Deleted too much with a swipe? Slide back to the right before you lift to restore it, or tap Undo above the keys.")
         }
     }
 
@@ -412,7 +412,7 @@ struct KeyboardSettingsView: View {
         let sensitivity = prefs.backspaceSwipeSensitivity
         return YapStudioSlider(
             title: "Delete Swipe Sensitivity",
-            note: "Controls how far left you pull from ⌫ to delete each word (lower = more precise, higher = faster).",
+            note: "Controls how far left you pull from ⌫ to delete each letter or word (lower = more precise, higher = faster).",
             value: Self.sensitivityLabel(sensitivity),
             position: Binding(
                 get: { sensitivity },
@@ -526,7 +526,7 @@ struct KeyboardSettingsView: View {
                     YapHaptics.success()
                 }
             } message: {
-                Text("Yap Keyboard forgets the words and sentences it has learned and the corrections you turned down. Your settings, vocabulary and snippets stay.")
+                Text("Yap Keyboard forgets the words and sentences it has learned, the corrections you turned down, and which emoji you pinned and use most. Your settings, vocabulary and snippets stay.")
             }
 
             Button("Reset Keyboard Settings", role: .destructive) {

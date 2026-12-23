@@ -90,6 +90,12 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     @Published public private(set) var isPrivacyLocked = false
     @Published public private(set) var emojiCategory = YapEmojiCategory.smileys
     @Published public private(set) var recents = YapEmojiRecents()
+    /// The user's pins and what they use most. Empty under Privacy Lock.
+    @Published public private(set) var favourites = YapEmojiFavourites()
+    /// What is typed to find an emoji, over the letters. `nil` when none is looked for. It is
+    /// here and in the field that takes it, and nowhere else: never learned, saved or logged.
+    @Published public private(set) var searchQuery: String?
+    @Published public private(set) var searchResults: [YapEmoji] = []
     @Published public private(set) var glyphGroup = YapTextGlyphGroup.happy
     @Published public private(set) var clipboard: [YapClipboardItem] = []
     @Published public private(set) var stickers: [YapCustomSticker] = []
@@ -139,6 +145,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         letGo()
         lastDrawer = drawer
         open = drawer
+        endSearch()
         load(drawer)
     }
 
@@ -146,6 +153,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     public func close() {
         letGo()
         if open != nil { open = nil }
+        endSearch()
     }
 
     /// Memory is short. The drawer goes, and what it showed is read again when it is opened.
@@ -164,12 +172,16 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             if lastDrawer.isPrivate { lastDrawer = .emoji }
         } else if let open {
             load(open)
+        } else if searchQuery != nil {
+            loadShelf()
         }
+        if let searchQuery { search(for: searchQuery) }
     }
 
     private func letGo() {
         tickets.letGo()
         if !recents.entries.isEmpty { recents = YapEmojiRecents(preferredSkinTone: recents.preferredSkinTone) }
+        if favourites != YapEmojiFavourites() { favourites = YapEmojiFavourites() }
         if !clipboard.isEmpty { clipboard = [] }
         if !stickers.isEmpty { stickers = [] }
         if emojiCategory == .recents { emojiCategory = .smileys }
@@ -181,13 +193,24 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         guard let store, hasStorage else { return }
         switch drawer {
         case .emoji:
-            run(onlyWhileOpen: true, { YapEmojiRecentsStore(store: store).load() }) { model, recents in model.recents = recents }
+            loadShelf()
         case .kaomoji:
             break
         case .clipboard:
             run(onlyWhileOpen: true, { YapClipboardHistoryStore(store: store).items() }) { model, items in model.clipboard = items }
         case .stickers:
             run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).stickers() }) { model, stickers in model.stickers = stickers }
+        }
+    }
+
+    /// The emoji of the user's own.
+    private func loadShelf() {
+        guard let store, hasStorage else { return }
+        run(onlyWhileOpen: true, {
+            (YapEmojiRecentsStore(store: store).load(), YapEmojiFavouritesStore(store: store).load())
+        }) { model, kept in
+            (model.recents, model.favourites) = kept
+            if let query = model.searchQuery { model.search(for: query) }
         }
     }
 
@@ -289,7 +312,82 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             let kept = YapEmojiRecentsStore(store: store)
             if let tone { _ = try? kept.setPreferredSkinTone(tone) }
             _ = try? kept.record(character)
+            try? YapEmojiFavouritesStore(store: store).record(character)
         }
+    }
+
+    // MARK: Looking for an Emoji
+
+    /// From the emoji drawer to the letters, which look for one now.
+    public func beginSearch() {
+        guard open == .emoji else { return }
+        if emojiCategory == .recents { emojiCategory = .smileys }
+        open = nil
+        search(for: "")
+    }
+
+    /// What was typed so far. With nothing typed there are the emoji to have at hand.
+    public func search(for query: String) {
+        let found = query.allSatisfy(\.isWhitespace)
+            ? favourites.shelf(atLeast: Self.shelfCount, recents: recents.recent)
+            : YapEmojiCatalog.shared.search(query, recents: recents.recent)
+        if searchResults != found { searchResults = found }
+        if searchQuery != query { searchQuery = query }
+    }
+
+    private static let shelfCount = 16
+
+    private func endSearch() {
+        if searchQuery != nil { searchQuery = nil }
+        if !searchResults.isEmpty { searchResults = [] }
+    }
+
+    // MARK: The Ribbon
+
+    /// A finger landed on the emoji key, and may stay: what the ribbon shows is read meanwhile.
+    public func prepareRibbon() {
+        guard open == nil, searchQuery == nil else { return }
+        loadShelf()
+    }
+
+    /// The favourites over the bar, from the key at `key`. Under Privacy Lock those that everyone
+    /// gets, and none can be pinned.
+    public func ribbon(over row: CGRect, key: CGFloat, openedAt: TimeInterval) -> YapEmojiRibbon {
+        // What was read a moment ago is not shown on the strength of that alone.
+        let isOwn = mayUsePrivateContent(), mine = isOwn ? favourites : YapEmojiFavourites()
+        return YapEmojiRibbon(
+            row: row, key: key,
+            favourites: mine.favourites(YapEmojiRibbon.slotCount(width: row.width), recents: isOwn ? recents.recent : []),
+            pinned: mine.pinned, canPin: isOwn, openedAt: openedAt
+        )
+    }
+
+    /// A pin came down onto an emoji, or off it. Returns whether that is so: Privacy Lock may
+    /// have gone on.
+    @discardableResult
+    public func setPinned(_ isPinned: Bool, _ emoji: YapEmoji) -> Bool {
+        guard mayUsePrivateContent(), let store else { return false }
+        favourites.setPinned(isPinned, emoji.character)
+        work { try? YapEmojiFavouritesStore(store: store).setPinned(isPinned, emoji.character) }
+        return true
+    }
+
+    /// The ribbon is rolled up, and what was read for it is let go of.
+    public func endRibbon() {
+        if open == nil, searchQuery == nil { letGo() }
+    }
+
+    /// "Reset Keyboard Dictionary": the pins and the counts go, here and from the file. A read
+    /// from before is dropped, and what is on screen is read again.
+    public func forgetFavourites() {
+        letGo()
+        if let store { work { try? YapEmojiFavouritesStore(store: store).clear() } }
+        if let open {
+            load(open)
+        } else if searchQuery != nil {
+            loadShelf()
+        }
+        if let searchQuery { search(for: searchQuery) }
     }
 
     // MARK: Clipboard

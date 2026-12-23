@@ -25,6 +25,8 @@ struct YapKeyboardDrawerPanel: View {
     /// keyboard's row of keys stays under it.
     let coversLetters: Bool
     let onInsert: (String) -> Void
+    /// Looks for an emoji on the letter keys. Without it there are none to look with.
+    var onSearch: (() -> Void)?
     let onDelete: () -> Void
     let onDeleteWord: () -> Void
     /// Opens Silent Lip-Reading in Yap: a keyboard may not use the camera. Without it there
@@ -38,7 +40,10 @@ struct YapKeyboardDrawerPanel: View {
             Group {
                 switch model.open {
                 case .emoji:
-                    YapEmojiDrawer(model: model, palette: palette, feedback: feedback, isCompact: isCompact, onInsert: onInsert)
+                    YapEmojiDrawer(
+                        model: model, palette: palette, feedback: feedback, isCompact: isCompact, onInsert: onInsert,
+                        onSearch: onSearch
+                    )
                 case .kaomoji:
                     YapKaomojiDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
                 case .clipboard:
@@ -167,6 +172,7 @@ private struct YapEmojiDrawer: View {
     let feedback: YapKeyboardFeedbackController
     let isCompact: Bool
     let onInsert: (String) -> Void
+    let onSearch: (() -> Void)?
 
     /// Held down: its skin tones are offered.
     @State private var toning: YapEmoji?
@@ -174,6 +180,14 @@ private struct YapEmojiDrawer: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
+                if let onSearch {
+                    YapDrawerTab(symbolName: "magnifyingglass", title: "Search Emoji", isOn: false, height: 28, palette: palette) {
+                        feedback.tap()
+                        toning = nil
+                        onSearch()
+                    }
+                    .accessibilityIdentifier("yap_keyboard_emoji_search_begin")
+                }
                 ForEach(model.emojiCategories) { category in
                     YapDrawerTab(
                         symbolName: category.symbolName, title: category.title, isOn: model.emojiCategory == category,
@@ -261,7 +275,7 @@ private struct YapEmojiGrid: UIViewRepresentable {
         view.backgroundColor = .clear
         view.showsVerticalScrollIndicator = false
         view.isPrefetchingEnabled = false
-        view.register(Cell.self, forCellWithReuseIdentifier: Cell.reuseID)
+        view.register(YapEmojiCell.self, forCellWithReuseIdentifier: YapEmojiCell.reuseID)
         view.dataSource = context.coordinator
         view.delegate = context.coordinator
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
@@ -280,28 +294,6 @@ private struct YapEmojiGrid: UIViewRepresentable {
         if old.scrollKey != scrollKey { view.setContentOffset(.zero, animated: false) }
     }
 
-    final class Cell: UICollectionViewCell {
-        static let reuseID = "emoji"
-        let label = UILabel()
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            label.textAlignment = .center
-            label.frame = contentView.bounds
-            label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            contentView.addSubview(label)
-            isAccessibilityElement = true
-            accessibilityTraits = .keyboardKey
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-        override var isHighlighted: Bool {
-            didSet { label.alpha = isHighlighted ? 0.4 : 1 }
-        }
-    }
-
     @MainActor
     final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
         var parent: YapEmojiGrid
@@ -313,12 +305,10 @@ private struct YapEmojiGrid: UIViewRepresentable {
         }
 
         func collectionView(_ view: UICollectionView, cellForItemAt path: IndexPath) -> UICollectionViewCell {
-            let cell = view.dequeueReusableCell(withReuseIdentifier: Cell.reuseID, for: path)
-            guard let cell = cell as? Cell, parent.emoji.indices.contains(path.item) else { return cell }
-            let emoji = parent.emoji[path.item]
-            cell.label.font = .systemFont(ofSize: parent.side * 0.68)
-            cell.label.text = emoji.applying(parent.tone)
-            cell.accessibilityLabel = emoji.name
+            let cell = view.dequeueReusableCell(withReuseIdentifier: YapEmojiCell.reuseID, for: path)
+            if let cell = cell as? YapEmojiCell, parent.emoji.indices.contains(path.item) {
+                cell.show(parent.emoji[path.item], tone: parent.tone, pointSize: parent.side * 0.68)
+            }
             return cell
         }
 
@@ -343,6 +333,34 @@ private struct YapEmojiGrid: UIViewRepresentable {
                   parent.emoji.indices.contains(path.item) else { return }
             parent.onHold(parent.emoji[path.item])
         }
+    }
+}
+
+/// The bar while an emoji is looked for.
+struct YapEmojiSearchBar: UIViewRepresentable {
+    @ObservedObject var model: YapKeyboardDrawerModel
+    let palette: YapKeyboardPalette
+    let feedback: YapKeyboardFeedbackController
+    let onPick: (YapEmoji) -> Void
+
+    func makeUIView(context: Context) -> YapEmojiSearchBarView { YapEmojiSearchBarView() }
+
+    func updateUIView(_ view: YapEmojiSearchBarView, context: Context) {
+        view.onBack = { [model, feedback] in
+            feedback.tap()
+            model.show(.emoji)
+        }
+        view.onPick = { [feedback, onPick] emoji in
+            feedback.keyDown(.character)
+            onPick(emoji)
+        }
+        view.show(
+            query: model.searchQuery ?? "", results: model.searchResults, tone: model.recents.preferredSkinTone,
+            look: YapEmojiSearchBarView.Look(
+                pill: UIColor(palette.functionKey), label: UIColor(palette.functionKeyLabel),
+                secondaryLabel: UIColor(palette.secondaryLabel), caret: UIColor(YapTheme.accent)
+            )
+        )
     }
 }
 

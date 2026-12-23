@@ -158,18 +158,18 @@ final class YapDragSurface {
         showStrip(on: host, bottom: row - 6, snapshot: snapshot, palette: palette)
     }
 
-    func wordDeleted() {
-        guard state.mode == .deleteSweep, let text = session.coordinator.sweptText.last else {
-            // Delete was swiped where nothing of it is drawn.
-            return session.feedback.sweepDeleted()
-        }
-        session.feedback.dragDeleted(state.wordDeleted(text), style: state.style, restoring: false)
+    func textDeleted(by unit: YapDeleteScrubEngine.Unit) {
+        // Delete may be swiped where nothing of it is drawn.
+        guard state.mode == .deleteSweep else { return session.feedback.sweepDeleted(unit) }
+        let detent = state.swept(to: session.coordinator.sweptText, by: unit)
+        session.feedback.dragDeleted(detent, style: state.style, restoring: false)
         show(moved: 0)
     }
 
-    func wordRestored() {
-        guard state.mode == .deleteSweep else { return session.feedback.sweepRestored() }
-        session.feedback.dragDeleted(state.wordRestored(), style: state.style, restoring: true)
+    func textRestored(by unit: YapDeleteScrubEngine.Unit) {
+        guard state.mode == .deleteSweep else { return session.feedback.sweepRestored(unit) }
+        let detent = state.swept(to: session.coordinator.sweptText, by: unit)
+        session.feedback.dragDeleted(detent, style: state.style, restoring: true)
         show(moved: 0)
     }
 

@@ -21,9 +21,9 @@ public struct YapTypingResult: Equatable, Sendable {
         case glideReplaced
         /// Backspace took a whole swiped word back out, with the space that went in before it.
         case undidGlide
-        /// A swipe left from Delete took out one more word.
+        /// A swipe left from Delete took out one more character or word.
         case sweepDeleted(graphemes: Int)
-        /// Sliding back to the right put the last swept word back.
+        /// Sliding back to the right put the last of it back.
         case sweepRestored(graphemes: Int)
         /// The Undo pill was tapped: everything a Delete swipe took out went back in.
         case sweepUndone
@@ -395,15 +395,14 @@ public final class YapTypingSessionCoordinator {
 
     /// A swipe left from Delete, while the finger is still down.
     private struct Sweep {
-        /// What each step took out, in the order it went: the last is nearest the cursor's
-        /// present place.
-        var chunks: [String] = []
-        /// Steps the finger took with nothing known to delete. They are walked back
-        /// first, so the words come back at the places they left from.
+        /// All that is out, with what the key deleted as it went down.
+        var taken: YapDeleteScrubText
+        /// The swipe itself has changed the text.
+        var hasSwept = false
+        /// A step is a place under the finger, and not travel. Steps with nothing known to
+        /// delete are then walked back first, so that the words come back where they left from.
+        var countsEmptySteps: Bool
         var emptySteps = 0
-        /// The character the key deleted as it went down. It belongs to the first word
-        /// the swipe takes, and comes back with it.
-        var seed: String?
         var documentID: String?
         var cursorToken: UInt64
     }
@@ -488,7 +487,7 @@ public final class YapTypingSessionCoordinator {
         if let glide { held += [glide.inserted] + glide.candidates }
         if let undoneGlide { held += undoneGlide.candidates }
         if let pickedSentence { held += [pickedSentence.text, pickedSentence.context] }
-        if let sweep { held += sweep.chunks + [sweep.seed].compactMap { $0 } }
+        if let sweep { held.append(sweep.taken.text) }
         if let sweepUndo { held.append(sweepUndo.text) }
         if let touchDeleted { held.append(touchDeleted.text) }
         if let lastRemoved { held.append(lastRemoved) }
@@ -1095,19 +1094,22 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: - Delete swipe
 
-    /// How far one step of a Delete swipe may reach back. A word longer than this goes in
+    /// How far one step of a Delete swipe may reach. A word longer than this goes in
     /// two steps: a step is one move of the finger, and must not stall it.
     public static let sweepStepLimit = 48
     /// How much of the swept text the Undo pill shows.
     public static let sweepUndoLabelLimit = 18
 
-    /// The finger on Delete slid left: the key stops repeating and takes out a word for
-    /// every step the finger goes on, putting one back for every step it comes back.
+    /// The finger on Delete slid left: the key stops repeating and takes out a character or a
+    /// word for every step the finger goes on, putting as much back for every step it comes back.
     ///
-    /// Nothing is swept in a secure or restricted field: the words would have to be
+    /// Nothing is swept in a secure or restricted field: the text would have to be
     /// remembered to be put back, and nothing typed there is.
+    ///
+    /// - Parameter isRelative: The steps are the finger's travel (`YapDeleteScrubEngine`): one
+    ///   that turns round is answered at once, however far past the start of the text it went.
     @discardableResult
-    public func handleBackspaceSweepBegan(now: TimeInterval) -> YapTypingResult {
+    public func handleBackspaceSweepBegan(now: TimeInterval, isRelative: Bool = false) -> YapTypingResult {
         prepare(now: now)
         backspace.end()
         punctuation.noteUnrelatedAction()
@@ -1115,23 +1117,26 @@ public final class YapTypingSessionCoordinator {
             sweep = nil
             return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
         }
-        var seed: String?
+        var seed = ""
         if let touchDeleted, touchDeleted.generation == editGeneration {
             seed = touchDeleted.text
         }
         touchDeleted = nil
         sweep = Sweep(
-            seed: seed,
+            taken: YapDeleteScrubText(seed: seed),
+            countsEmptySteps: !isRelative,
             documentID: shadowEngine.shadow.documentID,
             cursorToken: shadowEngine.shadow.cursorToken
         )
         return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
     }
 
-    /// The swiping finger went one step further left: the word before the cursor goes,
-    /// with the spaces after it.
+    /// The swiping finger went one step further left: the character before the cursor goes, or
+    /// the word there with the spaces after it.
     @discardableResult
-    public func handleBackspaceSweepDelete(now: TimeInterval) -> YapTypingResult {
+    public func handleBackspaceSweepDelete(
+        now: TimeInterval, unit: YapDeleteScrubEngine.Unit = .word
+    ) -> YapTypingResult {
         prepare(now: now)
         guard var active = currentSweep() else {
             return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
@@ -1140,10 +1145,10 @@ public final class YapTypingSessionCoordinator {
         var count = 0
         // Only text that is known: what the host shows, or what the shadow typed there.
         if !hasSelection, current.source != .unknown, current.relation != .contradictory {
-            count = min(YapBackspaceEngine.wordDeletionLength(in: current.text), Self.sweepStepLimit)
+            count = min(YapDeleteScrubText.length(of: unit, in: current.text), Self.sweepStepLimit)
         }
         guard count > 0 else {
-            active.emptySteps += 1
+            if active.countsEmptySteps { active.emptySteps += 1 }
             sweep = active
             return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
         }
@@ -1159,15 +1164,19 @@ public final class YapTypingSessionCoordinator {
         typedRun.deleted(count)
         noteLocalEdit()
         project(from: current, deleting: count, inserting: "")
-        active.chunks.append(chunk)
+        active.taken.took(chunk)
+        active.hasSwept = true
         sweep = active
         return finish([.sweepDeleted(graphemes: count)])
     }
 
-    /// The swiping finger came one step back to the right: the last word it took goes
-    /// back in, exactly as it was.
+    /// The swiping finger came one step back to the right: the last character or word that is
+    /// out goes back in, exactly as it was. What the key took as it came down is the last to
+    /// return, so a swipe that is walked back leaves the text as it found it.
     @discardableResult
-    public func handleBackspaceSweepRestore(now: TimeInterval) -> YapTypingResult {
+    public func handleBackspaceSweepRestore(
+        now: TimeInterval, unit: YapDeleteScrubEngine.Unit = .word
+    ) -> YapTypingResult {
         prepare(now: now)
         guard var active = currentSweep() else {
             return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
@@ -1177,15 +1186,11 @@ public final class YapTypingSessionCoordinator {
             sweep = active
             return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
         }
-        guard !hasSelection, var chunk = active.chunks.popLast() else {
+        guard !hasSelection, !active.taken.isEmpty else {
             return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
         }
-        if active.chunks.isEmpty, let seed = active.seed {
-            // All the way back: what the key took as it came down returns with the first
-            // word, so a swipe that is walked back leaves the text as it found it.
-            chunk += seed
-            active.seed = nil
-        }
+        let chunk = active.taken.giveBack(unit, limit: Self.sweepStepLimit)
+        active.hasSwept = true
         insert(chunk, now: now)
         // It may have been there before the keyboard was.
         typedRun.forget()
@@ -1203,9 +1208,9 @@ public final class YapTypingSessionCoordinator {
         backspace.end()
         let ended = currentSweep()
         sweep = nil
-        guard let active = ended, !active.chunks.isEmpty else { return finish([]) }
+        guard let active = ended, active.hasSwept, !active.taken.isEmpty else { return finish([]) }
         sweepUndo = SweepUndo(
-            text: active.chunks.reversed().joined() + (active.seed ?? ""),
+            text: active.taken.text,
             documentID: active.documentID,
             cursorToken: active.cursorToken,
             generation: editGeneration
@@ -2316,8 +2321,8 @@ public final class YapTypingSessionCoordinator {
         }
     }
 
-    /// What each step of the Delete swipe in hand took out, the last of them last.
-    public var sweptText: [String] { sweep?.chunks ?? [] }
+    /// What the Delete swipe in hand has out, word by word, the last of them last.
+    public var sweptText: [String] { sweep?.taken.words ?? [] }
 
     /// The trackpad touch ended or was cancelled.
     @discardableResult

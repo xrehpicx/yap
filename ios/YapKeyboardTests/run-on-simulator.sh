@@ -61,6 +61,9 @@ sources=(
   Shared/Keyboard/YapKeySwitchPlayer.swift
   Shared/Keyboard/YapCoreHapticsEngine.swift
   Shared/Keyboard/YapIncomingChipViews.swift
+  Shared/Keyboard/YapMorphingWordView.swift
+  Shared/Keyboard/YapEmojiRibbonView.swift
+  Shared/Keyboard/YapEmojiSearchViews.swift
   YapKeyboard/KeyboardViewController.swift
 )
 

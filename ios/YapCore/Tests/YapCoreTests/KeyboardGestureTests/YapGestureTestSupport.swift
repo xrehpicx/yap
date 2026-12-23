@@ -181,17 +181,21 @@ final class YapGestureRig {
                     coordinator.handleTrackpadEnded(now: now)
                 }
             case .backspaceSweepBegan:
-                coordinator.handleBackspaceSweepBegan(now: now)
-            case .backspaceSweepDelete:
-                let result = coordinator.handleBackspaceSweepDelete(now: now)
+                coordinator.handleBackspaceSweepBegan(now: now, isRelative: true)
+            case .backspaceSweepDelete(let touchID, let unit):
+                let result = coordinator.handleBackspaceSweepDelete(now: now, unit: unit)
                 if result.events.contains(where: { if case .sweepDeleted = $0 { return true } else { return false } }) {
                     sweepTicks += 1
+                } else {
+                    arbiter.sweepReachedEnd(touchID: touchID)
                 }
                 results.append(result)
-            case .backspaceSweepRestore:
-                let result = coordinator.handleBackspaceSweepRestore(now: now)
+            case .backspaceSweepRestore(let touchID, let unit):
+                let result = coordinator.handleBackspaceSweepRestore(now: now, unit: unit)
                 if result.events.contains(where: { if case .sweepRestored = $0 { return true } else { return false } }) {
                     restoreTaps += 1
+                } else {
+                    arbiter.sweepReachedEnd(touchID: touchID)
                 }
                 results.append(result)
             case .backspaceSweepEnded:
@@ -245,6 +249,17 @@ final class YapGestureRig {
     func slide(_ id: UInt64, key: YapKeyID, byX dx: CGFloat, y dy: CGFloat = 0, time: TimeInterval) -> [YapTouchEffect] {
         let start = snapshot.center(of: key)
         return move(id, to: CGPoint(x: start.x + dx, y: start.y + dy), time: time)
+    }
+
+    /// Pulls a finger that is on Delete left over this many words, fast, or back right over as
+    /// many for a negative number. Takes 20 ms for each.
+    func sweep(_ id: UInt64, words: Int, time: TimeInterval) {
+        for word in 0..<abs(words) {
+            var point = lastPoint[id] ?? .zero
+            // The first has to get away from the key.
+            point.x += words < 0 ? 30 : arbiter.isSweepActive ? -30 : -60
+            move(id, to: point, time: time + 0.02 * Double(word + 1))
+        }
     }
 
     @discardableResult

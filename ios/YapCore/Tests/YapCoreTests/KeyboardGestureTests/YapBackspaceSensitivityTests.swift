@@ -2,62 +2,66 @@ import CoreGraphics
 import XCTest
 @testable import YapCore
 
-/// "Delete Swipe Sensitivity": how far the finger goes for each word.
+/// "Delete Swipe Sensitivity": how far the finger goes for each character and each word.
 final class YapBackspaceSensitivityTests: XCTestCase {
     private func options(_ sensitivity: Double) -> YapTouchGestureOptions {
         YapTouchGestureOptions(backspaceSweep: true, backspaceSwipeSensitivity: sensitivity)
     }
 
-    /// How far left the finger is as each of the first four words goes, to the point.
-    private func distances(_ sensitivity: Double) -> [CGFloat] {
+    /// How far left the finger is as each of the first four characters goes, or each of the
+    /// first four words, to the point.
+    private func distances(_ sensitivity: Double, pointsPerSecond: Double = 100) -> [CGFloat] {
         let rig = YapGestureRig(text: "one two three four five six seven", gestures: options(sensitivity))
         rig.down(1, key: .delete, time: 0)
+        let unit: YapDeleteScrubEngine.Unit = pointsPerSecond > 650 ? .word : .character
         var found: [CGFloat] = []
-        for left in 1...200 where found.count < 4 {
-            let effects = rig.slide(1, key: .delete, byX: -CGFloat(left), time: 0.01 * Double(left))
-            for _ in 0..<effects.sweepDeletes { found.append(CGFloat(left)) }
+        for left in 1...260 where found.count < 4 {
+            let effects = rig.slide(1, key: .delete, byX: -CGFloat(left), time: Double(left) / pointsPerSecond)
+            for case .backspaceSweepDelete(_, unit) in effects { found.append(CGFloat(left)) }
         }
         return found
     }
 
-    func testAtOneItIsExactlyWhatItWas() {
+    func testAtOneTheDistancesAreYapForAndroids() {
         XCTAssertEqual(YapTouchArbiter.sweepThreshold, 14)
-        XCTAssertEqual(YapTouchArbiter.sweepStep, 24)
-        XCTAssertEqual(YapTouchArbiter.sweepHysteresis, 8)
+        XCTAssertEqual(YapDeleteScrubEngine.characterStep, 9)
+        XCTAssertEqual(YapDeleteScrubEngine.wordStep, 30)
         XCTAssertEqual(YapTouchGestureOptions.all.backspaceSwipeSensitivity, 1)
-        let arbiter = YapTouchArbiter(layout: YapKeyLayoutRequest(availableWidth: 390))
-        XCTAssertEqual(arbiter.effectiveSweepThreshold, 14)
-        XCTAssertEqual(arbiter.effectiveSweepStep, 24)
-        XCTAssertEqual(arbiter.effectiveSweepHysteresis, 8)
-        XCTAssertEqual(distances(1), [14, 38, 62, 86])
+        XCTAssertEqual(YapTouchArbiter(layout: YapKeyLayoutRequest(availableWidth: 390)).effectiveSweepThreshold, 14)
+        // A little over half a step for the first, and a whole one for each after it.
+        XCTAssertEqual(distances(1), [20, 29, 38, 47])
+        let words = distances(1, pointsPerSecond: 1_000)
+        XCTAssertEqual(zip(words.dropFirst(2), words.dropFirst()).map { $0 - $1 }, [30, 30])
     }
 
-    func testGentleGoesFurtherForEachWordAndSensitiveLessFar() {
-        let gentle = distances(0.5), usual = distances(1), sensitive = distances(2)
-        // 40 pt a word, 24 and 12.
-        XCTAssertEqual(gentle, [24, 64, 104, 144])
-        XCTAssertEqual(sensitive, [10, 22, 34, 46])
-        for (index, distance) in usual.enumerated() {
-            XCTAssertGreaterThan(gentle[index], distance)
-            XCTAssertLessThan(sensitive[index], distance)
+    func testGentleGoesFurtherForEachAndSensitiveLessFar() {
+        // 15 pt a character, 9 and 4.5.
+        XCTAssertEqual(distances(0.5), [34, 49, 64, 79])
+        XCTAssertEqual(distances(2), [13, 18, 22, 27])
+        for speed in [100.0, 1_000] {
+            let gentle = distances(0.5, pointsPerSecond: speed), usual = distances(1, pointsPerSecond: speed)
+            let sensitive = distances(2, pointsPerSecond: speed)
+            XCTAssertEqual([gentle, usual, sensitive].map(\.count), [4, 4, 4])
+            XCTAssertTrue(zip(gentle.dropFirst(), usual.dropFirst()).allSatisfy { $0 > $1 }, "\(speed)")
+            XCTAssertTrue(zip(usual.dropFirst(), sensitive.dropFirst()).allSatisfy { $0 > $1 }, "\(speed)")
         }
-        // Every step on the way there is one the finger can tell from the last.
+        // Every step of the slider moves it the same way.
         let steps = stride(from: 0.4, through: 2.0, by: 0.1).map { YapBackspaceSwipe.scaled(24, by: $0) }
         XCTAssertTrue(zip(steps, steps.dropFirst()).allSatisfy { $0 > $1 })
     }
 
-    func testAWordComesBackAtEverySensitivityAndAFingerAtRestKeepsStill() {
+    func testACharacterComesBackAtEverySensitivityAndAFingerAtRestKeepsStill() {
         for sensitivity in [0.4, 0.5, 1, 1.5, 2] {
             let rig = YapGestureRig(text: "one two three", gestures: options(sensitivity))
-            let threshold = rig.arbiter.effectiveSweepThreshold
-            let slack = rig.arbiter.effectiveSweepHysteresis
+            let step = YapBackspaceSwipe.scaled(YapDeleteScrubEngine.characterStep, by: sensitivity)
+            let on = -(rig.arbiter.effectiveSweepThreshold + step)
             rig.down(1, key: .delete, time: 0)
-            rig.slide(1, key: .delete, byX: -(threshold + 0.5), time: 0.1)
-            XCTAssertEqual(rig.text, "one two ", "\(sensitivity)")
-            // Trembling at the edge gives nothing back.
-            XCTAssertEqual(rig.slide(1, key: .delete, byX: -(threshold - slack / 2), time: 0.2).sweepRestores, 0)
-            XCTAssertEqual(rig.slide(1, key: .delete, byX: 0, time: 0.3).sweepRestores, 1)
-            XCTAssertEqual(rig.text, "one two three", "\(sensitivity)")
+            rig.slide(1, key: .delete, byX: on, time: 0.5)
+            XCTAssertEqual(rig.text, "one two thr", "\(sensitivity)")
+            // Trembling gives nothing back.
+            XCTAssertEqual(rig.slide(1, key: .delete, byX: on + step / 2, time: 0.6).sweepRestores, 0)
+            XCTAssertEqual(rig.slide(1, key: .delete, byX: on + step, time: 0.7).sweepRestores, 1)
+            XCTAssertEqual(rig.text, "one two thre", "\(sensitivity)")
         }
     }
 

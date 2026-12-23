@@ -263,7 +263,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             safeAreaRight: landscape ? safeAreaInsets.right : 0,
             keyboardType: field.keyboardType,
             layer: nil,
-            returnKeyType: field.returnKeyType,
+            // Return takes the best of what a search finds.
+            returnKeyType: session.isSearchingEmoji ? .done : field.returnKeyType,
             returnKeyEnabled: session.isReturnEnabled,
             showsGlobe: field.showsGlobe,
             showsMic: field.showsMic,
@@ -548,7 +549,8 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     private func noteKey(_ id: YapKeyID) {
-        guard isStudied, let key = arbiter.snapshot.key(id) else { return }
+        // Which keys an emoji was looked for with is nobody's to count.
+        guard isStudied, !session.isSearchingEmoji, let key = arbiter.snapshot.key(id) else { return }
         session.studio.noteKey(key)
     }
 
@@ -885,15 +887,19 @@ public final class YapKeyDeckSurfaceView: UIView {
                 spaceBecameTrackpad(touchID, slides: true, now: now)
 
             case .backspaceSweepBegan(let touchID):
-                session.backspaceSweepBegan(now: now)
+                session.backspaceSweepBegan(now: now, isRelative: true)
                 drag.deleteBegan(touchID, at: place(of: touchID), snapshot: arbiter.snapshot, palette: palette)
-            case .backspaceSweepDelete:
-                if session.backspaceSweepDelete(now: now).events.contains(where: Self.isSweepDelete) {
-                    drag.wordDeleted()
+            case .backspaceSweepDelete(let touchID, let unit):
+                if session.backspaceSweepDelete(now: now, unit: unit).events.contains(where: Self.isSweepDelete) {
+                    drag.textDeleted(by: unit)
+                } else {
+                    arbiter.sweepReachedEnd(touchID: touchID)
                 }
-            case .backspaceSweepRestore:
-                if session.backspaceSweepRestore(now: now).events.contains(where: Self.isSweepRestore) {
-                    drag.wordRestored()
+            case .backspaceSweepRestore(let touchID, let unit):
+                if session.backspaceSweepRestore(now: now, unit: unit).events.contains(where: Self.isSweepRestore) {
+                    drag.textRestored(by: unit)
+                } else {
+                    arbiter.sweepReachedEnd(touchID: touchID)
                 }
             case .backspaceSweepEnded(let touchID):
                 session.backspaceSweepEnded(now: now)
@@ -998,7 +1004,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         }
         canvas?.noteKeystroke(at: now)
         noteKey(commit.key)
-        if isStudied, session.studio.underControl(text) { return }
+        if isStudied, !session.isSearchingEmoji, session.studio.underControl(text) { return }
         session.character(text, isShiftChord: commit.isShiftChord, now: now)
     }
 
@@ -1269,6 +1275,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         YapArtisanKeycap.purge()
         overlay?.purge()
         drag.purge()
+        YapMorphingWordView.purge()
         accessibilityCache = nil
         needsRender = true
         needsFullRender = true

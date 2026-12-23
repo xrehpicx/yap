@@ -66,6 +66,7 @@ public final class YapKeyboardFeedbackController {
     private var mayBeFelt: Bool { settings.effectiveModifierHaptics && !reducesMotion() }
     private var lastSelectionAt: TimeInterval = -.infinity
     private var lastRepeatClickAt: TimeInterval = -.infinity
+    private var lastSweepClickAt: TimeInterval = -.infinity
     private var prepareScheduled = false
 
     public init(settings: YapKeyboardRuntimeSettings = .default) {
@@ -289,17 +290,29 @@ public final class YapKeyboardFeedbackController {
         selection.prepare()
     }
 
-    /// A Delete swipe took out one more word: a selection tick and a click, like a key.
-    public func sweepDeleted() {
-        click(.delete, x: 0.8)
+    /// A Delete swipe took out one more character or word: a selection tick and a click, like a
+    /// key. Characters come thick and fast, and click no more often than a held Delete.
+    public func sweepDeleted(_ unit: YapDeleteScrubEngine.Unit = .word) {
+        clickSweep(unit)
         guard settings.effectiveModifierHaptics else { return }
         selection.selectionChanged()
         selection.prepare()
     }
 
-    /// Sliding back put a swept word back: one light tap.
-    public func sweepRestored() {
+    private func clickSweep(_ unit: YapDeleteScrubEngine.Unit) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard unit == .word || now - lastSweepClickAt >= Self.repeatClickInterval else { return }
+        lastSweepClickAt = now
+        click(.delete, x: 0.8)
+    }
+
+    /// Sliding back put some of it back: one light tap for a word, a tick for a character.
+    public func sweepRestored(_ unit: YapDeleteScrubEngine.Unit = .word) {
         guard settings.effectiveModifierHaptics else { return }
+        guard unit == .word else {
+            selection.selectionChanged()
+            return selection.prepare()
+        }
         light.impactOccurred()
         light.prepare()
     }
@@ -312,12 +325,27 @@ public final class YapKeyboardFeedbackController {
         selection.prepare()
     }
 
+    // MARK: The Emoji Ribbon
+
+    /// The favourites rolled out from under the held key: one medium tap, no click.
+    func ribbonOpened() {
+        if settings.effectiveModifierHaptics { medium.impactOccurred(intensity: 0.7) }
+        selection.prepare()
+        medium.prepare()
+    }
+
+    /// A pin came all the way down onto an emoji, or off it.
+    func pinChanged(_ isPinned: Bool) {
+        guard settings.effectiveModifierHaptics else { return }
+        if isPinned { medium.impactOccurred() } else { light.impactOccurred(intensity: 0.7) }
+    }
+
     // MARK: Drags from Delete and along Space
 
-    /// A Delete swipe took out one more word, or put one back, with a feel of the style that is
-    /// drawn. The end of a sentence is heavier than the end of a word.
+    /// A Delete swipe took out a little more, or put some back, with a feel of the style that is
+    /// drawn. The end of a word is heavier than a character, and that of a sentence than either.
     func dragDeleted(_ detent: YapDragAnimationState.Detent, style: YapDragAnimationStyle, restoring: Bool) {
-        if !restoring { click(.delete, x: 0.8) }
+        if !restoring { clickSweep(detent == .character ? .character : .word) }
         guard settings.effectiveModifierHaptics else { return }
         strike(detent == .sentence ? .sentence : .word, style: style, softly: restoring)
     }
