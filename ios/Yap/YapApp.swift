@@ -43,6 +43,7 @@ struct YapApp: App {
                 model.sceneDidBecomeActive()
                 model.people.appOpened()
                 model.sync.resumeBrowsing()
+                YapShareInboxCoordinator.shared.refresh()
             }
             if phase != .active {
                 // What was typed in the last moment. Once the iPhone is locked, the notes'

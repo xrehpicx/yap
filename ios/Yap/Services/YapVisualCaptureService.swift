@@ -468,6 +468,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// - Parameter subject: what it is of, when the caller knows.
     /// - Parameter shutterLook: its look, from the moment the shutter was pressed. `nil` is now, and
     ///   none for a photo that was not taken just now.
+    /// - Parameter isFromLibrary: it is in the user's photo library already (`importFromLibrary`),
+    ///   and is never copied to it, whatever "Save Snaps to Photos" says.
     /// - Parameter undoFor: how long "Saved · Undo · Lock" will be up for it. The photo goes
     ///   nowhere until `releaseCapture`. `nil`, for a photo with no pill, holds nothing.
     @discardableResult
@@ -480,19 +482,20 @@ final class YapVisualCaptureService: ObservableObject {
         flattensPage: Bool? = nil,
         subject knownSubject: YapVisualSubject? = nil,
         look shutterLook: YapCaptureLook? = nil,
+        isFromLibrary: Bool = false,
         undoFor: TimeInterval? = nil
     ) async -> YapVisualMoment? {
         let startedAt = Date()
         let looksForPage = flattensPage ?? requestedKind.isMeetingMaterial
         // What is kept on Scan was there to be read. As the lamp is while the shutter is pressed.
         let subject = knownSubject
-            ?? (capturedAt == nil && isCameraPresented && requestedSurface == .scan ? .document : nil)
+            ?? (capturedAt == nil && !isFromLibrary && isCameraPresented && requestedSurface == .scan ? .document : nil)
         let look = shutterLook ?? (capturedAt == nil ? lookAtShutter() : .unattested)
         let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
         // "Save Snaps to Photos" is settled now, as the shutter is pressed, and not once
         // the photo has been prepared: Privacy Lock coming on in between calls the copy
         // off for good, even when the lock is off again by the time the photo is ready.
-        let photoSave = beginPhotoSave()
+        let photoSave = isFromLibrary ? nil : beginPhotoSave()
         let prepared = await Task.detached(priority: .userInitiated) {
             await Self.prepare(photoData, looksForPage: looksForPage)
         }.value
@@ -559,6 +562,26 @@ final class YapVisualCaptureService: ObservableObject {
             mediaSync.uploadPendingSoon(after: Self.uploadDelayAfterCapture, reason: .afterCapture)
         }
         return moment
+    }
+
+    /// Takes in a photo from the user's library, picked in the system's photo picker. It is kept
+    /// like one that was just taken: upright, small, without where and when it was taken in it, read
+    /// by Vision, and sent to the paired Mac when photos are.
+    ///
+    /// It is never copied back to Photos, and has no look: the day's is for what the camera sees.
+    ///
+    /// - Parameter capturedAt: `nil` is now. The day it is added to is the one it is looked for on.
+    @discardableResult
+    func importFromLibrary(
+        photoData: Data, kind: YapVisualMomentKind = .ambientPhoto, capturedAt: Date? = nil, undoFor: TimeInterval? = nil
+    ) async -> YapVisualMoment? {
+        guard YapLibraryImport.accepts(byteCount: photoData.count) else {
+            yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "size", "bytes": photoData.count])
+            return nil
+        }
+        return await capture(
+            photoData: photoData, kind: kind, capturedAt: capturedAt, look: .unattested, isFromLibrary: true, undoFor: undoFor
+        )
     }
 
     /// A photo ready to be kept.

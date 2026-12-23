@@ -158,6 +158,8 @@ public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
     case episode(YapAmbientEpisode)
     case meeting(YapAmbientMeetingMarker)
     case visual(YapVisualMoment)
+    /// Something shared into Yap from another app.
+    case saved(YapShareTimelineCard)
     /// A mark with nothing said around it.
     case bookmark(YapMomentBookmark)
     case quiet(YapAmbientQuietGap)
@@ -167,6 +169,7 @@ public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .episode(let episode): return episode.id
         case .meeting(let meeting): return "meeting-" + meeting.id
         case .visual(let moment): return "visual-" + moment.id.uuidString
+        case .saved(let card): return "saved-" + card.id.uuidString
         case .bookmark(let bookmark): return "mark-" + bookmark.id.uuidString
         case .quiet(let gap): return gap.id
         }
@@ -177,6 +180,7 @@ public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .episode(let episode): return episode.start
         case .meeting(let meeting): return meeting.start
         case .visual(let moment): return moment.capturedAt
+        case .saved(let card): return card.savedAt
         case .bookmark(let bookmark): return bookmark.timestamp
         case .quiet(let gap): return gap.start
         }
@@ -187,6 +191,7 @@ public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .episode(let episode): return episode.end
         case .meeting(let meeting): return meeting.end
         case .visual(let moment): return moment.capturedAt
+        case .saved(let card): return card.savedAt
         case .bookmark(let bookmark): return bookmark.timestamp
         case .quiet(let gap): return gap.end
         }
@@ -195,6 +200,15 @@ public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
     public var isQuiet: Bool {
         if case .quiet = self { return true }
         return false
+    }
+
+    /// A photo taken in Yap, or a picture shared into it.
+    public var isPicture: Bool {
+        switch self {
+        case .visual: return true
+        case .saved(let card): return card.isPicture
+        case .episode, .meeting, .bookmark, .quiet: return false
+        }
     }
 }
 
@@ -221,9 +235,15 @@ public struct YapAmbientDay: Identifiable, Equatable, Sendable {
 
     public var momentCount: Int { episodes.count }
 
+    /// Photos taken in Yap, and pictures shared into it.
     public var visualCount: Int {
+        items.reduce(0) { $0 + ($1.isPicture ? 1 : 0) }
+    }
+
+    /// Links, texts and documents shared into Yap.
+    public var savedCount: Int {
         items.reduce(0) { count, item in
-            if case .visual = item { return count + 1 }
+            if case .saved(let card) = item, !card.isPicture { return count + 1 }
             return count
         }
     }
@@ -272,6 +292,7 @@ public struct YapAmbientDay: Identifiable, Equatable, Sendable {
         }
         if meetings > 0 { parts.append(YapEditorialFormat.count(meetings, "meeting")) }
         if visualCount > 0 { parts.append(YapEditorialFormat.count(visualCount, "photo")) }
+        if savedCount > 0 { parts.append("\(YapEditorialFormat.grouped(savedCount)) saved") }
         return parts.joined(separator: " · ")
     }
 
@@ -318,12 +339,15 @@ public enum YapAmbientTimeline {
     /// Every day that has something in it, newest first.
     ///
     /// - Parameters:
+    ///   - savedItems: what was shared into Yap (`YapShareTimelineProjector.cards`), redacted
+    ///     already under Privacy Lock.
     ///   - sessions: the meetings recorded on this iPhone, for their titles.
     ///   - recordingMeeting: the meeting being recorded right now, so its row says so.
     public static func days(
         turns: [YapTranscriptTurn],
         bookmarks: [YapMomentBookmark] = [],
         visualMoments: [YapVisualMoment] = [],
+        savedItems: [YapShareTimelineCard] = [],
         sessions: [YapMeetingSession] = [],
         recordingMeeting: UUID? = nil,
         calendar: Calendar = .current
@@ -377,6 +401,7 @@ public enum YapAmbientTimeline {
         episodes.forEach { add(.episode($0)) }
         loose.forEach { add(.bookmark($0)) }
         visualMoments.forEach { add(.visual($0)) }
+        savedItems.forEach { add(.saved($0)) }
 
         return byDay.keys.sorted(by: >).map { key in
             YapAmbientDay(key: key, items: withQuietGaps(byDay[key] ?? []))
@@ -476,10 +501,7 @@ public enum YapAmbientTimeline {
                 }
             }
         case .visuals:
-            return items.filter { item in
-                if case .visual = item { return true }
-                return false
-            }
+            return items.filter(\.isPicture)
         }
     }
 
@@ -581,6 +603,8 @@ public enum YapAmbientTimeline {
                 return has(meeting.title)
             case .visual(let moment):
                 return has(moment.caption) || has(moment.ocrText) || has(moment.kind.displayLabel)
+            case .saved(let card):
+                return card.contains(needle)
             case .bookmark, .quiet:
                 return false
             }

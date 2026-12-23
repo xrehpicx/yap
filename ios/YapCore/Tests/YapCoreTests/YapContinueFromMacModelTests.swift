@@ -29,7 +29,7 @@ final class YapContinueFromMacModelTests: XCTestCase {
     private func setLock(_ isOn: Bool) {
         var settings = YapSettings()
         settings.privacyLockEnabled = isOn
-        store.saveSettings(settings)
+        store.saveSettings(settings, explicitUnlock: !isOn)
     }
 
     private func dictate(_ text: String, secondsAgo: Double = 20, source: YapDictationSource = .mac) {

@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import YapCore
 import YapSemantics
@@ -33,6 +34,7 @@ struct AmbientTabView: View {
     @EnvironmentObject private var library: YapEditorialLibraryModel
     /// Photos taken in Yap. They sit on the rail between the moments.
     @ObservedObject private var visual = YapVisualCaptureService.shared
+    @ObservedObject private var photoImport = YapLibraryImporter.shared
 
     @State private var filter: YapAmbientFilter = .all
     @State private var expanded: Set<String> = []
@@ -44,6 +46,9 @@ struct AmbientTabView: View {
     #endif
     /// The photo the Visual Notes widget was tapped on, or one tapped on the rail.
     @State private var openedPhoto: OpenedPhoto?
+    /// A link, a text, a picture or a PDF that was shared into Yap.
+    @State private var openedSaved: OpenedSaved?
+    @State private var isPickingPhotos = false
     @State private var toast: String?
     /// Without its lip. It changes with what is on the console, not as the page scrolls.
     @State private var deckHeight: CGFloat = 0
@@ -52,12 +57,19 @@ struct AmbientTabView: View {
         let id: UUID
     }
 
-    private var hasTimeline: Bool {
-        !model.turns.isEmpty || !model.bookmarks.isEmpty || !visual.moments.isEmpty
+    private struct OpenedSaved: Identifiable {
+        let id: UUID
     }
 
+    private var hasTimeline: Bool {
+        !model.turns.isEmpty || !model.bookmarks.isEmpty || !visual.moments.isEmpty || !library.savedCards.isEmpty
+    }
+
+    /// Either says that it is on: the app's settings, or the saved ones, which count as locked when
+    /// they cannot be read or do not agree. The photos and their text go by it, as what was shared
+    /// does.
     private var isPrivacyLocked: Bool {
-        model.settings.privacyLockEnabled
+        model.settings.privacyLockEnabled || visual.isPrivacyLocked
     }
 
     private var todayKey: String {
@@ -92,6 +104,7 @@ struct AmbientTabView: View {
                             // `yap://ambient`: the timeline, not a photo opened earlier.
                             if request.reset != before.reset {
                                 openedPhoto = nil
+                                openedSaved = nil
                             }
                             return
                         }
@@ -103,12 +116,18 @@ struct AmbientTabView: View {
             .onChange(of: model.selectedTab) { _, tab in
                 if tab != .ambient {
                     openedPhoto = nil
+                    openedSaved = nil
                 }
             }
             // The same sheet a photo's row opens.
             .sheet(item: $openedPhoto) { photo in
                 YapVisualMomentDetailView(momentID: photo.id)
                     .environmentObject(model)
+            }
+            .sheet(item: $openedSaved) { saved in
+                YapSavedMomentDetailView(itemID: saved.id)
+                    .environmentObject(model)
+                    .environmentObject(library)
             }
             .navigationDestination(for: VibeRoute.self) { route in
                 switch route {
@@ -290,9 +309,13 @@ struct AmbientTabView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                importButton
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 moreMenu
             }
         }
+        .yapLibraryPicker(isPresented: $isPickingPhotos, onPicked: bringIn)
         // What the lock hides is not searched either.
         .onChange(of: isPrivacyLocked) { _, locked in
             if locked { endSearch() }
@@ -555,6 +578,7 @@ struct AmbientTabView: View {
                 }
             },
             onOpenPhoto: { openedPhoto = OpenedPhoto(id: $0.id) },
+            onOpenSaved: { openedSaved = OpenedSaved(id: $0.id) },
             onOpenMeeting: { meeting in
                 if meeting.isRecording {
                     model.showMeetingsTab(.meetings, route: .live)
@@ -670,6 +694,31 @@ struct AmbientTabView: View {
         .accessibilityIdentifier("ambient_empty_state")
     }
 
+    // MARK: - Photos From the Library
+
+    private var importButton: some View {
+        Button {
+            isPickingPhotos = true
+        } label: {
+            Image(systemName: "photo.badge.plus")
+        }
+        .disabled(photoImport.isImporting)
+        .accessibilityLabel("Import Photos")
+        .accessibilityHint("Adds photos from your library to Ambient")
+        .accessibilityIdentifier("ambient_import_photos")
+    }
+
+    /// Up to five photos, each in the timeline as soon as it has been read. They are filed under
+    /// now, when they were added: iOS does not say when they were taken.
+    private func bringIn(_ picked: [PhotosPickerItem]) {
+        Task { @MainActor in
+            let outcome = await photoImport.bringIn(picked).outcome
+            if outcome.isComplete { YapHaptics.success() } else { YapHaptics.warning() }
+            show(outcome.message)
+            AccessibilityNotification.Announcement(outcome.message).post()
+        }
+    }
+
     // MARK: - More
 
     private var moreMenu: some View {
@@ -757,9 +806,9 @@ struct AmbientTabView: View {
                 visual.clearTimelinePhotos()
             }
         } message: {
-            Text(visual.moments.isEmpty
+            Text(visual.moments.isEmpty && library.savedCards.isEmpty
                 ? "Every turn and marked moment is removed from this iPhone, meeting transcripts and audio included. This can't be undone."
-                : "Every turn, marked moment and photo is removed from this iPhone, meeting transcripts and audio included. This can't be undone.")
+                : "Every turn, marked moment, photo and shared item is removed from this iPhone, meeting transcripts and audio included. This can't be undone.")
         }
         #if DEBUG
         .confirmationDialog(
@@ -887,7 +936,7 @@ private struct AmbientDayHeader: View {
 private extension YapAmbientDay {
     /// There is something on it that Privacy Lock hides. A meeting's row it does not.
     var hasWords: Bool {
-        momentCount > 0 || visualCount > 0
+        momentCount > 0 || visualCount > 0 || savedCount > 0
     }
 }
 

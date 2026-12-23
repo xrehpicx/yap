@@ -1862,7 +1862,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         let actions = block(in: detail, from: "private func actions(_ entry: YapMeetingLibraryEntry) -> some View {")
         XCTAssertTrue(actions.contains("if !isPrivacyLocked {\n                Button {\n                    if entry.brief.isEmpty {"))
         XCTAssertTrue(block(in: detail, from: "private func photos(of entry: YapMeetingLibraryEntry) -> [YapVisualMoment] {")
-            .contains("guard !isPrivacyLocked, let uuid = entry.uuid else { return [] }"))
+            .contains("guard !isPrivacyLocked, !visual.isPrivacyLocked, let uuid = entry.uuid else { return [] }"))
 
         // The library shows no cover while the lock is on, a photo chosen as one included.
         let library = code(try source("Yap/Services/YapEditorialLibraryModel.swift"))
@@ -1900,7 +1900,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         let app = try sources(ofTarget: "Yap")
         for file in ["YapMobileDiarizer.swift", "YapMeetingArtworkGenerator.swift", "YapMeetingCoverRenderer.swift"] {
             XCTAssertTrue(app.contains("/* \(file) in Sources */"), file)
-            for other in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"] {
+            for other in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
                 XCTAssertFalse(try sources(ofTarget: other).contains(file), "\(file) in \(other)")
             }
         }

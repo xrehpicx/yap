@@ -17,6 +17,8 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case keyboardPreferencesChanged = "com.yap-dictate.ios.darwin.keyboardPreferencesChanged"
     /// Yap Keyboard wrote in the notes. It says that much and nothing of what they say.
     case notesChanged = "com.yap-dictate.ios.darwin.notesChanged"
+    /// Something was shared into Yap (`YapShareInboxStore`). It says that much and not what.
+    case shareInboxChanged = "com.yap-dictate.ios.darwin.shareInboxChanged"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)
@@ -265,7 +267,9 @@ public final class YapSharedStore: @unchecked Sendable {
         rememberDeletedTurns(removed)
     }
 
-    public func deleteTurn(id: UUID) {
+    /// Returns what `deleteTurns(ids:)` does.
+    @discardableResult
+    public func deleteTurn(id: UUID) -> [UUID] {
         deleteTurns(ids: [id])
     }
 
@@ -274,8 +278,12 @@ public final class YapSharedStore: @unchecked Sendable {
     /// The other device's version of a deleted sentence goes with it, or what the user just
     /// deleted would come back in other words. One that is part of a meeting recorded here
     /// stays, as a turn of its own: it is in that meeting's transcript, which was not deleted.
-    public func deleteTurns(ids: [UUID]) {
-        guard !ids.isEmpty else { return }
+    ///
+    /// Returns every turn that is gone, `ids` and those other versions: whatever was made out of
+    /// any of them has to go too.
+    @discardableResult
+    public func deleteTurns(ids: [UUID]) -> [UUID] {
+        guard !ids.isEmpty else { return [] }
         var removing = Set(ids)
         let turns = loadTurns()
         let copies = turns.filter { turn in
@@ -290,6 +298,7 @@ public final class YapSharedStore: @unchecked Sendable {
             return kept
         })
         rememberDeletedTurns(ids + copies)
+        return ids + copies
     }
 
     /// Takes back turns a sync brought, and nothing else: they are gone, and no later sync brings
@@ -382,6 +391,16 @@ public final class YapSharedStore: @unchecked Sendable {
         return false
     }
 
+    /// `YapSettings.privacyLockGeneration` as it is saved, while Privacy Lock is confirmed to be off.
+    /// `nil` when it is on or there is no telling.
+    ///
+    /// The same number later on means that the lock has not been on in between, whichever process
+    /// asks and however often Yap was started since. One that cannot go up any more says nothing.
+    public var confirmedUnlockedGeneration: UInt64? {
+        guard case .off(let generation) = savedPrivacyLock(), generation < .max else { return nil }
+        return generation
+    }
+
     /// What the saved settings say of Privacy Lock.
     enum SavedPrivacyLockState: Equatable {
         /// There are none yet.
@@ -393,14 +412,14 @@ public final class YapSharedStore: @unchecked Sendable {
         case onOrUnknown
     }
 
-    func savedPrivacyLock() -> SavedPrivacyLockState {
-        lock.lock()
-        defer { lock.unlock() }
+    func savedPrivacyLock() -> SavedPrivacyLockState { lock.withLock { savedPrivacyLockUnlocked() } }
+
+    private func savedPrivacyLockUnlocked() -> SavedPrivacyLockState {
         let file = settingsFile()
         let copies = savedSettingsCopiesUnlocked(file: file)
         guard !copies.isEmpty else { return .neverSaved }
         // A copy in the defaults and no file: it was lost, or the disk would not take it. The next
-        // save that can be written puts it back.
+        // save that can be written puts it back, with the lock on unless the user turned it off.
         if case .missing = file { return .onOrUnknown }
         var generation: UInt64 = 0
         for copy in copies {
@@ -476,8 +495,13 @@ public final class YapSharedStore: @unchecked Sendable {
     /// saved then but Privacy Lock being on, in the defaults: it has to hold once the link is gone.
     /// The other settings there stay the last ones saved, or whoever reads them would take what
     /// was refused for saved, and not try again.
+    ///
+    /// Saving any setting never turns Privacy Lock off. Where it is on in what is saved, or the
+    /// saved copies do not agree, it is saved as on, whatever `settings` say: they may have been
+    /// read from the copy that is wrong. Only `explicitUnlock` turns it off, which is for the user
+    /// having done so.
     @discardableResult
-    public func saveSettings(_ settings: YapSettings) -> Bool {
+    public func saveSettings(_ settings: YapSettings, explicitUnlock: Bool = false) -> Bool {
         let file: Int32
         do {
             // Before the lock in memory, so that nothing else here waits for the other process.
@@ -498,11 +522,14 @@ public final class YapSharedStore: @unchecked Sendable {
         defer { close(file) }
         let isSaved = lock.withLock {
             var next = settings
-            next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: settings, lockFile: file)
+            // Looked at with the other process kept out: it may have saved a lock just now.
+            if !explicitUnlock, savedPrivacyLockUnlocked() == .onOrUnknown { next.privacyLockEnabled = true }
+            next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: next, lockFile: file)
             // First, so that it is never behind what is saved.
             writeHighestGeneration(next.privacyLockGeneration, to: file)
             let isSaved = saveUnlocked(next, for: .settings, mirrorToDefaults: true)
-            // Not saved when the folder was replaced by a link since it was locked.
+            // Not saved when the folder was replaced by a link since it was locked. A lock that is
+            // only on because there was no telling is not left behind then: nobody chose it.
             hasUncountedPrivacyLock = !isSaved && (hasUncountedPrivacyLock || settings.privacyLockEnabled)
             if !isSaved, settings.privacyLockEnabled {
                 keepPrivacyLockOnUnlocked(generation: next.privacyLockGeneration)

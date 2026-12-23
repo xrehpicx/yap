@@ -249,7 +249,7 @@ struct LiveMeetingView: View {
     @ViewBuilder
     private func photoStrip(for meeting: YapMeetingSession) -> some View {
         let deck = model.deck
-        let photos = isPrivacyLocked ? [] : visual.moments.filter { $0.meetingId == meeting.id }
+        let photos = isPrivacyLocked || visual.isPrivacyLocked ? [] : visual.moments.filter { $0.meetingId == meeting.id }
         if !photos.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {

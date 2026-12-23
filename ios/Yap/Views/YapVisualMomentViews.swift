@@ -1427,7 +1427,7 @@ struct YapVisualMomentStrip: View {
     @Namespace private var zoom
 
     var body: some View {
-        let photos = model.settings.privacyLockEnabled ? [] : visual.moments(onDay: day, calendar: calendar)
+        let photos = model.settings.privacyLockEnabled || visual.isPrivacyLocked ? [] : visual.moments(onDay: day, calendar: calendar)
         if !photos.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 VibeSectionHeader("Photos")

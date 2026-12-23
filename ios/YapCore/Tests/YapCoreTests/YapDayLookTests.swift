@@ -497,8 +497,11 @@ final class YapDayLookTests: XCTestCase {
         XCTAssertFalse(store.saveSettingsOnNewInstall(), "no new install: that would unlock it")
         XCTAssertNil(store.lookPermit())
 
-        // Saving any setting writes the file again.
+        // Saving any setting writes the file again, with the lock on. Turning it off is the user's to do.
         XCTAssertTrue(store.saveSettings(store.loadSettings()))
+        XCTAssertNil(store.lookPermit())
+        XCTAssertTrue(store.loadSettings().privacyLockEnabled)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         XCTAssertNotNil(store.lookPermit())
     }
 
@@ -507,7 +510,7 @@ final class YapDayLookTests: XCTestCase {
     func testWhatTheLockedCameraTookHasNoLookAlsoWhenItIsBroughtInUnlocked() async throws {
         store.saveSettings(YapSettings(privacyLockEnabled: true))
         let files = [false, true].map { YapLockedCaptureFile(kind: .ambientPhoto, capturedAt: now, isClip: $0) }
-        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         let store = try XCTUnwrap(self.store), calendar = utc
         XCTAssertNotNil(YapCaptureLook(try look(), permit: store.lookPermit()).look(under: store.lookPermit()), "Yap's own camera has one")
 
@@ -546,7 +549,7 @@ final class YapDayLookTests: XCTestCase {
     }
 
     func testALockThatCameOnSinceTheShutterTakesTheLookFromWhatIsStored() throws {
-        func save(locked: Bool) { XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: locked))) }
+        func save(locked: Bool) { XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: locked), explicitUnlock: !locked)) }
         /// Stored the way the camera stores it, and read back from the disk.
         func stored(_ shutter: YapCaptureLook, locksSeen: Int = 0) throws -> YapLookRecipe? {
             let photo = YapVisualMoment(

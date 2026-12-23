@@ -478,7 +478,7 @@ final class YapIncomingChipTests: XCTestCase {
         XCTAssertNil(store.claimIncomingChipPayload(id: payload.id))
         XCTAssertNil(store.loadIncomingChipPayload())
         XCTAssertFalse(try store.offerToKeyboard(payload))
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         XCTAssertNil(store.loadIncomingChipPayload())
     }
 }

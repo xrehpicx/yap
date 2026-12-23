@@ -408,6 +408,9 @@ final class YapAppModel: ObservableObject {
     /// The settings as they were last read or saved: what is different in `settings` was
     /// changed here since.
     private var storedSettings: YapSettingsBaseline
+    /// The user turned Privacy Lock off, and that is not saved yet. Every save says so until it is:
+    /// without it the store keeps the lock on.
+    private var unlockWaitsToBeSaved = false
     private var islandCaptureStarted = false
     /// The microphone could not be started for the Dynamic Island dictation in progress.
     private var islandStartFailed = false
@@ -641,6 +644,7 @@ final class YapAppModel: ObservableObject {
         // Audio kept for a meeting that is no longer here goes, and the oldest when
         // there is too much of it.
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
+        YapShareInboxCoordinator.shared.attach(to: self)
         library.attach(to: self)
         setupWidgetReloads()
         setupResourceMonitor()
@@ -3888,7 +3892,7 @@ final class YapAppModel: ObservableObject {
         guard previous != alerts else { return }
         settings.ambientAlerts = alerts
         adoptStoredSettingsIfWaiting()
-        retrySettingsSave(unless: store.saveSettings(settings))
+        retrySettingsSave(unless: store.saveSettings(settings, explicitUnlock: unlockWaitsToBeSaved))
         // Logged when a switch or a category changes, not for every letter typed. Counts
         // only: the watch words themselves are never written down.
         var withoutWords = previous
@@ -3946,6 +3950,8 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
         store.forgetPlaybackPlaces()
+        // And everything shared into Yap, which sits between the turns as the photos do.
+        YapShareInboxCoordinator.shared.eraseAll()
         turns = []
         bookmarks = []
         sampleMacMeetings = []
@@ -3956,8 +3962,9 @@ final class YapAppModel: ObservableObject {
     }
 
     func deleteTurn(_ turn: YapTranscriptTurn) {
-        store.deleteTurn(id: turn.id)
-        YapOfflineTranslationService.shared.forget(turns: [turn.id])
+        let gone = store.deleteTurn(id: turn.id)
+        YapOfflineTranslationService.shared.forget(turns: gone)
+        YapShareInboxCoordinator.shared.forget(turns: gone)
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()
@@ -3966,8 +3973,9 @@ final class YapAppModel: ObservableObject {
 
     /// Removes several turns at once: a whole Ambient moment.
     func deleteTurns(_ removing: [YapTranscriptTurn]) {
-        store.deleteTurns(ids: removing.map(\.id))
-        YapOfflineTranslationService.shared.forget(turns: removing.map(\.id))
+        let gone = store.deleteTurns(ids: removing.map(\.id))
+        YapOfflineTranslationService.shared.forget(turns: gone)
+        YapShareInboxCoordinator.shared.forget(turns: gone)
         turns = store.loadTurns()
         // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
         // is no meeting's here, goes with it all the same.
@@ -4903,12 +4911,24 @@ final class YapAppModel: ObservableObject {
     func setPrivacyLockEnabled(_ enabled: Bool) {
         adoptStoredSettingsIfWaiting()
         let effects = YapPrivacyLock.effects(wasEnabled: settings.privacyLockEnabled, isEnabled: enabled)
-        guard effects.changed else { return }
+        guard effects.changed else {
+            // Off here, and on in what is hidden all the same: the saved copies do not agree. Being
+            // told that it is off is what settles it, and both are written again.
+            if !enabled, YapVisualCaptureService.shared.isPrivacyLocked {
+                unlockWaitsToBeSaved = true
+                let isSaved = store.saveSettings(settings, explicitUnlock: true)
+                if !isSaved { storedSettings.lockWaitsToBeSaved(false) }
+                retrySettingsSave(unless: isSaved)
+                YapVisualCaptureService.shared.refreshPrivacyLock()
+            }
+            return
+        }
         var next = settings
         next.privacyLockEnabled = enabled
+        unlockWaitsToBeSaved = !enabled
         var isSaved = false
         YapVisualCaptureService.shared.setPrivacyLock(enabled) {
-            isSaved = store.saveSettings(next)
+            isSaved = store.saveSettings(next, explicitUnlock: !enabled)
         }
         settings.privacyLockEnabled = enabled
         if !isSaved { storedSettings.lockWaitsToBeSaved(enabled) }
@@ -4970,7 +4990,7 @@ final class YapAppModel: ObservableObject {
 
     func saveSettings() {
         adoptStoredSettingsIfWaiting()
-        retrySettingsSave(unless: store.saveSettings(settings))
+        retrySettingsSave(unless: store.saveSettings(settings, explicitUnlock: unlockWaitsToBeSaved))
         refreshSpeechVocabulary()
         refreshCatchUp()
         syncRemoteMacMirrorSwitch()
@@ -4983,7 +5003,7 @@ final class YapAppModel: ObservableObject {
         settingsSaveRetry?.cancel()
         settingsSaveRetry = nil
         guard !isSaved else {
-            storedSettings.saved(settings)
+            settingsWereSaved()
             return
         }
         yapLog(.app, "settings.save_retry")
@@ -4992,12 +5012,21 @@ final class YapAppModel: ObservableObject {
                 guard let self else { return true }
                 // First what was saved meanwhile, or this would undo it.
                 self.adoptStoredSettings()
-                guard self.store.saveSettings(self.settings) else { return false }
-                self.storedSettings.saved(self.settings)
+                guard self.store.saveSettings(self.settings, explicitUnlock: self.unlockWaitsToBeSaved) else { return false }
                 self.settingsSaveRetry = nil
+                self.settingsWereSaved()
                 return true
             }
         }
+    }
+
+    private func settingsWereSaved() {
+        storedSettings.saved(settings)
+        let wasUnlocked = unlockWaitsToBeSaved
+        unlockWaitsToBeSaved = false
+        // The store saved Privacy Lock as on, although it is off here: the saved copies did not
+        // agree, and nobody turned it off. Then it is on here as well.
+        if !wasUnlocked, !settings.privacyLockEnabled, store.loadSettings().privacyLockEnabled { adoptStoredSettings() }
     }
 
     // MARK: - Yap Keyboard Preferences

@@ -156,6 +156,13 @@ struct AmbientDayScrubber: View {
                 .frame(width: Self.markHeight, height: Self.markHeight)
                 .offset(x: x(moment.capturedAt) - Self.markHeight / 2, y: Self.baselineY - 11)
                 .accessibilityHidden(true)
+        case .saved(let card):
+            // A square, where a photo taken in Yap is a circle.
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .strokeBorder(YapEditorialPalette.ink.opacity(0.5), lineWidth: 1)
+                .frame(width: Self.markHeight, height: Self.markHeight)
+                .offset(x: x(card.savedAt) - Self.markHeight / 2, y: Self.baselineY - 11)
+                .accessibilityHidden(true)
         case .bookmark, .quiet:
             EmptyView()
         }
@@ -195,6 +202,7 @@ struct AmbientRailRow: View {
     var wash: Color?
     let onToggle: () -> Void
     let onOpenPhoto: (YapVisualMoment) -> Void
+    let onOpenSaved: (YapShareTimelineCard) -> Void
     let onOpenMeeting: (YapAmbientMeetingMarker) -> Void
     let onToast: (String) -> Void
 
@@ -223,6 +231,16 @@ struct AmbientRailRow: View {
                 .accessibilityElement(children: .combine)
             } else {
                 visualRow(moment)
+            }
+        case .saved(let card):
+            if isPrivacyLocked || card.isRedacted {
+                frame(time: card.savedAt, mark: { lockMark }) {
+                    lockedLine(card.mediaKind.displayLabel, detail: nil)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("ambient_saved_locked")
+            } else {
+                savedRow(card)
             }
         case .meeting(let meeting):
             meetingRow(meeting)
@@ -500,6 +518,45 @@ struct AmbientRailRow: View {
             }
         }
         .yapDeleteFailure($deleteFailed) { visual.delete(moment) }
+    }
+
+    // MARK: Shared
+
+    /// A photo, a link, a text or a PDF from another app (`YapSavedMomentDetailView`).
+    private func savedRow(_ card: YapShareTimelineCard) -> some View {
+        Button {
+            onOpenSaved(card)
+        } label: {
+            frame(time: card.savedAt, mark: {
+                dot(YapEditorialPalette.ink.opacity(0.55), size: 7, hollow: true)
+            }) {
+                YapSavedMomentRowContent(card: card)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows what was shared")
+        .accessibilityIdentifier("ambient_saved_row")
+        .contextMenu {
+            if let url = card.url {
+                Link(destination: url) {
+                    Label("Open Link", systemImage: "arrow.up.right")
+                }
+            }
+            if let text = card.copyText {
+                Button {
+                    model.copyToClipboard(text)
+                    onToast("Copied")
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+            }
+            Button(role: .destructive) {
+                if !YapShareInboxCoordinator.shared.delete(card.id) { onToast("Couldn't delete. Try again.") }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
     }
 
     // MARK: Meeting

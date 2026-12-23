@@ -237,7 +237,7 @@ final class YapPassE3PY2TrustSeamsEcosystemWiringTests: XCTestCase {
             XCTAssertEqual(refusal(), .privacyLocked)
 
             settings.privacyLockEnabled = false
-            store.saveSettings(settings)
+            store.saveSettings(settings, explicitUnlock: true)
             XCTAssertTrue(store.isPrivacyLockConfirmedOff())
             XCTAssertTrue(try YapGetLatestMeetingSummary().markdown(from: store).contains("Harbour plan"))
 

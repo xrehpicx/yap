@@ -14,6 +14,9 @@ final class YapEditorialLibraryModel: ObservableObject {
     @Published private(set) var entries: [YapMeetingLibraryEntry] = []
     /// The Ambient timeline, its rows ready to draw. It has no gaps under Privacy Lock.
     @Published private(set) var ambient = YapAmbientTimelineSnapshot()
+    /// What was shared into Yap, by its id, as the timeline shows it: under Privacy Lock the kind
+    /// and the time, and nothing else.
+    @Published private(set) var savedCards: [UUID: YapShareTimelineCard] = [:]
     /// What the Ambient search found by its meaning, under what it found by its words. Worked
     /// out when either is different, like the rows, and only read while the tab is drawn.
     @Published private(set) var relatedMoments: [YapRelatedMoment] = []
@@ -95,13 +98,23 @@ final class YapEditorialLibraryModel: ObservableObject {
             }
             .store(in: &subscriptions)
 
+        // What was shared goes by the saved settings as well: unless both say that the lock is off,
+        // it is on.
+        let savedLock = privacyLock.combineLatest(YapVisualCaptureService.shared.$isPrivacyLocked.removeDuplicates())
+            .map { (app: $0, saved: $1) }
         Publishers.CombineLatest4(app.$turns, app.$bookmarks, YapVisualCaptureService.shared.$moments, app.$meetings)
-            .combineLatest(recording, privacyLock)
-            .sink { [weak self] sources, recording, isLocked in
+            .combineLatest(recording, savedLock, YapShareInboxCoordinator.shared.$shelf)
+            .sink { [weak self] sources, recording, locks, shelf in
+                let isLocked = locks.app
+                let saved = YapShareTimelineProjector.cards(
+                    for: shelf.items, turns: sources.0, rationales: shelf.rationales, isPrivacyLocked: locks.app || locks.saved
+                )
+                self?.updateSavedCards(saved)
                 let next = YapAmbientTimeline.days(
                     turns: sources.0,
                     bookmarks: sources.1,
                     visualMoments: sources.2,
+                    savedItems: saved,
                     sessions: sources.3.hidingGeneratedTitles(isLocked),
                     recordingMeeting: recording
                 )
@@ -118,6 +131,13 @@ final class YapEditorialLibraryModel: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] next in self?.updateAmbient { $0.update(gaps: next) } }
             .store(in: &subscriptions)
+    }
+
+    private func updateSavedCards(_ cards: [YapShareTimelineCard]) {
+        let next = Dictionary(cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if next != savedCards {
+            savedCards = next
+        }
     }
 
     /// Published only when a day is different, so nothing is drawn again for the same timeline.

@@ -106,7 +106,7 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
     func testTheLockAndAHostChosenBehindALinkAreSavedOnceItIsGone() throws {
         for notices in 0...2 {
             let base = YapSettings(macCompanionHost: "old.example.ts.net", macCompanionPort: 48_391)
-            XCTAssertTrue(store.saveSettings(base))
+            XCTAssertTrue(store.saveSettings(base, explicitUnlock: true))
             let generation = store.loadSettings().privacyLockGeneration
             var baseline = YapSettingsBaseline(store.loadSettings())
             var mine = baseline.settings
@@ -168,10 +168,12 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
     }
 
     /// Only a host waits: the lock is on for as long as the settings cannot be read, and what
-    /// the file says after that, unless it was switched here meanwhile.
-    func testALockThatIsOnlyAGuessIsNotSavedUnlessItIsChosen() throws {
+    /// the file says after that, unless it was switched here meanwhile. The guess was left in the
+    /// defaults, where it cannot be told from a lock somebody chose: it stays until the user turns
+    /// it off.
+    func testALockThatIsOnlyAGuessIsNotTakenForChosenAndStaysUntilItIsTurnedOff() throws {
         for isChosen in [false, true] {
-            XCTAssertTrue(store.saveSettings(YapSettings(macCompanionHost: "old.example.ts.net")))
+            XCTAssertTrue(store.saveSettings(YapSettings(macCompanionHost: "old.example.ts.net"), explicitUnlock: true))
             var baseline = YapSettingsBaseline(store.loadSettings())
             var mine = baseline.settings
             let putBack = try linkFolder()
@@ -191,10 +193,14 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
             }
             try putBack()
             mine = baseline.adopt(store.loadSettingsWithSource(), over: mine, isWaiting: true)
+            XCTAssertEqual(mine.privacyLockEnabled, isChosen)
             XCTAssertTrue(store.saveSettings(mine))
-            XCTAssertEqual(store.loadSettings().privacyLockEnabled, isChosen)
-            XCTAssertEqual(store.isPrivacyLockConfirmedOff(), !isChosen)
+            XCTAssertTrue(store.loadSettings().privacyLockEnabled)
+            XCTAssertFalse(store.isPrivacyLockConfirmedOff())
             XCTAssertEqual(store.loadSettings().macCompanionHost, "new.example.ts.net")
+            mine.privacyLockEnabled = false
+            XCTAssertTrue(store.saveSettings(mine, explicitUnlock: true))
+            XCTAssertTrue(store.isPrivacyLockConfirmedOff())
         }
     }
 
@@ -276,9 +282,9 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
         XCTAssertFalse(source.contains("storedSettings = stored"))
         // Every way settings are saved while others wait takes over what was saved meanwhile first.
         for (start, save) in [
-            ("    func saveSettings() {", "store.saveSettings(settings)"),
-            ("    func setAmbientAlerts(", "store.saveSettings(settings)"),
-            ("    func setPrivacyLockEnabled(", "store.saveSettings(next)")
+            ("    func saveSettings() {", "store.saveSettings(settings, explicitUnlock: unlockWaitsToBeSaved)"),
+            ("    func setAmbientAlerts(", "store.saveSettings(settings, explicitUnlock: unlockWaitsToBeSaved)"),
+            ("    func setPrivacyLockEnabled(", "store.saveSettings(next, explicitUnlock: !enabled)")
         ] {
             let body = try XCTUnwrap(source.components(separatedBy: start).last?.components(separatedBy: "\n    }\n").first)
             let adopts = try XCTUnwrap(body.range(of: "adoptStoredSettingsIfWaiting()"), start)

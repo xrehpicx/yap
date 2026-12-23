@@ -54,41 +54,19 @@ public final class YapShareInboxStore: @unchecked Sendable {
     /// The system lets go of the lock when a process ends, however it ends. The file stays: a
     /// new one in its place would be a second lock.
     private func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
-        try lock.withLock {
-            try prepareDirectories()
-            let path = directory.appendingPathComponent(".lock", isDirectory: false).path
-            let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
-            guard descriptor >= 0 else { throw Self.lastPOSIXError() }
-            defer { close(descriptor) }
-            while flock(descriptor, LOCK_EX) != 0 {
-                guard errno == EINTR else { throw Self.lastPOSIXError() }
-            }
-            return try body()
-        }
-    }
-
-    private static func lastPOSIXError() -> Error {
-        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        try lock.withLock { try YapShareFolder.withLock(in: directory, preparing: prepareDirectories, body) }
     }
 
     /// Makes the folders, protected, so that a file made in one is from its first byte.
     /// Throws when something else is in the place of one, a link to a folder included.
     public func prepareDirectories() throws {
-        let attributes: [FileAttributeKey: Any] = [
-            .protectionKey: YapShareFileStorage.standard.protection.fileProtectionType,
-        ]
         for folder in [directory, itemsDirectory, mediaDirectory] {
-            guard Self.isFree(folder, orA: S_IFDIR) else { throw POSIXError(.ENOTDIR) }
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes)
+            try YapShareFolder.make(folder)
         }
     }
 
-    /// Whether there is nothing at `url`, or something of `kind`. Asks about a link itself, and
-    /// not what it leads to. What cannot be told is a no.
     private static func isFree(_ url: URL, orA kind: mode_t) -> Bool {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else { return errno == ENOENT }
-        return info.st_mode & S_IFMT == kind
+        YapShareFolder.isFree(url, orA: kind)
     }
 
     /// Whether `folder` is in the inbox itself, and not somewhere a link leads.
@@ -110,11 +88,18 @@ public final class YapShareInboxStore: @unchecked Sendable {
     // MARK: - Writing
 
     /// Saves `item`, or adds it to the same thing shared less than a minute earlier or later.
+    ///
+    /// - Parameter beforeWriting: called with the id it will be kept under, which after a merge is
+    ///   that of the item that was there, before anything of it is written. When it throws, nothing
+    ///   is saved. Runs under the lock, so it must be quick and not use this store.
     @discardableResult
-    public func save(_ item: YapShareInboxItem) throws -> YapShareSaveResult {
+    public func save(
+        _ item: YapShareInboxItem, beforeWriting: (UUID) throws -> Void = { _ in }
+    ) throws -> YapShareSaveResult {
         try withExclusiveAccess {
             var all = readAll()
             guard let index = all.firstIndex(where: { Self.isSame($0, item) }) else {
+                try beforeWriting(item.id)
                 try write(item)
                 // The oldest make room, and never the one just saved: a clock set back would
                 // otherwise lose it at once.
@@ -126,6 +111,7 @@ public final class YapShareInboxStore: @unchecked Sendable {
                 )
             }
             let before = all[index]
+            try beforeWriting(before.id)
             all[index].absorb(item)
             try write(all[index])
             return YapShareSaveResult(
@@ -159,7 +145,134 @@ public final class YapShareInboxStore: @unchecked Sendable {
         }
     }
 
+    /// Deletes an item with its files and what was kept of the words around it.
+    public func deleteCompletely(id: UUID, rationales: YapShareRationaleStore) throws {
+        purgeFiles(try delete(id: id))
+        try rationales.remove(id: id)
+    }
+
+    /// Deletes the inbox and all that is in it: items, media, thumbnails and rationales.
+    ///
+    /// It is moved out of the way first, in one step, so that something shared at the same moment
+    /// goes into a new inbox and not into one that is half gone.
+    public func eraseAll() throws {
+        try lock.withLock {
+            var info = stat()
+            guard lstat(directory.path, &info) == 0 else {
+                guard errno == ENOENT else { throw YapShareFolder.lastPOSIXError() }
+                return try removeErased()
+            }
+            if info.st_mode & S_IFMT == S_IFDIR {
+                let gone = directory.deletingLastPathComponent()
+                    .appendingPathComponent(erasingPrefix + UUID().uuidString, isDirectory: true)
+                try YapShareFolder.withLock(in: directory, preparing: { try YapShareFolder.make(directory) }) {
+                    try FileManager.default.moveItem(at: directory, to: gone)
+                }
+            } else {
+                // A link in its place goes, and what it leads to is left alone.
+                try FileManager.default.removeItem(at: directory)
+            }
+            try removeErased()
+        }
+    }
+
+    private var erasingPrefix: String { directory.lastPathComponent + ".erasing-" }
+
+    /// What an erase that was cut short left behind goes too.
+    private func removeErased() throws {
+        let parent = directory.deletingLastPathComponent()
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? []
+        for name in names where name.hasPrefix(erasingPrefix) {
+            try FileManager.default.removeItem(at: parent.appendingPathComponent(name))
+        }
+    }
+
+    /// Deletes what nothing leads to any more: files of a share sheet that was closed or ended
+    /// before it saved, and rationales of items that made room. Nothing at all while there is an
+    /// item that cannot be read, as before the first unlock: its files would be taken for nobody's.
+    ///
+    /// - Parameter abandonedAfter: a share sheet that is still open has files here and no item yet.
+    public func tidy(rationales: YapShareRationaleStore, now: Date = Date(), abandonedAfter: TimeInterval = 24 * 60 * 60) throws {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return try lock.withLock { try removeErased() } }
+        try withExclusiveAccess {
+            try removeErased()
+            let kept = readAll()
+            guard kept.count == itemFiles().filter({ $0.pathExtension == "json" }).count else { return }
+            let used = Set(kept.flatMap(\.localRelativePaths))
+            let files = try FileManager.default.contentsOfDirectory(
+                at: mediaDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
+            )
+            for file in files where !used.contains(file.lastPathComponent) {
+                let changed = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                guard let changed, now.timeIntervalSince(changed) > abandonedAfter else { continue }
+                purgeFiles([file.lastPathComponent])
+            }
+            try rationales.prune(keeping: Set(kept.map(\.id)))
+        }
+    }
+
+    /// When an item was last added, changed or deleted, by either process. `nil` with no inbox.
+    public var lastChange: Date? {
+        try? itemsDirectory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
     // MARK: - Files
+
+    /// Copies a shared file into the media folder under `name`, a piece at a time: it is never in
+    /// memory whole. `false` when it is larger than `maximumBytes`, and then nothing of it is here.
+    ///
+    /// What it says of its size is asked before anything is copied, and what is copied is counted.
+    public func importMedia(from source: URL, as name: String, maximumBytes: Int) throws -> Bool {
+        let input = open(source.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard input >= 0 else { throw YapShareFolder.lastPOSIXError() }
+        defer { close(input) }
+        var info = stat()
+        guard fstat(input, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { throw POSIXError(.EINVAL) }
+        guard info.st_size <= maximumBytes else { return false }
+        return try writeNewMedia(as: name) { output in
+            var buffer = [UInt8](repeating: 0, count: 256 * 1_024)
+            var total = 0
+            while true {
+                let count = Darwin.read(input, &buffer, buffer.count)
+                if count < 0, errno == EINTR { continue }
+                guard count >= 0 else { throw YapShareFolder.lastPOSIXError() }
+                guard count > 0 else { return true }
+                total += count
+                // It grew while it was being read.
+                guard total <= maximumBytes else { return false }
+                try YapShareFolder.write(buffer[..<count], to: output)
+            }
+        }
+    }
+
+    /// Keeps a small file, a thumbnail, in the media folder under `name`.
+    public func writeMedia(_ data: Data, as name: String) throws {
+        _ = try writeNewMedia(as: name) { output in
+            try YapShareFolder.write(Array(data), to: output)
+            return true
+        }
+    }
+
+    /// Makes a file that was not there. Only what `fill` is done with, and says is to be kept,
+    /// stays.
+    private func writeNewMedia(as name: String, _ fill: (Int32) throws -> Bool) throws -> Bool {
+        try prepareDirectories()
+        guard let url = mediaURL(forRelativePath: name) else { throw YapShareInboxError.unsafeRelativePath }
+        let output = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw YapShareFolder.lastPOSIXError() }
+        defer { close(output) }
+        do {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: YapShareFileStorage.standard.protection.fileProtectionType], ofItemAtPath: url.path
+            )
+            if try fill(output) { return true }
+        } catch {
+            unlink(url.path)
+            throw error
+        }
+        unlink(url.path)
+        return false
+    }
 
     /// Where a file of an item is, or can be written. `nil` for a path that leads out of the
     /// media folder by its name, and when the file, the folder or the inbox is a symbolic link.
@@ -215,11 +328,14 @@ public final class YapShareInboxStore: @unchecked Sendable {
     }
 
     private func readAll() -> [YapShareInboxItem] {
-        guard isInside(itemsDirectory) else { return [] }
-        let files = (try? FileManager.default.contentsOfDirectory(at: itemsDirectory, includingPropertiesForKeys: nil)) ?? []
-        return files.compactMap(read).sorted {
+        itemFiles().compactMap(read).sorted {
             $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id.uuidString < $1.id.uuidString
         }
+    }
+
+    private func itemFiles() -> [URL] {
+        guard isInside(itemsDirectory) else { return [] }
+        return (try? FileManager.default.contentsOfDirectory(at: itemsDirectory, includingPropertiesForKeys: nil)) ?? []
     }
 
     private func read(_ url: URL) -> YapShareInboxItem? {
@@ -238,5 +354,66 @@ public final class YapShareInboxStore: @unchecked Sendable {
         try JSONEncoder().encode(item).write(
             to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
+    }
+}
+
+// MARK: - Folders and Locks
+
+/// What the inbox and the rationales beside it do with the disk alike.
+enum YapShareFolder {
+    /// Whether there is nothing at `url`, or something of `kind`. Asks about a link itself, and
+    /// not what it leads to. What cannot be told is a no.
+    static func isFree(_ url: URL, orA kind: mode_t) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return errno == ENOENT }
+        return info.st_mode & S_IFMT == kind
+    }
+
+    /// Makes a folder, protected. Throws when something else is in its place, a link included.
+    static func make(_ folder: URL) throws {
+        guard isFree(folder, orA: S_IFDIR) else { throw POSIXError(.ENOTDIR) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [
+            .protectionKey: YapShareFileStorage.standard.protection.fileProtectionType,
+        ])
+    }
+
+    /// Runs `body` with the lock file in `folder` held. The folder can be erased while this waits
+    /// for it, and the lock with it: a lock that is not the one in the folder now keeps nobody
+    /// out, and is asked for again.
+    static func withLock<T>(in folder: URL, preparing prepare: () throws -> Void, _ body: () throws -> T) throws -> T {
+        let path = folder.appendingPathComponent(".lock", isDirectory: false).path
+        for _ in 0..<50 {
+            try prepare()
+            let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard descriptor >= 0 else {
+                // Erased just now, or made by the other process at the same time.
+                if errno == ENOENT { continue }
+                throw lastPOSIXError()
+            }
+            defer { close(descriptor) }
+            while flock(descriptor, LOCK_EX) != 0 {
+                guard errno == EINTR else { throw lastPOSIXError() }
+            }
+            var held = stat(), named = stat()
+            guard fstat(descriptor, &held) == 0, lstat(path, &named) == 0,
+                  held.st_ino == named.st_ino, held.st_dev == named.st_dev else { continue }
+            return try body()
+        }
+        throw POSIXError(.EAGAIN)
+    }
+
+    static func write<Bytes: Collection>(_ bytes: Bytes, to descriptor: Int32) throws where Bytes.Element == UInt8 {
+        let bytes = Array(bytes)
+        var done = 0
+        while done < bytes.count {
+            let count = bytes.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress! + done, bytes.count - done) }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { throw lastPOSIXError() }
+            done += count
+        }
+    }
+
+    static func lastPOSIXError() -> Error {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 }

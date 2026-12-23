@@ -52,12 +52,34 @@ public struct YapShareTimelineCard: Identifiable, Equatable, Sendable {
     public internal(set) var note: String?
     public internal(set) var voiceCaptionPath: String?
     public internal(set) var voiceCaptionDurationSeconds: Double?
+    /// What was being said out loud as it was saved, as it was said.
+    public internal(set) var spokenRationale: String?
     public internal(set) var quote: String?
+    /// The whole of a shared text, or the caption that came with a post.
+    public internal(set) var text: String?
     public internal(set) var voiceNoteTurns: [YapSharedVoiceNoteTurn] = []
     public internal(set) var mediaPath: String?
     public internal(set) var thumbnailPath: String?
     public internal(set) var enrichmentState: YapShareEnrichmentState?
     public internal(set) var nearby: YapShareNearbyContext?
+
+    /// The card as it is under Privacy Lock: what kind of thing it is, and when it was saved.
+    public var redacted: YapShareTimelineCard {
+        YapShareTimelineCard(id: id, savedAt: savedAt, mediaKind: mediaKind, isRedacted: true)
+    }
+
+    /// A picture that was shared, as against a link, a text or a document.
+    public var isPicture: Bool {
+        mediaKind == .image || mediaKind == .screenshot
+    }
+
+    /// Whether `needle` is anywhere in what the card says. Never in a redacted one.
+    func contains(_ needle: String) -> Bool {
+        guard !isRedacted else { return false }
+        return [title, note, spokenRationale, quote, text, url?.absoluteString].contains {
+            $0?.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
 }
 
 // MARK: - The Timeline
@@ -122,18 +144,20 @@ public enum YapShareTimelineProjector {
     // MARK: Cards
 
     /// A card for each item, newest first, whether or not Yap was listening when it was shared.
+    ///
+    /// - Parameter rationales: what was being said as each was saved, by the item's id.
     public static func cards(
-        for items: [YapShareInboxItem], turns: [YapTranscriptTurn], isPrivacyLocked: Bool
+        for items: [YapShareInboxItem], turns: [YapTranscriptTurn], rationales: [UUID: String] = [:], isPrivacyLocked: Bool
     ) -> [YapShareTimelineCard] {
         // Under the lock the turns are not looked at.
         let spoken = isPrivacyLocked ? [] : turns.filter { $0.text.contains { !$0.isWhitespace } }
         return items
             .sorted { $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id.uuidString < $1.id.uuidString }
-            .map { card(for: $0, spoken: spoken, isPrivacyLocked: isPrivacyLocked) }
+            .map { card(for: $0, spoken: spoken, rationale: rationales[$0.id], isPrivacyLocked: isPrivacyLocked) }
     }
 
     private static func card(
-        for item: YapShareInboxItem, spoken: [YapTranscriptTurn], isPrivacyLocked: Bool
+        for item: YapShareInboxItem, spoken: [YapTranscriptTurn], rationale: String?, isPrivacyLocked: Bool
     ) -> YapShareTimelineCard {
         var card = YapShareTimelineCard(
             id: item.id, savedAt: item.createdAt, mediaKind: item.mediaKind, isRedacted: isPrivacyLocked
@@ -147,6 +171,8 @@ public enum YapShareTimelineProjector {
         card.note = item.optionalNote ?? item.voiceCaptionTranscript
         card.voiceCaptionPath = item.voiceCaptionRelativeAudioPath
         card.voiceCaptionDurationSeconds = item.voiceCaptionDurationSeconds
+        card.spokenRationale = rationale
+        card.text = item.transcriptText
         card.quote = item.highlightQuote ?? item.audioTranscriptText.flatMap(YapShareQuoteExtractor.quote(from:))
         card.voiceNoteTurns = item.voiceNoteTurns
         card.mediaPath = item.localRelativeMediaPath
@@ -237,7 +263,7 @@ public enum YapShareTimelineProjector {
         guard filter != .all else { return entries }
         return entries.filter { entry in
             switch entry {
-            case .saved: return filter == .saved
+            case .saved, .ambient(.saved): return filter == .saved
             case .ambient(.episode), .ambient(.meeting), .ambient(.bookmark): return filter == .spoken
             case .ambient(.visual), .ambient(.quiet): return false
             }

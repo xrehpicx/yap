@@ -1293,7 +1293,7 @@ final class YapNotesTests: XCTestCase {
         let notes = YapNotesStore(store: shared)
         XCTAssertThrowsError(try notes.load()) { XCTAssertEqual($0 as? YapNotesStoreError, .privacyLocked) }
         settings.privacyLockEnabled = false
-        XCTAssertTrue(shared.saveSettings(settings))
+        XCTAssertTrue(shared.saveSettings(settings, explicitUnlock: true))
         XCTAssertEqual(try notes.load(), [])
     }
 
@@ -1495,7 +1495,7 @@ final class YapNotesTests: XCTestCase {
         for path in Self.appFiles {
             let name = "/* \(try XCTUnwrap(path.split(separator: "/").last)) in Sources */"
             XCTAssertTrue(try sources(of: "Yap").contains(name), name)
-            for target in ["YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture"] {
+            for target in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
                 XCTAssertFalse(try sources(of: target).contains(name), "\(target): \(name)")
             }
         }

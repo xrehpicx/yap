@@ -362,8 +362,9 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         let phases = project.components(separatedBy: "isa = PBXSourcesBuildPhase;").dropFirst().map {
             $0.components(separatedBy: "runOnlyForDeploymentPostprocessing").first ?? ""
         }
-        // The app, the keyboard, the tests, the widgets and, since Build 9, the locked camera.
-        XCTAssertEqual(phases.count, 5)
+        // The app, the keyboard, the tests, the widgets, since Build 9 the locked camera, and the
+        // share extension.
+        XCTAssertEqual(phases.count, 6)
         func phase(with file: String) throws -> String {
             let found = phases.filter { $0.contains("/* \(file) in Sources */") }
             XCTAssertEqual(found.count, 1, file)
@@ -537,8 +538,8 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         // Since the Settings pages were merged in, it is saved inside the gate the copies
         // to Photos go through (`setPrivacyLock`), still before anything is redrawn.
         let toggle = block(in: model, from: "func setPrivacyLockEnabled(_ enabled: Bool) {")
-        assertOrder("YapVisualCaptureService.shared.setPrivacyLock(enabled) {", "store.saveSettings(next)", in: toggle)
-        assertOrder("store.saveSettings(next)", "applyPrivacyLockEffects(effects)", in: toggle)
+        assertOrder("YapVisualCaptureService.shared.setPrivacyLock(enabled) {", "store.saveSettings(next, explicitUnlock: !enabled)", in: toggle)
+        assertOrder("store.saveSettings(next, explicitUnlock: !enabled)", "applyPrivacyLockEffects(effects)", in: toggle)
         let adopt = block(in: model, from: "private func adoptStoredSettings() {")
         assertOrder("let stored = store.loadSettingsWithSource()", "applyPrivacyLockEffects(", in: adopt)
 
