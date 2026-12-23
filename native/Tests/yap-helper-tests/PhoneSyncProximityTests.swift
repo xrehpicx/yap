@@ -505,6 +505,9 @@ final class PhoneSyncProximityTests: XCTestCase {
         }
         XCTAssertTrue(PhoneSyncNetwork.isPeerToPeer(try host("fe80::1"), interface: "llw0"))
         XCTAssertFalse(PhoneSyncNetwork.isPeerToPeer(try host("fe80::1"), interface: "en0"), "Bonjour on the same Wi-Fi")
+        XCTAssertFalse(PhoneSyncNetwork.isPeerToPeer(try host("fe80::1"), interfaces: ["en0"]))
+        XCTAssertTrue(PhoneSyncNetwork.isPeerToPeer(try host("fe80::1"), interfaces: ["en0", "awdl0"]), "ambiguous multi-interface fails closed")
+        XCTAssertTrue(PhoneSyncNetwork.isPeerToPeer(try host("fe80::1"), interfaces: []), "unknown interface fails closed")
         for address in ["192.168.1.20", "100.101.102.103", "fd7a:115c:a1e0::1", "127.0.0.1", "::1"] {
             XCTAssertFalse(PhoneSyncNetwork.isLinkLocal(try host(address)), address)
             XCTAssertFalse(PhoneSyncNetwork.isPeerToPeer(try host(address), interface: "awdl0"), address)

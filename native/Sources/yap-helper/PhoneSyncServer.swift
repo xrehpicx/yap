@@ -234,6 +234,19 @@ enum PhoneSyncNetwork {
         return name.hasPrefix("awdl") || name.hasPrefix("llw")
     }
 
+    /// Multi-interface fail-closed check: if the path reports an explicit peer-to-peer interface
+    /// (`awdl*`/`llw*`) or more than one candidate interface (ambiguous), treat link-local IPv6
+    /// conservatively as peer-to-peer so we never silently grant non-AWDL trust.
+    static func isPeerToPeer(_ host: NWEndpoint.Host, interfaces: [String]) -> Bool {
+        guard isLinkLocal(host) else { return false }
+        guard case .ipv6(let address) = host, address.asIPv4 == nil else { return true }
+        if let scoped = address.interface?.name {
+            return scoped.hasPrefix("awdl") || scoped.hasPrefix("llw")
+        }
+        guard interfaces.count == 1, let only = interfaces.first else { return true }
+        return only.hasPrefix("awdl") || only.hasPrefix("llw")
+    }
+
     /// The address to hand a newly paired iPhone, given the one it dialed. An IPv4 address it
     /// reached is the best there is. A link-local one is no use once saved, so that becomes this
     /// Mac's Wi-Fi address (or Tailscale's, on the tailnet). With neither, this Mac is on no
@@ -720,7 +733,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         if case .hostPort(let remote, _) = session.connection.endpoint {
             info.isLinkLocal = PhoneSyncNetwork.isLinkLocal(remote) || (dialed.map(PhoneSyncNetwork.isLinkLocal) ?? false)
             info.isPeerToPeer = PhoneSyncNetwork.isPeerToPeer(
-                remote, interface: session.connection.currentPath?.availableInterfaces.first?.name)
+                remote, interfaces: session.connection.currentPath?.availableInterfaces.map(\.name) ?? [])
         }
         // A whole take, a piece of a stream or the end of one: the recognizer or the LLM is asked.
         let isCompute = PhoneSyncComputeRoute.isWork(request.path) || PhoneSyncParityExtraRoute.isServed(request.path)
