@@ -515,6 +515,8 @@ public enum YapClipAudio {
         case recorderHasMicrophone = "recorder"
         /// Yap may not use the microphone.
         case microphoneDenied = "denied"
+        /// The switch on the shutter is on Silent, as it is to begin with.
+        case chosen
     }
 
     /// - Parameters:
@@ -543,7 +545,7 @@ public enum YapClipAudio {
     public static func notice(for track: Track) -> String? {
         switch track {
         case .sound: return nil
-        case .pictureOnly(.recorderHasMicrophone): return "Silent"
+        case .pictureOnly(.recorderHasMicrophone), .pictureOnly(.chosen): return "Silent"
         case .pictureOnly(.microphoneDenied): return "No mic"
         }
     }
@@ -554,6 +556,7 @@ public enum YapClipAudio {
         case .sound: return nil
         case .pictureOnly(.recorderHasMicrophone): return "Clips have no sound: Yap is already recording it"
         case .pictureOnly(.microphoneDenied): return "Clips have no sound: microphone access is off"
+        case .pictureOnly(.chosen): return "Clips have no sound: sound is switched off"
         }
     }
 }

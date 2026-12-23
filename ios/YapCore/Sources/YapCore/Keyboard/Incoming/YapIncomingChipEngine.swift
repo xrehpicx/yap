@@ -28,22 +28,151 @@ public enum YapIncomingChipOrigin: String, Codable, CaseIterable, Sendable {
 
 /// What Yap leaves in the App Group for the keyboard to offer.
 public struct YapIncomingChipPayload: Codable, Equatable, Sendable, Identifiable, CustomStringConvertible, CustomDebugStringConvertible {
+    /// What scanned or selected text is, for the chip's symbol. A kind from a newer build reads as text.
+    public enum Kind: String, Codable, CaseIterable, Sendable {
+        case text
+        case link
+        case phone
+        case email
+        case amount
+        case code
+
+        public init(from decoder: Decoder) throws {
+            self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .text
+        }
+
+        public var symbolName: String {
+            switch self {
+            case .text: return "text.viewfinder"
+            case .link: return "link"
+            case .phone: return "phone"
+            case .email: return "envelope"
+            case .amount: return "dollarsign.circle"
+            case .code: return "qrcode.viewfinder"
+            }
+        }
+    }
+
+    /// Where scanned or selected text was read.
+    public enum Source: String, Codable, Sendable {
+        case liveScan
+        case photo
+
+        public init(from decoder: Decoder) throws {
+            self = Source(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .photo
+        }
+    }
+
     /// Longer texts are not offered.
     public static let maximumBytes = 16 * 1_024
+    /// The most text one scanned chip carries. A page is copied, not typed.
+    public static let maxCharacters = 2_000
+    /// How long a scanned/sent chip waits for the keyboard.
+    public static let lifetime: TimeInterval = YapIncomingChipOrigin.scanText.lifetime
+    /// What the app says once it is there. It never says "inserted": Yap cannot type into another app.
+    public static let confirmation = "Ready on your keyboard"
 
     public var id: UUID
     public var text: String
     public var origin: YapIncomingChipOrigin
+    public var kind: Kind?
     public var createdAt: Date
 
-    public init(id: UUID = UUID(), text: String, origin: YapIncomingChipOrigin, createdAt: Date = Date()) {
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        origin: YapIncomingChipOrigin,
+        kind: Kind? = nil,
+        createdAt: Date = Date()
+    ) {
         self.id = id
         self.text = text
         self.origin = origin
+        self.kind = kind
         self.createdAt = createdAt
     }
 
+    /// `nil` when there is nothing in `text` to type. Cleans control and bidi marks and caps at `maxCharacters`.
+    public init?(
+        text: String,
+        kind: Kind? = nil,
+        source: Source,
+        id: UUID = UUID(),
+        createdAt: Date = Date()
+    ) {
+        guard let clean = Self.clean(text) else { return nil }
+        self.id = id
+        self.text = clean
+        self.origin = source == .liveScan ? .scanText : .sendToKeyboard
+        self.kind = kind ?? YapScannedText.kind(of: clean)
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        let rawText = try c.decode(String.self, forKey: .text)
+        if let decodedOrigin = try c.decodeIfPresent(YapIncomingChipOrigin.self, forKey: .origin) {
+            origin = decodedOrigin
+            text = rawText
+            kind = try? c.decodeIfPresent(Kind.self, forKey: .kind)
+        } else {
+            guard let clean = Self.clean(rawText) else {
+                throw DecodingError.dataCorruptedError(forKey: .text, in: c, debugDescription: "Nothing to type")
+            }
+            let decodedSource = (try? c.decodeIfPresent(Source.self, forKey: .source)) ?? .photo
+            origin = decodedSource == .liveScan ? .scanText : .sendToKeyboard
+            text = clean
+            kind = (try? c.decodeIfPresent(Kind.self, forKey: .kind)) ?? .text
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(text, forKey: .text)
+        try c.encode(origin, forKey: .origin)
+        try c.encodeIfPresent(kind, forKey: .kind)
+        try c.encode(createdAt, forKey: .createdAt)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, origin, kind, source, createdAt
+    }
+
+    public var source: Source { origin == .scanText ? .liveScan : .photo }
+
     public var expiresAt: Date { createdAt.addingTimeInterval(origin.lifetime) }
+
+    /// Still worth offering. One from the future was written under another clock.
+    public func isCurrent(at now: Date = Date()) -> Bool { isFresh(at: now) }
+
+    /// One line for a preview chip.
+    public var label: String {
+        YapVisualOCRText.shortened(text.split(whereSeparator: \.isWhitespace).joined(separator: " "), limit: 42)
+    }
+
+    /// The text as it was read, without what a keyboard must not type: control characters and
+    /// the invisible marks that turn text around. Line breaks stay.
+    static func clean(_ text: String) -> String? {
+        var kept = String.UnicodeScalarView()
+        for scalar in text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
+            if scalar == "\n" || scalar == "\t" {
+                kept.append(scalar)
+                continue
+            }
+            switch scalar.value {
+            case 0x202A...0x202E, 0x2066...0x2069, 0x200E, 0x200F, 0xFEFF, 0xFFFC:
+                continue
+            default:
+                if scalar.properties.generalCategory != .control { kept.append(scalar) }
+            }
+        }
+        let trimmed = String(kept).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(maxCharacters))
+    }
 
     /// It has something to type, and is no longer than what can be offered.
     public var isUsable: Bool {
@@ -434,5 +563,22 @@ public extension YapSharedStore {
     func clearIncomingChipPayload(id: UUID? = nil) {
         guard ((try? incomingChipFile.load { $0 != nil }) ?? nil) == true else { return }
         _ = try? incomingChipFile.update(default: nil) { if id == nil || $0?.id == id { $0 = nil } }
+    }
+
+    /// Convenience alias used by Camera Scan and Photo Viewer: writes to the shared
+    /// `KeyboardIncoming/payload.json` store so Yap Keyboard offers it immediately.
+    @discardableResult
+    func offerIncomingChip(_ payload: YapIncomingChipPayload, now: Date? = nil) -> Bool {
+        (try? offerToKeyboard(payload, now: now ?? payload.createdAt)) == true
+    }
+
+    /// Convenience alias for `loadIncomingChipPayload(now:)`.
+    func incomingChip(now: Date = Date()) -> YapIncomingChipPayload? {
+        loadIncomingChipPayload(now: now)
+    }
+
+    /// Convenience alias for `clearIncomingChipPayload(id:)`.
+    func clearIncomingChip(id: UUID? = nil) {
+        clearIncomingChipPayload(id: id)
     }
 }

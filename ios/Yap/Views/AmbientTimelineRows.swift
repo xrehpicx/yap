@@ -201,6 +201,7 @@ struct AmbientRailRow: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @Environment(\.colorScheme) private var scheme
+    @State private var deleteFailed = false
 
     var body: some View {
         switch item {
@@ -493,11 +494,12 @@ struct AmbientRailRow: View {
                 }
             }
             Button(role: .destructive) {
-                visual.delete(moment)
+                deleteFailed = !visual.delete(moment)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
         }
+        .yapDeleteFailure($deleteFailed) { visual.delete(moment) }
     }
 
     // MARK: Meeting

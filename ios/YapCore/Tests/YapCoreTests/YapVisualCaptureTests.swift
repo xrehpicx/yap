@@ -1969,7 +1969,7 @@ final class YapVisualCaptureTests: XCTestCase {
             store.addVisualMoment(item, jpegData: bytes(8))
             let cut = ScriptedTransport { _ in throw CancellationError() }
             let result = await YapVisualMediaClient(transport: cut)
-                .upload(item, jpegData: bytes(8), from: store, candidates: [endpoint], token: "tok")
+                .upload(item, jpegData: bytes(8), from: store, to: UUID(), candidates: [endpoint], token: "tok")
             XCTAssertEqual(result.outcome, .transientFailure(reason: "cancelled"))
         }
 
@@ -2430,7 +2430,7 @@ final class YapVisualCaptureTests: XCTestCase {
                 // The way a pass sends it: through the store, which writes a private
                 // cover's day down first.
                 let result = await client.upload(
-                    moment, jpegData: bytes(8), from: store, candidates: [endpoint], token: "tok"
+                    moment, jpegData: bytes(8), from: store, to: UUID(), candidates: [endpoint], token: "tok"
                 )
                 let step = planner.settle(result, for: moment, startedUnder: planner.pairingGeneration, in: store, now: now)
                 if step != .carryOn { break }

@@ -11,12 +11,16 @@ public final class YapStagedMoment: Sendable {
     public let url: URL
 
     /// Copies the file `name` out of an open folder. `nil` when there is none.
-    init?(copying name: String, from folder: YapDrawerDirectory, inTemporary temporary: URL) throws {
+    ///
+    /// - Parameter pathExtension: what the copy is, for a file whose own name does not say.
+    init?(
+        copying name: String, as pathExtension: String? = nil, from folder: YapDrawerDirectory, inTemporary temporary: URL
+    ) throws {
         let directory = temporary.appendingPathComponent(Self.directoryName, isDirectory: true)
         guard let descriptor = try YapDrawerFolder.descriptor(of: directory, creating: true) else { return nil }
         defer { close(descriptor) }
         // A name of its own each time: the same clip can be open in two windows.
-        let copy = "\(UUID().uuidString.lowercased()).\((name as NSString).pathExtension)"
+        let copy = "\(UUID().uuidString.lowercased()).\(pathExtension ?? (name as NSString).pathExtension)"
         url = directory.appendingPathComponent(copy, isDirectory: false)
         let staging = YapDrawerDirectory(descriptor: descriptor, protector: .sameAsFolder)
         guard try folder.copyOut(name, to: staging, as: copy) else { return nil }

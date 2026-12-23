@@ -175,17 +175,18 @@ public struct YapCaptureDestination: Equatable, Sendable {
 /// Undo after the shutter: how long each thing lasts.
 ///
 /// A photo is saved the moment it is taken, and for a few seconds a small pill offers to
-/// take it back. The photo waits a little before it goes to the Mac, so an Undo that comes
-/// right away has nothing to take back there.
+/// take it back or to lock it. Until the pill is gone the photo goes nowhere, neither to the
+/// Mac nor to Photos (`YapCaptureHold`), so neither has anything to take back.
 public enum YapCaptureUndo {
-    /// How long "Saved · Undo" stays up.
-    public static let savedDuration: TimeInterval = 6
+    /// How long "Saved to Ambient · Undo · Lock" stays up.
+    public static let savedDuration: TimeInterval = 4
     /// The same with VoiceOver on, where finding the button takes longer.
     public static let savedDurationWithVoiceOver: TimeInterval = 15
     /// How long "Undone" stays up.
     public static let undoneDuration: TimeInterval = 1.8
-    /// How long a new photo waits before it is sent to the Mac.
-    public static let uploadDelay: TimeInterval = 2
+    /// How long a new photo waits before it is sent to the Mac, when no pill is up for it.
+    /// With one it waits for the pill as well.
+    public static let uploadDelay: TimeInterval = 4
 
     public static func savedDuration(voiceOverRunning: Bool) -> TimeInterval {
         voiceOverRunning ? savedDurationWithVoiceOver : savedDuration

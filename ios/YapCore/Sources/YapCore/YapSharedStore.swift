@@ -139,6 +139,9 @@ public final class YapSharedStore: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let lock = NSLock()
     private let notifier: YapDarwinNotifier?
+    /// This run of Yap. What is written down before a photo is handed to a Mac or to Photos has it:
+    /// under another one, Yap was ended before it took in how that went.
+    let run = UUID()
     /// How long saving settings waits for the other process to be done with its own, which
     /// takes a few milliseconds. Settings are saved on the main thread. After it nothing is saved.
     var settingsLockWait: TimeInterval = 1
@@ -1174,12 +1177,39 @@ public final class YapSharedStore: @unchecked Sendable {
         return moments
     }
 
-    func saveVisualMomentRecords(_ moments: [YapVisualMoment]) {
-        save(moments, for: .visualMoments, mirrorToDefaults: false)
+    /// The photos whose records are in the file, and `nil` when it is not there or cannot be made
+    /// out, which `loadVisualMomentRecords` tells no different from there being none.
+    func storedVisualMomentIDs() -> Set<UUID>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? readFile(named: fileURL(for: .visualMoments).lastPathComponent),
+              let moments = try? decoder.decode([YapVisualMoment].self, from: data) else { return nil }
+        return Set(moments.map(\.id))
+    }
+
+    /// Whether the file of the records can be read, or is not there. What is in it is another matter:
+    /// one that cannot be read may name photos that something is still to be done about.
+    func canReadVisualMomentRecords() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            _ = try readFile(named: fileURL(for: .visualMoments).lastPathComponent)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Returns whether the records are on disk now. When they are not, the ones from before still
+    /// are, and so must be every file they name.
+    @discardableResult
+    func saveVisualMomentRecords(_ moments: [YapVisualMoment]) -> Bool {
+        let isSaved = save(moments, for: .visualMoments, mirrorToDefaults: false)
         lock.lock()
         visualMomentCache = nil
         lock.unlock()
         notifier?.post(.storeUpdated)
+        return isSaved
     }
 
     /// The Mac's artwork of days whose cover it made from a private photo, kept apart from
@@ -1324,6 +1354,29 @@ public final class YapSharedStore: @unchecked Sendable {
         defer { close(folder) }
         try YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
             .save(data, as: name, replacingLinks: true)
+    }
+
+    /// Reads a file, and writes what `change` makes of it, as one step: two that change it at
+    /// once never undo each other. `nil` from `change` leaves it as it is. `change` runs with the
+    /// store's lock held, and must not call into the store.
+    func updateFile(named name: String, _ change: (Data?) throws -> Data?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try change(readFile(named: name)) else { return }
+        try writeFile(data, named: name)
+    }
+
+    /// What could not be written to its file, kept in the defaults until it can be.
+    func spareData(forKey key: String) -> Data? {
+        defaults.data(forKey: key)
+    }
+
+    func setSpareData(_ data: Data?, forKey key: String) {
+        if let data {
+            defaults.set(data, forKey: key)
+        } else if defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// Does `work` in a folder inside Yap's, with both of them opened and neither a link:

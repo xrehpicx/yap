@@ -1377,7 +1377,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertEqual(YapPhotosSavePolicy.refusal(for: YapSettings()), .settingOff)
         XCTAssertEqual(
             Set(YapPhotosSavePolicy.Refusal.allCases.map(\.rawValue)),
-            ["setting_off", "privacy_lock", "cancelled"]
+            ["setting_off", "privacy_lock", "cancelled", "hold_not_saved"]
         )
     }
 

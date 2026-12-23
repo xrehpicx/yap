@@ -487,14 +487,13 @@ final class YapCameraLensAndSyncTests: XCTestCase {
     }
 
     func testUndoStaysUpLongEnoughToReachAndAPhotoWaitsBeforeItGoes() {
-        XCTAssertEqual(YapCaptureUndo.savedDuration, 6)
+        XCTAssertEqual(YapCaptureUndo.savedDuration, 4)
         XCTAssertEqual(YapCaptureUndo.undoneDuration, 1.8)
-        XCTAssertEqual(YapCaptureUndo.savedDuration(voiceOverRunning: false), 6)
+        XCTAssertEqual(YapCaptureUndo.savedDuration(voiceOverRunning: false), 4)
         XCTAssertGreaterThan(YapCaptureUndo.savedDuration(voiceOverRunning: true), 6)
-        // A photo goes to the Mac two seconds after it was taken: an Undo before that
-        // has nothing to take back, and one after it still has four seconds to be tapped.
-        XCTAssertEqual(YapCaptureUndo.uploadDelay, 2)
-        XCTAssertLessThan(YapCaptureUndo.uploadDelay, YapCaptureUndo.savedDuration)
+        // A photo goes nowhere while the pill is up (`YapCaptureHold`), so Undo and Lock never
+        // have anything to take back.
+        XCTAssertGreaterThanOrEqual(YapCaptureUndo.uploadDelay, YapCaptureUndo.savedDuration)
     }
 
     // MARK: - How the Cameras Are Wired
@@ -614,16 +613,19 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertFalse(camera.contains("reviewID"))
 
         // Saved as the shutter is pressed, with where it went.
-        let save = block(in: camera, from: "private func save(_ photoData: Data) {")
-        XCTAssertTrue(save.contains("await visual.capture(photoData: photoData, kind: kind)"))
+        let save = block(in: camera, from: "private func save(_ photoData: Data, flattensPage: Bool) {")
+        XCTAssertTrue(save.contains("photoData: photoData, kind: kind, flattensPage: flattensPage, undoFor: seconds"))
         XCTAssertTrue(save.contains("visual.captureDestinationLabel(for: kind)"))
         XCTAssertTrue(save.contains(".saved(id: moment.id, destination: destination)"))
 
-        // The pill: thumbnail, "Saved", Undo.
+        // The pill: thumbnail, "Saved to Ambient", Undo, Lock.
         let pill = block(in: camera, from: "private struct YapCaptureUndoPill: View {")
         XCTAssertTrue(pill.contains("YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)"))
-        XCTAssertTrue(pill.contains("Text(\"Saved\")"))
-        XCTAssertTrue(pill.contains("Text(\"Undo\")"))
+        XCTAssertTrue(pill.contains("Text(\"Saved to \\(destination)\")"))
+        XCTAssertTrue(camera.contains("private static let ordinaryPlace = \"Ambient\""))
+        XCTAssertTrue(pill.contains("key(\"Undo\", filled: true)"))
+        XCTAssertTrue(pill.contains("key(\"Lock\", filled: false)"))
+        XCTAssertTrue(pill.contains(".accessibilityIdentifier(\"camera_lock_button\")"))
         XCTAssertTrue(pill.contains(".accessibilityIdentifier(\"camera_undo_button\")"))
         // Its thumbnail opens the photo, where the caption, the cover switch, the text
         // and Delete are.
@@ -638,7 +640,10 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // It goes away by itself, and the next photo or Undo cancels that.
         let show = block(in: camera, from: "private func show(_ notice: YapCaptureNotice, for seconds: TimeInterval) {")
         XCTAssertTrue(show.contains("noticeDismissal?.cancel()"))
-        XCTAssertTrue(show.contains("guard !Task.isCancelled, self.notice == notice else { return }"))
+        XCTAssertTrue(show.contains("dismissNotice(after: seconds)"))
+        let dismissal = block(in: camera, from: "private func dismissNotice(after seconds: TimeInterval) {")
+        XCTAssertTrue(dismissal.contains("noticeDismissal?.cancel()"))
+        XCTAssertTrue(dismissal.contains("guard !Task.isCancelled, self.notice == notice else { return }"))
         let undo = block(in: camera, from: "private func undo(_ moment: YapVisualMoment) {")
         let cancelled = try XCTUnwrap(undo.range(of: "noticeDismissal?.cancel()"))
         let undone = try XCTUnwrap(undo.range(of: "visual.undoCapture(moment)"))
@@ -678,19 +683,24 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         let label = block(in: service, from: "func captureDestinationLabel(for kind: YapVisualMomentKind) -> String? {")
         XCTAssertTrue(label.contains("captureDestination.label(for: kind)"))
 
-        let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) {")
-        XCTAssertTrue(undo.contains("photoSaves.finish(ticket)"))
-        XCTAssertTrue(undo.contains("photoSaveTasks.removeValue(forKey: ticket)?.cancel()"))
-        XCTAssertTrue(undo.contains("delete(moment)"))
+        let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) -> Bool {")
+        XCTAssertTrue(undo.contains("guard delete(moment) else { return false }"))
+        let calledOff = block(in: service, from: "private func cancelPhotoSave(of id: UUID) {")
+        XCTAssertTrue(calledOff.contains("momentPhotoSaves.callOff(id)"))
+        XCTAssertTrue(calledOff.contains("photoSaveTasks.removeValue(forKey: ticket)?.cancel()"))
         // Deleting is what takes it back from the Mac, so Delete anywhere does too. A
         // caption being dictated for the photo is dropped first.
-        let delete = block(in: service, from: "func delete(_ moment: YapVisualMoment) {")
+        let delete = block(in: service, from: "func delete(_ moment: YapVisualMoment) -> Bool {")
         XCTAssertTrue(delete.contains("cancelVoiceCaption()"))
-        let removed = try XCTUnwrap(delete.range(of: "store.deleteVisualMoment(id: moment.id)"))
+        XCTAssertTrue(delete.contains("cancelPhotoSave(of: moment.id)"))
+        // Which writes down that the Mac is to be asked before the photo goes.
+        let removed = try XCTUnwrap(delete.range(
+            of: "guard store.deleteVisualMoment(current, takingBackFrom: mediaSync.macs(thatMayHave: current)) else {"
+        ))
         let takenBack = try XCTUnwrap(delete.range(of: "mediaSync.deleteRemote(moment: current)"))
         XCTAssertLessThan(removed.lowerBound, takenBack.lowerBound)
 
-        // A new photo goes after two seconds, read or not.
+        // A new photo goes after its wait, read or not, and not before its pill is gone.
         XCTAssertTrue(service.contains("static let uploadDelayAfterCapture: TimeInterval = YapCaptureUndo.uploadDelay"))
         XCTAssertEqual(
             service.components(separatedBy: "mediaSync.uploadPendingSoon(after: Self.uploadDelayAfterCapture, reason: .afterCapture)").count - 1,
@@ -700,23 +710,26 @@ final class YapCameraLensAndSyncTests: XCTestCase {
 
         let sync = code(try source("Yap/Services/YapVisualMediaSync.swift"))
         let remote = block(in: sync, from: "func deleteRemote(moment: YapVisualMoment) {")
-        XCTAssertTrue(remote.contains("YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty)"))
+        let mayHave = block(in: sync, from: "func macs(thatMayHave moment: YapVisualMoment) -> Set<UUID> {")
+        XCTAssertTrue(mayHave.contains("YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty)"))
         // Written down whatever the lock and the switch say, and on its way or not:
         // neither is asked before the deletion is on disk, and nothing returns early on
         // them.
-        XCTAssertFalse(remote.contains("isAllowed"))
-        let written = try XCTUnwrap(remote.range(of: "store.updatePendingMediaRemovals"))
-        XCTAssertTrue(remote.contains("queue.record(moment, macID: mac)"))
-        for policy in ["isPrivacyLockEnabled()", "isMediaSyncEnabled()"] {
-            let asked = try XCTUnwrap(remote.range(of: policy))
-            XCTAssertLessThan(written.lowerBound, asked.lowerBound)
+        for text in [remote, mayHave] {
+            XCTAssertFalse(text.contains("isAllowed"))
         }
+        for policy in ["isPrivacyLockEnabled()", "isMediaSyncEnabled()"] {
+            XCTAssertFalse(mayHave.contains(policy))
+            XCTAssertFalse(delete.contains(policy))
+        }
+        XCTAssertEqual(remote.components(separatedBy: "return").count - 1, 1, "only when nothing waits")
+        XCTAssertTrue(remote.contains("guard !queue.ids(forMoment: moment.id).isEmpty else { return }"))
         XCTAssertTrue(remote.contains("takeBackPending()"))
 
         // The upload of a photo deleted on its way: the version that went joins what
         // waits, before the pass looks at the pairing, the lock or what the Mac said.
         let pass = block(in: sync, from: "private func uploadPending() async {")
-        let uploaded = try XCTUnwrap(pass.range(of: "inFlightUploadMomentID = nil"))
+        let uploaded = try XCTUnwrap(pass.range(of: "inFlight = nil"))
         let afterwards = try XCTUnwrap(pass.range(of: "$0.uploadEnded(for: moment, macID: mac.macID)"))
         let stale = try XCTUnwrap(pass.range(of: "guard planner.isCurrent(pairing) else {"))
         XCTAssertLessThan(uploaded.lowerBound, afterwards.lowerBound)

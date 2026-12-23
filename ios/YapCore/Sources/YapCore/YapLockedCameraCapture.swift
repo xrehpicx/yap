@@ -59,16 +59,19 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
     }
 }
 
-/// A photo the locked camera left for Yap to pick up, as its file name says it.
+/// A photo or a silent clip the locked camera left for Yap to pick up, as its file name says it.
 ///
 /// `yap-snap_<kind>_<milliseconds since 1970>_<uuid>.jpg`, and for a photo taken while a
-/// meeting was being recorded, `yap-snap_<kind>_<milliseconds>_<uuid>_<meeting uuid>.jpg`.
+/// meeting was being recorded, `yap-snap_<kind>_<milliseconds>_<uuid>_<meeting uuid>.jpg`. A
+/// clip is the same with `.mov`. While it is being recorded it has another name
+/// (`unfinishedClipName`), which is not one of these: half a clip is never picked up.
 /// The name is all there is: the extension writes no index and no sidecar, so a session
 /// folder is read with a directory listing and nothing else, and a photo and the meeting
 /// it belongs to are written in one atomic step.
 public struct YapLockedCaptureFile: Equatable, Sendable {
     public static let prefix = "yap-snap"
     public static let fileExtension = "jpg"
+    public static let clipExtension = "mov"
 
     public var kind: YapVisualMomentKind
     public var capturedAt: Date
@@ -76,13 +79,17 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
     /// The meeting that was being recorded when the photo was taken, as the locked camera
     /// was told it (`YapCameraCaptureContext.meetingId`). `nil` when there was none.
     public var meetingId: UUID?
+    /// A clip, which never has sound: the locked camera has no microphone.
+    public var isClip: Bool
 
     public init(
         kind: YapVisualMomentKind,
         capturedAt: Date = Date(),
         id: UUID = UUID(),
-        meetingId: UUID? = nil
+        meetingId: UUID? = nil,
+        isClip: Bool = false
     ) {
+        self.isClip = isClip
         self.kind = kind
         self.capturedAt = capturedAt
         self.id = id
@@ -92,13 +99,19 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
     public var fileName: String {
         let milliseconds = Int64((capturedAt.timeIntervalSince1970 * 1000).rounded())
         let meeting = meetingId.map { "_\($0.uuidString)" } ?? ""
-        return "\(Self.prefix)_\(kind.rawValue)_\(milliseconds)_\(id.uuidString)\(meeting).\(Self.fileExtension)"
+        return "\(Self.prefix)_\(kind.rawValue)_\(milliseconds)_\(id.uuidString)\(meeting).\(isClip ? Self.clipExtension : Self.fileExtension)"
+    }
+
+    /// What a clip is called until it is whole.
+    public static func unfinishedClipName(id: UUID = UUID()) -> String {
+        "unfinished-\(id.uuidString).\(clipExtension)"
     }
 
     /// Reads a name written by `fileName`. `nil` for anything else in the folder.
     public init?(fileName: String) {
         let url = URL(fileURLWithPath: fileName)
-        guard url.pathExtension.lowercased() == Self.fileExtension else { return nil }
+        let ending = url.pathExtension.lowercased()
+        guard ending == Self.fileExtension || ending == Self.clipExtension else { return nil }
         let parts = url.deletingPathExtension().lastPathComponent.components(separatedBy: "_")
         guard parts.count == 4 || parts.count == 5, parts[0] == Self.prefix,
               let kind = YapVisualMomentKind(rawValue: parts[1]),
@@ -111,6 +124,7 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
         } else {
             self.meetingId = nil
         }
+        isClip = ending == Self.clipExtension
         self.kind = kind
         self.capturedAt = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
         self.id = id
@@ -266,6 +280,12 @@ public final class YapLockedCaptureIntake {
     private var ledger = YapLockedCaptureLedger()
     private var gate = YapLockedCaptureSessionGate()
 
+    /// Takes in a clip: moves the movie out of the folder and stores it. A clip is far too
+    /// large to be read into memory as a photo is, so it never goes through `take`. Installed
+    /// by whoever keeps the photos, once that is ready; until then a clip stays in its folder,
+    /// which is not handed back.
+    public static var takeClip: (@MainActor (URL, YapLockedCaptureFile) async -> Bool)?
+
     /// - Parameters:
     ///   - listing: the names of the files in a folder; none when it cannot be read.
     ///   - take: reads one photo and stores it. `false` when either failed.
@@ -330,7 +350,7 @@ public final class YapLockedCaptureIntake {
             // Already in, with a file that would not delete.
             guard ledger.claim(file) else { continue }
             let url = directory.appendingPathComponent(file.fileName)
-            guard await take(url, file) else {
+            guard await file.isClip ? (Self.takeClip?(url, file) ?? false) : take(url, file) else {
                 pass.failed += 1
                 ledger.release(file)
                 continue
