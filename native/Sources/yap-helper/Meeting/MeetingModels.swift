@@ -1425,6 +1425,8 @@ enum MeetingStore {
         /// Short human-friendly context for why this meeting matched (e.g., `"Speaker: Syed"` or a transcript excerpt).
         let badge: String?
         let snippet: String?
+        /// Found by what it means: the words searched for are not in it.
+        var isRelated = false
     }
 
     /// Full-text, multi-term search across a meeting's title, speaker names, full transcript,

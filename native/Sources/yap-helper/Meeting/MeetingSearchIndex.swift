@@ -8,17 +8,22 @@ import SQLite3
 /// keeping search and listing `< 10 ms` across thousands of meetings and ambient episodes.
 final class MeetingSearchIndex: @unchecked Sendable {
     static let shared = MeetingSearchIndex(
-        databaseURL: MeetingStore.rootDirectory.appendingPathComponent("meetings.sqlite")
+        databaseURL: MeetingStore.rootDirectory.appendingPathComponent("meetings.sqlite"),
+        semantics: YapSemanticSearchIndex(provider: YapAppleEmbeddings.shared)
     )
 
     let databaseURL: URL
+    /// The same sessions by what they mean. In memory only, and it forgets a session the moment
+    /// its words change or leave this index: sealed, forgotten or deleted.
+    let semantics: YapSemanticSearchIndex?
     private let lock = NSLock()
     private var db: OpaquePointer?
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(databaseURL: URL) {
+    init(databaseURL: URL, semantics: YapSemanticSearchIndex? = nil) {
         self.databaseURL = databaseURL
+        self.semantics = semantics
     }
 
     deinit {
@@ -86,6 +91,7 @@ final class MeetingSearchIndex: @unchecked Sendable {
     }
 
     func upsert(_ record: MeetingSessionRecord, mtime: Double = Date().timeIntervalSince1970) {
+        semantics?.evict([record.id])
         lock.lock()
         defer { lock.unlock() }
         guard let db = openLocked() else { return }
@@ -136,6 +142,7 @@ final class MeetingSearchIndex: @unchecked Sendable {
     }
 
     func remove(id: String) {
+        semantics?.evict([id])
         lock.lock()
         defer { lock.unlock() }
         guard let db = openLocked() else { return }

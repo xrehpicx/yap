@@ -172,6 +172,9 @@ struct AmbientTimelineView: View {
         var days: [Date] = []
         var items: [AmbientTimelineItem] = []
         var search: [DayGroup] = []
+        /// About what is searched for, without the words, and the line of each that is.
+        var related: [DayGroup] = []
+        var relatedLines: [String: String] = [:]
         var query = ""
         var stats = AmbientDayStats()
         var dayMoments: [AmbientTimelineMoment] = []
@@ -264,6 +267,19 @@ struct AmbientTimelineView: View {
         let grouped = Dictionary(grouping: items) { calendar.startOfDay(for: $0.start) }
         return grouped.keys.sorted(by: >).map { day in
             (day, grouped[day]!.sorted { $0.start > $1.start })
+        }
+    }
+
+    /// The moments `found` names, day by day. Never one that is sealed, unlocked or not.
+    nonisolated static func relatedGroups(
+        _ found: [MeetingSemanticSearch.Related], moments: [AmbientTimelineMoment], calendar: Calendar
+    ) -> [DayGroup] {
+        let ids = Set(found.map(\.record.id))
+        let grouped = Dictionary(grouping: moments.filter { ids.contains($0.id) && !$0.record.isEncrypted }) {
+            calendar.startOfDay(for: $0.start)
+        }
+        return grouped.keys.sorted(by: >).map { day in
+            (day, grouped[day]!.sorted { $0.start > $1.start }.map { .moment($0) })
         }
     }
 
@@ -812,7 +828,8 @@ struct AmbientTimelineView: View {
         var summaries: [String]
         if isSearching {
             let found = searchGroups.reduce(0) { $0 + $1.items.count }
-            summaries = [found == 1 ? "1 result" : "\(found) results"]
+            let related = page.related.reduce(0) { $0 + $1.items.count }
+            summaries = [(found == 1 ? "1 result" : "\(found) results") + (related == 0 ? "" : ", \(related) related")]
         } else if saved {
             summaries = [savedStatsLine]
         } else {
@@ -940,6 +957,10 @@ struct AmbientTimelineView: View {
         searchGroups.map { group in
             AmbientLedgerSection(
                 id: "day-\(Int(group.day.timeIntervalSince1970))", label: dayHeadingText(group.day),
+                cards: AmbientLedgerSections.cards(items: group.items, kind: .all) { visuals(in: $0) }.reversed())
+        } + page.related.map { group in
+            AmbientLedgerSection(
+                id: "related-\(Int(group.day.timeIntervalSince1970))", label: "Related · \(dayHeadingText(group.day))",
                 cards: AmbientLedgerSections.cards(items: group.items, kind: .all) { visuals(in: $0) }.reversed())
         }
     }
@@ -2201,8 +2222,8 @@ struct AmbientTimelineView: View {
         if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if isSearching {
-            let groups = searchGroups
-            if groups.isEmpty {
+            let groups = searchGroups, related = page.related
+            if groups.isEmpty && related.isEmpty {
                 emptyNote("No moments match “\(trimmedQuery)”.")
             } else {
                 ScrollView {
@@ -2210,6 +2231,21 @@ struct AmbientTimelineView: View {
                         ForEach(groups, id: \.day) { group in
                             dayHeading(group.day)
                             ForEach(group.items) { row($0, foldedCues: [], proxy: proxy) }
+                        }
+                        ForEach(related, id: \.day) { group in
+                            dayHeading(group.day, prefix: "Related · ")
+                                .help("About the same thing, in other words")
+                            ForEach(group.items) { item in
+                                if case .moment(let m) = item, let line = page.relatedLines[m.id] {
+                                    Text("“\(line)”")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .padding(.leading, Self.railX + 18)
+                                        .padding(.top, 6)
+                                }
+                                row(item, foldedCues: [], proxy: proxy)
+                            }
                         }
                     }
                     .padding(.vertical, 8)
@@ -2237,8 +2273,8 @@ struct AmbientTimelineView: View {
         }
     }
 
-    private func dayHeading(_ day: Date) -> some View {
-        Text(dayHeadingText(day))
+    private func dayHeading(_ day: Date, prefix: String = "") -> some View {
+        Text(prefix + dayHeadingText(day))
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(.secondary)
             .padding(.leading, Self.railX + 18)
@@ -3180,6 +3216,9 @@ struct AmbientTimelineView: View {
         let saved = filter == .saved
         let revision = "\(store.timelineRevision)|\(store.meetingsRevision)"
         let previous = page.revision == revision ? page : nil
+        // Taken with the sessions: one that is sealed or forgotten after this is not found.
+        let semantics = MeetingSearchIndex.shared.semantics
+        let ticket = query.isEmpty ? nil : semantics?.ticket()
         let next = await PageLoading.run {
             let moments = previous?.moments ?? AmbientTimelineStore.moments(from: sessions, loops: loops)
             // A sealed moment that is not unlocked shows none of its photos, attachments, or cues.
@@ -3223,11 +3262,32 @@ struct AmbientTimelineView: View {
         }
         guard !Task.isCancelled else { return }
         page = next
+        if let previous, previous.query == query {
+            page.related = previous.related
+            page.relatedLines = previous.relatedLines
+        }
+        if let semantics, let ticket {
+            // The moments with the words are on screen. These wait for the typing to stop.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let found = await PageLoading.run {
+                let exact = next.search.flatMap(\.items).compactMap { item -> String? in
+                    if case .moment(let m) = item { return m.id }
+                    return nil
+                }
+                return MeetingSemanticSearch.related(
+                    to: query, in: next.moments.map(\.record), besides: Set(exact), index: semantics, ticket: ticket)
+            }
+            guard !Task.isCancelled else { return }
+            page.related = Self.relatedGroups(found, moments: next.moments, calendar: calendar)
+            page.relatedLines = Dictionary(found.map { ($0.record.id, $0.line) }, uniquingKeysWith: { first, _ in first })
+        }
+        let related = page.related.flatMap(\.items)
         let selectedID = focus?.sessionId ?? expandedId
         let previewDocs = store.ambientPreview?.docs
         let previewSaved = store.ambientPreview?.savedItems ?? (loadedRevision == revision ? savedItems : nil)
         let loaded = await PageLoading.run {
-            let items = query.isEmpty ? next.items : next.search.flatMap(\.items)
+            let items = query.isEmpty ? next.items : next.search.flatMap(\.items) + related
             var wanted = items.compactMap { item -> AmbientTimelineMoment? in
                 if case .moment(let m) = item { return m }
                 return nil

@@ -24,6 +24,12 @@ let package = Package(
         .library(
             name: "YapTelemetry",
             targets: ["YapTelemetry"]
+        ),
+        // Search by meaning, with the vectors that come with iOS. Linked by the Yap app only: it
+        // imports NaturalLanguage for them, which the extensions must not get from here.
+        .library(
+            name: "YapSemantics",
+            targets: ["YapSemantics"]
         )
     ],
     targets: [
@@ -41,9 +47,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapSemantics",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

@@ -660,6 +660,10 @@ struct HomeNotetakerView: View {
             return
         }
         let savedSessions = store.homeLibrary.sessions
+        // Taken with the sessions, before any wait: one that is sealed or deleted after this is
+        // neither found by what it means nor taken into that index again.
+        let semantics = MeetingSearchIndex.shared.semantics
+        let ticket = semantics?.ticket()
         try? await Task.sleep(nanoseconds: 120_000_000)
         guard !Task.isCancelled else { return }
         let computed: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = await Task.detached(
@@ -684,6 +688,15 @@ struct HomeNotetakerView: View {
         guard !Task.isCancelled else { return }
         librarySearchResults = computed
         librarySearchCompletedQuery = libQuery
+
+        // The ones with the words are on screen. The ones about the same thing go under them.
+        guard let semantics, let ticket else { return }
+        let exact = Set(computed.map(\.session.id))
+        let related = await PageLoading.run {
+            MeetingSemanticSearch.related(to: libQuery, in: savedSessions, besides: exact, index: semantics, ticket: ticket)
+        }
+        guard !Task.isCancelled, !related.isEmpty else { return }
+        librarySearchResults = computed + related.map { ($0.record, $0.match) }
     }
 
     private var canvasWithCoverLifecycle: some View {
@@ -1616,7 +1629,9 @@ struct HomeNotetakerView: View {
                         selectedCombineIds.insert(session.id)
                     }
                 } else {
-                    openMeeting(session.id, initialSearchQuery: match?.snippet != nil ? query : "")
+                    // The words are not in a related one: searching it for them would find nothing.
+                    openMeeting(
+                        session.id, initialSearchQuery: match?.snippet != nil && match?.isRelated != true ? query : "")
                 }
             } label: {
                 HStack(spacing: 13) {
@@ -1657,7 +1672,8 @@ struct HomeNotetakerView: View {
                             } else if session.status == .interrupted {
                                 statusPill("Recover", color: .orange)
                             } else if let badge = match?.badge {
-                                statusPill(badge, color: Palette.accent)
+                                statusPill(badge, color: match?.isRelated == true ? .secondary : Palette.accent)
+                                    .help(match?.isRelated == true ? "About the same thing, in other words" : badge)
                             }
                         }
                         let speakerMeta = !session.speakerNames.isEmpty

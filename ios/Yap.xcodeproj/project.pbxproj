@@ -149,6 +149,10 @@
 		11B0A2000000000000000010 /* ARKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000010 /* ARKit.framework */; };
 		DB10A4000000000000000001 /* YapTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = DB10A3000000000000000001 /* YapTelemetry */; };
 		DB10A4000000000000000002 /* YapTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = DB10A3000000000000000002 /* YapTelemetry */; };
+		5E3AA4000000000000000001 /* YapSemantics in Frameworks */ = {isa = PBXBuildFile; productRef = 5E3AA3000000000000000001 /* YapSemantics */; };
+		5E3AA4000000000000000002 /* YapSemantics in Frameworks */ = {isa = PBXBuildFile; productRef = 5E3AA3000000000000000002 /* YapSemantics */; };
+		5E3AA2000000000000000001 /* YapRelatedResults.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E3AA1000000000000000001 /* YapRelatedResults.swift */; };
+		5E3AA2000000000000000002 /* YapSemanticSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */; };
 		C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */; };
 		C7A0A4000000000000000002 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000002 /* YapVision */; };
 		705A3996EB2EF3FFF7CDA3A7 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = ADD796D0F0394A7862ADC3EF /* YapCore */; };
@@ -321,6 +325,8 @@
 		DB10A1000000000000000001 /* YapResourceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapResourceMonitor.swift"; path = "Yap/Services/YapResourceMonitor.swift"; sourceTree = "<group>"; };
 		DB10A1000000000000000002 /* ResourceUsageSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ResourceUsageSection.swift"; path = "Yap/Views/ResourceUsageSection.swift"; sourceTree = "<group>"; };
 		DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapResourceTelemetryTests.swift"; path = "YapCore/Tests/YapCoreTests/YapResourceTelemetryTests.swift"; sourceTree = "<group>"; };
+		5E3AA1000000000000000001 /* YapRelatedResults.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapRelatedResults.swift"; path = "Yap/Views/YapRelatedResults.swift"; sourceTree = "<group>"; };
+		5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSemanticSearchTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSemanticSearchTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000002 /* YapMeetingArtworkGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingArtworkGenerator.swift"; path = "Yap/Services/YapMeetingArtworkGenerator.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingCoverRenderer.swift"; path = "Yap/Services/YapMeetingCoverRenderer.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9MeetingsAmbientTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9MeetingsAmbientTests.swift"; sourceTree = "<group>"; };
@@ -525,6 +531,7 @@
 				236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */,
 				C7A0A4000000000000000001 /* YapVision in Frameworks */,
 				DB10A4000000000000000001 /* YapTelemetry in Frameworks */,
+				5E3AA4000000000000000001 /* YapSemantics in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -543,6 +550,7 @@
 				B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */,
 				C7A0A4000000000000000002 /* YapVision in Frameworks */,
 				DB10A4000000000000000002 /* YapTelemetry in Frameworks */,
+				5E3AA4000000000000000002 /* YapSemantics in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -593,6 +601,7 @@
 				D9B1A1000000000000000003 /* MeetingDetailView.swift */,
 				D9B1A1000000000000000004 /* LiveMeetingView.swift */,
 				D9B1A1000000000000000005 /* AmbientTimelineRows.swift */,
+				5E3AA1000000000000000001 /* YapRelatedResults.swift */,
 				C5A7E1000000000000000001 /* YapTimelineGapHairlineView.swift */,
 				D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */,
 				D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */,
@@ -808,6 +817,7 @@
 				DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */,
 				C6A0A1000000000000000002 /* YapCraftC6Tests.swift */,
 				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
+				5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */,
 				DC12A100000000000000000B /* YapHardwareDeckTests.swift */,
 				DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */,
 				546EB2783F3CB250D4FACCEE /* YapBuild8SettingsTests.swift */,
@@ -880,6 +890,7 @@
 				8F23D00137E3F364E4BEBC4C /* FluidAudio */,
 				C7A0A3000000000000000001 /* YapVision */,
 				DB10A3000000000000000001 /* YapTelemetry */,
+				5E3AA3000000000000000001 /* YapSemantics */,
 			);
 			productName = Yap;
 			productReference = 9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */;
@@ -963,6 +974,7 @@
 				68C0586865BCE7590A071224 /* YapCore */,
 				C7A0A3000000000000000002 /* YapVision */,
 				DB10A3000000000000000002 /* YapTelemetry */,
+				5E3AA3000000000000000002 /* YapSemantics */,
 			);
 			productName = YapCoreTests;
 			productReference = 52809249494931068925CA93 /* YapCoreTests.xctest */;
@@ -1098,6 +1110,7 @@
 				D9B1A2000000000000000003 /* MeetingDetailView.swift in Sources */,
 				D9B1A2000000000000000004 /* LiveMeetingView.swift in Sources */,
 				D9B1A2000000000000000005 /* AmbientTimelineRows.swift in Sources */,
+				5E3AA2000000000000000001 /* YapRelatedResults.swift in Sources */,
 				C5A7E2000000000000000001 /* YapTimelineGapHairlineView.swift in Sources */,
 				D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */,
 				D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */,
@@ -1286,6 +1299,7 @@
 				DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */,
 				C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */,
 				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,
+				5E3AA2000000000000000002 /* YapSemanticSearchTests.swift in Sources */,
 				DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */,
 				DC12B2000000000000000001 /* YapAmbientDeckDeviceTests.swift in Sources */,
 				D6123EB8DFF9DC6041A7FC31 /* YapRemoteMacAndChangelogTests.swift in Sources */,
@@ -1769,6 +1783,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapTelemetry;
+		};
+		5E3AA3000000000000000001 /* YapSemantics */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapSemantics;
+		};
+		5E3AA3000000000000000002 /* YapSemantics */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapSemantics;
 		};
 		ADD796D0F0394A7862ADC3EF /* YapCore */ = {
 			isa = XCSwiftPackageProductDependency;

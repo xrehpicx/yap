@@ -591,6 +591,8 @@ final class AppStore: ObservableObject {
         didSet {
             timelineRevision &+= 1
             refreshAttachmentPrivacy()
+            // Sealed, forgotten or deleted, here or by the recorder.
+            MeetingSearchIndex.shared.semantics?.retain(only: MeetingSemanticSearch.readableIDs(meetingSessions))
         }
     }
 
