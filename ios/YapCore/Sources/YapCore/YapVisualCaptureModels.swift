@@ -924,6 +924,9 @@ public extension YapSharedStore {
         } catch {
             return false
         }
+        // Records that cannot be made out are written over here. Their photos are lost and were
+        // not deleted: the Mac's copies are the only ones left.
+        if storedVisualMomentIDs() == nil { try? leaveMediaUploadsOnMac(nil) }
         var moments = loadVisualMomentRecords().filter { $0.id != moment.id }
         moments.append(moment)
         saveVisualMomentRecords(Self.keepingOneCoverADay(moments, preferring: moment))
@@ -1085,7 +1088,8 @@ public extension YapSharedStore {
         })
     }
 
-    /// Removes the record and deletes its photo.
+    /// Removes the record and deletes its photo, here and nowhere else. A photo the user deletes
+    /// goes through `deleteVisualMoment(_:takingBackFrom:)`.
     func deleteVisualMoment(id: UUID) {
         var moments = loadVisualMomentRecords()
         let removed = moments.filter { $0.id == id }
@@ -1097,12 +1101,17 @@ public extension YapSharedStore {
         removed.forEach(removeVisualMomentImage)
     }
 
+    /// Everything goes from this iPhone, and what the Mac was sent stays there. Not a version from
+    /// before a lock or blocks: that is taken back first, as it was to be.
     func clearVisualMoments() {
+        finishProtectingVisualMoments()
+        try? leaveMediaUploadsOnMac(nil)
         let removed = loadVisualMomentRecords()
         rememberPrivateCovers(of: removed)
         rememberPhotoCoverVersions(of: removed)
         saveVisualMomentRecords([])
         removeSubfolder(Self.visualMomentsDirectoryName)
+        takeBackPhotosThatAreGone()
     }
 
     // MARK: Covers the Mac Made From Private Photos
@@ -1207,6 +1216,9 @@ public extension YapSharedStore {
     /// first; a photo that is a day's cover outlasts the ones that are not, and `kept` always
     /// stays. Files in the directory that no record names are removed too. Returns the ids
     /// of the moments that were removed.
+    ///
+    /// They go from this iPhone only: the Mac keeps the copies it was sent. One of which a version
+    /// is still to be taken back stays until that has been written down.
     @discardableResult
     func pruneVisualMoments(
         keeping kept: UUID? = nil,
@@ -1241,7 +1253,7 @@ public extension YapSharedStore {
             if moment.isVideo {
                 fits = fits && clips < max(0, maxVideoCount) && clipBytes + clipSize <= max(0, maxVideoBytes)
             }
-            if moment.id == kept || fits {
+            if moment.id == kept || fits || moment.protection?.unfinished != nil {
                 survivors.insert(moment.id)
                 bytes += size
                 if moment.isVideo {
@@ -1253,6 +1265,8 @@ public extension YapSharedStore {
             }
         }
         if !removed.isEmpty {
+            // Not without that being on disk. They go the next time then.
+            guard (try? leaveMediaUploadsOnMac(Set(removed.map(\.id)))) != nil else { return [] }
             rememberPrivateCovers(of: removed)
             rememberPhotoCoverVersions(of: removed)
             saveVisualMomentRecords(moments.filter { survivors.contains($0.id) })

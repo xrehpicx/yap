@@ -195,6 +195,10 @@ public struct YapVisualMediaRemovalQueue: Equatable, Sendable {
 /// is among those to be taken back (`YapVisualMediaRemovalQueue`), whatever the Mac answered, also
 /// when another one has become the primary since. Too many is a request a Mac answers with `404`.
 ///
+/// A photo on it that is no longer here was deleted, and its copies are taken back
+/// (`takeBackPhotosThatAreGone`). Unless it says that they stay: a photo that went to make room,
+/// or with Clear Timeline, goes from this iPhone only.
+///
 /// Ids only, like the queue.
 public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
     public struct Entry: Codable, Equatable, Sendable {
@@ -202,6 +206,10 @@ public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
         public var macID: UUID
         /// The ids of the versions that set out (`YapVisualMediaRemoval.ids`).
         public var ids: [UUID]
+        /// For the diagnostic log.
+        public var kind: YapVisualMomentKind?
+        /// The photo is going from here and the Mac keeps its copy.
+        public var staysOnMac: Bool?
     }
 
     public private(set) var entries: [Entry] = []
@@ -221,9 +229,10 @@ public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
     public mutating func begin(_ moment: YapVisualMoment, macID: UUID) {
         let ids = YapVisualMediaRemoval.ids(for: moment)
         guard let index = entries.firstIndex(where: { $0.momentID == moment.id && $0.macID == macID }) else {
-            entries.append(Entry(momentID: moment.id, macID: macID, ids: ids))
+            entries.append(Entry(momentID: moment.id, macID: macID, ids: ids, kind: moment.kind))
             return
         }
+        entries[index].staysOnMac = nil
         entries[index].ids += ids.filter { !entries[index].ids.contains($0) }
     }
 
@@ -232,9 +241,16 @@ public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
         entries.removeAll { $0.momentID == momentID && macs.contains($0.macID) }
     }
 
-    /// Photos that are here no longer, and were not taken back from the Mac.
-    public mutating func keepOnly(_ momentIDs: Set<UUID>) {
-        entries.removeAll { !momentIDs.contains($0.momentID) }
+    /// These photos are about to go from here, and not from the Mac. `nil` is every one.
+    public mutating func leaveOnMac(_ momentIDs: Set<UUID>?) {
+        for index in entries.indices where momentIDs?.contains(entries[index].momentID) ?? true {
+            entries[index].staysOnMac = true
+        }
+    }
+
+    /// Those of them that are here no longer have nothing left to remember.
+    public mutating func forgetLeftOnMac(except here: Set<UUID>) {
+        entries.removeAll { $0.staysOnMac == true && !here.contains($0.momentID) }
     }
 }
 
@@ -284,11 +300,74 @@ public extension YapSharedStore {
         changeMediaUploads { $0.forget(id, macs: macs) }
     }
 
-    internal func forgetMediaUploadsOfPhotosThatAreGone() {
-        let here = Set(loadVisualMomentRecords().map(\.id))
-        // None at all is also what photos that cannot be read look like.
-        guard !here.isEmpty else { return }
-        changeMediaUploads { $0.keepOnly(here) }
+    /// Writes down that the copies of `momentID` on `macs` are to be taken back. Returns the Macs
+    /// of which that is on disk, read back from there.
+    internal func queueMediaRemovals(
+        of ids: [UUID], momentID: UUID, from macs: Set<UUID>, kind: YapVisualMomentKind
+    ) -> Set<UUID> {
+        guard !macs.isEmpty else { return [] }
+        updatePendingMediaRemovals { queue in
+            for mac in macs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                queue.record(ids: ids, momentID: momentID, macID: mac, kind: kind)
+            }
+        }
+        return Set(loadPendingMediaRemovals().entries.filter {
+            $0.momentID == momentID && macs.contains($0.macID) && Set(ids).isSubset(of: $0.ids)
+        }.map(\.macID))
+    }
+
+    /// Deletes `moment` here, and from every Mac that may have it: `macs`, and every one an upload
+    /// of it was begun to.
+    ///
+    /// That the Macs are to be asked is on disk before anything goes here. Yap ended at any point
+    /// leaves the photo, or the note that it is to be taken back, and never neither. Returns whether
+    /// it is gone. When the note cannot be written it is not: it stays as it was, to be deleted
+    /// again.
+    func deleteVisualMoment(_ moment: YapVisualMoment, takingBackFrom macs: Set<UUID>) -> Bool {
+        let current = loadVisualMomentRecords().first { $0.id == moment.id } ?? moment
+        let begun = mediaUploads(of: moment.id)
+        // What a lock or blocks were still to be followed by.
+        let unfinished = current.protection?.unfinished
+        let all = macs.union(begun.macs).union(unfinished?.macs ?? [])
+        let ids = (YapVisualMediaRemoval.ids(for: current) + begun.ids + (unfinished?.ids ?? []))
+            .reduce(into: [UUID]()) { if !$0.contains($1) { $0.append($1) } }
+        guard queueMediaRemovals(of: ids, momentID: moment.id, from: all, kind: current.kind) == all else { return false }
+        deleteVisualMoment(id: moment.id)
+        guard !loadVisualMomentRecords().contains(where: { $0.id == moment.id }) else { return false }
+        forgetMediaUploads(of: moment.id, to: all)
+        return true
+    }
+
+    /// The photos on the list that are here no longer: nobody took them back from the Mac, as when
+    /// Yap was ended in the middle of a deletion. Their copies are put among those to be taken back,
+    /// and only then do they leave the list. Returns whether there were any.
+    ///
+    /// Nothing is concluded from records that cannot be read: every photo would seem to be gone.
+    @discardableResult
+    internal func takeBackPhotosThatAreGone() -> Bool {
+        guard let here = storedVisualMomentIDs(), let data = try? readFile(named: Self.mediaUploadsFilename),
+              let ledger = try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data) else { return false }
+        changeMediaUploads { $0.forgetLeftOnMac(except: here) }
+        let gone = ledger.entries.filter { !here.contains($0.momentID) && $0.staysOnMac != true }
+        for entry in gone {
+            let queued = queueMediaRemovals(
+                of: entry.ids, momentID: entry.momentID, from: [entry.macID], kind: entry.kind ?? .ambientPhoto
+            )
+            forgetMediaUploads(of: entry.momentID, to: queued)
+        }
+        return !gone.isEmpty
+    }
+
+    /// These photos are about to go from this iPhone only. `nil` is every one. Throws when that
+    /// could not be written down: with the photos gone, their copies would be taken back.
+    internal func leaveMediaUploadsOnMac(_ momentIDs: Set<UUID>?) throws {
+        try updateFile(named: Self.mediaUploadsFilename) { data in
+            // One that cannot be made out names no photo, and takes none back.
+            guard let data, let stored = try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data) else { return nil }
+            var ledger = stored
+            ledger.leaveOnMac(momentIDs)
+            return ledger == stored ? nil : try JSONEncoder().encode(ledger)
+        }
     }
 
     /// What cannot be read or written stays as it is, which is more than there need be.

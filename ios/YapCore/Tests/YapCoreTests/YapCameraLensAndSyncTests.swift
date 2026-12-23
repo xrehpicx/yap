@@ -683,17 +683,20 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         let label = block(in: service, from: "func captureDestinationLabel(for kind: YapVisualMomentKind) -> String? {")
         XCTAssertTrue(label.contains("captureDestination.label(for: kind)"))
 
-        let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) {")
-        XCTAssertTrue(undo.contains("delete(moment)"))
+        let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) -> Bool {")
+        XCTAssertTrue(undo.contains("guard delete(moment) else { return false }"))
         let calledOff = block(in: service, from: "private func cancelPhotoSave(of id: UUID) {")
         XCTAssertTrue(calledOff.contains("momentPhotoSaves.callOff(id)"))
         XCTAssertTrue(calledOff.contains("photoSaveTasks.removeValue(forKey: ticket)?.cancel()"))
         // Deleting is what takes it back from the Mac, so Delete anywhere does too. A
         // caption being dictated for the photo is dropped first.
-        let delete = block(in: service, from: "func delete(_ moment: YapVisualMoment) {")
+        let delete = block(in: service, from: "func delete(_ moment: YapVisualMoment) -> Bool {")
         XCTAssertTrue(delete.contains("cancelVoiceCaption()"))
         XCTAssertTrue(delete.contains("cancelPhotoSave(of: moment.id)"))
-        let removed = try XCTUnwrap(delete.range(of: "store.deleteVisualMoment(id: moment.id)"))
+        // Which writes down that the Mac is to be asked before the photo goes.
+        let removed = try XCTUnwrap(delete.range(
+            of: "guard store.deleteVisualMoment(current, takingBackFrom: mediaSync.macs(thatMayHave: current)) else {"
+        ))
         let takenBack = try XCTUnwrap(delete.range(of: "mediaSync.deleteRemote(moment: current)"))
         XCTAssertLessThan(removed.lowerBound, takenBack.lowerBound)
 
@@ -707,17 +710,20 @@ final class YapCameraLensAndSyncTests: XCTestCase {
 
         let sync = code(try source("Yap/Services/YapVisualMediaSync.swift"))
         let remote = block(in: sync, from: "func deleteRemote(moment: YapVisualMoment) {")
-        XCTAssertTrue(remote.contains("YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty)"))
+        let mayHave = block(in: sync, from: "func macs(thatMayHave moment: YapVisualMoment) -> Set<UUID> {")
+        XCTAssertTrue(mayHave.contains("YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty)"))
         // Written down whatever the lock and the switch say, and on its way or not:
         // neither is asked before the deletion is on disk, and nothing returns early on
         // them.
-        XCTAssertFalse(remote.contains("isAllowed"))
-        let written = try XCTUnwrap(remote.range(of: "store.updatePendingMediaRemovals"))
-        XCTAssertTrue(remote.contains("queue.record(moment, macID: mac)"))
-        for policy in ["isPrivacyLockEnabled()", "isMediaSyncEnabled()"] {
-            let asked = try XCTUnwrap(remote.range(of: policy))
-            XCTAssertLessThan(written.lowerBound, asked.lowerBound)
+        for text in [remote, mayHave] {
+            XCTAssertFalse(text.contains("isAllowed"))
         }
+        for policy in ["isPrivacyLockEnabled()", "isMediaSyncEnabled()"] {
+            XCTAssertFalse(mayHave.contains(policy))
+            XCTAssertFalse(delete.contains(policy))
+        }
+        XCTAssertEqual(remote.components(separatedBy: "return").count - 1, 1, "only when nothing waits")
+        XCTAssertTrue(remote.contains("guard !queue.ids(forMoment: moment.id).isEmpty else { return }"))
         XCTAssertTrue(remote.contains("takeBackPending()"))
 
         // The upload of a photo deleted on its way: the version that went joins what

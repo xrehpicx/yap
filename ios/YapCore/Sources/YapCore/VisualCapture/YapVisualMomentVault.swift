@@ -527,13 +527,15 @@ public extension YapSharedStore {
     /// comes back: one that Yap was ended in the middle of leaves the photo from before lying
     /// there, and a copy on the Mac, that nothing else would ever come back for.
     ///
+    /// The same for a deletion (`takeBackPhotosThatAreGone`).
+    ///
     /// Returns whether there was anything.
     @discardableResult
     func finishProtectingVisualMoments() -> Bool {
-        forgetMediaUploadsOfPhotosThatAreGone()
+        let wereGone = takeBackPhotosThatAreGone()
         let waiting = loadVisualMomentRecords().filter { $0.protection?.unfinished != nil }
         waiting.forEach { finishProtecting($0) }
-        return !waiting.isEmpty
+        return wereGone || !waiting.isEmpty
     }
 
     /// Deletes what the record names of before, puts the Macs' copies among what is to be taken
@@ -549,18 +551,13 @@ public extension YapSharedStore {
                 || YapVisualProtection.isValidFilename($0))
         }
         removeVisualMomentFiles(files)
-        updatePendingMediaRemovals { queue in
-            for mac in unfinished.macs {
-                queue.record(ids: unfinished.ids, momentID: moment.id, macID: mac, kind: moment.kind)
-            }
-        }
-        let queued = loadPendingMediaRemovals().entries.filter { $0.momentID == moment.id }
+        let queued = queueMediaRemovals(
+            of: unfinished.ids, momentID: moment.id, from: Set(unfinished.macs), kind: moment.kind
+        )
         let left = YapVisualUnfinished(
             files: files.filter(hasVisualMomentFile),
             ids: unfinished.ids,
-            macs: unfinished.macs.filter { mac in
-                !Set(unfinished.ids).isSubset(of: queued.first { $0.macID == mac }?.ids ?? [])
-            }
+            macs: unfinished.macs.filter { !queued.contains($0) }
         )
         // They are on the other list now.
         forgetMediaUploads(of: moment.id, to: Set(unfinished.macs).subtracting(left.macs))

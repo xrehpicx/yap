@@ -87,7 +87,7 @@ final class YapVisualCaptureService: ObservableObject {
     init(store: YapSharedStore = .shared) {
         self.store = store
         self.mediaSync = YapVisualMediaSync(store: store)
-        let gate = YapPhotoSaveGate(settings: { store.loadSettings() })
+        let gate = YapPhotoSaveGate(settings: { store.loadSettings() }, isHoldSaved: false)
         self.photoSaves = gate
         self.momentPhotoSaves = YapMomentPhotoSaves(gate: gate)
         self.moments = Array(store.loadVisualMoments().reversed())
@@ -242,8 +242,8 @@ final class YapVisualCaptureService: ObservableObject {
             .store(in: &subscriptions)
     }
 
-    /// A lock or blocks that Yap was ended in the middle of: the photo from before is deleted,
-    /// and the Mac is asked to drop its copy.
+    /// A lock, blocks or a deletion that Yap was ended in the middle of: the photo from before is
+    /// deleted, and the Mac is asked to drop its copy.
     private func finishProtecting() {
         guard store.finishProtectingVisualMoments() else { return }
         yapLog(.app, "camera.protecting_finished", [:])
@@ -514,14 +514,22 @@ final class YapVisualCaptureService: ObservableObject {
         keepHold()
     }
 
-    /// Reads and writes the hold (`YapSharedStore.keepCaptureHold`).
+    /// Reads and writes the hold (`YapMomentPhotoSaves.keep`). When it cannot be written, whatever
+    /// is on its way to Photos or to the Mac is called off here and now, and the gate lets nothing
+    /// more through until it has been.
     private func keepHold() {
         let before = hold.record
+        var next = hold
+        let calledOff = momentPhotoSaves.keep(&next, in: store, isUnlocked: UIApplication.shared.isProtectedDataAvailable)
         isKeepingHold = true
-        store.keepCaptureHold(&hold, isUnlocked: UIApplication.shared.isProtectedDataAvailable)
+        hold = next
         isKeepingHold = false
         guard hold.record != before else { return }
-        if hold.record == .unsaved { yapLog(.app, "camera.hold_not_saved", ["held": hold.ids.count]) }
+        if hold.record == .unsaved {
+            calledOff.forEach { stopPhotoSave($0) }
+            mediaSync.callBackAll()
+            yapLog(.app, "camera.hold_not_saved", ["held": hold.ids.count, "copies": calledOff.count])
+        }
         guard !hold.isBlocked else { return }
         let lost = hold.ids.filter { hold.reason($0) == .recordLost }.count
         if lost > 0 { yapLog(.app, "camera.hold_record_lost", ["held": lost]) }
@@ -744,10 +752,13 @@ final class YapVisualCaptureService: ObservableObject {
     /// has not been made yet. The photo is deleted here like any other, which takes it
     /// back from the Mac too when it has gone there or is on its way (`delete`). While the
     /// pill is up nothing was sent, and nothing is asked of the Mac.
-    func undoCapture(_ moment: YapVisualMoment) {
+    ///
+    /// Returns whether it is gone.
+    func undoCapture(_ moment: YapVisualMoment) -> Bool {
         // Calls the copy to Photos off, and drops the hold.
-        delete(moment)
+        guard delete(moment) else { return false }
         yapLog(.app, "camera.undone", ["kind": moment.kind.rawValue])
+        return true
     }
 
     // MARK: - Save Snaps to Photos
@@ -913,7 +924,11 @@ final class YapVisualCaptureService: ObservableObject {
     }
 
     /// Deletes a photo from this iPhone, and from the Mac when the Mac may have it.
-    func delete(_ moment: YapVisualMoment) {
+    ///
+    /// That the Mac is to be asked is on disk before the photo goes. Returns whether it is gone:
+    /// when that, or the deletion, could not be written it stays, still held if it was.
+    @discardableResult
+    func delete(_ moment: YapVisualMoment) -> Bool {
         if captioningID == moment.id {
             cancelVoiceCaption()
         }
@@ -922,7 +937,13 @@ final class YapVisualCaptureService: ObservableObject {
         // The record as it is now, not as the caller last saw it: whether the Mac saved
         // it, and under which id, may have changed since.
         let current = store.loadVisualMoments().first { $0.id == moment.id } ?? moment
-        store.deleteVisualMoment(id: moment.id)
+        guard store.deleteVisualMoment(current, takingBackFrom: mediaSync.macs(thatMayHave: current)) else {
+            yapLog(.app, "camera.delete_failed", ["kind": moment.kind.rawValue])
+            // A row that was swiped away comes back, with nothing in it changed.
+            objectWillChange.send()
+            reload()
+            return false
+        }
         mediaSync.deleteRemote(moment: current)
         dropHold(moment.id)
         images.forget(filename: moment.imageFilename)
@@ -930,6 +951,7 @@ final class YapVisualCaptureService: ObservableObject {
         reload()
         app?.refreshCatchUp()
         yapLog(.app, "camera.deleted", ["kind": moment.kind.rawValue])
+        return true
     }
 
     // MARK: - Locking a Moment

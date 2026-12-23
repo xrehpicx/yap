@@ -1174,6 +1174,16 @@ public final class YapSharedStore: @unchecked Sendable {
         return moments
     }
 
+    /// The photos whose records are in the file, and `nil` when it is not there or cannot be made
+    /// out, which `loadVisualMomentRecords` tells no different from there being none.
+    func storedVisualMomentIDs() -> Set<UUID>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? readFile(named: fileURL(for: .visualMoments).lastPathComponent),
+              let moments = try? decoder.decode([YapVisualMoment].self, from: data) else { return nil }
+        return Set(moments.map(\.id))
+    }
+
     func saveVisualMomentRecords(_ moments: [YapVisualMoment]) {
         save(moments, for: .visualMoments, mirrorToDefaults: false)
         lock.lock()

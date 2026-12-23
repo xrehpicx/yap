@@ -196,6 +196,16 @@ final class YapVisualMediaSync {
         running?.cancel()
     }
 
+    /// What is held could not be written down, and nothing may go: not what is on its way, whichever
+    /// photo that is, and not what was about to. It goes once the hold is on disk, when it is asked
+    /// for again (`YapVisualCaptureService.keepHold`).
+    func callBackAll() {
+        scheduled?.cancel()
+        scheduled = nil
+        running?.cancel()
+        uploadAgainWhenDone = false
+    }
+
     /// What may go now. Not a photo whose pill is still up, and not one of which an earlier
     /// version is still to be taken back: the Mac drops every version of it together.
     private func sendable() -> [YapVisualMoment] {
@@ -209,41 +219,22 @@ final class YapVisualMediaSync {
     /// `moment` was undone or deleted on this iPhone: the Mac's copy goes too, when it may
     /// have one.
     ///
-    /// That it is to be taken back is written down here and now, on disk, whatever Privacy
-    /// Lock and "Sync Visual Captures to Paired Mac" say and whether or not the photo is
-    /// still on its way. Whether the Mac may be asked is decided when it is asked
-    /// (`takeBackPending`), so a lock or a switch that changes in between loses nothing.
-    /// Never for a photo that was not sent: Undo within the wait before an upload costs
-    /// no request.
+    /// That it is to be taken back is on disk already, from before the photo went
+    /// (`YapSharedStore.deleteVisualMoment(_:takingBackFrom:)`), whatever Privacy Lock and
+    /// "Sync Visual Captures to Paired Mac" say and whether or not the photo is still on its
+    /// way. Whether the Mac may be asked is decided when it is asked (`takeBackPending`), so
+    /// a lock or a switch that changes in between loses nothing. Never for a photo that was
+    /// not sent: Undo within the wait before an upload costs no request.
     func deleteRemote(moment: YapVisualMoment) {
-        let isInFlight = inFlightUploadMomentID == moment.id
-        // The record is gone, so no upload of it starts after this one.
-        var macs = macsSent(moment.id)
-        guard isInFlight || YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty) else {
-            return
-        }
-        if moment.isSyncedToMac || moment.macReceipt != nil,
-           let primary = store.loadSyncState().primaryMac?.id {
-            // What a photo's record says of the Mac is said of the Primary Sync Mac.
-            macs.insert(primary)
-        }
-        guard !macs.isEmpty else { return }
-        let waiting = store.updatePendingMediaRemovals { queue -> Int in
-            for mac in macs.sorted(by: { $0.uuidString < $1.uuidString }) {
-                queue.record(moment, macID: mac)
-            }
-            return queue.entries.count
-        }
-        // They are on the other list now, once that is on disk.
-        let queued = store.loadPendingMediaRemovals().entries.filter { $0.momentID == moment.id }.map(\.macID)
-        store.forgetMediaUploads(of: moment.id, to: macs.intersection(queued))
+        let queue = store.loadPendingMediaRemovals()
+        guard !queue.ids(forMoment: moment.id).isEmpty else { return }
         // The kind and why it waits, when it does. Never a caption, text or file name.
         yapLog(.sync, "media.delete_queued", [
             "kind": moment.kind.rawValue,
-            "in_flight": isInFlight,
+            "in_flight": inFlightUploadMomentID == moment.id,
             "locked": isPrivacyLockEnabled(),
             "sync_on": isMediaSyncEnabled(),
-            "waiting": waiting
+            "waiting": queue.entries.count
         ])
         takeBackPending()
     }

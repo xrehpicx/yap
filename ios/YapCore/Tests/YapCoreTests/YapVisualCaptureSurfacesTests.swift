@@ -499,6 +499,80 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         XCTAssertNil(hold.beginEditing(UUID(), callingOff: &saves))
     }
 
+    private func photosGate(isHoldSaved: Bool) -> YapPhotoSaveGate {
+        var settings = YapSettings()
+        settings.saveSnapsToPhotos = true
+        settings.privacyLockEnabled = false
+        return YapPhotoSaveGate(settings: { [settings] in settings }, isHoldSaved: isHoldSaved)
+    }
+
+    func testAHoldThatCannotBeWrittenDownCallsOffEveryCopyToPhotosUntilItIs() throws {
+        let gate = photosGate(isHoldSaved: false)
+        var saves = YapMomentPhotoSaves(gate: gate)
+        var hold = YapCaptureHold.unread
+        let first = UUID(), second = UUID(), made = UUID()
+        let tickets = try [first, second, made].map { id in
+            let ticket = try XCTUnwrap(gate.begin(), "a photo taken now is copied later")
+            saves.take(ticket, for: id)
+            return ticket
+        }
+        var written: [String] = []
+        // Not before what was held has been read.
+        XCTAssertEqual(gate.performIfAuthorized(tickets[0]) { written.append("unread") }, .holdNotSaved)
+        XCTAssertEqual(saves.keep(&hold, in: store), [])
+        XCTAssertEqual(hold.record, .saved)
+        for ticket in tickets { XCTAssertNil(gate.refusal(for: ticket), "on its way") }
+        XCTAssertNil(gate.performIfAuthorized(tickets[2]) { written.append("made") })
+
+        // Another photo is to be held, and that cannot be written.
+        try fillTheDisk(true)
+        defer { try? fillTheDisk(false) }
+        hold.keep(UUID(), because: .lockFailed)
+        XCTAssertEqual(Set(saves.keep(&hold, in: store)), Set(tickets), "whichever photo each is of")
+        XCTAssertEqual(hold.record, .unsaved)
+        for ticket in tickets { XCTAssertEqual(gate.performIfAuthorized(ticket) { written.append("old") }, .cancelled) }
+        // Nor does a new ticket get through, one from the shutter included.
+        let next = try [first, second].map { try XCTUnwrap(saves.ticket(for: $0)) }
+        let shutter = try XCTUnwrap(gate.begin())
+        for ticket in next + [shutter] {
+            XCTAssertEqual(gate.refusal(for: ticket), .holdNotSaved)
+            XCTAssertEqual(gate.performIfAuthorized(ticket) { written.append("new") }, .holdNotSaved)
+        }
+        XCTAssertNil(saves.ticket(for: made), "it is in Photos already")
+        // Tried again in vain, and covered meanwhile: it keeps a ticket for when there is room.
+        XCTAssertEqual(saves.keep(&hold, in: store), [])
+        XCTAssertEqual(saves.supersede(second), next[1])
+        let covered = try XCTUnwrap(saves.ticket(for: second))
+        XCTAssertEqual(gate.performIfAuthorized(covered) { written.append("covered") }, .holdNotSaved)
+        XCTAssertEqual(written, ["made"])
+
+        // Written down: what was due goes, and what was called off stays called off.
+        try fillTheDisk(false)
+        XCTAssertEqual(saves.keep(&hold, in: store), [])
+        XCTAssertEqual(hold.record, .saved)
+        for ticket in tickets + [next[1]] { XCTAssertEqual(gate.performIfAuthorized(ticket) { written.append("old") }, .cancelled) }
+        for ticket in [next[0], covered, shutter] { XCTAssertNil(gate.performIfAuthorized(ticket) { written.append("due") }) }
+        XCTAssertEqual(written, ["made", "due", "due", "due"])
+    }
+
+    /// The library runs its change just as the hold is being written: it waits for what comes of it.
+    func testNoCopyToPhotosIsMadeWhileTheHoldIsBeingWritten() throws {
+        let gate = photosGate(isHoldSaved: true)
+        let ticket = try XCTUnwrap(gate.begin())
+        let asked = expectation(description: "asked"), seen = Seen()
+        let isSaved = gate.settleHold {
+            Thread.detachNewThread {
+                if gate.performIfAuthorized(ticket, { seen.add([]) }) == .holdNotSaved { asked.fulfill() }
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+            XCTAssertEqual(seen.all.count, 0)
+            return false
+        }
+        XCTAssertFalse(isSaved)
+        wait(for: [asked], timeout: 5)
+        XCTAssertEqual(seen.all.count, 0)
+    }
+
     func testACopyToPhotosIsGoodForOneVersionOfThePhoto() throws {
         var settings = YapSettings()
         settings.saveSnapsToPhotos = true
@@ -1096,11 +1170,177 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         XCTAssertEqual(store.mediaUploads(of: other.id).macs, Set(macs))
         XCTAssertNotNil(store.lockVisualMoment(id: other.id, keys: keys))
         XCTAssertEqual(Set(store.loadPendingMediaRemovals().entries.map(\.macID)), Set(macs))
-        // A photo that is gone, and was not taken back, is forgotten with the next launch.
+        // One that is gone, and was not taken back, is with the next launch.
         store.deleteVisualMoment(id: photo.id)
-        XCTAssertEqual(store.mediaUploads(of: photo.id).macs, Set(macs), "whoever deletes it asks for them after")
-        store.finishProtectingVisualMoments()
+        XCTAssertEqual(store.mediaUploads(of: photo.id).macs, Set(macs))
+        XCTAssertTrue(store.finishProtectingVisualMoments())
         XCTAssertEqual(store.mediaUploads(of: photo.id).macs, [])
+        XCTAssertEqual(Set(store.loadPendingMediaRemovals().entries.filter { $0.momentID == photo.id }.map(\.macID)), Set(macs))
+    }
+
+    /// As `YapVisualCaptureService.keepHold` does it: the pass is cancelled as the hold turns out
+    /// not to be on disk.
+    func testAnUploadOnItsWayIsCalledOffAsTheHoldCannotBeWrittenDown() async throws {
+        struct SlowMac: YapSyncTransport {
+            let arrived: @Sendable () -> Void
+            func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+                arrived()
+                try await Task.sleep(for: .seconds(60))
+                return YapHTTPResponse(status: 200, body: Data())
+            }
+        }
+        let photo = moment(), mac = UUID()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        var saves = YapMomentPhotoSaves(gate: photosGate(isHoldSaved: false)), hold = YapCaptureHold.unread
+        XCTAssertEqual(saves.keep(&hold, in: store), [])
+        XCTAssertEqual(sent(hold, store), [photo.id])
+        let onItsWay = expectation(description: "on its way")
+        let store = try XCTUnwrap(self.store), endpoint = endpoint
+        let pass = Task {
+            await YapVisualMediaClient(transport: SlowMac { onItsWay.fulfill() })
+                .upload(photo, jpegData: Data("photo".utf8), from: store, to: mac, candidates: [endpoint, endpoint], token: "tok")
+        }
+        await fulfillment(of: [onItsWay], timeout: 5)
+
+        try fillTheDisk(true)
+        defer { try? fillTheDisk(false) }
+        hold.keep(photo.id, because: .lockFailed)
+        _ = saves.keep(&hold, in: store)
+        XCTAssertEqual(hold.record, .unsaved)
+        pass.cancel()
+        let result = await pass.value
+        XCTAssertFalse(result.outcome.didSave)
+        XCTAssertEqual(sent(hold, store), [], "and no pass finds anything to send")
+        XCTAssertEqual(store.mediaUploads(of: photo.id).macs, [mac], "what the Mac got of it can still be taken back")
+
+        try fillTheDisk(false)
+        _ = saves.keep(&hold, in: store)
+        XCTAssertTrue(hold.letGo(photo.id))
+        XCTAssertEqual(sent(hold, store), [photo.id])
+    }
+
+    // MARK: - Deletions
+
+    private func removals(_ store: YapSharedStore) -> [UUID: Set<UUID>] {
+        store.loadPendingMediaRemovals().entries.reduce(into: [:]) { $0[$1.momentID, default: []].insert($1.macID) }
+    }
+
+    func testADeletionIsWrittenDownForTheMacBeforeThePhotoGoes() async throws {
+        let mac = UUID(), primary = UUID()
+        var photo = moment()
+        photo.uploadId = UUID()
+        let unsent = moment()
+        for photo in [photo, unsent] { store.addVisualMoment(photo, jpegData: Data("photo".utf8)) }
+        try await sendAndEndYap(photo, to: mac)
+
+        // Ended between the two: the note is there, and so is the photo, to be deleted again.
+        let ids = YapVisualMediaRemoval.ids(for: photo)
+        XCTAssertEqual(store.queueMediaRemovals(of: ids, momentID: photo.id, from: [mac], kind: photo.kind), [mac])
+        let next = try relaunched()
+        next.finishProtectingVisualMoments()
+        XCTAssertEqual(removals(next), [photo.id: [mac]])
+        XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [mac])
+
+        // One whoever deletes it names, and one that only the list knows.
+        XCTAssertTrue(next.deleteVisualMoment(photo, takingBackFrom: [primary]))
+        XCTAssertEqual(next.loadVisualMoments().map(\.id), [unsent.id])
+        XCTAssertEqual(removals(try relaunched()), [photo.id: [mac, primary]])
+        XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [])
+        for entry in next.loadPendingMediaRemovals().entries { XCTAssertEqual(entry.ids, ids) }
+        // One no Mac has costs no request.
+        XCTAssertTrue(next.deleteVisualMoment(unsent, takingBackFrom: []))
+        XCTAssertNil(removals(next)[unsent.id])
+        XCTAssertEqual(files, [])
+    }
+
+    func testAPhotoStaysWhenItCannotBeWrittenDownThatTheMacIsToDropIt() async throws {
+        let mac = UUID(), photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        try await sendAndEndYap(photo, to: mac)
+        try fillTheDisk(true)
+        defer { try? fillTheDisk(false) }
+        XCTAssertFalse(store.deleteVisualMoment(photo, takingBackFrom: []))
+        XCTAssertEqual(store.loadVisualMoments().map(\.id), [photo.id])
+        XCTAssertEqual(files, [photo.imageFilename])
+        XCTAssertEqual(store.mediaUploads(of: photo.id).macs, [mac])
+        try fillTheDisk(false)
+        XCTAssertTrue(store.deleteVisualMoment(photo, takingBackFrom: []))
+        XCTAssertEqual(removals(store), [photo.id: [mac]])
+    }
+
+    func testAPhotoThatIsGoneWithItsMacStillOnTheListIsTakenBackAtTheNextLaunch() async throws {
+        let mac = UUID(), photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        try await sendAndEndYap(photo, to: mac)
+        // Gone, and Yap ended before anything else. It was the only one.
+        store.deleteVisualMoment(id: photo.id)
+        XCTAssertEqual(removals(store), [:])
+
+        // As long as that cannot be written down, the list keeps it.
+        let full = try relaunched()
+        try fillTheDisk(true)
+        defer { try? fillTheDisk(false) }
+        full.finishProtectingVisualMoments()
+        XCTAssertEqual(full.mediaUploads(of: photo.id).macs, [mac])
+        try fillTheDisk(false)
+
+        let next = try relaunched()
+        XCTAssertTrue(next.finishProtectingVisualMoments())
+        XCTAssertEqual(removals(next), [photo.id: [mac]])
+        XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [])
+        // And at the launch after, until the Mac has answered.
+        let last = try relaunched()
+        XCTAssertFalse(last.finishProtectingVisualMoments())
+        XCTAssertEqual(last.loadPendingMediaRemovals().entries.map(\.ids), [[photo.id]])
+    }
+
+    func testPhotosWhoseRecordsAreLostAreNotTakenBackFromTheMac() async throws {
+        let mac = UUID(), photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        try await sendAndEndYap(photo, to: mac)
+        try Data("[{".utf8).write(to: store.containerURL.appendingPathComponent("yap.shared.visualMoments.v1.json"))
+        let next = try relaunched()
+        XCTAssertFalse(next.finishProtectingVisualMoments())
+        XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [mac])
+        // The next photo is written over them, and the Mac has the only copy of the last.
+        next.addVisualMoment(moment(), jpegData: Data("new".utf8))
+        XCTAssertFalse(next.finishProtectingVisualMoments())
+        XCTAssertEqual(removals(next), [:])
+    }
+
+    func testPhotosThatMakeRoomOrAreClearedStayOnTheMac() async throws {
+        let mac = UUID()
+        let ways: [(String, (YapSharedStore) -> Void)] = [
+            ("pruned", { $0.pruneVisualMoments(maxCount: 0) }), ("cleared", { $0.clearVisualMoments() }),
+        ]
+        for (name, remove) in ways {
+            let photo = moment()
+            store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+            try await sendAndEndYap(photo, to: mac)
+            remove(store)
+            XCTAssertEqual(store.loadVisualMoments(), [], name)
+            let next = try relaunched()
+            next.finishProtectingVisualMoments()
+            XCTAssertEqual(removals(next), [:], name)
+            XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [], name)
+        }
+        // Said to stay, and still here as Yap was ended: deleting it takes it back all the same.
+        let photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        try await sendAndEndYap(photo, to: mac)
+        try store.leaveMediaUploadsOnMac([photo.id])
+        XCTAssertTrue(store.deleteVisualMoment(photo, takingBackFrom: []))
+        XCTAssertEqual(removals(store), [photo.id: [mac]])
+    }
+
+    func testClearingStillTakesBackWhatALockWasToTakeBack() throws {
+        let mac = UUID(), photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        XCTAssertNotNil(store.commitLock(of: photo.id, keys: keys, macs: [mac]))
+        XCTAssertEqual(store.pruneVisualMoments(maxCount: 0), [], "not before that is written down")
+        store.clearVisualMoments()
+        XCTAssertEqual(removals(store), [photo.id: [mac]])
+        XCTAssertEqual(store.loadVisualMoments(), [])
     }
 
     func testAnUploadThatIsCalledBackIsNotTriedAtTheNextAddress() async throws {
@@ -1447,7 +1687,16 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         assertInOrder(["readHold()", "mediaSync.captureHold = {", "finishProtecting()", "mediaSync.takeBackPending()"], in: attach)
         // Unread, unreadable or not written down, everything is held.
         XCTAssertTrue(try block(service, "@Published private(set) var hold = YapCaptureHold.unread {").contains("keepHold()"))
-        XCTAssertTrue(try block(service, "private func keepHold() {").contains("store.keepCaptureHold(&hold, isUnlocked:"))
+        let keeps = try block(service, "private func keepHold() {")
+        // Not written down: what is on its way is called off, all of it, and before anything else.
+        assertInOrder(["momentPhotoSaves.keep(&next, in: store, isUnlocked:", "hold = next", "guard hold.record != before"], in: keeps)
+        let unsaved = try block(keeps, "if hold.record == .unsaved {")
+        assertInOrder(["calledOff.forEach { stopPhotoSave($0) }", "mediaSync.callBackAll()"], in: unsaved)
+        assertInOrder(["if hold.record == .unsaved {", "guard !hold.isBlocked else { return }", "copyToPhotos(id)", "uploadPendingSoon("], in: keeps)
+        XCTAssertFalse(service.contains("store.keepCaptureHold("), "the gate hears of it every time")
+        XCTAssertTrue(service.contains("YapPhotoSaveGate(settings: { store.loadSettings() }, isHoldSaved: false)"))
+        let all = try block(try code("Yap/Services/YapVisualMediaSync.swift"), "func callBackAll() {")
+        for stops in ["scheduled?.cancel()", "running?.cancel()", "uploadAgainWhenDone = false"] { XCTAssertTrue(all.contains(stops), stops) }
         assertInOrder(["guard !hold.isHeld(id) else { return }", "copyToPhotos(id)"], in: try block(service, "private func sendOff(_ id: UUID) {"))
         XCTAssertFalse(try code("Yap/Services/YapVisualMediaSync.swift").contains("YapCaptureHold()"))
 
@@ -1475,7 +1724,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
             ["supersedePhotoSave(of: moment.id)", "mediaSync.callBack(moment.id)", "store.lockVisualMoment(", "cancelPhotoSave(of: moment.id)"],
             in: try block(service, "func lock(_ moment: YapVisualMoment) -> Bool {")
         )
-        assertInOrder(["cancelPhotoSave(of: moment.id)", "store.deleteVisualMoment("], in: try block(service, "func delete(_ moment: YapVisualMoment) {"))
+        assertInOrder(["cancelPhotoSave(of: moment.id)", "guard store.deleteVisualMoment(", "return false", "dropHold(moment.id)"], in: try block(service, "func delete(_ moment: YapVisualMoment) -> Bool {"))
         assertInOrder(["cancelPhotoSave(of: moment.id)", "store.clearVisualMoments()"], in: try block(service, "func clearTimelinePhotos() {"))
         // The gate is what makes the request, and it is asked with the ticket.
         XCTAssertTrue(service.contains("gate.performIfAuthorized(ticket)"))

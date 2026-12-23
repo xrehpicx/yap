@@ -230,6 +230,8 @@ public enum YapPhotosSavePolicy {
         case privacyLock = "privacy_lock"
         /// The save was under way when Privacy Lock came on.
         case cancelled
+        /// Which photos are held is not read, or not written down (`YapCaptureHold.isBlocked`).
+        case holdNotSaved = "hold_not_saved"
     }
 
     /// The lock is named first: it is the reason that matters when both hold.
@@ -258,7 +260,8 @@ public enum YapPhotosSavePolicy {
 ///     off stays called off; or
 ///   - Privacy Lock is on, as this gate was last told or as the settings say, read afresh;
 ///     or
-///   - "Save Snaps to Photos" is off in those settings.
+///   - "Save Snaps to Photos" is off in those settings; or
+///   - which photos are held is not on disk (`settleHold`).
 ///
 /// One lock is held across all of it. Asking whether a save may go on and making its
 /// request are a single step, and so are writing the setting that turns Privacy Lock on
@@ -266,7 +269,7 @@ public enum YapPhotosSavePolicy {
 /// made either wholly before the lock came on, or not at all.
 ///
 /// Asked from any thread: the Photos library runs its change block on a queue of its own.
-/// What is passed to `performIfAuthorized` and to `setPrivacyLock` runs with that lock
+/// What is passed to `performIfAuthorized`, `setPrivacyLock` and `settleHold` runs with that lock
 /// held and must not call back into the gate.
 public final class YapPhotoSaveGate: @unchecked Sendable {
     /// One save that is under way.
@@ -279,12 +282,17 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
     /// Privacy Lock is on, as far as this gate has been told. Kept beside the settings on
     /// disk, which another process, or a write that was already on its way, can change.
     private var isLockedOut: Bool
+    /// Which photos are held is on disk. Until it is, any of them may be one that is.
+    private var isHoldSaved: Bool
     private let settings: () -> YapSettings
 
     /// - Parameter settings: the settings as they are saved right now, not a copy taken
     ///   when the photo was: `YapSharedStore.loadSettings`.
-    public init(settings: @escaping () -> YapSettings) {
+    /// - Parameter isHoldSaved: `false` where photos can be held: no request is made then
+    ///   before `settleHold` has said that what is held is known.
+    public init(settings: @escaping () -> YapSettings, isHoldSaved: Bool = true) {
         self.settings = settings
+        self.isHoldSaved = isHoldSaved
         self.isLockedOut = settings().privacyLockEnabled
     }
 
@@ -319,7 +327,13 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard pending.contains(ticket.id) else { return .cancelled }
-        return standingRefusal()
+        return standingRefusal() ?? holdRefusal()
+    }
+
+    /// Asked of a save that is under way, and not as one begins: a photo taken meanwhile gets its
+    /// ticket, and is copied once what is held is written down. Called with the lock held.
+    private func holdRefusal() -> YapPhotosSavePolicy.Refusal? {
+        isHoldSaved ? nil : .holdNotSaved
     }
 
     /// The save's last step. Runs `request`, which makes the request to the Photos
@@ -338,10 +352,23 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard pending.contains(ticket.id) else { return .cancelled }
-        if let refusal = standingRefusal() { return refusal }
+        if let refusal = standingRefusal() ?? holdRefusal() { return refusal }
         pending.remove(ticket.id)
         try request()
         return nil
+    }
+
+    /// What is held has changed. `write` writes it down and returns whether that is on disk
+    /// now; until it has been, no request is made to the Photos library for any photo.
+    ///
+    /// One step under the gate's lock, like `setPrivacyLock`: a request is made before the
+    /// hold changed, or after it is known to be saved, and never while it is being written.
+    @discardableResult
+    public func settleHold(_ write: () -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        isHoldSaved = write()
+        return isHoldSaved
     }
 
     /// The save is over, saved or not.

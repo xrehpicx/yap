@@ -622,7 +622,10 @@ struct YapVisualMomentDetailView: View {
         .confirmationDialog(moment.isVideo ? "Delete Clip?" : "Delete Photo?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button(moment.isVideo ? "Delete Clip" : "Delete Photo", role: .destructive) {
                 player?.pause()
-                visual.delete(moment)
+                guard visual.delete(moment) else {
+                    say("Couldn't delete. Try again.")
+                    return
+                }
                 dismiss()
             }
         } message: {

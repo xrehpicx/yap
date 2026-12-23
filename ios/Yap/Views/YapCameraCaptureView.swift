@@ -2111,7 +2111,12 @@ struct YapCameraCaptureView: View {
     /// this iPhone: it was held for as long as the pill was up.
     private func undo(_ moment: YapVisualMoment) {
         noticeDismissal?.cancel()
-        visual.undoCapture(moment)
+        guard visual.undoCapture(moment) else {
+            // It is still there, and so is the pill, without a time to it: Undo again.
+            YapHaptics.warning()
+            AccessibilityNotification.Announcement("Couldn't undo. Try again.").post()
+            return
+        }
         YapHaptics.medium()
         show(.undone, for: YapCaptureUndo.undoneDuration)
         AccessibilityNotification.Announcement(moment.isVideo ? "Clip undone" : "Photo undone").post()
