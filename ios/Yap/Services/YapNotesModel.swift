@@ -88,6 +88,7 @@ final class YapNotesModel: ObservableObject {
         guard locked != isPrivacyLocked else { return }
         isPrivacyLocked = locked
         guard locked else {
+            writer.unseal()
             if isWanted { open() }
             return
         }
@@ -100,7 +101,7 @@ final class YapNotesModel: ObservableObject {
         page.dictation = nil
         page.message = nil
         publish()
-        writer.saveNow(changes)
+        writer.seal(changes)
         showUnsaved()
     }
 
@@ -123,14 +124,17 @@ final class YapNotesModel: ObservableObject {
     }
 
     /// Writes down what was said for a note from Yap Keyboard. It may be any note, or a new one,
-    /// and nobody need have looked at the notes. Returns `false` when it is not in the file yet.
-    func add(_ text: String, to id: UUID) -> Bool {
-        if desk.isSealed { open() } else { refresh() }
-        guard desk.add(text, to: id) else { return false }
-        if page.editing?.id == id { page.editing = desk.editing(id) }
-        publish()
+    /// and nobody need have looked at the notes. Returns what kept it out of the file, or `nil`.
+    ///
+    /// It goes into the file first, where Privacy Lock is asked, and only from there onto the
+    /// desk: what a desk holds is saved even as the lock seals it, and this must not be.
+    func add(_ text: String, to id: UUID) -> YapNotesStoreError? {
+        guard !isPrivacyLocked else { return .privacyLocked }
         flush()
-        return !unsaved.contains(id)
+        let error = writer.add(text, to: id)
+        if error == nil { refresh() }
+        showUnsaved()
+        return error
     }
 
     // MARK: - The Page

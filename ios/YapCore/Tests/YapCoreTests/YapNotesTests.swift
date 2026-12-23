@@ -1070,10 +1070,11 @@ final class YapNotesTests: XCTestCase {
 
         // What was typed in the moment before the lock is handed over, to be saved first.
         let unsaved = desk.seal()
-        guard case .put(let saved)? = unsaved.first else { return XCTFail("nothing was handed over") }
+        guard case .put(let saved, let base)? = unsaved.first else { return XCTFail("nothing was handed over") }
         XCTAssertEqual(unsaved.count, 1)
         XCTAssertEqual(saved.id, salary.id)
         XCTAssertEqual(saved.text, "My Salary numbers\n")
+        XCTAssertEqual(base, salary)
 
         XCTAssertTrue(desk.isSealed)
         XCTAssertEqual(desk.notes, [])
@@ -1121,7 +1122,7 @@ final class YapNotesTests: XCTestCase {
         _ = desk.editing(plan.id)
         let token = try XCTUnwrap(desk.edit(plan.id) { $0.beginDictation() })
         XCTAssertEqual(desk.edit(plan.id) { $0.hear("secret", token: token) }, true)
-        guard case .put(let saved)? = desk.seal().first else { return XCTFail() }
+        guard case .put(let saved, _)? = desk.seal().first else { return XCTFail() }
         XCTAssertNil(desk.edit(plan.id) { $0.hear("secret words", token: token) })
         desk.unseal([saved])
         _ = desk.editing(plan.id)
@@ -1173,7 +1174,7 @@ final class YapNotesTests: XCTestCase {
         _ = desk.editing(one.id)
         desk.pin(one.id)
         XCTAssertEqual(desk.notes.map(\.title), ["two", "one"])
-        XCTAssertEqual(desk.takeChanges(), desk.find(one.id).map { [.put($0)] })
+        XCTAssertEqual(desk.takeChanges(), desk.find(one.id).map { [.put($0, base: one)] })
         // From one of the fixed papers back to the theme's.
         XCTAssertEqual(self.desk([note("x", paper: 9)]).0.clean.paper, 2)
         XCTAssertEqual(self.desk().0.clean.paper, 0)
@@ -1188,14 +1189,14 @@ final class YapNotesTests: XCTestCase {
         XCTAssertEqual(removed.title, "one!", "with the last of what was written on it")
         XCTAssertEqual(desk.notes, [two])
         XCTAssertFalse(desk.pages.contains(one.id))
-        XCTAssertEqual(desk.takeChanges(), [.remove(one.id)])
+        XCTAssertEqual(desk.takeChanges(), [.remove(one.id, base: one)])
         XCTAssertNil(desk.remove(one.id))
         XCTAssertNil(desk.editing(one.id))
 
         desk.putBack(removed)
         XCTAssertEqual(desk.find(one.id), removed)
         XCTAssertEqual(desk.pages, [desk.clean.id, one.id, two.id])
-        XCTAssertEqual(desk.takeChanges(), [.put(removed)])
+        XCTAssertEqual(desk.takeChanges(), [.put(removed, base: one)])
     }
 
     func testAnEmptiedNoteGoesWhenItIsPutAway() {
@@ -1207,7 +1208,7 @@ final class YapNotesTests: XCTestCase {
         XCTAssertNotNil(desk.find(one.id), "not while it is being written")
         desk.putAway(one.id)
         XCTAssertEqual(desk.notes, [])
-        XCTAssertEqual(desk.takeChanges(), [.remove(one.id)])
+        XCTAssertEqual(desk.takeChanges(), [.remove(one.id, base: one)])
     }
 
     // MARK: - The File
@@ -1271,10 +1272,11 @@ final class YapNotesTests: XCTestCase {
         try store.save([.put(one)])
         lock.isOn = true
         XCTAssertThrowsError(try store.load()) { XCTAssertEqual($0 as? YapNotesStoreError, .privacyLocked) }
-        // What was typed just before the lock came on still gets there.
         var typed = one
         typed.text = "Salary numbers, more\n"
-        try store.save([.put(typed)])
+        XCTAssertThrowsError(try store.save([.put(typed)])) { XCTAssertEqual($0 as? YapNotesStoreError, .privacyLocked) }
+        // What was typed just before the lock came on still gets there.
+        try store.save([.put(typed)], isFromBeforeLock: true)
         lock.isOn = false
         XCTAssertEqual(try store.load(), [typed])
     }
@@ -1362,7 +1364,7 @@ final class YapNotesTests: XCTestCase {
         desk.unseal(try writer.load())
         desk.putBack(huge)
         desk.putBack(small)
-        XCTAssertEqual(writer.saveNow(desk.seal()), .storage(.oversized))
+        XCTAssertEqual(writer.seal(desk.seal()), .storage(.oversized))
         lock.isOn = true
         XCTAssertThrowsError(try writer.load()) { XCTAssertEqual($0 as? YapNotesStoreError, .privacyLocked) }
 
@@ -1472,7 +1474,7 @@ final class YapNotesTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".swift") }.sorted()
         XCTAssertEqual(files, [
-            "YapNote.swift", "YapNoteCard.swift", "YapNoteEditing.swift", "YapNotePaper.swift", "YapNoteText.swift",
+            "YapNote.swift", "YapNoteCard.swift", "YapNoteEditing.swift", "YapNoteMerge.swift", "YapNotePaper.swift", "YapNoteText.swift",
             "YapNotesDesk.swift", "YapNotesStore.swift",
         ])
         for file in files {

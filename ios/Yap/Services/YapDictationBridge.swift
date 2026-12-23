@@ -1752,13 +1752,14 @@ final class YapAppModel: ObservableObject {
             if isWaiting { publishSession(status: .idle, requestId: requestId) }
             return
         }
-        let isSaved = notes.add(text, to: id)
-        yapLog(.app, "keyboard.note", ["request": requestId, "saved": isSaved])
+        let error = notes.add(text, to: id)
+        yapLog(.app, "keyboard.note", ["request": requestId, "saved": error == nil])
         guard isWaiting else { return }
-        if isSaved {
-            publishSession(status: .completed, requestId: requestId)
-        } else {
-            publishSession(status: .error, requestId: requestId, error: "Couldn’t save the note")
+        switch error {
+        case nil: publishSession(status: .completed, requestId: requestId)
+        // It came on just now, and what was said is gone.
+        case .privacyLocked?: publishSession(status: .idle, requestId: requestId)
+        case .storage?: publishSession(status: .error, requestId: requestId, error: "Couldn’t save the note")
         }
         extendVoiceBridge()
     }

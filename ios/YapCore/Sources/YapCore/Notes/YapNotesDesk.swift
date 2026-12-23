@@ -1,14 +1,18 @@
 import Foundation
 
 /// What happened to one note, to be written down.
+///
+/// `base` is the note it happened to, as it was last read from the file or handed over to be
+/// written there. The keyboard may have written in the file since, and by this it is known what
+/// (`YapNotesStore.save`). Without one, the note in the file is replaced.
 public enum YapNoteChange: Equatable, Sendable {
-    case put(YapNote)
-    case remove(UUID)
+    case put(YapNote, base: YapNote? = nil)
+    case remove(UUID, base: YapNote? = nil)
 
     public var id: UUID {
         switch self {
-        case .put(let note): return note.id
-        case .remove(let id): return id
+        case .put(let note, _): return note.id
+        case .remove(let id, _): return id
         }
     }
 }
@@ -31,6 +35,8 @@ public struct YapNotesDesk: Sendable {
     private var open: [UUID: YapNoteEditing] = [:]
     /// What is not written down yet: the last thing that happened to each note.
     private var changes: [UUID: YapNoteChange] = [:]
+    /// The notes as they were last read, or handed over to be written: what the next change is to.
+    private var written: [UUID: YapNote] = [:]
     private let clock: @Sendable () -> Int64
 
     /// A desk with nothing on it, sealed until the notes are read.
@@ -57,6 +63,7 @@ public struct YapNotesDesk: Sendable {
         notes = []
         pages = []
         open = [:]
+        written = [:]
         clean = YapNote()
         return unsaved
     }
@@ -66,6 +73,7 @@ public struct YapNotesDesk: Sendable {
         guard isSealed else { return }
         isSealed = false
         notes = stored.sorted(by: Self.inOrder)
+        written = Dictionary(notes.map { ($0.id, $0) }) { first, _ in first }
         lay()
     }
 
@@ -81,29 +89,14 @@ public struct YapNotesDesk: Sendable {
         let mine = notes.filter { changes[$0.id] != nil || (open[$0.id] != nil && !there.contains($0.id)) }
         let kept = Set(mine.map(\.id)).union(changes.keys)
         notes = (stored.filter { !kept.contains($0.id) } + mine).sorted(by: Self.inOrder)
+        written = written.filter { kept.contains($0.key) }
+        for note in notes where !kept.contains(note.id) { written[note.id] = note }
         var changed: Set<UUID> = []
         for note in notes where !kept.contains(note.id) && open[note.id]?.adopt(note) == true { changed.insert(note.id) }
         let all = Set(notes.map(\.id)), laid = Set(pages)
         pages.removeAll { $0 != clean.id && !all.contains($0) && open[$0] == nil }
         pages.insert(contentsOf: notes.map(\.id).filter { !laid.contains($0) }, at: min(1, pages.count))
         return changed
-    }
-
-    /// Writes `text` at the end of a note, open or not: see `YapNote.adding`. One that is not
-    /// there is started. Returns `false`, with nothing written, while sealed.
-    @discardableResult
-    public mutating func add(_ text: String, to id: UUID) -> Bool {
-        guard !isSealed else { return false }
-        if open[id] != nil {
-            guard open[id]!.append(text) else { return false }
-            keep(id)
-            return true
-        }
-        let note = find(id) ?? YapNote(id: id, paper: nextPaper, createdAtMillis: clock())
-        guard let longer = note.adding(text, now: clock()) else { return false }
-        put(longer)
-        if !pages.contains(id) { pages.insert(id, at: min(1, pages.count)) }
-        return true
     }
 
     // MARK: - Writing
@@ -186,7 +179,8 @@ public struct YapNotesDesk: Sendable {
     }
 
     public mutating func putBack(_ note: YapNote) {
-        guard !isSealed else { return }
+        // It can be back already, with a line the keyboard wrote before it was gone from the file.
+        guard !isSealed, find(note.id) == nil else { return }
         put(note)
         if !pages.contains(note.id) { pages.insert(note.id, at: min(1, pages.count)) }
     }
@@ -206,14 +200,14 @@ public struct YapNotesDesk: Sendable {
         notes.removeAll { $0.id == note.id }
         let place = notes.firstIndex { Self.inOrder(note, $0) } ?? notes.count
         notes.insert(note, at: place)
-        changes[note.id] = .put(note)
+        changes[note.id] = .put(note, base: written[note.id])
     }
 
     @discardableResult
     private mutating func take(_ id: UUID) -> YapNote? {
         guard let note = find(id) else { return nil }
         notes.removeAll { $0.id == id }
-        changes[id] = .remove(id)
+        changes[id] = .remove(id, base: written[id])
         return note
     }
 
@@ -225,6 +219,7 @@ public struct YapNotesDesk: Sendable {
     public mutating func takeChanges() -> [YapNoteChange] {
         guard !isSealed else { return [] }
         defer { changes = [:] }
+        for case .put(let note, _) in changes.values { written[note.id] = note }
         return Array(changes.values)
     }
 }

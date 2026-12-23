@@ -455,7 +455,8 @@ public struct YapNoteEditing: Sendable {
         return kind == .todo
     }
 
-    private mutating func apply(_ edits: [YapNoteEdit]) {
+    /// Edits of the note's own, one after another.
+    mutating func apply(_ edits: [YapNoteEdit]) {
         var next = marks
         for edit in edits { next = make(edit, next) }
         marks = settle(next)
