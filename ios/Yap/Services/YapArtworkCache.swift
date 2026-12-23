@@ -12,7 +12,14 @@ import YapCore
 /// it when space is short and it is never part of a backup; Yap itself keeps it under
 /// `maxImages` covers and `maxBytes`, removing the ones looked at longest ago.
 ///
-/// The widget extension cannot read this app's Caches. Every cover saved or read here is
+/// A cover that the Mac's newest Vibes no longer name is removed (`purge(keeping:)`), and so
+/// is one the Mac answers it does not have (`YapArtworkResponse.gone`): it was deleted there,
+/// or what it was painted from has been locked. A Mac that is out of reach removes nothing.
+///
+/// Views draw thumbnails (`thumbnail`), decoded at the size they are drawn at.
+///
+/// The widget extension cannot read this app's Caches. The covers Today's Vibe draws, the
+/// persona's and the newest days' and never a meeting's or a moment's, are
 /// also kept as a small JPEG in `widget-artwork/` in the shared container (`YapWidgetArtwork`:
 /// 360 pixels, 16 covers, 2 MB), which is what Today's Vibe draws. A cover read from
 /// memory has its copy seen to like one read from the file, and made from the decoded
@@ -23,10 +30,16 @@ actor YapArtworkCache {
     static let shared = YapArtworkCache()
 
     static let directoryName = "vibes-artwork"
-    static let maxImages = 80
-    static let maxBytes = 40 * 1024 * 1024
+    /// The Vibes name 91 covers at most: 30 days, 30 meetings, 30 moments and the persona.
+    static let maxImages = 96
+    static let maxBytes = 48 * 1024 * 1024
     /// No cover is decoded larger than this on its longest side. The Mac sends 1024 at most.
     static let maxPixels = 1024
+    /// The sizes covers are decoded at: a row of 56 points, a card of up to 158, and a whole
+    /// cover, at three pixels a point.
+    static let thumbnailSizes = [168, 474, maxPixels]
+    /// What the decoded covers may take together, whole ones and smaller ones.
+    static let maxMemoryBytes = 32 * 1024 * 1024
     /// Posted when a copy for the widgets was written or removed, on whatever thread that
     /// happened. `YapWidgetReloader` reloads Today's Vibe for it.
     static let widgetArtworkDidChange = Notification.Name("com.yap-dictate.ios.widgetArtworkDidChange")
@@ -49,6 +62,8 @@ actor YapArtworkCache {
         case notModified = "not_modified"
         /// `200 OK`, saved.
         case downloaded
+        /// `404` or `410`: the Mac has no such cover any more, and now neither has this iPhone.
+        case gone
         /// The Mac could not be reached or sent something that is not an image.
         case failed
     }
@@ -61,32 +76,77 @@ actor YapArtworkCache {
     private var inFlight: [String: Task<(UIImage?, Outcome), Never>] = [:]
     /// Goes up when the cache is emptied, so a download that was under way is not kept.
     private var generation = 0
+    /// Covers that were purged while a request for them was under way: what comes back is
+    /// not kept.
+    private var unwanted = Set<String>()
+    /// The covers Today's Vibe draws, as the last saved Vibes name them. Read once, and
+    /// again after a purge.
+    private var widgetIDs: Set<String>?
 
     /// Decoded covers. `NSCache` is safe to use from any thread, which is what lets a view
     /// read one without waiting for the actor.
+    ///
+    /// Whole covers and thumbnails are kept apart: a few covers of four megabytes each would
+    /// otherwise push out every row of a list.
     private final class Memory: @unchecked Sendable {
-        private let cache: NSCache<NSString, UIImage> = {
+        private static let wholeBytes = 12 * 1024 * 1024
+
+        private let whole = Memory.cache(bytes: wholeBytes)
+        private let small = Memory.cache(bytes: YapArtworkCache.maxMemoryBytes - wholeBytes)
+        /// Which covers were ever put in here: `NSCache` does not say what it holds.
+        private let lock = NSLock()
+        private var known = Set<String>()
+
+        private static func cache(bytes: Int) -> NSCache<NSString, UIImage> {
             let cache = NSCache<NSString, UIImage>()
-            cache.countLimit = 48
-            cache.totalCostLimit = 64 * 1024 * 1024
+            cache.totalCostLimit = bytes
             return cache
-        }()
+        }
+
+        private static func cost(_ image: UIImage) -> Int {
+            let pixels = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)
+            return max(1, pixels * 4)
+        }
+
+        private static func key(_ id: String, _ size: Int) -> NSString {
+            "\(id)@\(size)" as NSString
+        }
 
         func image(_ id: String) -> UIImage? {
-            cache.object(forKey: id as NSString)
+            whole.object(forKey: id as NSString)
         }
 
         func set(_ image: UIImage, id: String) {
-            let pixels = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)
-            cache.setObject(image, forKey: id as NSString, cost: max(1, pixels * 4))
+            _ = lock.withLock { known.insert(id) }
+            whole.setObject(image, forKey: id as NSString, cost: Self.cost(image))
         }
 
+        func thumbnail(_ id: String, size: Int) -> UIImage? {
+            small.object(forKey: Self.key(id, size))
+        }
+
+        func setThumbnail(_ image: UIImage, id: String, size: Int) {
+            _ = lock.withLock { known.insert(id) }
+            small.setObject(image, forKey: Self.key(id, size), cost: Self.cost(image))
+        }
+
+        func ids() -> Set<String> {
+            lock.withLock { known }
+        }
+
+        /// Every size of a cover.
         func remove(_ id: String) {
-            cache.removeObject(forKey: id as NSString)
+            _ = lock.withLock { known.remove(id) }
+            whole.removeObject(forKey: id as NSString)
+            for size in YapArtworkCache.thumbnailSizes {
+                small.removeObject(forKey: Self.key(id, size))
+            }
         }
 
         func removeAll() {
-            cache.removeAllObjects()
+            lock.withLock { known.removeAll() }
+            whole.removeAllObjects()
+            small.removeAllObjects()
         }
     }
 
@@ -105,6 +165,47 @@ actor YapArtworkCache {
     /// A cover that is already decoded, without waiting.
     nonisolated func memoryImage(for id: String) -> UIImage? {
         memory.image(id)
+    }
+
+    /// The smallest of `thumbnailSizes` that is enough for `maxPixel`.
+    nonisolated static func thumbnailSize(for maxPixel: Int) -> Int {
+        thumbnailSizes.first { $0 >= maxPixel } ?? maxPixels
+    }
+
+    /// A cover that is already decoded at this size, without waiting.
+    nonisolated func memoryThumbnail(for id: String, maxPixel: Int) -> UIImage? {
+        let size = Self.thumbnailSize(for: maxPixel)
+        return size == Self.maxPixels ? memoryImage(for: id) : memory.thumbnail(id, size: size)
+    }
+
+    /// The cover for `reference`, decoded no larger than it is drawn. From disk when that is
+    /// the version the Vibes named, and from the Mac otherwise. A Mac that cannot be reached
+    /// leaves whatever is here; `nil` means there is no cover, and one that was shown is to
+    /// be taken down.
+    func thumbnail(for reference: YapArtworkReference, maxPixel: Int, fetch: Fetcher?) async -> UIImage? {
+        guard YapArtwork.isValidID(reference.id) else { return nil }
+        if let fetch, !isCurrent(reference) {
+            _ = await load(reference, fetch: fetch)
+        }
+        return cachedThumbnail(for: reference.id, size: Self.thumbnailSize(for: maxPixel))
+    }
+
+    private func cachedThumbnail(for id: String, size: Int) -> UIImage? {
+        guard size < Self.maxPixels else { return cachedImage(for: id) }
+        if let image = memory.thumbnail(id, size: size) {
+            // The smallest is too small to make the widgets' copy from.
+            refreshWidgetCopy(of: id, decoded: size >= YapWidgetArtwork.maxPixels ? image : nil)
+            return image
+        }
+        guard let data = try? Data(contentsOf: imageURL(id), options: .mappedIfSafe) else { return nil }
+        guard let image = Self.decode(data, maxPixels: size) else {
+            removeFiles(id)
+            return nil
+        }
+        memory.setThumbnail(image, id: id, size: size)
+        touch(id)
+        refreshWidgetCopy(of: id, data: data)
+        return image
     }
 
     /// The cover on disk, whatever its version, without asking the Mac.
@@ -164,6 +265,17 @@ actor YapArtworkCache {
         return result
     }
 
+    /// Has the cover on disk, ready for when it is looked at. One that is there in the right
+    /// version is not decoded for it.
+    func prefetch(_ reference: YapArtworkReference, policy: Policy = .ifStale, fetch: Fetcher?) async -> Outcome {
+        if policy == .ifStale, isCurrent(reference) {
+            touch(reference.id)
+            refreshWidgetCopy(of: reference.id)
+            return .cached
+        }
+        return await load(reference, policy: policy, fetch: fetch).1
+    }
+
     private func download(_ id: String, fetch: Fetcher) async -> (UIImage?, Outcome) {
         let onDisk = fileManager.fileExists(atPath: imageURL(id).path)
         // Only a cover that is really there may be answered with "not modified".
@@ -172,6 +284,8 @@ actor YapArtworkCache {
         let response = await fetch(id, etag)
         // Emptied while the request was under way (unpaired): this cover is not wanted.
         guard startedIn == generation else { return (nil, .failed) }
+        // The Vibes stopped naming it meanwhile: neither is this one.
+        guard unwanted.remove(id) == nil else { return (nil, .failed) }
         switch response {
         case .notModified?:
             touch(id)
@@ -185,9 +299,15 @@ actor YapArtworkCache {
         case .image(let data, let newEtag)?:
             guard let image = Self.decode(data) else { return (cachedImage(for: id), .failed) }
             store(data, etag: newEtag, id: id)
+            // The smaller ones in memory are of the version before.
+            memory.remove(id)
             memory.set(image, id: id)
             mirrorForWidgets(data, id: id)
             return (image, .downloaded)
+        case .gone?:
+            // Off the disk, out of memory and out of the widgets' container, now.
+            removeFiles(id)
+            return (nil, .gone)
         case nil:
             return (cachedImage(for: id), .failed)
         }
@@ -291,6 +411,26 @@ actor YapArtworkCache {
         }
     }
 
+    /// Removes every cover whose id is not in `keep`: from disk, from memory and from the
+    /// widgets' container, which keeps no more than the covers Today's Vibe draws. Called with
+    /// what the Mac's newest Vibes name, once they are saved.
+    func purge(keeping keep: Set<String>) {
+        unwanted.formUnion(inFlight.keys.filter { !keep.contains($0) })
+        let files = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
+        // In memory too, with no file: iOS may have emptied Caches under a cover still decoded.
+        let ids = Set(files.map { ($0 as NSString).deletingPathExtension }).union(memory.ids())
+        for id in ids where YapArtwork.isValidID(id) && !keep.contains(id) {
+            removeFiles(id)
+        }
+        widgetIDs = nil
+        guard let widgetStore else { return }
+        let drawn = drawnByWidgets(widgetStore).intersection(keep)
+        let stale = widgetStore.widgetArtworkIDs().filter { !drawn.contains($0) }
+        guard !stale.isEmpty else { return }
+        for id in stale { widgetStore.removeWidgetArtwork(id: id) }
+        announceWidgetArtworkChange()
+    }
+
     /// How many covers are on disk.
     func count() -> Int {
         let files = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
@@ -301,6 +441,8 @@ actor YapArtworkCache {
     func removeAll() {
         generation += 1
         inFlight.removeAll()
+        unwanted.removeAll()
+        widgetIDs = nil
         memory.removeAll()
         try? fileManager.removeItem(at: directory)
         // So did the copies the widgets were drawing.
@@ -325,6 +467,15 @@ actor YapArtworkCache {
         announceWidgetArtworkChange()
     }
 
+    /// The covers there may be a copy of: what the saved Vibes have Today's Vibe draw. A
+    /// meeting's or a moment's cover is none of them, and never leaves Caches.
+    private func drawnByWidgets(_ widgetStore: YapSharedStore) -> Set<String> {
+        if let widgetIDs { return widgetIDs }
+        let ids = widgetStore.loadVibesSnapshot()?.widgetArtworkIDs() ?? []
+        widgetIDs = ids
+        return ids
+    }
+
     /// Writes the widgets' copy of a cover: at most `YapWidgetArtwork.maxPixels` on its
     /// longer side, as a JPEG. Says whether a copy was written.
     @discardableResult
@@ -339,6 +490,7 @@ actor YapArtworkCache {
             }
             return false
         }
+        guard drawnByWidgets(widgetStore).contains(id) else { return false }
         guard let jpeg = YapWidgetArtwork.thumbnailJPEG(from: data) else { return false }
         keepCopiesTheWidgetsDraw(in: widgetStore)
         guard widgetStore.saveWidgetArtwork(jpegData: jpeg, id: id, privateIDs: privateIDs) else { return false }
@@ -378,6 +530,8 @@ actor YapArtworkCache {
             return
         }
         guard !privateIDs.contains(id) else { return }
+        // Asked before anything is read or encoded: most covers get no copy.
+        guard drawnByWidgets(widgetStore).contains(id) else { return }
         if let data = data ?? (try? Data(contentsOf: imageURL(id), options: .mappedIfSafe)),
            mirrorForWidgets(data, id: id) {
             return
@@ -397,7 +551,7 @@ actor YapArtworkCache {
 
     /// Decodes at most `maxPixels` on the longest side, ready to draw. `nil` for anything
     /// that is not an image.
-    private static func decode(_ data: Data) -> UIImage? {
+    private static func decode(_ data: Data, maxPixels: Int = YapArtworkCache.maxPixels) -> UIImage? {
         guard !data.isEmpty, data.count <= YapArtwork.maxBytes,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0 else { return nil }

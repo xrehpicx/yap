@@ -233,7 +233,7 @@ final class YapMeetingTitleTests: XCTestCase {
                 XCTAssertTrue(YapMeetingTitle.isPlaceholder(meeting.title), meeting.title)
             }
             XCTAssertEqual(locked.meetings.first { $0.id == "mac-1" }?.title, YapMeetingTitle.placeholder(for: start))
-            XCTAssertEqual(locked.meetings.first { $0.id == "mac-2" }?.title, "Ambient Moment")
+            XCTAssertEqual(locked.meetings.first { $0.id == "mac-2" }?.title, YapVibesMeeting.lockedTitle)
             XCTAssertEqual(locked.meetings.first { $0.id == "mac-3" }?.title, YapVibesMeeting.lockedTitle)
             XCTAssertEqual(locked.meetings.first { $0.id == "mac-4" }?.title, "Meeting")
             XCTAssertFalse(String(decoding: try JSONEncoder().encode(locked), as: UTF8.self).contains("Secret"))

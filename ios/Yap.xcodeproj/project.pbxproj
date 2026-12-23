@@ -29,6 +29,7 @@
 		DA10A2000000000000000003 /* YapMeetingCoverRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */; };
 		D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */; };
 		DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */; };
+		E2D0A2000000000000000001 /* YapVibesCoverParityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D0A1000000000000000001 /* YapVibesCoverParityTests.swift */; };
 		DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */; };
 		C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A0A1000000000000000002 /* YapCraftC6Tests.swift */; };
 		DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A100000000000000000B /* YapHardwareDeckTests.swift */; };
@@ -334,6 +335,7 @@
 		DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingCoverRenderer.swift"; path = "Yap/Services/YapMeetingCoverRenderer.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9MeetingsAmbientTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9MeetingsAmbientTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild10MeetingTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild10MeetingTests.swift"; sourceTree = "<group>"; };
+		E2D0A1000000000000000001 /* YapVibesCoverParityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibesCoverParityTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVibesCoverParityTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraLensAndSyncTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCameraLensAndSyncTests.swift"; sourceTree = "<group>"; };
 		C6A0A1000000000000000002 /* YapCraftC6Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCraftC6Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapCraftC6Tests.swift"; sourceTree = "<group>"; };
 		DC12A100000000000000000B /* YapHardwareDeckTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapHardwareDeckTests.swift"; path = "YapCore/Tests/YapCoreTests/YapHardwareDeckTests.swift"; sourceTree = "<group>"; };
@@ -828,6 +830,7 @@
 				D286BB8EBBFD12E22D1D492B /* YapBuild8IntegrationTests.swift */,
 				D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */,
 				DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */,
+				E2D0A1000000000000000001 /* YapVibesCoverParityTests.swift */,
 				DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */,
 				C6A0A1000000000000000002 /* YapCraftC6Tests.swift */,
 				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
@@ -1315,6 +1318,7 @@
 				AE002E1C94C3B3B3426D856A /* YapBuild8IntegrationTests.swift in Sources */,
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,
 				DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */,
+				E2D0A2000000000000000001 /* YapVibesCoverParityTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */,
 				C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */,
 				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,

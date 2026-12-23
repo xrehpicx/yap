@@ -1305,9 +1305,10 @@ final class YapBuild10MeetingTests: XCTestCase {
     }
 
     func testCoversAreComposedForTheNewestMeetingsAndTheOpenedOnes() {
-        // Fewer than are kept hold of, and those fewer than there is room for.
+        // With the moments a list shows, as many as are kept hold of, and those are fewer
+        // than there is room for.
         let most = YapMeetingCoverSchedule.newestLimit + YapMeetingCoverSchedule.openedLimit
-        XCTAssertLessThan(most, YapMeetingCoverFiles.maxKept)
+        XCTAssertEqual(most + YapMeetingCoverSchedule.momentLimit, YapMeetingCoverFiles.maxKept)
         XCTAssertLessThan(YapMeetingCoverFiles.maxKept, YapMeetingCoverFiles.maxImages)
 
         let meetings = (0..<500).map { "m\($0)" }
@@ -1732,7 +1733,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         // others, and those are the covers kept hold of on disk: with more meetings
         // than there is room for covers, going through them again finds none missing.
         let resolve = block(in: library, from: "private func resolveCovers() {")
-        XCTAssertTrue(resolve.contains("let wanted = schedule.wanted(\n            newestFirst: resolved.filter { $0.cover.source == .generated && !$0.isAmbient }.map(\\.id)\n        )"))
+        XCTAssertTrue(resolve.contains("let wanted = schedule.wanted(\n            newestFirst: resolved.filter { $0.cover.source == .generated && !$0.isAmbient }.map(\\.id),\n            moments: schedule.listedMoments.filter(composable.contains)\n        )"))
         XCTAssertTrue(resolve.contains("covers.keep(wanted)"))
         XCTAssertTrue(resolve.contains("} else if isWanted.contains(entry.id) {\n                compose(cover, for: entry)"))
         XCTAssertEqual(resolve.components(separatedBy: "compose(").count, 2, "a cover is composed in one place")

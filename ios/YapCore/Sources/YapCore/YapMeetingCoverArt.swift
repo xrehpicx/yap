@@ -171,6 +171,31 @@ public struct YapMeetingCoverFingerprint: Equatable, Hashable, Sendable {
         )
     }
 
+    /// What a day's cover is filed under: `day-2027-01-15`.
+    public static func dayID(_ date: String) -> String {
+        "day-\(date)"
+    }
+
+    /// The fingerprint of a day that has no painted cover and no photo: what a day only
+    /// this iPhone knows about is composed from.
+    ///
+    /// Coarser than a meeting's. A meeting is over when it gets its cover; today is not,
+    /// and must not get another one with every sentence. Moods count in quarters, only the
+    /// two sounds heard most are in it, and there is no hour: a day has all of them.
+    public init(day: YapVibesDay) {
+        let felt = day.moods.isEmpty ? day.conversationMoods : day.moods
+        self.init(
+            meetingID: Self.dayID(day.date),
+            dominantMood: day.vibeMood,
+            moodShares: felt.compactMap { share in
+                share.vibeMood.map { ($0, (share.fraction * 4).rounded() / 4) }
+            },
+            speakerCount: day.meetingCount,
+            durationSeconds: (day.speakingMinutes + day.listeningMinutes) * 60,
+            sounds: day.topSounds.prefix(2).map(\.label)
+        )
+    }
+
     /// How much of the meeting was anything but calm, with the lively sounds counted in:
     /// 0 is a quiet hour, 1 is a room that never settled.
     public var energy: Double {

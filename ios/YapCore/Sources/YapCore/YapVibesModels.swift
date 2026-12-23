@@ -389,6 +389,13 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
     public var vibeMood: YapVibeMood? {
         YapVibeMood(wire: dominantMood)
     }
+
+    /// All there was that day is locked moments: there is nothing to make a cover from, and
+    /// none is shown.
+    public var isSealed: Bool {
+        lockedCount > 0 && turnCount == 0 && dictationCount == 0 && meetingCount == 0 && ambientCount == 0
+            && artworkId == nil && localCoverFilename == nil
+    }
 }
 
 public struct YapVibesMeeting: Codable, Equatable, Sendable, Identifiable {
@@ -428,6 +435,16 @@ public struct YapVibesMeeting: Codable, Equatable, Sendable, Identifiable {
         if isLocked { return Self.lockedTitle }
         if isAmbient { return "Ambient Moment" }
         return createdDate.map { YapMeetingTitle.placeholder(for: $0) } ?? "Meeting"
+    }
+
+    /// An Ambient moment as it is listed while Privacy Lock is on: when it was and how long,
+    /// and nothing else. A meeting is itself.
+    public var sealedIfAmbient: YapVibesMeeting {
+        guard isAmbient else { return self }
+        return YapVibesMeeting(
+            id: id, title: Self.lockedTitle, createdAt: createdAt, date: date,
+            durationSeconds: durationSeconds, isAmbient: true, isLocked: true
+        )
     }
 
     public init(
@@ -685,7 +702,7 @@ public struct YapVibesSnapshot: Codable, Equatable, Sendable {
     public var persona: YapVibesPersona?
     /// Newest first, at most 30, days with nothing in them left out.
     public var days: [YapVibesDay]
-    /// Newest first, at most 30.
+    /// Newest first: at most 30 meetings, and at most 30 Ambient moments among them.
     public var meetings: [YapVibesMeeting]
     public var trends: YapVibesTrends
 
@@ -745,6 +762,21 @@ public struct YapVibesSnapshot: Codable, Equatable, Sendable {
         meetings.filter { $0.date == date }
     }
 
+    /// Every cover this snapshot names. A cover the last snapshot of the Mac does not name is
+    /// not kept on this iPhone. A locked moment has none, whatever it says.
+    public func referencedArtworkIDs() -> Set<String> {
+        var ids = days.map(\.artworkId) + meetings.filter { !$0.isLocked }.map(\.artworkId)
+        ids.append(persona?.artworkId)
+        return Set(ids.compactMap { $0 }.filter(YapArtwork.isValidID))
+    }
+
+    /// The covers Today's Vibe draws, and the only ones the widgets get a copy of: the
+    /// persona's and the newest days'. Never a meeting's or a moment's.
+    public func widgetArtworkIDs() -> Set<String> {
+        let ids = [persona?.artworkId] + days.prefix(YapVibesWidgetSnapshot.recentDayLimit).map(\.artworkId)
+        return Set(ids.compactMap { $0 }.filter(YapArtwork.isValidID))
+    }
+
     /// The covers worth having before they are asked for: the persona's, then the newest
     /// days' and meetings', each id once.
     public func artworkToPrefetch(perList limit: Int = 6) -> [YapArtworkReference] {
@@ -780,6 +812,9 @@ public enum YapArtworkResponse: Equatable, Sendable {
     case notModified
     /// `200`: the image, and the validator to send next time.
     case image(Data, etag: String?)
+    /// `404` or `410`: the Mac was asked and has no such cover any more. It was deleted, or
+    /// what it was painted from has been locked since. Not the same as a Mac out of reach.
+    case gone
 }
 
 public enum YapArtwork {

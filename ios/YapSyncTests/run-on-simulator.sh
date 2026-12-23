@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Runs YapSyncManagerPairingTests: what makes Yap forget a paired Mac, and what does not, on an
-# iOS Simulator.
+# Runs YapSyncManagerPairingTests (what makes Yap forget a paired Mac, and what does not) and
+# YapArtworkCacheTests (which covers are kept, and for whom) on an iOS Simulator.
 #
 #   ios/YapSyncTests/run-on-simulator.sh <derived-data> [<simulator-udid>]
 #
@@ -56,6 +56,7 @@ xcrun --sdk iphonesimulator swiftc \
   -Xlinker -rpath -Xlinker "$platform/Developer/usr/lib" \
   -emit-library -o "$bundle/YapSyncTests" \
   "$ios/YapSyncTests/YapSyncManagerPairingTests.swift" \
+  "$ios/YapSyncTests/YapArtworkCacheTests.swift" \
   "$ios/YapSyncTests/AppStandIns.swift" \
   "$ios/Yap/Services/YapSyncManager.swift" \
   "$ios/Yap/Services/YapMacComputeClient.swift" \

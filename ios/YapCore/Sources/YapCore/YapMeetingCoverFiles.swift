@@ -481,17 +481,22 @@ public actor YapMeetingCoverFiles {
 ///
 /// - the newest `newestLimit` meetings that take one, which is what a list shows first;
 /// - the meetings whose page was opened, the last `openedLimit` of them: an older
-///   meeting gets its cover when it is looked at.
+///   meeting gets its cover when it is looked at;
+/// - the Ambient moments a list shows with a cover, the last `momentLimit` of them. There
+///   are a great many moments, and most are only ever drawn on the timeline, without one.
 ///
-/// That is fewer than the directory keeps hold of (`YapMeetingCoverFiles.keep`), so a
-/// cover composed for one of them stays, and is not composed twice. A cover that is on
+/// Together that is exactly what the directory keeps hold of (`YapMeetingCoverFiles.keep`),
+/// so a cover composed for one of them stays, and is not composed twice. A cover that is on
 /// disk already is shown whether its meeting is one of these or not.
 public struct YapMeetingCoverSchedule: Equatable, Sendable {
     public static let newestLimit = 40
     public static let openedLimit = 16
+    public static let momentLimit = 24
 
     /// The pages opened, the last one first.
     public private(set) var opened: [String] = []
+    /// The Ambient moments a list shows, the ones it showed last first.
+    public private(set) var listedMoments: [String] = []
 
     public init() {}
 
@@ -507,13 +512,30 @@ public struct YapMeetingCoverSchedule: Equatable, Sendable {
         return true
     }
 
-    /// The meetings a cover is composed for, the most wanted first: never more than
-    /// `newestLimit + openedLimit`, however many meetings there are.
+    /// A list shows these Ambient moments, in this order. `true` when that changes which
+    /// covers are wanted: a row that comes back into view asks for nothing.
+    @discardableResult
+    public mutating func list(moments ids: [String]) -> Bool {
+        var known = Set(listedMoments)
+        // No further down than there is room for: with the thirtieth moment of a list let in,
+        // showing that list twice would push its first ones out.
+        let new = ids.prefix(Self.momentLimit).filter { known.insert($0).inserted }
+        guard !new.isEmpty else { return false }
+        listedMoments = Array((new + listedMoments).prefix(Self.momentLimit))
+        return true
+    }
+
+    /// The meetings and moments a cover is composed for, the most wanted first: never more
+    /// than `newestLimit + momentLimit + openedLimit`, however many there are.
     ///
-    /// - Parameter candidates: the meetings that take a composed cover and get one
-    ///   without being opened, the newest first.
-    public func wanted(newestFirst candidates: [String]) -> [String] {
+    /// - Parameters:
+    ///   - candidates: the meetings that take a composed cover and get one without being
+    ///     opened, the newest first.
+    ///   - moments: the listed Ambient moments (`listedMoments`) that take one.
+    public func wanted(newestFirst candidates: [String], moments: [String] = []) -> [String] {
         var seen = Set(opened)
-        return opened + candidates.prefix(Self.newestLimit).filter { seen.insert($0).inserted }
+        return opened
+            + candidates.prefix(Self.newestLimit).filter { seen.insert($0).inserted }
+            + moments.prefix(Self.momentLimit).filter { seen.insert($0).inserted }
     }
 }
