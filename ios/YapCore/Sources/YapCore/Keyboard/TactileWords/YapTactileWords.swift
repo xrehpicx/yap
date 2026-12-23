@@ -182,8 +182,8 @@ public final class YapTactileSpeaker {
     /// - Parameters:
     ///   - supportsHaptics: taken to be so until an engine says otherwise. Asking the system takes
     ///     as long as making one.
-    ///   - mayBeFelt: asked for every word. `false` with haptics or motion turned down: it is not
-    ///     said at all then, by anyone.
+    ///   - mayBeFelt: asked for every word, and again right before each part of it is played.
+    ///     `false` with haptics or motion turned down: it is not said at all then, by anyone.
     ///   - tap: plays one tap on a generator, at once.
     ///   - after: runs something on the main thread, this much later.
     public init(
@@ -239,7 +239,14 @@ public final class YapTactileSpeaker {
         letGo()
     }
 
+    /// Haptics or motion were turned down: what is being said is broken off.
+    public func settingsDidChange() {
+        if !mayBeFelt() { rest() }
+    }
+
     private func play(_ word: YapTactileWord, on engine: any YapTactileEngine) {
+        // It took the engine a while to start.
+        guard mayBeFelt() else { return rest() }
         let said = turn
         engine.play(word.notes) { [weak self] in
             guard let self, self.turn == said else { return }
@@ -271,14 +278,19 @@ public final class YapTactileSpeaker {
         let said = turn
         for beat in word.taps {
             guard beat.time > 0 else {
-                tap(beat)
+                feel(beat)
                 continue
             }
             after(beat.time) { [weak self] in
                 // Another word began, or the keyboard is gone.
                 guard let self, self.turn == said else { return }
-                self.tap(beat)
+                self.feel(beat)
             }
         }
+    }
+
+    private func feel(_ beat: YapTactileTap) {
+        guard mayBeFelt() else { return rest() }
+        tap(beat)
     }
 }

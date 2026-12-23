@@ -723,7 +723,7 @@ final class YapBuild6Tests: XCTestCase {
         let untyped = anchor(fieldA, "", traits: nil)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: untyped, current: returned, completedAt: now, wake: wake(), now: now),
-            .askFirst(.documentChanged)
+            .askFirst(.restrictedField)
         )
     }
 

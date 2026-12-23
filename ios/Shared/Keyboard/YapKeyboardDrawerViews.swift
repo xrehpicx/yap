@@ -739,8 +739,10 @@ enum YapStickerImages {
 /// read without iOS asking the user; what it holds cannot.
 enum YapKeyboardPasteboard {
     /// Of every item on it: a mark that says "password" counts wherever it is.
-    static var types: [String] {
-        (UIPasteboard.general.types(forItemSet: nil) ?? []).flatMap { $0 }
+    static var types: [String] { types(on: .general) }
+
+    static func types(on pasteboard: UIPasteboard) -> [String] {
+        (pasteboard.types(forItemSet: nil) ?? []).flatMap { $0 }
     }
 
     /// Off the main thread: iOS may ask the user first.

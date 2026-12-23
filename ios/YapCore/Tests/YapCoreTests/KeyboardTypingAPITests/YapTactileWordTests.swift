@@ -150,6 +150,56 @@ final class YapTactileWordTests: XCTestCase {
         XCTAssertEqual(taps, [])
     }
 
+    /// They are turned down after the word was asked for and before it is felt.
+    func testWhatWaitsIsNotSaidOnceNothingMayBeFelt() {
+        // The engine starts too late for it.
+        configure = { $0.startsWith = nil }
+        for answer in [YapTactileStart.started, .failed, .unsupported] {
+            mayBeFelt = true
+            engines = []
+            later = []
+            let waiting = speaker()
+            waiting.say(.committed)
+            mayBeFelt = false
+            engines[0].answer(answer)
+            XCTAssertFalse(waiting.holdsEngine)
+            runLater()
+            XCTAssertEqual(engines[0].played, [])
+            XCTAssertEqual(taps, [], "\(answer)")
+        }
+        // It never does, and the generators would have said it instead.
+        mayBeFelt = true
+        engines = []
+        let late = speaker()
+        late.say(.committed)
+        mayBeFelt = false
+        runLater()
+        XCTAssertFalse(late.holdsEngine)
+        XCTAssertEqual(taps, [])
+
+        // Between the two beats of a word.
+        mayBeFelt = true
+        let plain = speaker(supportsHaptics: false)
+        plain.say(.committed)
+        XCTAssertEqual(taps.count, 1)
+        mayBeFelt = false
+        runLater()
+        XCTAssertEqual(taps.count, 1)
+
+        // Handed to an engine that has not got to it yet: the engine is told at once.
+        mayBeFelt = true
+        engines = []
+        configure = { _ in }
+        let playing = speaker()
+        playing.say(.discarded)
+        playing.settingsDidChange()
+        XCTAssertTrue(playing.holdsEngine, "nothing was turned down")
+        mayBeFelt = false
+        playing.settingsDidChange()
+        XCTAssertFalse(playing.holdsEngine)
+        XCTAssertEqual(engines[0].stops, 1)
+    }
+
     func testAnEngineThatDoesNotStartOrPlayGivesWayAtOnce() {
         for failure in [{ (engine: Engine) in engine.startsWith = .failed }, { $0.playFails = true }] {
             configure = failure

@@ -312,16 +312,22 @@ final class YapIncomingChipTests: XCTestCase {
     /// Another process may hold the file's lock for seconds. The main thread waits for nobody, and
     /// what comes back late is not typed somewhere else.
     func testTakingTextFromYapWaitsForNoLockAndIsNotTypedInTheNextField() throws {
-        for change in ["nothing", "another field", "the lock", "a password", "gone"] {
+        final class Clock: @unchecked Sendable { var ahead: TimeInterval = 0 }
+        let changes = [
+            "nothing", "another field", "the lock", "a password", "gone", "a code", "a code it had not told of",
+            "an address", "there and back", "too late"
+        ]
+        for change in changes {
+            let clock = Clock()
             let store = try makeStore()
-            XCTAssertTrue(try store.offerToKeyboard(YapIncomingChipPayload(text: "Gate B12", origin: .scanText)))
+            XCTAssertTrue(try store.offerToKeyboard(YapIncomingChipPayload(text: "Gate B12", origin: .snapPaste)))
             let held = DispatchSemaphore(value: 0), queue = DispatchQueue(label: "yap.tests.incoming")
             let model = YapIncomingChipModel(store: store, worker: { job in
                 queue.async {
                     XCTAssertFalse(Thread.isMainThread)
                     job()
                 }
-            })
+            }, clock: { Date().addingTimeInterval(clock.ahead) })
             model.hasFullAccess = true
             model.setPrivacyLocked(false)
             model.setField(YapTextFieldTraits(), contentType: nil)
@@ -339,12 +345,60 @@ final class YapIncomingChipTests: XCTestCase {
             case "the lock": model.setPrivacyLocked(true)
             case "a password": model.setField(YapTextFieldTraits(isSecureTextEntry: true), contentType: "password")
             case "gone": model.end()
+            // A code may be pasted there, and nothing else.
+            case "a code": model.setField(YapTextFieldTraits(), contentType: "one-time-code")
+            case "a code it had not told of":
+                model.lookAgain = { [weak model] in model?.setField(YapTextFieldTraits(), contentType: "one-time-code") }
+            case "an address": model.setField(YapTextFieldTraits(keyboardKind: .emailAddress), contentType: nil)
+            case "there and back":
+                model.setField(YapTextFieldTraits(), contentType: "one-time-code")
+                model.setField(YapTextFieldTraits(), contentType: nil)
+            case "too late": clock.ahead = 91
             default: break
             }
             held.signal()
             wait("it is answered") { !answers.isEmpty }
             XCTAssertEqual(answers, [change == "nothing" ? "Gate B12" : nil], change)
         }
+    }
+
+    /// iOS may ask the user before it hands the clipboard over, and the field changes meanwhile.
+    func testWhatWasCopiedIsNotTypedInAFieldThatHasChangedSince() throws {
+        final class Slow: YapIncomingClipboard {
+            var changeCount = 1
+            var waiting: (@MainActor (String?) -> Void)?
+            func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) { answer([.webURL]) }
+            func read(_ answer: @escaping @MainActor (String?) -> Void) { waiting = answer }
+        }
+        for change in ["nothing", "a code", "a code it had not told of", "refused"] {
+            let clipboard = Slow(), model = YapIncomingChipModel(store: try makeStore(), clipboard: clipboard)
+            model.hasFullAccess = true
+            model.setPrivacyLocked(false)
+            model.setField(YapTextFieldTraits(), contentType: nil)
+            var answers: [String?] = []
+            model.take(try XCTUnwrap(model.chip)) { answers.append($0) }
+            if change == "a code" { model.setField(YapTextFieldTraits(), contentType: "one-time-code") }
+            if change == "a code it had not told of" {
+                model.lookAgain = { [weak model] in model?.setField(YapTextFieldTraits(), contentType: "one-time-code") }
+            }
+            clipboard.waiting?(change == "refused" ? nil : "https://yap.app")
+            XCTAssertEqual(answers, [change == "nothing" ? "https://yap.app" : nil], change)
+        }
+    }
+
+    /// The text is Yap's and not the field's: it is still offered when the cursor moves on while
+    /// the file is being read.
+    func testWhatYapLeftIsNotLostToAChangeOfFieldWhileItIsRead() throws {
+        let store = try makeStore()
+        XCTAssertTrue(try store.offerToKeyboard(YapIncomingChipPayload(text: "Gate B12", origin: .scanText)))
+        let model = YapIncomingChipModel(store: store)
+        model.hasFullAccess = true
+        model.setField(YapTextFieldTraits(), contentType: nil)
+        model.setPrivacyLocked(false)
+        model.fieldDidChange()
+        model.setField(YapTextFieldTraits(isSecureTextEntry: true), contentType: "password")
+        model.setField(YapTextFieldTraits(), contentType: nil)
+        wait("it is offered") { model.chip != nil }
     }
 
     /// `ios/Shared/Keyboard` is not in this package: what it asks the clipboard is read off its
@@ -359,6 +413,13 @@ final class YapIncomingChipTests: XCTestCase {
         for word in ["types", "YapKeyboardPasteboard", ".string", ".items", ".url", "itemProviders", "detectValues", "data("] {
             XCTAssertFalse(before.contains(word), word)
         }
+        // After it, what a password manager marked is refused before anything is read.
+        let end = try XCTUnwrap(source.range(of: "// MARK: - The Chip", range: read.upperBound..<source.endIndex))
+        let after = source[read.lowerBound..<end.lowerBound]
+        XCTAssertTrue(after.contains(
+            "YapClipboardSafety.text(ofTypes: YapKeyboardPasteboard.types(on: pasteboard)) { pasteboard.string }"
+        ))
+        XCTAssertEqual(after.components(separatedBy: ".string").count, 2, "there is no other way to it")
     }
 
     func testTheAppGroupKeepsNothingThatIsOldOrLocked() throws {

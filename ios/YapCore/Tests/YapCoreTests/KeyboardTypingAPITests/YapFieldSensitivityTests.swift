@@ -42,7 +42,13 @@ final class YapFieldSensitivityTests: XCTestCase {
             )
         }
         XCTAssertEqual(decide(asked: anchor(.ordinary), here: anchor(.ordinary)), .insert)
-        XCTAssertEqual(decide(asked: anchor(nil), here: anchor(.ordinary)), .insert, "asked for by an older build")
+        // Asked for by an older build, or in a field that did not say: that is no "ordinary".
+        for asked in [anchor(nil), anchor(.unknown), YapDocumentAnchor(documentID: document, contextBeforeInput: "Long enough to be told apart", at: now)] {
+            let decision = decide(asked: asked, here: anchor(.ordinary))
+            XCTAssertEqual(decision, .askFirst(.restrictedField))
+            XCTAssertFalse(decision.insertsWithoutAsking)
+        }
+        XCTAssertFalse(decide(asked: nil, here: anchor(.ordinary)).insertsWithoutAsking)
         for sensitivity in [YapFieldSensitivity.restricted, .unknown, nil] {
             // The very same document, with the same text, and on the way back from waking Yap.
             XCTAssertEqual(decide(asked: anchor(.ordinary), here: anchor(sensitivity)), .askFirst(.restrictedField))
@@ -53,6 +59,20 @@ final class YapFieldSensitivityTests: XCTestCase {
         XCTAssertEqual(decide(asked: anchor(.restricted), here: anchor(.ordinary)), .askFirst(.restrictedField))
         let bare = YapDocumentAnchor(documentID: document, contextBeforeInput: "", at: now)
         XCTAssertEqual(decide(asked: bare, here: bare), .askFirst(.restrictedField), "it says nothing of the field")
+    }
+
+    func testWhatIsAnotherField() {
+        let here = anchor(.ordinary)
+        XCTAssertFalse(here.isAnotherField(than: anchor(.ordinary)))
+        XCTAssertTrue(here.isAnotherField(than: anchor(.ordinary, UUID())), "the same words in another chat")
+        XCTAssertTrue(here.isAnotherField(than: anchor(.restricted)), "one document for a page with two fields")
+        var typedOn = here
+        typedOn.contextHash = "other"
+        XCTAssertFalse(here.isAnotherField(than: typedOn), "typing is not going elsewhere")
+        var unsaid = here
+        unsaid.documentID = nil
+        unsaid.traits = nil
+        XCTAssertFalse(here.isAnotherField(than: unsaid))
     }
 
     func testTheActionButtonHasNoKeyboardThere() {

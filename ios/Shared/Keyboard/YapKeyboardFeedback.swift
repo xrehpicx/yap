@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 import YapCore
 
@@ -25,7 +26,10 @@ public final class YapKeyboardFeedbackController {
     public static let repeatClickInterval: TimeInterval = 0.085
 
     public var settings: YapKeyboardRuntimeSettings {
-        didSet { if settings.customization.switchVoice != oldValue.customization.switchVoice { voiceDidChange() } }
+        didSet {
+            if settings.customization.switchVoice != oldValue.customization.switchVoice { voiceDidChange() }
+            if hasSpoken { speaker.settingsDidChange() }
+        }
     }
     /// What Yap has the microphone for just now. The keys' own voices are not heard over it.
     public var conditions = YapKeySoundGate.Conditions()
@@ -55,6 +59,8 @@ public final class YapKeyboardFeedbackController {
         }
     )
     private var hasSpoken = false
+    /// Reduce Motion goes on in the middle of a word. Listened for from the first one on.
+    private var motionSink: AnyCancellable?
     /// Settings → Accessibility → Motion. Asked for every word: it may change at any time.
     var reducesMotion: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
     private var mayBeFelt: Bool { settings.effectiveModifierHaptics && !reducesMotion() }
@@ -165,7 +171,12 @@ public final class YapKeyboardFeedbackController {
     /// felt at all with Reduce Motion on: each is a small movement, and none says anything that
     /// is not seen as well.
     public func say(_ word: YapTactileWord) {
-        hasSpoken = true
+        if !hasSpoken {
+            hasSpoken = true
+            motionSink = NotificationCenter.default
+                .publisher(for: UIAccessibility.reduceMotionStatusDidChangeNotification)
+                .sink { [weak self] _ in MainActor.assumeIsolated { self?.speaker.settingsDidChange() } }
+        }
         speaker.say(word)
     }
 

@@ -9,10 +9,14 @@ import YapCore
 /// for them. Not even the types of what was copied are looked at.
 @MainActor
 final class YapSystemIncomingClipboard: YapIncomingClipboard {
-    var changeCount: Int { UIPasteboard.general.changeCount }
+    private let pasteboard: UIPasteboard
+
+    init(_ pasteboard: UIPasteboard = .general) { self.pasteboard = pasteboard }
+
+    var changeCount: Int { pasteboard.changeCount }
 
     func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) {
-        UIPasteboard.general.detectPatterns(for: [\.probableWebURL, \.phoneNumbers, \.number]) { result in
+        pasteboard.detectPatterns(for: [\.probableWebURL, \.phoneNumbers, \.number]) { result in
             var found: Set<YapClipboardPattern> = []
             if case .success(let patterns) = result {
                 if patterns.contains(\.probableWebURL) { found.insert(.webURL) }
@@ -25,10 +29,12 @@ final class YapSystemIncomingClipboard: YapIncomingClipboard {
         }
     }
 
-    /// Off the main thread: iOS may ask the user first.
+    /// The chip was tapped. What a password manager marked as a password is refused before it is
+    /// read. Off the main thread: iOS may ask the user first.
     func read(_ answer: @escaping @MainActor (String?) -> Void) {
+        let pasteboard = self.pasteboard
         DispatchQueue.global(qos: .userInitiated).async {
-            let text = YapKeyboardPasteboard.text()
+            let text = YapClipboardSafety.text(ofTypes: YapKeyboardPasteboard.types(on: pasteboard)) { pasteboard.string }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { answer(text) }
             }

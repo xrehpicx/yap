@@ -55,6 +55,12 @@ public enum YapClipboardSafety {
         return YapClipboardScan(source, invisibles: .spaces).skipReason
     }
 
+    /// What was copied, for someone who asked for it, or `nil` where the app that copied it marked
+    /// it as a password. It is not even read then.
+    public static func text(ofTypes types: [String], read: () -> String?) -> String? {
+        types.contains(where: isConcealed) ? nil : read()
+    }
+
     static func isConcealed(_ type: String) -> Bool {
         let type = type.lowercased()
         return concealedTypes.contains(type) || type.hasPrefix("com.agilebits.onepassword")

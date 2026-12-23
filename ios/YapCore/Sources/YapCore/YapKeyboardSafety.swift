@@ -187,6 +187,15 @@ public struct YapDocumentAnchor: Codable, Equatable, Sendable {
         contextLength == other.contextLength && contextHash == other.contextHash
     }
 
+    /// The cursor is in another field now: iOS says that it is another document, or the field
+    /// says that it is of another kind. A web page may have one document for all of its fields.
+    /// What is not known on either side is no sign of it.
+    public func isAnotherField(than other: YapDocumentAnchor) -> Bool {
+        if let documentID, let otherID = other.documentID, documentID != otherID { return true }
+        if let traits, let otherTraits = other.traits, traits != otherTraits { return true }
+        return false
+    }
+
     /// Both fields are of the same kind, and both said so.
     public func hasSameTraits(as other: YapDocumentAnchor) -> Bool {
         guard let traits, let otherTraits = other.traits else { return false }
@@ -251,9 +260,8 @@ public enum YapPendingDeliveryLogic {
     public static let maximumWakeAge: TimeInterval = 90
 
     /// - Parameters:
-    ///   - anchor: where the dictation was asked for, or last confirmed (finishing it from
-    ///     the keyboard confirms the field it is finished in). `nil` for a request made by
-    ///     an older build.
+    ///   - anchor: where the dictation was asked for. Finishing it somewhere else does not move
+    ///     it. `nil` when that is not known, or the cursor has been in another field since.
     ///   - current: where the cursor is now.
     ///   - completedAt: when Yap finished the text.
     ///   - wake: set when the dictation was started by opening Yap from a cold keyboard.
@@ -266,14 +274,12 @@ public enum YapPendingDeliveryLogic {
     ) -> YapPendingDeliveryDecision {
         // Before anything else: a password field may be the very one the cursor was in, once its
         // contents are hidden again.
-        guard current.sensitivity == .ordinary, (anchor?.traits?.sensitivity ?? .ordinary) == .ordinary else {
-            return .askFirst(.restrictedField)
-        }
+        guard current.sensitivity == .ordinary else { return .askFirst(.restrictedField) }
+        guard let anchor else { return .askFirst(.unverifiable) }
+        // One that does not say, as an older build's does not, is no better than a password's.
+        guard anchor.sensitivity == .ordinary else { return .askFirst(.restrictedField) }
         if now.timeIntervalSince(completedAt) > maximumResultAge {
             return .askFirst(.stale)
-        }
-        guard let anchor else {
-            return .askFirst(.unverifiable)
         }
         if anchor.isSameDocument(as: current) {
             return .insert

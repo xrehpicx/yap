@@ -11,6 +11,8 @@ public protocol YapIncomingClipboard: AnyObject {
     /// What kind of thing is there, as iOS makes it out. Never the thing, nor what the app that
     /// copied it says of it.
     func detect(_ answer: @escaping @MainActor (_ patterns: Set<YapClipboardPattern>) -> Void)
+    /// `nil` as well for what the app that copied it marked as a password: that can only be asked
+    /// now, and it is refused without being read.
     func read(_ answer: @escaping @MainActor (String?) -> Void)
 }
 
@@ -37,8 +39,14 @@ public final class YapIncomingChipModel: ObservableObject {
     private var contentType: String?
     /// Until it is said to be off, it is taken to be on.
     private var isPrivacyLocked = true
-    /// Goes up when what was asked for is no longer wanted.
+    /// Asked right before anything is typed: has the host say again what the field is, by
+    /// `setField` and `fieldDidChange`, where that may have changed without a word.
+    public var lookAgain: (() -> Void)?
+    /// Goes up when what was asked for is no longer wanted by anyone.
     private var generation = 0
+    /// Goes up with that, and with every change of the field or of what it says it is: a chip is
+    /// typed where it was tapped, or not at all.
+    private var place = 0
     private var isDetecting = false
     private var expiry: Task<Void, Never>?
 
@@ -118,6 +126,7 @@ public final class YapIncomingChipModel: ObservableObject {
     /// - Parameter traits: `nil` for a field that did not say what it is.
     public func setField(_ traits: YapTextFieldTraits?, contentType: String?) {
         guard field != traits || self.contentType != contentType else { return }
+        place += 1
         field = traits
         self.contentType = contentType
         update()
@@ -129,6 +138,7 @@ public final class YapIncomingChipModel: ObservableObject {
         guard isPrivacyLocked != isLocked else { return }
         isPrivacyLocked = isLocked
         generation += 1
+        place += 1
         update()
         guard isLocked else { return refresh() }
         guard hasFullAccess, let store else { return }
@@ -153,14 +163,15 @@ public final class YapIncomingChipModel: ObservableObject {
             guard let store else { return answer(nil) }
             // Of all the keyboards that show it one types it: the file is locked for that, and
             // another process may hold the lock for a while. Never waited for on the main thread.
-            let asked = generation, now = clock()
+            let asked = place, now = clock()
             work { [weak self] in
-                let text = store.claimIncomingChipPayload(id: id, now: now)?.text
+                let payload = store.claimIncomingChipPayload(id: id, now: now)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        // Another field, the lock, or no keyboard: not where it was tapped.
-                        guard let self, self.generation == asked, self.context.isOpen else { return answer(nil) }
-                        answer(text)
+                        // It may have taken a while: another field, the lock, or no keyboard.
+                        guard let self, let payload, self.isStill(at: asked), self.context.takes(payload),
+                              payload.isFresh(at: self.clock()) else { return answer(nil) }
+                        answer(payload.text)
                     }
                 }
             }
@@ -169,14 +180,21 @@ public final class YapIncomingChipModel: ObservableObject {
             engine.finish(shown)
             saveRecord()
             update()
-            let asked = generation
+            let asked = place
             clipboard.read { [weak self] copied in
                 // Another field, the lock, or another copy: not what was tapped.
-                guard let self, self.generation == asked, self.context.isOpen, clipboard.changeCount == count
+                guard let self, self.isStill(at: asked), self.context.isOpen, clipboard.changeCount == count
                 else { return answer(nil) }
                 answer(copied.flatMap(offer.text(in:)))
             }
         }
+    }
+
+    /// The cursor is where it was when the chip was tapped, as far as the field says right now.
+    private func isStill(at asked: Int) -> Bool {
+        guard place == asked else { return false }
+        lookAgain?()
+        return place == asked
     }
 
     /// The chip's own ✕, or another chip was answered in its place.
@@ -194,13 +212,14 @@ public final class YapIncomingChipModel: ObservableObject {
 
     /// Another field: whatever is still being read was for the last one.
     public func fieldDidChange() {
-        generation += 1
+        place += 1
         if isTucked { isTucked = false }
     }
 
     /// The keyboard goes away. It holds no text from elsewhere while it is.
     public func end() {
         generation += 1
+        place += 1
         engine.dropWaiting()
         field = nil
         contentType = nil

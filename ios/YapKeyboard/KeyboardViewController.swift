@@ -72,6 +72,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
     /// Privacy Lock as it is now: the typing session notes nothing while it is on.
     var onPrivacyLockChanged: ((Bool) -> Void)?
+    /// `settings` was read since the keyboard came up. While it was away the lock may have been
+    /// turned on, and what `settings` says of it until then is what it was before.
+    private(set) var knowsPrivacyLock = false
+    /// It was read after the keyboard had come up.
+    var onPrivacyLockKnown: (() -> Void)?
     /// Yap saved something the keyboard goes by, in this file or in one beside it.
     var onKeyboardFilesChanged: (() -> Void)?
     /// A dictation is about to go in: the Studio may change it, hold it or have it pick a word.
@@ -104,7 +109,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// and 120Hz typing never stall the main thread on filesystem calls.
     private let ioQueue = DispatchQueue(label: "app.yap.keyboard.io", qos: .utility)
     private var preferencesReloadInFlight = false
-    private var settingsReloadInFlight = false
+    /// Goes up with every read of the settings: an answer that is overtaken is dropped.
+    private var settingsReads: UInt64 = 0
     private var warmthCheckInFlight = false
     /// Monotonic main-actor generation counters so an older queued `ioQueue` read can
     /// never overwrite a newer synchronous notification read or local write.
@@ -289,6 +295,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func keyboardDidDisappear() {
         isVisible = false
         isOnScreen = false
+        // Yap may change them before the keyboard is back: they are read again then, however
+        // soon that is, and an answer that is still on its way is not waited for.
+        knowsPrivacyLock = false
+        settingsLoadedAt = .distantPast
+        settingsReads &+= 1
         overrideExpiry?.cancel()
         warmthTimer?.invalidate()
         warmthTimer = nil
@@ -321,30 +332,43 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Reads `YapSettings` again, unless it was read more recently than `minimumInterval`.
     func reloadSettings(minimumInterval: TimeInterval = 0) {
         let now = Date()
-        guard now.timeIntervalSince(settingsLoadedAt) >= minimumInterval else { return }
+        let age = now.timeIntervalSince(settingsLoadedAt)
+        guard age < 0 || age >= minimumInterval else {
+            knowsPrivacyLock = isVisible
+            return
+        }
         settingsLoadedAt = now
+        settingsReads &+= 1
+        settingsGeneration &+= 1
         if minimumInterval > 0 {
-            guard !settingsReloadInFlight else { return }
-            settingsReloadInFlight = true
-            settingsGeneration &+= 1
-            let generation = settingsGeneration
+            let read = settingsReads, generation = settingsGeneration
             let store = self.store
             ioQueue.async { [weak self] in
                 let loaded = store.loadSettings()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.settingsReloadInFlight = false
-                        guard self.settingsGeneration == generation else { return }
-                        if loaded != self.settings { self.settings = loaded }
+                        guard let self, self.settingsReads == read else { return }
+                        guard self.settingsGeneration == generation else {
+                            // Changed from here while it was read. This may be from before that,
+                            // and the lock is not known yet: once more.
+                            self.settingsLoadedAt = .distantPast
+                            return self.reloadSettings(minimumInterval: minimumInterval)
+                        }
+                        self.adopt(loaded)
                     }
                 }
             }
             return
         }
-        settingsGeneration &+= 1
-        let loaded = store.loadSettings()
+        adopt(store.loadSettings())
+    }
+
+    /// The settings as they are in the store at this moment.
+    private func adopt(_ loaded: YapSettings) {
         if loaded != settings { settings = loaded }
+        guard isVisible, !knowsPrivacyLock else { return }
+        knowsPrivacyLock = true
+        onPrivacyLockKnown?()
     }
 
     /// Memory is short: the transcript goes. It is read again if Catch-Up is still open
@@ -851,14 +875,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func finish() {
-        guard var request = activeRequest else {
+        // Where the finger lifts does not say where the text is wanted: that is where it was asked
+        // for, and the cursor may be in another chat by now.
+        checkFieldOfRequest()
+        guard let request = activeRequest else {
             refreshIdlePhase()
             return
         }
-        // Finishing from the keyboard says where the text is wanted: here.
-        request.anchor = currentAnchor?() ?? request.anchor
-        activeRequest = request
-        store.savePendingKeyboardRequest(request)
         let requestId = request.id
         log("finish", ["request": requestId])
         store.postKeyboardCommand(YapKeyboardCommand(
@@ -873,6 +896,20 @@ final class KeyboardExtensionViewModel: ObservableObject {
             model.refreshIdlePhase()
             model.flash("Yap didn't answer")
         }
+    }
+
+    /// Whether the cursor is still in the field the dictation was asked for in. Once it was not,
+    /// the text is not typed by itself any more, not even back in that field: it waits behind
+    /// Insert and Discard. A trip to Yap is another matter: iOS gives the field a new name for
+    /// it, and `YapPendingDeliveryLogic` weighs what else there is.
+    private func checkFieldOfRequest() {
+        guard isVisible, isOnScreen, var request = activeRequest, request.wake == nil,
+              let asked = request.anchor, let here = currentAnchor?(), asked.isAnotherField(than: here) else { return }
+        log("field_changed", ["request": request.id])
+        request.anchor = nil
+        activeRequest = request
+        // A keyboard that is started again has to ask as well.
+        store.savePendingKeyboardRequest(request)
     }
 
     private func cancel() {
@@ -1045,6 +1082,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     // MARK: - Session Updates From The Host App
 
     func refreshSession() {
+        checkFieldOfRequest()
         guard let request = activeRequest else {
             refreshIdlePhase()
             return
@@ -1164,7 +1202,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         if inkRequest == request.id {
             // What the app shows now, and not what it was handed.
-            let state = inkState?() ?? .none
+            var state = inkState?() ?? .none
+            if state == .live, request.anchor == nil {
+                // The field is not what it was when they went in: they stay, and the rest is asked
+                // about.
+                leaveInk?()
+                state = .none
+            }
             if let inkLeft { return placeRest(of: text, after: inkLeft, for: request, completedAt: completedAt) }
             switch state {
             case .live:
@@ -1361,6 +1405,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Called whenever the text or the selection changes. The cursor moving, an edit, or a
     /// different field make Undo unsafe: it is switched off before it can be pressed.
     func documentChanged() {
+        checkFieldOfRequest()
         scheduleUndoCheck()
         checkWhetherSent()
         // A different field: say so at once, so an Action Button dictation is not aimed
@@ -1903,6 +1948,7 @@ final class KeyboardViewController: UIInputViewController {
             typing?.isPrivacyLocked = isLocked
             self?.syncLexicons()
         }
+        viewModel.onPrivacyLockKnown = { [weak self] in self?.syncLexicons() }
         viewModel.onStoreUpdated = { [weak typing] in
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
@@ -1989,10 +2035,16 @@ final class KeyboardViewController: UIInputViewController {
     /// keyboard's own defaults, so that one that was answered is not offered again.
     private func makeIncomingChips() -> YapIncomingChipModel {
         let memory = YapKeyboardMemory(store: store)
-        return YapIncomingChipModel(
+        let incoming = YapIncomingChipModel(
             store: store, clipboard: YapSystemIncomingClipboard(), record: memory.clipboardRecord,
             save: { memory.clipboardRecord = $0 }, worker: Self.keptRunning(on: "app.yap.keyboard.incoming")
         )
+        // Not every app says at once that its field has become another.
+        incoming.lookAgain = { [weak self] in
+            guard let self, self.viewModel.isVisible else { return }
+            self.fieldIsNow(self.currentField())
+        }
+        return incoming
     }
 
     /// The words of a dictation, in the field while it is taken.
@@ -2072,6 +2124,8 @@ final class KeyboardViewController: UIInputViewController {
         typing?.incoming.hasFullAccess = fullAccess
         surface?.deck.hardwareStyle = viewModel.settings.hardwareDeckStyle
         typing?.feedback.soundPack = viewModel.settings.soundPack
+        // Nothing of an earlier time is offered before the lock is known to be off still.
+        if !viewModel.knowsPrivacyLock { typing?.dropLexicons() }
         typing?.begin(field: currentField())
         if typing?.field.sensitivity == .restricted { viewModel.enteredRestrictedField() }
         // A keypad has no rows over it, and a password has no Reed.
@@ -2109,6 +2163,7 @@ final class KeyboardViewController: UIInputViewController {
         // Nor does a dictation held on the bar's microphone: it ends as a lift would.
         viewModel.voiceHoldInterrupted()
         typing?.end()
+        typing?.dropLexicons()
         lexiconRequest += 1
         lexiconsLoaded = false
         lexiconPlace = nil
@@ -2243,11 +2298,13 @@ final class KeyboardViewController: UIInputViewController {
     ///
     /// Every other field, and every change of what a field says of itself, is a new place: an
     /// answer that was asked for in the last one is dropped when it comes, and asked for again.
+    /// A keyboard that comes back has none until it has read that Privacy Lock is off.
     private func syncLexicons() {
         guard viewModel.isVisible, let typing else { return }
         let place = LexiconPlace(
             document: viewModel.currentDocumentID?(), traits: typing.field.traits, contentType: typing.field.contentType,
-            sensitivity: typing.field.sensitivity, isPrivacyLocked: typing.isPrivacyLocked
+            sensitivity: typing.field.sensitivity,
+            isPrivacyLocked: typing.isPrivacyLocked || !viewModel.knowsPrivacyLock
         )
         if place != lexiconPlace {
             lexiconPlace = place
@@ -2263,7 +2320,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private var mayLoadLexicons: Bool {
         guard let typing else { return false }
-        return typing.field.sensitivity == .ordinary && typing.mayHoldLexicons
+        return viewModel.knowsPrivacyLock && typing.field.sensitivity == .ordinary && typing.mayHoldLexicons
     }
 
     /// Contact names and text replacements from the system, and the corrections Yap has
