@@ -110,6 +110,9 @@
 		B5B0A2000000000000000001 /* YapArtworkCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000001 /* YapArtworkCache.swift */; };
 		B5B0A2000000000000000002 /* YapVibesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000002 /* YapVibesModel.swift */; };
 		C7A0A2000000000000000001 /* YapVisualCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000001 /* YapVisualCaptureService.swift */; };
+		11B0A2000000000000000003 /* YapLipReadingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000003 /* YapLipReadingSheet.swift */; };
+		11B0A2000000000000000002 /* YapLipReadingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000002 /* YapLipReadingService.swift */; };
+		11B0A2000000000000000001 /* YapLipCaptureEngines.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000001 /* YapLipCaptureEngines.swift */; };
 		C7A0A2000000000000000002 /* YapVisualMediaSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000002 /* YapVisualMediaSync.swift */; };
 		C7A0A2000000000000000003 /* YapCameraCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000003 /* YapCameraCaptureView.swift */; };
 		C7A0A2000000000000000004 /* YapVisualMomentViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000004 /* YapVisualMomentViews.swift */; };
@@ -143,6 +146,7 @@
 		86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 70FE0AA812CF05A2FA756D96 /* YapCore */; };
 		236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8F23D00137E3F364E4BEBC4C /* FluidAudio */; };
 		C7A0A4000000000000000001 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000001 /* YapVision */; };
+		11B0A2000000000000000010 /* ARKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000010 /* ARKit.framework */; };
 		DB10A4000000000000000001 /* YapTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = DB10A3000000000000000001 /* YapTelemetry */; };
 		DB10A4000000000000000002 /* YapTelemetry in Frameworks */ = {isa = PBXBuildFile; productRef = DB10A3000000000000000002 /* YapTelemetry */; };
 		C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */; };
@@ -380,6 +384,10 @@
 		B5B0A1000000000000000001 /* YapArtworkCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapArtworkCache.swift"; path = "Yap/Services/YapArtworkCache.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000002 /* YapVibesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibesModel.swift"; path = "Yap/Services/YapVibesModel.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000001 /* YapVisualCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureService.swift"; path = "Yap/Services/YapVisualCaptureService.swift"; sourceTree = "<group>"; };
+		11B0A1000000000000000003 /* YapLipReadingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLipReadingSheet.swift"; path = "Yap/Views/YapLipReadingSheet.swift"; sourceTree = "<group>"; };
+		11B0A1000000000000000010 /* ARKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ARKit.framework; path = System/Library/Frameworks/ARKit.framework; sourceTree = SDKROOT; };
+		11B0A1000000000000000002 /* YapLipReadingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLipReadingService.swift"; path = "Yap/Services/YapLipReadingService.swift"; sourceTree = "<group>"; };
+		11B0A1000000000000000001 /* YapLipCaptureEngines.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLipCaptureEngines.swift"; path = "Yap/Services/YapLipCaptureEngines.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000002 /* YapVisualMediaSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualMediaSync.swift"; path = "Yap/Services/YapVisualMediaSync.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000003 /* YapCameraCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureView.swift"; path = "Yap/Views/YapCameraCaptureView.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000004 /* YapVisualMomentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualMomentViews.swift"; path = "Yap/Views/YapVisualMomentViews.swift"; sourceTree = "<group>"; };
@@ -512,6 +520,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				11B0A2000000000000000010 /* ARKit.framework in Frameworks */,
 				86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */,
 				236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */,
 				C7A0A4000000000000000001 /* YapVision in Frameworks */,
@@ -565,6 +574,7 @@
 				A2797301B71BA7D17245CB63 /* YapLiveActivity */,
 				D9A100000000000000000027 /* YapLockedCameraCapture */,
 				89D714559EF5E89DEEDEE9C2 /* YapCoreTests */,
+				11B0A1000000000000000011 /* Frameworks */,
 				00C45FD35CB0F9C5F764F070 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -629,6 +639,9 @@
 				B5B0A1000000000000000004 /* VibesTabView.swift */,
 				B5B0A1000000000000000005 /* VibeDetailViews.swift */,
 				C7A0A1000000000000000001 /* YapVisualCaptureService.swift */,
+				11B0A1000000000000000003 /* YapLipReadingSheet.swift */,
+				11B0A1000000000000000002 /* YapLipReadingService.swift */,
+				11B0A1000000000000000001 /* YapLipCaptureEngines.swift */,
 				C7A0A1000000000000000002 /* YapVisualMediaSync.swift */,
 				C7A0A1000000000000000003 /* YapCameraCaptureView.swift */,
 				C7A0A1000000000000000004 /* YapVisualMomentViews.swift */,
@@ -830,6 +843,14 @@
 				52809249494931068925CA93 /* YapCoreTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		11B0A1000000000000000011 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				11B0A1000000000000000010 /* ARKit.framework */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -1122,6 +1143,9 @@
 				B5B0A2000000000000000004 /* VibesTabView.swift in Sources */,
 				B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */,
 				C7A0A2000000000000000001 /* YapVisualCaptureService.swift in Sources */,
+				11B0A2000000000000000003 /* YapLipReadingSheet.swift in Sources */,
+				11B0A2000000000000000002 /* YapLipReadingService.swift in Sources */,
+				11B0A2000000000000000001 /* YapLipCaptureEngines.swift in Sources */,
 				C7A0A2000000000000000002 /* YapVisualMediaSync.swift in Sources */,
 				C7A0A2000000000000000003 /* YapCameraCaptureView.swift in Sources */,
 				C7A0A2000000000000000004 /* YapVisualMomentViews.swift in Sources */,

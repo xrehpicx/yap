@@ -27,6 +27,9 @@ struct YapKeyboardDrawerPanel: View {
     let onInsert: (String) -> Void
     let onDelete: () -> Void
     let onDeleteWord: () -> Void
+    /// Opens Silent Lip-Reading in Yap: a keyboard may not use the camera. Without it there
+    /// is no tile for it.
+    var onLipRead: (() -> Void)?
 
     private var stripHeight: CGFloat { isCompact ? 34 : 42 }
 
@@ -82,6 +85,17 @@ struct YapKeyboardDrawerPanel: View {
                     model.show(drawer)
                 }
                 .accessibilityIdentifier("yap_keyboard_drawer_\(drawer.rawValue)")
+            }
+            if let onLipRead {
+                YapDrawerTab(
+                    symbolName: "mouth", title: "Silent Lip-Read", isOn: false, height: stripHeight, palette: palette
+                ) {
+                    feedback.tap()
+                    model.close()
+                    onLipRead()
+                }
+                .accessibilityHint("Opens Yap to read your lips")
+                .accessibilityIdentifier("yap_keyboard_drawer_lip_read")
             }
             if coversLetters {
                 YapRepeatingKey(
