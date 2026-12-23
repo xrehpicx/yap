@@ -2197,6 +2197,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
         streams = PhoneSyncStreamStore(now: host.now)
         identity = PhoneSyncIdentity(url: stateURL.deletingLastPathComponent().appendingPathComponent("phone-sync-identity"))
         approvals.onChange = { [weak self] in self?.onChange?() }
+        media.onKept = { [ledger] id, device in
+            // A photo that is here is kept whether or not the history could say so.
+            _ = try? ledger.record(
+                peer: SyncPeer(id: device.deviceId, name: device.deviceName, kind: .iPhone),
+                items: [SyncLedgerDiff.moment(id: id)], protocolVersion: PhoneSyncProtocol.version)
+        }
     }
 
     var macName: String { PhoneSyncText.clean(host.macName(), limit: 64) }

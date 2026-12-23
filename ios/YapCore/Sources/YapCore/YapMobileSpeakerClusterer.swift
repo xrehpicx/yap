@@ -15,7 +15,8 @@ import Foundation
 // "Speaker 2" the moment it is written down, and goes over all of them once more when the
 // meeting stops (`refined()`): fragments of one voice are joined, a one-word stray is
 // given to whoever it sounds like, and the speakers are numbered in the order they first
-// spoke. Only the voiceprints are kept, and only while the meeting is being recorded.
+// spoke. Only the voiceprints are kept, and only while the meeting is being recorded, unless
+// the user turned on People & Voices: `YapPeopleStore`.
 
 // MARK: - Voiceprints
 
@@ -392,7 +393,8 @@ public struct YapMobileSpeakerClusterer: Sendable {
 
 /// The speakers of the meeting being recorded: which turn was whose, and what the user
 /// has called them so far. Lives for as long as the recording does, and is thrown away
-/// with every voiceprint in it once the meeting is saved.
+/// with every voiceprint in it once the meeting is saved. What a speaker sounded like is
+/// kept after that only for somebody who asked Yap to remember people (`YapPeopleStore`).
 public struct YapMeetingSpeakerSession: Sendable {
     public let meetingID: UUID
     public private(set) var clusterer: YapMobileSpeakerClusterer?
@@ -449,6 +451,32 @@ public struct YapMeetingSpeakerSession: Sendable {
     /// the user does while it is being worked out can make it out of date.
     public func refinedAssignments() -> [YapMobileSpeakerClusterer.Assignment] {
         clusterer?.refined() ?? []
+    }
+
+    /// What each speaker sounded like, and which turns were theirs: what is kept of a meeting's
+    /// voices when the user has asked Yap to remember people. From the utterances long enough
+    /// to say something about a voice.
+    public func heardVoices(_ assignments: [YapMobileSpeakerClusterer.Assignment], heardAt: Date) -> [YapHeardVoice] {
+        guard let clusterer else { return [] }
+        let speakers = Dictionary(assignments.map { ($0.turnID, $0.speaker) }, uniquingKeysWith: { a, _ in a })
+        var sums: [Int: (cluster: YapMobileSpeakerClusterer.Cluster, turns: [UUID], seconds: Double)] = [:]
+        for observation in clusterer.observations {
+            guard let speaker = speakers[observation.turnID] else { continue }
+            var sum = sums[speaker] ?? (.init(sum: [], weight: 0, count: 0), [], 0)
+            sum.turns.append(observation.turnID)
+            sum.seconds += observation.seconds
+            if observation.seconds >= clusterer.config.minSeedSeconds {
+                sum.cluster.add(observation.vector, weight: observation.seconds)
+            }
+            sums[speaker] = sum
+        }
+        return sums.sorted { $0.key < $1.key }.compactMap { _, sum in
+            guard sum.cluster.count > 0 else { return nil }
+            return YapHeardVoice(
+                conversationID: meetingID, turnIDs: sum.turns, engine: clusterer.engine, vector: sum.cluster.centroid,
+                speechSeconds: sum.seconds, heardAt: heardAt
+            )
+        }
     }
 
     /// The names the turns should have now that the meeting is over, by turn. Only the

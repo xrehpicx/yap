@@ -1,0 +1,580 @@
+import Foundation
+
+/// A person as People & Voices shows them.
+public struct YapPersonSummary: Equatable, Identifiable, Sendable, YapPrivateContent {
+    public struct Conversation: Equatable, Identifiable, Sendable {
+        public var id: UUID
+        public var title: String
+        public var at: Date
+        /// Their share of the words, 0 to 1.
+        public var talkShare: Double
+        public var turnCount: Int
+    }
+
+    /// The voiceprint's id, or "name:" and the name of somebody known by name only.
+    public var id: String
+    public var name: String
+    public var isYou: Bool
+    public var strength: YapVoiceStrength
+    /// Newest first.
+    public var conversations: [Conversation]
+    public var record: YapRecognitionRecord
+    /// What they were heard talking about, from their voiceprint.
+    public var topics: [String]
+
+    public var profileID: String? { id.hasPrefix(YapPeopleLibrary.nameOnlyPrefix) ? nil : id }
+    public var lastHeard: Date? { conversations.first?.at }
+}
+
+/// What a card shows of one voice.
+public struct YapVoiceDetail: Equatable, Sendable, YapPrivateContent {
+    public var id: String
+    public var conversationID: UUID
+    public var conversationTitle: String
+    public var heardAt: Date
+    /// The longest turns first: which one to play, and what to read when there is no audio.
+    public var turnIDs: [UUID]
+    public var quotes: [String]
+}
+
+/// People & Voices as it is now.
+public struct YapPeopleContents: Equatable, Sendable, YapPrivateContent {
+    public var you: YapPersonSummary?
+    public var people: [YapPersonSummary] = []
+    public var cards: [YapVoiceGroup] = []
+    public var details: [String: YapVoiceDetail] = [:]
+    public var recentUnnamedTurns = 0
+    public var reminder = YapSortReminderState()
+    /// The user has asked Yap to remember voices.
+    public var remembersVoices = false
+
+    public init() {}
+
+    public var choices: [YapVoiceCandidate] { people.map { YapVoiceCandidate(personID: $0.id, name: $0.name, score: 0) } }
+
+    public func details(of card: YapVoiceGroup) -> [YapVoiceDetail] { card.voices.compactMap { details[$0.id] } }
+}
+
+public enum YapPeopleError: Error, Equatable, Sendable {
+    /// Privacy Lock is on. Nothing was read or changed.
+    case locked
+    case emptyName
+    /// The voice has a name by now, or its meeting is gone.
+    case changed
+}
+
+/// How an answer is taken back.
+public struct YapSortReceipt: Equatable, Sendable, YapPrivateContent {
+    struct Lesson: Equatable, Sendable {
+        var before: YapVoiceprintProfile?
+        var after: YapVoiceprintProfile
+    }
+
+    /// What each turn was called before.
+    var labels: [UUID: String] = [:]
+    var given: String?
+    var verdicts: [String: YapVoiceVerdict?] = [:]
+    var answers: [String: YapRecognitionAnswer?] = [:]
+    /// None or one: a card names one person.
+    var lessons: [Lesson] = []
+    var taught: [Set<UUID>] = []
+}
+
+/// The people and voices of the meetings recorded on this iPhone, put together from the turns, the
+/// voiceprints and `YapPeopleStore`. While Privacy Lock is on it reads nothing and changes nothing.
+///
+/// Turns are read and written in one step each: call it where the app writes its turns, the main
+/// thread.
+public final class YapPeopleLibrary {
+    static let nameOnlyPrefix = "name:"
+    /// What the user is called in a transcript.
+    public static let selfName = "You"
+
+    private let store: YapSharedStore
+    public let voiceprints: YapVoiceprintStore
+    public let memory: YapPeopleStore
+    private let isLocked: () -> Bool
+
+    public init(
+        store: YapSharedStore, voiceprints: YapVoiceprintStore, memory: YapPeopleStore, isLocked: @escaping () -> Bool
+    ) {
+        self.store = store
+        self.voiceprints = voiceprints
+        self.memory = memory
+        self.isLocked = isLocked
+    }
+
+    /// `<meeting>:<speaker 2>`.
+    static func voiceID(_ meeting: UUID, _ label: String) -> String {
+        "\(meeting.uuidString.lowercased()):\(YapSpeakerPalette.normalized(label))"
+    }
+
+    private static func conversation(of voiceID: String) -> UUID? { UUID(uuidString: String(voiceID.prefix(36))) }
+
+    /// Forgets what was read into memory.
+    public func releaseMemory() {
+        voiceprints.releaseMemory()
+        memory.releaseMemory()
+    }
+
+    // MARK: Reading
+
+    private struct Speaker {
+        var meeting: UUID
+        var label: String
+        var turns: [YapTranscriptTurn] = []
+        var words = 0
+    }
+
+    private static func speakers(in turns: [YapTranscriptTurn]) -> [Speaker] {
+        var speakers: [String: Speaker] = [:]
+        for turn in turns where turn.origin != .mac && turn.duplicateOfTurnID == nil {
+            guard let meeting = turn.sessionId else { continue }
+            let id = voiceID(meeting, turn.speaker)
+            speakers[id, default: Speaker(meeting: meeting, label: turn.speaker)].turns.append(turn)
+            speakers[id]?.words += YapLocalVibesBuilder.wordCount(turn.text)
+        }
+        return speakers.sorted { $0.key < $1.key }.map(\.value)
+    }
+
+    /// Voices are told apart by the turns that were theirs, so one is found again whatever its
+    /// speaker is called by now.
+    private static func heard(_ speaker: Speaker, in voices: [YapHeardVoice]) -> YapHeardVoice? {
+        let turns = Set(speaker.turns.map(\.id))
+        return voices.filter { $0.conversationID == speaker.meeting }
+            .map { (voice: $0, shared: $0.turnIDs.filter(turns.contains).count) }
+            .filter { $0.shared * 2 > $0.voice.turnIDs.count }
+            .max { $0.shared < $1.shared }?.voice
+    }
+
+    private static func seconds(_ speaker: Speaker, _ heard: YapHeardVoice?) -> Double {
+        // Without a voice kept, how long somebody spoke is judged by what they said.
+        heard?.speechSeconds ?? Double(speaker.words) / YapLocalVibesBuilder.wordsPerSecond
+    }
+
+    /// - Parameter recording: the meeting being recorded, whose speakers are not settled yet.
+    public func contents(recording: UUID? = nil, now: Date = Date()) -> YapPeopleContents {
+        var contents = YapPeopleContents()
+        guard !isLocked() else { return contents }
+        let kept = (try? memory.load()) ?? YapPeopleStore.Content()
+        let profiles = voiceprints.profiles(privacyLockEnabled: false)
+        contents.reminder = kept.reminder
+        contents.remembersVoices = voiceprints.isOptedIn
+        let sessions = Dictionary(store.loadMeetings().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let speakers = Self.speakers(in: store.loadTurns()).filter { $0.meeting != recording && sessions[$0.meeting] != nil }
+        let words = Dictionary(grouping: speakers, by: \.meeting).mapValues { $0.reduce(0) { $0 + $1.words } }
+
+        var unsorted: [YapUnsortedVoice] = []
+        var conversations: [String: (name: String, list: [YapPersonSummary.Conversation])] = [:]
+        for speaker in speakers {
+            guard let session = sessions[speaker.meeting], let first = speaker.turns.first else { continue }
+            let id = Self.voiceID(speaker.meeting, speaker.label)
+            guard YapSpeakerLabel.isGenerated(speaker.label) else {
+                let key = YapSpeakerPalette.isYou(speaker.label) ? "you" : YapVoiceprintProfile.nameKey(speaker.label)
+                conversations[key, default: (speaker.label, [])].list.append(.init(
+                    id: speaker.meeting, title: session.title, at: session.startedAt,
+                    talkShare: Double(speaker.words) / Double(max(1, words[speaker.meeting] ?? 0)), turnCount: speaker.turns.count
+                ))
+                continue
+            }
+            // "Speaker" alone is what a turn is called when nobody was told apart.
+            guard YapSpeakerPalette.normalized(speaker.label) != YapSpeakerPalette.normalized(YapSpeakerLabel.unknown) else { continue }
+            let heard = Self.heard(speaker, in: kept.voices)
+            let verdict = kept.verdicts[id]
+            // Only the speaker model's voices can be held against another conversation's.
+            let vector = heard?.engine == .neural ? heard?.vector : nil
+            unsorted.append(YapUnsortedVoice(
+                id: id, conversationID: speaker.meeting.uuidString, heardAt: first.timestamp,
+                speechSeconds: Self.seconds(speaker, heard), turnCount: speaker.turns.count, vector: vector,
+                space: vector == nil ? nil : YapVoiceprintMath.modelVersion,
+                candidates: vector.map { Self.candidates($0, profiles) } ?? [], skips: verdict?.skips ?? 0,
+                isNotAPerson: verdict?.isNotAPerson ?? false
+            ))
+            let longest = speaker.turns.sorted {
+                let a = YapLocalVibesBuilder.wordCount($0.text), b = YapLocalVibesBuilder.wordCount($1.text)
+                return a != b ? a > b : $0.timestamp < $1.timestamp
+            }
+            contents.details[id] = YapVoiceDetail(
+                id: id, conversationID: speaker.meeting, conversationTitle: session.title, heardAt: first.timestamp,
+                turnIDs: longest.prefix(3).map(\.id), quotes: longest.prefix(3).map(\.text)
+            )
+        }
+
+        contents.cards = YapQuickSort.cards(unsorted)
+        let shown = Set(contents.cards.flatMap(\.voices).map(\.id))
+        contents.details = contents.details.filter { shown.contains($0.key) }
+        let since = now.addingTimeInterval(-YapSortReminder.turnWindow)
+        contents.recentUnnamedTurns = contents.cards.flatMap(\.voices).filter { $0.heardAt >= since }.reduce(0) { $0 + $1.turnCount }
+
+        func summary(_ id: String, _ name: String, _ key: String, _ profile: YapVoiceprintProfile?) -> YapPersonSummary {
+            YapPersonSummary(
+                id: id, name: name, isYou: key == "you", strength: YapVoiceStrength(samples: profile?.sampleCount ?? 0),
+                conversations: (conversations[key]?.list ?? []).sorted { ($0.at, $0.id.uuidString) > ($1.at, $1.id.uuidString) },
+                record: YapRecognitionRecord(
+                    answers: kept.answers.values.filter { $0.personID == id }.sorted { $0.at < $1.at }.map(\.wasRight)
+                ),
+                topics: profile?.heardTopics ?? []
+            )
+        }
+        var seen = Set<String>()
+        for profile in profiles {
+            let isYou = YapSpeakerPalette.isYou(profile.displayName)
+            let key = isYou ? "you" : YapVoiceprintProfile.nameKey(profile.displayName)
+            seen.insert(key)
+            let person = summary(profile.id, profile.displayName, key, profile)
+            if isYou { contents.you = person } else { contents.people.append(person) }
+        }
+        for (key, found) in conversations where !seen.contains(key) {
+            let person = summary(Self.nameOnlyPrefix + key, found.name, key, nil)
+            if key == "you" { contents.you = person } else { contents.people.append(person) }
+        }
+        contents.people.sort { a, b in
+            let first = a.lastHeard ?? .distantPast, second = b.lastHeard ?? .distantPast
+            return first != second ? first > second : a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+        return contents
+    }
+
+    private static func candidates(_ vector: [Float], _ profiles: [YapVoiceprintProfile]) -> [YapVoiceCandidate] {
+        profiles.compactMap { profile in
+            guard let score = YapVoiceprintMath.cosine(vector, profile.centroid), score > 0 else { return nil }
+            return YapVoiceCandidate(
+                personID: profile.id, name: profile.displayName, score: Double(score), isSelf: YapSpeakerPalette.isYou(profile.displayName)
+            )
+        }
+    }
+
+    /// New voices of one meeting that can be sorted.
+    public func newVoices(in meeting: UUID, contents: YapPeopleContents) -> Int {
+        contents.cards.flatMap(\.voices).filter { $0.conversationID == meeting.uuidString && $0.skips == 0 }.count
+    }
+
+    // MARK: After a meeting
+
+    /// Keeps what a saved meeting's speakers sounded like, for somebody who opted in, and names
+    /// those Yap is sure of. Returns how many turns got a name.
+    @discardableResult
+    public func remember(_ voices: [YapHeardVoice], now: Date = Date()) throws -> Int {
+        guard voiceprints.isOptedIn, !voices.isEmpty else { return 0 }
+        var voices = voices
+        var renames: [(voice: YapHeardVoice, name: String)] = []
+        if !isLocked() {
+            for index in voices.indices where voices[index].engine == .neural && voices[index].speechSeconds >= YapQuickSort.minimumSeconds {
+                guard let match = voiceprints.match(voices[index].vector, privacyLockEnabled: false).match else { continue }
+                voices[index].recognizedAs = match.profileID
+                renames.append((voices[index], YapSpeakerPalette.isYou(match.label) ? Self.selfName : match.label))
+            }
+        }
+        // Two speakers of one meeting are not both the same person: they were told apart. Better
+        // neither than the wrong one.
+        let names = Dictionary(grouping: renames, by: \.name)
+        renames.removeAll { (names[$0.name]?.count ?? 0) > 1 }
+
+        var turns = store.loadTurns()
+        var changed = 0
+        var named = Set<[UUID]>()
+        for rename in renames {
+            let ids = Set(rename.voice.turnIDs)
+            // Somebody the user has named already is who they said.
+            let theirs = turns.filter { ids.contains($0.id) }
+            guard !theirs.isEmpty, theirs.allSatisfy({ YapSpeakerLabel.isGenerated($0.speaker) }) else { continue }
+            let meeting = theirs[0].sessionId
+            guard !turns.contains(where: {
+                $0.sessionId == meeting && YapSpeakerPalette.normalized($0.speaker) == YapSpeakerPalette.normalized(rename.name)
+            }) else { continue }
+            named.insert(rename.voice.turnIDs)
+            for index in turns.indices where ids.contains(turns[index].id) {
+                turns[index].speaker = rename.name
+                changed += 1
+            }
+        }
+        for index in voices.indices where !named.contains(voices[index].turnIDs) { voices[index].recognizedAs = nil }
+        try memory.change { content in
+            let meetings = Set(voices.compactMap(\.conversationID))
+            content.voices.removeAll { $0.conversationID.map(meetings.contains) == true }
+            content.voices += voices
+        }
+        if changed > 0 { store.saveTurns(turns) }
+        return changed
+    }
+
+    /// The meeting was deleted: so is what its voices sounded like. What the user had it teach stays
+    /// with that person, and no longer says where it is from.
+    public func forget(meeting: UUID) throws {
+        try memory.change { content in
+            content.voices.removeAll { $0.conversationID == meeting && $0.taughtTo == nil }
+            for index in content.voices.indices where content.voices[index].conversationID == meeting {
+                content.voices[index].conversationID = nil
+                content.voices[index].turnIDs = []
+            }
+            let prefix = meeting.uuidString.lowercased() + ":"
+            content.verdicts = content.verdicts.filter { !$0.key.hasPrefix(prefix) }
+            content.answers = content.answers.filter { !$0.key.hasPrefix(prefix) }
+        }
+    }
+
+    /// The user named a speaker on the meeting's own page: that teaches as much as a card does.
+    /// Called after the turns have the name.
+    public func noteNamed(meeting: UUID, from old: String, to name: String, now: Date = Date()) throws {
+        guard !isLocked() else { return }
+        let turns = store.loadTurns().filter { $0.sessionId == meeting }
+        let speaker = Speaker(meeting: meeting, label: name, turns: turns.filter {
+            YapSpeakerPalette.normalized($0.speaker) == YapSpeakerPalette.normalized(name)
+        })
+        guard !speaker.turns.isEmpty, let heard = Self.heard(speaker, in: try memory.load().voices) else { return }
+        if let known = heard.recognizedAs {
+            let id = Self.voiceID(meeting, old), isRight = voiceprints.displayName(for: known, privacyLockEnabled: false)
+                .map { YapSpeakerPalette.normalized($0) == YapSpeakerPalette.normalized(name) } ?? false
+            try memory.change { $0.answers[id] = YapRecognitionAnswer(personID: known, wasRight: isRight, at: now) }
+        }
+        _ = try teach([heard], name: name, now: now)
+    }
+
+    // MARK: Answering
+
+    /// Names every voice of a card.
+    ///
+    /// - Parameter heard: the voices the user has listened to. Only those can strengthen a
+    ///   voiceprint: a name given on what was read, or for a voice that merely sounds alike,
+    ///   names the turns and teaches nothing.
+    public func name(_ card: YapVoiceGroup, _ typed: String, heard: Set<String>, now: Date = Date()) throws -> YapSortReceipt {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        guard let cleaned = YapSpeakerLabel.cleaned(typed), !YapSpeakerLabel.isGenerated(cleaned) else { throw YapPeopleError.emptyName }
+        let isMe = YapSpeakerPalette.isYou(cleaned)
+        // As the person is spelled already.
+        let known = voiceprints.profiles(privacyLockEnabled: false).map(\.displayName)
+        let name = isMe ? Self.selfName : known.first {
+            YapVoiceprintProfile.nameKey($0) == YapVoiceprintProfile.nameKey(cleaned)
+        } ?? cleaned
+
+        var receipt = YapSortReceipt(given: name)
+        let ids = Set(card.voices.map(\.id))
+        let before = store.loadTurns()
+        var turns = before
+        for index in turns.indices {
+            guard let meeting = turns[index].sessionId, turns[index].origin != .mac,
+                  ids.contains(Self.voiceID(meeting, turns[index].speaker)) else { continue }
+            receipt.labels[turns[index].id] = turns[index].speaker
+            turns[index].speaker = name
+        }
+        guard Set(before.filter { receipt.labels[$0.id] != nil }.compactMap { turn in
+            turn.sessionId.map { Self.voiceID($0, turn.speaker) }
+        }) == ids else { throw YapPeopleError.changed }
+        store.saveTurns(turns)
+
+        do {
+            let named = Self.speakers(in: before).filter { heard.contains(Self.voiceID($0.meeting, $0.label)) && ids.contains(Self.voiceID($0.meeting, $0.label)) }
+            let voices = try memory.load().voices
+            let lesson = try teach(named.compactMap { Self.heard($0, in: voices) }, name: name, now: now)
+            receipt.lessons = lesson.lessons
+            receipt.taught = lesson.taught
+            try answer(card, with: name, now: now, &receipt)
+        } catch {
+            try? undo(receipt, now: now)
+            throw error
+        }
+        return receipt
+    }
+
+    /// Adds clean voices to a person's voiceprint. Not opted in, or not clean: nothing, and no
+    /// error, since the turns have their name either way.
+    private func teach(_ voices: [YapHeardVoice], name: String, now: Date) throws -> (lessons: [YapSortReceipt.Lesson], taught: [Set<UUID>]) {
+        guard voiceprints.isOptedIn else { return ([], []) }
+        var lessons: [YapSortReceipt.Lesson] = [], taught: [Set<UUID>: String] = [:]
+        for voice in voices where voice.engine == .neural && voice.taughtTo == nil && voice.speechSeconds >= YapQuickSort.minimumSeconds {
+            let before = voiceprints.profiles(privacyLockEnabled: false).first {
+                YapVoiceprintProfile.nameKey($0.displayName) == YapVoiceprintProfile.nameKey(name)
+            }
+            // The first voice of the user's own has to come from the user, who reads a sentence.
+            if YapSpeakerPalette.isYou(name), before == nil { continue }
+            switch try voiceprints.confirm(name: name, embedding: voice.vector, now: now) {
+            case .created(let profile), .updated(let profile):
+                // One lesson, however many voices the card had.
+                lessons = [.init(before: lessons.isEmpty ? before : lessons[0].before, after: voiceprints.profile(id: profile.id) ?? profile)]
+                taught[Set(voice.turnIDs)] = profile.id
+            case .keptOut: continue
+            }
+        }
+        if !taught.isEmpty {
+            try memory.change { content in
+                for index in content.voices.indices {
+                    if let id = taught[Set(content.voices[index].turnIDs)] { content.voices[index].taughtTo = id }
+                }
+            }
+        }
+        return (lessons, Array(taught.keys))
+    }
+
+    public func markNotAPerson(_ card: YapVoiceGroup, now: Date = Date()) throws -> YapSortReceipt {
+        var receipt = try judge(card, now: now) { $0.isNotAPerson = true }
+        try answer(card, with: nil, now: now, &receipt)
+        return receipt
+    }
+
+    /// "Not sure". Said twice, the voice is parked.
+    public func skip(_ card: YapVoiceGroup, now: Date = Date()) throws -> YapSortReceipt {
+        try judge(card, now: now) { $0.skips += 1 }
+    }
+
+    private func judge(_ card: YapVoiceGroup, now: Date, _ change: (inout YapVoiceVerdict) -> Void) throws -> YapSortReceipt {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        return try memory.change { content in
+            var receipt = YapSortReceipt()
+            for voice in card.voices {
+                receipt.verdicts[voice.id] = .some(content.verdicts[voice.id])
+                var verdict = content.verdicts[voice.id] ?? YapVoiceVerdict(at: now)
+                verdict.at = now
+                change(&verdict)
+                content.verdicts[voice.id] = verdict
+            }
+            return receipt
+        }
+    }
+
+    /// Notes whether the card's guess was right.
+    private func answer(_ card: YapVoiceGroup, with name: String?, now: Date, _ receipt: inout YapSortReceipt) throws {
+        guard let guess = card.suggestion else { return }
+        let isRight = name.map { YapVoiceprintProfile.nameKey($0) == YapVoiceprintProfile.nameKey(guess.name) } ?? false
+        receipt.answers = try memory.change { content in
+            var before: [String: YapRecognitionAnswer?] = [:]
+            for voice in card.voices {
+                before[voice.id] = .some(content.answers[voice.id])
+                content.answers[voice.id] = YapRecognitionAnswer(personID: guess.personID, wasRight: isRight, at: now)
+            }
+            return before
+        }
+    }
+
+    /// Takes an answer back. A turn that has been called something else since stays that.
+    public func undo(_ receipt: YapSortReceipt, now: Date = Date()) throws {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        if !receipt.labels.isEmpty {
+            store.saveTurns(store.loadTurns().map { turn in
+                guard let old = receipt.labels[turn.id], turn.speaker == receipt.given else { return turn }
+                var back = turn
+                back.speaker = old
+                return back
+            })
+        }
+        let forgotten = Set(receipt.taught)
+        let left = try memory.change { content -> [YapHeardVoice] in
+            for index in content.voices.indices where forgotten.contains(Set(content.voices[index].turnIDs)) {
+                content.voices[index].taughtTo = nil
+            }
+            for (id, verdict) in receipt.verdicts { content.verdicts[id] = verdict }
+            for (id, answer) in receipt.answers { content.answers[id] = answer }
+            return content.voices
+        }
+        for lesson in receipt.lessons.reversed() where try !voiceprints.restore(lesson.before, insteadOf: lesson.after, now: now) {
+            // More was learned since: the voiceprint is made again from what is still theirs.
+            try voiceprints.relearn(id: lesson.after.id, from: left.filter { $0.taughtTo == lesson.after.id }.map(\.vector), now: now)
+        }
+    }
+
+    // MARK: People
+
+    /// Ten seconds of the user's own voice.
+    public func boost(_ vector: [Float], speechSeconds: Double, now: Date = Date()) throws -> YapVoiceprintConfirmation {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        let result = try voiceprints.confirm(name: Self.selfName, embedding: vector, now: now)
+        if case .keptOut = result { return result }
+        try memory.change { content in
+            content.voices.append(YapHeardVoice(
+                conversationID: nil, turnIDs: [], engine: .neural, vector: vector, speechSeconds: speechSeconds, heardAt: now,
+                taughtTo: result.profile.id
+            ))
+        }
+        return result
+    }
+
+    /// The user says that two people are one: the turns of `person` are `other`'s from now on.
+    public func merge(_ person: YapPersonSummary, into other: YapPersonSummary) throws {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        guard person.id != other.id, !person.isYou, !other.isYou else { throw YapPeopleError.changed }
+        switch (person.profileID, other.profileID) {
+        case (let dropped?, let kept?): try voiceprints.merge(dropped, into: kept)
+        case (let kept?, nil): try voiceprints.rename(id: kept, to: other.name)
+        default: break
+        }
+        let kept = other.profileID ?? person.profileID
+        try memory.change { content in
+            for index in content.voices.indices where content.voices[index].taughtTo == person.id { content.voices[index].taughtTo = kept }
+            for index in content.voices.indices where content.voices[index].recognizedAs == person.id { content.voices[index].recognizedAs = kept }
+            for (id, answer) in content.answers where answer.personID == person.id { content.answers[id]?.personID = kept ?? other.id }
+        }
+        rename(person.name, to: other.name, in: nil)
+    }
+
+    /// These conversations were not this person. Their voices are taken out of the voiceprint and
+    /// are unsorted again.
+    public func split(_ person: YapPersonSummary, conversations: Set<UUID>, now: Date = Date()) throws {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        var turns = store.loadTurns()
+        for meeting in conversations {
+            let taken = Set(turns.filter { $0.sessionId == meeting }.map { YapSpeakerPalette.normalized($0.speaker) })
+            let free = (0...).lazy.map(YapSpeakerLabel.generated).first { !taken.contains(YapSpeakerPalette.normalized($0)) }
+            for index in turns.indices where turns[index].sessionId == meeting && isNamed(turns[index], person) {
+                turns[index].speaker = free ?? YapSpeakerLabel.generated(0)
+            }
+        }
+        store.saveTurns(turns)
+        guard let id = person.profileID else { return }
+        let left = try memory.change { content -> (changed: Bool, voices: [YapHeardVoice]) in
+            var changed = false
+            for index in content.voices.indices {
+                guard let meeting = content.voices[index].conversationID, conversations.contains(meeting) else { continue }
+                if content.voices[index].taughtTo == id {
+                    content.voices[index].taughtTo = nil
+                    changed = true
+                }
+                if content.voices[index].recognizedAs == id { content.voices[index].recognizedAs = nil }
+            }
+            return (changed, content.voices.filter { $0.taughtTo == id })
+        }
+        if left.changed { try voiceprints.relearn(id: id, from: left.voices.map(\.vector), now: now) }
+    }
+
+    /// Deletes what Yap knows of a voice. The names in the transcripts stay.
+    public func forget(_ person: YapPersonSummary) throws {
+        guard let id = person.profileID else { return }
+        try voiceprints.delete(id: id)
+        try memory.change { content in
+            // Also the clips it was made from: from those it could be made again.
+            content.voices.removeAll { $0.taughtTo == id }
+            for index in content.voices.indices where content.voices[index].recognizedAs == id { content.voices[index].recognizedAs = nil }
+            content.answers = content.answers.filter { $0.value.personID != id }
+        }
+    }
+
+    /// Turns remembering voices on, or off: then every voice is deleted.
+    public func setRemembersVoices(_ on: Bool) throws {
+        if on { return try voiceprints.optIn() }
+        try voiceprints.optOut()
+        try memory.change { content in
+            content.voices = []
+            content.answers = [:]
+        }
+    }
+
+    private func isNamed(_ turn: YapTranscriptTurn, _ person: YapPersonSummary) -> Bool {
+        turn.origin != .mac && (person.isYou ? YapSpeakerPalette.isYou(turn.speaker)
+            : YapVoiceprintProfile.nameKey(turn.speaker) == YapVoiceprintProfile.nameKey(person.name))
+    }
+
+    private func rename(_ old: String, to new: String, in meetings: Set<UUID>?) {
+        let key = YapVoiceprintProfile.nameKey(old)
+        store.saveTurns(store.loadTurns().map { turn in
+            guard turn.origin != .mac, YapVoiceprintProfile.nameKey(turn.speaker) == key,
+                  meetings.map({ all in turn.sessionId.map(all.contains) ?? false }) ?? true else { return turn }
+            var next = turn
+            next.speaker = new
+            return next
+        })
+    }
+
+    // MARK: Reminders
+
+    public func changeReminder(_ change: (YapSortReminderState) -> YapSortReminderState) throws {
+        try memory.change { $0.reminder = change($0.reminder) }
+    }
+}

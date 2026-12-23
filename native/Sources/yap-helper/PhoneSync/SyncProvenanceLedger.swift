@@ -29,9 +29,11 @@ struct SyncLedgerItem: Codable, Equatable, Identifiable, Sendable {
         case vocabulary, replacement, snippet, correction, person
         /// Received and kept in history. Listed, never reverted from here.
         case dictation
+        /// A photo of a moment. Listed too, and deleted where it is shown.
+        case moment
 
         var isPerson: Bool { self == .person }
-        var isRevertible: Bool { self != .dictation }
+        var isRevertible: Bool { self != .dictation && self != .moment }
     }
 
     enum Change: String, Codable, Sendable { case add, update, remove }
@@ -178,7 +180,7 @@ struct SyncLedgerTargets {
         case .snippet: return readConfig().snippets[key]
         case .correction: return readLearned().entry(id: key).flatMap(Self.text(of:))
         case .person: return try person(item).flatMap(Self.text(of:))
-        case .dictation: return nil
+        case .dictation, .moment: return nil
         }
     }
 
@@ -212,7 +214,7 @@ struct SyncLedgerTargets {
         switch item.kind {
         case .vocabulary: item.position = readConfig().vocabulary.firstIndex { $0 == item.key } ?? item.position
         case .correction: item.position = readLearned().entries.firstIndex { $0.id == item.key } ?? item.position
-        case .replacement, .snippet, .person, .dictation: break
+        case .replacement, .snippet, .person, .dictation, .moment: break
         }
         return item
     }
@@ -259,7 +261,7 @@ struct SyncLedgerTargets {
                 }
                 try SpeakerVoiceprintStore.saveThrowing(entries, root: meetingsRoot)
             }
-        case .dictation: break
+        case .dictation, .moment: break
         }
     }
 
@@ -372,6 +374,14 @@ enum SyncLedgerDiff {
                 id: "dictation-\(SyncProvenanceLedger.hash(id).prefix(12))", kind: .dictation, change: .add, status: .added,
                 sourceId: id, sourceHash: SyncProvenanceLedger.hash(entry.text), baseHash: SyncProvenanceLedger.hash(nil))
         }
+    }
+
+    /// A photo that arrived. Its id and nothing about it: a caption or its text may be of a
+    /// conversation that is sealed later.
+    static func moment(id: String) -> SyncLedgerItem {
+        SyncLedgerItem(
+            id: "moment-\(SyncProvenanceLedger.hash(id).prefix(12))", kind: .moment, change: .add, status: .added,
+            sourceId: id, sourceHash: SyncProvenanceLedger.hash(id), baseHash: SyncProvenanceLedger.hash(nil))
     }
 }
 
@@ -718,19 +728,42 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     }
 
     /// Turns held items down, or takes applied ones back to what was there before.
+    ///
+    /// - Parameter overwritingEdits: also what was changed on this Mac since the sync, which is
+    ///   otherwise left as it is. Only for a user who was asked: never for an agent.
     @discardableResult
     func revert(
         _ syncId: String, items: [String]?, by agent: String? = nil, expectedBase: String? = nil, reason: String? = nil,
-        targets: SyncLedgerTargets
+        overwritingEdits: Bool = false, targets: SyncLedgerTargets
     ) throws -> Outcome {
         try decide(
             syncId, items: items, keep: false, agent: agent, expectedBase: expectedBase, reason: reason,
-            applyingProfiles: true, targets: targets)
+            applyingProfiles: true, overwritingEdits: overwritingEdits && agent == nil, targets: targets)
+    }
+
+    /// Whether what a sync brought can still be taken back.
+    func canRevert(_ receipt: SyncReceipt) -> Bool { !isExpired(receipt) }
+
+    /// The applied items of `receipt` that were changed on this Mac since: what has to be asked
+    /// about before they are taken back. The user's own voice is not among them, and is never
+    /// taken back at all.
+    func editedSince(_ receipt: SyncReceipt, targets: SyncLedgerTargets) -> Set<String> {
+        Set(receipt.items.filter { item in
+            guard item.kind.isRevertible, item.status == .added, (try? targets.isOwnVoice(item)) == false else { return false }
+            do {
+                _ = try change(item, keep: false, isExpired: isExpired(receipt), targets: targets)
+                return false
+            } catch SyncLedgerError.changedSince {
+                return true
+            } catch {
+                return false
+            }
+        }.map(\.id))
     }
 
     private func decide(
         _ syncId: String, items: [String]?, keep: Bool, agent: String?, expectedBase: String?, reason: String?,
-        applyingProfiles: Bool, targets: SyncLedgerTargets
+        applyingProfiles: Bool, overwritingEdits: Bool = false, targets: SyncLedgerTargets
     ) throws -> Outcome {
         let id = try show(syncId).syncId
         return try locked { folder in
@@ -762,7 +795,9 @@ final class SyncProvenanceLedger: @unchecked Sendable {
             var changes: [Change] = []
             for item in picked {
                 if !item.kind.isRevertible {
-                    outcome.skipped[item.id] = "a dictation is kept in history, and is deleted there"
+                    outcome.skipped[item.id] = item.kind == .moment
+                            ? "a photo is deleted where it is shown"
+                            : "a dictation is kept in history, and is deleted there"
                 } else if isSettled(item, keep: keep) {
                     outcome.skipped[item.id] = keep ? "already kept" : "already reverted"
                 } else if agent != nil, item.kind.isPerson {
@@ -771,7 +806,8 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                     outcome.skipped[item.id] = "a person's voice is taken only with --apply-profiles"
                 } else {
                     do {
-                        if let change = try change(item, keep: keep, isExpired: isExpired(receipt), targets: targets) {
+                        if let change = try change(
+                            item, keep: keep, isExpired: isExpired(receipt), overwritingEdits: overwritingEdits, targets: targets) {
                             changes.append(change)
                         }
                         outcome.applied.append(item.id)
@@ -835,7 +871,9 @@ final class SyncProvenanceLedger: @unchecked Sendable {
 
     /// What has to be written for `item`, or nil when it is that way already. Changes nothing.
     /// Throws rather than overwrite something the user changed since.
-    private func change(_ item: SyncLedgerItem, keep: Bool, isExpired: Bool, targets: SyncLedgerTargets) throws -> Change? {
+    private func change(
+        _ item: SyncLedgerItem, keep: Bool, isExpired: Bool, overwritingEdits: Bool = false, targets: SyncLedgerTargets
+    ) throws -> Change? {
         let isHeld = item.status == .needsReview
         // Turning down something that never took effect changes nothing here.
         if !keep, isHeld, item.interruptedBy == nil { return nil }
@@ -855,6 +893,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         }
         // Held, and the user has made something else of it since: turning it down leaves that alone.
         if !keep, isHeld { return nil }
+        if overwritingEdits, !keep { return Change(item: item, from: current, to: to) }
         throw SyncLedgerError.changedSince(item.id)
     }
 }

@@ -275,11 +275,12 @@ struct SpeakerAdaptationStore {
 
     // MARK: Forgetting and merging
 
-    /// Takes back all that these conversations taught.
-    func forget(sessionIds: Set<String>) {
+    /// Takes back all that these conversations taught, about everybody or about one person.
+    func forget(sessionIds: Set<String>, of profileId: String? = nil) {
         guard !sessionIds.isEmpty, FileManager.default.fileExists(atPath: url.path) else { return }
         change { profiles in
-            for i in profiles.indices where profiles[i].observations.contains(where: { sessionIds.contains($0.sessionId) }) {
+            for i in profiles.indices where (profileId == nil || profiles[i].id == profileId)
+                && profiles[i].observations.contains(where: { sessionIds.contains($0.sessionId) }) {
                 profiles[i].observations.removeAll { sessionIds.contains($0.sessionId) }
                 profiles[i].rebuild()
             }

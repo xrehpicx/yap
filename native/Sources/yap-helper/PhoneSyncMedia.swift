@@ -1749,6 +1749,9 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         set { lock.withLock { provider = newValue } }
     }
 
+    /// Told once of each new photo, by its id. Not of a newer version of one that is here.
+    var onKept: ((_ id: String, _ device: PhoneSyncDevice) -> Void)?
+
     /// Uploads being handled or waiting their turn.
     var uploadsInFlight: Int { lock.withLock { inFlight } }
 
@@ -1997,6 +2000,7 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         // What an earlier version said of the photo is no longer so: told first, and gone.
         for earlier in replaced where PhoneSyncMediaFiles.isAmbientCapture(earlier) { environment.mediaChanged(earlier) }
         environment.mediaChanged(record)
+        if replaced.isEmpty { onKept?(record.id, device) }
         return .json(200, PhoneSyncMediaResponse(
             id: upload.echoedID, saved: true, attachedTo: target.attachment.rawValue, sessionId: record.sessionId,
             artworkId: cover?.applied.artworkId, artworkEtag: cover?.applied.artworkEtag, dayCoverUpdated: cover != nil,

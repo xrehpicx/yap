@@ -1,0 +1,714 @@
+import AppKit
+import SwiftUI
+
+/// The People & Voices tab: you, what is left to sort, everybody Yap knows, and Quick Sort over it.
+struct PeopleHubView: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var model: PeopleVoicesModel
+    @ObservedObject private var gate: PeoplePrivacyGate
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapTabVisibility) private var tab
+    /// For a page that is shown by itself, as in a picture of it.
+    @StateObject private var alone = TabVisibilityModel(isActive: true, isWindowOnScreen: true)
+    @State private var openPersonId: String?
+    @State private var search = ""
+    @State private var showsSyncHistory = false
+    @State private var showsNearbySync = false
+    @State private var isNaming = false
+    @State private var newName = ""
+    @State private var copied = false
+
+    init(store: AppStore) {
+        self.store = store
+        model = store.peopleVoices
+        gate = store.peopleVoices.gate
+    }
+
+    private var visibility: TabVisibilityModel { tab ?? alone }
+
+    var body: some View {
+        Group {
+            if gate.isShut {
+                PeopleLockedView(gate: gate)
+            } else if model.batch != nil {
+                QuickSortView(model: model)
+            } else if let person = openPerson {
+                PersonPage(store: store, model: model, person: person) { openPersonId = nil }
+            } else {
+                hub
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(PeopleTabWatch(visibility: visibility) { isShown in
+            if isShown {
+                model.reload()
+                if store.wantsQuickSort { startWantedSort() }
+            } else {
+                // Off the page nothing plays, and the vault is shut again.
+                model.endSorting()
+                model.gate.leave()
+            }
+        })
+        .onChange(of: store.meetingsRevision) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
+        .onChange(of: store.speakerProfiles) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
+        .onChange(of: store.wantsQuickSort) { _, wanted in if wanted, visibility.isActive { startWantedSort() } }
+        .onChange(of: gate.isShut) { _, shut in if shut { openPersonId = nil; search = "" } }
+        .sheet(isPresented: $showsSyncHistory) { SyncHistorySheet(model: store.syncHistory) }
+        .sheet(isPresented: $showsNearbySync) { VoiceprintSyncSheet(store: store) { showsNearbySync = false } }
+    }
+
+    /// Asked for from the reminder or from under a meeting.
+    private func startWantedSort() {
+        let meeting = store.quickSortMeeting
+        store.wantsQuickSort = false
+        store.quickSortMeeting = nil
+        openPersonId = nil
+        Task { @MainActor in
+            await model.reloadNow()
+            model.startSorting(meeting: meeting)
+        }
+    }
+
+    private var openPerson: QuickSortDesk.Person? {
+        guard let openPersonId else { return nil }
+        return ([model.contents.you].compactMap { $0 } + model.contents.people).first { $0.id == openPersonId }
+    }
+
+    private var people: [QuickSortDesk.Person] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return model.contents.people }
+        return model.contents.people.filter {
+            $0.name.lowercased().contains(query) || $0.entry.role?.lowercased().contains(query) == true
+        }
+    }
+
+    private var hub: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                header
+                YouCard(store: store, person: model.contents.you) { openPersonId = model.contents.you?.id }
+                if let problem = model.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
+                if !model.contents.proposals.isEmpty || model.approved != nil { AgentApprovalCard(model: model) }
+                if !model.contents.cards.isEmpty { SortBanner(model: model) }
+                peopleSection
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 900)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollContentBackground(.hidden)
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("People & Voices")
+                    .font(.system(size: 17, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Tell Yap who somebody is once, and it knows their voice in every conversation.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if model.agentPrompt != nil {
+                Button {
+                    guard let prompt = model.agentPrompt else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(prompt, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
+                } label: {
+                    Label(copied ? "Copied" : "Copy Prompt for Agent", systemImage: copied ? "checkmark" : "terminal")
+                }
+                .buttonStyle(MatteButtonStyle())
+                .help("For a coding agent on this Mac. Copies commands and identifiers, never what was said.")
+            }
+            Menu {
+                Button("Sync History…") { showsSyncHistory = true }
+                Button("Share Voices with a Nearby Mac…") { showsNearbySync = true }
+                Divider()
+                Button("Add Somebody by Name…") { isNaming = true }
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).frame(width: 26, height: 26)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("More")
+        }
+        .alert("Add Somebody", isPresented: $isNaming) {
+            TextField("Name", text: $newName)
+            Button("Cancel", role: .cancel) { newName = "" }
+            Button("Add") {
+                let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newName = ""
+                if !name.isEmpty { store.onSaveSpeakerProfile?(nil, name, nil, nil, nil) }
+            }
+        } message: {
+            Text("Yap learns their voice when you name them in a conversation or in Quick Sort.")
+        }
+    }
+
+    @ViewBuilder private var peopleSection: some View {
+        HStack(spacing: 8) {
+            Text("People").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Spacer()
+            if model.contents.people.count > 6 {
+                TextField("Search", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(width: 170)
+                    .accessibilityLabel("Search people")
+            }
+        }
+        .padding(.top, 2)
+        if model.contents.people.isEmpty {
+            Text(model.hasLoaded
+                ? "Nobody yet. Name somebody in a conversation and they appear here."
+                : "Loading…")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 72)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 236), spacing: 10, alignment: .top)], spacing: 10) {
+                ForEach(people) { person in
+                    Button { openPersonId = person.id } label: { PersonTile(person: person) }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens \(person.name)")
+                }
+            }
+            if people.isEmpty {
+                Text("Nobody matches.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Whether the tab is in front, for a view that is kept while it is not.
+private struct PeopleTabWatch: ViewModifier {
+    @ObservedObject var visibility: TabVisibilityModel
+    let onChange: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        // A window merely covered by another one is still where the user left it.
+        content.onChange(of: visibility.isActive, initial: true) { _, shown in onChange(shown) }
+    }
+}
+
+struct PeopleLockedView: View {
+    @ObservedObject var gate: PeoplePrivacyGate
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "lock.fill").font(.system(size: 22, weight: .light)).foregroundStyle(.secondary)
+            Text("People & Voices is locked").font(.system(size: 13.5, weight: .semibold))
+            Text(gate.canUnlock
+                ? "The Ambient Vault is on, so names, clips and sync details stay hidden until you unlock them here."
+                : "Names, clips and sync details are hidden while this Mac is locked.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
+            if gate.canUnlock {
+                Button("Unlock") { gate.unlock() }.buttonStyle(MatteButtonStyle(prominent: true))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Pieces
+
+/// Three dots: how well Yap knows a voice.
+struct VoiceStrengthDots: View {
+    let strength: YapVoiceStrength
+    var showsLabel = true
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(1...3, id: \.self) { n in
+                Circle()
+                    .fill(n <= strength.dots ? Color.green : Color.secondary.opacity(0.25))
+                    .frame(width: 5.5, height: 5.5)
+            }
+            if showsLabel {
+                Text(strength.label).font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.leading, 2).onOneLine()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Voice: \(strength.label)")
+    }
+}
+
+struct PersonInitials: View {
+    let name: String
+    var colorHex: String?
+    var isYou = false
+    var size: CGFloat = 34
+    @Environment(\.colorScheme) private var scheme
+
+    private var initials: String {
+        let parts = name.split(whereSeparator: \.isWhitespace)
+        let letters = parts.count > 1 ? "\(parts[0].prefix(1))\(parts[1].prefix(1))" : String(name.prefix(2))
+        return letters.isEmpty ? "?" : letters.uppercased()
+    }
+
+    private var color: Color {
+        if isYou { return Palette.accent }
+        if let colorHex, let value = UInt32(colorHex.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) {
+            return Color(
+                red: Double(value >> 16 & 0xFF) / 255, green: Double(value >> 8 & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
+        }
+        // The same for the same name, on every launch.
+        let hash = name.lowercased().utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+        return Color(hue: Double(hash % 360) / 360, saturation: 0.5, brightness: scheme == .dark ? 0.85 : 0.6)
+    }
+
+    var body: some View {
+        ZStack {
+            Circle().fill(color.opacity(scheme == .dark ? 0.28 : 0.18))
+            Text(initials).font(.system(size: size * 0.38, weight: .bold)).foregroundStyle(color)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PeopleCard<Content: View>: View {
+    var isHighlighted = false
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        content
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(Surface.card(scheme)))
+            .overlay(shape.strokeBorder(isHighlighted ? Palette.accent.opacity(0.4) : Surface.hairline(scheme), lineWidth: 0.5))
+    }
+}
+
+struct PeopleNote: View {
+    let symbol: String
+    let text: String
+    var tint: Color = .secondary
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 10.5, weight: .medium)).foregroundStyle(tint)
+            Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+enum PeopleFormat {
+    /// "Heard Tue · 14 conversations".
+    static func heard(_ person: QuickSortDesk.Person, now: Date = Date()) -> String {
+        guard !person.conversations.isEmpty else { return "Not heard yet" }
+        let count = person.conversations.count == 1 ? "1 conversation" : "\(person.conversations.count) conversations"
+        return person.lastHeard.map { "Heard \(day($0, now: now)) · \(count)" } ?? count
+    }
+
+    static func day(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if calendar.isDate(date, inSameDayAs: now) { return "today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return "yesterday"
+        }
+        let isRecent = now.timeIntervalSince(date) < 6 * 86_400 && now > date
+        return isRecent ? date.formatted(.dateTime.weekday(.abbreviated)) : date.formatted(.dateTime.day().month(.abbreviated))
+    }
+}
+
+private struct PersonTile: View {
+    let person: QuickSortDesk.Person
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        HStack(alignment: .top, spacing: 10) {
+            PersonInitials(name: person.name, colorHex: person.entry.colorHex)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(person.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                VoiceStrengthDots(strength: person.strength)
+                Text(PeopleFormat.heard(person)).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                if let record = person.record.line {
+                    Text(record).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, minHeight: 88, maxHeight: .infinity, alignment: .topLeading)
+        .background(shape.fill(hovering ? Surface.wash(scheme) : Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .contentShape(shape)
+        .onHover { hovering = $0 }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// You: how well Yap knows your voice, and what that is good for.
+private struct YouCard: View {
+    @ObservedObject var store: AppStore
+    let person: QuickSortDesk.Person?
+    let onOpen: () -> Void
+
+    private var hasVoice: Bool { (person?.strength ?? .none) > .none }
+
+    var body: some View {
+        PeopleCard {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 11) {
+                    PersonInitials(name: person?.name ?? "You", isYou: true, size: 40)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(person.map { "You · \($0.name)" } ?? "You").font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+                        VoiceStrengthDots(strength: person?.strength ?? .none)
+                    }
+                    Spacer(minLength: 6)
+                    if person != nil { Button("Details", action: onOpen).buttonStyle(QuietButtonStyle()).font(.system(size: 11.5)) }
+                    if !store.selfVoiceEnrollment.isBusy {
+                        Button(hasVoice ? "Boost 10 s" : "Record 10 s") { store.onEnrollSelfVoiceID?() }
+                            .buttonStyle(MatteButtonStyle(prominent: !hasVoice))
+                            .disabled(store.isRecordingMeeting || store.isRecordingVoiceSample)
+                            .help(store.isRecordingMeeting ? "Stop the meeting first" : "Read one sentence aloud. Best in another room, or on another microphone.")
+                    }
+                }
+                SelfVoiceEnrollmentStatus(store: store)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), alignment: .leading)], alignment: .leading, spacing: 5) {
+                    ForEach(["“Only me” commands", "Private search", "“Not me” filter", "Your name in shared rooms"], id: \.self) { text in
+                        Label {
+                            Text(text).font(.system(size: 11.5)).foregroundStyle(hasVoice ? .primary : .secondary)
+                        } icon: {
+                            Image(systemName: hasVoice ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 11)).foregroundStyle(hasVoice ? Color.green : Color.secondary)
+                        }
+                        .accessibilityLabel("\(text), \(hasVoice ? "ready" : "needs your voice")")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SortBanner: View {
+    @ObservedObject var model: PeopleVoicesModel
+
+    var body: some View {
+        PeopleCard(isHighlighted: true) {
+            HStack(spacing: 10) {
+                Image(systemName: "waveform.badge.magnifyingglass").font(.system(size: 14)).foregroundStyle(Palette.accent)
+                Text(YapQuickSort.bannerTitle(cards: model.contents.cards.count)).font(.system(size: 12.5, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                Menu {
+                    if model.contents.reminder.isOff {
+                        Button("Remind Me Again") { model.setRemindersOff(false) }
+                    } else {
+                        Button("Not Now") { model.dismissReminder() }
+                        Button("Don’t Remind Me") { model.setRemindersOff(true) }
+                    }
+                } label: {
+                    Image(systemName: "bell").font(.system(size: 11)).frame(width: 24, height: 24)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Reminders")
+                Button("Sort") { model.startSorting() }.buttonStyle(MatteButtonStyle(prominent: true))
+            }
+        }
+    }
+}
+
+/// What agents did, waiting for the user. Nothing of it has taught Yap a voice.
+private struct AgentApprovalCard: View {
+    @ObservedObject var model: PeopleVoicesModel
+    @State private var showsAll = false
+
+    var body: some View {
+        let proposals = model.contents.proposals
+        PeopleCard {
+            if let approved = model.approved, proposals.isEmpty {
+                HStack {
+                    PeopleNote(symbol: "checkmark.circle.fill", text: "Approved \(approved.count).", tint: .green)
+                    Spacer()
+                    Button("Undo") { model.undoApproval() }.buttonStyle(MatteButtonStyle()).disabled(model.isWorking)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("An agent sorted \(proposals.count) voice\(proposals.count == 1 ? "" : "s")")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text("Yap learns nothing from these names until you approve them.")
+                                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 6)
+                        Button("Undo All") { model.rejectAll() }.buttonStyle(MatteButtonStyle())
+                        Button("Approve \(proposals.count)") { model.approveAll() }.buttonStyle(MatteButtonStyle(prominent: true))
+                    }
+                    .disabled(model.isWorking)
+                    ForEach(showsAll ? proposals : Array(proposals.prefix(4))) { proposal in
+                        HStack(spacing: 6) {
+                            Text(proposal.kind == .merge ? "Two voices joined as \(proposal.name)" : proposal.name)
+                                .font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+                            Text("\(proposal.conversationTitle) · \(proposal.turnCount) turn\(proposal.turnCount == 1 ? "" : "s")")
+                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    if proposals.count > 4, !showsAll {
+                        Button("Show all \(proposals.count)") { showsAll = true }.buttonStyle(QuietButtonStyle()).font(.system(size: 11))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - One person
+
+private struct PersonPage: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var model: PeopleVoicesModel
+    let person: QuickSortDesk.Person
+    let onBack: () -> Void
+    @State private var merging: QuickSortDesk.Person?
+    @State private var isSplitting = false
+    @State private var picked = Set<String>()
+    @State private var isForgetting = false
+
+    private var isYou: Bool { person.entry.isSelfProfile }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Button(action: onBack) {
+                    Label("People", systemImage: "chevron.left").font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(QuietButtonStyle())
+                .keyboardShortcut(.cancelAction)
+                heading
+                if let problem = model.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
+                voice
+                if !person.habits.isEmpty { habits }
+                if !person.conversations.isEmpty { conversations }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+        }
+        .confirmationDialog(
+            "Merge \(person.name) with \(merging?.name ?? "")?",
+            isPresented: Binding(get: { merging != nil }, set: { if !$0 { merging = nil } }), presenting: merging
+        ) { other in
+            Button("Merge into \(other.name)") {
+                store.onSaveSpeakerProfile?(
+                    person.name, other.name, person.entry.role ?? other.entry.role, person.entry.notes ?? other.entry.notes,
+                    other.entry.colorHex ?? person.entry.colorHex)
+                onBack()
+            }
+        } message: { other in
+            Text("Every conversation of \(person.name) is \(other.name)’s from now on, and Yap knows both voices as one.")
+        }
+        .confirmationDialog("Forget \(person.name)?", isPresented: $isForgetting) {
+            Button("Forget \(person.name)", role: .destructive) {
+                store.onDeleteSpeakerProfile?(person.name)
+                onBack()
+            }
+        } message: {
+            Text("Yap no longer knows this voice or how they talk. Names already in your transcripts stay. This can’t be undone.")
+        }
+    }
+
+    private var heading: some View {
+        HStack(spacing: 12) {
+            PersonInitials(name: person.name, colorHex: person.entry.colorHex, isYou: isYou, size: 46)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(person.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                Text(person.entry.role ?? (isYou ? "You" : PeopleFormat.heard(person)))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            if !isYou {
+                Menu("Merge with…") {
+                    ForEach(model.contents.people.filter { $0.id != person.id }) { other in
+                        Button(other.name) { merging = other }
+                    }
+                }
+                .fixedSize()
+                .disabled(model.contents.people.count < 2)
+                Menu {
+                    Button("Split…") { isSplitting = true; picked = [] }.disabled(person.conversations.isEmpty)
+                    Button("Edit Name, Role & Color…") { store.openSpeakerEditor(named: person.name) }
+                    Divider()
+                    Button("Forget…", role: .destructive) { isForgetting = true }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 24, height: 24)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("More")
+            }
+        }
+    }
+
+    private func line(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11.5))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var voice: some View {
+        PeopleCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Voice").font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    VoiceStrengthDots(strength: person.strength)
+                }
+                if let last = person.lastHeard { line("Last heard", PeopleFormat.day(last).prefix(1).uppercased() + PeopleFormat.day(last).dropFirst()) }
+                if !person.habits.places.isEmpty { line("Heard", person.habits.places.joined(separator: ", ")) }
+                line("Recognition", person.record.line ?? "Not checked yet")
+                if person.strength < .strong {
+                    PeopleNote(symbol: "info.circle", text: isYou
+                        ? "Another ten seconds in a different room makes your voice easier to recognise."
+                        : "Confirm this voice in Quick Sort after hearing a clip, and Yap knows it better.")
+                }
+            }
+        }
+    }
+
+    private var habits: some View {
+        PeopleCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("How \(isYou ? "you" : "they") talk").font(.system(size: 12.5, weight: .semibold))
+                if !person.habits.words.isEmpty { line("Words Yap learned", person.habits.words.joined(separator: ", ")) }
+                if person.habits.languages.count > 1 { line("Languages", person.habits.languages.joined(separator: ", ")) }
+                if let pace = person.habits.pace { line("Pace", pace) }
+                if let tone = person.habits.tone { line("Often sounds", tone) }
+                if let filler = person.habits.filler { line("Says a lot", "“\(filler)”") }
+            }
+        }
+    }
+
+    private var conversations: some View {
+        PeopleCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(isSplitting ? "Which of these weren’t \(person.name)?" : "Recent conversations").font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    if isSplitting {
+                        Button("Cancel") { isSplitting = false }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                        Button("Split Off \(picked.count)") {
+                            model.split(person, conversations: person.conversations.filter { picked.contains($0.id) })
+                            isSplitting = false
+                        }
+                        .buttonStyle(MatteButtonStyle(prominent: true))
+                        .disabled(picked.isEmpty || model.isWorking)
+                    }
+                }
+                if isSplitting {
+                    Text("Their voices leave \(person.name) and go back to Quick Sort.").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                ForEach(isSplitting ? person.conversations : Array(person.conversations.prefix(12))) { conversation in
+                    if isSplitting {
+                        Toggle(isOn: Binding(
+                            get: { picked.contains(conversation.id) },
+                            set: { if $0 { picked.insert(conversation.id) } else { picked.remove(conversation.id) } }
+                        )) { row(conversation) }
+                        .toggleStyle(.checkbox)
+                    } else {
+                        Button {
+                            if conversation.isAmbient { store.openAmbientMoment(id: conversation.id) } else { store.openMeetingDetail(id: conversation.id) }
+                        } label: { row(conversation).contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ conversation: QuickSortDesk.Conversation) -> some View {
+        HStack(spacing: 8) {
+            Text(conversation.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+            Spacer(minLength: 8)
+            Text([conversation.at.map { PeopleFormat.day($0) }, conversation.talkShare > 0.005 ? "\(Int((conversation.talkShare * 100).rounded()))% of the talk" : nil]
+                .compactMap { $0 }.joined(separator: " · "))
+                .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary).onOneLine()
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - Elsewhere in Yap
+
+/// Under a meeting that has just ended: new voices, and the way to name them.
+struct MeetingNewVoicesLine: View {
+    let store: AppStore
+    let meetingId: String
+    let endedAt: Date?
+    @State private var count = 0
+    @State private var isDismissed = false
+
+    static let recent: TimeInterval = 24 * 3600
+
+    var body: some View {
+        Group {
+            if !isDismissed, let line = YapSortReminder.meetingLine(newVoices: count) {
+                HStack(spacing: 6) {
+                    Button { store.openQuickSort(meeting: meetingId) } label: {
+                        Label(line, systemImage: "person.wave.2").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .foregroundStyle(Palette.accent)
+                    Button { isDismissed = true } label: { Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)) }
+                        .buttonStyle(QuietButtonStyle())
+                        .accessibilityLabel("Dismiss")
+                }
+            }
+        }
+        .task(id: "\(meetingId)|\(store.meetingsRevision)") {
+            guard let endedAt, abs(Date().timeIntervalSince(endedAt)) < Self.recent else { return count = 0 }
+            count = await store.peopleVoices.newVoices(inMeeting: meetingId)
+        }
+    }
+}
+
+/// Inside Yap's window, at most once a day, and only when there is enough to sort.
+struct SortReminderBar: View {
+    @ObservedObject var model: PeopleVoicesModel
+    @ObservedObject var tabSelection: AppStore.TabSelectionModel
+    let onSort: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        // The page itself has the banner.
+        if model.isReminding, tabSelection.selectedTab != .people, !model.contents.cards.isEmpty {
+            HStack(spacing: 9) {
+                Image(systemName: "person.wave.2").font(.system(size: 11.5)).foregroundStyle(Palette.accent)
+                Text(YapQuickSort.bannerTitle(cards: model.contents.cards.count)).font(.system(size: 11.5)).lineLimit(1)
+                Spacer(minLength: 6)
+                Button("Sort", action: onSort).buttonStyle(ChipButtonStyle(selected: true))
+                Button { model.dismissReminder() } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)) }
+                    .buttonStyle(QuietButtonStyle())
+                    .accessibilityLabel("Not now")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(Surface.wash(scheme))
+        }
+    }
+}

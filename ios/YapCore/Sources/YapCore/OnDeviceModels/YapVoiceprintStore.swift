@@ -655,6 +655,87 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         }
     }
 
+    // MARK: Taking back
+
+    /// One person as they are now, for `restore`.
+    func profile(id: String) -> YapVoiceprintProfile? {
+        lock.withLock { (try? state())?.profiles.first { $0.id == id } }
+    }
+
+    /// Puts a person back as they were before their voice was confirmed, or takes them out when
+    /// there was nobody. Only while they are still as that left them: `false`, and nothing
+    /// changed, when more has been learned since.
+    @discardableResult
+    func restore(_ before: YapVoiceprintProfile?, insteadOf after: YapVoiceprintProfile, now: Date = Date()) throws -> Bool {
+        try change { state in
+            // By what is known and not by its date: taking back a later answer has moved that on.
+            guard let index = state.profiles.firstIndex(where: { $0.id == after.id }),
+                  state.profiles[index].centroid == after.centroid, state.profiles[index].sampleCount == after.sampleCount,
+                  state.profiles[index].givenName == after.givenName else { return false }
+            let after = state.profiles[index]
+            guard var back = before else {
+                state.profiles.remove(at: index)
+                return true
+            }
+            // Later than what it replaces, so that no other device brings that back.
+            back.syncVersion = after.syncVersion
+            back.updatedAt = after.updatedAt
+            Self.stamp(&back, now: now)
+            if var own = back.contributions[back.id] {
+                own.updatedAt = back.updatedAt
+                own.syncVersion = back.syncVersion
+                back.contributions[back.id] = own
+            }
+            state.profiles[index] = back
+            return true
+        }
+    }
+
+    /// Makes what this iPhone has learned of a person the average of these voices and no others.
+    /// What a Mac or another iPhone contributed stays. With nothing left they are forgotten.
+    func relearn(id: String, from vectors: [[Float]], now: Date = Date()) throws {
+        let units = vectors.compactMap { try? YapVoiceprintMath.validated($0).get() }
+        try change { state in
+            guard let index = state.profiles.firstIndex(where: { $0.id == id }) else { return }
+            var profile = state.profiles[index]
+            Self.stamp(&profile, now: now)
+            if let average = YapVoiceprintMath.average(units.map { (unit: $0, weight: 1) }) {
+                profile.contributions[id] = .init(
+                    sampleCount: units.count, centroid: average, updatedAt: profile.updatedAt,
+                    syncVersion: profile.syncVersion, heardTopics: profile.contributions[id]?.heardTopics ?? []
+                )
+            } else {
+                profile.contributions[id] = nil
+            }
+            guard !profile.contributions.isEmpty else {
+                state.profiles.remove(at: index)
+                return
+            }
+            profile.settle()
+            state.profiles[index] = profile
+        }
+    }
+
+    /// The user says that two people are one. `dropped` goes into `kept`, whose id and name stay.
+    public func merge(_ dropped: String, into kept: String, now: Date = Date()) throws {
+        try change { state in
+            guard dropped != kept, let from = state.profiles.firstIndex(where: { $0.id == dropped }),
+                  let into = state.profiles.firstIndex(where: { $0.id == kept }) else { throw YapVoiceprintError.unknownSpeaker }
+            var profile = state.profiles[into]
+            Self.stamp(&profile, now: now)
+            // Under the ids they came with: a sync knows both for this one from now on.
+            profile.take(state.profiles[from].contributions)
+            profile.settle()
+            state.profiles[into] = profile
+            state.profiles.remove(at: from)
+        }
+    }
+
+    /// Lets go of what was read. It is read from the file again when it is next asked for.
+    public func releaseMemory() {
+        lock.withLock { loaded = nil }
+    }
+
     // MARK: Forgetting
 
     /// Deletes a person: their voice, name and topics. Works whether or not the user is

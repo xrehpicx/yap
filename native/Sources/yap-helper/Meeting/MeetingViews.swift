@@ -568,6 +568,7 @@ struct HomeNotetakerView: View {
 
     var body: some View {
         canvasWithMeetingAlerts
+            .onChange(of: store.speakerEditorName, initial: true) { _, _ in takeSpeakerEditor() }
             .disabled(store.assigningSelfProfile)
             .overlay {
                 if store.assigningSelfProfile {
@@ -1147,7 +1148,7 @@ struct HomeNotetakerView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "person.2")
                                 .font(.system(size: 10, weight: .semibold))
-                            Text("Speakers")
+                            Text("People")
                                 .font(.system(size: 10.5, weight: .medium))
                             if !store.speakerProfiles.isEmpty {
                                 Text("\(store.speakerProfiles.count)")
@@ -1157,7 +1158,7 @@ struct HomeNotetakerView: View {
                         }
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .help("View and edit saved speaker profiles & voiceprints")
+                    .help("People & Voices: who Yap knows, and the voices without a name")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, embeddedInRightRail ? 10 : 0)
@@ -2760,6 +2761,11 @@ struct HomeNotetakerView: View {
                     .padding(.bottom, 8)
             }
 
+            MeetingNewVoicesLine(
+                store: store, meetingId: doc.id, endedAt: PageLoading.parseISO8601Date(doc.endedAt ?? doc.createdAt))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+
             // Whiteboards, slides and photos the paired iPhone took for this meeting.
             let savedPhotos = store.meetingPhotos(for: doc.id)
             if !savedPhotos.isEmpty {
@@ -4069,7 +4075,7 @@ struct HomeNotetakerView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
                             .offset(y: -0.5)
-                        Text(profileReturnMeetingId != nil ? "Back to Meeting" : "Speakers")
+                        Text(profileReturnMeetingId != nil ? "Back to Meeting" : "People")
                             .onOneLine()
                             .font(.system(size: 11.5, weight: .medium))
                     }
@@ -4634,6 +4640,8 @@ struct HomeNotetakerView: View {
     }
 
     private func openSpeakerProfilesList(returnToMeetingId: String?) {
+        // From a meeting the list stays beside it. From anywhere else it is a page of its own.
+        guard returnToMeetingId != nil else { return store.openPeople() }
         editingSpeakerId = nil
         highlightedSuggestionIndex = -1
         profileReturnMeetingId = returnToMeetingId
@@ -4686,9 +4694,17 @@ struct HomeNotetakerView: View {
         if profileReturnMeetingId != nil {
             closeSpeakerProfiles()
         } else {
-            selectedProfileName = nil
-            isCreatingNewProfile = false
+            closeSpeakerProfiles()
+            store.openPeople()
         }
+    }
+
+    /// People & Voices asked for somebody's details.
+    private func takeSpeakerEditor() {
+        guard !libraryOnly, let name = store.speakerEditorName else { return }
+        store.speakerEditorName = nil
+        guard let entry = store.speakerProfiles.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { return }
+        openSpeakerProfile(entry, returnToMeetingId: nil)
     }
 
     private func closeSpeakerProfiles() {

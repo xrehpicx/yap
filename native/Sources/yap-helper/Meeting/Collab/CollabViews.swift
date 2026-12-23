@@ -331,7 +331,7 @@ struct YourVoiceIDCard: View {
                     Spacer(minLength: 6)
                     idleActions(hasVoice: profile?.hasVoiceprint == true)
                 }
-                stateDetail
+                SelfVoiceEnrollmentStatus(store: store)
             }
         }
     }
@@ -351,8 +351,13 @@ struct YourVoiceIDCard: View {
         }
     }
 
-    @ViewBuilder
-    private var stateDetail: some View {
+}
+
+/// The sentence to read, the ten seconds, and how it went. On every page that can start it.
+struct SelfVoiceEnrollmentStatus: View {
+    @ObservedObject var store: AppStore
+
+    @ViewBuilder var body: some View {
         switch store.selfVoiceEnrollment {
         case .idle:
             if store.isRecordingMeeting {

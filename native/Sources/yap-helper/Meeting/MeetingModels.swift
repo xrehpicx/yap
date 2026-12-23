@@ -2009,6 +2009,8 @@ enum MeetingStore {
         try appendManifestEvent(.speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
         guard var doc = loadTranscript(in: dir) else { return nil }
         let mine = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root))
+        // Yap's own guess, which this name confirms or corrects. Not an agent's.
+        let guessed = doc.agentSpeakerEdits?[speakerId] == nil ? doc.activeSuggestion(for: speakerId)?.assumedName : nil
 
         // Capture embedding BEFORE any speaker merge removes `speakerId` from `doc.speakers`.
         let emb =
@@ -2075,6 +2077,7 @@ enum MeetingStore {
         // A name the user gave (or confirmed) is final: no `?`, no "unknown" left behind.
         doc.clearMatchState(for: speakerId)
         try saveTranscript(doc, in: dir)
+        if let guessed { PeopleVoicesStore(root: root).note(guessed, answeredWith: clean, voice: "\(id):\(speakerId)") }
         if enrollVoiceprint && !doc.mixedVoiceIDs.contains(speakerId) {
             enrollRenamedSpeakerVoiceprint(
                 name: clean, embedding: emb, markAsSelf: markAsSelf,
@@ -2090,6 +2093,10 @@ enum MeetingStore {
     static func markSpeakerUnknown(speakerId: String, in dir: URL) -> MeetingTranscriptDocument? {
         guard var doc = loadTranscript(in: dir), doc.speakers.contains(where: { $0.id == speakerId }) else {
             return loadTranscript(in: dir)
+        }
+        if doc.agentSpeakerEdits?[speakerId] == nil, let guessed = doc.activeSuggestion(for: speakerId)?.assumedName {
+            PeopleVoicesStore(root: dir.deletingLastPathComponent())
+                .note(guessed, answeredWith: nil, voice: "\(doc.id):\(speakerId)")
         }
         try? appendManifestEvent(.speakerMarkedUnknown(speakerId: speakerId), in: dir)
         doc.applyUnknownDecision(for: speakerId)
@@ -3840,6 +3847,7 @@ enum SpeakerVoiceprintStore {
             // Typing one person's name over another's is the user saying they are the same.
             SpeakerAdaptationStore(root: root).merge(
                 keep: updated.id, name: updated.name, drop: other.id, confirmation: .user)
+            PeopleVoicesStore(root: root).merge(other.id, into: updated.id)
         } else {
             entries[srcIdx] = updated
         }
@@ -4024,6 +4032,7 @@ enum SpeakerVoiceprintStore {
         entries.removeAll { gone.contains($0.id) }
         save(entries, root: root)
         SpeakerAdaptationStore(root: root).delete(profileIds: Set(gone))
+        gone.forEach { PeopleVoicesStore(root: root).forget(profileId: $0) }
         return load(root: root)
     }
 
