@@ -174,17 +174,20 @@ public final class YapPlacesMonitor {
         if visit.left != nil, visit.arrived == nil { return }
         if let left = visit.left, left <= start { return }
         let stay = event(place, from: start, to: visit.left, me: me, lifetime: settings.lifetime)
-        note(stay)
+        // First, or Privacy Lock coming on in between would leave a stay that nobody ends.
         store.setCurrentStay(visit.left == nil ? stay : nil)
+        note(stay)
     }
 
     private func event(
         _ place: YapTraceEvent.Place, from start: Date, to end: Date?, me: YapTraceIdentity, lifetime: Double
     ) -> YapTraceEvent {
         let from = start.timeIntervalSince1970.rounded(.down)
-        return YapTraceEvent(
+        var event = YapTraceEvent(
             kind: .place, start: from, end: end?.timeIntervalSince1970, rev: now().timeIntervalSince1970, expires: from + lifetime,
             deviceId: me.id, deviceName: me.name, deviceClass: me.deviceClass, place: place)
+        if let id = store.idOfStay(like: event) { event.id = id }
+        return event
     }
 
     private func end(at time: Date) {
