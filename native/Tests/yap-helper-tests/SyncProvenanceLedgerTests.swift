@@ -326,6 +326,78 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         XCTAssertNil(try ledger.show(receipt.syncId).items[0].interruptedBy)
     }
 
+    func testARetryThatFailsDoesNotHideAnEarlierDecisionThatWasCutShort() throws {
+        struct Full: Error {}
+        let items = SyncLedgerDiff.config(from: Config(), to: { var c = Config(); c.vocabulary = ["Kubernetes"]; return c }())
+        let receipt = try XCTUnwrap(try ledger.record(peer: mac, items: items, protocolVersion: "2", deviceId: "me", deviceName: "Mac"))
+        let cut = try ledger.keep(receipt.syncId, items: nil, targets: targets).operationId
+        let data = try Data(contentsOf: ledgerFile)
+        let last = try XCTUnwrap(data.dropLast().lastIndex(of: 0x0A))
+        try data[...last].write(to: ledgerFile)
+        XCTAssertEqual(try ledger.show(receipt.syncId).items[0].interruptedBy, cut)
+
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try ledger.revert(receipt.syncId, items: nil, targets: targets { _ in throw Full() }))
+            let open = try ledger.show(receipt.syncId)
+            XCTAssertEqual(open.items[0].interruptedBy, cut)
+            XCTAssertEqual(open.status, .needsReview)
+            XCTAssertEqual(targets.readConfig().vocabulary, ["Kubernetes"])
+        }
+        // Were it hidden, this would be taken for a word that never got in, and leave it there.
+        try ledger.revert(receipt.syncId, items: nil, targets: targets)
+        XCTAssertEqual(targets.readConfig().vocabulary, [])
+        XCTAssertEqual(try ledger.show(receipt.syncId).status, .reverted)
+        XCTAssertNil(try ledger.show(receipt.syncId).items[0].interruptedBy)
+    }
+
+    func testVoiceIDsThatCannotBeReadAreNotTakenForReverted() throws {
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: true, root: root, ledger: ledger)
+        let receipt = try XCTUnwrap(try ledger.history().first)
+        let file = SpeakerVoiceprintStore.fileURL(root: root)
+        let (good, lines) = (try Data(contentsOf: file), try Data(contentsOf: ledgerFile))
+        func refuses(_ why: String) throws {
+            for base in [nil, "none"] {
+                XCTAssertThrowsError(try ledger.revert(receipt.syncId, items: nil, expectedBase: base, targets: targets), why) {
+                    XCTAssertEqual($0 as? SyncLedgerError, .unreadableVoices, why)
+                }
+            }
+            XCTAssertThrowsError(try run("revert", receipt.syncId, "--by", "user"), why)
+            XCTAssertEqual(try Data(contentsOf: ledgerFile), lines, why)
+            let shown = try XCTUnwrap(try run("show", receipt.syncId)["items"] as? [[String: Any]])
+            XCTAssertNil(shown[0]["currentHash"], why)
+        }
+        try Data("not json".utf8).write(to: file)
+        try refuses("damaged")
+        XCTAssertEqual(try Data(contentsOf: file), Data("not json".utf8))
+        try good.write(to: file)
+        setMode(0, file)
+        try refuses("no permission")
+        setMode(0o600, file)
+        setMode(0, root)
+        defer { setMode(0o700, root) }
+        try refuses("no permission for the folder")
+        setMode(0o700, root)
+
+        XCTAssertEqual(try ledger.revert(receipt.syncId, items: nil, targets: targets).applied.count, 1)
+        XCTAssertEqual(people, [])
+    }
+
+    func testVoiceIDsThatBecomeUnreadableHalfwayAreNotTakenForPutBack() throws {
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
+        let held = try XCTUnwrap(try ledger.history().first)
+        var word = SyncLedgerDiff.config(from: Config(), to: { var c = Config(); c.vocabulary = ["Alpha"]; return c }())
+        word[0].status = .needsReview
+        let receipt = try XCTUnwrap(try ledger.record(
+            peer: phone, items: held.items + word, protocolVersion: "1", deviceId: "me", deviceName: "Mac"))
+        let file = SpeakerVoiceprintStore.fileURL(root: root)
+        // The person is in, then the word fails, and by then nobody can tell who is in there.
+        XCTAssertThrowsError(try ledger.keep(receipt.syncId, items: nil, targets: targets { _ in
+            try Data("not json".utf8).write(to: file)
+            throw SyncLedgerError.unsaved
+        })) { XCTAssertEqual($0 as? SyncLedgerError, .notPutBack([held.items[0].id])) }
+        XCTAssertNotNil(try ledger.show(receipt.syncId).items[0].interruptedBy)
+    }
+
     func testAVoiceThatCannotBeSavedIsNotDecidedNorReceived() throws {
         SpeakerVoiceprintStore.enroll(name: "Sam", embedding: axis(0), root: root)
         let before = people

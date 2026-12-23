@@ -3341,9 +3341,13 @@ enum SpeakerVoiceprintStore {
     /// `load`, which tells a file that cannot be read from one that is not there. Whoever writes
     /// the profiles back needs to know: taken for empty, everybody in it would be lost.
     static func loadThrowing(root: URL = MeetingStore.rootDirectory) throws -> [Entry] {
-        let url = fileURL(root: root)
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let decoded = try JSONDecoder().decode([Entry].self, from: Data(contentsOf: url))
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL(root: root))
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        }
+        let decoded = try JSONDecoder().decode([Entry].self, from: data)
         // Poisoned samples written before the enrollment guard existed are dropped on read (and
         // for good on the next save), so one stray clip can't skew matching in the meantime.
         let entries = pruneOutlierSamples(decoded).entries

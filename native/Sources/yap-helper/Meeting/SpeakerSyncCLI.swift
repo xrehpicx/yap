@@ -280,8 +280,8 @@ enum SyncCLI {
 
     private struct ItemReply: Codable {
         var item: SyncLedgerItem
-        /// Hash of the value on this Mac right now, for `--base-hash`.
-        var currentHash: String
+        /// Hash of the value on this Mac right now, for `--base-hash`. Nil when it cannot be read.
+        var currentHash: String?
     }
 
     private struct HistoryReply: Codable {
@@ -336,7 +336,7 @@ enum SyncCLI {
             // Never writes, whoever asks.
             let args = try CLIArguments(rest).allowing([])
             let sync = try ledger.show(try syncId(args, sub))
-            let items = sync.items.map { ItemReply(item: $0, currentHash: SyncProvenanceLedger.hash(targets.current($0))) }
+            let items = sync.items.map { ItemReply(item: $0, currentHash: try? SyncProvenanceLedger.hash(targets.current($0))) }
             let lines = sync.items.map { "  \($0.id)  \($0.change.rawValue) \($0.kind.rawValue) \($0.key ?? "(expired)")  \($0.status.rawValue)"
                 + ($0.interruptedBy == nil ? "" : " (a decision about it was cut short: decide again)") }
             return try CLIOutput(

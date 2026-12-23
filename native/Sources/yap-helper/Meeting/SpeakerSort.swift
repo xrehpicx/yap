@@ -47,8 +47,9 @@ struct SpeakerOperation: Codable, Equatable, Sendable {
     struct Inverse: Codable, Equatable, Sendable {
         /// The transcript as it was. Nil when it was not changed (`skip`).
         var transcript: MeetingTranscriptDocument?
-        /// Voice ID samples a name given by the user added, to be taken out again.
-        var voiceSamples: [String] = []
+        /// Voice ID samples a name given by the user added, to be taken out again. Whole, because one
+        /// that is recorded again later keeps its id and is no longer this operation's.
+        var addedVoices: [SpeakerVoiceprintStore.VoiceSample]?
         /// The samples that made room for them, or were overwritten.
         var displacedVoices: [DisplacedVoice]?
         /// The Voice ID profile that did not exist before.
@@ -634,7 +635,7 @@ struct SpeakerSort {
             }
         }
         operation.inverse?.displacedVoices = displaced.isEmpty ? nil : displaced
-        operation.inverse?.voiceSamples = after.flatMap(\.samples).map(\.id).filter { !samplesBefore.contains($0) }
+        operation.inverse?.addedVoices = after.flatMap(\.samples).filter { !samplesBefore.contains($0.id) }
         operation.inverse?.createdProfileId = after.first { entry in !entries.contains { $0.id == entry.id } }?.id
         return after
     }
@@ -862,7 +863,7 @@ struct SpeakerSort {
     /// is nil when nothing of it is left to take back. The user's own profile is never touched, also
     /// when it became theirs only later: `isOwn`.
     private func voicesTakingBack(_ inverse: SpeakerOperation.Inverse) throws -> (after: [SpeakerVoiceprintStore.Entry]?, isOwn: Bool)? {
-        let added = Set(inverse.voiceSamples)
+        let added = inverse.addedVoices ?? []
         let displaced = inverse.displacedVoices ?? []
         guard !added.isEmpty || !displaced.isEmpty || inverse.createdProfileId != nil else { return nil }
         var entries = try SpeakerVoiceprintStore.loadThrowing(root: root)
@@ -874,12 +875,12 @@ struct SpeakerSort {
             let overwritten = displaced.filter { voice in voice.replacedBy.map(samples.contains) == true }
             // Where the operation's own sample is gone, so is its claim on this profile: a Voice ID
             // the user cleared must not fill up again.
-            guard !overwritten.isEmpty || samples.contains(where: { added.contains($0.id) }) else { continue }
+            guard !overwritten.isEmpty || samples.contains(where: added.contains) else { continue }
             guard !entries[i].isSelfProfile else {
                 isOwn = true
                 continue
             }
-            samples.removeAll { added.contains($0.id) }
+            samples.removeAll(where: added.contains)
             for voice in overwritten {
                 if let at = samples.firstIndex(where: { $0.id == voice.sample.id }) { samples[at] = voice.sample }
             }

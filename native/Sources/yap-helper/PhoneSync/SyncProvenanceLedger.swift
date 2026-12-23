@@ -104,6 +104,7 @@ enum SyncLedgerError: LocalizedError, Equatable {
     case nothingToDo(String)
     case notApplied(String)
     case notPutBack([String])
+    case unreadableVoices
     case unsaved
 
     var errorDescription: String? {
@@ -117,6 +118,7 @@ enum SyncLedgerError: LocalizedError, Equatable {
         case .notApplied(let item): "\(item) could not be saved, so nothing was changed"
         case .notPutBack(let items):
             "it could not be done in full, and \(items.joined(separator: ", ")) could not be put back either; decide about it again"
+        case .unreadableVoices: "the Voice IDs on this Mac cannot be read, so nothing was changed"
         case .unsaved: "the sync ledger could not be written"
         }
     }
@@ -166,22 +168,33 @@ struct SyncLedgerTargets {
         (try? JSONEncoder.learned.encode(entry)).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    /// The value there is now, or nil when there is none.
-    func current(_ item: SyncLedgerItem) -> String? {
+    /// The value there is now, or nil when there is none. Throws when the Voice IDs cannot be read,
+    /// which is not the same as nobody being in them.
+    func current(_ item: SyncLedgerItem) throws -> String? {
         guard let key = item.key else { return nil }
         switch item.kind {
         case .vocabulary: return readConfig().vocabulary.contains(key) ? key : nil
         case .replacement: return readConfig().replacements[key]
         case .snippet: return readConfig().snippets[key]
         case .correction: return readLearned().entry(id: key).flatMap(Self.text(of:))
-        case .person: return person(item).flatMap(Self.text(of:))
+        case .person: return try person(item).flatMap(Self.text(of:))
         case .dictation: return nil
         }
     }
 
+    /// Whether `value` is certainly what is there now.
+    func holds(_ value: String?, _ item: SyncLedgerItem) -> Bool {
+        do { return try current(item) == value } catch { return false }
+    }
+
     /// A person is found by the profile the change is about, or by name when it would be a new one.
-    private func person(_ item: SyncLedgerItem) -> SpeakerVoiceprintStore.Entry? {
-        let entries = SpeakerVoiceprintStore.load(root: meetingsRoot)
+    private func person(_ item: SyncLedgerItem) throws -> SpeakerVoiceprintStore.Entry? {
+        let entries: [SpeakerVoiceprintStore.Entry]
+        do {
+            entries = try SpeakerVoiceprintStore.loadThrowing(root: meetingsRoot)
+        } catch {
+            throw SyncLedgerError.unreadableVoices
+        }
         let known = [item.proposed, item.before].compactMap { $0 }
             .compactMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0)?.id }
         return entries.first { known.contains($0.id) }
@@ -231,7 +244,7 @@ struct SyncLedgerTargets {
         case .person:
             try MeetingStore.withSpeakerReviewLock {
                 var entries = try SpeakerVoiceprintStore.loadThrowing(root: meetingsRoot)
-                let there = person(item).flatMap { found in entries.firstIndex { $0.id == found.id } }
+                let there = try person(item).flatMap { found in entries.firstIndex { $0.id == found.id } }
                 // The user's own Voice ID is never changed by a sync, nor by taking one back.
                 if let there, entries[there].isSelfProfile { throw SyncLedgerError.changedSince(item.id) }
                 if let entry = value.flatMap({ Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }) {
@@ -246,7 +259,7 @@ struct SyncLedgerTargets {
     }
 
     /// Whether this is about the profile of the user of this Mac.
-    func isOwnVoice(_ item: SyncLedgerItem) -> Bool { item.kind.isPerson && person(item)?.isSelfProfile == true }
+    func isOwnVoice(_ item: SyncLedgerItem) throws -> Bool { try item.kind.isPerson && person(item)?.isSelfProfile == true }
 
     /// The samples a sync brought for a person.
     private func brought(_ item: SyncLedgerItem) -> [SpeakerVoiceprintStore.VoiceSample] {
@@ -255,15 +268,15 @@ struct SyncLedgerTargets {
             .filter { !known.contains($0.id) }
     }
 
-    func hasSamples(of item: SyncLedgerItem) -> Bool {
+    func hasSamples(of item: SyncLedgerItem) throws -> Bool {
         let brought = Set(brought(item).map(\.id))
-        return person(item)?.samples.contains { brought.contains($0.id) } == true
+        return try person(item)?.samples.contains { brought.contains($0.id) } == true
     }
 
     /// A profile that has changed since it was offered, with the voice samples of a held person
     /// added. Nil when they do not fit it.
-    func addingSamples(of item: SyncLedgerItem) -> String? {
-        guard var entry = person(item), CollabRoomSpeakerSync.mergeSamples(brought(item), into: &entry) > 0,
+    func addingSamples(of item: SyncLedgerItem) throws -> String? {
+        guard var entry = try person(item), CollabRoomSpeakerSync.mergeSamples(brought(item), into: &entry) > 0,
               let saved = SpeakerVoiceprintStore.asSaved([entry]).first
         else { return nil }
         let brought = Set(brought(item).map(\.id))
@@ -272,8 +285,8 @@ struct SyncLedgerTargets {
 
     /// A profile that has been changed since, without the samples a sync brought. Nil when none of
     /// them is left in it.
-    func removingSamples(of item: SyncLedgerItem) -> String? {
-        guard var entry = person(item), hasSamples(of: item) else { return nil }
+    func removingSamples(of item: SyncLedgerItem) throws -> String? {
+        guard var entry = try person(item), try hasSamples(of: item) else { return nil }
         let brought = Set(brought(item).map(\.id))
         entry.samples.removeAll { brought.contains($0.id) }
         entry.centroid = SpeakerVoiceprintStore.recomputeCentroid(from: entry.samples)
@@ -499,6 +512,8 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         var receipts: [SyncReceipt] = []
         var index: [String: Int] = [:]
         var intents: [String: [(at: Date, decision: Line.Decision)]] = [:]
+        /// The operations that were begun on an item and not finished, by sync and item.
+        var unfinished: [[String]: [String]] = [:]
 
         func settle(_ decision: Line.Decision, at date: Date) {
             guard let at = index[decision.syncId] else { return }
@@ -509,6 +524,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                     receipts[at].items[i].status = decision.action == .keep ? .added : .reverted
                     receipts[at].items[i].recommendation = nil
                     receipts[at].items[i].interruptedBy = nil
+                    unfinished[[decision.syncId, receipts[at].items[i].id]] = nil
                 case .recommendKeep, .recommendRevert:
                     receipts[at].items[i].recommendation = .init(
                         keep: decision.action == .recommendKeep, agent: decision.agent ?? "agent",
@@ -516,15 +532,16 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 }
             }
         }
-        /// Marks what an intent is about as being changed by it, or no longer.
+        /// Marks what an intent is about as being changed by it, or no longer. One that was put back
+        /// says nothing about an earlier one that was cut short: that still has to be looked up.
         func mark(_ decision: Line.Decision, _ isOpen: Bool) {
             guard decision.action == .keep || decision.action == .revert, let at = index[decision.syncId] else { return }
             for i in receipts[at].items.indices where decision.itemIds.contains(receipts[at].items[i].id) {
-                if isOpen {
-                    receipts[at].items[i].interruptedBy = decision.operationId
-                } else if receipts[at].items[i].interruptedBy == decision.operationId {
-                    receipts[at].items[i].interruptedBy = nil
-                }
+                var open = unfinished[[decision.syncId, receipts[at].items[i].id]] ?? []
+                open.removeAll { $0 == decision.operationId }
+                if isOpen { open.append(decision.operationId) }
+                unfinished[[decision.syncId, receipts[at].items[i].id]] = open
+                receipts[at].items[i].interruptedBy = open.last
             }
         }
 
@@ -726,8 +743,9 @@ final class SyncProvenanceLedger: @unchecked Sendable {
             guard !picked.isEmpty else { throw SyncLedgerError.nothingToDo("nothing in \(id) is left to \(keep ? "keep" : "revert")") }
             if let expectedBase {
                 // Checked for all of them before anything is touched.
-                for item in picked where Self.hash(targets.current(item)) != expectedBase {
-                    throw SyncLedgerError.baseChanged(item: item.id, current: Self.hash(targets.current(item)))
+                for item in picked {
+                    let current = Self.hash(try targets.current(item))
+                    guard current == expectedBase else { throw SyncLedgerError.baseChanged(item: item.id, current: current) }
                 }
             }
 
@@ -749,6 +767,8 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                             changes.append(change)
                         }
                         outcome.applied.append(item.id)
+                    } catch SyncLedgerError.unreadableVoices {
+                        throw SyncLedgerError.unreadableVoices
                     } catch {
                         outcome.skipped[item.id] = error.localizedDescription
                     }
@@ -769,19 +789,19 @@ final class SyncProvenanceLedger: @unchecked Sendable {
             var begun: [Change] = []
             do {
                 for var change in changes {
-                    guard targets.current(change.item) == change.from else { throw SyncLedgerError.changedSince(change.item.id) }
+                    guard try targets.current(change.item) == change.from else { throw SyncLedgerError.changedSince(change.item.id) }
                     let wanted = change.item
                     change.item = targets.placed(change.item)
                     begun.append(change)
                     try targets.set(wanted, to: change.to)
-                    guard targets.current(wanted) == change.to else { throw SyncLedgerError.notApplied(wanted.id) }
+                    guard try targets.current(wanted) == change.to else { throw SyncLedgerError.notApplied(wanted.id) }
                 }
                 try append([Line(at: now(), closing: .init(operationId: operationId, isDone: true))], in: folder)
             } catch {
-                for change in begun.reversed() where targets.current(change.item) != change.from {
+                for change in begun.reversed() where !targets.holds(change.from, change.item) {
                     try? targets.set(change.item, to: change.from)
                 }
-                let stuck = begun.filter { targets.current($0.item) != $0.from }.map(\.item.id)
+                let stuck = begun.filter { !targets.holds($0.from, $0.item) }.map(\.item.id)
                 // The intent is then left open, and those items are shown as interrupted.
                 guard stuck.isEmpty else { throw SyncLedgerError.notPutBack(stuck) }
                 _ = try? append([Line(at: now(), closing: .init(operationId: operationId, isDone: false))], in: folder)
@@ -813,17 +833,17 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         if !keep, isHeld, item.interruptedBy == nil { return nil }
         guard item.key != nil, !isExpired || isHeld else { throw SyncLedgerError.expired(item.id) }
         let (from, to) = keep ? (item.before, item.proposed) : (item.proposed, item.before)
-        let current = targets.current(item)
+        let current = try targets.current(item)
         if current == to { return nil }
         // The user's own Voice ID, also when it became that only since.
-        guard !targets.isOwnVoice(item) else { throw SyncLedgerError.changedSince(item.id) }
+        guard try !targets.isOwnVoice(item) else { throw SyncLedgerError.changedSince(item.id) }
         if current == from { return Change(item: item, from: current, to: to) }
         // A profile gathers samples all the time. Only the ones this sync brought are its business.
         if item.kind.isPerson, current != nil {
-            if let changed = keep ? targets.addingSamples(of: item) : targets.removingSamples(of: item) {
+            if let changed = try keep ? targets.addingSamples(of: item) : targets.removingSamples(of: item) {
                 return Change(item: item, from: current, to: changed)
             }
-            if item.interruptedBy != nil, targets.hasSamples(of: item) == keep { return nil }
+            if item.interruptedBy != nil, try targets.hasSamples(of: item) == keep { return nil }
         }
         // Held, and the user has made something else of it since: turning it down leaves that alone.
         if !keep, isHeld { return nil }

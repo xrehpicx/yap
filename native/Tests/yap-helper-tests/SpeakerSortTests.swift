@@ -359,6 +359,41 @@ final class SpeakerSortTests: XCTestCase {
         XCTAssertEqual(priya, later)
     }
 
+    func testUndoLeavesASampleThatWasRecordedAgainSince() throws {
+        // To a profile that was there, and to one the name made. Again with another sound, and with the same one.
+        for (cluster, name) in [("S1", "Priya"), ("S2", "Sam")] {
+            for sound in [axis(4), nil] {
+                fillPriya(1)
+                SpeakerVoiceprintStore.save(SpeakerVoiceprintStore.load(root: root).filter { $0.name != "Sam" }, root: root)
+                let before = transcript
+                let done = try run("assign", "session-one:\(cluster)", "--to", name, "--by", "user", "--enroll-voice")
+                let first = try XCTUnwrap(sample(of: cluster, in: name))
+                if let sound {
+                    SpeakerVoiceprintStore.enroll(
+                        name: name, embedding: sound, sourceLabel: "Again", meetingId: "session-one", speakerId: cluster, root: root)
+                } else {
+                    var entries = SpeakerVoiceprintStore.load(root: root)
+                    let i = try XCTUnwrap(entries.firstIndex { $0.name == name })
+                    let j = try XCTUnwrap(entries[i].samples.firstIndex { $0.id == first.id })
+                    entries[i].samples[j].createdAt = "2027-01-01T00:00:00Z"
+                    SpeakerVoiceprintStore.save(entries, root: root)
+                }
+                let again = try XCTUnwrap(sample(of: cluster, in: name))
+                XCTAssertEqual(again.id, first.id, "written in place")
+                XCTAssertNotEqual(again, first)
+                let voices = voiceprints
+                try run("undo", try XCTUnwrap(done["operationId"] as? String), "--by", "user")
+                XCTAssertEqual(voiceprints, voices)
+                XCTAssertEqual(transcript, before, "the name still goes back")
+            }
+        }
+    }
+
+    private func sample(of cluster: String, in name: String) -> SpeakerVoiceprintStore.VoiceSample? {
+        SpeakerVoiceprintStore.load(root: root).first { $0.name == name }?.samples
+            .first { $0.meetingId == "session-one" && $0.speakerId == cluster }
+    }
+
     func testUndoDoesNotRefillAVoiceIDTheUserCleared() throws {
         fillPriya()
         let id = try nameS1Priya()
