@@ -1255,7 +1255,7 @@ final class CrossSliceSpeakerStitcher {
                         keptWords.append(MeetingWord(
                             text: w.text, start: ws, end: we, confidence: w.confidence,
                             speakerId: gid, channel: w.channel, isOverlap: w.isOverlap, language: w.language,
-                            overlapWith: w.overlapWith
+                            overlapWith: w.overlapWith, isTimed: w.isTimed
                         ))
                     }
                 }

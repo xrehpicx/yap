@@ -430,10 +430,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onReplaySpeaker = { [weak self] in self?.replayLastNarration() }
         hud.onToggleSpeakerMusicMute = { [weak self] in self?.toggleSpeakerMusicMute() }
         hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
-        hud.onCopyPromptText = { [weak self] text in
+        hud.onCopyPromptText = { [weak self] text, pass in
             guard let self else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            guard NSPasteboard.general.replace(with: text, ifAllowedBy: pass) else {
+                self.flashTranscriptThrownAway()
+                return
+            }
             if self.config.hud {
                 self.hud.flash(symbol: "checkmark.circle.fill", "Copied", detail: "⌘V to paste", for: 1.5)
             }
@@ -7549,18 +7551,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         switch pass.isValid ? result : .failure(.locked) {
         case .success(let text) where config.autoCopyWhenNoField || !config.hud:
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            guard NSPasteboard.general.replace(with: text, ifAllowedBy: pass) else { return flashTranscriptThrownAway() }
             if config.hud { hud.flash(symbol: "doc.on.clipboard.fill", "Transcript copied", detail: "⌘V to paste", for: 3) }
         case .success(let text):
-            hud.showCopyPrompt(text: text, for: 30, untilLocked: true)
+            hud.showCopyPrompt(text: text, for: 30, pass: pass)
         case .failure(.locked):
-            hud.flash(symbol: "lock.fill", "Transcript thrown away", detail: "Something was locked or forgotten meanwhile", for: 2.6)
+            flashTranscriptThrownAway()
         case .failure(.empty):
             hud.flash(symbol: "waveform.slash", "No speech in that file", for: 2.6)
         case .failure:
             hud.flash(symbol: "exclamationmark.triangle.fill", "Could not transcribe that file", for: 2.6)
         }
+    }
+
+    private func flashTranscriptThrownAway() {
+        hud.flash(symbol: "lock.fill", "Transcript thrown away", detail: "Something was locked or forgotten meanwhile", for: 2.6)
     }
 
     // MARK: - Home Day Cover Evolution (`B. Horizon`)

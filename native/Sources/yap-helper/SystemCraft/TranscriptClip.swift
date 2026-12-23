@@ -92,7 +92,7 @@ struct TranscriptClip: Equatable, Sendable {
         switch source {
         case .turn(let id):
             guard var turn = doc.segments.first(where: { $0.id == id }) else { return nil }
-            if RecordingExclusions.touch(excluded, turn.start, turn.end) {
+            if Self.reaches(turn, into: excluded) {
                 // Which words to leave out is only known of a turn that says when each was said.
                 guard Self.isTimed(turn) else { return nil }
                 let said = turn.words.filter { !RecordingExclusions.touch(excluded, $0.start, $0.end) }
@@ -115,11 +115,24 @@ struct TranscriptClip: Equatable, Sendable {
         }
     }
 
+    /// By the turn's own times or by those of any of its words. One that takes no time could have
+    /// been said anywhere.
+    private static func reaches(_ turn: MeetingSegment, into excluded: [ClosedRange<Double>]) -> Bool {
+        guard !excluded.isEmpty else { return false }
+        // What was said during an excluded stretch can be beside it, in words that were spread.
+        let slack = turn.words.contains { $0.isTimed == false } ? MeetingASRRunner.longestPieceSeconds : 0
+        return !(turn.end > turn.start) || RecordingExclusions.touch(excluded, turn.start - slack, turn.end + slack)
+            || turn.words.contains { $0.end > $0.start && RecordingExclusions.touch(excluded, $0.start, $0.end) }
+    }
+
+    /// Whether every word has the time the recognizer heard it at, in order, from the turn's
+    /// beginning to its end. Times that were worked out from the text look just as good.
     private static func isTimed(_ turn: MeetingSegment) -> Bool {
-        // A little outside is how recognizers count. Far outside is another clock.
-        !turn.words.isEmpty && turn.words.allSatisfy {
-            $0.start.isFinite && $0.end.isFinite && $0.start <= $0.end && $0.start > turn.start - 0.5 && $0.end < turn.end + 0.5
-        }
+        guard let first = turn.words.first, let last = turn.words.last,
+              turn.words.allSatisfy({ $0.isTimed == true && $0.start.isFinite && $0.end.isFinite && $0.end > $0.start }),
+              zip(turn.words, turn.words.dropFirst()).allSatisfy({ $0.start <= $1.start && $0.end <= $1.end }) else { return false }
+        // A little off is how recognizers count. Far off is another clock, or words that are missing.
+        return abs(first.start - turn.start) < 0.5 && abs(last.end - turn.end) < 0.5
     }
 
     // MARK: The file, made when it is dropped

@@ -1,4 +1,5 @@
 import AppKit
+import FluidAudio
 import SwiftUI
 import XCTest
 
@@ -519,9 +520,79 @@ final class SystemCraftTests: XCTestCase {
         let shown = try XCTUnwrap(app.range(of: "private func showFileTranscript("))
         let body = app[shown.upperBound...]
         let asked = try XCTUnwrap(body.range(of: "switch pass.isValid ? result : .failure(.locked) {"))
-        let copied = try XCTUnwrap(body.range(of: "NSPasteboard.general"))
+        let copied = try XCTUnwrap(body.range(of: "NSPasteboard.general.replace(with: text, ifAllowedBy: pass)"))
         XCTAssertLessThan(asked.lowerBound, copied.lowerBound)
-        XCTAssertTrue(body.contains("hud.showCopyPrompt(text: text, for: 30, untilLocked: true)"))
+        XCTAssertTrue(body.contains("hud.showCopyPrompt(text: text, for: 30, pass: pass)"))
+    }
+
+    /// A shell without a login session has no real one to write to.
+    private final class StubClipboard: TextClipboard {
+        var text: String?
+        var changes = 0
+        func clearContents() -> Int { text = nil; changes += 1; return changes }
+        func setString(_ string: String, forType type: NSPasteboard.PasteboardType) -> Bool { text = string; changes += 1; return true }
+    }
+
+    /// The click runs with what its button was made with, also when the lock came first and the
+    /// button is only on its way out.
+    func testAClickOnTheTranscriptAfterALockCopiesNothing() throws {
+        let board = StubClipboard()
+        let hud = HUD()
+        defer { hud.panel.orderOut(nil) }
+        var clicks: [Bool] = []
+        hud.onCopyPromptText = { clicks.append(board.replace(with: $0, ifAllowedBy: $1)) }
+        /// The button as it is drawn now.
+        func button() throws -> () -> Void {
+            guard case .copyPrompt(let text, let pass) = hud.model.content else { throw XCTSkip("no prompt") }
+            return { hud.model.onCopyPromptText?(text, pass) }
+        }
+        for lock in Self.locks {
+            for isOver in [false, true] {
+                let desk = Desk()
+                hud.showCopyPrompt(text: "from the file", for: 30, pass: desk.pass)
+                let click = try button()
+                click()
+                XCTAssertEqual(clicks.popLast(), true)
+                XCTAssertEqual(board.text, "from the file")
+
+                board.text = "the user's own"
+                let before = board.changes
+                desk.lock(lock)
+                if isOver { desk.privacy = .open }
+                click()
+                hud.privacyClosed()
+                click()
+                // Nor when another prompt, one without a pass, has taken its place.
+                hud.showCopyPrompt(text: "dictated")
+                click()
+                XCTAssertEqual(clicks, [false, false, false])
+                XCTAssertEqual(board.changes, before, "not even emptied")
+                XCTAssertEqual(board.text, "the user's own")
+                clicks = []
+            }
+        }
+        // A Forget as well.
+        let desk = Desk()
+        hud.showCopyPrompt(text: "from the file", for: 30, pass: desk.pass)
+        let click = try button()
+        desk.epoch.advance()
+        click()
+        XCTAssertEqual(clicks, [false])
+        // It goes at the lock; the prompt of a dictation stays.
+        hud.privacyClosed()
+        settle({ hud.model.content == nil }, for: 2)
+        XCTAssertNil(hud.model.content)
+        hud.showCopyPrompt(text: "dictated")
+        hud.privacyClosed()
+        settle()
+        XCTAssertEqual(hud.model.content, .copyPrompt(text: "dictated"))
+        try button()()
+        XCTAssertEqual(clicks, [false, true])
+
+        let app = try source("App.swift")
+        let handler = app[try XCTUnwrap(app.range(of: "hud.onCopyPromptText = {")).upperBound...].prefix(300)
+        XCTAssertTrue(handler.contains("[weak self] text, pass in"))
+        XCTAssertTrue(handler.contains("guard NSPasteboard.general.replace(with: text, ifAllowedBy: pass) else {"))
     }
 
     func testOnlyAPlainFileOutsideYapIsTranscribed() throws {
@@ -689,8 +760,8 @@ final class SystemCraftTests: XCTestCase {
         try JSONEncoder().encode(doc).write(to: folder.appendingPathComponent("transcript.json"))
     }
 
-    private func word(_ text: String, _ start: Double, _ end: Double) -> MeetingWord {
-        MeetingWord(text: text, start: start, end: end, confidence: 1, speakerId: "S1", channel: .mic, isOverlap: false)
+    private func word(_ text: String, _ start: Double, _ end: Double, isTimed: Bool? = true) -> MeetingWord {
+        MeetingWord(text: text, start: start, end: end, confidence: 1, speakerId: "S1", channel: .mic, isTimed: isTimed)
     }
 
     /// One minute: a voice at 440 Hz throughout, and somebody who muted themselves from 20 to 22 s.
@@ -812,11 +883,8 @@ final class SystemCraftTests: XCTestCase {
     /// The words are read again at the drop, as the sound is, and lose the same stretches.
     func testDraggedTextLosesTheExcludedWords() throws {
         let (folder, original) = try session()
-        func word(_ text: String, _ start: Double) -> MeetingWord {
-            MeetingWord(text: text, start: start, end: start + 0.4, confidence: 1, speakerId: "S1", channel: .mic, isOverlap: false)
-        }
         var doc = original
-        doc.segments[0].words = [word("The", 10), word("secret", 11), word("budget", 12)]
+        doc.segments[0].words = [word("The", 10, 10.4), word("secret", 11, 11.4), word("budget", 13.4, 14)]
         try JSONEncoder().encode(doc).write(to: folder.appendingPathComponent("transcript.json"))
         let gate = TranscriptGate(privacy: { .open })
         let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(doc, 0, in: folder, hasAudio: false), gate: gate))
@@ -846,8 +914,26 @@ final class SystemCraftTests: XCTestCase {
         let gate = TranscriptGate(privacy: { .open })
         try MeetingStore.appendManifestEvent(
             .dictationSpan(MeetingDictationSpan(startSessionSeconds: 11, endSessionSeconds: 11.5)), in: folder)
-        // No times, times of nothing, times of another clock, and one word without any.
-        for words in [[], [word("The", 0, 0), word("budget", 0, 0)], [word("The", 70, 71)], [word("The", 10, 10.4), word("budget", .infinity, .infinity)]] {
+        func evenly(_ isTimed: Bool?) -> [MeetingWord] {
+            ["The", "secret", "budget", "is"].enumerated().map { word($1, 10 + Double($0), 11 + Double($0), isTimed: isTimed) }
+        }
+        let refused: [[MeetingWord]] = [
+            [],
+            // No time at all, also when it is only one of them, or is where the turn is.
+            [word("The", 0, 0), word("budget", 0, 0)],
+            [word("The", 10, 11), word("secret", 0, 0), word("budget", 13, 14)],
+            [word("The", 10, 11), word("secret", 12, 12), word("budget", 13, 14)],
+            [word("The", 10, 11), word("budget", .infinity, .infinity)],
+            // Another clock, out of order, or not all of the turn.
+            [word("The", 70, 71)],
+            [word("The", 10, 10.9), word("budget", 13, 14), word("secret", 12, 12.5)],
+            [word("The", 10, 10.9), word("secret", 12, 12.5)],
+            [word("secret", 12, 12.5), word("budget", 13, 14)],
+            // Worked out from the text, or from before anybody noted that. One is enough.
+            evenly(nil), evenly(false),
+            [word("The", 10, 10.9), word("secret", 12, 12.7, isTimed: nil), word("budget", 13, 14)],
+        ]
+        for words in refused {
             var doc = original
             doc.segments[0].words = words
             let encoder = JSONEncoder()
@@ -860,12 +946,60 @@ final class SystemCraftTests: XCTestCase {
             XCTAssertThrowsError(try promise.fulfil(at: file))
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         }
+        // Spread over a piece that had the excluded stretch in it: the secret may be in the turn beside it.
+        for (isTimed, start, goes) in [(false, 30.0, false), (false, 43, true), (true, 30, true), (nil, 30, true)] as [(Bool?, Double, Bool)] {
+            var doc = original
+            doc.segments = [MeetingSegment(
+                id: "one", speakerId: "S1", start: start, end: start + 2, text: "maybe secret",
+                words: [word("maybe", start, start + 1, isTimed: isTimed), word("secret", start + 1, start + 2, isTimed: isTimed)])]
+            try save(doc, in: folder)
+            let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(original, 0, in: folder, hasAudio: false), gate: gate))
+            XCTAssertEqual(promise.pasteboardPropertyList(forType: .string) != nil, goes, "\(String(describing: isTimed)) at \(start)")
+        }
         // A word half inside goes as well. One that ends where it begins stays.
         var doc = original
-        doc.segments[0].words = [word("The", 10, 11), word("secret", 11.4, 11.9), word("budget", 11.9, 12.5)]
+        doc.segments[0].words = [word("The", 10, 11), word("secret", 11.4, 11.9), word("budget", 11.9, 14)]
         try save(doc, in: folder)
         let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(original, 0, in: folder, hasAudio: false), gate: gate))
         XCTAssertEqual(promise.pasteboardPropertyList(forType: .string) as? String, "[00:10] Ada: The budget")
+    }
+
+    /// Only the recognizer's own times count as times, all the way to the transcript.
+    func testWordsKnowWhetherTheRecognizerTimedThem() throws {
+        func heard(_ text: String, _ tokens: [TokenTiming]?) -> [MeetingWord] {
+            MeetingASRRunner.extractWords(
+                from: ASRResult(text: text, confidence: 1, duration: 4, processingTime: 0, tokenTimings: tokens),
+                offsetSeconds: 10, chunkDuration: 4, channel: .mic, speakerId: "S1")
+        }
+        func token(_ text: String, _ start: Double, _ end: Double) -> TokenTiming {
+            TokenTiming(token: text, tokenId: 1, startTime: start, endTime: end, confidence: 1)
+        }
+        XCTAssertEqual(heard("the budget", [token("▁the", 0, 0.4), token("▁budget", 1, 4)]).map(\.isTimed), [true, true])
+        let spread = heard("the secret budget is", nil)
+        XCTAssertEqual(spread.map(\.start), [10, 11, 12, 13], "they look like times")
+        XCTAssertEqual(spread.map(\.isTimed), [false, false, false, false])
+        XCTAssertEqual(heard("the budget", [token("▁the", 1, 1), token("▁budget", 1, 4)]).map(\.isTimed), [nil, true])
+
+        // Words that were changed since: the ones that stayed keep their times.
+        let words = [word("the", 10, 11), word("fluid", 11, 12), word("audio", 12, 13), word("test", 13, 14)]
+        func changed(_ text: String) -> [Bool?] {
+            MeetingVocabularyCorrector.reconcileWords(words, updatedText: text).map(\.isTimed)
+        }
+        XCTAssertEqual(changed("The fluid audio test."), [true, true, true, true])
+        XCTAssertEqual(changed("the FluidAudio test"), [true, nil, true])
+        XCTAssertEqual(changed("the very fluid audio test"), [true, nil, true, true, true])
+        XCTAssertEqual(changed("the FluidAudio unit test"), [true, nil, nil, true], "as many words, not the same ones")
+
+        // What a transcript from before says, and that it is kept.
+        let old = #"{"text":"hi","start":0,"end":1,"confidence":1,"speakerId":"A","channel":"mic","isOverlap":false}"#
+        XCTAssertNil(try JSONDecoder().decode(MeetingWord.self, from: Data(old.utf8)).isTimed)
+        XCTAssertEqual(try JSONDecoder().decode(MeetingWord.self, from: JSONEncoder().encode(words[0])), words[0])
+        let slice = MeetingTranscriptDocument(
+            id: "slice", title: "", createdAt: "", captureMode: .singleMic, speakers: [MeetingSpeaker(id: "S1", displayName: "Ada")],
+            segments: [MeetingSegment(speakerId: "S1", start: 10, end: 14, text: "the budget", words: [words[0], word("budget", 12, 14, isTimed: nil)])])
+        let stitcher = CrossSliceSpeakerStitcher()
+        _ = stitcher.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 60, overlapPrefixSeconds: 0, doc: slice)
+        XCTAssertEqual(stitcher.committedSegments.first?.words.map(\.isTimed), [true, nil])
     }
 
     func testWhatIsKeptOfARange() {
@@ -975,6 +1109,66 @@ final class SystemCraftTests: XCTestCase {
         XCTAssertEqual(before.count, 1)
         XCTAssertEqual(before[0][0], 0)
         XCTAssertEqual(before[0][1], hold, accuracy: 0.01)
+    }
+
+    /// Three hours in, an episode ends in the middle of a conversation and the last seconds of it are
+    /// the first ones of the next. What was dictated in them, or before the next one has a slice, is
+    /// written down in the next one too.
+    func testARolloverTakesTheExcludedStretchesAlong() throws {
+        let second = 4_096.0 / 16_000, hold = CollabSourceZeroGate.readBackHoldSeconds
+        /// What each episode says was excluded, first one first, and what it kept of its beginning.
+        func episodes(_ takes: [(count: Int, isDictation: Bool)]) throws -> [[[Double]]] {
+            let controller = ambient()
+            defer { controller.stop() }
+            controller.episodeCapSeconds = 30
+            controller.sliceTranscriberOverride = { _, _ in
+                MeetingTranscriptDocument(
+                    id: "slice", title: "", createdAt: "", captureMode: .singleMic, speakers: [MeetingSpeaker(id: "A", displayName: "A")],
+                    segments: [MeetingSegment(speakerId: "A", speakerLabel: "A", start: 0.5, end: 2.5, text: "this slice has been committed", channel: .mic)])
+            }
+            var config = Config()
+            config.ambientEnabled = true
+            config.ambientDeferOnBatteryThermal = false
+            config.ambientEncryptWithSecureEnclave = false
+            controller.applyConfig(config)
+            controller.applyCadenceForTesting(.fast)
+            let chunk = (0..<4_096).map { Float(sin(Double($0) * 0.2)) * 0.3 }
+            for take in takes {
+                controller.ingestLiveChunksForTesting(Array(repeating: (chunk, true), count: take.count), dictationActive: take.isDictation)
+            }
+            controller.setPrivacyMuted(true)
+            XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+            let root = tmp.appendingPathComponent("Meetings")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let docs = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .compactMap(MeetingStore.loadTranscript).sorted { $0.metrics.durationSeconds > $1.metrics.durationSeconds }
+            for doc in docs { XCTAssertNotNil(RecordingExclusions.ofSound(in: doc, manifest: []), "each says so itself") }
+            return try docs.map { try XCTUnwrap($0.excludedAudioSpans) }
+        }
+        // The first slice is cut at a minute, 235 chunks in, and its last 10 seconds go on.
+        let cut = 235, tail = Int((10 / second).rounded(.up))
+        let plain = try episodes([(cut + 60, false)])
+        XCTAssertEqual(plain, [[], []], "two episodes, and nothing excluded in either")
+
+        func check(_ found: [[[Double]]], _ expected: [[(Double, Double)]], line: UInt = #line) {
+            XCTAssertEqual(found.map(\.count), expected.map(\.count), line: line)
+            for (spans, wanted) in zip(found, expected) {
+                for (span, want) in zip(spans, wanted) {
+                    XCTAssertEqual(span[0], want.0 * second, accuracy: second * 1.01, line: line)
+                    XCTAssertEqual(span[1], want.1 * second + hold, accuracy: second * 1.01, line: line)
+                }
+            }
+        }
+        // In the tail: in both.
+        check(try episodes([(cut - 20, false), (8, true), (72, false)]),
+              [[(Double(cut - 20), Double(cut - 12))], [(Double(tail - 20), Double(tail - 12))]])
+        // Before the tail: not in the next one.
+        check(try episodes([(cut - 100, false), (8, true), (152, false)]), [[(Double(cut - 100), Double(cut - 92))], []])
+        // While the next one has no slice yet.
+        check(try episodes([(cut + 10, false), (8, true), (42, false)]), [[], [(Double(tail + 10), Double(tail + 18))]])
+        // Across the cut.
+        check(try episodes([(cut - 4, false), (10, true), (54, false)]),
+              [[(Double(cut - 4), Double(cut))], [(Double(tail - 4), Double(tail + 6))]])
     }
 
     /// The parts bring what was excluded along, moved to where they are now.

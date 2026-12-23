@@ -1950,6 +1950,9 @@ struct MultilingualSpeechUnit: Codable, Sendable {
 }
 
 enum MeetingASRRunner {
+    /// The most that is recognized in one go, here and in the MLX script.
+    static let longestPieceSeconds = 28.0
+
     private static let sr = 16_000
 
     /// Energy-valley chunker: splits long audio into <= `maxChunkSeconds` pieces, picking the
@@ -2436,7 +2439,9 @@ enum MeetingASRRunner {
             MeetingWord(
                 text: w.text, start: w.start, end: w.end,
                 confidence: w.confidence ?? 1.0,
-                speakerId: w.speakerId, channel: channel)
+                speakerId: w.speakerId, channel: channel,
+                // The script spreads them by their length.
+                isTimed: false)
         }
         // Refine speaker labels via Viterbi on any impure/overlapping regions.
         if matrix.numSpeakers >= 2 && !words.isEmpty {
@@ -2662,7 +2667,7 @@ enum MeetingASRRunner {
         onChunkWords: (@Sendable ([MeetingWord]) -> Void)? = nil
     ) async throws -> [MeetingWord] {
         guard !audio.isEmpty else { return [] }
-        let chunks = splitAtQuietValleys(audio, maxChunkSeconds: 28.0, searchSeconds: 6.0)
+        let chunks = splitAtQuietValleys(audio, maxChunkSeconds: longestPieceSeconds, searchSeconds: 6.0)
         var allWords: [MeetingWord] = []
         for (idx, chunk) in chunks.enumerated() {
             guard hasSpeechEnergy(chunk.samples) else { continue }
@@ -2752,7 +2757,7 @@ enum MeetingASRRunner {
         }
     }
 
-    private static func extractWords(
+    static func extractWords(
         from res: ASRResult,
         offsetSeconds: Double,
         chunkDuration: Double,
@@ -2766,7 +2771,9 @@ enum MeetingASRRunner {
                 guard !text.isEmpty else { return nil }
                 let s = offsetSeconds + max(0, wt.startTime)
                 let e = offsetSeconds + min(chunkDuration + 0.1, max(wt.startTime + 0.04, wt.endTime))
-                return MeetingWord(text: text, start: s, end: e, confidence: res.confidence, speakerId: speakerId, channel: channel)
+                return MeetingWord(
+                    text: text, start: s, end: e, confidence: res.confidence, speakerId: speakerId, channel: channel,
+                    isTimed: wt.endTime > wt.startTime ? true : nil)
             }
         }
         let tokens = res.text.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -2774,7 +2781,9 @@ enum MeetingASRRunner {
         let step = chunkDuration / Double(tokens.count)
         return tokens.enumerated().map { idx, tok in
             let s = offsetSeconds + Double(idx) * step
-            return MeetingWord(text: tok, start: s, end: s + step, confidence: res.confidence, speakerId: speakerId, channel: channel)
+            return MeetingWord(
+                text: tok, start: s, end: s + step, confidence: res.confidence, speakerId: speakerId, channel: channel,
+                isTimed: false)
         }
     }
 }

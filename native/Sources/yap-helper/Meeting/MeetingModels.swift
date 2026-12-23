@@ -80,6 +80,11 @@ struct MeetingWord: Codable, Equatable, Sendable {
     /// Who else was talking over this word, when known. Only set on overlapped words; absent in
     /// older transcripts. Read it through `attribution`.
     var overlapWith: [String]?
+    /// True when the recognizer itself said when this word began and ended. False when a whole piece
+    /// of text was spread over the time it took, so the word can be anywhere in that piece
+    /// (`MeetingASRRunner.longestPieceSeconds`). Absent when it is not known, as in older transcripts.
+    /// Only true is good enough to tell what was said during a stretch that must not get out.
+    var isTimed: Bool?
 
     init(
         text: String,
@@ -90,7 +95,8 @@ struct MeetingWord: Codable, Equatable, Sendable {
         channel: MeetingChannel = .mixed,
         isOverlap: Bool = false,
         language: String? = nil,
-        overlapWith: [String]? = nil
+        overlapWith: [String]? = nil,
+        isTimed: Bool? = nil
     ) {
         self.text = text
         self.start = start
@@ -101,6 +107,7 @@ struct MeetingWord: Codable, Equatable, Sendable {
         self.isOverlap = isOverlap
         self.language = language
         self.overlapWith = overlapWith
+        self.isTimed = isTimed
     }
 }
 

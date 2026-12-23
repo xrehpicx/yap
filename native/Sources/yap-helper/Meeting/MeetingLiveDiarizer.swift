@@ -1627,7 +1627,8 @@ final class LiveMeetingPreviewEngine {
                 let e = offsetSeconds + min(actualDuration + 0.08, max(wt.startTime + 0.04, wt.endTime))
                 return MeetingWord(
                     text: text, start: s, end: e,
-                    confidence: res.confidence, speakerId: defaultSpeakerId, channel: channel)
+                    confidence: res.confidence, speakerId: defaultSpeakerId, channel: channel,
+                    isTimed: wt.endTime > wt.startTime ? true : nil)
             }
         }
         let toks = res.text.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -1637,7 +1638,7 @@ final class LiveMeetingPreviewEngine {
             let s = offsetSeconds + Double(idx) * step
             return MeetingWord(
                 text: tok, start: s, end: s + step,
-                confidence: res.confidence, speakerId: defaultSpeakerId, channel: channel)
+                confidence: res.confidence, speakerId: defaultSpeakerId, channel: channel, isTimed: false)
         }
     }
 
