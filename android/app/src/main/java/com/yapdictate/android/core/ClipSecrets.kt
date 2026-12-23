@@ -10,7 +10,7 @@ object ClipSecrets {
     fun isSecret(text: String): Boolean {
         val clip = text.trim()
         return clip.isNotEmpty() && (
-            looksLikeOneTimeCode(clip) || hasPaymentNumber(clip) || hasLabelledSecret(clip) || hasKey(clip) || looksLikePassword(clip)
+            looksLikeOneTimeCode(clip) || hasPaymentNumber(clip) || hasAccountNumber(clip) || hasLabelledSecret(clip) || hasKey(clip) || looksLikePassword(clip)
         )
     }
 
@@ -35,12 +35,24 @@ object ClipSecrets {
         return digitCode.find(clip)?.groupValues?.get(1)
     }
 
+    /**
+     * The code the paste pill may show for [text]. Null as well when there's more in it that nobody
+     * should see: the first number in a message about your bank account needn't be the code.
+     */
+    fun codeToOffer(text: String): String? {
+        val clip = text.trim()
+        val code = oneTimeCode(clip) ?: clip.takeIf { writtenCode.matches(it) } ?: return null
+        val around = clip.replaceFirst(code, "")
+        return code.takeUnless { hasPaymentNumber(clip) || hasAccountNumber(clip) || hasLabelledSecret(around) || hasKey(clip) }
+    }
+
     private fun looksLikeOneTimeCode(clip: String) =
         oneTimeCode(clip) != null || writtenCode.matches(clip) || codeNearWord.containsMatchIn(clip)
 
     // ---------- cards and accounts ----------
 
-    private val digitRun = Regex("""\d(?:[ -]?\d){12,}""")
+    // Possessive: it could never give a digit back anyway, and trying costs a stack frame for each one.
+    private val digitRun = Regex("""\d(?:[ -]?\d){12,}+""")
     private val iban = Regex("""\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b""")
 
     private fun hasPaymentNumber(clip: String): Boolean =
@@ -54,6 +66,20 @@ object ClipSecrets {
                     .any { number += it; isCardNumber(number) }
             }
         } || iban.findAll(clip.uppercase()).any { isIban(it.value.replace(" ", "")) }
+
+    private const val ACCOUNT_WORDS =
+        """(?:a/c|acct|acc|accounts?|routing|aba|rtn|sort[ -]?code|bsb|transit)"""
+    /** What may stand between "account" and its number. */
+    private const val ACCOUNT_FILLER =
+        """(?:[\s:=.,()\#*\-]|number|num|nbr|no|nr|is|code|aba|acct|account|routing|transit|bank|checking|chequing|savings|current)"""
+    private const val ACCOUNT_DIGITS = """\d(?:[ -]?\d){5,18}(?!\d)"""
+    /** Nothing in a domestic number says what it is, as an IBAN's check digits do, so the words around it have to. */
+    private val accountNumber = Regex(
+        """(?i)(?<![a-z0-9])$ACCOUNT_WORDS(?![a-z0-9]*[a-z])$ACCOUNT_FILLER{0,16}+$ACCOUNT_DIGITS|""" +
+            """(?<!\d)$ACCOUNT_DIGITS[\s,()\-]{0,3}+(?:(?:is|my|the|our|your|bank|checking|chequing|savings|current)\s{1,3}+){0,5}+$ACCOUNT_WORDS(?![a-z0-9])"""
+    )
+
+    private fun hasAccountNumber(clip: String) = accountNumber.containsMatchIn(clip)
 
     /** Issued cards start with 2 to 6 and end in a check digit. */
     internal fun isCardNumber(digits: String): Boolean {

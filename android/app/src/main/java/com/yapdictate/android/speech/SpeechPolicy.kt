@@ -44,6 +44,16 @@ data class SpeechPolicy(
     }
 
     /**
+     * This policy for a dictation that began under [start]. Consent can be taken back while you
+     * speak, but never given: what was said before is still in the recording, and a recovery would
+     * send that along. So a dictation that began in private stays private to its last word.
+     */
+    fun within(start: SpeechPolicy) = copy(
+        allowCloud = allowCloud && start.allowCloud,
+        privateField = privateField || start.privateField,
+    )
+
+    /**
      * @param route the recognizer that failed
      * @param problem what was wrong with it, or null if it was the microphone
      * @param triedAgain it has been replaced by a fresh one already

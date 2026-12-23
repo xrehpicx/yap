@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import com.yapdictate.android.MainActivity
 import com.yapdictate.android.QuickDictateActivity
 import com.yapdictate.android.R
+import com.yapdictate.android.core.CapturePass
 import com.yapdictate.android.speech.DictationState
 import com.yapdictate.android.speech.SpeechPolicy
 import com.yapdictate.android.speech.YapSpeechEngine
@@ -40,6 +41,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** Quick Settings tile → Quick Dictate overlay. */
@@ -66,6 +69,8 @@ class YapQuickTileService : TileService() {
 class YapAmbientService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var engine: YapSpeechEngine? = null
+    /** What this run of capture may still write down: nothing, once Privacy Lock has been on. */
+    private var pass: CapturePass? = null
     /** One utterance at a time, in order. */
     private val speakerThread = Dispatchers.Default.limitedParallelism(1)
     private var paused = false
@@ -89,7 +94,7 @@ class YapAmbientService : Service() {
             e.stop()
         } else scope.launch {
             e.state.first { it !is DictationState.Listening && it !is DictationState.Finishing }
-            if (!paused && YapMic.isFree) {
+            if (!paused && YapMic.isFree && pass?.isOpen == true) {
                 e.reset()
                 e.start()
             }
@@ -119,12 +124,30 @@ class YapAmbientService : Service() {
             }
             return START_NOT_STICKY
         }
-        if (engine == null) startCapture(meeting)
+        if (engine == null) {
+            // Turned on between the tap and now. Android wanted to see the notification either way.
+            val opened = yap.repository.openCapture()
+            if (opened == null) stopSelf() else startCapture(meeting, opened)
+        }
         return START_NOT_STICKY
     }
 
-    private fun startCapture(meeting: Boolean) {
+    /**
+     * Privacy Lock came on: the microphone goes off now, not when Android gets round to stopping
+     * the service, and what was heard but not yet written down is dropped.
+     */
+    private fun lockDown() {
+        pass?.end()
+        engine?.destroy()
+        engine = null
+        yap.repository.setAmbientState(false, null)
+        yap.repository.updateAmbientLive("", 0f)
+        stopSelf()
+    }
+
+    private fun startCapture(meeting: Boolean, pass: CapturePass) {
         val repo = yap.repository
+        this.pass = pass
         repo.setAmbientState(true, if (meeting) System.currentTimeMillis() else null)
         getSystemService(NotificationManager::class.java).cancel(NOTICE_ID)
         scope.launch { YapWidgets.refresh(this@YapAmbientService) }
@@ -137,10 +160,11 @@ class YapAmbientService : Service() {
         val e = YapSpeechEngine(
             context = this,
             policy = { SpeechPolicy.of(repo.settings.value) },
-            onSegment = { text, range ->
+            onSegment = heard@{ text, range ->
+                if (!pass.isOpen) return@heard
                 val at = System.currentTimeMillis()
                 if (!feed.isRunning) {
-                    repo.addTurn(text, timestampMillis = at)
+                    pass.keep { repo.addTurn(text, timestampMillis = at) }
                 } else {
                     val now = feed.now()
                     // Exact utterance audio when our VAD cut it; otherwise "since the last result".
@@ -152,24 +176,28 @@ class YapAmbientService : Service() {
                     val endMs = at - (now - to) * 1000 / YapAudioFeed.SAMPLE_RATE
                     val startMs = endMs - (to - from) * 1000 / YapAudioFeed.SAMPLE_RATE
                     scope.launch(speakerThread) {
+                        // Learning a voice is keeping something too.
+                        if (!pass.isOpen) return@launch
                         val bearing = second?.let { MicDirection.estimate(pcm, it) }
                         Log.d("YapDirection", "lag=${bearing?.lag} confidence=${bearing?.confidence} second=${second != null}")
-                        val result = YapSpeakers.identify(pcm, bearing)
+                        val result = YapSpeakers.identify(pcm, bearing, wanted = { pass.isOpen })
                         val loudness = YapSpeakers.loudness(pcm)
                         launch(Dispatchers.Main) {
                             val who = result?.match
                             val label = who?.label ?: YapSpeakers.OWNER
-                            if (yap.meetingLink.isConnected) {
-                                val owner = who?.label == YapSpeakers.OWNER
-                                val heard = Heard(
-                                    id = UUID.randomUUID().toString(), text = text, startMs = startMs, endMs = endMs, loudness = loudness,
-                                    speaker = label.takeUnless { owner || it.startsWith("Speaker ") || who == null }, owner = owner,
-                                )
-                                yap.meetingLink.localTurn(heard, label, who?.key)
-                            } else {
-                                repo.addTurn(text, speaker = label, timestampMillis = at, speakerKey = who?.key)
+                            pass.keep {
+                                if (yap.meetingLink.isSharing) {
+                                    val owner = who?.label == YapSpeakers.OWNER
+                                    val heard = Heard(
+                                        id = UUID.randomUUID().toString(), text = text, startMs = startMs, endMs = endMs, loudness = loudness,
+                                        speaker = label.takeUnless { owner || it.startsWith("Speaker ") || who == null }, owner = owner,
+                                    )
+                                    yap.meetingLink.localTurn(heard, label, who?.key)
+                                } else {
+                                    repo.addTurn(text, speaker = label, timestampMillis = at, speakerKey = who?.key)
+                                }
+                                if (who != null && result.merged.isNotEmpty()) repo.mergeSpeakers(result.merged, who.key, who.label)
                             }
-                            if (who != null && result.merged.isNotEmpty()) repo.mergeSpeakers(result.merged, who.key, who.label)
                         }
                     }
                 }
@@ -181,11 +209,15 @@ class YapAmbientService : Service() {
         engine = e
         var refusals = 0
         e.start()
+        scope.launch {
+            repo.settings.map { it.privacyLockEnabled }.distinctUntilChanged().collect { locked -> if (locked) lockDown() }
+        }
         yap.gestures.attach(gestures, YapGestures.PRIORITY_CAPTURE)
         scope.launch {
             e.state.collectLatest { st ->
                 when (st) {
                     is DictationState.Listening -> {
+                        if (!pass.isOpen) return@collectLatest
                         if (st.text.isNotBlank()) refusals = 0
                         repo.updateAmbientLive(st.text.takeLast(160), e.level.value)
                     }
@@ -203,7 +235,7 @@ class YapAmbientService : Service() {
                         // Someone is dictating: wait until they're done with the mic, then resume.
                         YapMic.owner.first { it == null }
                         kotlinx.coroutines.delay(1_200)
-                        if (YapMic.isFree && !paused) {
+                        if (YapMic.isFree && !paused && pass.isOpen) {
                             e.reset()
                             e.start()
                         }
@@ -213,12 +245,13 @@ class YapAmbientService : Service() {
             }
         }
         scope.launch {
-            e.level.collectLatest { lvl -> repo.updateAmbientLive(repo.ambientLiveText.value, lvl) }
+            e.level.collectLatest { lvl -> if (pass.isOpen) repo.updateAmbientLive(repo.ambientLiveText.value, lvl) }
         }
     }
 
     override fun onDestroy() {
         yap.gestures.detach(gestures)
+        pass?.end()
         engine?.destroy()
         engine = null
         yap.repository.setAmbientPaused(false)
@@ -266,6 +299,10 @@ class YapAmbientService : Service() {
          * where one tap starts it. False if it couldn't be started from here.
          */
         fun start(context: Context, meeting: Boolean): Boolean {
+            if (context.yap.repository.settings.value.privacyLockEnabled) {
+                context.yap.emit("Turn off Privacy Lock in Settings first")
+                return false
+            }
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 val open = openApp(context, Intent().putExtra(MainActivity.EXTRA_REQUEST_MIC, true))
                 context.tell("Yap needs the microphone", "Tap here and allow it, then tap Start listening.", open)

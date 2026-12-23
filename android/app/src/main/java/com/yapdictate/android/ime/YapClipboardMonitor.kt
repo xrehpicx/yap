@@ -4,22 +4,10 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
-import com.yapdictate.android.core.ClipSecrets
 import com.yapdictate.android.core.YapRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-
-data class FreshClip(
-    val text: String,
-    /** Extracted OTP code if the clip looks like a one-time verification code, else null. */
-    val otpCode: String? = null,
-    val capturedAtMillis: Long = System.currentTimeMillis(),
-) {
-    val pasteValue: String get() = otpCode ?: text
-    val displayPreview: String
-        get() = otpCode ?: text.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
-}
 
 /**
  * Watches the system clipboard for recent copies and surfaces a one-tap paste pill inside
@@ -28,20 +16,15 @@ data class FreshClip(
  * The pill is only ever in memory, and gone after three minutes. What goes into clipboard history,
  * and for how long, is a separate matter: [YapRepository.recordClipboard] turns away codes, card
  * numbers and passwords, and nothing gets that far that an app marked as sensitive.
+ *
+ * Nothing is read at all until the keyboard has been told about a field: see [ClipIntake].
  */
 class YapClipboardMonitor(
     context: Context,
     private val repository: YapRepository,
 ) {
-    companion object {
-        private const val FRESH_WINDOW_MS = 3 * 60_000L
-    }
-
     private val cm = context.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    private var lastSeenText: String? = null
-
-    /** The keyboard is in a field nothing may be kept from. A copy first seen now stays out of history. */
-    @Volatile var inPrivateField = false
+    private val intake = ClipIntake { text, copiedAt -> repository.recordClipboard(text, copiedAt) }
 
     private val _fresh = MutableStateFlow<FreshClip?>(null)
     val fresh: StateFlow<FreshClip?> = _fresh.asStateFlow()
@@ -55,34 +38,28 @@ class YapClipboardMonitor(
         refreshFromSystem(isNewEvent = false)
     }
 
+    /**
+     * The keyboard is in this field now. It stays the measure after the keyboard has gone, so what
+     * you copy from an incognito page after typing in it isn't kept either.
+     */
+    fun entered(inputType: Int, imeOptions: Int) = intake.entered(inputType, imeOptions)
+
     /** Re-check current clipboard (Android only lets the active IME or foreground app read it). */
     fun refreshFromSystem(isNewEvent: Boolean = false) {
         repository.purgeClipboard()
+        if (intake.context == ClipContext.Unknown) return
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
-        val desc = clip.description
-        if (isSensitive(desc)) {
-            _fresh.value = null
-            return
-        }
         if (clip.itemCount <= 0) return
-        val raw = clip.getItemAt(0)?.text?.toString()?.trim().orEmpty()
-        if (raw.isEmpty() || raw.length > 4_000) return
-
-        val changed = raw != lastSeenText
-        if (changed || isNewEvent) {
-            lastSeenText = raw
+        val now = System.currentTimeMillis()
+        _fresh.value = intake.take(
+            raw = clip.getItemAt(0)?.text?.toString(),
+            sensitive = isSensitive(clip.description),
             // After a restart everything looks new, so go by when it was really copied.
-            val now = System.currentTimeMillis()
-            val copiedAt = desc?.timestamp?.takeIf { it in 1..now } ?: now
-            if (!inPrivateField) repository.recordClipboard(raw, copiedAt)
-            _fresh.value = if (now - copiedAt <= FRESH_WINDOW_MS) FreshClip(raw, ClipSecrets.oneTimeCode(raw), copiedAt) else null
-        } else {
-            // Expire stale pill after 3 minutes so the toolbar stays uncluttered.
-            val cur = _fresh.value
-            if (cur != null && System.currentTimeMillis() - cur.capturedAtMillis > FRESH_WINDOW_MS) {
-                _fresh.value = null
-            }
-        }
+            copiedAt = clip.description?.timestamp?.takeIf { it in 1..now } ?: now,
+            now = now,
+            copiedNow = isNewEvent,
+            shown = _fresh.value,
+        )
     }
 
     fun consumeFresh() {
@@ -91,7 +68,7 @@ class YapClipboardMonitor(
 
     fun activeFreshClip(): FreshClip? {
         val cur = _fresh.value ?: return null
-        if (System.currentTimeMillis() - cur.capturedAtMillis > FRESH_WINDOW_MS) {
+        if (!ClipIntake.isFresh(cur.capturedAtMillis, System.currentTimeMillis())) {
             _fresh.value = null
             return null
         }

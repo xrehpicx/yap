@@ -25,6 +25,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -65,6 +67,18 @@ sealed interface MeetingMessage {
     }
 }
 
+/**
+ * What this phone may tell the other one. Your words and your voiceprint only go out while you're
+ * in a meeting; being linked, or listening just for yourself, isn't enough. With Privacy Lock on
+ * nothing goes out at all.
+ */
+internal fun maySend(m: MeetingMessage, meetingOpen: Boolean, locked: Boolean): Boolean = when {
+    locked -> false
+    m is MeetingMessage.Turn -> meetingOpen
+    m is MeetingMessage.Hello -> m.voice == null || meetingOpen
+    else -> true
+}
+
 /** Best guess at how far ahead the other phone's clock is, from the quickest round trip. */
 class ClockOffset {
     private var bestRtt = Long.MAX_VALUE
@@ -102,6 +116,9 @@ class YapMeetingLink(
     private var timeline = newTimeline()
 
     val isConnected: Boolean get() = _state.value is LinkState.Connected
+    private val isLocked: Boolean get() = repository.settings.value.privacyLockEnabled
+    /** Connected, in a meeting, and not locked: what's heard goes to both phones. */
+    val isSharing: Boolean get() = isConnected && repository.isMeetingOpen
 
     val myName: String
         get() = repository.settings.value.ownerName.trim().ifEmpty { Build.MODEL }
@@ -117,6 +134,10 @@ class YapMeetingLink(
 
     fun open() {
         if (_state.value is LinkState.Connected || _state.value is LinkState.Searching) return
+        if (isLocked) {
+            _state.value = LinkState.Failed("Privacy Lock is on. Turn it off in Settings to share a meeting.")
+            return
+        }
         _state.value = LinkState.Searching()
         client.startAdvertising(
             myName, SERVICE_ID, lifecycle,
@@ -137,6 +158,7 @@ class YapMeetingLink(
     }
 
     fun connect(phone: NearbyPhone) {
+        if (isLocked) return
         _state.value = LinkState.Connecting(phone.name)
         client.requestConnection(
             myName, phone.id, lifecycle,
@@ -147,7 +169,7 @@ class YapMeetingLink(
     fun confirm(matches: Boolean) {
         val id = peerId ?: return
         val s = _state.value as? LinkState.Confirm ?: return
-        if (matches) {
+        if (matches && !isLocked) {
             _state.value = s.copy(accepted = true)
             client.acceptConnection(id, payloads).addOnFailureListener(::failed)
         } else {
@@ -195,7 +217,7 @@ class YapMeetingLink(
 
     private val lifecycle = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
-            if (isConnected) {
+            if (isConnected || isLocked) {
                 client.rejectConnection(id)
                 return
             }
@@ -207,12 +229,13 @@ class YapMeetingLink(
         override fun onConnectionResult(id: String, result: ConnectionResolution) {
             when (result.status.statusCode) {
                 ConnectionsStatusCodes.STATUS_OK -> {
+                    if (isLocked) return disconnect()
                     client.stopAdvertising()
                     client.stopDiscovery()
                     clock = ClockOffset()
                     timeline = newTimeline()
                     _state.value = LinkState.Connected(peerName)
-                    send(MeetingMessage.Hello(myName, YapSpeakers.ownerVoice()))
+                    sayHello()
                     scope.launch {
                         repeat(6) {
                             send(MeetingMessage.Ping(System.currentTimeMillis()))
@@ -235,7 +258,11 @@ class YapMeetingLink(
 
     // ---- talking ----
 
+    /** On connecting, and again with your voice once there's a meeting for it to be told apart in. */
+    private fun sayHello() = send(MeetingMessage.Hello(myName, YapSpeakers.ownerVoice().takeIf { repository.isMeetingOpen }))
+
     private fun send(m: MeetingMessage) {
+        if (!maySend(m, repository.isMeetingOpen, isLocked)) return
         peerId?.let { client.sendPayload(it, Payload.fromBytes(MeetingMessage.encode(m))) }
     }
 
@@ -255,8 +282,8 @@ class YapMeetingLink(
                 is MeetingMessage.Ping -> send(MeetingMessage.Pong(m.t0, System.currentTimeMillis()))
                 is MeetingMessage.Pong -> clock.sample(m.t0, m.t1, System.currentTimeMillis())
                 is MeetingMessage.Turn -> {
-                    // Only while you're capturing too: nobody else can start notes on your phone.
-                    if (!repository.isAmbientListening.value || repository.settings.value.privacyLockEnabled) return
+                    // Only while you're in the meeting too: nobody else can start notes on your phone.
+                    if (!isSharing) return
                     val h = Heard(m.id, m.text, clock.toLocal(m.startMs), clock.toLocal(m.endMs), m.loudness, m.speaker, m.owner)
                     apply(timeline.remote(h), h.endMs, null)
                 }
@@ -266,6 +293,7 @@ class YapMeetingLink(
 
     /** An utterance finished on this phone. Shares it and saves the merged result. */
     fun localTurn(h: Heard, label: String, speakerKey: String?) {
+        if (!isSharing) return
         send(MeetingMessage.Turn(h.id, h.text, h.startMs, h.endMs, h.loudness, h.speaker, h.owner))
         apply(timeline.local(h, label), h.endMs, speakerKey)
     }
@@ -279,6 +307,19 @@ class YapMeetingLink(
             }
             MeetingTimeline.Action.Ignore -> Unit
         }
+    }
+
+    init {
+        // Privacy Lock hangs up, whatever the link was doing.
+        scope.launch {
+            repository.settings.map { it.privacyLockEnabled }.distinctUntilChanged().collect { locked ->
+                if (!locked || _state.value == LinkState.Off) return@collect
+                client.stopAdvertising()
+                client.stopDiscovery()
+                disconnect()
+            }
+        }
+        scope.launch { repository.activeMeetingStartedAt.collect { if (isSharing) sayHello() } }
     }
 
     private companion object {

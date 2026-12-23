@@ -76,13 +76,43 @@ class YapRepositoryTest {
         now += 30 * ClipboardKeep.DAY.millis
         repo.purgeClipboard()
         assertEquals(listOf("my address"), repo.clips())
-        // Taking the pin out gives it a day, not the end it would have had long ago.
-        repo.togglePinClipboard(id)
-        assertEquals(listOf("my address"), repo.clips())
-        repo.togglePinClipboard(id)
-        now += ClipboardKeep.DAY.millis
         repo.updateSettings { it.copy(clipboardPinsExpire = true) }
         assertEquals(emptyList<String>(), repo.clips())
+    }
+
+    @Test fun takingThePinOutOfAnOldClipDropsIt() {
+        val repo = repository()
+        val id = repo.recordClipboard("my address")!!.id
+        repo.togglePinClipboard(id)
+        now += ClipboardKeep.DAY.millis
+        repo.togglePinClipboard(id)
+        assertEquals(emptyList<String>(), repo.clips())
+        assertFalse("my address" in clipboardFile.readText())
+    }
+
+    /** It gets what's left of its day, not a new one. */
+    @Test fun takingThePinOutDoesntRenewAClip() {
+        val repo = repository()
+        val id = repo.recordClipboard("my address")!!.id
+        repo.togglePinClipboard(id)
+        now += ClipboardKeep.DAY.millis - 1
+        repo.togglePinClipboard(id)
+        assertEquals(listOf("my address"), repo.clips())
+        now += 1
+        repo.purgeClipboard()
+        assertEquals(emptyList<String>(), repo.clips())
+    }
+
+    @Test fun takingThePinOutOfASecretAnOlderYapKeptDropsIt() {
+        clipboardFile.writeText(
+            """[{"id":"A","text":"Tr0ub4dor&3","createdAtMillis":$now,"pinned":true},{"id":"B","text":"Account number: 000123456789","createdAtMillis":$now,"pinned":true},{"id":"C","text":"lunch at one","createdAtMillis":$now,"pinned":true}]"""
+        )
+        val repo = repository()
+        assertEquals(3, repo.clips().size)
+        for (id in listOf("A", "B", "C")) repo.togglePinClipboard(id)
+        assertEquals(listOf("lunch at one"), repo.clips())
+        val written = clipboardFile.readText()
+        assertFalse("Tr0ub4dor" in written || "000123456789" in written)
     }
 
     @Test fun aShorterTimeOrNoneAtAllAppliesAtOnce() {

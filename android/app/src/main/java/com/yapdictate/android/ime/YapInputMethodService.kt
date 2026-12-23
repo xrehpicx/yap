@@ -87,8 +87,12 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     var page by mutableStateOf(KeyboardPage.Letters)
     var shift by mutableStateOf(ShiftState.Once)
+    /** What the keyboard looks like. What it may do is up to [editor], which knows when it's over. */
     var field by mutableStateOf(FieldInfo())
         private set
+    private val editors = EditorSessions(scope) { currentInputConnection }
+    /** The field being typed into, and all that may be done with what's typed, swiped or said there. */
+    val editor: EditorSession get() = editors.current
     var voiceMode by mutableStateOf(false)
         private set
     var drawer by mutableStateOf(KeyboardDrawer.None)
@@ -163,12 +167,14 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     }
 
     fun writeInNote(connection: InputConnection, info: EditorInfo) {
+        leaveField()
         noteInput = connection to info
         enterField(info)
     }
 
     fun leaveNote(connection: InputConnection) {
         if (noteInput?.first !== connection) return
+        leaveField()
         noteInput = null
         super.getCurrentInputEditorInfo()?.let(::enterField)
     }
@@ -235,19 +241,21 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     private var phantomSpace = false
     private var suggestJob: Job? = null
     /** Last suggestion result, reused on space so autocorrect never recomputes on the hot path. */
-    @Volatile private var lastSuggest: SuggestResult? = null
+    private var lastSuggest: SuggestResult? = null
     /** After a plain letter the caps state is already known — skip the IPC round-trip. */
     private var skipShiftCheck = false
     private var pendingPolish: PendingPolish? = null
+    /** The dictation going on, if any, and the field it's for. */
+    private var dictation: DictationTicket? = null
 
     private val settings get() = yap.repository.settings.value
-    val glideEnabled: Boolean get() = settings.keyboardGlideTyping && this.field.allowGlide && YapWords.canGlide
+    val glideEnabled: Boolean get() = settings.keyboardGlideTyping && this.field.allowGlide && YapWords.canGlide && editor.isCurrent
 
     override fun onCreate() {
         super.onCreate()
         savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        speech = YapSpeechEngine(this, policy = { SpeechPolicy.of(yap.repository.settings.value, privateField = field.forbidsCloudSpeech) }, tag = "keyboard", mac = yap.macCompute)
+        speech = YapSpeechEngine(this, policy = { SpeechPolicy.of(yap.repository.settings.value, privateField = !editor.mayUseCloud) }, tag = "keyboard", mac = yap.macCompute)
         scope.launch { speech.state.collect(::onSpeechState) }
         scope.launch {
             yap.repository.settings.map { s -> s.activeVocabulary.map { it.replacement } }.distinctUntilChanged()
@@ -306,7 +314,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     /** Raise to talk in any app: dictates into the field you're in, inserts when lowered. */
     private val gestures = object : YapGestures.Target {
         override fun onRaised(): Boolean {
-            if (voiceMode || field.isPassword || !hasMicPermission()) return false
+            if (voiceMode || !editor.mayDictate || !hasMicPermission()) return false
             startVoice()
             return voiceMode
         }
@@ -337,16 +345,30 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         super.onWindowHidden()
     }
 
+    /**
+     * The first word of any change of field, whether or not the keyboard is on screen. The app
+     * starting the same field over counts: it may have made it a private one.
+     */
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        if (info != null) yap.clipboard.entered(info.inputType, info.imeOptions)
+        // A note has its own connection, and whatever the app does with its field is none of its business.
+        if (noteInput != null) return
+        leaveField()
+        if (info != null) enterField(info)
+    }
+
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         // The app may start its field over at any time; the note goes on. Another field means you've left it.
-        if (noteOpen) {
-            if (restarting) return
+        if (noteInput != null && restarting) return
+        leaveField()
+        if (noteOpen && !restarting) {
             noteInput = null
             noteGone()
         }
         // Before the clipboard is looked at: what's first seen from a private field isn't kept.
-        yap.clipboard.inPrivateField = describeField(info.inputType, info.imeOptions).keepsNothing
+        yap.clipboard.entered(info.inputType, info.imeOptions)
         if (!restarting) {
             voiceMode = false
             drawer = KeyboardDrawer.None
@@ -359,18 +381,37 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         enterField(info)
     }
 
-    /** What's typed goes into a field like [info] from here on. */
-    private fun enterField(info: EditorInfo) {
-        scrubAnchor = -1
-        reportedCursor = info.initialSelEnd
-        field = describeField(info.inputType, info.imeOptions)
-        yap.clipboard.inPrivateField = field.keepsNothing
-        // The app may have changed the field under a dictation that's going on.
-        if (field.isPassword && speech.isActive) cancelVoice() else speech.enforcePolicy()
-        page = if (field.isNumeric) KeyboardPage.Symbols else KeyboardPage.Letters
+    /**
+     * Everything begun in the field so far ends here: dictation, with whatever it recorded, the
+     * swipe being worked out, suggestions, and what's remembered of the last few words. None of it
+     * is for the next field, and the connection may already lead there, so nothing is written.
+     */
+    private fun leaveField() {
+        editors.leave()
+        suggestJob = null
+        dictation = null
+        val wasComposing = composingLive
+        composingLive = false
+        lastLiveText = ""
+        if (speech.isActive) speech.cancel() else speech.reset()
+        voiceMode = false
+        strip = null
+        pendingPolish = null
+        lastSuggest = null
         lastAutocorrect = null
         lastGlide = null
         phantomSpace = false
+        scrubAnchor = -1
+        // The app may still have the words marked as unfinished, and the next key would replace them.
+        if (wasComposing) currentInputConnection?.finishComposingText()
+    }
+
+    /** What's typed goes into a field like [info] from here on. */
+    private fun enterField(info: EditorInfo) {
+        reportedCursor = info.initialSelEnd
+        field = describeField(info.inputType, info.imeOptions)
+        editors.enter(field)
+        page = if (field.isNumeric) KeyboardPage.Symbols else KeyboardPage.Letters
         shift = ShiftState.Off
         updateAutoShift()
         refreshSuggestions()
@@ -378,7 +419,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     override fun onFinishInput() {
         super.onFinishInput()
-        strip = null
+        leaveField()
         drawer = KeyboardDrawer.None
         val ctx = applicationContext
         scope.launch(Dispatchers.IO) {
@@ -390,14 +431,14 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        Log.d(TAG, "onFinishInputView active=${speech.isActive} live=${lastLiveText.length}")
+        // The last moment this is still the field you spoke in: the words on screen in it stay.
+        keepLiveTextAndStop()
+        leaveField()
         if (noteOpen) {
             noteInput = null
             noteGone()
         }
-        Log.d(TAG, "onFinishInputView active=${speech.isActive} live=${lastLiveText.length}")
-        keepLiveTextAndStop()
-        yap.clipboard.inPrivateField = false
-        voiceMode = false
         drawer = KeyboardDrawer.None
     }
 
@@ -477,19 +518,19 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     // Everything the keyboard learns from typing goes through these four, and only where the field allows it.
 
     private fun learn(word: String, prev: String?, boost: Int = 1) {
-        if (field.allowLearning) YapWords.learn(word, prev, boost)
+        if (editor.mayLearn) YapWords.learn(word, prev, boost)
     }
 
     private fun unlearn(word: String, prev: String?) {
-        if (field.allowLearning) YapWords.unlearn(word, prev)
+        if (editor.mayLearn) YapWords.unlearn(word, prev)
     }
 
     private fun learnSwap(read: String, meant: String) {
-        if (field.allowLearning) YapWords.learnSwap(read, meant)
+        if (editor.mayLearn) YapWords.learnSwap(read, meant)
     }
 
     private fun learnText(text: String) {
-        if (field.allowLearning) YapWords.learnText(text)
+        if (editor.mayLearn) YapWords.learnText(text)
     }
 
     /** Finish the word before the cursor (autocorrecting if needed), then commit [sep]. */
@@ -498,7 +539,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         val (word, prev) = splitWord(textBefore())
         var finalWord = word
         lastAutocorrect = null
-        if (word.isNotEmpty() && word != lastGlide && field.allowSuggestions) {
+        if (word.isNotEmpty() && word != lastGlide && editor.maySuggest) {
             if (field.allowAutocorrect && settings.keyboardAutocorrect && YapWords.isReady) {
                 val fix = (lastSuggest?.takeIf { it.typed == word } ?: YapWords.suggest(word)).autocorrect
                 if (fix != null && fix != word) {
@@ -603,7 +644,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         }
         val selected = ic.getSelectedText(0)
         if (selected.isNullOrEmpty()) {
-            if (field.allowLearning && settings.keyboardAdaptiveMode != com.yapdictate.android.core.AdaptiveKeyMode.OFF) {
+            if (editor.mayLearn && settings.keyboardAdaptiveMode != com.yapdictate.android.core.AdaptiveKeyMode.OFF) {
                 YapKeyReachability.recordBackspace()
             }
         }
@@ -719,14 +760,14 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     fun refreshSuggestions() {
         if (emojiQuery != null) return
-        if (!field.allowSuggestions || !settings.keyboardSuggestions || composingLive || voiceMode) {
+        suggestJob?.cancel()
+        if (!editor.maySuggest || !settings.keyboardSuggestions || composingLive || voiceMode) {
             strip = null
             return
         }
-        suggestJob?.cancel()
-        suggestJob = scope.launch {
+        suggestJob = editor.launch { editor ->
             // Let any queued key events run first; during a burst only the last refresh survives.
-            kotlinx.coroutines.yield()
+            editor.still { kotlinx.coroutines.yield() }
             val before = textBefore()
             pendingPolish?.let { p ->
                 if (before.endsWith(p.from + " ")) return@launch // keep the polish offer up
@@ -739,12 +780,11 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
                 phantomSpace = false
             }
             val (word, prev) = splitWord(before)
-            strip = withContext(Dispatchers.Default) {
+            val (found, next) = editor.still { withContext(Dispatchers.Default) {
                 if (word.isEmpty()) {
-                    predictionStrip(prev, wordBefore(before))
+                    null to predictionStrip(prev, wordBefore(before))
                 } else {
                     val r = YapWords.suggest(word)
-                    lastSuggest = r
                     val c = r.candidates
                     val slots = when {
                         r.autocorrect != null -> listOf(
@@ -769,9 +809,11 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
                             c.getOrNull(1)?.let(::Suggestion),
                         )
                     }
-                    SuggestionStrip(StripKind.Completion, slots)
+                    r to SuggestionStrip(StripKind.Completion, slots)
                 }
-            }
+            } }
+            if (found != null) lastSuggest = found
+            strip = next
         }
     }
 
@@ -853,15 +895,16 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         )
     }
 
-    /** Decode a glide trail (root coordinates) and type the best word. */
-    fun commitGlide(trail: List<androidx.compose.ui.geometry.Offset>, centers: Map<Char, androidx.compose.ui.geometry.Offset>) {
+    /** Decode a glide trail (root coordinates) and type the best word, into [from]: the field it was begun in, or none. */
+    fun commitGlide(trail: List<androidx.compose.ui.geometry.Offset>, centers: Map<Char, androidx.compose.ui.geometry.Offset>, from: EditorSession) {
+        if (!from.isCurrent) return
         val shiftAtStart = shift
         // A swipe always starts a new word, so the one before it is whatever the text ends with.
         val previous = splitWord(textBefore() + " ").second
-        val personal = field.allowLearning
-        scope.launch {
+        val personal = from.mayLearn
+        from.launch { editor ->
             val started = System.nanoTime()
-            val words = withContext(Dispatchers.Default) { YapWords.glide(trail, centers, previous, personal = personal) }
+            val words = editor.still { withContext(Dispatchers.Default) { YapWords.glide(trail, centers, previous, personal = personal) } }
             Log.d(TAG, "swipe: ${trail.size} points, ${words.size} words, ${(System.nanoTime() - started) / 1_000}us")
             if (words.isEmpty()) return@launch
             emojiQuery?.let { query ->
@@ -888,7 +931,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
             lastGlide = shaped[0]
             phantomSpace = true
             learn(shaped[0], prev)
-            strip = if (field.allowSuggestions) glideStrip(shaped, shaped[0]) else null
+            strip = if (editor.maySuggest) glideStrip(shaped, shaped[0]) else null
             yap.haptics.lightClick()
         }
     }
@@ -964,7 +1007,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         phantomSpace = false
         lastGlide = null
         lastAutocorrect = null
-        if (!field.keepsNothing) EmojiHistory.used(EmojiCatalog.shared.value?.find(text)?.text ?: text)
+        if (editor.mayKeep) EmojiHistory.used(EmojiCatalog.shared.value?.find(text)?.text ?: text)
     }
 
     /** Look for an emoji by name: the letters come back, and write into the search. */
@@ -993,9 +1036,9 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         updateAutoShift()
     }
 
-    fun recordKeyTouch(letter: Char, touchRoot: androidx.compose.ui.geometry.Offset, bounds: androidx.compose.ui.geometry.Rect) {
+    fun recordKeyTouch(letter: Char, touchRoot: androidx.compose.ui.geometry.Offset, bounds: androidx.compose.ui.geometry.Rect, from: EditorSession) {
         if (settings.keyboardAdaptiveMode == com.yapdictate.android.core.AdaptiveKeyMode.OFF) return
-        if (!field.allowLearning) return
+        if (!from.mayLearn) return
         YapKeyReachability.recordTap(letter, touchRoot, bounds)
     }
 
@@ -1009,7 +1052,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     fun startVoice() {
-        if (field.isPassword) return
+        if (!editor.mayDictate) return
         if (!hasMicPermission()) {
             startActivity(
                 Intent(this, MainActivity::class.java)
@@ -1021,6 +1064,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         voiceMode = true
         drawer = KeyboardDrawer.None
         yap.haptics.startListening()
+        dictation = DictationTicket(editor)
         speech.start()
     }
 
@@ -1028,6 +1072,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     fun cancelVoice() {
         Log.d(TAG, "cancelVoice (discard)")
+        dictation = null
         speech.cancel()
         clearLiveComposing()
         voiceMode = false
@@ -1045,29 +1090,34 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     private fun keepLiveTextAndStop() {
         val spoken = lastLiveText
         Log.d(TAG, "keepLiveText composing=$composingLive spoken=${spoken.length} ic=${currentInputConnection != null}")
+        val ticket = dictation
+        dictation = null
         if (speech.isActive) speech.cancel()
-        if (composingLive && spoken.isNotBlank()) {
-            val item = yap.commitDictation(spoken, YapDictationSource.KEYBOARD, copyToClipboard = false, keep = !field.keepsNothing)
+        val kept = composingLive && spoken.isNotBlank() && ticket?.redeem { editor ->
+            val item = yap.commitDictation(spoken, YapDictationSource.KEYBOARD, copyToClipboard = false, keep = editor.mayKeep)
             currentInputConnection?.let { ic ->
                 ic.setComposingText(item?.formattedText ?: spoken, 1)
                 ic.finishComposingText()
             }
             composingLive = false
             lastLiveText = ""
-        } else {
-            clearLiveComposing()
-        }
+        } == true
+        if (!kept) clearLiveComposing()
     }
 
     private fun onSpeechState(state: DictationState) {
         Log.d(TAG, "speech state ${state::class.simpleName}")
+        // Only for the field it was started in. Late words, and any for a field since left, go nowhere.
+        val ticket = dictation?.takeIf { it.isGood } ?: return
         when (state) {
             is DictationState.Listening -> showLiveComposing(state.text)
             is DictationState.Finishing -> showLiveComposing(state.text)
             is DictationState.Done -> {
-                commitVoice(state.text)
-                scope.launch {
+                ticket.redeem { commitVoice(state.text, it) }
+                ticket.editor.launch {
                     delay(500)
+                    // You may have started on the next one.
+                    if (dictation !== ticket) return@launch
                     speech.reset()
                     voiceMode = false
                 }
@@ -1076,9 +1126,9 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
                 clearLiveComposing()
                 yap.haptics.errorPulse()
                 // Why nothing was sent to the cloud stays up until you've read it: see LocalOnlyPanel.
-                if (state.local == null) scope.launch {
+                if (state.local == null) ticket.editor.launch {
                     delay(1_400)
-                    speech.reset()
+                    if (dictation === ticket) speech.reset()
                 }
             }
             DictationState.Idle -> Unit
@@ -1107,12 +1157,12 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         lastLiveText = ""
     }
 
-    private fun commitVoice(raw: String) {
+    private fun commitVoice(raw: String, editor: EditorSession) {
         val ic = currentInputConnection
-        val item = yap.commitDictation(raw, YapDictationSource.KEYBOARD, copyToClipboard = false, keep = !field.keepsNothing)
+        val item = yap.commitDictation(raw, YapDictationSource.KEYBOARD, copyToClipboard = false, keep = editor.mayKeep)
         val text = item?.formattedText ?: raw
         learnText(text)
-        offerPolish(item?.id, text)
+        offerPolish(item?.id, text, editor)
         if (ic != null) {
             if (composingLive) {
                 ic.setComposingText(text, 1)
@@ -1128,11 +1178,11 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     }
 
     /** Ask Gemini Nano to proofread what we just inserted; offer the result as a ✨ chip. */
-    private fun offerPolish(dictationId: String?, text: String) {
+    private fun offerPolish(dictationId: String?, text: String, editor: EditorSession) {
         if (dictationId == null || !yap.repository.settings.value.aiPolishDictations) return
-        if (!com.yapdictate.android.ai.YapNano.isReady || !field.allowSuggestions) return
-        scope.launch {
-            val better = com.yapdictate.android.ai.YapNano.polish(this@YapInputMethodService, text) ?: return@launch
+        if (!com.yapdictate.android.ai.YapNano.isReady || !editor.maySuggest) return
+        editor.launch { editor ->
+            val better = editor.still { com.yapdictate.android.ai.YapNano.polish(this@YapInputMethodService, text) } ?: return@launch
             if (!textBefore(text.length + 1).endsWith(text + " ")) return@launch // user moved on
             pendingPolish = PendingPolish(dictationId, text, better)
             strip = SuggestionStrip(StripKind.Polish, listOf(Suggestion(better, emphasized = true)))

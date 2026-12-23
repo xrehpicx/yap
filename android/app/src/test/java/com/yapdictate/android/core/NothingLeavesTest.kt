@@ -21,6 +21,16 @@ class NothingLeavesTest {
         assertEquals("@xml/backup_rules", app.getAttribute("android:fullBackupContent"))
     }
 
+    /** Quick Dictate listens as soon as it opens, so opening it is for Yap alone. */
+    @Test fun otherAppsCanOnlyOpenWhatAndroidNeedsThemTo() {
+        val app = xml("AndroidManifest.xml").all("application").single()
+        val parts = listOf("activity", "service", "receiver", "provider").flatMap { app.all(it) }
+        assertEquals("false", parts.single { it.getAttribute("android:name") == ".QuickDictateActivity" }.getAttribute("android:exported"))
+        for (part in parts.filter { it.getAttribute("android:exported") != "false" }) {
+            assertEquals(part.getAttribute("android:name"), true, part.all("intent-filter").isNotEmpty())
+        }
+    }
+
     @Test fun andWouldTakeNothingIfItWereOn() {
         assertEquals(stores, xml("res/xml/backup_rules.xml").leftOutWhole())
         val rules = xml("res/xml/data_extraction_rules.xml")

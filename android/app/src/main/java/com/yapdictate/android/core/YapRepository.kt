@@ -80,6 +80,20 @@ class YapRepository internal constructor(private val dir: File, private val now:
     private val _ambientAudioLevel = MutableStateFlow(0f)
     val ambientAudioLevel: StateFlow<Float> = _ambientAudioLevel.asStateFlow()
 
+    /** How often Privacy Lock has been turned on: a capture from before the last time is over for good. */
+    private var timesLocked = 0L
+
+    /** Permission to capture from here on, or null while Privacy Lock is on. */
+    fun openCapture(): CapturePass? = synchronized(lock) {
+        val since = timesLocked
+        if (_settings.value.privacyLockEnabled) null
+        else CapturePass(lock) { !_settings.value.privacyLockEnabled && timesLocked == since }
+    }
+
+    /** You're in a meeting right now, and Privacy Lock is off: the only time another phone is told anything. */
+    val isMeetingOpen: Boolean
+        get() = _isAmbientListening.value && _activeMeetingStartedAt.value != null && !_settings.value.privacyLockEnabled
+
     fun setAmbientState(listening: Boolean, meetingStartedAt: Long? = _activeMeetingStartedAt.value) {
         _isAmbientListening.value = listening
         _activeMeetingStartedAt.value = meetingStartedAt
@@ -151,9 +165,19 @@ class YapRepository internal constructor(private val dir: File, private val now:
         }
     }
 
+    /**
+     * The pin was all that kept an old clip, or one that Yap wouldn't keep today. Without it, it's
+     * judged like any other, by when it was copied: over its time or a secret, and it's gone.
+     */
     fun togglePinClipboard(id: String) = changeClipboard { clips ->
-        // Unpinned, its time starts now; it would be gone at once if it had been pinned for long.
-        clips.map { if (it.id != id) it else if (it.pinned) it.copy(pinned = false, createdAtMillis = now()) else it.copy(pinned = true) }
+        clips.mapNotNull { clip ->
+            when {
+                clip.id != id -> clip
+                !clip.pinned -> clip.copy(pinned = true)
+                ClipSecrets.isSecret(clip.text) -> null
+                else -> clip.copy(pinned = false)
+            }
+        }
     }
 
     fun deleteClipboard(id: String) = changeClipboard { clips -> clips.filterNot { it.id == id } }
@@ -288,7 +312,9 @@ class YapRepository internal constructor(private val dir: File, private val now:
 
     fun updateSettings(transform: (YapSettings) -> YapSettings): Unit = synchronized(lock) {
         val kept = _settings.value.run { clipboardKeep to clipboardPinsExpire }
-        _settings.change(settingsFile, transform)
+        val wasLocked = _settings.value.privacyLockEnabled
+        // Counted before anyone watching the settings hears of it.
+        _settings.change(settingsFile) { old -> transform(old).also { if (it.privacyLockEnabled && !wasLocked) timesLocked++ } }
         if (_settings.value.run { clipboardKeep to clipboardPinsExpire } != kept) purgeClipboard()
     }
 

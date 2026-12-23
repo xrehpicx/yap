@@ -373,6 +373,19 @@ class YapAudioFeed(
         Log.d(TAG, "stopped")
     }
 
+    /**
+     * Stop, and forget what was recorded. Unlike after [stop], nothing that's still waiting goes
+     * down a pipe any more, and there's nothing left to [replay].
+     */
+    fun discard() {
+        onAudio = null
+        synchronized(this) { abandonAllBut(null) }
+        stop()
+        while (true) (queue.poll() ?: break).let { if (it is SwitchTo) it.out?.close() }
+        ring.fill(0)
+        ring2?.fill(0)
+    }
+
     /** Absolute sample position for "now". */
     fun now(): Long = written
 }

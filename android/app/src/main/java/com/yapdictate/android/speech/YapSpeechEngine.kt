@@ -81,7 +81,7 @@ object YapMic {
 class YapSpeechEngine(
     context: Context,
     /** Asked again before every session, as the setting and the field you're in can change. */
-    private val policy: () -> SpeechPolicy = { SpeechPolicy() },
+    policy: () -> SpeechPolicy = { SpeechPolicy() },
     /**
      * Called with each finalized utterance and, when Yap is streaming its own audio, the exact
      * sample range it came from (used by ambient capture to work out who said it).
@@ -99,6 +99,11 @@ class YapSpeechEngine(
 ) {
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
+
+    private val currentPolicy = policy
+    /** What applied when this dictation began; it's never allowed more than that. */
+    private var began = SpeechPolicy()
+    private fun policy(): SpeechPolicy = currentPolicy().within(began)
 
     private val _state = MutableStateFlow<DictationState>(DictationState.Idle)
     val state: StateFlow<DictationState> = _state.asStateFlow()
@@ -123,6 +128,8 @@ class YapSpeechEngine(
     private var rereadSpeed = YapAudioFeed.CATCH_UP
     /** The recognizer has said it's listening, this session. */
     @Volatile private var recognizerReady = false
+    /** The recognizer has given any sign of listening in this dictation, so it may have words to report. */
+    private var recognizerHeard = false
 
     private var route = SpeechRoute.OnDevice
     private var recognizer: SpeechRecognizer? = null
@@ -152,7 +159,12 @@ class YapSpeechEngine(
     var wasPreempted = false
         private set
 
-    private val finishTimeout = Runnable { finish() }
+    private val finishTimeout = Runnable {
+        // It never said it was done, so it may yet.
+        val late = recognizerHeard
+        finish()
+        if (late && !isActive) retireRecognizer()
+    }
     private val readyWatchdog = Runnable { onReadyTimeout() }
 
     val isActive: Boolean get() = active || stopping
@@ -168,6 +180,11 @@ class YapSpeechEngine(
         active = true
         stopping = false
         ready = false
+        began = currentPolicy()
+        rereading = null
+        heardHere = false
+        recognizerReady = false
+        recognizerHeard = false
         wasPreempted = false
         useDefaultRecognizer = false
         busyRetries = 0
@@ -289,14 +306,35 @@ class YapSpeechEngine(
         macFeed.onAudio = null
     }
 
-    /** Abort without delivering a result. */
+    /** Abort without delivering a result. What was said is forgotten, down to the recording. */
     fun cancel() {
+        val midSentence = isActive && recognizerHeard
         active = false
         stopping = false
         clearCallbacks()
         _level.value = 0f
+        segments.clear()
+        partial = ""
         releaseRecognizer()
+        if (lazyMacFeed.isInitialized()) macFeed.discard()
+        audioFeed?.discard()
+        rereading = null
+        if (midSentence) retireRecognizer()
         _state.value = DictationState.Idle
+    }
+
+    /**
+     * Its last words may still be on their way, and a recognizer reports to whoever is listening by
+     * then. So the next dictation, which may be in another field, gets a new one. One that never
+     * got as far as listening has no words to report, and is better kept: see [createRecognizer].
+     */
+    private fun retireRecognizer() {
+        val old = recognizer ?: return
+        recognizer = null
+        if (old === onDeviceRec) onDeviceRec = null
+        if (old === defaultRec) defaultRec = null
+        runCatching { old.setRecognitionListener(Deaf) }
+        runCatching { old.destroy() }
     }
 
     /** Another surface took the mic: keep what we heard (as Done), otherwise go idle. */
@@ -365,7 +403,7 @@ class YapSpeechEngine(
     }
 
     /**
-     * The setting changed, or you're in another field: if what's listening now may no longer hear
+     * The setting changed: if what's listening now may no longer hear
      * you, it stops at once and this phone takes over, if it can. What was already written is kept.
      */
     fun enforcePolicy() {
@@ -558,13 +596,18 @@ class YapSpeechEngine(
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             recognizerReady = true
+            recognizerHeard = true
             markReady()
         }
-        override fun onBeginningOfSpeech() = markReady()
+        override fun onBeginningOfSpeech() {
+            recognizerHeard = true
+            markReady()
+        }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onRmsChanged(rmsdB: Float) {
+            recognizerHeard = true
             if (!ready) markReady()
             YapMic.onRawRms(this@YapSpeechEngine, rmsdB)
             val target = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
@@ -581,6 +624,7 @@ class YapSpeechEngine(
             if (!active && !stopping) return
             val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
             if (text.isNotBlank()) {
+                recognizerHeard = true
                 markReady()
                 partial = text
                 publish()
@@ -771,6 +815,19 @@ class YapSpeechEngine(
         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
         SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Language pack not installed"
         else -> "Speech recognition failed ($error)"
+    }
+
+    /** Hears nothing: for a recognizer that's done with. */
+    private object Deaf : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onBeginningOfSpeech() = Unit
+        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+        override fun onEndOfSpeech() = Unit
+        override fun onError(error: Int) = Unit
+        override fun onResults(results: Bundle?) = Unit
+        override fun onPartialResults(partialResults: Bundle?) = Unit
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
     private companion object {

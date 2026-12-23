@@ -62,12 +62,13 @@
             </intent-filter>
         </activity>
 
-        <!-- Translucent Quick Dictate Overlay Activity (launched from Widgets & QS Tile) -->
+        <!-- Translucent Quick Dictate Overlay Activity (launched from Widgets & QS Tile).
+             It listens the moment it opens, so no other app may open it. Both send Yap's own intents. -->
         <activity
             android:name=".QuickDictateActivity"
             android:taskAffinity=""
             android:excludeFromRecents="true"
-            android:exported="true"
+            android:exported="false"
             android:launchMode="singleTop"
             android:theme="@style/Theme.Yap.QuickDictate" />
 

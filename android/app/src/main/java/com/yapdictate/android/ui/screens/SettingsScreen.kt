@@ -308,7 +308,7 @@ private fun SettingsHub(
                 subtitle = settings.themeMode.label + if (settings.trueBlack && settings.brightness != YapBrightness.LIGHT) " · True black" else "",
                 onClick = { onOpen(SettingsPage.Themes) }
             )
-            SwitchRow("Privacy Lock", "Hide Catch-Up summaries and pause ambient capture", settings.privacyLockEnabled) { v ->
+            SwitchRow("Privacy Lock", "Hide Catch-Up summaries, and stop capture and meeting sharing", settings.privacyLockEnabled) { v ->
                 repo.updateSettings { it.copy(privacyLockEnabled = v) }
             }
         }

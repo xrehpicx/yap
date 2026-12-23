@@ -24,6 +24,18 @@ class ClipSecretsTest {
         "Please pay to DE89 3704 0044 0532 0130 00", "GB82WEST12345698765432",
     )
 
+    @Test fun domesticAccountNumbers() = secret(
+        "Account number: 000123456789", "account # 12345678", "Acct 4455667788", "acct#4455667788", "ACCT NO. 1234 5678 90", "a/c 12345678",
+        "Routing 021000021", "routing number is 021000021", "ABA: 021-000-021", "Checking account: 9876543210", "account no 123456",
+        "Sort code 12-34-56", "BSB 062-000", "Bank account (savings) 1234567890",
+        "Name: Raj\nRouting: 021000021\nAccount: 000123456789", "021000021 is my routing number", "12345678 (account)",
+    )
+
+    @Test fun theWordAccountAloneIsNoSecret() = fine(
+        "My account manager is Sam", "Please open an account by Friday", "On account of the rain we moved 12 chairs", "account settings, page 2025",
+        "The accountant billed 1234567 units", "Accounts: 12, 15 and 30", "aba therapy starts in 2027",
+    )
+
     @Test fun passwordsAndKeys() = secret(
         "hunter2!Horse", "Tr0ub4dor&3", "xK9mPq2vLw", "k3j9x2m4q7", "raj@example.com Tr0ub4dor&3", "password: letmein", "The password is swordfish",
         "sk-proj-abcdefghijklmnop1234", "ghp_abcdefghijklmnopqrstuvwxyz123456", "AKIAIOSFODNN7EXAMPLE",
@@ -53,9 +65,18 @@ class ClipSecretsTest {
         assertFalse(ClipSecrets.isCardNumber("1798028457000"))
     }
 
+    /** Java's patterns can use up the stack on a long run of digits. */
+    @Test fun longNumbersFitOnASmallStack() {
+        for (text in listOf("1".repeat(4_000), "1 ".repeat(2_000), "12-34 ".repeat(660))) {
+            var broke: Throwable? = null
+            Thread(null, { try { ClipSecrets.isSecret(text) } catch (e: Throwable) { broke = e } }, "small", 256 * 1024L).apply { start(); join() }
+            assertNull("$broke", broke)
+        }
+    }
+
     /** It runs on the main thread, on whatever was copied. */
     @Test(timeout = 2_000) fun awkwardTextTakesNoTime() {
-        listOf("1 ".repeat(2_000), "1".repeat(4_000), "code ".repeat(800), "A1 ".repeat(1_300), "a@".repeat(2_000), "AB12 CD34 ".repeat(400), "eyJ".repeat(1_300))
+        listOf("1 ".repeat(2_000), "1".repeat(4_000), "code ".repeat(800), "A1 ".repeat(1_300), "a@".repeat(2_000), "AB12 CD34 ".repeat(400), "account ".repeat(500), "account no no no no ".repeat(200), "12 34 56 78 is my ".repeat(200), "routing" + " ".repeat(3_900), "eyJ".repeat(1_300))
             .forEach { ClipSecrets.isSecret(it) }
     }
 }

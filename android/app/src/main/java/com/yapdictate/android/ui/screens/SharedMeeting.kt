@@ -115,7 +115,7 @@ private fun SharedMeetingSheet(activity: MainActivity, onClose: () -> Unit) {
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "While connected, the other phone gets what this one hears and your voiceprint, to label you. It doesn't save the voiceprint.",
+                        "During a meeting, the other phone gets what this one hears and your voiceprint, to label you. It doesn't save the voiceprint.",
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant
                     )
                     Spacer(Modifier.height(16.dp))

@@ -167,10 +167,11 @@ object YapSpeakers {
 
     /**
      * Who said this? Call off the main thread with the audio captured since the previous
-     * utterance. Returns null only when the model isn't available.
+     * utterance. Returns null only when the model isn't available, or once it's no longer [wanted].
+     * That's asked again after the slow part, before anything is learned from the voice.
      */
     @Synchronized
-    fun identify(pcm: ShortArray, bearing: Bearing? = null): SpeakerResult? {
+    fun identify(pcm: ShortArray, bearing: Bearing? = null, wanted: () -> Boolean = { true }): SpeakerResult? {
         val ex = model() ?: return null
         val voiced = voicedOnly(pcm)
         val lag = bearing?.takeIf { it.confidence >= MicDirection.MIN_CONFIDENCE }?.lag
@@ -194,6 +195,8 @@ object YapSpeakers {
                 stream.release()
             }
         }.getOrNull() ?: return clusters.firstOrNull { it.key == lastKey }?.let { SpeakerResult(SpeakerMatch(it.key, it.label)) }
+
+        if (!wanted()) return null
 
         // 1) Someone already heard this session?
         fun score(c: Cluster) = cosine(c.centroid, embedding) + directionBonus(c.lag, lag)

@@ -18,16 +18,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.net.ConnectException
-import java.net.HttpURLConnection
 import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Proxy
 import java.net.Socket
-import java.net.SocketTimeoutException
-import java.net.URL
-import java.net.UnknownHostException
 import java.util.concurrent.Executors
 
 // Wire-compatible with Yap macOS PhoneSyncServer.swift and iOS YapPeerSync.swift!
@@ -154,7 +149,7 @@ data class DiscoveredMac(
 
 /** Android 17+ silently drops LAN traffic from apps that lack ACCESS_LOCAL_NETWORK. */
 const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
-private const val LOCAL_NETWORK_BLOCKED =
+internal const val LOCAL_NETWORK_BLOCKED =
     "Android is blocking Yap from your Wi-Fi network. Allow \"Nearby devices\" for Yap, then try again."
 
 /** Whether reaching [host] counts as local-network access. VPN addresses (Tailscale) don't. */
@@ -165,24 +160,6 @@ fun isLocalNetworkHost(host: String): Boolean {
     val o = h.split('.').map { it.toIntOrNull() ?: return false }
     if (o.size != 4) return false
     return o[0] == 10 || (o[0] == 172 && o[1] in 16..31) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
-}
-
-/**
- * Whether [address] is somewhere only a network of yours goes: this phone, a private or link-local
- * range, or a VPN's shared one (Tailscale's 100.64.0.0/10). [onLink] says if it's on the very
- * network this phone is on, which is as good even where that hands out public addresses.
- *
- * Yap and the Mac speak plain HTTP to each other, sealed inside once they're paired, and Android's
- * network_security_config.xml can't express any of these ranges. So this is where it's decided
- * that a PIN, a token or a sync never goes out over the open internet.
- */
-internal fun isTrustedForSync(address: InetAddress, onLink: (InetAddress) -> Boolean = { false }): Boolean {
-    if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) return true
-    val b = address.address
-    val first = b[0].toInt() and 0xff
-    if (b.size == 4 && first == 100 && b[1].toInt() and 0xc0 == 0x40) return true
-    if (b.size == 16 && first and 0xfe == 0xfc) return true
-    return !address.isAnyLocalAddress && !address.isMulticastAddress && onLink(address)
 }
 
 @Serializable
@@ -269,10 +246,8 @@ class YapMacSyncClient(
                     val cb = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
                         override fun onServiceUpdated(info: NsdServiceInfo) {
-                            val addrs = info.hostAddresses
-                            val best = addrs.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-                                ?: addrs.firstOrNull { !it.isLoopbackAddress }
-                                ?: return
+                            val addrs = info.hostAddresses.filter { !it.isLoopbackAddress && placeOf(it) != SyncPlace.Public }
+                            val best = addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull() ?: return
                             val host = best.hostAddress?.substringBefore('%') ?: return
                             val port = info.port.takeIf { it > 0 } ?: YAP_SYNC_DEFAULT_PORT
                             upsertDiscovered(DiscoveredMac(info.serviceName, host, port))
@@ -373,8 +348,8 @@ class YapMacSyncClient(
     }
 
     private fun isPortOpen(host: String, port: Int, timeoutMs: Int): Boolean = runCatching {
-        Socket().use { s ->
-            s.connect(InetSocketAddress(host, port), timeoutMs)
+        Socket(Proxy.NO_PROXY).use { s ->
+            s.connect(InetSocketAddress(lan.locate(host), port), timeoutMs)
             true
         }
     }.getOrDefault(false)
@@ -596,58 +571,12 @@ class YapMacSyncClient(
         }
     )
 
-    /** [address] is on a network one of this phone's own interfaces is on, mobile data aside. */
-    private fun isOnLink(address: InetAddress): Boolean = runCatching {
-        NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isPointToPoint }.flatMap { it.interfaceAddresses }.any { own ->
-            val a = own.address.address
-            val b = address.address
-            val bits = own.networkPrefixLength.toInt()
-            a.size == b.size && bits in 8..a.size * 8 && (0 until bits).all { i -> (a[i / 8].toInt() xor b[i / 8].toInt()) shr (7 - i % 8) and 1 == 0 }
-        }
-    }.getOrDefault(false)
+    private val lan = LanHttp(mayReach = { hasLocalNetworkAccess || !isLocalNetworkHost(it.hostAddress.orEmpty()) })
 
-    private fun requireTrusted(host: String) {
-        val addresses = try {
-            InetAddress.getAllByName(host.trim('[', ']'))
-        } catch (e: UnknownHostException) {
-            throw IllegalStateException("Couldn't find \"$host\" — check the address, and that both devices are on the same Wi-Fi or Tailscale.", e)
-        }
-        check(addresses.all { isTrustedForSync(it, ::isOnLink) }) {
-            "\"$host\" is on the public internet. Yap only connects to your Mac over your own network or Tailscale."
-        }
-    }
-
-    /** One request, one answer, whatever its status. */
     private fun http(request: MacRequest, host: String, port: Int): MacAnswer {
+        // Without it, looking up a .local name fails before the address is known.
         check(hasLocalNetworkAccess || !isLocalNetworkHost(host)) { LOCAL_NETWORK_BLOCKED }
-        requireTrusted(host)
-        val conn = (URL("http://$host:$port${request.path}").openConnection() as HttpURLConnection).apply {
-            requestMethod = request.method
-            // The Mac never redirects, and nothing else gets to send a token somewhere new.
-            instanceFollowRedirects = false
-            connectTimeout = request.connectTimeoutMs
-            readTimeout = request.readTimeoutMs
-            setRequestProperty("Accept", "application/json")
-            request.headers.forEach(::setRequestProperty)
-            if (request.method != "GET") {
-                doOutput = true
-                setFixedLengthStreamingMode(request.body.size)
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
-        }
-        try {
-            if (request.method != "GET") conn.outputStream.use { it.write(request.body) }
-            val status = conn.responseCode
-            val body = (if (status in 200..299) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
-            val headers = conn.headerFields.entries.filter { it.key != null }.associate { (name, values) -> name.lowercase() to values.joinToString(",") }
-            return MacAnswer(status, headers, body)
-        } catch (e: ConnectException) {
-            throw IllegalStateException("Couldn't reach your Mac — make sure iPhone Sync is turned ON in Yap on your Mac.", e)
-        } catch (e: SocketTimeoutException) {
-            throw IllegalStateException("Timed out reaching your Mac — check that both devices are on the same Wi-Fi or Tailscale.", e)
-        } finally {
-            conn.disconnect()
-        }
+        return lan.send(request, host, port)
     }
 
     /** What the Mac answered, or why it wouldn't. */

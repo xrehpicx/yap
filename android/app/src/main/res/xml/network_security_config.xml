@@ -8,9 +8,10 @@
   addresses only. It has no way to say "192.168.0.0/16", so the base has to permit cleartext.
 
   What keeps that narrow is in the code, not in this file:
-  - YapMacSyncClient is the only thing in Yap that opens an http:// connection. Before each one it
-    resolves the host and refuses any address that isn't private, link-local, Tailscale's, or on the
-    network the phone is on (isTrustedForSync), and it follows no redirects.
+  - LanHttp is the only thing in Yap that opens an http:// connection. It looks the host up once,
+    refuses any address that isn't loopback, private, unique-local or link-local (or Tailscale's,
+    while its tunnel is up), and connects to that very address: no second look-up, no proxy and no
+    redirect can send it anywhere else.
   - Once paired, everything is sealed inside that HTTP (SealedSync, end-to-end encryption v2).
     Pairing itself, /v1/pair, happens before there is a key, so Settings asks for a trusted network.
 

@@ -745,7 +745,8 @@ class KeyRegistry {
     fun letterSize(): Size = keys.values.firstOrNull { it.isLetter }?.bounds?.size ?: Size.Zero
 }
 
-private class Touch(val key: KeyState, val down: Offset, val downRoot: Offset) {
+/** [editor]: the field this finger came down in. Lifting it in another does nothing there. */
+private class Touch(val key: KeyState, val down: Offset, val downRoot: Offset, val editor: EditorSession) {
     var done = false
     var moved = false
     var gliding = false
@@ -1073,7 +1074,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
                 val out = if (t.altTriggered && a.altText != null) a.altText else a.text
                 val letter = t.key.letterChar
                 if (!t.altTriggered && letter != null) {
-                    ime.recordKeyTouch(letter, t.downRoot, t.key.bounds)
+                    ime.recordKeyTouch(letter, t.downRoot, t.key.bounds, t.editor)
                 }
                 ime.typeChar(out)
             }
@@ -1105,7 +1106,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
                             val key = registry.hit(root, adaptive = adaptiveHitboxes()) ?: continue
                             ime.haptic()
                             key.press(root)
-                            val t = Touch(key, change.position, root)
+                            val t = Touch(key, change.position, root, ime.editor)
                             touches[id] = t
 
                             val action = key.action
@@ -1251,7 +1252,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
                                     ime.typeChar(periodAlternatives[t.periodSelected])
                                 }
                                 t.gliding -> {
-                                    ime.commitGlide(t.trail.map { it + registry.origin }, registry.letterCenters())
+                                    ime.commitGlide(t.trail.map { it + registry.origin }, registry.letterCenters(), t.editor)
                                     scope.launch {
                                         trailAlpha.animateTo(0f, tween(220))
                                         trail.clear()
