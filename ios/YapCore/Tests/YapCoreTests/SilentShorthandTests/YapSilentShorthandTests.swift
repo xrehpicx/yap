@@ -144,13 +144,21 @@ final class YapSilentShorthandTests: XCTestCase {
         }
         XCTAssertNotNil(YapShorthandTokenGuard(gate: gate(all), book: book))
         XCTAssertNil(YapShorthandTokenGuard(gate: gate(all, locked: true), book: book))
+    }
 
-        // What another lane read is still decided, and no more is made of the rest.
-        let lattice = YapSentenceLattice(tokens: [
-            YapSilentToken(typed: "thsnk", trailing: " ", readings: [.init("thank", kind: .spelling, cost: 0), .init("thsnk", kind: .asTyped, cost: 6)]),
-            YapSilentToken(typed: "u")
-        ])
-        XCTAssertEqual(decoder.decode(lattice, in: context("", gate(all, locked: true)))?.text, "Thank u")
+    /// Asked directly, and with what another lane has read already: that is no way round the lock.
+    func testUnderPrivacyLockAnotherLanesReadingsAreNotTakenEither() {
+        let decoder = YapShorthandDecoder(), burst: (inout YapSilentTypingConfig) -> Void = { $0.burst = true }
+        // Past the most there may be, the words before the end are read by another way.
+        for count in [1, 2, most, most + 30] {
+            let lattice = YapSentenceLattice(tokens: (0..<count).map { index in
+                YapSilentToken(typed: "thsnk", trailing: index == count - 1 ? "" : " ", readings: [
+                    .init("thank", kind: .spelling, cost: 0), .init("thsnk", kind: .asTyped, cost: 6)
+                ])
+            })
+            XCTAssertEqual(decoder.decode(lattice, in: context("", gate(burst)))?.words.count, count)
+            XCTAssertNil(decoder.decode(lattice, in: context("", gate(burst, locked: true))), "\(count)")
+        }
     }
 
     // MARK: - Long text

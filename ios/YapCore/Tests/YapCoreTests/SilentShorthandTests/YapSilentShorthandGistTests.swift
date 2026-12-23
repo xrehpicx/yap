@@ -168,6 +168,26 @@ final class YapSilentShorthandGistTests: XCTestCase {
         XCTAssertEqual(prompts.asked, 0)
     }
 
+    /// The lock goes on while the prompt is being made: the model never hears of it.
+    func testLockedWhileThePromptIsMadeTheModelIsNotAsked() async {
+        struct Locking: YapSilentPromptBuilder {
+            let lock: Lock, turnsOn: Bool
+            func prompt(for request: YapSilentComposeRequest, privacyLockEnabled: Bool) -> Result<YapOnDevicePrompt, YapDraftRejection> {
+                lock.isOn = turnsOn
+                return .success(YapOnDevicePrompt(instructions: "own", prompt: request.draft, maxTokens: 9))
+            }
+        }
+        for request in requests {
+            for turnsOn in [false, true] {
+                let model = Model("I'm running late, order without me."), lock = Lock()
+                let result = await YapSilentComposer(
+                    model: model, prompts: Locking(lock: lock, turnsOn: turnsOn), isPrivacyLocked: { lock.isOn }).compose(request)
+                XCTAssertEqual(model.asked.count, turnsOn ? 0 : 1)
+                if turnsOn { XCTAssertEqual(result, YapDraftResult(text: "", rejection: .privacyLocked)) }
+            }
+        }
+    }
+
     /// The lock goes on while the model is at it, which then answers, fails, or takes too long.
     func testLockedMeanwhileThereIsNoTextWhateverBecomesOfTheModel() async {
         final class Locking: YapOnDeviceTextModel, @unchecked Sendable {

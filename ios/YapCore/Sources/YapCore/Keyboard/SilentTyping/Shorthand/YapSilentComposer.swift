@@ -25,7 +25,8 @@ public struct YapSilentComposePrompts: YapSilentPromptBuilder {
 ///
 /// Every answer is checked before anyone sees it, and nothing of it is logged. With Privacy Lock on,
 /// or when there is no telling, there is no text at all, not even the fragments': that is asked
-/// before there is a prompt, whoever makes it, and again when the model has answered or failed.
+/// before there is a prompt, whoever makes it, before the model is given it, and again when the model
+/// has answered or failed.
 public struct YapSilentComposer: Sendable {
     /// Longer than this nobody waits for a message.
     public static let defaultPatience: TimeInterval = 8
@@ -79,6 +80,8 @@ public struct YapSilentComposer: Sendable {
         case .failure(let reason): return keep(reason)
         }
         guard model.isAvailable else { return keep(.modelUnavailable) }
+        // The lock may have gone on while the prompt was made.
+        guard !isPrivacyLocked() else { return nothing }
         guard let response = await answer(to: prompt) else { return keep(.modelFailed) }
         guard !isPrivacyLocked() else { return nothing }
         switch YapDraftTasks.resolve(response, draft: request.draft, transform: request.transform) {
@@ -92,8 +95,12 @@ public struct YapSilentComposer: Sendable {
     /// The model's answer, or `nil` when it fails or takes too long.
     private func answer(to prompt: YapOnDevicePrompt) async -> String? {
         let answer = YapOneAnswer<String?>()
-        let model = model, patience = patience
-        let asking = Task { answer.give(try? await model.respond(to: prompt)) }
+        let model = model, patience = patience, isPrivacyLocked = isPrivacyLocked
+        let asking = Task {
+            // This may begin a while after it was asked for.
+            guard !isPrivacyLocked() else { return answer.give(nil) }
+            answer.give(try? await model.respond(to: prompt))
+        }
         let timer = Task {
             try? await Task.sleep(nanoseconds: UInt64(max(patience, 0) * 1e9))
             if !Task.isCancelled { answer.give(nil) }

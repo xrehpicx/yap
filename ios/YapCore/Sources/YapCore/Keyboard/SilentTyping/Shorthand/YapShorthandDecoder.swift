@@ -10,8 +10,7 @@ import Foundation
 /// name, a number, an address. Tokens another lane has already read are decided along with the
 /// rest, by its readings.
 ///
-/// With Privacy Lock on, or when there is no telling, it writes nothing out: only what another lane
-/// has read is still decided.
+/// With Privacy Lock on, or when there is no telling, it decides nothing, whoever has read the tokens.
 public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     /// The user's own stubs. Under Privacy Lock there are none.
     public var book: YapStubBook
@@ -40,6 +39,7 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     public static func warm() { _ = YapSkeletonIndex.english }
 
     public func decode(_ lattice: YapSentenceLattice, in context: YapSilentContext) -> YapSilentDecoding? {
+        guard !context.gate.isPrivacyLocked else { return nil }
         let over = lattice.tokens.count - Self.maximumTokens
         guard over > 0 else { return read(lattice, in: context)?.decoding }
         // What another lane has read of the words before the end is taken word by word.
@@ -129,11 +129,12 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
         var isCapitalized: Bool
     }
 
+    /// Not for Privacy Lock: `decode` and `expansion` are what ask for that.
     /// - Parameter lattice: no more than `maximumTokens`.
     /// - Parameter goesOn: there is more of the sentence before it.
     private func read(_ lattice: YapSentenceLattice, in context: YapSilentContext, goesOn: Bool = false) -> Read? {
         guard !lattice.tokens.isEmpty else { return nil }
-        let features = context.gate.isPrivacyLocked ? [] : Set(YapSilentFeature.allCases.filter { context.gate.allows($0) })
+        let features = Set(YapSilentFeature.allCases.filter { context.gate.allows($0) })
         let parts = lattice.tokens.map { YapShorthandToken($0.typed) }
         let options = lattice.tokens.indices.map { index -> [Option] in
             let token = lattice.tokens[index]
