@@ -148,12 +148,14 @@ public extension YapReceiptSpokenSplit {
 public extension YapScreenAwakePolicy {
     /// Whether the proximity sensor is on, all told: for a meeting that lies face down, for one
     /// that is playing, or for a quote that is waiting to be held to the ear. The last never while
-    /// something is being recorded, where a hand over the sensor would blank the screen.
+    /// something is being recorded, where a hand over the sensor would blank the screen. And for
+    /// Raise to Talk, while that is served (`serves`).
     static func usesSensor(
         decision: YapScreenAwakeDecision, isPlaybackAsking: Bool, isTapeWaiting: Bool, isRecording: Bool,
-        appActivity: YapAppActivity
+        appActivity: YapAppActivity, isRaiseServed: Bool = false
     ) -> Bool {
-        decision.enableProximityDimming || isPlaybackAsking || (isTapeWaiting && !isRecording && appActivity == .active)
+        decision.enableProximityDimming || isPlaybackAsking || isRaiseServed
+            || (isTapeWaiting && !isRecording && appActivity == .active)
     }
 }
 

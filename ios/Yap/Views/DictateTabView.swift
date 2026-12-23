@@ -79,6 +79,11 @@ struct DictateContentView: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: toast)
+        // Raise to Talk: the microphone, tapped by lifting the iPhone to the ear.
+        .yapRaiseToTalk(
+            isUncovered: !isShowingSnippets && openedDictationID == nil && !searchFocused,
+            start: toggleHandsFree
+        )
         .task {
             // So the caption under the microphone says where a dictation would go now.
             sync.checkComputeIfStale()
@@ -249,6 +254,11 @@ struct DictateContentView: View {
         if let holdEndedAt, Date().timeIntervalSince(holdEndedAt) < 0.4 {
             return
         }
+        toggleHandsFree()
+    }
+
+    /// What a tap on the microphone does, and Raise to Talk too: there is no other way in.
+    private func toggleHandsFree() {
         YapHaptics.medium()
         model.toggleDictation(source: .app)
     }

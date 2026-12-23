@@ -602,6 +602,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var autoStartAmbientOnLaunch: Bool
     /// Pick Ambient Listening up again once a call or a dictation gives the microphone back.
     public var autoResumeAmbientAfterInterruption: Bool
+    /// Raise to Talk: lift the iPhone to the ear on the Dictation page to dictate.
+    public var raiseToTalk: Bool
+    /// Flip to Pause: Ambient Listening is paused while the iPhone lies face down.
+    public var flipToPauseAmbient: Bool
     /// Show a Live Activity here while a paired computer is listening or recording a meeting.
     public var mirrorMacLiveActivity: Bool
     /// Let a photo taken in Yap be the cover of its day in Vibes.
@@ -674,6 +678,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         ambientAlerts: YapAmbientAlertSettings = YapAmbientAlertSettings(),
         autoStartAmbientOnLaunch: Bool = false,
         autoResumeAmbientAfterInterruption: Bool = true,
+        raiseToTalk: Bool = false,
+        flipToPauseAmbient: Bool = false,
         mirrorMacLiveActivity: Bool = true,
         useRealPhotoDayCovers: Bool = true,
         visualCaptureAutoOCR: Bool = true,
@@ -710,6 +716,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.ambientAlerts = ambientAlerts
         self.autoStartAmbientOnLaunch = autoStartAmbientOnLaunch
         self.autoResumeAmbientAfterInterruption = autoResumeAmbientAfterInterruption
+        self.raiseToTalk = raiseToTalk
+        self.flipToPauseAmbient = flipToPauseAmbient
         self.mirrorMacLiveActivity = mirrorMacLiveActivity
         self.useRealPhotoDayCovers = useRealPhotoDayCovers
         self.visualCaptureAutoOCR = visualCaptureAutoOCR
@@ -765,6 +773,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         }
         autoStartAmbientOnLaunch = flag(.autoStartAmbientOnLaunch, d.autoStartAmbientOnLaunch)
         autoResumeAmbientAfterInterruption = flag(.autoResumeAmbientAfterInterruption, d.autoResumeAmbientAfterInterruption)
+        // Both off for someone who updates: neither gesture did anything before.
+        raiseToTalk = flag(.raiseToTalk, d.raiseToTalk)
+        flipToPauseAmbient = flag(.flipToPauseAmbient, d.flipToPauseAmbient)
         mirrorMacLiveActivity = flag(.mirrorMacLiveActivity, d.mirrorMacLiveActivity)
         useRealPhotoDayCovers = flag(.useRealPhotoDayCovers, d.useRealPhotoDayCovers)
         visualCaptureAutoOCR = flag(.visualCaptureAutoOCR, d.visualCaptureAutoOCR)

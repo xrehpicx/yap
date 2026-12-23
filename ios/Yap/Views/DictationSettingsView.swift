@@ -12,6 +12,7 @@ struct DictationSettingsView: View {
         Form {
             deliverySection
             translationSection
+            raiseSection
             formattingSection
             fineTuneSection
             personalizationSection
@@ -77,6 +78,19 @@ struct DictationSettingsView: View {
             Text(YapAppleOfflineTranslator.isSupported
                 ? "Speak one language and paste another. It works offline, on this iPhone, with language packs you have installed. Without the pack, or with Privacy Lock on, your words are pasted as you said them."
                 : "Translating on this iPhone needs iOS 18 or later.")
+        }
+    }
+
+    // MARK: - Raise to Talk
+
+    private var raiseSection: some View {
+        Section {
+            Toggle("Raise to Talk", isOn: model.settingBinding(\.raiseToTalk))
+                .yapSettingRow("settings_raise_to_talk")
+        } header: {
+            Text("Raise to Talk")
+        } footer: {
+            Text("With the Dictation page open, lift your iPhone to your ear to dictate and lower it to finish. The screen turns off while something covers the top of your iPhone. It doesn’t start while Privacy Lock is on or while audio is playing.")
         }
     }
 

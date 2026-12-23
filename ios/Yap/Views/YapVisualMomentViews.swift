@@ -548,6 +548,11 @@ struct YapVisualMomentDetailView: View {
         dropStagedCopy()
         staged = copy
         player = moment.isVideo ? copy.map { AVPlayer(url: $0.url) } : nil
+        if let player {
+            YapAudiblePlayback.shared.register(player) { [weak player] in
+                player.map { $0.timeControlStatus != .paused } ?? false
+            }
+        }
     }
 
     private func dropStagedCopy() {

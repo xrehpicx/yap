@@ -131,6 +131,12 @@ final class YapAppModel: ObservableObject {
             }
         }
     }
+    /// What happens within a dictation, as it happens. `isDictating` stays on until the
+    /// recording has been read, long after it ended.
+    enum DictationMoment {
+        case heardSpeech, recordingEnded
+    }
+    let dictationMoments = PassthroughSubject<DictationMoment, Never>()
     @Published var livePartialText: String = ""
     @Published var currentRawText: String = ""
     @Published var currentFormattedText: String = ""
@@ -233,6 +239,23 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var isMeetingPaused: Bool = false
     /// It was paused by a squeeze of an AirPods stem, which to whoever squeezed is a mute.
     @Published private(set) var isMeetingMicMuted: Bool = false
+    /// Flip to Pause: the iPhone was turned face down, and Ambient Listening is paused for it,
+    /// or will be once the meeting on top of it is over.
+    @Published private(set) var isAmbientFlipPaused = false
+    private lazy var flipToPause = YapFlipToPause(situation: { [weak self] in
+        YapFlipPause.Situation(
+            isEnabled: self?.settings.flipToPauseAmbient == true,
+            isAmbientListening: self?.isAmbientListening == true,
+            isMeetingActive: self?.activeMeeting != nil,
+            isPrivacyLocked: self?.settings.privacyLockEnabled != false
+        )
+    })
+    private var flipObservation: AnyCancellable?
+    /// Ambient Listening is on and nothing is being heard: iOS took the microphone, or the
+    /// iPhone lies face down. A meeting is never paused by the second.
+    var isAmbientPaused: Bool {
+        speechService.isAmbientCapturePaused || (isAmbientFlipPaused && activeMeeting == nil)
+    }
     private let meetingStem = YapMeetingStem()
     /// `setMeetingPaused` is being called for a squeeze, and not for the Pause button.
     private var isAnsweringStem = false
@@ -281,6 +304,7 @@ final class YapAppModel: ObservableObject {
     private var meetingStartWasHeard = false
 
     private struct DictationContext {
+        let id = UUID()
         var source: YapDictationSource
         var requestId: UUID?
         var trigger: YapDictationTrigger
@@ -338,6 +362,9 @@ final class YapAppModel: ObservableObject {
     private var context: DictationContext?
     /// The dictation whose text is still going through the pipeline, and the work doing it.
     private var finishing: FinishingDictation?
+    /// Those that Raise to Talk started. Kept here and not on the Dictation page, which may be
+    /// gone before their words are in.
+    private var raisedDictations = YapRaisedDictations()
     private var ambientDemoTask: Task<Void, Never>?
     private var bridgeTimer: Timer?
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
@@ -549,6 +576,7 @@ final class YapAppModel: ObservableObject {
         }
         setupDarwinObservers()
         setupLiveActivity()
+        setupFlipToPause()
         setupRemoteMacSessions()
         refreshKeyboardSetup()
         refreshSpeechVocabulary()
@@ -1221,6 +1249,7 @@ final class YapAppModel: ObservableObject {
             if let previous = context?.requestId {
                 publishSession(status: .idle, requestId: previous)
             }
+            if let context { raisedDictations.settle(context.id) }
         }
 
         context = DictationContext(
@@ -1310,7 +1339,11 @@ final class YapAppModel: ObservableObject {
                 self.dictationStartWasHeard = self.playSound(.start(source: source, trigger: trigger))
             },
             onFinishing: { [weak self] in
+                self?.dictationMoments.send(.recordingEnded)
                 self?.islandDictationIsFinishing()
+            },
+            onSpeechHeard: { [weak self] in
+                self?.dictationMoments.send(.heardSpeech)
             },
             onCaptureStopped: { [weak self] in
                 self?.context?.endedAt = Date()
@@ -1327,6 +1360,7 @@ final class YapAppModel: ObservableObject {
                 let textChanged = !partial.isEmpty && partial != self.livePartialText
                 if textChanged {
                     self.livePartialText = partial
+                    self.dictationMoments.send(.heardSpeech)
                 }
                 self.audioLevel = level
                 if self.context?.isIsland == true {
@@ -1378,6 +1412,7 @@ final class YapAppModel: ObservableObject {
         playDictationStopSound()
         speechService.cancelDictation()
         YapOnDeviceRewriter.discardPrewarmedSession()
+        if let context { raisedDictations.settle(context.id) }
         let requestId = context?.requestId
         yapLog(.app, "dictation.cancel", ["request": requestId])
         if context?.source == .actionButton {
@@ -1489,10 +1524,32 @@ final class YapAppModel: ObservableObject {
         isPolishingDictation = true
     }
 
+    /// The dictation that has just been started is one that lifting the iPhone started.
+    func dictationWasRaised() {
+        guard isDictating, let context else { return }
+        raisedDictations.started(context.id)
+    }
+
+    /// Privacy Lock came on: what a raise recorded is thrown away, whether it is being recorded,
+    /// read or cleaned up. Nothing of it is written down or copied, and no other dictation is
+    /// touched.
+    private func discardRaisedDictations() {
+        let raised = raisedDictations.discardAll()
+        guard !raised.isEmpty else { return }
+        yapLog(.app, "raise.locked")
+        if let context, raised.contains(context.id) {
+            cancelDictation()
+        }
+        // Only the last one being cleaned up is known here. One before it is turned away by
+        // `deliverDictation` when it is done.
+        discardFinishingDictation { raised.contains($0.id) }
+    }
+
     /// Throws away a dictation that is still being cleaned up, if it is one `matching` says.
     private func discardFinishingDictation(where matching: (DictationContext) -> Bool) {
         guard let finishing, matching(finishing.context) else { return }
         finishing.task.cancel()
+        raisedDictations.settle(finishing.context.id)
         self.finishing = nil
         isPolishingDictation = false
         yapLog(.app, "dictation.discarded", ["source": finishing.context.source.rawValue])
@@ -1509,6 +1566,10 @@ final class YapAppModel: ObservableObject {
         recordedSeconds: TimeInterval,
         processedBy: String? = nil
     ) {
+        // The one way a raise's words get into history and onto the clipboard, whether this
+        // iPhone read them or a Mac did.
+        guard raisedDictations.settle(context.id) else { return }
+
         // How long the user spoke for. Measured from the start to now it would also
         // count every pause, the transcription and the clean-up, and a dictation of ten
         // seconds with a four-minute pause in it would go into history as four minutes.
@@ -1606,6 +1667,7 @@ final class YapAppModel: ObservableObject {
 
     private func failDictation(_ message: String) {
         let failed = context
+        if let failed { raisedDictations.settle(failed.id) }
         context = nil
         showsReturnToAppHint = false
         isDictating = false
@@ -2900,6 +2962,28 @@ final class YapAppModel: ObservableObject {
         noteTimelineGap()
     }
 
+    /// Flip to Pause asks for itself how things stand, at every reading: Privacy Lock counts
+    /// from the moment it is on. It is only told here when to ask. That is a turn later, when
+    /// whatever changed is done changing.
+    private func setupFlipToPause() {
+        flipToPause.onChange = { [weak self] paused in
+            guard let self else { return }
+            self.speechService.setAmbientFlipPaused(paused)
+            self.isAmbientFlipPaused = paused
+            self.noteTimelineGap()
+            if self.isAmbientListening, self.activeMeeting == nil { YapHaptics.light() }
+            self.refreshLiveActivity()
+        }
+        flipObservation = Publishers.CombineLatest4(
+            $settings.map(\.flipToPauseAmbient).removeDuplicates(),
+            $settings.map(\.privacyLockEnabled).removeDuplicates(),
+            $isAmbientListening.removeDuplicates(),
+            $activeMeeting.map { $0 != nil }.removeDuplicates()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.flipToPause.refresh() }
+    }
+
     /// Something that decides whether audio is taken in has changed. When that ends a
     /// stretch in which none was, the timeline is told how long it was and why.
     private func noteTimelineGap(at now: Date = Date()) {
@@ -2907,6 +2991,8 @@ final class YapAppModel: ObservableObject {
         if isMeetingPaused { reasons.insert(.user) }
         if isDictating { reasons.insert(.dictation) }
         if speechService.isAmbientCapturePaused { reasons.insert(.interruption) }
+        // "Paused", like the Pause button's: a paired Mac knows no other word for it.
+        if isAmbientFlipPaused, activeMeeting == nil { reasons.insert(.user) }
         let ended = gapRecorder.update(
             isCapturing: activeMeeting != nil || isAmbientListening,
             sessionId: activeMeeting?.id,
@@ -4357,7 +4443,7 @@ final class YapAppModel: ObservableObject {
             // A meeting is also paused while a dictation has the microphone: its clock
             // knows every reason it is standing still.
             let isHeld = mode == .meeting && meetingClock?.isPaused == true
-            let isPaused = pausedByUser || isHeld || speechService.isAmbientCapturePaused
+            let isPaused = pausedByUser || isHeld || isAmbientPaused
             let snapshot = YapLiveSessionSnapshot(
                 mode: mode,
                 startedAt: start,
@@ -4636,6 +4722,8 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        // In this same turn, so that no words come in between.
+        if settings.privacyLockEnabled { discardRaisedDictations() }
         privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)

@@ -309,6 +309,8 @@ public enum YapSettingsCatalog {
             keywords: ["keep warm", "microphone", "voice bridge", "minutes", "timeout"],
             page: .dictation, keyPath: \State.settings.bridgeKeepWarmMinutes
         ).erased(),
+        toggle("dictation.raiseToTalk", "Raise to Talk", ["ear", "lift", "gesture", "proximity", "hands-free"],
+               .dictation, .primary, \.settings.raiseToTalk) { $0.settings.raiseToTalk ? "Raise to Talk" : nil },
         toggle("dictation.fillers", "Remove Filler Words", ["um", "uh", "cleanup"],
                .dictation, .fineTune, \.settings.formatting.removeFillerWords),
         toggle("dictation.restarts", "Clean Up Restarts", ["self repair", "corrections", "wait no"],
@@ -356,6 +358,8 @@ public enum YapSettingsCatalog {
         ).erased(),
         toggle("ambient.autoStart", "Auto-Start on App Open", ["launch", "always on", "listening"],
                .ambientAndMeetings, .primary, \.settings.autoStartAmbientOnLaunch),
+        toggle("ambient.flipToPause", "Flip to Pause Ambient", ["face down", "turn over", "gesture", "mute"],
+               .ambientAndMeetings, .primary, \.settings.flipToPauseAmbient),
         toggle("ambient.autoResume", YapAmbientResumePolicy.settingTitle, ["interruption", "phone call", "listening"],
                .ambientAndMeetings, .fineTune, \.settings.autoResumeAmbientAfterInterruption),
         toggle("ambient.mirrorMac", "Mac Remote Live Activity Mirroring", ["dynamic island", "lock screen"],

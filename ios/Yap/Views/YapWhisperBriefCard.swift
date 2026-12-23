@@ -30,6 +30,9 @@ final class YapWhisperBriefModel: ObservableObject {
         let ledger = UserDefaults.standard.data(forKey: Self.ledgerKey)
             .flatMap { try? JSONDecoder().decode(YapWhisperBriefLedger.self, from: $0) }
         engine = YapPreMeetingWhisperBriefEngine(ledger: ledger ?? YapWhisperBriefLedger())
+        YapAudiblePlayback.shared.register(self) { [weak self] in
+            self.map { $0.isSpeaking || $0.voice.isSpeaking } ?? false
+        }
     }
 
     func askForCalendar(_ app: YapAppModel, _ library: YapEditorialLibraryModel) {
