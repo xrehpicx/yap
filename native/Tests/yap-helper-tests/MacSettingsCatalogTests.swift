@@ -74,7 +74,7 @@ final class MacSettingsCatalogTests: XCTestCase {
         }
     }
 
-    /// Where each of the 78 rows is. A row that moves has to be moved here too.
+    /// Where each of the 80 rows is. A row that moves has to be moved here too.
     func testEveryRowIsOnItsPage() {
         let expected: [(MacSettingsSection, AppStore.SettingsCategory, [String])] = [
             (.hotkey, .shortcuts, ["hotkey-key"]),
@@ -95,6 +95,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.meetingNotes, .meetings, ["meetings-brief", "meetings-reminders", "meetings-search"]),
             (.vibesMood, .meetings, ["meetings-mood", "vibes-mood"]),
             (.meetingStorage, .meetings, ["meetings-storage", "meetings-retention"]),
+            (.meetingSurfaces, .meetings, ["meetings-spotlight", "meetings-folder"]),
             (.meetingAdvanced, .meetings, ["meetings-embedder", "meetings-denoise", "meetings-music"]),
             (.ambient, .ambient, ["ambient-recording"]),
             (.subtitles, .ambient, ["ambient-subtitles"]),
@@ -121,7 +122,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.history, .general, ["general-history"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 78)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 80)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {

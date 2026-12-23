@@ -7,6 +7,7 @@
 //   YAP_APP_DIR=/custom/dir node scripts/build-native.mjs
 //   YAP_CODESIGN_IDENTITY="..." node scripts/build-native.mjs
 //   YAP_SKIP_MLX=1 node scripts/build-native.mjs   # skip the MLX helper (llama-server fallback only)
+//   YAP_REQUIRE_INTENTS=0|1 node scripts/build-native.mjs   # fail without Shortcuts actions (default: with YAP_REQUIRE_MODELS)
 //   node scripts/build-native.mjs --help       # says this, and builds nothing
 
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -52,21 +53,42 @@ const requireModels = process.env.YAP_REQUIRE_MODELS === '1' || process.env.YAP_
 const requireMLX = process.env.YAP_REQUIRE_MLX
   ? process.env.YAP_REQUIRE_MLX === '1' || process.env.YAP_REQUIRE_MLX === 'true'
   : requireModels
+// The same for the Shortcuts actions, whose list only Xcode's own tool can make.
+const requireIntents = process.env.YAP_REQUIRE_INTENTS
+  ? process.env.YAP_REQUIRE_INTENTS === '1' || process.env.YAP_REQUIRE_INTENTS === 'true'
+  : requireModels
 const skipMLX = process.env.YAP_SKIP_MLX === '1' || process.env.YAP_SKIP_MLX === 'true'
 
 const BUNDLE_ID = 'com.yap-dictate.app'
 const EXECUTABLE = 'Yap'
 const entitlements = path.join(native, 'Resources', 'Yap.entitlements')
+const quickLookEntitlements = path.join(native, 'Resources', 'YapQuickLook.entitlements')
+
+// What App Intents puts into an app is made from constants the compiler writes down on request
+// (native/Package.swift). The protocols are the ones Xcode asks for.
+const constValues = path.join(scratch, 'yap-intents.swiftconstvalues')
+const constProtocols = path.join(scratch, 'yap-intents-protocols.json')
+mkdirSync(scratch, { recursive: true })
+writeFileSync(
+  constProtocols,
+  JSON.stringify([
+    'AnyResolverProviding', 'AppEntity', 'AppEnum', 'AppExtension', 'AppIntent', 'AppIntentsPackage',
+    'AppShortcutProviding', 'AppShortcutsProvider', 'AppUnionValue', 'AppUnionValueCasesProviding', 'DynamicMigration_v1',
+    'DynamicOptionsProvider', 'EntityQuery', 'ExtensionPointDefining', 'IntentValueQuery', 'Resolver', 'StaticMigration_v1',
+    'TransientEntity', '_AssistantIntentsProvider', '_GenerativeFunctionExtractable', '_IntentValueRepresentable',
+  ]) + '\n',
+)
+const buildEnv = { ...process.env, YAP_CONST_VALUES: constValues, YAP_CONST_PROTOCOLS: constProtocols }
 
 // `--product yap-helper` skips the CLI/test products, so app rebuilds compile only what ships.
 const buildArgs = ['build', '-c', 'release', '--arch', 'arm64', '--product', 'yap-helper', '--scratch-path', scratch]
-const build = spawnSync('swift', buildArgs, { cwd: native, stdio: 'inherit' })
+const build = spawnSync('swift', buildArgs, { cwd: native, stdio: 'inherit', env: buildEnv })
 if (build.error?.code === 'ENOENT') {
   console.error('yap: `swift` was not found. Install the Xcode Command Line Tools: xcode-select --install')
   process.exit(1)
 }
 if (build.status !== 0) process.exit(build.status ?? 1)
-const binDir = execFileSync('swift', [...buildArgs, '--show-bin-path'], { cwd: native, encoding: 'utf8' }).trim()
+const binDir = execFileSync('swift', [...buildArgs, '--show-bin-path'], { cwd: native, encoding: 'utf8', env: buildEnv }).trim()
 
 // The on-device MLX language model helper (`native/mlx-llm` -> `yap-mlx`) is a separate package built
 // with xcodebuild (MLX needs its Metal shaders compiled into a metallib). It is cached by a hash of its
@@ -262,6 +284,94 @@ try {
   process.exit(1)
 }
 
+function stop(message) {
+  console.error(`yap: ${message}`)
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
+}
+
+/** Writes Contents/Resources/Metadata.appintents, without which macOS knows of no Shortcuts action. */
+function writeIntentsMetadata() {
+  const resources = path.join(contents, 'Resources')
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { encoding: 'utf8' })
+    return result.status === 0 ? result.stdout.trim() : null
+  }
+  const processor = run('xcrun', ['--find', 'appintentsmetadataprocessor'])
+  const xcode = run('xcodebuild', ['-version'])?.match(/Build version (\S+)/)?.[1]
+  const sdk = run('xcrun', ['--sdk', 'macosx', '--show-sdk-path'])
+  if (!processor || !xcode || !sdk) return 'it takes Xcode, and only the Command Line Tools were found'
+  if (!existsSync(constValues)) return `the compiler left no ${constValues}; delete ${scratch} and build again`
+
+  const sources = path.join(native, 'Sources', 'yap-helper')
+  const sourceList = path.join(staging, 'intents-sources.txt')
+  const valuesList = path.join(staging, 'intents-values.txt')
+  const swiftFiles = readdirSync(sources, { recursive: true }).filter((name) => name.endsWith('.swift')).sort()
+  writeFileSync(sourceList, swiftFiles.map((name) => path.join(sources, name)).join('\n') + '\n')
+  writeFileSync(valuesList, constValues + '\n')
+  const result = spawnSync(
+    processor,
+    [
+      '--output', resources,
+      '--toolchain-dir', path.resolve(path.dirname(processor), '..', '..'),
+      '--module-name', 'yap_helper',
+      '--sdk-root', sdk,
+      '--xcode-version', xcode,
+      '--platform-family', 'macOS',
+      '--deployment-target', '14.0',
+      '--target-triple', 'arm64-apple-macos14.0',
+      '--source-file-list', sourceList,
+      '--swift-const-vals-list', valuesList,
+      '--no-app-shortcuts-localization',
+      '--force',
+    ],
+    { encoding: 'utf8' },
+  )
+  if (result.status !== 0 || !existsSync(path.join(resources, 'Metadata.appintents', 'extract.actionsdata'))) {
+    rmSync(path.join(resources, 'Metadata.appintents'), { recursive: true, force: true })
+    return `appintentsmetadataprocessor failed: ${(result.stderr || result.error?.message || '').trim()}`
+  }
+  return null
+}
+
+const noIntents = writeIntentsMetadata()
+if (noIntents) {
+  if (requireIntents) stop(`no Shortcuts actions (required for this build): ${noIntents}`)
+  console.warn(`yap: this build has no Shortcuts actions: ${noIntents}`)
+}
+
+// The Quick Look extension. It shares two files with the app, and nothing else of it goes in.
+const quickLook = path.join(contents, 'PlugIns', 'YapQuickLook.appex')
+function buildQuickLook() {
+  const sources = path.join(native, 'Extensions', 'QuickLook')
+  const shared = path.join(native, 'Sources', 'yap-helper')
+  const binary = path.join(quickLook, 'Contents', 'MacOS', 'YapQuickLook')
+  mkdirSync(path.dirname(binary), { recursive: true })
+  const compiled = spawnSync(
+    'swiftc',
+    [
+      '-O', '-swift-version', '5', '-parse-as-library', '-application-extension',
+      '-module-name', 'YapQuickLook', '-target', 'arm64-apple-macos14.0',
+      '-framework', 'QuickLookUI', '-Xlinker', '-e', '-Xlinker', '_NSExtensionMain',
+      '-o', binary,
+      ...readdirSync(sources).filter((name) => name.endsWith('.swift')).sort().map((name) => path.join(sources, name)),
+      path.join(shared, 'SystemSurface', 'MeetingPackage.swift'),
+      path.join(shared, 'NoFollowFile.swift'),
+    ],
+    { stdio: 'inherit' },
+  )
+  if (compiled.status !== 0) stop('the Quick Look extension did not compile')
+  chmodSync(binary, 0o755)
+  spawnSync('strip', [binary], { encoding: 'utf8' })
+  const plist = path.join(quickLook, 'Contents', 'Info.plist')
+  cpSync(path.join(sources, 'Info.plist'), plist)
+  for (const key of ['CFBundleShortVersionString', 'CFBundleVersion']) {
+    const written = spawnSync('plutil', ['-insert', key, '-string', version, plist], { encoding: 'utf8' })
+    if (written.status !== 0) stop(`the Quick Look extension's Info.plist: ${(written.stdout + written.stderr).trim()}`)
+  }
+}
+buildQuickLook()
+
 // A real signing identity keeps Microphone and Accessibility grants across rebuilds.
 // Prefer Developer ID Application (supports Hardened Runtime + timestamp), then Apple Development,
 // then ad-hoc.
@@ -289,6 +399,14 @@ function sign(identity) {
     const helper = spawnSync('codesign', helperArgs, { encoding: 'utf8', timeout: 60_000 })
     if (helper.status !== 0) return helper
   }
+  // The extension with its own entitlements, also ad-hoc: macOS loads none that has no sandbox.
+  const extensionArgs = ['--force', '--sign', identity, '--entitlements', quickLookEntitlements]
+  if (identity !== '-') {
+    extensionArgs.push('--options', 'runtime')
+    if (isDeveloperID) extensionArgs.push('--timestamp')
+  }
+  const extension = spawnSync('codesign', [...extensionArgs, quickLook], { encoding: 'utf8', timeout: 60_000 })
+  if (extension.status !== 0) return extension
   const signArgs = ['--force', '--sign', identity, '--identifier', BUNDLE_ID]
   if (identity !== '-') {
     signArgs.push('--options', 'runtime')
@@ -333,6 +451,14 @@ if (verify.status !== 0) {
   console.error((verify.stderr ?? '').trim())
   rmSync(staging, { recursive: true, force: true })
   process.exit(1)
+}
+
+// Asked of the app itself, now that it is stripped and signed: macOS finds the actions by the type
+// names in the metadata.
+if (!noIntents) {
+  const check = spawnSync(executable, ['intents'], { encoding: 'utf8', timeout: 60_000 })
+  if (check.status !== 0) stop(`the app does not have the Shortcuts actions it lists: ${(check.stderr || check.error?.message || '').trim()}`)
+  console.log(`yap: ${JSON.parse(check.stdout).actions.length} Shortcuts actions`)
 }
 
 mkdirSync(outDir, { recursive: true })

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- A folder and not a package, so that Finder still opens it like any other. -->
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.yap-dictate.meeting</string>
+      <key>UTTypeDescription</key><string>Yap Meeting</string>
+      <key>UTTypeConformsTo</key><array><string>public.folder</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>yapmeeting</string></array></dict>
+    </dict>
+  </array>
+  <!-- Named for Quick Look and Finder. Yap opens none of these itself. -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Yap Meeting</string>
+      <key>CFBundleTypeRole</key><string>None</string>
+      <key>LSHandlerRank</key><string>None</string>
+      <key>LSItemContentTypes</key><array><string>com.yap-dictate.meeting</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>

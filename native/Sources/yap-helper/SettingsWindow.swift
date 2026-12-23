@@ -6189,6 +6189,10 @@ private struct SettingsView: View {
         case .meetingNotes: meetingNotesSection
         case .vibesMood: vibesMoodSection
         case .meetingStorage: meetingStorageSection
+        case .meetingSurfaces:
+            SystemSurfaceSettings(
+                spotlight: binding(\.system.systemSurface.spotlightMeetings), folder: binding(\.system.systemSurface.meetingsFolder),
+                isVaultOn: store.config.ambientEncryptWithSecureEnclave)
         case .meetingAdvanced: meetingAdvancedSection
         case .ambient: ambientSection
         case .ambientPrivacy: ambientPrivacySection
