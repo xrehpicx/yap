@@ -199,7 +199,12 @@ public struct YapVisualMediaRemovalQueue: Equatable, Sendable {
 /// (`takeBackPhotosThatAreGone`). Unless it says that they stay: a photo that went to make room,
 /// or with Clear Timeline, goes from this iPhone only.
 ///
-/// Ids only, like the queue.
+/// One that is still here is taken back too when the Mac was not to have it, or not as it went
+/// (`Entry.isToBeDropped`): what was to say so when that happened could not be written, or Yap was
+/// ended first. So an entry says from before the upload that it is under way, and only an end that
+/// was taken in changes that.
+///
+/// Ids only, like the queue, and the name of the picture, which is one too.
 public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
     public struct Entry: Codable, Equatable, Sendable {
         public var momentID: UUID
@@ -210,6 +215,27 @@ public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
         public var kind: YapVisualMomentKind?
         /// The photo is going from here and the Mac keeps its copy.
         public var staysOnMac: Bool?
+        /// The picture that went last (`YapVisualMoment.imageFilename`). Blocks, a lock, and taking
+        /// either off again give a photo another. `nil` when that is not known.
+        public var picture: String?
+        /// The run of Yap that is sending it (`YapSharedStore.run`), until how that ended has been
+        /// taken in and is no reason to take it back (`YapSharedStore.mediaUploadEnded`).
+        public var underWay: UUID?
+
+        /// Yap was ended with it under way, or called it back and could not write that down. The Mac
+        /// may have it, and nobody has said that it may.
+        func isInterrupted(in run: UUID) -> Bool {
+            underWay.map { $0 != run } ?? false
+        }
+
+        /// Whether the Mac is to drop what it has of the photo, which is here as `moment` now.
+        ///
+        /// - Parameter held: what is held. One the Mac has as it is was sent before, and may stay.
+        func isToBeDropped(_ moment: YapVisualMoment, held: Set<UUID>, run: UUID) -> Bool {
+            isInterrupted(in: run) || moment.isLocked
+                || picture.map { $0 != moment.imageFilename } ?? moment.isRedacted
+                || (held.contains(moment.id) && !moment.isSyncedToMac)
+        }
     }
 
     public private(set) var entries: [Entry] = []
@@ -226,14 +252,28 @@ public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
         }
     }
 
-    public mutating func begin(_ moment: YapVisualMoment, macID: UUID) {
+    /// - Parameter run: the run of Yap that sends it. `nil` when it is only known that the Mac may
+    ///   have it, and not as what.
+    public mutating func begin(_ moment: YapVisualMoment, macID: UUID, run: UUID?) {
         let ids = YapVisualMediaRemoval.ids(for: moment)
+        let picture = run == nil ? nil : moment.imageFilename
         guard let index = entries.firstIndex(where: { $0.momentID == moment.id && $0.macID == macID }) else {
-            entries.append(Entry(momentID: moment.id, macID: macID, ids: ids, kind: moment.kind))
+            entries.append(Entry(
+                momentID: moment.id, macID: macID, ids: ids, kind: moment.kind, picture: picture, underWay: run
+            ))
             return
         }
         entries[index].staysOnMac = nil
+        entries[index].picture = picture
+        entries[index].underWay = run
         entries[index].ids += ids.filter { !entries[index].ids.contains($0) }
+    }
+
+    /// How that upload ended has been taken in, and what the Mac has of it may stay.
+    public mutating func ended(_ momentID: UUID, macID: UUID) {
+        for index in entries.indices where entries[index].momentID == momentID && entries[index].macID == macID {
+            entries[index].underWay = nil
+        }
     }
 
     /// These Macs' copies are to be taken back, which is written down elsewhere now.
@@ -241,16 +281,20 @@ public struct YapMediaUploadLedger: Codable, Equatable, Sendable {
         entries.removeAll { $0.momentID == momentID && macs.contains($0.macID) }
     }
 
-    /// These photos are about to go from here, and not from the Mac. `nil` is every one.
+    /// These photos are about to go from here, and not from the Mac. `nil` is every one, of photos
+    /// that were lost here: the Mac may have the only copies.
+    ///
+    /// Of one that is under way it still counts how that ends.
     public mutating func leaveOnMac(_ momentIDs: Set<UUID>?) {
         for index in entries.indices where momentIDs?.contains(entries[index].momentID) ?? true {
             entries[index].staysOnMac = true
+            if momentIDs == nil { entries[index].underWay = nil }
         }
     }
 
     /// Those of them that are here no longer have nothing left to remember.
     public mutating func forgetLeftOnMac(except here: Set<UUID>) {
-        entries.removeAll { $0.staysOnMac == true && !here.contains($0.momentID) }
+        entries.removeAll { $0.staysOnMac == true && $0.underWay == nil && !here.contains($0.momentID) }
     }
 }
 
@@ -266,7 +310,7 @@ public extension YapSharedStore {
            (try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data)) == nil {
             var all = YapMediaUploadLedger()
             for mac in loadSyncState().macs {
-                loadVisualMomentRecords().forEach { all.begin($0, macID: mac.id) }
+                loadVisualMomentRecords().forEach { all.begin($0, macID: mac.id, run: nil) }
             }
             anew = all
         }
@@ -278,7 +322,7 @@ public extension YapSharedStore {
                 }
             } ?? YapMediaUploadLedger()
             var ledger = stored
-            ledger.begin(moment, macID: macID)
+            ledger.begin(moment, macID: macID, run: run)
             return ledger == stored && anew == nil ? nil : try JSONEncoder().encode(ledger)
         }
     }
@@ -348,7 +392,9 @@ public extension YapSharedStore {
         guard let here = storedVisualMomentIDs(), let data = try? readFile(named: Self.mediaUploadsFilename),
               let ledger = try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data) else { return false }
         changeMediaUploads { $0.forgetLeftOnMac(except: here) }
-        let gone = ledger.entries.filter { !here.contains($0.momentID) && $0.staysOnMac != true }
+        let gone = ledger.entries.filter {
+            !here.contains($0.momentID) && ($0.staysOnMac != true || $0.isInterrupted(in: run))
+        }
         for entry in gone {
             let queued = queueMediaRemovals(
                 of: entry.ids, momentID: entry.momentID, from: [entry.macID], kind: entry.kind ?? .ambientPhoto
@@ -356,6 +402,45 @@ public extension YapSharedStore {
             forgetMediaUploads(of: entry.momentID, to: queued)
         }
         return !gone.isEmpty
+    }
+
+    /// The photos on the list that are here, and that the Mac is to drop all the same
+    /// (`YapMediaUploadLedger.Entry.isToBeDropped`). Returns whether there were any. What cannot be
+    /// written down stays on the list, for the next time.
+    internal func takeBackPhotosNotToBeOnAMac(held: Set<UUID>) -> Bool {
+        guard let data = try? readFile(named: Self.mediaUploadsFilename),
+              let ledger = try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data) else { return false }
+        let here = Dictionary(loadVisualMomentRecords().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let found = ledger.entries.filter { entry in
+            here[entry.momentID].map { entry.isToBeDropped($0, held: held, run: run) } ?? false
+        }
+        for entry in found {
+            takeBack(entry.ids, momentID: entry.momentID, macID: entry.macID, kind: entry.kind ?? .ambientPhoto)
+        }
+        return !found.isEmpty
+    }
+
+    /// The photos Yap was ended with on their way to a Mac, for as long as it could not be written
+    /// down that they are to be taken back. None of these goes before.
+    func interruptedMediaUploads() -> Set<UUID> {
+        guard let data = try? readFile(named: Self.mediaUploadsFilename),
+              let ledger = try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data) else { return [] }
+        return Set(ledger.entries.filter { $0.isInterrupted(in: run) }.map(\.momentID))
+    }
+
+    /// Puts these versions of a photo among what the Mac is asked to drop, and has the photo go as
+    /// another, should it go again. Returns whether the first is on disk.
+    ///
+    /// It leaves the list of uploads last, once both are: Yap ended in between does it again.
+    @discardableResult
+    private func takeBack(_ ids: [UUID], momentID: UUID, macID: UUID, kind: YapVisualMomentKind) -> Bool {
+        guard queueMediaRemovals(of: ids, momentID: momentID, from: [macID], kind: kind) == [macID] else { return false }
+        func isStillOne() -> Bool {
+            loadVisualMomentRecords().contains { $0.id == momentID && ids.contains($0.uploadId) }
+        }
+        if isStillOne() { updateVisualMoment(id: momentID, keepsSyncState: true) { $0.needsUploadAgain() } }
+        if !isStillOne() { forgetMediaUploads(of: momentID, to: [macID]) }
+        return true
     }
 
     /// These photos are about to go from this iPhone only. `nil` is every one. Throws when that
@@ -407,7 +492,8 @@ public enum YapMediaUploadEnd: Equatable, Sendable {
     /// its answer counts for nothing: the photo goes again, once it may, as a new version.
     case takenBack
     /// The same, and that could not be written down. To be tried again (`takeBackMediaUpload`), and
-    /// nothing of the photo may go before.
+    /// nothing of the photo may go before. Should Yap be ended first, its next run finds the upload
+    /// under way still, and takes it back (`YapSharedStore.finishProtectingVisualMoments`).
     case owed
 }
 
@@ -454,27 +540,27 @@ public extension YapSharedStore {
         let isAsItWas = current.map {
             !$0.isLocked && $0.redaction == sent.redaction && $0.protection?.unfinished == nil && !hold.isHeld($0.id, now: now)
         } ?? true
-        guard upload.wasCalledBack || !isAsItWas else { return .counts }
+        // Until this is written down it is under way, and taken back by the next run of Yap.
+        func ended() { changeMediaUploads { $0.ended(sent.id, macID: upload.macID) } }
+        guard upload.wasCalledBack || !isAsItWas else {
+            ended()
+            return .counts
+        }
         // The Mac said no, and has nothing.
-        guard outcome.mayHaveArrived else { return upload.wasCalledBack ? .takenBack : .counts }
+        guard outcome.mayHaveArrived else {
+            ended()
+            return upload.wasCalledBack ? .takenBack : .counts
+        }
         return takeBackMediaUpload(upload) ? .takenBack : .owed
     }
 
     /// Puts what the Mac got of `upload` among what it is asked to drop, and has the photo go as a
     /// new version, should it go again. Returns whether the first is on disk.
     func takeBackMediaUpload(_ upload: YapMediaUploadInFlight) -> Bool {
-        let id = upload.moment.id
-        let ids = YapVisualMediaRemoval.ids(for: upload.moment)
-        guard queueMediaRemovals(of: ids, momentID: id, from: [upload.macID], kind: upload.moment.kind) == [upload.macID] else {
-            return false
-        }
-        // On that list now, and so not on the other.
-        forgetMediaUploads(of: id, to: [upload.macID])
-        updateVisualMoment(id: id, keepsSyncState: true) {
-            // Unless it is another version already.
-            if $0.uploadId == upload.moment.uploadId { $0.needsUploadAgain() }
-        }
-        return true
+        takeBack(
+            YapVisualMediaRemoval.ids(for: upload.moment), momentID: upload.moment.id, macID: upload.macID,
+            kind: upload.moment.kind
+        )
     }
 }
 

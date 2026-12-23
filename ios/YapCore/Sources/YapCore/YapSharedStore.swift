@@ -139,6 +139,9 @@ public final class YapSharedStore: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let lock = NSLock()
     private let notifier: YapDarwinNotifier?
+    /// This run of Yap. What is written down before a photo is handed to a Mac or to Photos has it:
+    /// under another one, Yap was ended before it took in how that went.
+    let run = UUID()
     /// How long saving settings waits for the other process to be done with its own, which
     /// takes a few milliseconds. Settings are saved on the main thread. After it nothing is saved.
     var settingsLockWait: TimeInterval = 1

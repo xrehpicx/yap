@@ -431,59 +431,176 @@ public struct YapPhotosLeftover: Codable, Equatable, Identifiable, Sendable {
     public var assetID: String?
     /// The user has been told.
     public var isSeen = false
+    /// Written down before Photos was asked, by this run of Yap (`YapSharedStore.run`): Photos may
+    /// be saving the copy, and whether it is to stay is not known yet.
+    var savedIn: UUID?
+    /// Yap was ended before that was known. Whether there is a copy, and whether it was to be there,
+    /// is for the user to see.
+    public internal(set) var isUnsure: Bool?
 
     public init(momentID: UUID, assetID: String?) {
         self.momentID = momentID
         self.assetID = assetID
     }
 
-    public static let title = "A Copy Is in Photos"
-    public static let message = "Photos had already started saving this photo when it was covered, locked or deleted, or when Yap stopped copying. Yap can't delete from your library, so delete the copy in the Photos app."
+    public var title: String { Self.title(for: [self]) }
+    public var message: String { Self.message(for: [self]) }
+
+    /// What is said of all of these at once.
+    public static func title(for leftovers: [YapPhotosLeftover]) -> String {
+        leftovers.allSatisfy { $0.isUnsure == true } ? "A Copy May Be in Photos" : "A Copy Is in Photos"
+    }
+
+    public static func message(for leftovers: [YapPhotosLeftover]) -> String {
+        leftovers.allSatisfy { $0.isUnsure == true } ? unsureMessage : message
+    }
+
+    static let unsureMessage = "Yap was closed while Photos was saving this photo, so a copy may be in your library. If you don't want it there, delete it in the Photos app."
+    static let message = "Photos had already started saving this photo when it was covered, locked or deleted, or when Yap stopped copying. Yap can't delete from your library, so delete the copy in the Photos app."
+}
+
+/// What is to be on disk of one copy to Photos: `leftover`, or nothing any more.
+public struct YapPhotosCopyRecord: Equatable, Sendable {
+    public let id: UUID
+    public var leftover: YapPhotosLeftover?
+
+    public init(id: UUID, leftover: YapPhotosLeftover?) {
+        self.id = id
+        self.leftover = leftover
+    }
+}
+
+/// How one copy to Photos ended.
+public struct YapPhotosCopyEnd: Sendable {
+    /// Why it is not in Photos, or was not to be. `nil`: it is there, and stays.
+    public var why: String?
+    /// It is there all the same.
+    public var leftover: YapPhotosLeftover?
+    /// Photos was not asked, as it could not be written down that it would be. The copy is due still,
+    /// under the ticket it has.
+    public var isDue = false
+    /// What could not be written down of this. To be tried again (`YapSharedStore.keepPhotosCopy`).
+    /// What is on disk until then says that a copy may be there.
+    public var unsaved: YapPhotosCopyRecord?
+
+    public init(why: String? = nil) {
+        self.why = why
+    }
+
+    /// It could not be written down that Photos is about to be asked.
+    public static let notRecorded = "copy_not_recorded"
 }
 
 public extension YapSharedStore {
     private static var photosLeftoversFilename: String { "yap.shared.photosLeftovers.v1.json" }
 
+    /// The copies the user is to be told of. One an earlier run of Yap was in the middle of is among
+    /// them: nobody has seen how that ended. One this run is in the middle of is not.
     func photosLeftovers() -> [YapPhotosLeftover] {
-        guard let data = try? readFile(named: Self.photosLeftoversFilename) else { return [] }
-        return (try? JSONDecoder().decode([YapPhotosLeftover].self, from: data)) ?? []
-    }
-
-    /// Returns whether it is on disk.
-    @discardableResult
-    func addPhotosLeftover(_ leftover: YapPhotosLeftover) -> Bool {
-        changePhotosLeftovers { $0.append(leftover) }
-    }
-
-    /// The user has been told of these. One whose photo is here still says so on its page, until
-    /// the user says it is gone (`forgetPhotosLeftovers`).
-    @discardableResult
-    func markPhotosLeftoversSeen(_ ids: Set<UUID>) -> Bool {
-        let here = Set(loadVisualMoments().map(\.id))
-        return changePhotosLeftovers { all in
-            all.removeAll { ids.contains($0.id) && !here.contains($0.momentID) }
-            for index in all.indices where ids.contains(all[index].id) { all[index].isSeen = true }
+        guard let data = try? readFile(named: Self.photosLeftoversFilename),
+              let all = try? JSONDecoder().decode([YapPhotosLeftover].self, from: data) else { return [] }
+        return all.filter { $0.savedIn != run }.map { leftover in
+            guard leftover.savedIn != nil else { return leftover }
+            var leftover = leftover
+            leftover.savedIn = nil
+            leftover.isUnsure = true
+            return leftover
         }
     }
 
-    @discardableResult
-    func forgetPhotosLeftovers(where isGone: (YapPhotosLeftover) -> Bool) -> Bool {
-        changePhotosLeftovers { $0.removeAll(where: isGone) }
-    }
-
-    private func changePhotosLeftovers(_ change: (inout [YapPhotosLeftover]) -> Void) -> Bool {
+    /// Writes `record` down in the place of what there was of that copy. Returns whether that is on
+    /// disk: when not, what there was still is.
+    func keepPhotosCopy(_ record: YapPhotosCopyRecord) -> Bool {
         do {
             try updateFile(named: Self.photosLeftoversFilename) { data in
                 // One that cannot be made out is begun anew: what is to be said now is worth more.
                 let stored = data.flatMap { try? JSONDecoder().decode([YapPhotosLeftover].self, from: $0) } ?? []
                 var all = stored
-                change(&all)
+                if let index = all.firstIndex(where: { $0.id == record.id }) {
+                    if let leftover = record.leftover { all[index] = leftover } else { all.remove(at: index) }
+                } else if let leftover = record.leftover {
+                    all.append(leftover)
+                }
                 return all == stored ? nil : try JSONEncoder().encode(all)
             }
             return true
         } catch {
             return false
         }
+    }
+
+    /// Has Photos make the copy of `momentID` that `ticket` is for.
+    ///
+    /// That a copy may come to be in Photos is on disk before Photos is asked, or it is not asked. It
+    /// is taken off the disk again once the copy is known to stay, or not to be there. So whatever
+    /// happens in between, Yap being ended or nothing more fitting on the disk, the next run of Yap
+    /// finds it there and tells the user (`photosLeftovers`).
+    ///
+    /// - Parameters:
+    ///   - save: hands the library its change (`performChanges`), and calls what it is given inside
+    ///     that change, with what makes the request and returns the library's name for the copy. The
+    ///     gate is asked there, in one step with the request (`performIfAuthorized`).
+    ///   - takeOut: deletes the copy with that name again. Returns whether it is gone.
+    func savePhotosCopy(
+        of momentID: UUID, under ticket: YapPhotoSaveGate.Ticket, at gate: YapPhotoSaveGate,
+        save: (@escaping @Sendable (() -> String?) -> Void) async throws -> Void,
+        takeOut: (String?) async -> Bool
+    ) async -> YapPhotosCopyEnd {
+        if let refusal = gate.refusal(for: ticket) { return YapPhotosCopyEnd(why: refusal.rawValue) }
+        var leftover = YapPhotosLeftover(momentID: momentID, assetID: nil)
+        leftover.savedIn = run
+        guard keepPhotosCopy(YapPhotosCopyRecord(id: leftover.id, leftover: leftover)) else {
+            var end = YapPhotosCopyEnd(why: YapPhotosCopyEnd.notRecorded)
+            end.isDue = true
+            return end
+        }
+        /// There is no copy that was not to be there, and so nothing to be said of it.
+        func over(_ why: String?) -> YapPhotosCopyEnd {
+            var end = YapPhotosCopyEnd(why: why)
+            let nothing = YapPhotosCopyRecord(id: leftover.id, leftover: nil)
+            if !keepPhotosCopy(nothing) { end.unsaved = nothing }
+            return end
+        }
+        let asked = AskedOfPhotos()
+        do {
+            try await save { request in
+                // With a refusal no request was made: the change the library runs is an empty one.
+                asked.refusal = gate.performIfAuthorized(ticket) { asked.assetID = request() }
+            }
+        } catch {
+            return over(YapDiagnosticLog.code(for: error))
+        }
+        if let refusal = asked.refusal { return over(refusal.rawValue) }
+        // The library has it. Whether it still should.
+        guard let regret = gate.requestEnded(ticket) else { return over(nil) }
+        // Yap can be ended in the middle of this. What is on disk says still that it may be there.
+        if await takeOut(asked.assetID) { return over(regret.rawValue) }
+        leftover.savedIn = nil
+        leftover.assetID = asked.assetID
+        let record = YapPhotosCopyRecord(id: leftover.id, leftover: leftover)
+        var end = YapPhotosCopyEnd(why: regret.rawValue)
+        end.leftover = leftover
+        if !keepPhotosCopy(record) { end.unsaved = record }
+        return end
+    }
+}
+
+/// What came of the library's change block, which runs on a queue of its own.
+private final class AskedOfPhotos: @unchecked Sendable {
+    private let lock = NSLock()
+    private var why: YapPhotosSavePolicy.Refusal?
+    private var name: String?
+
+    /// Why no request was made.
+    var refusal: YapPhotosSavePolicy.Refusal? {
+        get { lock.withLock { why } }
+        set { lock.withLock { why = newValue } }
+    }
+
+    /// What the library calls the photo it was asked to add.
+    var assetID: String? {
+        get { lock.withLock { name } }
+        set { lock.withLock { name = newValue } }
     }
 }
 

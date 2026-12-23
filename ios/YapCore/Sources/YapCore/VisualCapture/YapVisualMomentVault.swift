@@ -318,7 +318,7 @@ public extension YapSharedStore {
     /// there; without it the photo does all the same.
     @discardableResult
     func unlockVisualMoment(id: UUID, access: YapMomentAccess, keys: YapMomentKeyStoring) -> YapVisualMoment? {
-        finishProtectingVisualMoments()
+        finishWhatWasBegun()
         guard let before = loadVisualMomentRecords().first(where: { $0.id == id }), before.isLocked,
               access.allows(before), let protection = before.protection, let photo = protection.photo else { return nil }
         let words = sealedWords(of: before, access: access, keys: keys)
@@ -491,7 +491,7 @@ public extension YapSharedStore {
     /// Takes the blocks off again. Its text is to be read anew: `ocrText` is what they left.
     @discardableResult
     func removeRedaction(id: UUID, access: YapMomentAccess) -> YapVisualMoment? {
-        finishProtectingVisualMoments()
+        finishWhatWasBegun()
         guard access.open.contains(id), let before = loadVisualMomentRecords().first(where: { $0.id == id }), !before.isLocked,
               let original = before.protection?.original else { return nil }
         var made: [String] = []
@@ -527,11 +527,23 @@ public extension YapSharedStore {
     /// comes back: one that Yap was ended in the middle of leaves the photo from before lying
     /// there, and a copy on the Mac, that nothing else would ever come back for.
     ///
-    /// The same for a deletion (`takeBackPhotosThatAreGone`).
+    /// The same for a deletion (`takeBackPhotosThatAreGone`), and for every photo that is here and
+    /// went to a Mac that is not to have it, or not as it went: one that was called back on its way,
+    /// or is locked, covered or held by now (`takeBackPhotosNotToBeOnAMac`).
+    ///
+    /// - Parameter hold: what is held, as far as it has been read.
     ///
     /// Returns whether there was anything.
     @discardableResult
-    func finishProtectingVisualMoments() -> Bool {
+    func finishProtectingVisualMoments(hold: YapCaptureHold = YapCaptureHold()) -> Bool {
+        // First, as it takes what it writes down off the list the other goes by.
+        let wereBegun = finishWhatWasBegun()
+        return takeBackPhotosNotToBeOnAMac(held: hold.ids) || wereBegun
+    }
+
+    /// The locks, the blocks and the deletions.
+    @discardableResult
+    internal func finishWhatWasBegun() -> Bool {
         let wereGone = takeBackPhotosThatAreGone()
         let waiting = loadVisualMomentRecords().filter { $0.protection?.unfinished != nil }
         waiting.forEach { finishProtecting($0) }

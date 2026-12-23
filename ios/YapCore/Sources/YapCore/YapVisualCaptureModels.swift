@@ -1122,7 +1122,7 @@ public extension YapSharedStore {
     @discardableResult
     func clearVisualMoments() -> Bool {
         guard canReadVisualMomentRecords() else { return false }
-        finishProtectingVisualMoments()
+        finishWhatWasBegun()
         guard queueUnfinishedRemovals() else { return false }
         // Only of the photos that are here. One that is gone already, and still on the list, was
         // deleted, and could not be queued just now: it waits there for the next time. Where the

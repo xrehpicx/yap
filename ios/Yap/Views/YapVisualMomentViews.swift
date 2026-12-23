@@ -953,7 +953,8 @@ struct YapVisualMomentDetailView: View {
     @ViewBuilder
     private func cards(_ moment: YapVisualMoment) -> some View {
         // Of a locked one too: it says nothing of what is in it.
-        if visual.photosLeftovers.contains(where: { $0.momentID == moment.id }) { leftoverCard(moment) }
+        let leftovers = visual.photosLeftovers.filter { $0.momentID == moment.id }
+        if !leftovers.isEmpty { leftoverCard(moment, leftovers) }
         if isOpen {
             if let reason = visual.hold.reason(moment.id) {
                 heldCard(moment, reason)
@@ -985,10 +986,10 @@ struct YapVisualMomentDetailView: View {
             .accessibilityIdentifier("visual_detail_footer")
     }
 
-    /// Photos has a copy from before the blocks or the lock.
-    private func leftoverCard(_ moment: YapVisualMoment) -> some View {
-        YapDrawerCard(YapPhotosLeftover.title) {
-            Text(YapPhotosLeftover.message)
+    /// Photos has a copy from before the blocks or the lock, or may have.
+    private func leftoverCard(_ moment: YapVisualMoment, _ leftovers: [YapPhotosLeftover]) -> some View {
+        YapDrawerCard(YapPhotosLeftover.title(for: leftovers)) {
+            Text(YapPhotosLeftover.message(for: leftovers))
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("visual_detail_photos_leftover")
             Button {

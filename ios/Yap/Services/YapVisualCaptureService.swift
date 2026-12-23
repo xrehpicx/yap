@@ -81,6 +81,9 @@ final class YapVisualCaptureService: ObservableObject {
     /// is the user's to delete.
     @Published private(set) var photosLeftovers: [YapPhotosLeftover] = []
     private var leftoverAlert: Task<Void, Never>?
+    /// What could not be written down of the copies to Photos, until it can be. On disk each says
+    /// until then that a copy may be there.
+    private var unsavedPhotosCopies: [UUID: YapPhotosCopyRecord] = [:]
     private var holdExpiry: [UUID: Task<Void, Never>] = [:]
 
     /// A voice caption is a short note: it ends by itself after a pause, and at the latest
@@ -243,15 +246,19 @@ final class YapVisualCaptureService: ObservableObject {
                 self?.finishProtecting()
                 self?.reload()
                 self?.resumeHolds()
+                self?.copyWhatIsDue()
+                self?.readPhotosLeftovers()
                 self?.tellOfPhotosLeftovers()
             }
             .store(in: &subscriptions)
     }
 
     /// A lock, blocks or a deletion that Yap was ended in the middle of: the photo from before is
-    /// deleted, and the Mac is asked to drop its copy.
+    /// deleted, and the Mac is asked to drop its copy. So it is for every photo a Mac was sent that
+    /// was called back since, or is held, locked or covered by now, whatever could be written down
+    /// of that at the time.
     private func finishProtecting() {
-        guard store.finishProtectingVisualMoments() else { return }
+        guard store.finishProtectingVisualMoments(hold: hold) else { return }
         yapLog(.app, "camera.protecting_finished", [:])
         reload()
         mediaSync.takeBackPending()
@@ -539,8 +546,10 @@ final class YapVisualCaptureService: ObservableObject {
         guard !hold.isBlocked else { return }
         let lost = hold.ids.filter { hold.reason($0) == .recordLost }.count
         if lost > 0 { yapLog(.app, "camera.hold_record_lost", ["held": lost]) }
+        // What is held is known now, and what a Mac has of it is to be taken back.
+        finishProtecting()
         // What was due meanwhile, and held by nothing else, goes now.
-        for id in momentPhotoSaves.ids where !hold.isHeld(id) { copyToPhotos(id) }
+        copyWhatIsDue()
         mediaSync.uploadPendingSoon(after: 0.3, reason: .afterCapture)
     }
 
@@ -630,6 +639,12 @@ final class YapVisualCaptureService: ObservableObject {
         guard !hold.isHeld(id) else { return }
         copyToPhotos(id)
         mediaSync.uploadPendingSoon(after: 0.3, reason: .afterCapture)
+    }
+
+    /// Every copy to Photos that waited for something to be written down: the hold, or that it is
+    /// about to be made.
+    private func copyWhatIsDue() {
+        for id in momentPhotoSaves.ids where !hold.isHeld(id) { copyToPhotos(id) }
     }
 
     /// Makes the copy to Photos the photo has a ticket for, unless it is being made.
@@ -826,82 +841,75 @@ final class YapVisualCaptureService: ObservableObject {
         let kind = moment.kind.rawValue
         photoSaveTasks[ticket] = Task.detached(priority: .utility) { [weak self] in
             let end = await Self.addToPhotos(jpegData: jpegData, of: id, gate: gate, ticket: ticket, store: store)
-            gate.finish(ticket)
+            // One that is still due keeps its ticket, for another try (`copyWhatIsDue`).
+            if !end.isDue { gate.finish(ticket) }
             yapLog(.app, "camera.photos_save", [
-                "kind": kind, "saved": end.why == nil, "why": end.why, "left_in_photos": end.leftover != nil
+                "kind": kind, "saved": end.why == nil, "why": end.why, "left_in_photos": end.leftover != nil,
+                "written": end.unsaved == nil && !end.isDue
             ])
-            await self?.photoSaveEnded(ticket, leaving: end.leftover)
+            await self?.photoSaveEnded(ticket, end)
         }
     }
 
-    private func photoSaveEnded(_ ticket: YapPhotoSaveGate.Ticket, leaving leftover: YapPhotosLeftover?) {
+    private func photoSaveEnded(_ ticket: YapPhotoSaveGate.Ticket, _ end: YapPhotosCopyEnd) {
         photoSaveTasks[ticket] = nil
-        momentPhotoSaves.ended(ticket)
-        guard let leftover else { return }
-        // Here as well as on disk, where it may not have fitted.
-        photosLeftovers.append(leftover)
-        tellOfPhotosLeftovers()
+        if !end.isDue { momentPhotoSaves.ended(ticket) }
+        if let leftover = end.leftover {
+            // Told of at once, whether or not it could be written down.
+            if !photosLeftovers.contains(where: { $0.id == leftover.id }) { photosLeftovers.append(leftover) }
+            tellOfPhotosLeftovers()
+        }
+        if let unsaved = end.unsaved { keepPhotosCopy(unsaved) }
     }
 
-    /// Why a copy is not in Photos, or was not to be, and the copy when it is there all the same.
-    private struct PhotoSaveEnd: Sendable {
-        var why: String?
-        var leftover: YapPhotosLeftover?
+    /// Writes down what is to be known of a copy, or has it wait for the next time.
+    private func keepPhotosCopy(_ record: YapPhotosCopyRecord) {
+        unsavedPhotosCopies[record.id] = store.keepPhotosCopy(record) ? nil : record
+    }
+
+    /// Tries again what could not be written down, and takes in what could not be read before.
+    private func readPhotosLeftovers() {
+        unsavedPhotosCopies.values.forEach(keepPhotosCopy)
+        let known = Set(photosLeftovers.map(\.id)).union(unsavedPhotosCopies.keys)
+        photosLeftovers += store.photosLeftovers().filter { !known.contains($0.id) }
     }
 
     /// The save itself. Privacy Lock can come on during either of its two waits, so the
     /// gate is asked before iOS is asked for permission and before the change is handed to
-    /// the Photos library, to stop early. What decides is the third time, inside the
-    /// library's change block, the last moment the photo can still be kept back: there the
+    /// the Photos library (`YapSharedStore.savePhotosCopy`), to stop early. What decides is
+    /// the third time, inside the library's change block, the last moment the photo can
+    /// still be kept back: there the
     /// gate is asked and the request is made in one step under the gate's lock
     /// (`performIfAuthorized`), the lock that turning Privacy Lock on takes. So the
     /// request is made before the lock came on or it is not made. The same goes for blocks being
     /// placed on the photo, for locking or deleting it, and for a hold that cannot be written.
     ///
     /// The library then takes a moment to save it, which nothing can stop. Whatever called the copy
-    /// off meanwhile is found out right after (`requestEnded`), and the copy is taken out again. It
-    /// is written down first that it is there: Yap can be ended while it is being taken out.
+    /// off meanwhile is found out right after (`requestEnded`), and the copy is taken out again. That
+    /// it may be there is on disk from before the library is asked: Yap can be ended at any point.
     private nonisolated static func addToPhotos(
         jpegData: Data,
         of momentID: UUID,
         gate: YapPhotoSaveGate,
         ticket: YapPhotoSaveGate.Ticket,
         store: YapSharedStore
-    ) async -> PhotoSaveEnd {
+    ) async -> YapPhotosCopyEnd {
         if let refusal = gate.refusal(for: ticket) {
-            return PhotoSaveEnd(why: refusal.rawValue)
+            return YapPhotosCopyEnd(why: refusal.rawValue)
         }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            return PhotoSaveEnd(why: "permission")
+            return YapPhotosCopyEnd(why: "permission")
         }
-        if let refusal = gate.refusal(for: ticket) {
-            return PhotoSaveEnd(why: refusal.rawValue)
-        }
-        let found = YapPhotoSaveBox()
-        do {
+        return await store.savePhotosCopy(of: momentID, under: ticket, at: gate, save: { ask in
             try await PHPhotoLibrary.shared().performChanges {
-                let refusal = gate.performIfAuthorized(ticket) {
+                ask {
                     let request = PHAssetCreationRequest.forAsset()
                     request.addResource(with: .photo, data: jpegData, options: nil)
-                    found.assetID = request.placeholderForCreatedAsset?.localIdentifier
+                    return request.placeholderForCreatedAsset?.localIdentifier
                 }
-                // With one, no request was made: the change the library runs is an empty one.
-                found.refusal = refusal
             }
-        } catch {
-            return PhotoSaveEnd(why: YapDiagnosticLog.code(for: error))
-        }
-        if let refusal = found.refusal { return PhotoSaveEnd(why: refusal.rawValue) }
-        // The library has it. Whether it still should.
-        guard let regret = gate.requestEnded(ticket) else { return PhotoSaveEnd() }
-        let leftover = YapPhotosLeftover(momentID: momentID, assetID: found.assetID)
-        store.addPhotosLeftover(leftover)
-        guard await takeOutOfPhotos(found.assetID) else {
-            return PhotoSaveEnd(why: regret.rawValue, leftover: leftover)
-        }
-        store.forgetPhotosLeftovers { $0.id == leftover.id }
-        return PhotoSaveEnd(why: regret.rawValue)
+        }, takeOut: takeOutOfPhotos)
     }
 
     /// Deletes one photo from the library. Returns whether it is gone.
@@ -943,30 +951,36 @@ final class YapVisualCaptureService: ObservableObject {
         guard var top = window?.rootViewController else { return false }
         while let next = top.presentedViewController { top = next }
         guard !(top is UIAlertController), !top.isBeingPresented, !top.isBeingDismissed else { return false }
+        let unseen = photosLeftovers.filter { !$0.isSeen }
+        guard !unseen.isEmpty else { return true }
         let alert = UIAlertController(
-            title: YapPhotosLeftover.title, message: YapPhotosLeftover.message, preferredStyle: .alert
+            title: YapPhotosLeftover.title(for: unseen), message: YapPhotosLeftover.message(for: unseen), preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
-            self?.sawPhotosLeftovers()
+            self?.sawPhotosLeftovers(Set(unseen.map(\.id)))
         })
         top.present(alert, animated: true)
         return true
     }
 
-    private func sawPhotosLeftovers() {
-        store.markPhotosLeftoversSeen(Set(photosLeftovers.map(\.id)))
-        photosLeftovers = photosLeftovers.compactMap { leftover in
-            guard moment(leftover.momentID) != nil else { return nil }
-            var seen = leftover
-            seen.isSeen = true
-            return seen
+    /// The user has been told of these. One whose photo is here still says so on its page, until the
+    /// user says it is gone (`forgetPhotosLeftovers`).
+    private func sawPhotosLeftovers(_ ids: Set<UUID>) {
+        for var leftover in photosLeftovers where ids.contains(leftover.id) {
+            leftover.isSeen = true
+            changePhotosLeftover(leftover.id, to: moment(leftover.momentID) == nil ? nil : leftover)
         }
     }
 
     /// The user says the copies of this photo are gone from Photos.
     func forgetPhotosLeftovers(of id: UUID) {
-        store.forgetPhotosLeftovers { $0.momentID == id }
-        photosLeftovers.removeAll { $0.momentID == id }
+        for leftover in photosLeftovers where leftover.momentID == id { changePhotosLeftover(leftover.id, to: nil) }
+    }
+
+    /// Here and on disk.
+    private func changePhotosLeftover(_ id: UUID, to leftover: YapPhotosLeftover?) {
+        photosLeftovers = photosLeftovers.compactMap { $0.id == id ? leftover : $0 }
+        keepPhotosCopy(YapPhotosCopyRecord(id: id, leftover: leftover))
     }
 
     /// Reads the photo's text with Apple Vision, away from the main thread.
@@ -1474,24 +1488,5 @@ final class YapVisualImageLoader: @unchecked Sendable {
         lock.lock()
         sizes[filename, default: []].insert(maxPixel)
         lock.unlock()
-    }
-}
-
-/// What the Photos library's change block found out, carried back from the queue it ran on.
-private final class YapPhotoSaveBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var why: YapPhotosSavePolicy.Refusal?
-    private var name: String?
-
-    /// Why no request was made.
-    var refusal: YapPhotosSavePolicy.Refusal? {
-        get { lock.withLock { why } }
-        set { lock.withLock { why = newValue } }
-    }
-
-    /// What the library calls the photo it was asked to add.
-    var assetID: String? {
-        get { lock.withLock { name } }
-        set { lock.withLock { name = newValue } }
     }
 }
