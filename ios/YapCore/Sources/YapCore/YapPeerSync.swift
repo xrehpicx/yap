@@ -17,6 +17,7 @@ import Security
 //   POST /v1/paste  YapMacPasteRequest, `Authorization: Bearer <token>` → YapMacPasteResponse
 //   GET  /v1/vibes  `Authorization: Bearer <token>` → YapVibesSnapshot
 //   GET  /v1/artwork/<id>  `Authorization: Bearer <token>`, `If-None-Match` → image bytes or 304
+//   GET  /v1/update/status, POST /v1/update/trigger   → YapMacUpdateReport; see `PhoneSync/YapMacUpdates.swift`
 //   /v1/compute/…   Paired Mac Compute; see `YapComputeModels.swift`
 //
 // Every `Authorization: Bearer` request goes sealed to a Mac that can open it, and never carries
@@ -42,6 +43,8 @@ public struct YapSyncPing: Codable, Equatable, Sendable {
     public var pairingActive: Bool
     /// The Mac offers Paired Mac Compute. `nil` from a Mac that does not know about it.
     public var computeAvailable: Bool?
+    /// Which Yap the Mac runs. `nil` from one from before it said so.
+    public var peer: YapSyncPeerInfo?
 
     public init(
         app: String = YapPeerSyncConstants.appIdentifier,
@@ -71,6 +74,7 @@ public struct YapSyncPing: Codable, Equatable, Sendable {
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
         pairingActive = try c.decodeIfPresent(Bool.self, forKey: .pairingActive) ?? false
         computeAvailable = try? c.decodeIfPresent(Bool.self, forKey: .computeAvailable)
+        peer = try? c.decodeIfPresent(YapSyncPeerInfo.self, forKey: .peer)
     }
 
     public var isYap: Bool {
@@ -101,6 +105,8 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
     public var macId: String?
     /// The Mac's lasting key. Only from pairing v2, and then the pairing is always encrypted.
     public var macE2EEPubKey: Data?
+    /// Which Yap the Mac runs. `nil` from one from before it said so.
+    public var peer: YapSyncPeerInfo?
 
     public init(
         token: String,
@@ -127,6 +133,7 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
         tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
         macId = try? c.decodeIfPresent(String.self, forKey: .macId)
         macE2EEPubKey = try? c.decodeIfPresent(Data.self, forKey: .macE2EEPubKey)
+        peer = try? c.decodeIfPresent(YapSyncPeerInfo.self, forKey: .peer)
     }
 }
 
@@ -1369,6 +1376,9 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
     case unauthenticatedRefusal
     case pairingNotActive
     case server(status: Int, message: String?)
+    /// 426 about versions: the Mac syncs nothing until it or this iPhone is updated. With which Yap
+    /// the Mac runs.
+    case updateRequired(YapSyncPeerInfo)
 
     /// A short code for the diagnostic log: `unreachable`, `timeout`, `http_401`.
     public var diagnosticCode: String {
@@ -1383,6 +1393,7 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
         case .unauthenticatedRefusal: return "unauthenticated_refusal"
         case .pairingNotActive: return "pairing_not_active"
         case .server(let status, _): return "http_\(status)"
+        case .updateRequired: return "update_required"
         }
     }
 
@@ -1409,6 +1420,8 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
         case .server(let status, let message):
             if let message, !message.isEmpty { return message }
             return "Your Mac answered with an error (\(status))."
+        case .updateRequired:
+            return "Yap needs an update before your iPhone and Mac can sync. See Paired Computers & Sync."
         }
     }
 }
@@ -1878,6 +1891,12 @@ public final class YapPeerSyncClient: Sendable {
             throw YapPeerSyncError.unauthorized
         case 409, 423:
             throw YapPeerSyncError.pairingNotActive
+        case 426:
+            // Others have this status too, about how a request was sent.
+            if let refusal = YapSyncUpdateRequired(body: response.body) {
+                throw YapPeerSyncError.updateRequired(refusal.peer)
+            }
+            throw YapPeerSyncError.server(status: 426, message: message)
         default:
             throw YapPeerSyncError.server(status: response.status, message: message)
         }

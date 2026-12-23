@@ -29,6 +29,11 @@ final class Recorder {
     private var halCapture: LowLatencyAudioUnit?
     private var engine: AVAudioEngine?
     private var prepared: AVAudioEngine?
+    /// A take is under way and its microphone went. Main thread only, as the engines are.
+    private var isRecovering = false
+    /// How long after a failed try to reopen the microphone the next one is. A headset changing route
+    /// has no usable format for a moment.
+    private static let recoveryDelays: [TimeInterval] = [0.25, 0.5, 1, 2]
     private let retirementDrain = AudioEngineRetirementDrain()
     private var configObserver: NSObjectProtocol?
     /// Another default input device. Gone with the recorder.
@@ -255,7 +260,9 @@ final class Recorder {
         lock.unlock()
     }
 
-    var isRecording: Bool { halCapture != nil || engine != nil }
+    /// Also between two tries at reopening the microphone in the middle of a take: what was said
+    /// before is still there to be handed over.
+    var isRecording: Bool { halCapture != nil || engine != nil || isRecovering }
 
     /// Whether to keep the next take's fallback engine ready. Off while Yap is switched off, so it
     /// holds nothing of the audio system.
@@ -274,6 +281,7 @@ final class Recorder {
     }
 
     func start() throws {
+        isRecovering = false
         resetTakeState()
         if prefersLowLatencyCapture {
             do {
@@ -435,16 +443,30 @@ final class Recorder {
             try beginEngine(engine)
         } catch {
             // The prepared engine may have gone stale (sleep, device reconfigured); retry fresh.
-            engine.inputNode.removeTap(onBus: 0)
+            retire(engine)
             engine = try makeEngine()
-            try beginEngine(engine)
+            do {
+                try beginEngine(engine)
+            } catch {
+                retire(engine)
+                throw error
+            }
         }
         self.engine = engine
         observeConfigChanges(for: engine)
     }
 
+    /// Detaches the tap synchronously so no further callbacks fire, then stops and releases
+    /// AVAudioEngine off the main thread so Bluetooth A2DP recovers without stalling UI/paste.
+    /// Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice, AudioEngineRetirementDrain.swift, MIT).
+    private func retire(_ engine: AVAudioEngine) {
+        safeRemoveTap(on: engine.inputNode)
+        retirementDrain.schedule(engine)
+    }
+
     private func stopCapture() {
         markRecordingEnd()
+        isRecovering = false
         if let hal = halCapture {
             hal.stop()
             halCapture = nil
@@ -455,11 +477,7 @@ final class Recorder {
         }
         if let engine {
             self.engine = nil
-            // Detach the tap synchronously so no further callbacks fire, then stop and release
-            // AVAudioEngine off the main thread so Bluetooth A2DP recovers without stalling UI/paste.
-            // Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice, AudioEngineRetirementDrain.swift, MIT).
-            engine.inputNode.removeTap(onBus: 0)
-            retirementDrain.schedule(engine)
+            retire(engine)
         }
     }
 
@@ -474,7 +492,8 @@ final class Recorder {
         }
     }
 
-    private func recoverFromDeviceChange() {
+    /// - Parameter attempt: how many tries at this have failed.
+    private func recoverFromDeviceChange(attempt: Int = 0) {
         guard isRecording else { return }
         stopCapture()
         lock.lock()
@@ -504,17 +523,27 @@ final class Recorder {
         }
         do {
             let next = try makeEngine()
-            let sr = next.inputNode.outputFormat(forBus: 0).sampleRate
-            lock.lock()
-            sampleRate = AudioNumber.sampleRate(sr) ?? AudioNumber.fallbackSampleRate
-            activeCaptureLatency = (1024.0 / sampleRate) + 0.002
-            lock.unlock()
-            try next.start()
+            do {
+                try beginEngine(next)
+            } catch {
+                retire(next)
+                throw error
+            }
             self.engine = next
             observeConfigChanges(for: next)
+            let sr = next.inputNode.outputFormat(forBus: 0).sampleRate
             Log.info("recorder: recovered capture after audio device change (\(AudioNumber.hertz(sr)) Hz)")
         } catch {
             Log.info("recorder: could not restart after audio device change: \(error.localizedDescription)")
+            // The take goes on either way, so letting go of the key still hands over what was said.
+            isRecovering = true
+            guard attempt < Self.recoveryDelays.count else { return }
+            let take = takeStartUptime
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.recoveryDelays[attempt]) { [weak self] in
+                // Not when that take has ended meanwhile, or another one has begun.
+                guard let self, self.isRecovering, self.takeStartUptime == take else { return }
+                self.recoverFromDeviceChange(attempt: attempt + 1)
+            }
         }
     }
 
@@ -523,12 +552,17 @@ final class Recorder {
         retirementDrain.waitForScheduledReleasesSync()
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard AudioNumber.sampleRate(format.sampleRate) != nil, format.channelCount > 0 else { throw RecorderError.noInputDevice }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
-            self?.append(buffer, when: when)
+        do {
+            let format = input.outputFormat(forBus: 0)
+            guard AudioNumber.sampleRate(format.sampleRate) != nil, format.channelCount > 0 else { throw RecorderError.noInputDevice }
+            try safeInstallTap(on: input, bufferSize: 1024, format: format) { [weak self] buffer, when in
+                self?.append(buffer, when: when)
+            }
+            try catchingAudioException { engine.prepare() }
+        } catch {
+            retire(engine)
+            throw error
         }
-        engine.prepare()
         return engine
     }
 
@@ -538,14 +572,13 @@ final class Recorder {
         sampleRate = AudioNumber.sampleRate(sr) ?? AudioNumber.fallbackSampleRate
         activeCaptureLatency = (1024.0 / sampleRate) + 0.002
         lock.unlock()
-        try engine.start()
+        try safeStart(engine)
     }
 
     private func discardPrepared() {
         guard let prepared else { return }
         self.prepared = nil
-        prepared.inputNode.removeTap(onBus: 0)
-        retirementDrain.schedule(prepared)
+        retire(prepared)
     }
 
     private func append(_ buffer: AVAudioPCMBuffer, when: AVAudioTime) {
@@ -581,7 +614,23 @@ final class Recorder {
                 vDSP_vsmul(dst.baseAddress!, 1, &scale, dst.baseAddress!, 1, vDSP_Length(frames))
             }
         }
+        noteRate(buffer.format.sampleRate)
         ingestMono(mono, sampleRate: buffer.format.sampleRate)
+    }
+
+    /// A tap that went in while the route was changing hands over the hardware's rate, which may not be
+    /// the one the engine gave before. What is kept is resampled by `sampleRate`, so it has to be the
+    /// rate the audio really has. Internal, not private, so tests can change it without a microphone.
+    func noteRate(_ reported: Double) {
+        guard let rate = AudioNumber.sampleRate(reported) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard rate != sampleRate else { return }
+        if !samples.isEmpty {
+            segments.append((samples: samples, sampleRate: sampleRate))
+            samples.removeAll(keepingCapacity: true)
+        }
+        sampleRate = rate
     }
 
     private func noteSpeechLocked(endSeconds: Double, uptime: TimeInterval, rms: Float) {
@@ -1315,61 +1364,5 @@ final class StreamingResampler {
         converter = nil
         inputFormat = nil
         inputRate = 0
-    }
-}
-
-/// Serializes off-main `AVAudioEngine` stop and deallocation and provides a zero-overhead barrier
-/// before creating the next capture graph. `-[AVAudioEngine dealloc]` can wait on AVAudioIOUnit's
-/// internal queue (5–25 ms), so retiring off the main thread keeps paste/UI snappy and lets
-/// Bluetooth headsets return to stereo A2DP promptly.
-///
-/// Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice,
-/// `Sources/Fluid/Services/AudioEngineRetirementDrain.swift`, MIT).
-final class AudioEngineRetirementDrain: @unchecked Sendable {
-    private let queue: DispatchQueue
-    private let stateLock = NSLock()
-    private var scheduledReleaseCount = 0
-
-    init(label: String = "com.yap-dictate.audio-engine-retirement") {
-        self.queue = DispatchQueue(label: label, qos: .utility)
-    }
-
-    func schedule(_ engine: AVAudioEngine) {
-        scheduleCleanup {
-            engine.stop()
-        }
-    }
-
-    /// Schedules an arbitrary teardown closure on the serial retirement queue (also used by tests).
-    func scheduleCleanup(_ work: @escaping () -> Void) {
-        stateLock.lock()
-        scheduledReleaseCount += 1
-        queue.async { [self] in
-            work()
-            self.completeScheduledRelease()
-        }
-        stateLock.unlock()
-    }
-
-    /// Blocks only when an off-main retirement is currently in flight, preserving barrier ordering
-    /// with zero queue hop when idle.
-    func waitForScheduledReleasesSync() {
-        stateLock.lock()
-        guard scheduledReleaseCount > 0 else {
-            stateLock.unlock()
-            return
-        }
-        let semaphore = DispatchSemaphore(value: 0)
-        queue.async {
-            semaphore.signal()
-        }
-        stateLock.unlock()
-        semaphore.wait()
-    }
-
-    private func completeScheduledRelease() {
-        stateLock.lock()
-        scheduledReleaseCount -= 1
-        stateLock.unlock()
     }
 }

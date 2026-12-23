@@ -946,6 +946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onOpenKeyboardSettings = { [weak self] in self?.openKeyboardSettings() }
         store.onCopyText = { [weak self] text in self?.copyTextToClipboard(text) }
         store.onCheckForUpdates = { [weak self] in self?.onUpdater { $0.checkNow(userInitiated: true) } }
+        store.onUpdateNow = { [weak self] in self?.onUpdater { $0.checkAndInstall() } }
         store.onInstallUpdate = { [weak self] in self?.onUpdater { $0.installAvailableUpdate() } }
         store.onShowChangelog = { [weak self] in self?.showChangelog() }
         store.onOpenReleaseNotes = { [weak self] in self?.onUpdater { $0.openReleaseNotes() } }
@@ -2380,7 +2381,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             remote: phoneSyncRemoteHost(),
             selectionEnvironment: .live(),
             // Settings → Models shows an iPhone's samples as they come in.
-            phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
+            phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() },
+            versionGate: .strict,
+            updates: PhoneSyncUpdateHost(
+                report: { [updater] in updater.report(peer: $0) }, checkAndInstall: { [updater] in updater.checkAndInstall(remotely: true) })
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         // Settings → Models names an iPhone from the paired iPhones there are right now,

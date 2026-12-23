@@ -608,11 +608,15 @@ final class Speaker: @unchecked Sendable {
             musicGenerationTask = nil
             teardownMusicBranchLocked()
             if tapInstalled {
-                timePitchNode?.removeTap(onBus: 0)
+                timePitchNode.map { safeRemoveTap(on: $0) }
                 tapInstalled = false
             }
             playerNode?.stop()
-            engine?.stop()
+            if let engine {
+                // Here and now, since Yap is quitting. Let go of by the drain.
+                engine.stop()
+                AudioEngineRetirementDrain.shared.schedule(engine)
+            }
             engine = nil
             playerNode = nil
             timePitchNode = nil
@@ -900,38 +904,35 @@ final class Speaker: @unchecked Sendable {
                 eng.attach(pitch)
                 eng.connect(node, to: pitch, format: format)
                 eng.connect(pitch, to: eng.mainMixerNode, format: format)
-                installLevelTap(on: pitch, format: format)
+                self.tapInstalled = installLevelTap(on: pitch, format: format)
                 self.engine = eng
                 self.playerNode = node
                 self.timePitchNode = pitch
                 self.playbackFormat = format
-                self.tapInstalled = true
             } else if let current = playbackFormat, current.sampleRate != sampleRate,
                 let eng = engine, let node = playerNode, let pitch = timePitchNode
             {
                 node.stop()
                 eng.stop()
                 if tapInstalled {
-                    pitch.removeTap(onBus: 0)
+                    safeRemoveTap(on: pitch)
                     tapInstalled = false
                 }
                 eng.disconnectNodeOutput(node)
                 eng.disconnectNodeOutput(pitch)
                 eng.connect(node, to: pitch, format: format)
                 eng.connect(pitch, to: eng.mainMixerNode, format: format)
-                installLevelTap(on: pitch, format: format)
+                self.tapInstalled = installLevelTap(on: pitch, format: format)
                 self.playbackFormat = format
-                self.tapInstalled = true
             } else if !tapInstalled, let pitch = timePitchNode, let current = playbackFormat {
-                installLevelTap(on: pitch, format: current)
-                self.tapInstalled = true
+                self.tapInstalled = installLevelTap(on: pitch, format: current)
             }
             guard let eng = engine, let node = playerNode else { return }
             currentChunkBakedSpeed = 1.0
             scheduledChunkSpeeds.removeAll()
             timePitchNode?.rate = Self.effectiveTimePitchRate(targetRate: playbackRate, bakedSpeed: 1.0)
             if !eng.isRunning {
-                try eng.start()
+                try safeStart(eng)
             }
             node.stop()
             scheduledBuffers = 0
@@ -952,7 +953,7 @@ final class Speaker: @unchecked Sendable {
             guard !self.isSpeaking, self.scheduledBuffers == 0, !self.musicIsFadingOut else { return }
             self.teardownMusicBranchLocked()
             if self.tapInstalled {
-                self.timePitchNode?.removeTap(onBus: 0)
+                self.timePitchNode.map { safeRemoveTap(on: $0) }
                 self.tapInstalled = false
             }
             self.playerNode?.stop()
@@ -965,8 +966,9 @@ final class Speaker: @unchecked Sendable {
         audioQueue.asyncAfter(deadline: .now() + 2.0, execute: item)
     }
 
-    private func installLevelTap(on pitch: AVAudioUnitTimePitch, format: AVAudioFormat) {
-        pitch.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+    /// Only what the level meter shows depends on this, so Yap speaks without it.
+    private func installLevelTap(on pitch: AVAudioUnitTimePitch, format: AVAudioFormat) -> Bool {
+        let onBuffer: AVAudioNodeTapBlock = { [weak self] buffer, _ in
             guard let self else { return }
             if self.isPaused || !self.isSpeaking {
                 self.setLevel(0)
@@ -985,9 +987,16 @@ final class Speaker: @unchecked Sendable {
             let rms = sqrt(sumSq / Float(count))
             self.ingestPlaybackAudio(
                 samples: UnsafeBufferPointer(start: channel, count: count),
-                sampleRate: format.sampleRate,
+                sampleRate: buffer.format.sampleRate,
                 rawRMS: rms,
                 level: min(1.0, rms * 5.5))
+        }
+        do {
+            try safeInstallTap(on: pitch, bufferSize: 1024, format: format, block: onBuffer)
+            return true
+        } catch {
+            Log.info("speak: no level meter (\(error.localizedDescription))")
+            return false
         }
     }
 

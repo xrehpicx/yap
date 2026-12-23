@@ -273,6 +273,10 @@ final class Updater {
     var secondsSinceLastInput: () -> TimeInterval = Updater.systemSecondsSinceLastInput
     /// Launches the out-of-process swap helper. Replaceable for tests.
     var swapLauncher: (StagedUpdate, Int32, Bool, Bool) throws -> Void = Updater.launchSwapHelper
+    /// Asks GitHub for the latest release. Replaceable for tests.
+    var fetchRelease: @Sendable (_ userAgent: String) async throws -> UpdateRelease = {
+        try await Updater.fetchLatestRelease(userAgent: $0)
+    }
     /// Terminates Yap after handing off to the swap helper. Replaceable for tests.
     var terminateApp: () -> Void = { NSApp.terminate(nil) }
 
@@ -296,6 +300,10 @@ final class Updater {
     private var staged: StagedUpdate?
     /// The user asked for this install (a button), rather than it being automatic.
     private var installRequestedByUser = false
+    /// Whatever the check under way finds is to be installed: it was asked for in one go.
+    private var installsWhatIsFound = false
+    /// That install was asked for from an iPhone.
+    private var relaunchesQuietly = false
     private var handedOff = false
     private var lastProgressPublished = -1.0
     private var notificationDelegate: NotificationDelegate?
@@ -371,9 +379,10 @@ final class Updater {
         if userInitiated { status = .checking }
         let generation = nextGeneration()
         let userAgent = self.userAgent
+        let fetchRelease = self.fetchRelease
         activeTask = Task { [weak self] in
             do {
-                let latest = try await Self.fetchLatestRelease(userAgent: userAgent)
+                let latest = try await fetchRelease(userAgent)
                 self?.finishCheck(latest, userInitiated: userInitiated, generation: generation)
             } catch is CancellationError {
                 self?.endTask(generation)
@@ -385,6 +394,7 @@ final class Updater {
 
     /// The "Install & Restart" / "Restart Now" button.
     func installAvailableUpdate() {
+        relaunchesQuietly = false
         if staged != nil {
             installRequestedByUser = true
             attemptHandoff()
@@ -392,6 +402,68 @@ final class Updater {
             beginInstall(release, automatic: false)
         } else if status.isBusy, status.availableRelease != nil {
             installRequestedByUser = true
+        }
+    }
+
+    /// Checks, and installs what there is, in one go: what a paired iPhone asks for. The same
+    /// download, the same checks of it and the same restart as the buttons here, which waits for a
+    /// dictation or a meeting to end.
+    ///
+    /// - Parameter remotely: nobody is at this Mac, so Yap comes back without opening its window.
+    func checkAndInstall(remotely: Bool = false) {
+        relaunchesQuietly = remotely
+        if staged != nil {
+            installRequestedByUser = true
+            // Yap quits in there, and whoever asked has not been answered yet.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                MainActor.assumeIsolated { _ = self?.attemptHandoff() }
+            }
+        } else if status.isBusy, status.availableRelease != nil {
+            // On its way already.
+            installRequestedByUser = true
+        } else {
+            installsWhatIsFound = true
+            if activeTask == nil {
+                checkNow(userInitiated: true)
+            } else {
+                // One that nobody asked for is under way. Now somebody has.
+                status = .checking
+            }
+        }
+    }
+
+    /// How far an update is, for a paired iPhone: versions, a phase, and sentences written here. An
+    /// error's own text can have a path in it, so it stays on this Mac.
+    func report(peer: YapSyncPeerInfo) -> YapMacUpdateReport {
+        func answer(
+            _ phase: YapMacUpdatePhase, _ message: String, _ release: UpdateRelease? = nil, progress: Double? = nil
+        ) -> YapMacUpdateReport {
+            YapMacUpdateReport(
+                status: phase, currentVersion: currentVersionString,
+                availableVersion: release.map { $0.version.description }, progress: progress, message: message,
+                peer: peer)
+        }
+        switch status {
+        case .idle:
+            return answer(.idle, "Your Mac hasn’t checked for an update yet.")
+        case .checking:
+            return answer(.checking, "Checking for updates…")
+        case .upToDate:
+            return answer(.upToDate, "Yap \(currentVersionString) is the latest version.")
+        case .available(let release):
+            return answer(.idle, "Yap \(release.version) is available.", release)
+        case .downloading(let release, let progress):
+            return answer(.downloading, "Downloading Yap \(release.version)…", release, progress: progress)
+        case .installing(let release):
+            return answer(.downloading, "Checking the download…", release, progress: 1)
+        case .waitingForIdle(let release):
+            let message =
+                blockedRestartNotice != nil
+                ? "Yap restarts as soon as your Mac is done with what it’s doing."
+                : installRequestedByUser ? "Restarting Yap to finish the update…" : "Yap \(release.version) is ready to install."
+            return answer(.readyToInstall, message, release)
+        case .failed(_, let release):
+            return answer(.failed, "The update didn’t go through. Open Yap on your Mac to see why.", release)
         }
     }
 
@@ -492,6 +564,8 @@ final class Updater {
         guard generation == taskGeneration else { return }
         endTask(generation)
         UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
+        let installs = installsWhatIsFound
+        installsWhatIsFound = false
 
         guard latest.version > currentVersion else {
             Log.info("updater: up to date (\(currentVersionString))")
@@ -500,13 +574,16 @@ final class Updater {
         }
         if let staged, staged.release.version >= latest.version {
             status = .waitingForIdle(staged.release)
+            if installs { installRequestedByUser = true }
             attemptHandoff()
             return
         }
         Log.info("updater: found \(latest.tagName) (running \(currentVersionString))")
         discardStaged()
         status = .available(latest)
-        if autoUpdateEnabled {
+        if installs {
+            beginInstall(latest, automatic: false)
+        } else if autoUpdateEnabled {
             // A manual check with auto-update on still downloads in the background; the
             // "Restart Now" button is there if the user does not want to wait.
             beginInstall(latest, automatic: true)
@@ -519,7 +596,9 @@ final class Updater {
         guard generation == taskGeneration else { return }
         endTask(generation)
         Log.info("updater: check failed: \(error.localizedDescription)")
-        if userInitiated {
+        let wasAskedFor = userInitiated || installsWhatIsFound
+        installsWhatIsFound = false
+        if wasAskedFor {
             status = .failed(error.localizedDescription, release: previous.availableRelease)
         } else {
             // A background check that fails quietly keeps whatever was showing before.
@@ -665,7 +744,7 @@ final class Updater {
         retryTimer?.invalidate()
         retryTimer = nil
         do {
-            try handOff(staged, relaunch: true, background: !manual)
+            try handOff(staged, relaunch: true, background: !manual || relaunchesQuietly)
             Log.info("updater: handing off to the installer for \(staged.release.tagName); quitting")
             terminateApp()
             return true

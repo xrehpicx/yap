@@ -105,6 +105,12 @@ struct MacSyncView: View {
     private var pairedSections: some View {
         liveSessionSection
 
+        if let requirement = sync.peerUpdateRequirement {
+            Section {
+                MacUpdateBanner(requirement: requirement, macName: sync.primaryMac?.macName ?? "Your Mac")
+            }
+        }
+
         Section {
             ForEach(sync.pairedMacs) { mac in
                 NavigationLink {
@@ -160,6 +166,14 @@ struct MacSyncView: View {
         } footer: {
             if case .failed(let message) = sync.activity {
                 Text(message)
+            }
+        }
+
+        if sync.peerUpdateRequirement == nil {
+            Section {
+                MacUpdateCheckRow()
+            } footer: {
+                Text("Your Mac looks for a new version of Yap and installs it. It finishes a dictation or meeting first.")
             }
         }
 
@@ -223,6 +237,8 @@ struct MacSyncView: View {
             return sync.state.lastSyncedAt == nil
                 ? "Not synced yet"
                 : YapSyncStatusFormatter.syncedLabel(lastSyncedAt: sync.state.lastSyncedAt, now: now)
+        case .updateRequired:
+            return "Paused until Yap is updated"
         case .idle:
             return YapSyncStatusFormatter.syncedLabel(lastSyncedAt: sync.state.lastSyncedAt, now: now)
         }
@@ -242,6 +258,88 @@ struct MacSyncView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+// MARK: - Updating
+
+/// Nothing is synced until the Mac or this iPhone is updated: which one, and the way there.
+private struct MacUpdateBanner: View {
+    let requirement: YapPeerUpdateRequirement
+    let macName: String
+    @EnvironmentObject private var sync: YapSyncManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(requirement.title, systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                .font(.subheadline.weight(.semibold))
+            Text(requirement.detail(macName: macName))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("mac_sync_update_required")
+        action
+    }
+
+    @ViewBuilder
+    private var action: some View {
+        if requirement.side == .iPhone {
+            Link(destination: YapPeerUpdateRequirement.testFlight) {
+                Label("Open TestFlight", systemImage: "arrow.up.right.square")
+            }
+            .accessibilityIdentifier("mac_sync_open_testflight")
+        } else if requirement.canTriggerRemoteUpdate {
+            MacUpdateButton(title: "Update Mac Now")
+        } else {
+            Text(YapPeerUpdateRequirement.macInstruction)
+                .font(.footnote.weight(.medium))
+                .accessibilityIdentifier("mac_sync_update_on_mac")
+        }
+    }
+}
+
+/// "Check Mac for Updates", when the two sync as they are.
+private struct MacUpdateCheckRow: View {
+    var body: some View {
+        MacUpdateButton(title: "Check Mac for Updates")
+    }
+}
+
+/// Starts an update of the Mac, and says how it is going.
+private struct MacUpdateButton: View {
+    let title: String
+    @EnvironmentObject private var sync: YapSyncManager
+
+    var body: some View {
+        Button {
+            sync.updateMac()
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    if let label = sync.remoteMacUpdateState.label {
+                        Text(label)
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer()
+                if sync.remoteMacUpdateState.isWorking {
+                    ProgressView()
+                        .tint(YapTheme.textSecondary)
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(sync.remoteMacUpdateState.isWorking)
+        .accessibilityIdentifier("mac_sync_update_mac")
     }
 }
 
@@ -680,8 +778,19 @@ struct MacDiscoverySections: View {
                         connect(to: mac.endpoint)
                     } label: {
                         HStack {
-                            Label(mac.name, systemImage: YapDeviceIconCatalog.inferredSymbolName(forName: mac.name))
-                                .foregroundStyle(YapTheme.textPrimary)
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mac.name)
+                                    if sync.isTooOld(mac) {
+                                        Text("Needs a newer Yap to sync")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            } icon: {
+                                Image(systemName: YapDeviceIconCatalog.inferredSymbolName(forName: mac.name))
+                            }
+                            .foregroundStyle(YapTheme.textPrimary)
                             Spacer()
                             Text(isPaired ? "Paired" : "Pair")
                                 .fontWeight(isPaired ? .regular : .medium)

@@ -289,8 +289,13 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     /// keeps every file there may be.
     public var filenames: [String] {
         if let protection, protection.isLocked, protection.photo != nil { return protection.filenames }
-        return [imageFilename] + (video.map { [$0.filename] } ?? []) + (page.map { [$0.otherFilename] } ?? [])
-            + (glimpse.map { [$0.filename] } ?? []) + (protection?.filenames ?? [])
+        // One at a time: Swift 6.2 gives up on them as one sum.
+        var all = [imageFilename]
+        if let video { all.append(video.filename) }
+        if let page { all.append(page.otherFilename) }
+        if let glimpse { all.append(glimpse.filename) }
+        all += protection?.filenames ?? []
+        return all
     }
 
     /// The photos that were in `before` and are in `after` no longer: deleted, cleared, or
@@ -2035,7 +2040,7 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
     case transientFailure(reason: String?)
     /// 401 / 403: this iPhone is no longer paired. The next sync deals with that.
     case unauthorized
-    /// 404 / 405: a Mac from before photos were synced.
+    /// 404 / 405: a Mac from before photos were synced. 426: one of the two has to be updated first.
     case unsupported
     /// No address answered.
     case unreachable
@@ -2239,7 +2244,8 @@ public struct YapVisualMediaClient: Sendable {
             return YapMediaUploadResult(.saved, receipt: decoded.receipt)
         case 401, 403:
             return YapMediaUploadResult(.unauthorized)
-        case 404, 405:
+        case 404, 405, 426:
+            // 426: nothing is synced until one of the two is updated. The photo waits.
             return YapMediaUploadResult(.unsupported)
         case 423:
             return YapMediaUploadResult(.vaultLocked)

@@ -44,6 +44,9 @@ final class YapVisualMediaSync {
     /// "Sync Visual Captures to Paired Mac" in Settings. Off: photos stay on this iPhone,
     /// pending, and go once it is switched back on and a sync has gone through.
     var isMediaSyncEnabled: () -> Bool = { true }
+    /// Whether the Mac and this iPhone cannot sync until one of them is updated. Photos wait, and go
+    /// with the first sync after that. One that was deleted is still taken back.
+    var isHeldForUpdate: () -> Bool = { false }
     /// An extra host for reaching the Mac away from its Wi-Fi, usually its Tailscale name.
     var extraHost: () -> String = { "" }
     /// A photo was marked as sent, or the Mac said what it did with one.
@@ -350,7 +353,7 @@ final class YapVisualMediaSync {
 
     /// Sends every pending photo that is due, oldest first, and marks the ones the Mac saved.
     private func uploadPending() async {
-        guard !isPrivacyLockEnabled(), isMediaSyncEnabled() else { return }
+        guard !isPrivacyLockEnabled(), isMediaSyncEnabled(), !isHeldForUpdate() else { return }
         // The Primary Sync Mac, its own token and its addresses. Never the token an older
         // build kept under one name, unless that Mac is the one it was for.
         guard let mac = store.loadSyncState().primaryMacAccess(

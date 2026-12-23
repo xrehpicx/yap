@@ -44,6 +44,22 @@ final class YapSyncManagerPairingTests: XCTestCase {
         }
         var syncs: [YapSyncPayload] { lock.withLock { _syncs } }
         var onSync: @Sendable () -> Void = {}
+        private var _updates: [YapMacUpdateReport?] = []
+        private var _refusal = Data()
+        /// What it says about its version, one answer after another and then the last again. `nil` is
+        /// a Mac that is away. Empty: one from before this.
+        var updates: [YapMacUpdateReport?] {
+            get { lock.withLock { _updates } }
+            set { lock.withLock { _updates = newValue } }
+        }
+        /// The body of a sync it answers with anything but 200.
+        var refusal: Data {
+            get { lock.withLock { _refusal } }
+            set { lock.withLock { _refusal = newValue } }
+        }
+        private func nextUpdate() -> YapMacUpdateReport? {
+            lock.withLock { _updates.count > 1 ? _updates.removeFirst() : _updates[0] }
+        }
         private var _requests: [YapHTTPRequest] = []
         /// For pairing: the token it hands out, its own key, and the tries under way.
         private let token: String
@@ -97,7 +113,11 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: keys)
             context.requestSalt = opened.header.salt
             var frame = E2EE.Frame(status: 200)
-            if request.path != E2EE.helloPath {
+            if request.path.hasPrefix("/v1/update/"), !updates.isEmpty {
+                XCTAssertEqual(opened.frame.headers["x-yap-sync-version"], "2", "said inside the seal")
+                guard let report = nextUpdate() else { throw YapPeerSyncError.unreachable("") }
+                frame.body = try JSONEncoder().encode(report)
+            } else if request.path != E2EE.helloPath {
                 frame.status = request.path == "/v1/sync" ? status : 404
                 if frame.status == 200 {
                     let payload = try JSONDecoder().decode(YapSyncPayload.self, from: opened.frame.body)
@@ -106,6 +126,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
                     response.serverTime = Date().timeIntervalSince1970
                     lock.withLock { _syncs.append(payload) }
                     frame.body = try JSONEncoder().encode(response)
+                } else {
+                    frame.body = refusal
                 }
             }
             let header = E2EE.Header(
@@ -262,6 +284,111 @@ final class YapSyncManagerPairingTests: XCTestCase {
         for request in mac.requests where request.path != "/v1/ping" {
             XCTAssertTrue(request.headers["Authorization"]?.hasPrefix("Yap-E2EE ") == true, request.path)
         }
+    }
+
+    // MARK: - Versions
+
+    private let phone = YapSyncPeerInfo.current(role: .iPhone, appVersion: "0.1.87 (20)")
+
+    /// As the app makes it: a Mac that does not say which Yap it runs is taken for an old one.
+    private func launchStrict() -> YapSyncManager {
+        let transport = YapPhoneSyncE2EETransport(base: mac, pins: pins, identity: phone)
+        let manager = YapSyncManager(
+            store: store, client: YapPeerSyncClient(transport: transport), tokens: tokens,
+            diagnosticLog: YapDiagnosticLog(directory: folder.appendingPathComponent("log")),
+            telemetryStore: YapResourceTelemetryStore(directory: folder.appendingPathComponent("telemetry")),
+            telemetryClient: YapResourceTelemetryClient(transport: transport),
+            compute: YapMacComputeClient(transport: transport), remoteAPI: YapRemoteMacAPI(transport: transport),
+            versionGate: .strict, localPeer: phone)
+        manager.macUpdatePollDelay = 0.01
+        return manager
+    }
+
+    private func report(
+        _ status: YapMacUpdatePhase, _ version: String, peer: YapSyncPeerInfo? = nil, available: String? = nil
+    ) -> YapMacUpdateReport {
+        YapMacUpdateReport(
+            status: status, currentVersion: version, availableVersion: available, message: "",
+            peer: peer ?? .current(role: .mac, appVersion: version, updateCapable: true))
+    }
+
+    /// What was asked of the Mac sealed: the first request of all goes twice, since the Mac turns it
+    /// away until it is.
+    private func paths() -> [String] {
+        mac.requests
+            .filter { $0.headers["Authorization"]?.hasPrefix("Yap-E2EE ") == true && $0.path != E2EE.helloPath }
+            .map(\.path)
+    }
+
+    func testNothingIsSentToAMacFromBeforeVersionsWereCompared() async throws {
+        let manager = launchStrict()
+        await manager.syncNow(full: true)
+        let requirement = try XCTUnwrap(manager.peerUpdateRequirement)
+        XCTAssertEqual(requirement.side, .mac)
+        XCTAssertFalse(requirement.canTriggerRemoteUpdate)
+        XCTAssertEqual(manager.activity, .updateRequired(requirement))
+        XCTAssertEqual(paths(), ["/v1/update/status"], "not one word of the user's went")
+        XCTAssertNil(store.loadSyncState().lastPushedAt)
+        assertPaired(manager, true)
+
+        // Every edit asks for a sync. The Mac is left alone, but for someone who asks for one.
+        for _ in 0..<20 { await manager.syncNow(full: false) }
+        await manager.refreshVibes()
+        XCTAssertEqual(paths(), ["/v1/update/status"])
+        await manager.syncNow(full: true)
+        XCTAssertEqual(paths(), ["/v1/update/status", "/v1/update/status"])
+
+        // Updated by hand.
+        mac.updates = [report(.idle, "0.1.90")]
+        await manager.syncNow(full: true)
+        XCTAssertNil(manager.peerUpdateRequirement)
+        XCTAssertEqual(manager.activity, .idle)
+        XCTAssertEqual(mac.syncs.count, 1)
+    }
+
+    func testAnIPhoneThatIsTooOldSaysSo() async throws {
+        mac.updates = [report(.idle, "0.3", peer: YapSyncPeerInfo(
+            role: .mac, appVersion: "0.3", syncCompatibilityVersion: 3, minPeerSyncVersion: 3, minPeerAppVersion: "Build 31"))]
+        let manager = launchStrict()
+        await manager.syncNow(full: true)
+        XCTAssertEqual(manager.peerUpdateRequirement, YapPeerUpdateRequirement(
+            side: .iPhone, currentVersion: "0.1.87 (20)", requiredVersion: "Build 31"))
+        XCTAssertTrue(mac.syncs.isEmpty)
+    }
+
+    /// The Mac refuses a sync that got that far, as one would that was changed in between.
+    func testA426HoldsTheSyncAndKeepsThePairing() async throws {
+        let ahead = YapSyncPeerInfo(
+            role: .mac, appVersion: "0.3", syncCompatibilityVersion: 3, minPeerSyncVersion: 3, minPeerAppVersion: "Build 31")
+        mac.mood = .sealed(426)
+        mac.refusal = try JSONEncoder().encode(YapSyncUpdateRequired(error: "Update Yap on this phone", peer: ahead))
+        let manager = launch().manager
+        await manager.syncNow(full: true)
+        XCTAssertEqual(manager.peerUpdateRequirement?.side, .iPhone)
+        XCTAssertEqual(manager.peerUpdateRequirement?.requiredVersion, "Build 31")
+        assertPaired(manager, true)
+        manager.unpair(macID: macID)
+        XCTAssertNil(manager.peerUpdateRequirement, "it was about that Mac")
+        XCTAssertEqual(manager.activity, .idle)
+    }
+
+    func testTheMacIsUpdatedFromHereAndSyncingGoesOn() async throws {
+        let old = YapSyncPeerInfo(role: .mac, appVersion: "0.1.90", syncCompatibilityVersion: 1, updateCapable: true)
+        mac.updates = [report(.idle, "0.1.90", peer: old)]
+        let manager = launchStrict()
+        await manager.syncNow(full: true)
+        XCTAssertEqual(manager.peerUpdateRequirement?.canTriggerRemoteUpdate, true)
+
+        mac.updates = [
+            report(.checking, "0.1.90", peer: old), report(.downloading, "0.1.90", peer: old, available: "0.1.91"),
+            report(.readyToInstall, "0.1.90", peer: old, available: "0.1.91"), nil, nil, report(.idle, "0.1.91"),
+        ]
+        manager.updateMac()
+        manager.updateMac()
+        await settle { manager.remoteMacUpdateState == .updated(version: "0.1.91") && manager.activity == .idle }
+        XCTAssertEqual(paths().filter { $0 == "/v1/update/trigger" }.count, 1)
+        XCTAssertNil(manager.peerUpdateRequirement)
+        XCTAssertEqual(mac.syncs.count, 1, "by itself")
     }
 
     func testARefusalSealedWithThePairingsKeyUnpairs() async throws {

@@ -889,7 +889,7 @@ final class YapForegroundResumeTests: XCTestCase {
         XCTAssertTrue(wait.contains("return .cancelled"))
         XCTAssertFalse(wait.contains("Task.sleep"))
 
-        // Six of them, and what the pause says is looked at every time.
+        // Seven of them, and what the pause says is looked at every time.
         var pauses = 0
         for source in [model, sync, intents, safety] {
             XCTAssertEqual(
@@ -898,7 +898,7 @@ final class YapForegroundResumeTests: XCTestCase {
             )
             pauses += count(of: "guard await YapPolling.pause(", in: source)
         }
-        XCTAssertEqual(pauses, 6)
+        XCTAssertEqual(pauses, 7)
 
         // The pause itself: no task of its own to sleep in when the caller's is cancelled.
         let polling = block(in: try code("YapCore/Sources/YapCore/YapForegroundResume.swift"), from: "public enum YapPolling {")

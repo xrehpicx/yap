@@ -843,9 +843,15 @@ final class MeetingMicCapture: @unchecked Sendable {
         }
         if let eng = engine {
             engine = nil
-            eng.inputNode.removeTap(onBus: 0)
-            eng.stop()
+            retire(eng)
         }
+    }
+
+    /// No more samples from here on. The engine is stopped and let go of on the drain's queue: AVFAudio
+    /// may still have a call on its way to it.
+    private func retire(_ eng: AVAudioEngine) {
+        safeRemoveTap(on: eng.inputNode)
+        AudioEngineRetirementDrain.shared.schedule(eng)
     }
 
     private func openAndStartEngineLocked() throws {
@@ -853,7 +859,18 @@ final class MeetingMicCapture: @unchecked Sendable {
             onDeviceOpened?(try openForTesting(preferredInputDeviceID))
             return
         }
+        // The one before has let go of the device.
+        AudioEngineRetirementDrain.shared.waitForScheduledReleasesSync()
         let eng = AVAudioEngine()
+        do {
+            try startLocked(eng)
+        } catch {
+            retire(eng)
+            throw error
+        }
+    }
+
+    private func startLocked(_ eng: AVAudioEngine) throws {
         let input = eng.inputNode
         var boundDevID = AudioDeviceID(kAudioObjectUnknown)
         if let au = input.audioUnit {
@@ -884,14 +901,15 @@ final class MeetingMicCapture: @unchecked Sendable {
             throw Recorder.RecorderError.noInputDevice
         }
         activeFormatSnapshot = (boundDevID, format.sampleRate, format.channelCount)
-        let sr = format.sampleRate
-        input.installTap(onBus: 0, bufferSize: tapBufferSize, format: format) { [weak self] buffer, when in
+        try safeInstallTap(on: input, bufferSize: tapBufferSize, format: format) { [weak self] buffer, when in
             guard let self, let channels = buffer.floatChannelData else { return }
             let frames = Int(buffer.frameLength)
             guard frames > 0 else { return }
             self.touchTapTimestamp()
             let hostTime = when.isHostTimeValid ? when.hostTime : mach_absolute_time()
             let chCount = Int(buffer.format.channelCount)
+            // Of this buffer: the route may have changed since the tap was asked for.
+            let sr = buffer.format.sampleRate
             if chCount == 1 {
                 self.ringBuffer.write(from: channels[0], count: frames, hostTime: hostTime, sampleRate: sr)
             } else {
@@ -942,8 +960,7 @@ final class MeetingMicCapture: @unchecked Sendable {
                 }
             }
         }
-        eng.prepare()
-        try eng.start()
+        try safeStart(eng)
         engine = eng
         onDeviceOpened?(boundDevID)
 

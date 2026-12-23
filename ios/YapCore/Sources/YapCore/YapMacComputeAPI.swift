@@ -268,6 +268,7 @@ public struct YapMacComputeAPI: Sendable {
         // Not `.unauthorized`: nobody has shown that it was the Mac that said so.
         case .badResponse, .notYap, .unauthenticatedRefusal: return .badResponse
         case .server(let status, _): return .server(status)
+        case .updateRequired: return .server(426)
         case .unreachable, .invalidEndpoint, .notPaired, .pairingNotActive: return .unreachable
         }
     }

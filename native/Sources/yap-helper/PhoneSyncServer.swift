@@ -534,6 +534,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         if mode.advertise {
             var record = NWTXTRecord()
             record["v"] = PhoneSyncProtocol.version
+            for (key, value) in engine.reportedPeer?.bonjourFields ?? [:] { record[key] = value }
             listener.service = NWListener.Service(
                 name: PhoneSyncText.truncated(serviceName ?? engine.macName, utf8Bytes: 63),
                 type: PhoneSyncProtocol.serviceType, domain: nil,
@@ -864,6 +865,8 @@ struct PhoneSyncSnapshot: Equatable, Sendable {
     /// An iPhone that knows the code, waiting for a yes.
     var approval: PhoneSyncPairingRequest?
     var devices: [PhoneSyncDevice] = []
+    /// By device identifier: why that iPhone does not sync, and which end has to be updated.
+    var versionProblems: [String: YapSyncCompatibility] = [:]
 }
 
 /// Observed only by the iPhone Sync section, so a sync never redraws the rest of Settings.
@@ -937,6 +940,7 @@ final class PhoneSyncService {
 
     func unpair(_ deviceId: String) {
         engine.devices.unpair(deviceId: deviceId)
+        engine.versions.forget(deviceId)
         refresh()
     }
 
@@ -949,7 +953,7 @@ final class PhoneSyncService {
                 isRunning: status.isRunning, port: status.port, advertising: status.advertising,
                 error: status.error, macName: self.engine.macName, addresses: PhoneSyncNetwork.addresses(),
                 pairing: self.engine.pairing.current, approval: self.engine.approvals.current,
-                devices: self.engine.devices.devices)
+                devices: self.engine.devices.devices, versionProblems: self.engine.versions.problems)
             DispatchQueue.main.async { [weak self] in
                 guard let model = self?.model, model.snapshot != snapshot else { return }
                 model.snapshot = snapshot

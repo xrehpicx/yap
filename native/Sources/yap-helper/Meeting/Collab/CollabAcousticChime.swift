@@ -443,6 +443,7 @@ final class CollabChimePlayer: @unchecked Sendable {
             do {
                 try engine.start()
             } catch {
+                AudioEngineRetirementDrain.shared.schedule(engine)
                 Log.info("collab: chime output failed (\(error.localizedDescription))")
                 completion?(false)
                 return
@@ -469,7 +470,7 @@ final class CollabChimePlayer: @unchecked Sendable {
         let current = engine
         engine = nil
         lock.unlock()
-        current?.stop()
+        if let current { AudioEngineRetirementDrain.shared.schedule(current) }
     }
 
     private func finish(_ finished: AVAudioEngine) {
@@ -477,7 +478,8 @@ final class CollabChimePlayer: @unchecked Sendable {
         let isCurrent = engine === finished
         if isCurrent { engine = nil }
         lock.unlock()
-        finished.stop()
+        // Otherwise `stopLocked` has retired it.
+        if isCurrent { AudioEngineRetirementDrain.shared.schedule(finished) }
     }
 
     // MARK: Built-in speakers

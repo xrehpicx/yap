@@ -189,6 +189,8 @@ public enum YapVibesPresentation {
         case idle
         case syncing
         case unreachable
+        /// Nothing is synced until the Mac or this iPhone is updated. What to say about it.
+        case needsUpdate(String)
     }
 
     /// "MacBook Pro · Synced 2 min ago", "Not reachable · showing saved Vibes", or "This
@@ -200,6 +202,7 @@ public enum YapVibesPresentation {
         switch link {
         case .unpaired: return "This iPhone only"
         case .unreachable: return "Not reachable · showing saved Vibes"
+        case .needsUpdate(let what): return "\(what) · showing saved Vibes"
         case .syncing: return "\(name) · Syncing…"
         case .idle:
             guard let lastSyncedAt else { return "\(name) · Not synced yet" }
