@@ -372,13 +372,10 @@ public struct YapMomentPhotoSaves {
     /// Returns the ticket that was called off: what was running under it is to be stopped.
     @discardableResult
     public mutating func supersede(_ id: UUID) -> Ticket? {
-        guard let old = tickets.removeValue(forKey: id) else { return nil }
-        // Asked for before the old one goes, and while it is still good: a copy that Privacy Lock
-        // called off in the meantime does not come back under another ticket. One that only waits
-        // for the hold to be written down does.
-        let refusal = gate.refusal(for: old)
-        if refusal == nil || refusal == .holdNotSaved { tickets[id] = gate.begin() }
-        gate.finish(old)
+        guard let old = tickets[id] else { return nil }
+        // One step at the gate: a copy that was made, or that Privacy Lock called off, in the
+        // meantime does not come back under another ticket.
+        tickets[id] = gate.renew(old)
         return old
     }
 
@@ -387,18 +384,21 @@ public struct YapMomentPhotoSaves {
     ///
     /// When it could not be written, every copy that is under way is called off, whichever photo it
     /// is of: the gate knows none of their tickets any more. Each photo has another, which is good
-    /// for nothing before the hold is on disk. Returns the ones that were called off, whose saves
-    /// are to be stopped.
+    /// for nothing before the hold is on disk. That is one step with the write: a save that finds
+    /// out by itself, and is over, cannot take the photo's ticket with it. Returns the ones that
+    /// were called off, whose saves are to be stopped.
     public mutating func keep(
         _ hold: inout YapCaptureHold, in store: YapSharedStore, isUnlocked: Bool = false
     ) -> [Ticket] {
-        let before = hold.record
-        gate.settleHold {
+        // Tried again in vain, there is nothing under way to call off.
+        let running = hold.record == .unsaved ? [] : Array(tickets.values)
+        let renewed = gate.settleHold(renewing: running) {
             store.keepCaptureHold(&hold, isUnlocked: isUnlocked)
             return !hold.isBlocked
         }
-        guard hold.record == .unsaved, before != .unsaved else { return [] }
-        return ids.compactMap { supersede($0) }
+        guard let renewed, !running.isEmpty else { return [] }
+        tickets = tickets.compactMapValues { renewed[$0] }
+        return running
     }
 
     /// No copy of `id` is made. Returns the ticket it had.

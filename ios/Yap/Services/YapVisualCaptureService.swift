@@ -1154,21 +1154,33 @@ final class YapVisualCaptureService: ObservableObject {
 
     /// Clear Timeline: the photos go with the turns they sit between, covers included, as
     /// the days in Vibes that were made of those turns go too.
-    func clearTimelinePhotos() {
-        guard !moments.isEmpty else { return }
-        let count = moments.count
+    ///
+    /// Returns whether they are gone. When what a lock, blocks or a deletion were still to take
+    /// back from the Mac, or that the photos go, cannot be written down, they stay, and what was
+    /// held is held still.
+    @discardableResult
+    func clearTimelinePhotos() -> Bool {
+        guard !moments.isEmpty else { return true }
+        let cleared = moments
         cancelVoiceCaption()
-        for moment in moments {
-            cancelPhotoSave(of: moment.id)
+        cleared.forEach { cancelPhotoSave(of: $0.id) }
+        closeLockedMoments()
+        guard store.clearVisualMoments() else {
+            yapLog(.app, "camera.clear_failed", ["count": cleared.count])
+            reload()
+            return false
+        }
+        for moment in cleared {
             dropHold(moment.id)
             images.forget(filename: moment.imageFilename)
         }
         readingIDs.removeAll()
-        closeLockedMoments()
-        store.clearVisualMoments()
         reload()
         app?.refreshCatchUp()
-        yapLog(.app, "camera.cleared", ["count": count])
+        yapLog(.app, "camera.cleared", ["count": cleared.count])
+        // What was still to be taken back is on the list by now.
+        mediaSync.takeBackPending()
+        return true
     }
 
     func moment(_ id: UUID?) -> YapVisualMoment? {

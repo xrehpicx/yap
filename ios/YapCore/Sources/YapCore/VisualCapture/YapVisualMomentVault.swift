@@ -538,6 +538,17 @@ public extension YapSharedStore {
         return wereGone || !waiting.isEmpty
     }
 
+    /// Whether all that a lock or blocks were still to take back from a Mac is among what the Macs
+    /// are asked for, on disk. Puts it there where it is not. Until then no record that says so may
+    /// go: nothing else does.
+    internal func queueUnfinishedRemovals() -> Bool {
+        loadVisualMomentRecords().allSatisfy { moment in
+            guard let unfinished = moment.protection?.unfinished else { return true }
+            let macs = Set(unfinished.macs)
+            return queueMediaRemovals(of: unfinished.ids, momentID: moment.id, from: macs, kind: moment.kind) == macs
+        }
+    }
+
     /// Deletes what the record names of before, puts the Macs' copies among what is to be taken
     /// back, and takes the note out of the record once both are seen to be so. What could not be
     /// done stays in it, for the next time.

@@ -1184,12 +1184,29 @@ public final class YapSharedStore: @unchecked Sendable {
         return Set(moments.map(\.id))
     }
 
-    func saveVisualMomentRecords(_ moments: [YapVisualMoment]) {
-        save(moments, for: .visualMoments, mirrorToDefaults: false)
+    /// Whether the file of the records can be read, or is not there. What is in it is another matter:
+    /// one that cannot be read may name photos that something is still to be done about.
+    func canReadVisualMomentRecords() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            _ = try readFile(named: fileURL(for: .visualMoments).lastPathComponent)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Returns whether the records are on disk now. When they are not, the ones from before still
+    /// are, and so must be every file they name.
+    @discardableResult
+    func saveVisualMomentRecords(_ moments: [YapVisualMoment]) -> Bool {
+        let isSaved = save(moments, for: .visualMoments, mirrorToDefaults: false)
         lock.lock()
         visualMomentCache = nil
         lock.unlock()
         notifier?.post(.storeUpdated)
+        return isSaved
     }
 
     /// The Mac's artwork of days whose cover it made from a private photo, kept apart from

@@ -905,7 +905,8 @@ public extension YapSharedStore {
     }
 
     /// Saves a photo and its record. The photo is written first, so a record never points at
-    /// a file that is not there. Returns `false` when the photo could not be written.
+    /// a file that is not there. Returns `false` when either could not be written, and then
+    /// neither is kept.
     ///
     /// - Parameter otherJPEG: the other picture of its page (`YapVisualPage.otherFilename`).
     @discardableResult
@@ -929,19 +930,23 @@ public extension YapSharedStore {
         if storedVisualMomentIDs() == nil { try? leaveMediaUploadsOnMac(nil) }
         var moments = loadVisualMomentRecords().filter { $0.id != moment.id }
         moments.append(moment)
-        saveVisualMomentRecords(Self.keepingOneCoverADay(moments, preferring: moment))
+        guard saveVisualMomentRecords(Self.keepingOneCoverADay(moments, preferring: moment)) else {
+            let named = Set(loadVisualMomentRecords().flatMap(\.filenames))
+            removeVisualMomentFiles(moment.filenames.filter { !named.contains($0) })
+            return false
+        }
         pruneVisualMoments(keeping: moment.id)
         return true
     }
 
-    /// Replaces the record with the same id. Returns `false` when there is none.
+    /// Replaces the record with the same id. Returns `false` when there is none, or when it could
+    /// not be written.
     @discardableResult
     func updateVisualMoment(_ moment: YapVisualMoment) -> Bool {
         var moments = loadVisualMomentRecords()
         guard let index = moments.firstIndex(where: { $0.id == moment.id }) else { return false }
         moments[index] = moment
-        saveVisualMomentRecords(Self.keepingOneCoverADay(moments, preferring: moment))
-        return true
+        return saveVisualMomentRecords(Self.keepingOneCoverADay(moments, preferring: moment))
     }
 
     /// Changes one record in place. What the Mac has is then out of date, so the moment is
@@ -1090,28 +1095,46 @@ public extension YapSharedStore {
 
     /// Removes the record and deletes its photo, here and nowhere else. A photo the user deletes
     /// goes through `deleteVisualMoment(_:takingBackFrom:)`.
-    func deleteVisualMoment(id: UUID) {
+    ///
+    /// The photo goes once the records without it are on disk. Returns `false` when they could not
+    /// be written, and the photo is then still here and whole, or when there was none.
+    @discardableResult
+    func deleteVisualMoment(id: UUID) -> Bool {
         var moments = loadVisualMomentRecords()
         let removed = moments.filter { $0.id == id }
-        guard !removed.isEmpty else { return }
+        guard !removed.isEmpty else { return false }
         moments.removeAll { $0.id == id }
         rememberPrivateCovers(of: removed)
         rememberPhotoCoverVersions(of: removed)
-        saveVisualMomentRecords(moments)
+        guard saveVisualMomentRecords(moments) else { return false }
         removed.forEach(removeVisualMomentImage)
+        return true
     }
 
     /// Everything goes from this iPhone, and what the Mac was sent stays there. Not a version from
-    /// before a lock or blocks: that is taken back first, as it was to be.
-    func clearVisualMoments() {
+    /// before a lock or blocks: that is taken back, as it was to be, and so is a photo that was
+    /// deleted before this.
+    ///
+    /// The records are the only place that says what a lock or blocks were still to take back. So
+    /// that is on disk elsewhere first, and then that the rest stays, before a record goes; and the
+    /// photos go after the records. Returns `false` when one of these could not be written, or the
+    /// records not be read: everything is then still here, to be cleared again.
+    @discardableResult
+    func clearVisualMoments() -> Bool {
+        guard canReadVisualMomentRecords() else { return false }
         finishProtectingVisualMoments()
-        try? leaveMediaUploadsOnMac(nil)
+        guard queueUnfinishedRemovals() else { return false }
+        // Only of the photos that are here. One that is gone already, and still on the list, was
+        // deleted, and could not be queued just now: it waits there for the next time. Where the
+        // records cannot be made out there is no telling, and every one stays.
+        guard (try? leaveMediaUploadsOnMac(storedVisualMomentIDs())) != nil else { return false }
         let removed = loadVisualMomentRecords()
         rememberPrivateCovers(of: removed)
         rememberPhotoCoverVersions(of: removed)
-        saveVisualMomentRecords([])
+        guard saveVisualMomentRecords([]) else { return false }
         removeSubfolder(Self.visualMomentsDirectoryName)
         takeBackPhotosThatAreGone()
+        return true
     }
 
     // MARK: Covers the Mac Made From Private Photos
@@ -1269,7 +1292,7 @@ public extension YapSharedStore {
             guard (try? leaveMediaUploadsOnMac(Set(removed.map(\.id)))) != nil else { return [] }
             rememberPrivateCovers(of: removed)
             rememberPhotoCoverVersions(of: removed)
-            saveVisualMomentRecords(moments.filter { survivors.contains($0.id) })
+            guard saveVisualMomentRecords(moments.filter { survivors.contains($0.id) }) else { return [] }
         }
         let named = Set(moments.filter { survivors.contains($0.id) }.flatMap(\.filenames))
         removeVisualMomentFiles(files.map(\.name).filter { !named.contains($0) })

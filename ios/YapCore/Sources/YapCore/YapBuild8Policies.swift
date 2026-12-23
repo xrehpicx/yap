@@ -365,10 +365,39 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
     /// hold changed, or after it is known to be saved, and never while it is being written.
     @discardableResult
     public func settleHold(_ write: () -> Bool) -> Bool {
+        settleHold(renewing: [], write) == nil
+    }
+
+    /// The same, and when it could not be written, `tickets` are called off in that same step and
+    /// each has another in its place (`renew`), which is good for nothing before the hold is on
+    /// disk. A save that is told no and is over before anyone else gets to ask here ends its old
+    /// ticket, and not the copy that is still due.
+    ///
+    /// Returns the new ticket of each that has one, and `nil` when the hold is on disk.
+    public func settleHold(renewing tickets: [Ticket], _ write: () -> Bool) -> [Ticket: Ticket]? {
         lock.lock()
         defer { lock.unlock() }
         isHoldSaved = write()
-        return isHoldSaved
+        guard !isHoldSaved else { return nil }
+        return tickets.reduce(into: [:]) { $0[$1] = renewed($1) }
+    }
+
+    /// Calls `ticket` off, and returns another in its place for the version of the photo that
+    /// comes. `nil` when nothing more is to be copied: it was called off already, its request has
+    /// been made, or Privacy Lock is on or the switch off. One that only waits for the hold to be
+    /// written down has another.
+    public func renew(_ ticket: Ticket) -> Ticket? {
+        lock.lock()
+        defer { lock.unlock() }
+        return renewed(ticket)
+    }
+
+    /// Called with the lock held.
+    private func renewed(_ ticket: Ticket) -> Ticket? {
+        guard pending.remove(ticket.id) != nil, standingRefusal() == nil else { return nil }
+        let next = Ticket(id: UUID())
+        pending.insert(next.id)
+        return next
     }
 
     /// The save is over, saved or not.
