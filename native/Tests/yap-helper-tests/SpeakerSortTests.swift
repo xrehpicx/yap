@@ -227,6 +227,146 @@ final class SpeakerSortTests: XCTestCase {
         XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), ["S2": "Sam"])
     }
 
+    func testAVoiceIDThatCannotBeSavedLeavesNothingBehind() throws {
+        let (before, voices) = (transcript, voiceprints)
+        let journal = dir.appendingPathComponent(SpeakerOperationJournal.fileName)
+        func setMode(_ mode: Int) throws {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: root.path)
+        }
+        defer { try? setMode(0o700) }
+        // The transcript and the journal are in the session's folder, the Voice IDs beside it.
+        try setMode(0o500)
+        XCTAssertThrowsError(try run("assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice"))
+        XCTAssertEqual(transcript, before)
+        XCTAssertEqual(voiceprints, voices)
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), [:])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path), "nor does the journal tell of it")
+
+        try setMode(0o700)
+        let done = try run("assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice")
+        let (named, taught, lines) = (transcript, voiceprints, try Data(contentsOf: journal))
+        try setMode(0o500)
+        let id = try XCTUnwrap(done["operationId"] as? String)
+        XCTAssertThrowsError(try run("undo", id, "--by", "user"))
+        XCTAssertEqual(transcript, named)
+        XCTAssertEqual(voiceprints, taught)
+        XCTAssertEqual(try Data(contentsOf: journal), lines)
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), ["S2": "Sam"])
+        try setMode(0o700)
+        try run("undo", id, "--by", "user")
+        XCTAssertEqual(transcript, before)
+    }
+
+    func testAnUnreadableVoiceIDFileIsNotTakenForAnEmptyOne() throws {
+        let broken = Data("not json".utf8)
+        try broken.write(to: SpeakerVoiceprintStore.fileURL(root: root))
+        let before = transcript
+        XCTAssertThrowsError(try run("assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice"))
+        XCTAssertEqual(voiceprints, broken)
+        XCTAssertEqual(transcript, before)
+        struct Full: Error {}
+        XCTAssertThrowsError(try SpeakerVoiceprintStore.proposing([]) { _ in throw Full() })
+    }
+
+    // MARK: Somebody who turned out to be the user
+
+    func testUndoLeavesAProfileAloneThatBecameTheUsersOwn() throws {
+        for (cluster, name) in [("S2", "Sam"), ("S1", "Priya")] {
+            let before = transcript
+            let done = try run("assign", "session-one:\(cluster)", "--to", name, "--by", "user", "--enroll-voice")
+            SpeakerVoiceprintStore.markSelfProfile(name: name, root: root)
+            let mine = voiceprints
+            let undone = try run("undo", try XCTUnwrap(done["operationId"] as? String), "--by", "user")
+            XCTAssertEqual(voiceprints, mine, "a profile it made, and one it added to")
+            XCTAssertEqual(SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root))?.name, name)
+            XCTAssertNotNil(undone["note"], "and says so")
+            XCTAssertEqual(transcript, before)
+        }
+    }
+
+    func testUndoLeavesASpeakerAloneWhoWasConfirmedToBeTheUser() throws {
+        for arguments in [["--by", "user", "--enroll-voice"], ["--by", "codex"]] {
+            try save()
+            let done = try SpeakersCLI.execute(
+                ["assign", "session-one:S2", "--to", "Sam"] + arguments, sort: SpeakerSort(root: root), caller: terminal)
+            let reply = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(done.json.utf8)) as? [String: Any])
+            var changed = doc
+            changed.speakers[2].isYou = true
+            try MeetingStore.saveTranscript(changed, in: dir)
+            SpeakerVoiceprintStore.markSelfProfile(name: "Sam", root: root)
+            let (mine, voices, journal) = (transcript, voiceprints, SpeakerOperationJournal.load(in: dir))
+            XCTAssertEqual(refusal("undo", try XCTUnwrap(reply["operationId"] as? String), "--by", "user")?.code, .refused)
+            XCTAssertEqual(transcript, mine)
+            XCTAssertEqual(voiceprints, voices)
+            XCTAssertEqual(SpeakerOperationJournal.load(in: dir), journal)
+            SpeakerVoiceprintStore.markSelfProfile(name: "Raj Sharma", root: root)
+        }
+    }
+
+    // MARK: Samples that had to make room
+
+    /// Priya with a full Voice ID, or one sample short of it.
+    private func fillPriya(_ count: Int = SpeakerVoiceprintStore.maxSamplesPerProfile) {
+        let samples = (0..<count).map { i -> SpeakerVoiceprintStore.VoiceSample in
+            var v = axis(0)
+            v[1 + i % 8] = 0.1 + Float(i) / 100
+            return .init(id: "p\(i)", label: "sample \(i)", embedding: SpeakerVoiceprintStore.normalize(v), createdAt: "2026-01-01T00:00:00Z")
+        }
+        var entries = SpeakerVoiceprintStore.load(root: root).filter { $0.name != "Priya" }
+        entries.append(.init(id: "priya", name: "Priya", centroid: SpeakerVoiceprintStore.recomputeCentroid(from: samples),
+                             samples: samples, sampleCount: samples.count, updatedAt: "2026-01-01T00:00:00Z"))
+        SpeakerVoiceprintStore.save(entries, root: root)
+    }
+
+    private var priya: SpeakerVoiceprintStore.Entry? { SpeakerVoiceprintStore.load(root: root).first { $0.name == "Priya" } }
+
+    private func nameS1Priya() throws -> String {
+        try XCTUnwrap(try run("assign", "session-one:S1", "--to", "Priya", "--by", "user", "--enroll-voice")["operationId"] as? String)
+    }
+
+    func testUndoBringsBackTheSampleAFullVoiceIDDropped() throws {
+        fillPriya()
+        let before = try XCTUnwrap(priya)
+        XCTAssertEqual(before.samples.count, 24)
+        let id = try nameS1Priya()
+        XCTAssertEqual(priya?.samples.count, 24)
+        XCTAssertFalse(try XCTUnwrap(priya).samples.contains { $0.id == "p0" })
+        try run("undo", id, "--by", "user")
+        XCTAssertEqual(priya?.samples, before.samples, "in the same order")
+        XCTAssertEqual(priya?.centroid, before.centroid)
+    }
+
+    func testUndoBringsBackTheSampleThatWasWrittenOver() throws {
+        fillPriya(23)
+        var older = axis(0)
+        older[3] = 0.4
+        SpeakerVoiceprintStore.enroll(
+            name: "Priya", embedding: older, sourceLabel: "Before", meetingId: "session-one", speakerId: "S1", root: root)
+        let before = try XCTUnwrap(priya)
+        XCTAssertEqual(before.samples.count, 24)
+        var id = try nameS1Priya()
+        XCTAssertEqual(priya?.samples.map(\.id), before.samples.map(\.id), "written over, not added")
+        XCTAssertNotEqual(priya?.samples, before.samples)
+        try run("undo", id, "--by", "user")
+        XCTAssertEqual(priya?.samples, before.samples)
+
+        // Written again since: that one is not this operation's to take back.
+        id = try nameS1Priya()
+        SpeakerVoiceprintStore.enroll(
+            name: "Priya", embedding: older, sourceLabel: "After", meetingId: "session-one", speakerId: "S1", root: root)
+        let later = priya
+        try run("undo", id, "--by", "user")
+        XCTAssertEqual(priya, later)
+    }
+
+    func testUndoDoesNotRefillAVoiceIDTheUserCleared() throws {
+        fillPriya()
+        let id = try nameS1Priya()
+        SpeakerVoiceprintStore.clearVoiceprint(name: "Priya", root: root)
+        try run("undo", id, "--by", "user")
+        XCTAssertEqual(priya?.samples, [])
+    }
+
     // MARK: A name somebody else already has
 
     func testUndoingANameThatJoinedTwoVoicesSplitsThemAgain() throws {
@@ -276,6 +416,26 @@ final class SpeakerSortTests: XCTestCase {
         XCTAssertEqual(turns["b"]?.speakerId, "UNKNOWN", "moved by somebody since, so it stays there")
         XCTAssertEqual(doc.speakers.first { $0.id == "S1" }?.turnCount, 1)
         XCTAssertEqual(doc.speakers.first { $0.id == "S1" }?.participantId, "guest-7")
+    }
+
+    func testANameGoesToTheConfirmedSpeakerAndNotToAnAgentsGuessOfTheSameName() throws {
+        try save { doc in
+            doc.speakers.append(MeetingSpeaker(id: "S3", displayName: "Speaker 3", totalSpeakingSeconds: 4, turnCount: 1))
+            doc.segments.append(MeetingSegment(id: "f", speakerId: "S3", start: 33, end: 37, text: "turn f"))
+        }
+        try run("assign", "session-one:S3", "--to", "Sam", "--by", "user")
+        // Comes first in the transcript, and is only a guess.
+        try run("assign", "session-one:S1", "--to", "Sam", "--by", "codex")
+        let before = transcript
+        let joined = try run("assign", "session-one:S2", "--to", "Sam", "--by", "user")
+        XCTAssertEqual(joined["clusterIds"] as? [String], ["S2", "S3"])
+        XCTAssertEqual((joined["after"] as? [[String: Any]])?.map { $0["id"] as? String }, ["S3"])
+        let entry = try XCTUnwrap(SpeakerOperationJournal.load(in: dir).last)
+        XCTAssertEqual(entry.inverse?.movedTurns, [.init(id: "d", from: "S2", to: "S3")])
+        XCTAssertEqual(doc.voiceOptOutSpeakers, ["S3"])
+        XCTAssertNotNil(doc.agentSpeakerEdits?["S1"], "still only a guess")
+        try run("undo", try XCTUnwrap(joined["operationId"] as? String), "--by", "user")
+        XCTAssertEqual(transcript, before)
     }
 
     func testUndoingAJoinWithNothingElseChangedIsExact() throws {

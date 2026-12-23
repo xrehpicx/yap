@@ -49,12 +49,22 @@ struct SpeakerOperation: Codable, Equatable, Sendable {
         var transcript: MeetingTranscriptDocument?
         /// Voice ID samples a name given by the user added, to be taken out again.
         var voiceSamples: [String] = []
+        /// The samples that made room for them, or were overwritten.
+        var displacedVoices: [DisplacedVoice]?
         /// The Voice ID profile that did not exist before.
         var createdProfileId: String?
         /// The turns that went from one speaker to another.
         var movedTurns: [MovedTurn]?
         /// What the user had called these speakers by hand, as the manifest says it.
         var manualNames: [String: String]?
+    }
+
+    /// A sample a Voice ID had before, and where in it.
+    struct DisplacedVoice: Codable, Equatable, Sendable {
+        var index: Int
+        var sample: SpeakerVoiceprintStore.VoiceSample
+        /// What was written over it. Nil when it was dropped.
+        var replacedBy: SpeakerVoiceprintStore.VoiceSample?
     }
 
     struct MovedTurn: Codable, Equatable, Sendable {
@@ -79,6 +89,8 @@ struct SpeakerOperation: Codable, Equatable, Sendable {
     var reason: String?
     /// The operation this one takes back.
     var undoes: String?
+    /// What was left as it is, and why.
+    var note: String?
 }
 
 /// `speaker-operations.jsonl` in the folder of the session it is about.
@@ -395,12 +407,16 @@ struct SpeakerSort {
         }
         return try MeetingStore.withSpeakerReviewLock {
             let names = MeetingStore.manualSpeakerNames(in: session.dir)
+            let folder = try SessionFolder(session.dir)
+            let journaled = try folder.size(of: SpeakerOperationJournal.fileName)
             do {
                 return try body()
             } catch {
-                // A change that is not in the journal could not be undone, so it must not stand.
-                // Voice IDs are written only after the journal, and need no putting back.
+                // All of it or nothing. A change that is not in the journal could not be undone, and
+                // the journal must not tell of one that was not made. Voice IDs are written last and
+                // in one step, so they need no putting back.
                 do {
+                    try folder.cutBack(SpeakerOperationJournal.fileName, to: journaled)
                     if Self.transcriptHash(in: session.dir) != session.hash {
                         try MeetingStore.saveTranscript(session.doc, in: session.dir)
                     }
@@ -521,6 +537,11 @@ struct SpeakerSort {
         }) else { throw Failure(.refused, "refused: \"\(person)\" is what the user is called in this session") }
 
         return try changing(found) {
+            // As they are now that nobody else in Yap can change them.
+            let known = enrollingVoice ? try SpeakerVoiceprintStore.loadThrowing(root: root) : entries
+            guard !Self.meansSelf(person, entries: known) else {
+                throw Failure(.refused, "refused: \"\(person)\" is the user. That is confirmed in Yap.")
+            }
             var operation = SpeakerOperation(
                 operationId: newOperationId(found), kind: .assign, actor: actor, at: stamp(), sessionId: found.doc.id,
                 clusterIds: [speaker.id], approval: actor.isAgent ? .pendingApproval : .applied,
@@ -554,18 +575,17 @@ struct SpeakerSort {
                 operation.after = Self.state([speaker.id], in: doc)
             } else {
                 if enrollingVoice {
-                    voices = try voicesAfterEnrolling(speaker, as: person, in: found, entries: entries, operation: &operation)
+                    voices = try voicesAfterEnrolling(speaker, as: person, in: found, entries: known, operation: &operation)
                 }
                 // The same as typing the name in Yap. The voice is kept out of it for now.
-                guard var doc = try MeetingStore.renameSpeaker(
+                guard let renamed = try MeetingStore.renameSpeakerFindingSurvivor(
                     id: found.doc.id, speakerId: speaker.id, displayName: person, enrollVoiceprint: false, root: root)
                 else { throw Failure(.changed, "the transcript of \(found.doc.id) could not be read again") }
-                // Somebody of that name was here already, and this voice went to them.
-                let survivor = doc.speakers.contains { $0.id == speaker.id } ? nil
-                    : doc.speakers.first { doc.resolvedLabel(for: $0.id).caseInsensitiveCompare(person) == .orderedSame }?.id
-                let shown = survivor ?? speaker.id
-                if let survivor {
-                    operation.clusterIds.append(survivor)
+                var doc = renamed.doc
+                let shown = renamed.survivorId
+                if shown != speaker.id {
+                    // Somebody of that name was here already, and this voice went to them.
+                    operation.clusterIds.append(shown)
                     operation.before = Self.state(operation.clusterIds, in: found.doc)
                     operation.inverse?.movedTurns = Self.movedTurns(from: found.doc, to: doc)
                 }
@@ -578,7 +598,13 @@ struct SpeakerSort {
             }
             let recorded = try record(operation, in: found)
             // Only now: a voice nobody could take back must never be learned.
-            if let voices { SpeakerVoiceprintStore.save(voices, root: root) }
+            if let voices {
+                // Yap itself may be running, and does not wait for this process.
+                guard try SpeakerVoiceprintStore.loadThrowing(root: root) == known else {
+                    throw Failure(.changed, "the Voice IDs changed meanwhile; try again")
+                }
+                try SpeakerVoiceprintStore.saveThrowing(voices, root: root)
+            }
             return recorded
         }
     }
@@ -596,13 +622,18 @@ struct SpeakerSort {
         guard let voice, !voice.isEmpty else {
             throw Failure(.refused, "there is no voice sample of this speaker to add; leave out --enroll-voice")
         }
-        let after = SpeakerVoiceprintStore.proposing(entries) { scratch in
-            MeetingStore.enrollRenamedSpeakerVoiceprint(
-                name: person, embedding: voice, markAsSelf: false, sourceLabel: session.doc.title,
-                meetingId: session.doc.id, speakerId: speaker.id, root: scratch)
-        }
-        guard let after else { throw Failure(.changed, "the Voice ID could not be prepared") }
+        let after = SpeakerVoiceprintStore.enrolling(
+            name: person, embedding: voice, sourceLabel: session.doc.title, meetingId: session.doc.id,
+            speakerId: speaker.id, in: entries).map(SpeakerVoiceprintStore.asSaved) ?? entries
         let samplesBefore = Set(entries.flatMap(\.samples).map(\.id))
+        let displaced = entries.flatMap { entry -> [SpeakerOperation.DisplacedVoice] in
+            let kept = after.first { $0.id == entry.id }?.samples ?? []
+            return entry.samples.enumerated().compactMap { index, sample in
+                let now = kept.first { $0.id == sample.id }
+                return now == sample ? nil : .init(index: index, sample: sample, replacedBy: now)
+            }
+        }
+        operation.inverse?.displacedVoices = displaced.isEmpty ? nil : displaced
         operation.inverse?.voiceSamples = after.flatMap(\.samples).map(\.id).filter { !samplesBefore.contains($0) }
         operation.inverse?.createdProfileId = after.first { entry in !entries.contains { $0.id == entry.id } }?.id
         return after
@@ -698,9 +729,18 @@ struct SpeakerSort {
                 && !Set(next.clusterIds).isDisjoint(with: operation.clusterIds)
         }
         if let later { throw Failure(.changed, "undo \"\(later.operationId)\" first: it changed the same speaker later") }
+        if let earlier = operation.inverse?.transcript,
+           let mine = found.doc.speakers.first(where: { speaker in
+               speaker.isYou && operation.clusterIds.contains(speaker.id)
+                   && earlier.speakers.first { $0.id == speaker.id }?.isYou != true
+           }) {
+            throw Failure(.refused, "refused: \"\(found.doc.resolvedLabel(for: mine.id))\" was confirmed to be the user since. "
+                + "That is changed in Yap.")
+        }
 
         return try changing(found) {
             let base = Self.state(operation.clusterIds, in: found.doc)
+            let voices = try operation.inverse.flatMap(voicesTakingBack)
             var restored = found.doc
             if let earlier = operation.inverse?.transcript {
                 if found.hash == operation.resultTranscriptHash {
@@ -719,8 +759,13 @@ struct SpeakerSort {
                 operationId: newOperationId(found), kind: .undo, actor: actor, at: stamp(), sessionId: found.doc.id,
                 clusterIds: operation.clusterIds, approval: .applied, baseTranscriptHash: found.hash,
                 resultTranscriptHash: "", before: base, after: Self.state(operation.clusterIds, in: restored),
-                inverse: nil, reason: reason, undoes: operationId), in: found)
-            takeBackVoice(operation.inverse)
+                inverse: nil, reason: reason, undoes: operationId,
+                note: voices?.isOwn == true ? "The Voice ID it added to is the user's own now, and was left as it is." : nil),
+                in: found)
+            // Worked out once more: Yap may have changed them while the transcript was written.
+            if let after = try operation.inverse.flatMap(voicesTakingBack)?.after {
+                try SpeakerVoiceprintStore.saveThrowing(after, root: root)
+            }
             return recorded
         }
     }
@@ -782,7 +827,6 @@ struct SpeakerSort {
             guard let speaker = earlier.speakers.first(where: { $0.id == id }) else { continue }
             if let now = doc.speakers.firstIndex(where: { $0.id == id }) {
                 doc.speakers[now].displayName = speaker.displayName
-                doc.speakers[now].isYou = speaker.isYou
                 // A merge may have lent it the other one's voice.
                 if speaker.embedding == nil { doc.speakers[now].embedding = nil }
             } else {
@@ -814,19 +858,44 @@ struct SpeakerSort {
         doc.metrics.speakerCount = doc.visibleSpeakerCount
     }
 
-    private func takeBackVoice(_ inverse: SpeakerOperation.Inverse?) {
-        guard let inverse else { return }
-        let samples = Set(inverse.voiceSamples)
-        var entries = SpeakerVoiceprintStore.load(root: root)
+    /// The Voice IDs without what an operation added to them, and with what that pushed out. `after`
+    /// is nil when nothing of it is left to take back. The user's own profile is never touched, also
+    /// when it became theirs only later: `isOwn`.
+    private func voicesTakingBack(_ inverse: SpeakerOperation.Inverse) throws -> (after: [SpeakerVoiceprintStore.Entry]?, isOwn: Bool)? {
+        let added = Set(inverse.voiceSamples)
+        let displaced = inverse.displacedVoices ?? []
+        guard !added.isEmpty || !displaced.isEmpty || inverse.createdProfileId != nil else { return nil }
+        var entries = try SpeakerVoiceprintStore.loadThrowing(root: root)
         let before = entries
-        for i in entries.indices where entries[i].samples.contains(where: { samples.contains($0.id) }) {
-            entries[i].samples.removeAll { samples.contains($0.id) }
-            entries[i].centroid = SpeakerVoiceprintStore.recomputeCentroid(from: entries[i].samples)
-            entries[i].sampleCount = entries[i].samples.count
+        var isOwn = false
+        for i in entries.indices {
+            var samples = entries[i].samples
+            // A sample that was written again since is no longer this operation's.
+            let overwritten = displaced.filter { voice in voice.replacedBy.map(samples.contains) == true }
+            // Where the operation's own sample is gone, so is its claim on this profile: a Voice ID
+            // the user cleared must not fill up again.
+            guard !overwritten.isEmpty || samples.contains(where: { added.contains($0.id) }) else { continue }
+            guard !entries[i].isSelfProfile else {
+                isOwn = true
+                continue
+            }
+            samples.removeAll { added.contains($0.id) }
+            for voice in overwritten {
+                if let at = samples.firstIndex(where: { $0.id == voice.sample.id }) { samples[at] = voice.sample }
+            }
+            for voice in displaced where voice.replacedBy == nil && samples.count < SpeakerVoiceprintStore.maxSamplesPerProfile
+                && !samples.contains(where: { $0.id == voice.sample.id }) {
+                samples.insert(voice.sample, at: min(voice.index, samples.count))
+            }
+            entries[i].samples = samples
+            entries[i].centroid = SpeakerVoiceprintStore.recomputeCentroid(from: samples)
+            entries[i].sampleCount = samples.count
             entries[i].updatedAt = stamp()
         }
-        entries.removeAll { $0.id == inverse.createdProfileId && $0.samples.isEmpty && $0.notes == nil && $0.role == nil }
-        if entries != before { SpeakerVoiceprintStore.save(entries, root: root) }
+        entries.removeAll {
+            $0.id == inverse.createdProfileId && !$0.isSelfProfile && $0.samples.isEmpty && $0.notes == nil && $0.role == nil
+        }
+        return (entries == before ? nil : entries, isOwn)
     }
 
     private func stamp() -> String { ISO8601DateFormatter().string(from: now()) }

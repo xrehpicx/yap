@@ -260,6 +260,25 @@ final class SessionFolder {
         if sync { _ = fsync(file) }
     }
 
+    /// How many bytes the plain file `name` has. Nil when there is no such file.
+    func size(of name: String) throws -> Int64? {
+        guard Self.isSafeName(name) else { throw Failure.unsafeName }
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            guard errno == ENOENT else { throw Failure.io(errno) }
+            return nil
+        }
+        return info.st_mode & S_IFMT == S_IFREG ? info.st_size : nil
+    }
+
+    /// Takes back what was appended to `name` since it had `size` bytes. Nil: it was not there.
+    func cutBack(_ name: String, to size: Int64?) throws {
+        guard let now = try self.size(of: name), now > size ?? -1 else { return }
+        guard let size else { return try remove(name) }
+        let handle = try openForUpdating(name)
+        guard ftruncate(handle.fileDescriptor, size) == 0, fsync(handle.fileDescriptor) == 0 else { throw Failure.io(errno) }
+    }
+
     // MARK: Locking
 
     /// A lock file that is held. It keeps the folder it was taken in open, so letting go reaches

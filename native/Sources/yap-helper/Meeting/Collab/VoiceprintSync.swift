@@ -234,8 +234,19 @@ enum VoiceprintSyncEngine {
     ) -> VoiceprintSyncApplyResult {
         let ledger = ledger ?? .forMeetings(root)
         return MeetingStore.withSpeakerReviewLock {
-            let before = SpeakerVoiceprintStore.load(root: root)
-            var (result, after) = proposing(cards, from: peer.name, to: before)
+            guard let before = try? SpeakerVoiceprintStore.loadThrowing(root: root) else {
+                Log.info("collab: the Voice IDs here could not be read, so no shared ones were taken")
+                return VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+            }
+            var result = VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+            let after: [SpeakerVoiceprintStore.Entry]
+            do {
+                // Worked out, not written.
+                after = try SpeakerVoiceprintStore.proposing(before) { result = apply(cards, from: peer.name, root: $0) }
+            } catch {
+                Log.info("collab: shared Voice IDs could not be looked at (code \((error as NSError).code))")
+                return VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+            }
             let changed = result.added + result.samplesAdded
             if !accepted {
                 result.held = changed
@@ -245,23 +256,16 @@ enum VoiceprintSyncEngine {
                 // The receipt first: what has none cannot be taken back.
                 try ledger.record(
                     peer: peer, items: SyncLedgerDiff.people(from: before, to: after),
-                    protocolVersion: "collab-\(CollabProtocolConstants.version)", accepted: accepted)
-                if accepted, !changed.isEmpty { SpeakerVoiceprintStore.save(after, root: root) }
+                    protocolVersion: "collab-\(CollabProtocolConstants.version)", accepted: accepted
+                ) {
+                    if accepted, !changed.isEmpty { try SpeakerVoiceprintStore.saveThrowing(after, root: root) }
+                }
             } catch {
-                Log.info("collab: shared Voice IDs were not taken, as no receipt could be kept (\(error.localizedDescription))")
+                Log.info("collab: shared Voice IDs were not taken, as they or their receipt could not be written")
                 result = VoiceprintSyncApplyResult(skipped: result.skipped + changed)
             }
             return result
         }
-    }
-
-    /// What `apply` would make of `entries`, without writing it.
-    private static func proposing(
-        _ cards: [VoiceprintSyncCard], from peerName: String, to entries: [SpeakerVoiceprintStore.Entry]
-    ) -> (VoiceprintSyncApplyResult, [SpeakerVoiceprintStore.Entry]) {
-        var result = VoiceprintSyncApplyResult(skipped: cards.map(\.name))
-        let after = SpeakerVoiceprintStore.proposing(entries) { result = apply(cards, from: peerName, root: $0) }
-        return (result, after ?? entries)
     }
 
     // MARK: Conversation

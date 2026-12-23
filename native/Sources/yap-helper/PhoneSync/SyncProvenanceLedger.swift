@@ -56,6 +56,9 @@ struct SyncLedgerItem: Codable, Equatable, Identifiable, Sendable {
     var sourceHash: String
     var baseHash: String
     var recommendation: Recommendation? = nil
+    /// An operation that was to change this and never said it was done, as after a crash. Whether
+    /// it did has to be looked up; `status` is from before it.
+    var interruptedBy: String? = nil
 
     // Kept in the sync's own file, and gone once it expires.
     /// The word, the trigger, or the person's name.
@@ -99,6 +102,8 @@ enum SyncLedgerError: LocalizedError, Equatable {
     case changedSince(String)
     case expired(String)
     case nothingToDo(String)
+    case notApplied(String)
+    case notPutBack([String])
     case unsaved
 
     var errorDescription: String? {
@@ -109,6 +114,9 @@ enum SyncLedgerError: LocalizedError, Equatable {
         case .changedSince(let item): "\(item) was changed on this Mac since, so it was left as it is"
         case .expired(let id): "\(id) is older than 30 days and can no longer be taken back"
         case .nothingToDo(let why): why
+        case .notApplied(let item): "\(item) could not be saved, so nothing was changed"
+        case .notPutBack(let items):
+            "it could not be done in full, and \(items.joined(separator: ", ")) could not be put back either; decide about it again"
         case .unsaved: "the sync ledger could not be written"
         }
     }
@@ -120,9 +128,9 @@ enum SyncLedgerError: LocalizedError, Equatable {
 /// receipts, for keeping and for reverting alike.
 struct SyncLedgerTargets {
     var readConfig: () -> Config
-    var writeConfig: (Config) -> Void
+    var writeConfig: (Config) throws -> Void
     var readLearned: () -> LearnedStore
-    var writeLearned: (LearnedStore) -> Void
+    var writeLearned: (LearnedStore) throws -> Void
     var meetingsRoot: URL
 
     /// The files themselves, for a command that runs beside the app.
@@ -180,8 +188,20 @@ struct SyncLedgerTargets {
             ?? entries.first { $0.name.caseInsensitiveCompare(item.key ?? "") == .orderedSame }
     }
 
-    /// Puts `value` in, or takes the entry out when it is nil.
-    func set(_ item: SyncLedgerItem, to value: String?) {
+    /// `item` with the place its entry has in the list now, so it can be put back there.
+    func placed(_ item: SyncLedgerItem) -> SyncLedgerItem {
+        var item = item
+        switch item.kind {
+        case .vocabulary: item.position = readConfig().vocabulary.firstIndex { $0 == item.key } ?? item.position
+        case .correction: item.position = readLearned().entries.firstIndex { $0.id == item.key } ?? item.position
+        case .replacement, .snippet, .person, .dictation: break
+        }
+        return item
+    }
+
+    /// Puts `value` in, or takes the entry out when it is nil. Not every file says when it could not
+    /// be written, so the caller looks at `current` afterwards.
+    func set(_ item: SyncLedgerItem, to value: String?) throws {
         guard let key = item.key else { return }
         switch item.kind {
         case .vocabulary:
@@ -190,15 +210,15 @@ struct SyncLedgerTargets {
             if value != nil {
                 config.vocabulary.insert(key, at: min(item.position ?? .max, config.vocabulary.count))
             }
-            writeConfig(config)
+            try writeConfig(config)
         case .replacement:
             var config = readConfig()
             config.replacements[key] = value
-            writeConfig(config)
+            try writeConfig(config)
         case .snippet:
             var config = readConfig()
             config.snippets[key] = value
-            writeConfig(config)
+            try writeConfig(config)
         case .correction:
             var store = readLearned()
             let entry = value.flatMap { try? JSONDecoder.learned.decode(LearnedEntry.self, from: Data($0.utf8)) }
@@ -207,57 +227,58 @@ struct SyncLedgerTargets {
             } else if let entry {
                 store.entries.insert(entry, at: min(item.position ?? .max, store.entries.count))
             }
-            writeLearned(store)
+            try writeLearned(store)
         case .person:
-            MeetingStore.withSpeakerReviewLock {
-                var entries = SpeakerVoiceprintStore.load(root: meetingsRoot)
+            try MeetingStore.withSpeakerReviewLock {
+                var entries = try SpeakerVoiceprintStore.loadThrowing(root: meetingsRoot)
                 let there = person(item).flatMap { found in entries.firstIndex { $0.id == found.id } }
                 // The user's own Voice ID is never changed by a sync, nor by taking one back.
-                if let there, entries[there].isSelfProfile { return }
+                if let there, entries[there].isSelfProfile { throw SyncLedgerError.changedSince(item.id) }
                 if let entry = value.flatMap({ Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }) {
                     if let there { entries[there] = entry } else { entries.append(entry) }
                 } else if let there {
                     entries.remove(at: there)
                 }
-                SpeakerVoiceprintStore.save(entries, root: meetingsRoot)
+                try SpeakerVoiceprintStore.saveThrowing(entries, root: meetingsRoot)
             }
         case .dictation: break
         }
     }
 
-    /// Adds the voice samples of a held person to a profile that has changed since it was offered.
-    /// Returns false when they do not fit it.
-    func addSamples(of item: SyncLedgerItem) -> Bool {
-        guard let proposed = item.proposed.flatMap({ Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }) else { return false }
-        return MeetingStore.withSpeakerReviewLock {
-            var entries = SpeakerVoiceprintStore.load(root: meetingsRoot)
-            guard let found = person(item), !found.isSelfProfile, let index = entries.firstIndex(where: { $0.id == found.id })
-            else { return false }
-            let known = Set(item.before.flatMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }?.samples.map(\.id) ?? [])
-            guard CollabRoomSpeakerSync.mergeSamples(proposed.samples.filter { !known.contains($0.id) }, into: &entries[index]) > 0
-            else { return false }
-            SpeakerVoiceprintStore.save(entries, root: meetingsRoot)
-            return true
-        }
+    /// Whether this is about the profile of the user of this Mac.
+    func isOwnVoice(_ item: SyncLedgerItem) -> Bool { item.kind.isPerson && person(item)?.isSelfProfile == true }
+
+    /// The samples a sync brought for a person.
+    private func brought(_ item: SyncLedgerItem) -> [SpeakerVoiceprintStore.VoiceSample] {
+        let known = Set(item.before.flatMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }?.samples.map(\.id) ?? [])
+        return (item.proposed.flatMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }?.samples ?? [])
+            .filter { !known.contains($0.id) }
     }
 
-    /// Takes the samples a sync brought out of a profile that has been changed since. Returns false
-    /// when none of them is left in it.
-    func removeSamples(of item: SyncLedgerItem) -> Bool {
-        guard let proposed = item.proposed.flatMap({ Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }) else { return false }
-        let known = Set(item.before.flatMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }?.samples.map(\.id) ?? [])
-        let brought = Set(proposed.samples.map(\.id)).subtracting(known)
-        return MeetingStore.withSpeakerReviewLock {
-            var entries = SpeakerVoiceprintStore.load(root: meetingsRoot)
-            guard let found = person(item), !found.isSelfProfile, let index = entries.firstIndex(where: { $0.id == found.id }),
-                  entries[index].samples.contains(where: { brought.contains($0.id) })
-            else { return false }
-            entries[index].samples.removeAll { brought.contains($0.id) }
-            entries[index].centroid = SpeakerVoiceprintStore.recomputeCentroid(from: entries[index].samples)
-            entries[index].sampleCount = entries[index].samples.count
-            SpeakerVoiceprintStore.save(entries, root: meetingsRoot)
-            return true
-        }
+    func hasSamples(of item: SyncLedgerItem) -> Bool {
+        let brought = Set(brought(item).map(\.id))
+        return person(item)?.samples.contains { brought.contains($0.id) } == true
+    }
+
+    /// A profile that has changed since it was offered, with the voice samples of a held person
+    /// added. Nil when they do not fit it.
+    func addingSamples(of item: SyncLedgerItem) -> String? {
+        guard var entry = person(item), CollabRoomSpeakerSync.mergeSamples(brought(item), into: &entry) > 0,
+              let saved = SpeakerVoiceprintStore.asSaved([entry]).first
+        else { return nil }
+        let brought = Set(brought(item).map(\.id))
+        return saved.samples.contains { brought.contains($0.id) } ? Self.text(of: saved) : nil
+    }
+
+    /// A profile that has been changed since, without the samples a sync brought. Nil when none of
+    /// them is left in it.
+    func removingSamples(of item: SyncLedgerItem) -> String? {
+        guard var entry = person(item), hasSamples(of: item) else { return nil }
+        let brought = Set(brought(item).map(\.id))
+        entry.samples.removeAll { brought.contains($0.id) }
+        entry.centroid = SpeakerVoiceprintStore.recomputeCentroid(from: entry.samples)
+        entry.sampleCount = entry.samples.count
+        return Self.text(of: entry)
     }
 }
 
@@ -381,12 +402,22 @@ final class SyncProvenanceLedger: @unchecked Sendable {
             var reason: String?
             /// The operation, or the sync itself, that this takes back.
             var undoes: String?
+            /// Written before anything is changed, and good for nothing until a `Closing` says the
+            /// change was made.
+            var isIntent: Bool?
+        }
+
+        struct Closing: Codable {
+            var operationId: String
+            /// False: everything was put back as it was.
+            var isDone: Bool
         }
 
         var version = 1
         var at: Date
         var receipt: SyncReceipt?
         var decision: Decision?
+        var closing: Closing?
     }
 
     /// The part of an item that is not for the ledger itself.
@@ -419,15 +450,34 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         return try result.get()
     }
 
-    private func append(_ line: Line, in folder: Int32) throws {
-        var data = try Self.encoder.encode(line)
-        data.append(0x0A)
-        let file = openat(folder, Self.fileName, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    /// Adds `lines` in one write: all of them, or none and an error. Returns how long the ledger was.
+    @discardableResult
+    private func append(_ lines: [Line], in folder: Int32) throws -> off_t {
+        let file = openat(folder, Self.fileName, O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw SyncLedgerError.unsaved }
         defer { close(file) }
         fchmod(file, 0o600)
-        guard data.withUnsafeBytes({ Darwin.write(file, $0.baseAddress, $0.count) }) == data.count, fsync(file) == 0
-        else { throw SyncLedgerError.unsaved }
+        let size = lseek(file, 0, SEEK_END)
+        guard size >= 0 else { throw SyncLedgerError.unsaved }
+        var data = Data()
+        // A crash may have cut the last line short. What comes now must not become part of it.
+        var last = UInt8(0x0A)
+        if size > 0, pread(file, &last, 1, size - 1) != 1 { throw SyncLedgerError.unsaved }
+        if last != 0x0A { data.append(0x0A) }
+        for line in lines { data += try Self.encoder.encode(line) + Data([0x0A]) }
+        guard data.withUnsafeBytes({ Darwin.write(file, $0.baseAddress, $0.count) }) == data.count, fsync(file) == 0 else {
+            ftruncate(file, size)
+            throw SyncLedgerError.unsaved
+        }
+        return size
+    }
+
+    /// Takes back what was appended since the ledger was `size` long.
+    private func cutBack(to size: off_t, in folder: Int32) -> Bool {
+        let file = openat(folder, Self.fileName, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard file >= 0 else { return false }
+        defer { close(file) }
+        return ftruncate(file, size) == 0 && fsync(file) == 0
     }
 
     private static func contentName(_ syncId: String) -> String { "\(syncId).json" }
@@ -448,24 +498,52 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         }
         var receipts: [SyncReceipt] = []
         var index: [String: Int] = [:]
+        var intents: [String: [(at: Date, decision: Line.Decision)]] = [:]
+
+        func settle(_ decision: Line.Decision, at date: Date) {
+            guard let at = index[decision.syncId] else { return }
+            if receipts[at].operationIds.last != decision.operationId { receipts[at].operationIds.append(decision.operationId) }
+            for i in receipts[at].items.indices where decision.itemIds.contains(receipts[at].items[i].id) {
+                switch decision.action {
+                case .keep, .revert:
+                    receipts[at].items[i].status = decision.action == .keep ? .added : .reverted
+                    receipts[at].items[i].recommendation = nil
+                    receipts[at].items[i].interruptedBy = nil
+                case .recommendKeep, .recommendRevert:
+                    receipts[at].items[i].recommendation = .init(
+                        keep: decision.action == .recommendKeep, agent: decision.agent ?? "agent",
+                        at: ISO8601DateFormatter().string(from: date), reason: decision.reason)
+                }
+            }
+        }
+        /// Marks what an intent is about as being changed by it, or no longer.
+        func mark(_ decision: Line.Decision, _ isOpen: Bool) {
+            guard decision.action == .keep || decision.action == .revert, let at = index[decision.syncId] else { return }
+            for i in receipts[at].items.indices where decision.itemIds.contains(receipts[at].items[i].id) {
+                if isOpen {
+                    receipts[at].items[i].interruptedBy = decision.operationId
+                } else if receipts[at].items[i].interruptedBy == decision.operationId {
+                    receipts[at].items[i].interruptedBy = nil
+                }
+            }
+        }
+
         for raw in data.split(separator: 0x0A) {
             // A line a crash cut short is not a decision.
             guard let line = try? Self.decoder.decode(Line.self, from: Data(raw)) else { continue }
             if let receipt = line.receipt, index[receipt.syncId] == nil {
                 index[receipt.syncId] = receipts.count
                 receipts.append(receipt)
-            } else if let decision = line.decision, let at = index[decision.syncId] {
-                receipts[at].operationIds.append(decision.operationId)
-                for i in receipts[at].items.indices where decision.itemIds.contains(receipts[at].items[i].id) {
-                    switch decision.action {
-                    case .keep, .revert:
-                        receipts[at].items[i].status = decision.action == .keep ? .added : .reverted
-                        receipts[at].items[i].recommendation = nil
-                    case .recommendKeep, .recommendRevert:
-                        receipts[at].items[i].recommendation = .init(
-                            keep: decision.action == .recommendKeep, agent: decision.agent ?? "agent",
-                            at: ISO8601DateFormatter().string(from: line.at), reason: decision.reason)
-                    }
+            } else if let decision = line.decision {
+                if decision.isIntent == true {
+                    intents[decision.operationId, default: []].append((line.at, decision))
+                    mark(decision, true)
+                } else {
+                    settle(decision, at: line.at)
+                }
+            } else if let closing = line.closing, let decisions = intents.removeValue(forKey: closing.operationId) {
+                for (at, decision) in decisions {
+                    if closing.isDone { settle(decision, at: at) } else { mark(decision, false) }
                 }
             }
         }
@@ -502,14 +580,19 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     ///     person's Mac are held.
     ///   - patience: how long to wait for another process that is using the ledger.
     ///   - removingExpired: false leaves `removeExpiredContent` to the caller, who is in a hurry.
+    ///   - applying: makes the change, once the receipt is written. Also called when there is nothing
+    ///     to write one for. When it throws, the receipt goes too.
     @discardableResult
     func record(
         peer: SyncPeer, items: [SyncLedgerItem], direction: SyncReceipt.Direction = .inbound,
         protocolVersion: String, accepted: Bool = false, receivedItemIds: [String]? = nil,
         deviceId: String = PhoneSyncNetwork.macID, deviceName: String = PhoneSyncNetwork.macName,
-        patience: TimeInterval = 10, removingExpired: Bool = true
+        patience: TimeInterval = 10, removingExpired: Bool = true, applying: () throws -> Void = {}
     ) throws -> SyncReceipt? {
-        guard !items.isEmpty else { return nil }
+        guard !items.isEmpty else {
+            try applying()
+            return nil
+        }
         return try locked(patience: patience) { folder in
             let held = peer.trust == .otherPeer && !accepted
             var fresh = items
@@ -519,7 +602,10 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 fresh.removeAll { offered.contains("\($0.id)|\($0.sourceHash)") }
                 for i in fresh.indices { fresh[i].status = .needsReview }
             }
-            guard !fresh.isEmpty else { return nil }
+            guard !fresh.isEmpty else {
+                try applying()
+                return nil
+            }
 
             let receipt = SyncReceipt(
                 syncId: "sync-\(UUID().uuidString.lowercased())", at: now(), peer: peer, trust: peer.trust,
@@ -537,10 +623,16 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 (bare.items[i].key, bare.items[i].before) = (nil, nil)
                 (bare.items[i].proposed, bare.items[i].position) = (nil, nil)
             }
+            var size: off_t?
             do {
-                try append(Line(at: receipt.at, receipt: bare), in: folder)
+                size = try append([Line(at: receipt.at, receipt: bare)], in: folder)
+                try applying()
             } catch {
-                _ = NoFollowFile.remove(Self.contentName(receipt.syncId), in: folder)
+                // Nothing was changed, so nothing is told. A receipt that stays all the same keeps
+                // its content, and can be reverted.
+                if size.map({ cutBack(to: $0, in: folder) }) ?? true {
+                    _ = NoFollowFile.remove(Self.contentName(receipt.syncId), in: folder)
+                }
                 throw error
             }
             if removingExpired { try? removeExpired(in: folder) }
@@ -629,7 +721,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 throw SyncLedgerError.notFound("item \"\(missing)\" in \(id)")
             }
             let picked = receipt.items.filter { item in
-                items?.contains(item.id) ?? (item.kind.isRevertible && item.status != (keep ? .added : .reverted))
+                items?.contains(item.id) ?? (item.kind.isRevertible && !isSettled(item, keep: keep))
             }
             guard !picked.isEmpty else { throw SyncLedgerError.nothingToDo("nothing in \(id) is left to \(keep ? "keep" : "revert")") }
             if let expectedBase {
@@ -641,36 +733,58 @@ final class SyncProvenanceLedger: @unchecked Sendable {
 
             let operationId = "syncop-\(UUID().uuidString.prefix(12).lowercased())"
             var outcome = Outcome(operationId: operationId, syncId: id, receipt: receipt)
-            var before: [(item: SyncLedgerItem, value: String?)] = []
+            var changes: [Change] = []
             for item in picked {
-                let value = targets.current(item)
                 if !item.kind.isRevertible {
                     outcome.skipped[item.id] = "a dictation is kept in history, and is deleted there"
-                } else if item.status == (keep ? .added : .reverted) {
+                } else if isSettled(item, keep: keep) {
                     outcome.skipped[item.id] = keep ? "already kept" : "already reverted"
                 } else if agent != nil, item.kind.isPerson {
                     outcome.awaitingUser.append(item.id)
                 } else if item.kind.isPerson, !applyingProfiles {
                     outcome.skipped[item.id] = "a person's voice is taken only with --apply-profiles"
-                } else if let why = apply(item, keep: keep, isExpired: isExpired(receipt), targets: targets) {
-                    outcome.skipped[item.id] = why.errorDescription
                 } else {
-                    outcome.applied.append(item.id)
-                    before.append((item, value))
+                    do {
+                        if let change = try change(item, keep: keep, isExpired: isExpired(receipt), targets: targets) {
+                            changes.append(change)
+                        }
+                        outcome.applied.append(item.id)
+                    } catch {
+                        outcome.skipped[item.id] = error.localizedDescription
+                    }
                 }
             }
             let actions: [([String], Line.Action)] = [
                 (outcome.applied, keep ? .keep : .revert), (outcome.awaitingUser, keep ? .recommendKeep : .recommendRevert),
-            ]
+            ].filter { !$0.0.isEmpty }
+            guard !actions.isEmpty else { return outcome }
+
+            // What is going to be done, then the doing, then that it was done. Whenever this stops,
+            // the ledger tells of every change that may have been made, and of none as made that was not.
+            try append(actions.map { ids, action in
+                Line(at: now(), decision: .init(
+                    operationId: operationId, syncId: id, itemIds: ids, action: action, agent: agent, reason: reason,
+                    undoes: action == .revert ? receipt.operationIds.last ?? id : nil, isIntent: true))
+            }, in: folder)
+            var begun: [Change] = []
             do {
-                for (ids, action) in actions where !ids.isEmpty {
-                    try append(Line(at: now(), decision: .init(
-                        operationId: operationId, syncId: id, itemIds: ids, action: action, agent: agent, reason: reason,
-                        undoes: action == .revert ? receipt.operationIds.last ?? id : nil)), in: folder)
+                for var change in changes {
+                    guard targets.current(change.item) == change.from else { throw SyncLedgerError.changedSince(change.item.id) }
+                    let wanted = change.item
+                    change.item = targets.placed(change.item)
+                    begun.append(change)
+                    try targets.set(wanted, to: change.to)
+                    guard targets.current(wanted) == change.to else { throw SyncLedgerError.notApplied(wanted.id) }
                 }
+                try append([Line(at: now(), closing: .init(operationId: operationId, isDone: true))], in: folder)
             } catch {
-                // A decision that is not in the ledger must not stand either.
-                for (item, value) in before.reversed() where targets.current(item) != value { targets.set(item, to: value) }
+                for change in begun.reversed() where targets.current(change.item) != change.from {
+                    try? targets.set(change.item, to: change.from)
+                }
+                let stuck = begun.filter { targets.current($0.item) != $0.from }.map(\.item.id)
+                // The intent is then left open, and those items are shown as interrupted.
+                guard stuck.isEmpty else { throw SyncLedgerError.notPutBack(stuck) }
+                _ = try? append([Line(at: now(), closing: .init(operationId: operationId, isDone: false))], in: folder)
                 throw error
             }
             if let after = try replay(in: folder).first(where: { $0.syncId == id }) {
@@ -680,22 +794,39 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         }
     }
 
-    /// Nil when it was done. Never overwrites something the user changed since.
-    private func apply(_ item: SyncLedgerItem, keep: Bool, isExpired: Bool, targets: SyncLedgerTargets) -> SyncLedgerError? {
+    private struct Change {
+        var item: SyncLedgerItem
+        var from: String?
+        var to: String?
+    }
+
+    /// Whether it already is what is asked for, as far as the ledger can tell.
+    private func isSettled(_ item: SyncLedgerItem, keep: Bool) -> Bool {
+        item.interruptedBy == nil && item.status == (keep ? .added : .reverted)
+    }
+
+    /// What has to be written for `item`, or nil when it is that way already. Changes nothing.
+    /// Throws rather than overwrite something the user changed since.
+    private func change(_ item: SyncLedgerItem, keep: Bool, isExpired: Bool, targets: SyncLedgerTargets) throws -> Change? {
+        let isHeld = item.status == .needsReview
         // Turning down something that never took effect changes nothing here.
-        if !keep, item.status == .needsReview { return nil }
-        guard item.key != nil, !isExpired || item.status == .needsReview else { return .expired(item.id) }
+        if !keep, isHeld, item.interruptedBy == nil { return nil }
+        guard item.key != nil, !isExpired || isHeld else { throw SyncLedgerError.expired(item.id) }
         let (from, to) = keep ? (item.before, item.proposed) : (item.proposed, item.before)
         let current = targets.current(item)
         if current == to { return nil }
-        if current == from {
-            targets.set(item, to: to)
-            return targets.current(item) == to ? nil : .changedSince(item.id)
-        }
+        // The user's own Voice ID, also when it became that only since.
+        guard !targets.isOwnVoice(item) else { throw SyncLedgerError.changedSince(item.id) }
+        if current == from { return Change(item: item, from: current, to: to) }
         // A profile gathers samples all the time. Only the ones this sync brought are its business.
         if item.kind.isPerson, current != nil {
-            if keep ? targets.addSamples(of: item) : targets.removeSamples(of: item) { return nil }
+            if let changed = keep ? targets.addingSamples(of: item) : targets.removingSamples(of: item) {
+                return Change(item: item, from: current, to: changed)
+            }
+            if item.interruptedBy != nil, targets.hasSamples(of: item) == keep { return nil }
         }
-        return .changedSince(item.id)
+        // Held, and the user has made something else of it since: turning it down leaves that alone.
+        if !keep, isHeld { return nil }
+        throw SyncLedgerError.changedSince(item.id)
     }
 }

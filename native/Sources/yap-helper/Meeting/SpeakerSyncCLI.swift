@@ -157,6 +157,7 @@ enum SpeakersCLI {
         var before: [SpeakerOperation.SpeakerState]
         var after: [SpeakerOperation.SpeakerState]
         var undoes: String?
+        var note: String?
 
         init(_ operation: SpeakerOperation) {
             operationId = operation.operationId
@@ -170,6 +171,7 @@ enum SpeakersCLI {
             before = operation.before
             after = operation.after
             undoes = operation.undoes
+            note = operation.note
         }
     }
 
@@ -244,7 +246,8 @@ enum SpeakersCLI {
 
     private static func reply(_ operation: SpeakerOperation) throws -> CLIOutput {
         let who = operation.after.map(\.label).joined(separator: ", ")
-        let note = operation.approval == .pendingApproval ? " Waiting for the user's approval in Yap." : ""
+        let note = (operation.approval == .pendingApproval ? " Waiting for the user's approval in Yap." : "")
+            + (operation.note.map { " " + $0 } ?? "")
         // An undo is not undone. The same thing is simply done again.
         let by = operation.actor.isAgent ? "" : " --by user"
         let back = operation.kind == .undo ? "" : "\nUndo with: yap speakers undo \(operation.operationId)\(by)"
@@ -334,7 +337,8 @@ enum SyncCLI {
             let args = try CLIArguments(rest).allowing([])
             let sync = try ledger.show(try syncId(args, sub))
             let items = sync.items.map { ItemReply(item: $0, currentHash: SyncProvenanceLedger.hash(targets.current($0))) }
-            let lines = sync.items.map { "  \($0.id)  \($0.change.rawValue) \($0.kind.rawValue) \($0.key ?? "(expired)")  \($0.status.rawValue)" }
+            let lines = sync.items.map { "  \($0.id)  \($0.change.rawValue) \($0.kind.rawValue) \($0.key ?? "(expired)")  \($0.status.rawValue)"
+                + ($0.interruptedBy == nil ? "" : " (a decision about it was cut short: decide again)") }
             return try CLIOutput(
                 ShowReply(sync: sync, status: sync.status, items: items),
                 text: (["\(sync.syncId)  \(sync.peer.name) [\(sync.trust.rawValue)]"] + lines).joined(separator: "\n"))

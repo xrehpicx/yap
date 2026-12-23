@@ -48,7 +48,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         let before = targets.readConfig()
         var after = before
         change(&after)
-        targets.writeConfig(after)
+        try targets.writeConfig(after)
         return try XCTUnwrap(try ledger.record(
             peer: peer, items: SyncLedgerDiff.config(from: before, to: after), protocolVersion: "1", deviceId: "me", deviceName: "Mac"))
     }
@@ -65,7 +65,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         config.vocabulary = ["Alpha", "Beta", "Gamma"]
         config.replacements = ["teh": "the"]
         config.snippets = ["sig": "Raj"]
-        targets.writeConfig(config)
+        try targets.writeConfig(config)
         let before = targets.readConfig()
 
         let receipt = try syncConfig(from: phone) {
@@ -93,7 +93,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         let receipt = try syncConfig(from: phone) { $0.replacements = ["btw": "by the way", "imo": "in my opinion"] }
         var config = targets.readConfig()
         config.replacements["btw"] = "mine"
-        targets.writeConfig(config)
+        try targets.writeConfig(config)
         let outcome = try ledger.revert(receipt.syncId, items: nil, targets: targets)
         XCTAssertEqual(outcome.applied.count, 1)
         XCTAssertEqual(outcome.skipped.count, 1)
@@ -243,6 +243,115 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         XCTAssertEqual(targets.readConfig(), before)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         XCTAssertEqual(try ledger.revert(receipt.syncId, items: nil, targets: targets).applied.count, 2)
+    }
+
+    private var ledgerFile: URL { ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName) }
+
+    private func setMode(_ mode: Int, _ url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+
+    /// The same files, with something done before each write to the config.
+    private func targets(beforeWriting: @escaping (_ call: Int) throws -> Void) -> SyncLedgerTargets {
+        var calls = 0
+        var out = targets!
+        let write = out.writeConfig
+        out.writeConfig = {
+            calls += 1
+            try beforeWriting(calls)
+            try write($0)
+        }
+        return out
+    }
+
+    func testADecisionIsInTheLedgerBeforeAnythingChanges() throws {
+        let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Alpha"] }
+        let file = ledgerFile, length = try Data(contentsOf: file).count
+        var seen = 0
+        try ledger.revert(receipt.syncId, items: nil, targets: targets { _ in seen = try Data(contentsOf: file).count })
+        XCTAssertGreaterThan(seen, length)
+        XCTAssertEqual(try ledger.show(receipt.syncId).status, .reverted)
+    }
+
+    func testADecisionThatCannotBeFinishedInTheLedgerIsPutBack() throws {
+        let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Alpha", "Beta"] }
+        try { var c = targets.readConfig(); c.vocabulary.append("Mine"); try targets.writeConfig(c) }()
+        let before = targets.readConfig(), file = ledgerFile
+        // The first line gets in, the last one does not.
+        XCTAssertThrowsError(try ledger.revert(receipt.syncId, items: nil, targets: targets { _ in self.setMode(0o400, file) }))
+        XCTAssertEqual(targets.readConfig(), before, "order of the words included")
+        setMode(0o600, file)
+        XCTAssertEqual(try ledger.show(receipt.syncId).items.map(\.status), [.added, .added])
+        XCTAssertEqual(try ledger.revert(receipt.syncId, items: nil, targets: targets).applied.count, 2)
+        XCTAssertEqual(targets.readConfig().vocabulary, ["Mine"])
+        XCTAssertEqual(try ledger.show(receipt.syncId).status, .reverted)
+    }
+
+    func testADecisionThatCannotBeCarriedOutLeavesNothingDecided() throws {
+        struct Full: Error {}
+        let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Alpha", "Beta"]; $0.snippets = ["sig": "Raj"] }
+        let before = targets.readConfig()
+        XCTAssertThrowsError(try ledger.revert(receipt.syncId, items: nil, targets: targets { if $0 == 2 { throw Full() } })) {
+            XCTAssertTrue($0 is Full)
+        }
+        XCTAssertEqual(targets.readConfig(), before)
+        XCTAssertEqual(try ledger.show(receipt.syncId), receipt, "no decision, and nothing left open")
+
+        // A file that does not say it was not written.
+        var deaf = targets!
+        deaf.writeConfig = { _ in }
+        XCTAssertThrowsError(try ledger.revert(receipt.syncId, items: nil, targets: deaf)) {
+            guard case .notApplied = $0 as? SyncLedgerError else { return XCTFail("\($0)") }
+        }
+        XCTAssertEqual(try ledger.show(receipt.syncId), receipt)
+    }
+
+    func testAfterACrashTheLedgerTellsOfTheChangeAndItCanStillBeDecided() throws {
+        let items = SyncLedgerDiff.config(from: Config(), to: { var c = Config(); c.vocabulary = ["Kubernetes"]; return c }())
+        let receipt = try XCTUnwrap(try ledger.record(peer: mac, items: items, protocolVersion: "2", deviceId: "me", deviceName: "Mac"))
+        try ledger.keep(receipt.syncId, items: nil, targets: targets)
+        // As if it had stopped after the change, halfway through the last line.
+        let data = try Data(contentsOf: ledgerFile)
+        let last = try XCTUnwrap(data.dropLast().lastIndex(of: 0x0A))
+        try data[...(last + 5)].write(to: ledgerFile)
+
+        let open = try ledger.show(receipt.syncId)
+        XCTAssertEqual(open.items[0].status, .needsReview)
+        XCTAssertNotNil(open.items[0].interruptedBy)
+        XCTAssertEqual(targets.readConfig().vocabulary, ["Kubernetes"])
+        // Turning down a held word changes nothing, unless it got in after all.
+        try ledger.revert(receipt.syncId, items: nil, targets: targets)
+        XCTAssertEqual(targets.readConfig().vocabulary, [])
+        XCTAssertEqual(try ledger.show(receipt.syncId).status, .reverted)
+        XCTAssertNil(try ledger.show(receipt.syncId).items[0].interruptedBy)
+    }
+
+    func testAVoiceThatCannotBeSavedIsNotDecidedNorReceived() throws {
+        SpeakerVoiceprintStore.enroll(name: "Sam", embedding: axis(0), root: root)
+        let before = people
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
+        let receipt = try XCTUnwrap(try ledger.history().first)
+        setMode(0o500, root)
+        defer { setMode(0o700, root) }
+        XCTAssertThrowsError(try ledger.keep(receipt.syncId, items: nil, targets: targets))
+        let taken = VoiceprintSyncEngine.receive([card("Ben", 2)], from: mac, accepted: true, root: root, ledger: ledger)
+        XCTAssertEqual(taken, VoiceprintSyncApplyResult(skipped: ["Ben"]))
+        XCTAssertEqual(people, before)
+        XCTAssertEqual(try ledger.history(), [receipt], "no decision, and no receipt for what was not taken")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ledger.directory.path).filter { $0.hasPrefix("sync-") }.count, 1)
+        setMode(0o700, root)
+        XCTAssertEqual(try ledger.keep(receipt.syncId, items: nil, targets: targets).applied.count, 1)
+        XCTAssertEqual(Set(people.map(\.name)), ["Sam", "Priya"])
+    }
+
+    func testAPersonWhoTurnedOutToBeTheUserIsNotReverted() throws {
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: true, root: root, ledger: ledger)
+        let receipt = try XCTUnwrap(try ledger.history().first)
+        SpeakerVoiceprintStore.markSelfProfile(name: "Priya", root: root)
+        let mine = people
+        XCTAssertEqual(try ledger.revert(receipt.syncId, items: nil, targets: targets).applied, [])
+        XCTAssertEqual(people, mine)
+        XCTAssertEqual(try ledger.show(receipt.syncId).status, .added)
     }
 
     func testAPhoneSyncWithoutAReceiptChangesNothing() async throws {
