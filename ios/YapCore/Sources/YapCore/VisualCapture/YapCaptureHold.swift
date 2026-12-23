@@ -405,7 +405,7 @@ public struct YapMomentPhotoSaves {
     @discardableResult
     public mutating func callOff(_ id: UUID) -> Ticket? {
         guard let old = tickets.removeValue(forKey: id) else { return nil }
-        gate.finish(old)
+        gate.callOff(old)
         return old
     }
 
@@ -415,8 +415,75 @@ public struct YapMomentPhotoSaves {
     }
 
     public mutating func removeAll() {
-        tickets.values.forEach(gate.finish)
+        tickets.values.forEach(gate.callOff)
         tickets.removeAll()
+    }
+}
+
+/// A copy that is in the Photos library and was not to be: the photo was covered, locked or deleted
+/// while the library was saving it, and Yap could not take it out again. It may add to the library
+/// and nothing else, so that is the user's to do, who has to be told.
+public struct YapPhotosLeftover: Codable, Equatable, Identifiable, Sendable {
+    public var id = UUID()
+    /// The photo it is a copy of.
+    public var momentID: UUID
+    /// The library's name for the copy, when it gave one.
+    public var assetID: String?
+    /// The user has been told.
+    public var isSeen = false
+
+    public init(momentID: UUID, assetID: String?) {
+        self.momentID = momentID
+        self.assetID = assetID
+    }
+
+    public static let title = "A Copy Is in Photos"
+    public static let message = "Photos had already started saving this photo when it was covered, locked or deleted, or when Yap stopped copying. Yap can't delete from your library, so delete the copy in the Photos app."
+}
+
+public extension YapSharedStore {
+    private static var photosLeftoversFilename: String { "yap.shared.photosLeftovers.v1.json" }
+
+    func photosLeftovers() -> [YapPhotosLeftover] {
+        guard let data = try? readFile(named: Self.photosLeftoversFilename) else { return [] }
+        return (try? JSONDecoder().decode([YapPhotosLeftover].self, from: data)) ?? []
+    }
+
+    /// Returns whether it is on disk.
+    @discardableResult
+    func addPhotosLeftover(_ leftover: YapPhotosLeftover) -> Bool {
+        changePhotosLeftovers { $0.append(leftover) }
+    }
+
+    /// The user has been told of these. One whose photo is here still says so on its page, until
+    /// the user says it is gone (`forgetPhotosLeftovers`).
+    @discardableResult
+    func markPhotosLeftoversSeen(_ ids: Set<UUID>) -> Bool {
+        let here = Set(loadVisualMoments().map(\.id))
+        return changePhotosLeftovers { all in
+            all.removeAll { ids.contains($0.id) && !here.contains($0.momentID) }
+            for index in all.indices where ids.contains(all[index].id) { all[index].isSeen = true }
+        }
+    }
+
+    @discardableResult
+    func forgetPhotosLeftovers(where isGone: (YapPhotosLeftover) -> Bool) -> Bool {
+        changePhotosLeftovers { $0.removeAll(where: isGone) }
+    }
+
+    private func changePhotosLeftovers(_ change: (inout [YapPhotosLeftover]) -> Void) -> Bool {
+        do {
+            try updateFile(named: Self.photosLeftoversFilename) { data in
+                // One that cannot be made out is begun anew: what is to be said now is worth more.
+                let stored = data.flatMap { try? JSONDecoder().decode([YapPhotosLeftover].self, from: $0) } ?? []
+                var all = stored
+                change(&all)
+                return all == stored ? nil : try JSONEncoder().encode(all)
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 }
 

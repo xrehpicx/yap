@@ -268,6 +268,11 @@ public enum YapPhotosSavePolicy {
 /// and calling the saves off. Neither can land in the middle of the other: a request is
 /// made either wholly before the lock came on, or not at all.
 ///
+/// A request that has been made cannot be called off: the library takes a moment over it, and tells
+/// nobody that it has begun. The gate goes on following it until the library is done. One that was
+/// to be called off in that time is in Photos and was not to be, which is what `requestEnded` says:
+/// whoever made it takes it out again.
+///
 /// Asked from any thread: the Photos library runs its change block on a queue of its own.
 /// What is passed to `performIfAuthorized`, `setPrivacyLock` and `settleHold` runs with that lock
 /// held and must not call back into the gate.
@@ -279,6 +284,9 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: Set<UUID> = []
+    /// The requests the library has and is not done with, and why the photo of each was not to be
+    /// copied after all, once that is so.
+    private var requested: [UUID: YapPhotosSavePolicy.Refusal?] = [:]
     /// Privacy Lock is on, as far as this gate has been told. Kept beside the settings on
     /// disk, which another process, or a write that was already on its way, can change.
     private var isLockedOut: Bool
@@ -343,7 +351,8 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
     /// The question and `request` are one step under the gate's lock, the lock
     /// `setPrivacyLock` and `cancelAll` take. Privacy Lock cannot come on between the two,
     /// and a save it called off never gets here, however often the lock was switched in
-    /// between. The ticket is used up: a save makes one request.
+    /// between. The ticket is used up: a save makes one request, and asks what became of it once
+    /// the library is done (`requestEnded`).
     @discardableResult
     public func performIfAuthorized(
         _ ticket: Ticket,
@@ -355,7 +364,26 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         if let refusal = standingRefusal() ?? holdRefusal() { return refusal }
         pending.remove(ticket.id)
         try request()
+        requested.updateValue(nil, forKey: ticket.id)
         return nil
+    }
+
+    /// The library is done with the request of this save, and has the photo. Returns why it was not
+    /// to have it after all: it was called off, or Privacy Lock came on, or what is held could not
+    /// be written down, while the library was at it. `nil` when the copy stays.
+    ///
+    /// One step under the gate's lock: whatever calls the copy off comes before this and is seen
+    /// here, or after it, when the photo was in Photos already.
+    public func requestEnded(_ ticket: Ticket) -> YapPhotosSavePolicy.Refusal? {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested.removeValue(forKey: ticket.id) ?? nil
+    }
+
+    /// These requests are with the library, and were not to be made. Called with the lock held. The
+    /// first reason stands.
+    private func regret(_ ids: [UUID], because reason: YapPhotosSavePolicy.Refusal) {
+        for id in ids where requested[id] == .some(nil) { requested.updateValue(reason, forKey: id) }
     }
 
     /// What is held has changed. `write` writes it down and returns whether that is on disk
@@ -379,6 +407,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         defer { lock.unlock() }
         isHoldSaved = write()
         guard !isHoldSaved else { return nil }
+        regret(Array(requested.keys), because: .holdNotSaved)
         return tickets.reduce(into: [:]) { $0[$1] = renewed($1) }
     }
 
@@ -394,16 +423,29 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
 
     /// Called with the lock held.
     private func renewed(_ ticket: Ticket) -> Ticket? {
-        guard pending.remove(ticket.id) != nil, standingRefusal() == nil else { return nil }
+        guard pending.remove(ticket.id) != nil else {
+            regret([ticket.id], because: .cancelled)
+            return nil
+        }
+        guard standingRefusal() == nil else { return nil }
         let next = Ticket(id: UUID())
         pending.insert(next.id)
         return next
+    }
+
+    /// The photo is not to be copied. A save that has not made its request makes none, and one that
+    /// has finds out as the library is done (`requestEnded`).
+    public func callOff(_ ticket: Ticket) {
+        lock.lock()
+        defer { lock.unlock() }
+        if pending.remove(ticket.id) == nil { regret([ticket.id], because: .cancelled) }
     }
 
     /// The save is over, saved or not.
     public func finish(_ ticket: Ticket) {
         lock.lock()
         pending.remove(ticket.id)
+        requested[ticket.id] = nil
         lock.unlock()
     }
 
@@ -428,6 +470,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         isLockedOut = true
         let count = pending.count
         pending.removeAll()
+        regret(Array(requested.keys), because: .privacyLock)
         write()
         return count
     }
@@ -439,6 +482,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         defer { lock.unlock() }
         let count = pending.count
         pending.removeAll()
+        regret(Array(requested.keys), because: .cancelled)
         return count
     }
 }

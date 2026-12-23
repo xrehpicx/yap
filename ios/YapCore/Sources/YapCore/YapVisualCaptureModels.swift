@@ -2278,7 +2278,7 @@ public struct YapVisualMediaClient: Sendable {
         do {
             try store.rememberMediaUpload(of: moment, to: macID)
         } catch {
-            return YapMediaUploadResult(.transientFailure(reason: "destination_not_recorded"))
+            return YapMediaUploadResult(.transientFailure(reason: YapMediaUploadOutcome.destinationNotRecorded))
         }
         return await upload(request, candidates: candidates, token: token)
     }

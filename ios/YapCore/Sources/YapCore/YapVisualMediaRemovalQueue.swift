@@ -382,6 +382,102 @@ public extension YapSharedStore {
     }
 }
 
+// MARK: - An Upload That Is Called Back
+
+/// The photo that is being sent, from before its first byte leaves until the Mac has answered or
+/// cannot be heard any more.
+public struct YapMediaUploadInFlight: Equatable, Sendable {
+    /// As it was when it set out.
+    public let moment: YapVisualMoment
+    public let macID: UUID
+    /// It was not to go after all. Stays so, whatever the Mac answers.
+    public fileprivate(set) var wasCalledBack = false
+
+    public init(_ moment: YapVisualMoment, to macID: UUID) {
+        self.moment = moment
+        self.macID = macID
+    }
+}
+
+/// What an upload that has ended leaves to be done.
+public enum YapMediaUploadEnd: Equatable, Sendable {
+    /// The Mac's answer is taken in as it is.
+    case counts
+    /// The photo was not to go. Whatever the Mac got of it is among what it is asked to drop, and
+    /// its answer counts for nothing: the photo goes again, once it may, as a new version.
+    case takenBack
+    /// The same, and that could not be written down. To be tried again (`takeBackMediaUpload`), and
+    /// nothing of the photo may go before.
+    case owed
+}
+
+public extension YapMediaUploadOutcome {
+    /// Whether the Mac may have kept the photo, whatever Yap heard of it. An answer that never came
+    /// says nothing, a time that ran out included (`unreachable`). A Mac that said no has none.
+    var mayHaveArrived: Bool {
+        switch self {
+        case .saved, .unreachable: return true
+        case .transientFailure(let reason):
+            // These two are Yap's own, from before anything was sent.
+            return reason != YapPrivateCoverError.diagnosticReason && reason != Self.destinationNotRecorded
+        case .vaultLocked, .rejected, .unauthorized, .unsupported: return false
+        }
+    }
+
+    /// Which Mac it was to go to could not be written down.
+    static let destinationNotRecorded = "destination_not_recorded"
+}
+
+public extension YapSharedStore {
+    /// The photo is being covered or locked, or nothing may go at all. That the Mac is to drop it is
+    /// written down now, with the upload still under way: the Mac may be keeping it this moment, and
+    /// Yap may be ended before it hears so. The Mac is asked once the upload has ended
+    /// (`YapVisualMediaRemovalQueue.next`), and this is seen to again then (`mediaUploadEnded`).
+    func callBackMediaUpload(_ upload: inout YapMediaUploadInFlight) {
+        upload.wasCalledBack = true
+        _ = queueMediaRemovals(
+            of: YapVisualMediaRemoval.ids(for: upload.moment), momentID: upload.moment.id,
+            from: [upload.macID], kind: upload.moment.kind
+        )
+    }
+
+    /// `upload` has ended, with `outcome`. A Mac that says it saved the photo is not the end of it:
+    /// that can be the answer to one that was called back, or that is held, covered or locked since.
+    /// Then it is to be dropped there.
+    ///
+    /// Not a photo that is gone from here: what becomes of the Mac's copy was settled as it went.
+    func mediaUploadEnded(
+        _ upload: YapMediaUploadInFlight, outcome: YapMediaUploadOutcome, hold: YapCaptureHold, now: Date = Date()
+    ) -> YapMediaUploadEnd {
+        let sent = upload.moment
+        let current = loadVisualMomentRecords().first { $0.id == sent.id }
+        let isAsItWas = current.map {
+            !$0.isLocked && $0.redaction == sent.redaction && $0.protection?.unfinished == nil && !hold.isHeld($0.id, now: now)
+        } ?? true
+        guard upload.wasCalledBack || !isAsItWas else { return .counts }
+        // The Mac said no, and has nothing.
+        guard outcome.mayHaveArrived else { return upload.wasCalledBack ? .takenBack : .counts }
+        return takeBackMediaUpload(upload) ? .takenBack : .owed
+    }
+
+    /// Puts what the Mac got of `upload` among what it is asked to drop, and has the photo go as a
+    /// new version, should it go again. Returns whether the first is on disk.
+    func takeBackMediaUpload(_ upload: YapMediaUploadInFlight) -> Bool {
+        let id = upload.moment.id
+        let ids = YapVisualMediaRemoval.ids(for: upload.moment)
+        guard queueMediaRemovals(of: ids, momentID: id, from: [upload.macID], kind: upload.moment.kind) == [upload.macID] else {
+            return false
+        }
+        // On that list now, and so not on the other.
+        forgetMediaUploads(of: id, to: [upload.macID])
+        updateVisualMoment(id: id, keepsSyncState: true) {
+            // Unless it is another version already.
+            if $0.uploadId == upload.moment.uploadId { $0.needsUploadAgain() }
+        }
+        return true
+    }
+}
+
 /// One request to take a photo back, and what came of it.
 public struct YapMediaRemovalAttempt: Equatable, Sendable {
     /// The waiting photo, as it was when the Mac was asked.

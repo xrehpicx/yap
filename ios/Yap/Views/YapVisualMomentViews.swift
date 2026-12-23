@@ -188,6 +188,7 @@ struct YapVisualMomentRow: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @State private var viewing: YapVisualMoment?
+    @State private var deleteFailed = false
     @Namespace private var zoom
 
     /// What Copy puts on the clipboard: the caption and the text in the photo.
@@ -228,9 +229,10 @@ struct YapVisualMomentRow: View {
         .accessibilityHint("Shows the photo")
         .accessibilityIdentifier("ambient_visual_row")
         .yapMomentViewer($viewing, in: zoom, model: model)
+        .yapDeleteFailure($deleteFailed) { visual.delete(moment) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                visual.delete(moment)
+                deleteFailed = !visual.delete(moment)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -253,7 +255,7 @@ struct YapVisualMomentRow: View {
                 }
             }
             Button(role: .destructive) {
-                visual.delete(moment)
+                deleteFailed = !visual.delete(moment)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -310,6 +312,24 @@ struct YapVisualMomentRow: View {
             Text("Reading text…")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+extension View {
+    /// The photo is still there: that it is to go could not be written down. `retry` deletes it, and
+    /// returns whether it is gone.
+    func yapDeleteFailure(_ isShown: Binding<Bool>, retry: @escaping () -> Bool) -> some View {
+        alert("Couldn't delete. Try again.", isPresented: isShown) {
+            Button("Try Again", role: .destructive) {
+                // Once this alert is gone, which takes its state with it.
+                Task { @MainActor in
+                    if !retry() { isShown.wrappedValue = true }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The photo is still here. This iPhone's storage may be full.")
         }
     }
 }
@@ -932,6 +952,8 @@ struct YapVisualMomentDetailView: View {
 
     @ViewBuilder
     private func cards(_ moment: YapVisualMoment) -> some View {
+        // Of a locked one too: it says nothing of what is in it.
+        if visual.photosLeftovers.contains(where: { $0.momentID == moment.id }) { leftoverCard(moment) }
         if isOpen {
             if let reason = visual.hold.reason(moment.id) {
                 heldCard(moment, reason)
@@ -961,6 +983,24 @@ struct YapVisualMomentDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 4)
             .accessibilityIdentifier("visual_detail_footer")
+    }
+
+    /// Photos has a copy from before the blocks or the lock.
+    private func leftoverCard(_ moment: YapVisualMoment) -> some View {
+        YapDrawerCard(YapPhotosLeftover.title) {
+            Text(YapPhotosLeftover.message)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("visual_detail_photos_leftover")
+            Button {
+                visual.forgetPhotosLeftovers(of: moment.id)
+            } label: {
+                Label("I Deleted It", systemImage: "checkmark.circle")
+                    .modifier(YapDrawerKey())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Stops showing this")
+            .accessibilityIdentifier("visual_detail_photos_leftover_done")
+        }
     }
 
     /// A photo that waits for the user's word, and the way to give it.

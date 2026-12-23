@@ -729,7 +729,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // The upload of a photo deleted on its way: the version that went joins what
         // waits, before the pass looks at the pairing, the lock or what the Mac said.
         let pass = block(in: sync, from: "private func uploadPending() async {")
-        let uploaded = try XCTUnwrap(pass.range(of: "inFlightUploadMomentID = nil"))
+        let uploaded = try XCTUnwrap(pass.range(of: "inFlight = nil"))
         let afterwards = try XCTUnwrap(pass.range(of: "$0.uploadEnded(for: moment, macID: mac.macID)"))
         let stale = try XCTUnwrap(pass.range(of: "guard planner.isCurrent(pairing) else {"))
         XCTAssertLessThan(uploaded.lowerBound, afterwards.lowerBound)
