@@ -198,6 +198,18 @@ public struct YapSettingsState: Equatable, Sendable {
         }
     }
 
+    /// Haptic Strength, which is a part of the feel. The keyboard reads the same value with
+    /// `YapSharedStore.loadHapticStrength`; it is saved nowhere else.
+    public var hapticStrength: YapKeyboardHapticProfile {
+        get { feelTuning.hapticProfile }
+        set { feelTuning.hapticProfile = newValue }
+    }
+
+    /// Whether it was moved off what the chosen feel, or the deck's, brings along.
+    public var isHapticStrengthChanged: Bool { hapticStrength != chosenFeelTuning.hapticProfile }
+
+    public mutating func resetHapticStrength() { hapticStrength = chosenFeelTuning.hapticProfile }
+
     /// Custom values that are a preset's are that preset, and not custom. The one they started
     /// from comes first: moving a value back leaves the feel following the deck if it was.
     private mutating func settleFeel() {

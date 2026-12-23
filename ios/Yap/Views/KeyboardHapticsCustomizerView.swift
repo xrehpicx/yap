@@ -7,6 +7,7 @@ import YapCore
 ///   The pad          a few of the theme's own keys, to tap and to swipe over. It stays at the
 ///                    top, and feels like the keyboard does with what is set under it
 ///   Feel             Match Theme, which is how it comes, six presets, and Custom
+///   Haptic Strength  how strongly a theme is felt. It is the feel's in `YapSettingsState`
 ///   Click Typing     how strong and how sharp a key is, its release, and the other keys
 ///   Swipe Typing     what is felt on the way from letter to letter, and as the word goes in
 ///
@@ -25,11 +26,13 @@ struct KeyboardHapticsCustomizerView: View {
     private var theme: YapKeyboardThemeID { prefs.themeID }
     private var click: ClickHapticSpec { haptics.click(on: theme) }
     private var swipe: SwipeHapticSpec { haptics.swipe(on: theme) }
+    private var strength: YapKeyboardHapticProfile { model.settingsState.hapticStrength }
 
     var body: some View {
         List {
             if !prefs.hapticFeedbackEnabled { switchedOffSection }
             presetSection
+            strengthSection
             Group {
                 clickSection
                 swipeSection
@@ -43,8 +46,9 @@ struct KeyboardHapticsCustomizerView: View {
         .navigationTitle("Keyboard Haptics")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .onAppear { bench.show(haptics, in: prefs) }
-        .onChange(of: prefs) { _, prefs in bench.show(haptics, in: prefs) }
+        .onAppear { bench.show(haptics, in: prefs, strength: strength) }
+        .onChange(of: prefs) { _, prefs in bench.show(haptics, in: prefs, strength: strength) }
+        .onChange(of: strength) { _, strength in bench.show(haptics, in: prefs, strength: strength) }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { bench.save(to: model) }
         }
@@ -167,6 +171,35 @@ struct KeyboardHapticsCustomizerView: View {
         .accessibilityHint(preset == .custom ? "Starts from how your theme feels" : preset.summary)
         .accessibilityAddTraits(isChosen ? .isSelected : [])
         .accessibilityIdentifier("keyboard_haptics_preset_\(preset.rawValue)")
+    }
+
+    // MARK: - Haptic Strength
+
+    private var strengthSection: some View {
+        Section {
+            YapStudioPicker(
+                "Haptic Strength", YapKeyboardHapticProfile.strengths(with: strength),
+                selection: Binding(
+                    get: { strength },
+                    set: { new in
+                        model.changeSettings { $0.hapticStrength = new }
+                        bench.feedback.hapticProfile = new
+                        bench.feedback.demonstrateKey()
+                    }
+                ),
+                note: strengthNote, name: \.strengthTitle
+            )
+            .yapSettingRow("keyboard_haptics_strength")
+        }
+        // Off is off for a feel of the user's own too, so there it can still be turned on.
+        .disabled(!prefs.hapticFeedbackEnabled || (!haptics.followTheme && strength != .off))
+    }
+
+    private var strengthNote: String {
+        if strength == .off { return "Nothing is felt while this is off." }
+        return haptics.followTheme
+            ? "Turns every theme’s feel up or down"
+            : "Only for Match Theme. Your own feel goes by the sliders here."
     }
 
     // MARK: - Click Typing
@@ -385,6 +418,23 @@ private extension YapKeyboardHapticStyle {
     }
 }
 
+private extension YapKeyboardHapticProfile {
+    /// The ones to offer. Off is Haptic Feedback's to say, and only here for who has it saved.
+    static func strengths(with saved: YapKeyboardHapticProfile) -> [YapKeyboardHapticProfile] {
+        allCases.filter { $0 != .off || saved == .off }
+    }
+
+    /// Not `title`: two of those are also names of a feel.
+    var strengthTitle: String {
+        switch self {
+        case .off: return "Off"
+        case .whisper: return "Light"
+        case .crisp: return "Standard"
+        case .mechanical: return "Strong"
+        }
+    }
+}
+
 // MARK: - Feeling It Here
 
 /// What is being set, while it is being set: felt at once, and saved a moment after a slider
@@ -398,9 +448,12 @@ final class KeyboardHapticBench: ObservableObject {
     private var waiting: Task<Void, Never>?
 
     /// Has the pad feel like the keyboard with these.
-    func show(_ haptics: YapKeyboardHapticCustomization, in prefs: YapKeyboardPreferences) {
+    func show(
+        _ haptics: YapKeyboardHapticCustomization, in prefs: YapKeyboardPreferences, strength: YapKeyboardHapticProfile? = nil
+    ) {
         var prefs = prefs
         prefs.haptics = haptics
+        if let strength { feedback.hapticProfile = strength }
         feedback.settings = .felt(prefs)
         feedback.prepare()
     }
@@ -508,7 +561,7 @@ private struct KeyboardHapticTexture: View {
 // MARK: - The Pad
 
 /// Fourteen of the theme's keys, drawn by the keyboard's own renderer, that are felt and type
-/// nothing.
+/// nothing. A swipe to the right over them is a swipe, and not the way back to the last page.
 struct KeyboardHapticPad: UIViewRepresentable {
     var theme: YapKeyboardThemeID
     var isDark: Bool
@@ -526,7 +579,7 @@ struct KeyboardHapticPad: UIViewRepresentable {
 }
 
 @MainActor
-final class KeyboardHapticPadView: UIView {
+final class KeyboardHapticPadView: YapSwipeKeepingView {
     private let feedback: YapKeyboardFeedbackController
     private let deck: KeyboardThemeDeckView
     private let overlay: YapCalloutOverlayView
@@ -583,11 +636,6 @@ final class KeyboardHapticPadView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil { drop() }
-    }
-
-    /// A swipe to the right over the keys is a swipe, and not the way back to the last page.
-    override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-        recognizer.view === self
     }
 
     // MARK: Touches

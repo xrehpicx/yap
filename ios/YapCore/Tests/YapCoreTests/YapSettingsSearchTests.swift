@@ -39,6 +39,7 @@ final class YapSettingsSearchTests: XCTestCase {
             "swipe haptics": "keyboard.swipeHaptics",
             "click haptic": "keyboard.clickHaptics",
             "haptic sharpness": "keyboard.hapticSharpness",
+            "haptic strength": "keyboard.feel.haptic",
             "word commit": "keyboard.wordCommit",
             "cadence": "keyboard.swipeCadence",
             "whats new": "about.whatsNew",

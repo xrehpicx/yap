@@ -23,6 +23,7 @@
 # The keyboard's own sources are compiled here, next to the tests, into one test bundle.
 # They are in no Xcode test target: `YapCoreTests` imports YapCore, and the keyboard's
 # sources name some of their types as YapCore names its own.
+# With them is one view of the app's, which the pad in Keyboard Haptics is made on.
 set -euo pipefail
 
 if (( $# < 1 )); then
@@ -108,6 +109,7 @@ xcrun --sdk iphonesimulator swiftc \
   "$ios/YapKeyboardTests/YapKeyboardStudioHostedTests.swift" \
   "$ios/YapKeyboardTests/YapKeyboardTypingAPIHostedTests.swift" \
   "$ios/YapKeyboardTests/YapKeyboardNoteHostedTests.swift" \
+  "$ios/Yap/Views/YapSwipeKeepingView.swift" \
   "${sources[@]/#/$ios/}" \
   "$products/YapCore.o"
 codesign --force --sign - "$bundle" 2>/dev/null

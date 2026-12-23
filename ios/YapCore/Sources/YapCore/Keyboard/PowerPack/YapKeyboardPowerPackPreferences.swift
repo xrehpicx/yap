@@ -1,11 +1,10 @@
 import Foundation
 
-/// The settings of the trail, the haptics and the layout, in one value and in a file of
+/// The settings of the trail and the layout, in one value and in a file of
 /// their own beside `YapKeyboardPreferences`. Decoding is tolerant: what is missing, or
 /// cannot be read, is its default without costing the others.
 public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
     public var glideTrail: YapGlideTrailStyle
-    public var hapticProfile: YapKeyboardHapticProfile
     public var ergonomics: YapKeyboardErgonomics
     /// The address offered in email fields. `nil` until the user gives one.
     public var savedEmail: String?
@@ -14,12 +13,10 @@ public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
 
     public init(
         glideTrail: YapGlideTrailStyle = .default,
-        hapticProfile: YapKeyboardHapticProfile = .defaultProfile,
         ergonomics: YapKeyboardErgonomics = .default,
         savedEmail: String? = nil
     ) {
         self.glideTrail = glideTrail
-        self.hapticProfile = hapticProfile
         self.ergonomics = ergonomics
         self.savedEmail = savedEmail
     }
@@ -27,7 +24,6 @@ public struct YapKeyboardPowerPackPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         glideTrail = (try? c.decodeIfPresent(YapGlideTrailStyle.self, forKey: .glideTrail)) ?? .default
-        hapticProfile = (try? c.decodeIfPresent(YapKeyboardHapticProfile.self, forKey: .hapticProfile)) ?? .defaultProfile
         ergonomics = (try? c.decodeIfPresent(YapKeyboardErgonomics.self, forKey: .ergonomics)) ?? .default
         savedEmail = (try? c.decodeIfPresent(String.self, forKey: .savedEmail)) ?? nil
     }

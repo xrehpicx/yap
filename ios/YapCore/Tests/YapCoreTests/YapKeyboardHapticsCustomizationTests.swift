@@ -208,6 +208,45 @@ final class YapKeyboardHapticsCustomizationTests: XCTestCase {
         XCTAssertEqual(resolved(profile: .off, own).route, .silent)
     }
 
+    /// The value an earlier Yap saved with the settings' tuning, where the keyboard never looked.
+    func testASavedHapticStrengthIsWhatTheKeysFeelLike() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-strength-\(UUID().uuidString)")
+        let suite = folder.lastPathComponent
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = YapSharedStore(
+            customContainerURL: folder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)),
+            enableDarwinNotifications: false
+        )
+        XCTAssertEqual(store.loadHapticStrength(), .crisp, "nothing saved, and the theme is felt as it was made")
+        let theme = YapKeyboardTheme.haptics(for: .nordicSlate).click.intensity
+        // As it stands in the file of who has it. The first two are by the names they had once.
+        for (word, share) in [("soft", 0.7), ("rigid", 1.2), ("whisper", 0.7), ("crisp", 1), ("mechanical", 1.2), ("off", 0)] {
+            let saved = #"{"customFeel":{"hapticProfile":"\#(word)","keyPopScale":1.05,"soundLevelTrim":0},"overrides":{"feelOverride":"custom"}}"#
+            try Data(saved.utf8).write(to: store.containerURL.appendingPathComponent("\(YapSharedStore.settingsTuningKey).json"))
+            let felt = resolved(.nordicSlate, profile: store.loadHapticStrength())
+            XCTAssertEqual(felt.click.intensity, theme * share, accuracy: 0.001, word)
+            XCTAssertEqual(felt.route == .silent, word == "off", word)
+        }
+        // What Settings shows is what is felt, with every deck, chosen or brought along by it.
+        for deck in YapHardwareDeckStyle.allCases {
+            var state = YapSettingsState.defaults
+            state.selectDeck(deck)
+            for strength in [nil] + YapKeyboardHapticProfile.allCases.map(Optional.some) {
+                if let strength { state.hapticStrength = strength }
+                XCTAssertTrue(store.saveSettings(state.settings))
+                XCTAssertTrue(store.saveSettingsTuning(state.tuning))
+                XCTAssertEqual(store.loadHapticStrength(), state.hapticStrength, "\(deck)")
+                if let strength { XCTAssertEqual(state.hapticStrength, strength) }
+            }
+            state.resetHapticStrength()
+            XCTAssertFalse(state.isHapticStrengthChanged)
+            XCTAssertTrue(state.overrides.isFollowingDeck, "\(deck)")
+        }
+    }
+
     func testLowPowerAndNoCoreHapticsFallBackToTheGenerators() throws {
         XCTAssertEqual(resolved(conditions: YapHapticConditions(supportsCoreHaptics: false)).route, .generators)
         let low = resolved(.leicaNoctilux, conditions: YapHapticConditions(isLowPowerMode: true))

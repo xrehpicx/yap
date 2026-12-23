@@ -780,7 +780,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
     }
 
     func testPowerPackPreferencesAreSaved() throws {
-        let odd = Data(#"{"hapticProfile":"buzz","savedEmail":"me@example.com"}"#.utf8)
+        let odd = Data(#"{"ergonomics":"buzz","hapticProfile":"whisper","savedEmail":"me@example.com"}"#.utf8)
         XCTAssertEqual(
             try JSONDecoder().decode(YapKeyboardPowerPackPreferences.self, from: odd),
             YapKeyboardPowerPackPreferences(savedEmail: "me@example.com")
@@ -793,11 +793,9 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         )
         XCTAssertEqual(store.loadKeyboardPowerPackPreferences(), .default)
         let saved = try store.updateKeyboardPowerPackPreferences {
-            $0.hapticProfile = .mechanical
             $0.glideTrail.color = .custom(hex: 0x123456)
             $0.ergonomics.oneHandedMode = .right
         }
-        XCTAssertEqual(saved.hapticProfile, .mechanical)
         XCTAssertEqual(store.loadKeyboardPowerPackPreferences(), saved)
     }
 

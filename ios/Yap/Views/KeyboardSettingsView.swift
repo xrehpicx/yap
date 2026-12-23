@@ -533,7 +533,7 @@ struct KeyboardSettingsView: View {
             Button("Reset Keyboard Settings", role: .destructive) {
                 isConfirmingSettingsReset = true
             }
-            .disabled(prefs.isAtDefaults)
+            .disabled(prefs.isAtDefaults && !model.settingsState.isHapticStrengthChanged)
             .yapSettingRow("keyboard_reset_settings")
             .confirmationDialog(
                 "Reset Keyboard Settings?",

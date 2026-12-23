@@ -1838,4 +1838,75 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertFalse(feedback.followsGlide)
         XCTAssertFalse(feedback.holdsTypingEngine)
     }
+
+    /// Haptic Strength is saved with the settings' tuning. The keyboard goes by it as it comes up,
+    /// and when it is changed while the keyboard is up.
+    func testHapticStrengthReachesTheKeyboard() throws {
+        var state = YapSettingsState(settings: store.loadSettings(), keyboard: .default, tuning: nil)
+        state.hapticStrength = .whisper
+        XCTAssertTrue(store.saveSettingsTuning(state.tuning))
+        let host = showKeyboard { $0.themeID = .bramsOrange }
+        let theme = YapKeyboardTheme.haptics(for: .bramsOrange).click.intensity
+        wait("the theme is turned down") { host.session.feedback.felt.click.intensity < theme }
+        let felt = feel(host)
+        try tap(host, typing: "a")
+        let tap = try XCTUnwrap(felt().first)
+        XCTAssertEqual(tap.intensity, theme * 0.7, accuracy: 0.001)
+
+        state.hapticStrength = .off
+        XCTAssertTrue(store.saveSettingsTuning(state.tuning))
+        host.session.studio.reload()
+        wait("and off") { host.session.feedback.felt.route == .silent }
+        try self.tap(host, typing: "a")
+        XCTAssertEqual(felt(), [])
+    }
+
+    // MARK: - The Pad in Keyboard Haptics
+
+    /// A swipe over the pad is the pad's: the way back to the last page waits for its finger to
+    /// lift, and for none that landed beside it.
+    func testTheWayBackWaitsForTheSwipesOfThePad() throws {
+        let page = UIViewController(), list = UIScrollView(), pad = YapSwipeKeepingView(), beside = UIView()
+        let navigation = UINavigationController(rootViewController: UIViewController())
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = navigation
+        window.isHidden = false
+        defer { window.isHidden = true }
+        navigation.pushViewController(page, animated: false)
+        list.frame = page.view.bounds
+        pad.frame = CGRect(x: 60, y: 120, width: 258, height: 172)
+        beside.frame = CGRect(x: 60, y: 400, width: 258, height: 172)
+        page.view.addSubview(list)
+        list.addSubview(pad)
+        list.addSubview(beside)
+        window.layoutIfNeeded()
+
+        var ways = [try XCTUnwrap(navigation.interactivePopGestureRecognizer), list.panGestureRecognizer]
+        if #available(iOS 26.0, *) { ways.append(try XCTUnwrap(navigation.interactiveContentPopGestureRecognizer)) }
+        let keeper = pad.keeper
+        XCTAssertTrue(pad.gestureRecognizers?.contains(keeper) == true)
+        XCTAssertTrue(keeper.delegate === pad)
+        for way in ways {
+            XCTAssertEqual(keeper.delegate?.gestureRecognizer?(keeper, shouldBeRequiredToFailBy: way), true, "\(way)")
+            XCTAssertFalse(pad.gestureRecognizerShouldBegin(way))
+            XCTAssertFalse(keeper.canBePrevented(by: way))
+            XCTAssertTrue(way.isEnabled, "it goes on working beside the pad")
+        }
+        // Neither a pan beside the pad nor a tap around it is held up.
+        let other = UIPanGestureRecognizer(), press = UITapGestureRecognizer()
+        beside.addGestureRecognizer(other)
+        page.view.addGestureRecognizer(press)
+        for one in [other, press] {
+            XCTAssertEqual(keeper.delegate?.gestureRecognizer?(keeper, shouldBeRequiredToFailBy: one), false)
+        }
+        // The pad still gets every touch, and at once.
+        XCTAssertFalse(keeper.cancelsTouchesInView || keeper.delaysTouchesBegan || keeper.delaysTouchesEnded)
+        XCTAssertTrue(pad.gestureRecognizerShouldBegin(keeper))
+        // It has the finger as it lands. One that only began to follow it later would be too late.
+        let finger = Finger()
+        keeper.touchesBegan([finger], with: UIEvent())
+        XCTAssertTrue(keeper.finger === finger)
+        keeper.reset()
+        XCTAssertNil(keeper.finger, "ready for the next one")
+    }
 }

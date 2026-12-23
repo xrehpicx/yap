@@ -455,7 +455,7 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
         _ = try YapClipboardHistoryStore(store: store).capture("hello", now: start)
         try YapCustomStickerStore(store: store).addImage(Self.png(8, 8))
         try YapEmojiRecentsStore(store: store).record("🍕", now: start)
-        try store.updateKeyboardPowerPackPreferences { $0.hapticProfile = .whisper }
+        try store.updateKeyboardPowerPackPreferences { $0.glideTrail = .subtle }
         var checked: Set<String> = []
         for name in ["KeyboardClipboard", "KeyboardStickers", "KeyboardDrawers"] {
             let directory = folder.appendingPathComponent(name)

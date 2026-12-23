@@ -67,7 +67,7 @@ struct KeyboardThemePickerView: View {
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
             canvas = model.store.blankCanvasMode
-            bench.show(prefs.haptics, in: prefs)
+            bench.show(prefs.haptics, in: prefs, strength: model.settingsState.hapticStrength)
         }
         .onDisappear { bench.feedback.rest() }
     }

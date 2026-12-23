@@ -203,6 +203,7 @@ public extension YapSettingsCatalog {
             "keyboard.haptics.modifiers": key("haptic_modifiers", touch),
             "keyboard.haptics.trackpad": key("haptic_trackpad", touch),
             "keyboard.hapticTexture": feel("preset"),
+            "keyboard.feel.haptic": feel("strength"),
             "keyboard.clickHaptics": feel("intensity"),
             "keyboard.hapticSharpness": feel("sharpness"),
             "keyboard.keyUpHaptics": feel("key_up"),
