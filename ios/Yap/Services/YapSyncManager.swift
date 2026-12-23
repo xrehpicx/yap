@@ -27,6 +27,8 @@ final class YapSyncManager: ObservableObject {
         case failed(String)
     }
 
+    /// Sync History: what each sync changed here.
+    var journal: YapSyncJournal?
     @Published private(set) var state: YapSyncState
     @Published private(set) var activity: Activity = .idle
     @Published private(set) var discovered: [YapDiscoveredMac] = []
@@ -627,6 +629,7 @@ final class YapSyncManager: ObservableObject {
         defer { background.end() }
 
         let builtAt = Date()
+        finishInterruptedRevert()
         let cursor = store.loadSyncState()
         let changedAfter: Date? = full
             ? nil
@@ -911,7 +914,20 @@ final class YapSyncManager: ObservableObject {
         )
     }
 
+    /// A revert in Sync History that was cut short is carried out before anything here is read for a
+    /// sync, or the sync would save what it takes back over it.
+    @discardableResult
+    private func finishInterruptedRevert() -> Bool {
+        guard let journal, (try? journal.finishInterrupted()) == true else { return false }
+        yapLog(.sync, "journal.finished")
+        onDataMerged?()
+        return true
+    }
+
     private func apply(_ response: YapSyncResponse, builtAt: Date, reached: YapSyncEndpoint) {
+        let hasFinishedRevert = finishInterruptedRevert()
+        // What it put back was not in what the Mac has just been sent.
+        if hasFinishedRevert { syncAgainWhenDone = true }
         // Read local data again: a dictation may have landed while the request was in flight.
         let local = localSnapshot()
         var next = store.loadSyncState()
@@ -922,6 +938,30 @@ final class YapSyncManager: ObservableObject {
             deletedTurnIds: Set(next.deletedTurnIds ?? []),
             macClockOffset: next.primaryMac.flatMap { clockSkew[$0.id]?.offset } ?? 0
         )
+
+        // What this changes is written down first, with what was here before, so that it can be
+        // taken back. Without that nothing is changed, and the next sync offers it again.
+        if let journal {
+            do {
+                let mac = next.primaryMac
+                try journal.record(
+                    YapSyncJournal.changes(from: local, to: merged), deviceID: mac?.id.uuidString ?? "",
+                    deviceName: mac?.macName ?? response.macName, deviceSymbol: mac?.resolvedIconSymbolName ?? "laptopcomputer",
+                    // Only a Mac the user has paired gets here.
+                    trust: .ownDevice
+                )
+            } catch {
+                yapLog(.sync, "journal.failed", ["code": YapDiagnosticLog.code(for: error)])
+                // The journal cannot be opened while the iPhone is locked. That is no failure: what
+                // the Mac sent is offered again by the sync that runs when Yap is opened.
+                guard UIApplication.shared.isProtectedDataAvailable else {
+                    activity = .idle
+                    return
+                }
+                activity = .failed("Yap couldn’t write down what this sync would change, so nothing was changed. Try again.")
+                return
+            }
+        }
 
         var changed = false
         var isAllSaved = true
@@ -952,7 +992,7 @@ final class YapSyncManager: ObservableObject {
         if response.serverTime > 0, isAllSaved {
             next.lastServerTime = response.serverTime
         }
-        next.lastPushedAt = builtAt.timeIntervalSince1970
+        if !hasFinishedRevert { next.lastPushedAt = builtAt.timeIntervalSince1970 }
         next.lastSyncedAt = Date().timeIntervalSince1970
         next.lastErrorMessage = nil
         next.lastWorkingEndpoint = reached

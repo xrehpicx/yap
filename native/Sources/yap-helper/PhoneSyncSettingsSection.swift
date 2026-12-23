@@ -6,6 +6,7 @@ struct PhoneSyncSettingsSection: View {
     @ObservedObject var store: AppStore
     @ObservedObject private var model: PhoneSyncModel
     @State private var confirmUnpair: PhoneSyncDevice?
+    @State private var showsHistory = false
 
     init(store: AppStore) {
         _store = ObservedObject(wrappedValue: store)
@@ -96,6 +97,13 @@ struct PhoneSyncSettingsSection: View {
                     }
                 }
             }
+
+            LabeledContent {
+                Button("Show…") { showsHistory = true }.buttonStyle(MatteButtonStyle())
+            } label: {
+                Text("Sync History")
+                Text("What your iPhone and other Macs changed here. Take it back for 30 days.")
+            }
         } header: {
             Text("iPhone Sync")
         } footer: {
@@ -106,6 +114,9 @@ struct PhoneSyncSettingsSection: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { model.onRefresh?() }
+        .sheet(isPresented: $showsHistory, onDismiss: { store.peopleVoices.gate.leave() }) {
+            SyncHistorySheet(model: store.syncHistory)
+        }
         .alert(
             "Unpair iPhone?",
             isPresented: Binding(get: { confirmUnpair != nil }, set: { if !$0 { confirmUnpair = nil } }),

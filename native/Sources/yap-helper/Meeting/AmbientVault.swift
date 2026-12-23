@@ -618,12 +618,16 @@ enum AmbientVault {
     /// files kept, nothing half sealed. One already sealed keeps its sealed files, and whatever
     /// readable ones the caller had put beside them are for the caller to remove
     /// (`removeUnsealedArtifacts`). It never writes anything readable itself.
+    ///
+    /// - Parameter forgettingVoices: false leaves what it taught about voices to the caller, who
+    ///   seals many and calls `AmbientVoiceTraces.sweep` after the last.
     @discardableResult
     static func sealSession(
         in dir: URL,
         doc: MeetingTranscriptDocument? = nil,
         existingDEK: SymmetricKey? = nil,
-        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
+        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared,
+        forgettingVoices: Bool = true
     ) throws -> SymmetricKey {
         let folder = try SessionFolder(dir)
         let loadedDoc = doc ?? MeetingStore.loadTranscript(in: dir)
@@ -691,6 +695,9 @@ enum AmbientVault {
         if isNewlySealed, dir.deletingLastPathComponent().standardizedFileURL == MeetingStore.rootDirectory.standardizedFileURL {
             // Its words were searchable while it was readable.
             MeetingSearchIndex.shared.remove(id: sessionId)
+        }
+        if isNewlySealed, forgettingVoices {
+            AmbientVoiceTraces.sweep(root: dir.deletingLastPathComponent(), also: [sessionId, dir.lastPathComponent])
         }
         guard allRemoved else { throw AmbientVaultError.plaintextNotRemoved }
         return dek
@@ -791,6 +798,7 @@ enum AmbientVault {
 
         var count = 0
         var failed = 0
+        defer { AmbientVoiceTraces.sweep(root: root, includingDeleted: true) }
         for dir in children {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                   !MeetingStore.isSessionLocked(dir),
@@ -802,7 +810,7 @@ enum AmbientVault {
                   doc.status != .finalizing
             else { continue }
             do {
-                try sealSession(in: dir, doc: doc, existingDEK: nil, backend: backend)
+                try sealSession(in: dir, doc: doc, existingDEK: nil, backend: backend, forgettingVoices: false)
                 count += 1
             } catch {
                 failed += 1

@@ -79,6 +79,8 @@ final class AppStore: ObservableObject {
     enum Tab: String, CaseIterable, Identifiable {
         case home = "Home"
         case vibes = "Vibes"
+        /// People & Voices.
+        case people = "People"
         case history = "History"
         case settings = "Settings"
         /// Rendered as its own end-of-row tab with the on/off switch embedded (see `AmbientHeaderTab`).
@@ -87,7 +89,7 @@ final class AppStore: ObservableObject {
         var id: String { rawValue }
 
         /// Tabs drawn by the segmented `TabSwitcher`; `.ambient` sits after it.
-        static let primary: [Tab] = [.home, .vibes, .history, .settings]
+        static let primary: [Tab] = [.home, .vibes, .people, .history, .settings]
 
         var showsNearbyAmbientRail: Bool { self == .home || self == .ambient }
     }
@@ -971,6 +973,32 @@ final class AppStore: ObservableObject {
     @Published var trustedPeers: [TrustedPeer] = []
     /// iPhone Sync state, observed by its own Settings section only.
     let phoneSync = PhoneSyncModel()
+    /// People & Voices and Quick Sort. Reads nothing until the page is opened.
+    lazy var peopleVoices = PeopleVoicesModel()
+    /// Sync History, behind the same lock.
+    lazy var syncHistory = SyncHistoryModel(gate: peopleVoices.gate)
+    /// Quick Sort is to open in People & Voices, for one meeting or for all.
+    @Published var wantsQuickSort = false
+    var quickSortMeeting: String?
+    /// Whose details the editor on Home is to open with.
+    @Published var speakerEditorName: String?
+
+    func openPeople() {
+        showingSpeakerProfiles = false
+        selectedTab = .people
+    }
+
+    func openQuickSort(meeting: String? = nil) {
+        quickSortMeeting = meeting
+        openPeople()
+        wantsQuickSort = true
+    }
+
+    func openSpeakerEditor(named name: String) {
+        speakerEditorName = name
+        showingSpeakerProfiles = true
+        selectedTab = .home
+    }
     /// Nearby Macs asking to connect to this one, oldest first (drives the floating approval panel).
     @Published var pendingPairingRequests: [CollabPairingRequest] = []
     @Published var voiceprintSyncPhase: VoiceprintSyncPhase = .idle
@@ -2725,7 +2753,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
-        store.undoManager
+        store.selectedTab == .people && store.peopleVoices.batch != nil ? store.peopleVoices.undoManager : store.undoManager
     }
 
     private func syncWindowVisibilityState() {
@@ -2759,6 +2787,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             window = nil
         }
         syncWindowVisibilityState()
+        store.peopleVoices.endSorting()
+        store.peopleVoices.gate.leave()
         store.releaseWindowTransientCaches()
     }
 
@@ -3189,6 +3219,7 @@ struct MainWindowView: View {
                         UpdateBanner(store: store)
                             .transition(.opacity.combined(with: .offset(y: -6)))
                     }
+                    SortReminderBar(model: store.peopleVoices, tabSelection: store.tabSelection) { store.openQuickSort() }
                     // Each tab runs in its own isolated NSHostingView with AppKit `isHidden = !isActive`:
                     // instant tab switching while hidden tabs skip layout and SwiftUI graph diffing.
                     IsolatedTabContainerHost(
@@ -3209,6 +3240,9 @@ struct MainWindowView: View {
         .onChange(of: store.config.localLLMModel) { _, _ in store.refreshModelAvailability() }
         .onReceive(NotificationCenter.default.publisher(for: LocalImageGenerator.modelStatusDidChangeNotification)) { _ in
             store.refreshModelAvailability()
+        }
+        .onChange(of: store.isMainWindowVisibleOnScreen) { _, onScreen in
+            if onScreen, !store.showOnboarding { Task { @MainActor in await store.peopleVoices.windowOpened() } }
         }
         .environment(\.yapWindowOnScreen, store.isMainWindowVisibleOnScreen)
         .ignoresSafeArea()
@@ -3328,6 +3362,8 @@ private struct IsolatedTabContent: View, Equatable {
             HomeView(store: store, chrome: chrome)
         case .vibes:
             VibeInsightsView(store: store)
+        case .people:
+            PeopleHubView(store: store)
         case .history:
             HistoryView(store: store)
         case .settings:
@@ -3820,7 +3856,7 @@ private struct TabSwitcher: View {
                         .foregroundStyle(
                             active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
                         )
-                        .frame(width: 64, height: 22)
+                        .frame(width: 60, height: 22)
                         .background {
                             if active { activeThumb }
                         }

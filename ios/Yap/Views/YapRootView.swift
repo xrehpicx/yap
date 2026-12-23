@@ -86,6 +86,8 @@ struct YapRootView: View {
                 model.startAmbientAtLaunchIfAsked()
             }
         }
+        // Quick Sort, from People & Voices, a meeting or the reminder.
+        .modifier(YapQuickSortHost(people: model.people))
         // Yap's camera, wherever it was asked for.
         .modifier(YapCameraCaptureHost())
         // Silent Lip-Reading, from Dictation or asked for by Yap Keyboard.

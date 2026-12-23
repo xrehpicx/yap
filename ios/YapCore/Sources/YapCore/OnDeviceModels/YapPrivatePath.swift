@@ -39,9 +39,17 @@ final class YapPrivateFolder {
         var modified: Date
     }
 
+    /// When a file can be opened. The numbers are the kernel's.
+    enum Protection: Int32, Sendable {
+        /// `FileProtectionType.completeUnlessOpen`: not while the iPhone is locked, though a new one
+        /// can be made then. For voices, and for what a sync changed.
+        case unlessOpen = 2
+        /// `FileProtectionType.completeUntilFirstUserAuthentication`: also in the background, once
+        /// the iPhone has been unlocked since it was started.
+        case untilFirstUnlock = 3
+    }
+
     private static let draftSuffix = ".tmp"
-    /// The kernel's number for `FileProtectionType.completeUntilFirstUserAuthentication`.
-    private static let protectionClass: Int32 = 3
 
     private let descriptor: Int32
 
@@ -128,21 +136,50 @@ final class YapPrivateFolder {
     }
 
     /// What is in a file, `nil` when there is none.
-    func read(_ name: String) throws -> Data? {
+    ///
+    /// - Parameter protection: the least the file is to have. One that an earlier Yap wrote with less
+    ///   is given it now. When that fails it is read all the same, and tried again the next time.
+    func read(_ name: String, protection: Protection? = nil) throws -> Data? {
+        guard let opened = try openPlainFile(name) else { return nil }
+        defer { close(opened) }
+        let raised = protection.map { Self.raise(opened, to: $0) } ?? .notNeeded
+        let data = try FileHandle(fileDescriptor: opened, closeOnDealloc: false).readToEnd() ?? Data()
+        if raised != .notNeeded {
+            // A new file in its place can have it from the start.
+            if raised == .refused, let protection { try? write(data, to: name, protection: protection) }
+            // Written by the same Yap, with as little.
+            try? removeDrafts(of: name)
+        }
+        return data
+    }
+
+    /// Gives a file `protection` if it has less, without reading it.
+    func protect(_ name: String, _ protection: Protection) throws {
+        guard let opened = try openPlainFile(name) else { return }
+        defer { close(opened) }
+        if Self.raise(opened, to: protection) != .notNeeded { try? removeDrafts(of: name) }
+    }
+
+    /// Opens a file to read, `nil` when there is none. It is asked what it is once it is open, so it
+    /// is that one everything after is about, and never what a link leads to.
+    private func openPlainFile(_ name: String) throws -> Int32? {
         guard let opened = try Self.call(orNil: ENOENT, {
             openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         }) else { return nil }
-        defer { close(opened) }
-        // Asked of the open file, so it is the one that is read.
-        var info = stat()
-        try Self.call { fstat(opened, &info) }
-        _ = try Self.file(info)
-        return try FileHandle(fileDescriptor: opened, closeOnDealloc: false).readToEnd() ?? Data()
+        do {
+            var info = stat()
+            try Self.call { fstat(opened, &info) }
+            _ = try Self.file(info)
+            return opened
+        } catch {
+            close(opened)
+            throw error
+        }
     }
 
     /// Writes a file in one piece: the new one takes the old one's place when it is complete.
     /// Throws when something that is not a plain file has the name.
-    func write(_ data: Data, to name: String) throws {
+    func write(_ data: Data, to name: String, protection: Protection) throws {
         _ = try file(name)
         // A name of its own: the app and the keyboard may write at the same time.
         let draft = "\(name).\(UUID().uuidString)\(Self.draftSuffix)"
@@ -151,10 +188,8 @@ final class YapPrivateFolder {
         }
         defer { close(opened) }
         do {
-            // Before there is anything in it. A disk without protection classes is not an iPhone's.
-            guard fcntl(opened, F_SETPROTECTIONCLASS, Self.protectionClass) == 0 || errno == ENOTSUP || errno == ENOTTY else {
-                throw Problem.unusable
-            }
+            // Before there is anything in it.
+            try Self.protect(opened, protection)
             try FileHandle(fileDescriptor: opened, closeOnDealloc: false).write(contentsOf: data)
             try Self.call { fsync(opened) }
             _ = try file(name)
@@ -163,6 +198,27 @@ final class YapPrivateFolder {
             try? remove(draft)
             throw error
         }
+    }
+
+    private static func protect(_ file: Int32, _ protection: Protection) throws {
+        if fcntl(file, F_GETPROTECTIONCLASS) == protection.rawValue { return }
+        guard fcntl(file, F_SETPROTECTIONCLASS, protection.rawValue) != 0 else { return }
+        #if os(iOS) && !targetEnvironment(simulator)
+        throw Problem.unusable
+        #endif
+        // A Mac's disk, and so the Simulator's, may have no protection classes or refuse one.
+    }
+
+    private enum Raise { case notNeeded, done, refused }
+
+    /// Gives an open file `protection` unless it has that or more. The kernel's numbers go down as
+    /// the protection goes up.
+    private static func raise(_ file: Int32, to protection: Protection) -> Raise {
+        let current = fcntl(file, F_GETPROTECTIONCLASS)
+        // A disk without classes.
+        guard current >= 0, !(1...protection.rawValue).contains(current) else { return .notNeeded }
+        if fcntl(file, F_SETPROTECTIONCLASS, protection.rawValue) == 0 { return .done }
+        return [ENOTSUP, EINVAL, ENOTTY].contains(errno) ? .notNeeded : .refused
     }
 
     /// Removes a file, or a link and not what it leads to. Never a folder.

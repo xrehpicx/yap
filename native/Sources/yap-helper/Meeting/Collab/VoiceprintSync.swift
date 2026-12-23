@@ -271,24 +271,39 @@ enum VoiceprintSyncEngine {
     // MARK: Conversation
 
     /// Host side: answers list/push requests until the joiner finishes or disconnects.
+    ///
+    /// - Parameter isShut: whether People & Voices is locked here. Asked about every request, and
+    ///   once more before each answer leaves, as an answer has names in it too: a connection made
+    ///   while it was open stays only that long.
     static func serve(
         channel: CollabSecureChannel,
         peerName: String,
         peerId: String? = nil,
         root: URL = MeetingStore.rootDirectory,
         idleTimeout: TimeInterval = 300,
+        isVaultOn: @escaping @Sendable () async -> Bool = { false },
+        isShut: @escaping @Sendable () async -> Bool = { false },
         onApplied: (@Sendable (VoiceprintSyncApplyResult) async -> Void)? = nil
     ) async throws {
+        func checkIsOpen() async throws {
+            guard await isShut() else { return }
+            await channel.close()
+            throw CollabError.denied("People & Voices is locked.")
+        }
         while true {
             let message = try await channel.receiveMessage(timeout: idleTimeout)
+            try await checkIsOpen()
             switch message {
             case .voiceprintRequest(.listCards):
-                let cards = cards(from: SpeakerVoiceprintStore.load(root: root))
+                let cards = cards(from: AmbientVoiceTraces.shareable(root: root, isVaultOn: await isVaultOn()))
+                try await checkIsOpen()
                 try await channel.send(.voiceprintResponse(.cards(cards)))
             case .voiceprintRequest(.push(let cards)):
                 // Nobody on this Mac asked for them.
                 let result = receive(
                     cards, from: SyncPeer(id: peerId ?? "mac:\(peerName)", name: peerName, kind: .mac), accepted: false, root: root)
+                // It may have been locked meanwhile. What was held stays held, and nobody is told.
+                try await checkIsOpen()
                 try await channel.send(.voiceprintResponse(.pushResult(result)))
                 await onApplied?(result)
             case .voiceprintRequest(.finish):

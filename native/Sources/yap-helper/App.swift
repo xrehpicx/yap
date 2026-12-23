@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             VoiceLearningPolicy.shared.setVaultOn(config.ambientEncryptWithSecureEnclave)
             tellAgentContextOfAmbientVault()
             BilingualSubtitles.engine.setLocked(.vault, config.ambientEncryptWithSecureEnclave)
+            store?.peopleVoices.gate.setVaultOn(config.ambientEncryptWithSecureEnclave)
             BilingualSubtitles.configure(config)
             if config.ambientEncryptWithSecureEnclave, !oldValue.ambientEncryptWithSecureEnclave { dropPendingEdit() }
         }
@@ -824,8 +825,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    private var tracesTimer: Timer?
+
+    /// Receipts older than thirty days, and whatever of a sealed conversation could not be cleared
+    /// away when it was sealed. Yap runs for weeks, so not only when it starts.
+    private func forgetOldTraces() {
+        let isVaultOn = config.ambientEncryptWithSecureEnclave
+        DispatchQueue.global(qos: .utility).async {
+            SyncProvenanceLedger().removeExpiredContent()
+            AmbientVoiceTraces.sweep(includingDeleted: isVaultOn)
+        }
+    }
+
+    private func setUpPeopleVoices(_ store: AppStore) {
+        let people = store.peopleVoices
+        people.gate.setVaultOn(config.ambientEncryptWithSecureEnclave)
+        // Before the page or a sheet has drawn itself again, nothing more is shared with another Mac.
+        let gate = people.gate
+        collab.voiceSharing.isShut = { gate.isShut }
+        gate.watch { [weak self] isShut in if isShut { self?.collab.cancelVoiceprintSync() } }
+        forgetOldTraces()
+        tracesTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.forgetOldTraces() }
+        people.isBusyRecording = { [weak self] in
+            guard let self else { return false }
+            return self.meetingController.isRecording || !self.phase.isIdle
+        }
+        people.onChanged = { [weak self] in
+            guard let self else { return }
+            self.store?.reloadMeetings()
+            self.collab.refreshSelfVoiceCard()
+            self.refreshEnrolledSpeakerNamesIfStale(force: true)
+        }
+        people.onLearned = { [weak self] in
+            guard let self else { return }
+            let sensitivity = self.config.speakerMatchSensitivity
+            Task.detached(priority: .utility) { [weak self] in
+                guard MeetingStore.retroactivelyMatchSavedSessions(sensitivity: sensitivity).updatedSessions > 0 else { return }
+                await MainActor.run { [weak self] in
+                    self?.store?.meetingsRevision &+= 1
+                    self?.store?.reloadMeetings()
+                }
+            }
+        }
+        store.syncHistory.onChanged = { [weak self] in self?.reloadDataChangedOnDisk() }
+    }
+
+    /// `yap speakers`, `yap sync` and Sync History change files this app also keeps in memory.
+    private func reloadDataChangedOnDisk() {
+        applyConfig(Config.load(), persist: false)
+        learnedStore = LearnedStore.load()
+        learnedDidChange()
+        store?.reloadMeetings()
+    }
+
     private func setupStoreAndWindow() {
         let store = AppStore(config: config, state: state)
+        setUpPeopleVoices(store)
         store.onTogglePaused = { [weak self] paused in
             guard let self else { return }
             let previous = self.config.paused
@@ -5686,11 +5741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     reply(MeetingIPCResponse(ok: data != nil, sessionId: nil,
                         message: data.flatMap { String(data: $0, encoding: .utf8) }, error: nil))
                 case "reload-data":
-                    // `yap speakers` and `yap sync` change files this app also keeps in memory.
-                    self.applyConfig(Config.load(), persist: false)
-                    self.learnedStore = LearnedStore.load()
-                    self.learnedDidChange()
-                    self.store?.reloadMeetings()
+                    self.reloadDataChangedOnDisk()
                     reply(MeetingIPCResponse(ok: true, sessionId: nil, message: "Reloaded.", error: nil))
                 case "ambient-status":
                     let snap = self.ambientController.snapshot

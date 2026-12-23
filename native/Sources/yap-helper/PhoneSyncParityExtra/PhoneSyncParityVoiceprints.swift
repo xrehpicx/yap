@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Named voiceprints, both ways. The record and its merge are the same on the iPhone
@@ -201,6 +202,25 @@ struct PhoneSyncVoiceprintLedger {
         /// The store's own `updatedAt` for the profile when `record` was agreed. Nil when the
         /// record has no profile of its own here: it is then never taken for a deleted one.
         var profileUpdatedAt: String?
+        /// What the profile itself was then (`digest`): two changes can have the same date, which
+        /// counts whole seconds. Nil in a file from before this was noted.
+        var profileDigest: String?
+
+        /// Whether `profile` is still as it was when `record` was agreed.
+        func isAbout(_ profile: SpeakerVoiceprintStore.Entry) -> Bool {
+            guard profileUpdatedAt == profile.updatedAt else { return false }
+            if let profileDigest { return profileDigest == PhoneSyncVoiceprintLedger.digest(profile) }
+            // It cannot be told, unless the voice is the very one that was sent.
+            return record.displayName == profile.name && record.embedding == YapVoiceprintSyncRecord.unit(profile.centroid)
+        }
+    }
+
+    /// Changes with everything a record has of a profile.
+    static func digest(_ profile: SpeakerVoiceprintStore.Entry) -> String {
+        var hash = SHA256()
+        hash.update(data: Data("\(profile.name.utf8.count) \(profile.name) \(profile.sampleCount)".utf8))
+        for value in profile.centroid { withUnsafeBytes(of: value.bitPattern.littleEndian) { hash.update(bufferPointer: $0) } }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     var root: URL = MeetingStore.rootDirectory
@@ -243,6 +263,13 @@ struct PhoneSyncVoiceprintLedger {
         return applied.map(\.record)
     }
 
+    /// Takes over what the profiles are now: a voice that has changed or gone here is not kept as it
+    /// was until an iPhone next asks.
+    func refresh() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        _ = try update(from: "") { $0 }
+    }
+
     private func readLedger() throws -> [Item] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         return try JSONDecoder().decode([Item].self, from: Data(contentsOf: url))
@@ -278,7 +305,7 @@ struct PhoneSyncVoiceprintLedger {
             items[id] = Item(record: gone, profileUpdatedAt: nil)
         }
         for profile in profiles where !Self.isCleared(profile) {
-            if let item = items[profile.id], item.profileUpdatedAt == profile.updatedAt || item.record.isDeleted { continue }
+            if let item = items[profile.id], item.record.isDeleted || item.isAbout(profile) { continue }
             let version = items[profile.id].map {
                 min(YapVoiceprintSyncRecord.maxSyncVersion, $0.record.syncVersion + 1)
             } ?? 1
@@ -289,7 +316,7 @@ struct PhoneSyncVoiceprintLedger {
                 updatedAt: min(changed, time), syncVersion: version, isDeleted: false)
             // A voice from another model (192 numbers, say) stays on this Mac.
             guard let valid = record.validated(now: time) else { continue }
-            items[profile.id] = Item(record: valid, profileUpdatedAt: profile.updatedAt)
+            items[profile.id] = Item(record: valid, profileUpdatedAt: profile.updatedAt, profileDigest: Self.digest(profile))
         }
         return items.values.sorted { $0.record.id < $1.record.id }
     }
@@ -340,7 +367,8 @@ struct PhoneSyncVoiceprintLedger {
                 syncedFrom: peer)
             if let index {
                 guard SpeakerVoiceprintStore.acceptsEmbedding(record.embedding, into: entries[index]) else {
-                    kept.append(Item(record: record, profileUpdatedAt: before[record.id]?.profileUpdatedAt))
+                    let item = before[record.id]
+                    kept.append(Item(record: record, profileUpdatedAt: item?.profileUpdatedAt, profileDigest: item?.profileDigest))
                     continue
                 }
                 var samples = entries[index].samples.filter { $0.id != sample.id }
@@ -365,6 +393,11 @@ struct PhoneSyncVoiceprintLedger {
             kept.append(Item(record: record, profileUpdatedAt: changedAt))
         }
         if changed {
+            // As they are read again: a save leaves out samples that do not fit.
+            let saved = Dictionary(SpeakerVoiceprintStore.asSaved(entries).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for i in kept.indices where kept[i].profileUpdatedAt != nil && kept[i].record != before[kept[i].record.id]?.record {
+                if let entry = saved[kept[i].record.id], entry.updatedAt == kept[i].profileUpdatedAt { kept[i].profileDigest = Self.digest(entry) }
+            }
             try saving(profiles, entries) { try SpeakerVoiceprintStore.saveThrowing(entries, root: root) }
         }
         return kept

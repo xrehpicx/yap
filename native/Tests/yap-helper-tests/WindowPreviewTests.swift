@@ -804,6 +804,23 @@ final class WindowPreviewTests: XCTestCase {
                         deviceId: device.deviceId, deviceName: "Raj’s iPhone", tokenHash: "", pairedAt: 0)])
                 store.resourcePreviewDeviceID = device.deviceId
             }),
+            ("people-hub", CGSize(width: 780, height: 560), { store in
+                store.selectedTab = .people
+                store.peopleVoices = .preview(Self.samplePeople())
+            }),
+            ("people-hub-narrow", CGSize(width: 580, height: 560), { store in
+                store.selectedTab = .people
+                store.peopleVoices = .preview(Self.samplePeople())
+            }),
+            ("people-quick-sort", CGSize(width: 780, height: 620), { store in
+                store.selectedTab = .people
+                store.peopleVoices = .preview(Self.samplePeople(), sorting: true)
+            }),
+            ("people-locked", Self.compact, { store in
+                store.selectedTab = .people
+                store.peopleVoices = .preview(Self.samplePeople())
+                store.peopleVoices.gate.setVaultOn(true)
+            }),
             ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in
                 store.setPreviewSpeakerProfiles([
                     SpeakerVoiceprintStore.Entry(id: "me", name: "Alex", samples: [
@@ -1280,6 +1297,40 @@ final class WindowPreviewTests: XCTestCase {
     // MARK: - Helpers
 
     private static let compact = CGSize(width: 680, height: 400)
+
+    private static func samplePeople() -> QuickSortDesk.Contents {
+        let day = Date().addingTimeInterval(-2 * 86_400)
+        func person(_ id: String, _ name: String, _ samples: Int, _ answers: [Bool], isSelf: Bool = false) -> QuickSortDesk.Person {
+            QuickSortDesk.Person(
+                entry: .init(id: id, name: name, samples: (0..<samples).map { _ in .init(label: "x", embedding: [1, 0]) }, isSelf: isSelf),
+                strength: YapVoiceStrength(samples: samples),
+                conversations: samples == 0 ? [] : [.init(
+                    id: "c-\(id)", title: "Design review", at: day, isAmbient: false, speakerId: "S1", talkShare: 0.42, turnCount: 17)],
+                record: YapRecognitionRecord(answers: answers), habits: PersonHabits())
+        }
+        var contents = QuickSortDesk.Contents()
+        contents.you = person("me", "Alex", 4, [], isSelf: true)
+        contents.people = [
+            person("h", "Hitesh", 9, Array(repeating: true, count: 41) + [false, false, false]),
+            person("p", "Priya Raghunathan-Montgomery", 2, [true]), person("m", "Maya", 0, []),
+        ]
+        func voice(_ n: Int, _ score: Double?) -> YapUnsortedVoice {
+            YapUnsortedVoice(
+                id: "s\(n):S1", conversationID: "s\(n)", heardAt: day, speechSeconds: 40 - Double(n), turnCount: 17 - n,
+                candidates: score.map { [YapVoiceCandidate(personID: "h", name: "Hitesh", score: $0)] } ?? [])
+        }
+        contents.cards = YapQuickSort.cards([voice(1, 0.67)])
+            + (2..<12).map { YapVoiceGroup([voice($0, $0 % 3 == 0 ? 0.6 : nil)]) }
+        for card in contents.cards {
+            contents.voices[card.id] = .init(
+                id: card.id, conversationTitle: "Design review", heardAt: day, clips: [],
+                quotes: ["Can we move the launch to Friday?", "I’ll send the deck tonight."], isClean: true, turnCount: 17)
+        }
+        contents.proposals = [.init(
+            id: "s20:S2", kind: .assign, operationId: "op", agent: "claude", name: "Ben", conversationTitle: "Standup", turnCount: 6,
+            isClean: true)]
+        return contents
+    }
 
     private static func entry(_ text: String, raw: String? = nil, at date: Date, ms: Double, delivery: String = "pasted")
         -> HistoryEntry

@@ -331,7 +331,7 @@ struct YourVoiceIDCard: View {
                     Spacer(minLength: 6)
                     idleActions(hasVoice: profile?.hasVoiceprint == true)
                 }
-                stateDetail
+                SelfVoiceEnrollmentStatus(store: store)
             }
         }
     }
@@ -351,8 +351,13 @@ struct YourVoiceIDCard: View {
         }
     }
 
-    @ViewBuilder
-    private var stateDetail: some View {
+}
+
+/// The sentence to read, the ten seconds, and how it went. On every page that can start it.
+struct SelfVoiceEnrollmentStatus: View {
+    @ObservedObject var store: AppStore
+
+    @ViewBuilder var body: some View {
         switch store.selfVoiceEnrollment {
         case .idle:
             if store.isRecordingMeeting {
@@ -414,7 +419,14 @@ struct VoiceprintSyncSheet: View {
     @State private var pullIds: Set<String> = []
     @State private var pushIds: Set<String> = []
     @State private var reviewSeeded = false
+    @ObservedObject private var gate: PeoplePrivacyGate
     @Environment(\.colorScheme) private var scheme
+
+    init(store: AppStore, onClose: @escaping () -> Void) {
+        self.store = store
+        self.onClose = onClose
+        gate = store.peopleVoices.gate
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -441,9 +453,18 @@ struct VoiceprintSyncSheet: View {
 
             Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
-            content
-                .padding(16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if gate.isShut {
+                PeopleLockedView(gate: gate)
+            } else {
+                content
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .onChange(of: gate.isShut) { _, shut in
+            guard shut else { return }
+            (pullIds, pushIds) = ([], [])
+            store.onCancelVoiceprintSync?()
         }
         .frame(width: 460, height: 470)
         .background(Palette.paper(scheme))
