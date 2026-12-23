@@ -19,9 +19,12 @@ struct YapSilentTypingSettingsView: View {
 private struct YapSilentTypingPage: View {
     @ObservedObject var session: YapStudioSession
     @EnvironmentObject private var model: YapAppModel
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var pocket = YapPocketService.shared
     @State private var isConfirmingEmpty = false
     @State private var isConfirmingReset = false
+    /// Privacy Lock is off, and no settings were ever saved that say so: the user is asked.
+    @State private var needsConfirmation = false
 
     private var config: YapSilentTypingConfig { session.customization.silent }
 
@@ -34,7 +37,10 @@ private struct YapSilentTypingPage: View {
             resetSection
         }
         .yapSettingsPage()
-        .onChange(of: hasSensorOn, initial: true) { saveLockForSensors() }
+        .onAppear { checkLock() }
+        .onChange(of: hasSensorOn) { checkLock() }
+        .onChange(of: model.settings.privacyLockEnabled) { checkLock() }
+        .onChange(of: scenePhase) { checkLock() }
     }
 
     // MARK: - Shorthand
@@ -90,6 +96,18 @@ private struct YapSilentTypingPage: View {
 
     private var sensorSection: some View {
         Section {
+            if needsConfirmation {
+                VStack(alignment: .leading, spacing: 10) {
+                    YapStudioLabel(
+                        title: "Use Sensors?",
+                        note: "Privacy Lock is off, so what you switch on here can listen and use the camera. Turn the lock on in Settings at any time to stop it."
+                    )
+                    Button("Use Sensors") { confirmLockIsOff() }
+                        .buttonStyle(YapPrimaryButtonStyle())
+                        .accessibilityIdentifier("silent_sensors_confirm")
+                }
+                .padding(.vertical, 4)
+            }
             toggle(.murmur, "Murmur", "Hold the iPhone to your ear like a call and whisper. The words wait for Insert")
                 .yapSettingRow("silent_murmur")
             toggle(.murmurInhale, "Inhale Whisper", "Whisper on the breath in, quieter still. Experimental")
@@ -112,7 +130,7 @@ private struct YapSilentTypingPage: View {
             } label: {
                 YapStudioLabel(title: "Calibrate Backbeat", note: "10 taps to learn your grip")
             }
-            .disabled(!config.isOn(.backbeat))
+            .disabled(!config.isOn(.backbeat) || needsConfirmation)
             .yapSettingRow("silent_calibrate")
         } header: {
             Text("Sensors (Beta)")
@@ -121,6 +139,9 @@ private struct YapSilentTypingPage: View {
                 Text("Murmur and Backbeat need Full Access, and the microphone and motion sensor that only Yap has. In other apps they work while Voice Bridge or Ambient Listening is on.")
                 if hasSensorOn, model.settings.privacyLockEnabled {
                     warning("None of these work while Privacy Lock is on.")
+                }
+                if needsConfirmation {
+                    warning("None of these work until you tap Use Sensors at the top of this section.")
                 }
                 if config.isOn(.backbeat) {
                     warning("If Double Tap is set in iOS Settings → Accessibility → Touch → Back Tap, two quick taps do that as well as type a period. Turn it off there, or use Backbeat for single Spaces.")
@@ -135,10 +156,16 @@ private struct YapSilentTypingPage: View {
 
     private var hasSensorOn: Bool { [.murmur, .lipTaps, .glance, .backbeat].contains { config.isOn($0) } }
 
-    /// The sensors go by a Privacy Lock that is saved as off. On a new install nothing is saved yet, and
-    /// they would never start: what Yap goes by, with the lock off, is saved then.
-    private func saveLockForSensors() {
-        if hasSensorOn, model.store.hasNeverSavedSettings, !model.settings.privacyLockEnabled { model.saveSettings() }
+    /// The sensors go by a Privacy Lock that is saved as off. Where nothing is saved, on a new install or
+    /// because it was lost, they stay off until the user has said so: a switch here never does.
+    private func checkLock() {
+        needsConfirmation = hasSensorOn && !model.settings.privacyLockEnabled && model.store.hasNeverSavedSettings
+    }
+
+    /// The user said that Privacy Lock is to be off.
+    private func confirmLockIsOff() {
+        if model.store.hasNeverSavedSettings, !model.settings.privacyLockEnabled { model.saveSettings() }
+        checkLock()
     }
 
     private func warning(_ text: String) -> some View {

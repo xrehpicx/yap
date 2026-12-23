@@ -759,6 +759,135 @@ final class YapSilentSensorsTests: XCTestCase {
         XCTAssertTrue(try body("private func runs(", in: service).contains("app.store.isPrivacyLockConfirmedOff()"))
     }
 
+    /// Counts what a camera is told, on whichever queue.
+    private final class Camera: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls: [String] = []
+        var told: [String] { lock.withLock { calls } }
+        func tell(_ call: String) { lock.withLock { calls.append(call) } }
+    }
+
+    func testACameraStoppedWhileItsStartWaitsNeverStarts() {
+        let queue = DispatchQueue(label: "yap.tests.lip-camera"), camera = Camera()
+        let capture = YapLipCaptureSwitch(queue: queue)
+        func start(_ name: String) {
+            capture.start { camera.tell("prepare \(name)"); return true } run: { camera.tell("run \(name)") }
+        }
+        queue.suspend()
+        start("a")
+        XCTAssertFalse(capture.isLive, "not before it runs")
+        capture.stop { camera.tell("halt") }
+        queue.resume()
+        queue.sync {}
+        XCTAssertEqual(camera.told, ["halt"], "not even made ready")
+        XCTAssertFalse(capture.isLive)
+
+        // Of two starts with a stop between them, only the last one counts.
+        queue.suspend()
+        start("b")
+        capture.stop { camera.tell("halt") }
+        start("c")
+        queue.resume()
+        queue.sync {}
+        XCTAssertEqual(camera.told, ["halt", "halt", "prepare c", "run c"])
+        XCTAssertTrue(capture.isLive)
+    }
+
+    func testACameraStoppedWhileItIsMadeReadyNeverStarts() {
+        let queue = DispatchQueue(label: "yap.tests.lip-camera"), camera = Camera()
+        let capture = YapLipCaptureSwitch(queue: queue)
+        let isPreparing = DispatchSemaphore(value: 0), mayGoOn = DispatchSemaphore(value: 0)
+        capture.start {
+            isPreparing.signal()
+            mayGoOn.wait()
+            return true
+        } run: { camera.tell("run") }
+        isPreparing.wait()
+        capture.stop { camera.tell("halt") }
+        mayGoOn.signal()
+        queue.sync {}
+        XCTAssertEqual(camera.told, ["halt"])
+        XCTAssertFalse(capture.isLive)
+
+        capture.start { false } run: { camera.tell("run") }
+        queue.sync {}
+        XCTAssertEqual(camera.told, ["halt"], "it could not be made ready")
+        XCTAssertFalse(capture.isLive)
+    }
+
+    func testPicturesAreTurnedAwayAsSoonAsTheCameraIsStopped() {
+        let queue = DispatchQueue(label: "yap.tests.lip-camera"), camera = Camera()
+        let capture = YapLipCaptureSwitch(queue: queue)
+        func picture() { if capture.isLive { camera.tell("picture") } }
+        picture()
+        capture.start { camera.tell("run") }
+        queue.sync {}
+        picture()
+        XCTAssertEqual(camera.told, ["run", "picture"])
+        // The camera itself is still running: its queue has not come to the stop.
+        queue.suspend()
+        capture.stop { camera.tell("halt") }
+        picture()
+        XCTAssertEqual(camera.told, ["run", "picture"])
+        queue.resume()
+        queue.sync {}
+        picture()
+        XCTAssertEqual(camera.told, ["run", "picture", "halt"])
+    }
+
+    /// Both cameras ask before they do anything with a picture, and again with what was read in it.
+    func testTheCamerasGoByTheSwitch() throws {
+        let engines = try source("Yap/Services/YapLipCaptureEngines.swift")
+        let arkit = try XCTUnwrap(engines.range(of: "final class YapLipTrueDepthSource")).lowerBound
+        let camera = String(engines[try XCTUnwrap(engines.range(of: "final class YapLipCameraSource")).lowerBound..<arkit])
+        XCTAssertTrue(try body("func start()", in: camera).contains("capture.start {"))
+        XCTAssertTrue(try body("func stop()", in: camera).contains("{\n        capture.stop {"))
+        for call in ["session.startRunning()", "session.stopRunning()"] {
+            XCTAssertEqual(camera.components(separatedBy: call).count, 2, call)
+        }
+        XCTAssertFalse(camera.contains(" queue.async"), "nothing goes past the switch")
+        let picture = try body("func captureOutput(_ output: AVCaptureOutput, didOutput", in: camera)
+        XCTAssertTrue(picture.contains("{\n        guard capture.isLive, "))
+        XCTAssertTrue(picture.contains("if capture.isLive { events.observed(observation) }"))
+
+        let depth = String(engines[arkit...])
+        XCTAssertTrue(try body("func stop()", in: depth).contains("{\n        isLive.withLock { $0 = false }\n        session.pause()"))
+        let frame = try body("func session(_ session: ARSession, didUpdate", in: depth)
+        XCTAssertTrue(frame.contains("{\n        guard isLive.withLock({ $0 }) else { return }"))
+        XCTAssertTrue(frame.contains("if isLive.withLock({ $0 }) { events.observed(observation) }"))
+    }
+
+    /// The settings may be gone from an iPhone that was locked: no switch says that the lock is off.
+    func testASensorSwitchNeverSavesTheLock() throws {
+        let page = try source("Yap/Views/YapSilentTypingSettingsView.swift")
+        XCTAssertEqual(page.components(separatedBy: "saveSettings(").count, 2)
+        XCTAssertTrue(try body("private func confirmLockIsOff()", in: page).contains(
+            "if model.store.hasNeverSavedSettings, !model.settings.privacyLockEnabled { model.saveSettings() }"))
+        XCTAssertEqual(page.components(separatedBy: "confirmLockIsOff()").count, 3, "the button, and nothing else")
+        XCTAssertTrue(page.contains("Button(\"Use Sensors\") { confirmLockIsOff() }"))
+    }
+
+    /// Both copies lost, and only the record of an earlier lock left: no sensor runs.
+    func testNoSensorRunsWhereALockedInstallLostItsSettings() throws {
+        let folder = try folder(), suite = "yap.tests.sensors.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        var settings = YapSettings()
+        settings.privacyLockEnabled = true
+        XCTAssertTrue(store.saveSettings(settings))
+        for file in try files(in: folder) where file.contains("settings") && !file.hasSuffix(".lock") {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+        }
+        defaults.removePersistentDomain(forName: suite)
+        XCTAssertTrue(try files(in: folder).contains { $0.hasSuffix(".lock") })
+        XCTAssertTrue(store.hasNeverSavedSettings)
+        XCTAssertFalse(store.isPrivacyLockConfirmedOff())
+        for sensor in [YapSilentFeature.murmur, .lipTaps, .glance, .backbeat] {
+            XCTAssertFalse(gate([sensor]).config.runs(sensor, isPrivacyLockConfirmedOff: store.isPrivacyLockConfirmedOff()))
+        }
+    }
+
     func testAMurmurIsKeptNowhere() throws {
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
         let start = try XCTUnwrap(bridge.range(of: "    private func deliverDictation("))
