@@ -4,11 +4,13 @@ import YapCore
 /// The Meetings tab. One navigation stack, and at its top a switch between its two halves:
 ///
 ///   Meetings    record one, and every meeting there is: recorded here or sent by the Mac
-///   Dictation   the microphone, and what was dictated
+///   Dictation   the microphone, what was dictated, and the notes
 ///
-/// A meeting opens `MeetingDetailView`; the one being recorded opens `LiveMeetingView`.
+/// A meeting opens `MeetingDetailView`; the one being recorded opens `LiveMeetingView`. Notes
+/// open on their wall (`NotesWallView`), and a note grows out of its place there.
 struct MeetingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
+    @Namespace private var notePapers
 
     var body: some View {
         // The pages are on the model's `meetingsNavigation`, so a link can replace them: a page
@@ -44,12 +46,20 @@ struct MeetingsTabView: View {
                     LiveMeetingView(path: $model.meetingsNavigation.path)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
+                case .notes:
+                    NotesWallView(notes: model.notes, papers: notePapers) { id in
+                        model.meetingsNavigation.path.append(.note(id))
+                    }
+                case .note(let id):
+                    NotePageView(model: model, noteID: id)
+                        .yapNoteZoom(from: id, in: notePapers)
                 }
             }
         }
-        // Dictation is the root of the stack: it is never shown under a meeting.
+        // Dictation is the root of the stack: it is never shown under a meeting. Under its own
+        // notes it is, when a link asked for them.
         .onChange(of: model.meetingsSegment) { _, segment in
-            if segment == .dictation, !model.meetingsNavigation.path.isEmpty {
+            if segment == .dictation, !model.meetingsNavigation.path.allSatisfy(\.isNotes) {
                 model.meetingsNavigation.path = []
             }
         }
