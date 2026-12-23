@@ -231,18 +231,21 @@ public struct YapMacParityAPI: Sendable {
         guard !mac.token.isEmpty else { return .failure(.unauthorized) }
         let ping = YapHTTPRequest(method: "GET", path: "/v1/ping")
         let transport = transport
-        let timeout = YapComputeTiming.probeTimeout
-        let connectTimeout = min(timeout, connectTimeout)
-        for endpoint in Self.candidates(of: mac, preferring: preferred) {
-            if Task.isCancelled { return .failure(.cancelled) }
-            let answer = await YapComputeOffloader.within(timeout) { () -> YapHTTPResponse? in
-                try? await transport.send(ping, to: endpoint, timeout: timeout, connectTimeout: connectTimeout)
+        let candidates = Self.candidates(of: mac, preferring: preferred)
+        let probe = YapComputeTiming.probeTimeout
+        let found = try? await YapProximity.walk(
+            candidates, timeout: probe * Double(candidates.count), connectTimeout: connectTimeout,
+            isUnreachable: { !($0 is CancellationError) }
+        ) { endpoint, left, connect in
+            let time = min(left, probe)
+            let answer = await YapComputeOffloader.within(time) { () -> YapHTTPResponse? in
+                try? await transport.send(ping, to: endpoint, timeout: time, connectTimeout: min(time, connect))
             }
-            if let response = answer ?? nil, YapMacParityFailure.of(response) == nil,
-               let found = try? JSONDecoder().decode(YapSyncPing.self, from: response.body), found.isYap {
-                return .success(endpoint)
-            }
+            guard let response = answer ?? nil, YapMacParityFailure.of(response) == nil,
+                  let found = try? JSONDecoder().decode(YapSyncPing.self, from: response.body), found.isYap
+            else { throw YapPeerSyncError.notYap }
         }
+        if let found { return .success(found.endpoint) }
         return .failure(Task.isCancelled ? .cancelled : .offline)
     }
 
@@ -265,7 +268,7 @@ public struct YapMacParityAPI: Sendable {
         guard let request = Self.request(path, body: body, token: mac.token) else { return .failure(.invalidRequest) }
         if Task.isCancelled { return .failure(.cancelled) }
         let transport = transport
-        let connectTimeout = min(timeout, connectTimeout)
+        let connectTimeout = YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: timeout)
         let answer = await YapComputeOffloader.within(timeout) { () -> Result<YapHTTPResponse, YapMacParityFailure> in
             do {
                 return .success(try await transport.send(request, to: endpoint, timeout: timeout, connectTimeout: connectTimeout))
@@ -382,20 +385,21 @@ public struct YapMacParityAPI: Sendable {
         let connectTimeout = connectTimeout
         typealias Exchanged = Result<(YapHTTPResponse, YapSyncEndpoint), YapMacParityFailure>
         let answer = await YapComputeOffloader.within(timeout) { () -> Exchanged in
-            for endpoint in candidates {
-                if Task.isCancelled { return .failure(.cancelled) }
-                do {
-                    let response = try await transport.send(
-                        request, to: endpoint, timeout: timeout, connectTimeout: min(timeout, connectTimeout)
-                    )
-                    return .success((response, endpoint))
-                } catch {
-                    if error is CancellationError { return .failure(.cancelled) }
-                    let failure = YapMacComputeAPI.failure(for: error)
-                    guard failure == .unreachable else { return .failure(YapMacParityFailure(failure)) }
-                }
+            do {
+                return .success(try await YapProximity.walk(
+                    candidates, timeout: timeout, connectTimeout: connectTimeout,
+                    isUnreachable: { !($0 is CancellationError) && YapMacComputeAPI.failure(for: $0) == .unreachable }
+                ) { endpoint, left, connect in
+                    try await transport.send(request, to: endpoint, timeout: left, connectTimeout: connect)
+                })
+            } catch YapProximity.WalkFailure.outOfTime {
+                return .failure(.timeout)
+            } catch YapProximity.WalkFailure.unreachable {
+                return .failure(.offline)
+            } catch {
+                if error is CancellationError { return .failure(.cancelled) }
+                return .failure(YapMacParityFailure(YapMacComputeAPI.failure(for: error)))
             }
-            return .failure(.offline)
         }
         if Task.isCancelled { return .failure(.cancelled) }
         return answer ?? .failure(.timeout)

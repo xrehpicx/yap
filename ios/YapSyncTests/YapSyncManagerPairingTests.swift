@@ -36,8 +36,38 @@ final class YapSyncManagerPairingTests: XCTestCase {
         private let window = E2EE.ReplayWindow()
         private var _mood = Mood.sealed(200)
         private var _requests: [YapHTTPRequest] = []
+        /// For pairing: the token it hands out, its own key, and the tries under way.
+        private let token: String
+        private let lasting = YapPhoneSyncPairV2.PrivateKey()
+        private var sessions: [YapPhoneSyncPairV2.MacSession] = []
+        private var _codes: [String] = []
+        /// The number this Mac shows, for each iPhone that knew the PIN.
+        var codes: [String] { lock.withLock { _codes } }
 
-        init(token: String) { keys = E2EE.Keys(token: token) }
+        init(token: String) {
+            self.token = token
+            keys = E2EE.Keys(token: token)
+        }
+
+        private func pairing(_ request: YapHTTPRequest) throws -> YapHTTPResponse? {
+            switch request.path {
+            case YapPhoneSyncPairV2.challengePath:
+                let session = try YapPhoneSyncPairV2.MacSession(
+                    answering: JSONDecoder().decode(YapPhoneSyncPairV2.ChallengeRequest.self, from: request.body),
+                    pin: "731904", macId: "mac-id", lasting: lasting)
+                lock.withLock { sessions.append(session) }
+                return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(session.response))
+            case YapPhoneSyncPairV2.finishPath:
+                let phone = try XCTUnwrap(lock.withLock { sessions.popLast() }).verify(
+                    JSONDecoder().decode(YapPhoneSyncPairV2.FinishRequest.self, from: request.body))
+                lock.withLock { _codes.append(phone.matchCode) }
+                var grant = YapSyncPairResponse(token: token, macName: "MacBook", host: "", port: 48391, macId: "mac-id")
+                grant.macE2EEPubKey = lasting.publicKey.rawRepresentation
+                return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(phone.seal(JSONEncoder().encode(grant))))
+            default:
+                return nil
+            }
+        }
 
         var mood: Mood {
             get { lock.withLock { _mood } }
@@ -47,6 +77,7 @@ final class YapSyncManagerPairingTests: XCTestCase {
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
             lock.withLock { _requests.append(request) }
+            if let answer = try pairing(request) { return answer }
             let says = ["x-yap-e2ee": "2"]
             guard case .sealed(let status) = mood else { return YapHTTPResponse(status: 401, headers: says) }
             guard let raw = E2EE.Header.raw(inAuthorization: request.headers["Authorization"]) else {
@@ -175,6 +206,59 @@ final class YapSyncManagerPairingTests: XCTestCase {
         await manager.syncNow(full: false)
         XCTAssertEqual(pins.count, 0)
         assertPaired(manager, false)
+    }
+
+    // MARK: - Pairing with a Mac nearby
+
+    /// The whole of it, as the pairing sheet does it: nothing is kept, and nothing is sent but the
+    /// pairing itself, before the user has said that the numbers are the same.
+    func testAMacNearbyIsKeptOnlyOnceTheNumbersAreTheSame() async throws {
+        let nearby = YapSyncEndpoint(bonjourName: "MacBook")
+        var state = store.loadSyncState()
+        state.removePairedMac(id: macID)
+        store.saveSyncState(state)
+        tokens.deleteToken(for: macID)
+        let (manager, _) = launch()
+        XCTAssertFalse(manager.isPaired)
+
+        for same in [false, true] {
+            let pairing = Task { try await manager.pair(with: nearby, pin: "731904") }
+            await settle { manager.pairingMatchCode != nil }
+            await settle { self.mac.codes.count == (same ? 2 : 1) }
+            XCTAssertEqual(manager.pairingMatchCode, mac.codes.last)
+            XCTAssertFalse(manager.isPaired)
+            XCTAssertTrue(store.loadSyncState().macs.isEmpty)
+            XCTAssertFalse(mac.requests.contains { $0.path == "/v1/sync" })
+            manager.answerPairingMatch(same)
+            let result = await pairing.result
+            XCTAssertNil(manager.pairingMatchCode)
+            guard same else {
+                XCTAssertThrowsError(try result.get())
+                XCTAssertFalse(manager.isPaired)
+                XCTAssertEqual(pins.count, 0)
+                continue
+            }
+            let id = try result.get()
+            XCTAssertEqual(tokens.loadToken(for: id), token)
+        }
+        let kept = try XCTUnwrap(store.loadSyncState().primaryMac)
+        XCTAssertTrue(kept.e2eeRequired)
+        XCTAssertNotNil(kept.macE2EEPubKey)
+        XCTAssertNil(kept.lastHost)
+        XCTAssertEqual(kept.endpointCandidates(), [nearby])
+        XCTAssertEqual(pins.count, 1)
+        XCTAssertTrue(mac.requests.contains { $0.path == "/v1/sync" }, "synced right away")
+
+        // The Keychain lost the pin, and the first thing after launch is a request.
+        pins = Pins()
+        let relaunched = launch().manager
+        XCTAssertEqual(pins.count, 1)
+        await relaunched.syncNow(full: false)
+        XCTAssertEqual(relaunched.activity, .idle)
+        for request in mac.requests {
+            XCTAssertNotEqual(request.path, "/v1/pair")
+            XCTAssertFalse(request.headers["Authorization"]?.hasPrefix("Bearer") == true, request.path)
+        }
     }
 
     // MARK: - Settings that cannot be saved

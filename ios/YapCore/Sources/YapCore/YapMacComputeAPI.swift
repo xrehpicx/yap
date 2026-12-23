@@ -504,7 +504,8 @@ public extension YapMacComputeAPI {
             result.failure = .unauthorized
             return result
         }
-        guard let reached = await firstReachable(mac.endpointCandidates(), timeout: reachTimeout) else {
+        let candidates = mac.endpointCandidates()
+        guard let reached = await firstReachable(candidates, timeout: reachTimeout) else {
             result.failure = .unreachable
             return result
         }
@@ -768,8 +769,13 @@ public struct YapComputeOffloader: Sendable {
             if let known = knownEndpoints[mac.id] {
                 endpoint = known
             } else {
-                let reach = min(reachTimeout, remaining())
                 let candidates = mac.endpointCandidates()
+                // This iPhone can do the work, so a Mac that is not there is not waited for
+                // long; the check made while the user talked had time for one nearby without
+                // a network. With nothing to fall back on it is given that time here.
+                let patience = route.fallsBackToDevice
+                    ? reachTimeout : YapProximity.budget(reachTimeout, reaching: candidates)
+                let reach = min(patience, remaining())
                 let found = await Self.within(reach) {
                     await api.firstReachable(candidates, timeout: reach)
                 }
@@ -824,7 +830,11 @@ public struct YapComputeOffloader: Sendable {
                 style: style
             )
             let token = mac.token
-            let connect = min(connectTimeout, time)
+            // One that answered just now is there. One from when the user began to talk, found by
+            // its Bonjour name, may have peer-to-peer Wi-Fi to bring up again. It comes out of
+            // this Mac's own time.
+            let connect = knownEndpoints[mac.id] == nil
+                ? min(connectTimeout, time) : YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: time)
             // The transport is told how long it has, and is cancelled when that has passed
             // whether or not it kept to it: the connection is closed, and nothing waits on
             // a Mac that has gone quiet.

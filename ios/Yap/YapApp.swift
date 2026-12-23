@@ -39,8 +39,10 @@ struct YapApp: App {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 model.sceneDidBecomeActive()
+                model.sync.resumeBrowsing()
             }
             if phase == .background {
+                model.sync.pauseBrowsing()
                 // The last moment before the phone may be locked: tell the locked camera
                 // what to open on, and which meeting its photos belong to.
                 YapLockedCameraHandoff.publishContext(meetingId: model.activeMeeting?.id)

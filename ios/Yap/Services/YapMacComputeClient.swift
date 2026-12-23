@@ -71,7 +71,7 @@ final class YapMacComputeClient: @unchecked Sendable {
     /// back into range is noticed by the next dictation.
     private static let unreachableLifetime: TimeInterval = 20
     /// The check made while the user talks may take this long: over cellular a Tailscale
-    /// connection has to come up first.
+    /// connection has to come up first. A Mac with a Bonjour name gets longer (`YapProximity`).
     private static let warmUpTimeout: TimeInterval = 2.5
 
     init(transport: YapSyncTransport = YapPhoneSyncE2EETransport.standard) {
@@ -108,7 +108,9 @@ final class YapMacComputeClient: @unchecked Sendable {
             await withTaskGroup(of: Void.self) { group in
                 for mac in macs {
                     group.addTask {
-                        let reached = await api.firstReachable(mac.endpointCandidates(), timeout: Self.warmUpTimeout)
+                        let candidates = mac.endpointCandidates()
+                        let reached = await api.firstReachable(
+                            candidates, timeout: YapProximity.budget(Self.warmUpTimeout, reaching: candidates))
                         guard !Task.isCancelled else { return }
                         self?.remember(mac.id, endpoint: reached?.endpoint)
                     }

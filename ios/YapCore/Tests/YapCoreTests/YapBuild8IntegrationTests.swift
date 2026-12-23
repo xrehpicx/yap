@@ -1541,7 +1541,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         await stream.drain()
         let failure = await stream.failure
         XCTAssertEqual(failure, .busy)
-        // The stream was cancelled on the Mac, once, by its id.
+        // The stream was cancelled on the Mac, once, by its id. Nobody waits for that.
+        await stream.farewell?.value
         var cancelled = await mac.cancelled
         XCTAssertEqual(cancelled, ["dictation-2"])
 
@@ -1645,6 +1646,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         await stream.drain()
         let outcome = await stream.finish()
         XCTAssertEqual(outcome, .cancelled)
+        await stream.farewell?.value
         let cancelled = await mac.cancelled
         XCTAssertEqual(cancelled, ["dictation-4"])
         let chunks = await mac.chunks
@@ -1661,6 +1663,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(kept, spoken)
         let failure = await abandoned.failure
         XCTAssertEqual(failure, .timeout)
+        await abandoned.farewell?.value
         let dropped = await slow.cancelled
         XCTAssertEqual(dropped, ["dictation-5"])
     }
@@ -1826,6 +1829,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let utterance = audio(seconds: 3.2)
         await stream.append(utterance)
         let outcome = await stream.finish(applyPolish: false)
+        await stream.farewell?.value
         return (outcome, stream, utterance)
     }
 
@@ -2351,7 +2355,9 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let line = block(in: tab, from: "private var streamingLine: String? {")
         XCTAssertTrue(line.contains("Streaming live audio straight to \\(mac) over your own network."))
         XCTAssertFalse(line.localizedCaseInsensitiveContains("encrypted"))
-        XCTAssertTrue(code(try source("YapCore/Sources/YapCore/YapPeerSync.swift")).contains("NWConnection(to: target, using: .tcp)"))
+        let transport = code(try source("YapCore/Sources/YapCore/YapPeerSync.swift"))
+        XCTAssertTrue(transport.contains("let parameters = NWParameters.tcp\n"))
+        XCTAssertTrue(transport.contains("NWConnection(to: target, using: parameters)"))
 
         // The sync manager decides from the two switches, and backs off a Mac that let go.
         let manager = code(try source("Yap/Services/YapSyncManager.swift"))

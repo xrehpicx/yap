@@ -291,6 +291,13 @@ final class PhoneSyncE2EETests: XCTestCase {
         XCTAssertTrue(
             try String(contentsOf: theirs, encoding: .utf8).replacingOccurrences(of: "YapPhoneSyncE2EE", with: "PhoneSyncE2EE")
                 == String(contentsOf: mine, encoding: .utf8))
+        // So is pairing v2.
+        let pairs = ["ios/YapCore/Sources/YapCore/PhoneSync/Yap", "native/Sources/yap-helper/PhoneSync/"].map {
+            root.appendingPathComponent($0 + "PhoneSyncPairV2.swift")
+        }
+        XCTAssertTrue(
+            try String(contentsOf: pairs[0], encoding: .utf8).replacingOccurrences(of: "YapPhoneSync", with: "PhoneSync")
+                == String(contentsOf: pairs[1], encoding: .utf8))
 
         func vectors(_ url: URL) throws -> Substring {
             let text = try String(contentsOf: url, encoding: .utf8)

@@ -505,14 +505,17 @@ final class YapSyncAndBridgeTests: XCTestCase {
 
         let paired = try await client.pair(endpoint, pin: "123456", deviceName: "iPhone", deviceId: "dev-1")
         XCTAssertEqual(paired.token, "tok-9")
-        let pairBody = try jsonObject(transport.requests[1].0.body)
+        // Pairing v2 was asked for first, without the PIN; this Mac is from before it.
+        XCTAssertEqual(transport.requests[1].0.path, YapPhoneSyncPairV2.challengePath)
+        XCTAssertNil(transport.requests[1].0.body.range(of: Data("123456".utf8)))
+        let pairBody = try jsonObject(transport.requests[2].0.body)
         XCTAssertEqual(pairBody["pin"] as? String, "123456")
         XCTAssertEqual(pairBody["deviceId"] as? String, "dev-1")
 
         let payload = YapSyncPayload(deviceId: "dev-1", deviceName: "iPhone", since: 0)
         let synced = try await client.sync(endpoint, token: "tok-9", payload: payload)
         XCTAssertEqual(synced.serverTime, 42.5)
-        XCTAssertEqual(try JSONDecoder().decode(YapSyncPayload.self, from: transport.requests[2].0.body), payload)
+        XCTAssertEqual(try JSONDecoder().decode(YapSyncPayload.self, from: transport.requests[3].0.body), payload)
 
         do {
             _ = try await client.sync(endpoint, token: "wrong", payload: payload)

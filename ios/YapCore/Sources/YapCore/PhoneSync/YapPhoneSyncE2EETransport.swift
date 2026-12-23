@@ -17,7 +17,11 @@ public protocol YapE2EEPinStoring: Sendable {
 /// key pins the pairing: from then on nothing is sent to that Mac in the clear and nothing it
 /// says in the clear is believed, whatever anyone on the network claims it can do. Pairing again
 /// is a new token, and starts over.
-public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Sendable {
+///
+/// All of that is for a Mac at an address. One that is found nearby (`YapSyncEndpoint.isNearby`)
+/// can be anybody, so it gets nothing in the clear, whatever is known about the pairing. Nor
+/// does one whose pairing was made over v2: that is pinned before it is first used.
+public final class YapPhoneSyncE2EETransport: YapSealingTransport, @unchecked Sendable {
     #if canImport(Network) && canImport(Security)
     /// The one the app uses, so that every client shares what is known about each Mac.
     public static let standard = YapPhoneSyncE2EETransport(
@@ -96,12 +100,20 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         // Finding a Mac and pairing with it have no key to be sealed with.
         guard let token = Self.bearerToken(of: request) else { return try await deliver(request, exchange) }
         let keys = YapPhoneSyncE2EE.Keys(token: token)
+        let pinned = try isPinned(keys)
 
         switch YapPhoneSyncE2EE.route(
-            pinned: try isPinned(keys), advertised: isAdvertised(endpoint), requireEncryption: requireEncryption)
+            pinned: pinned, advertised: isAdvertised(endpoint),
+            requireEncryption: requireEncryption || endpoint.isNearby)
         {
         case .sealed:
-            return try await sendSealed(request, keys, exchange)
+            do {
+                return try await sendSealed(request, keys, exchange)
+            } catch let error as YapPeerSyncError where error == Self.noLongerSealed && !pinned && !requireEncryption {
+                // A Mac from before this, or not the Mac. Nothing was asked of it but that, so
+                // the next address, where it may be spoken to as before, can be tried.
+                throw YapPeerSyncError.unreachable("This Mac can't encrypt sync nearby.")
+            }
         case .offer:
             switch try await hello(keys, exchange) {
             case .ready: return try await sendSealed(request, keys, exchange)
@@ -122,9 +134,13 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
                case .ready = try await hello(keys, exchange) {
                 return try await sendSealed(request, keys, exchange)
             }
-            guard try !mustSeal(keys) else { throw YapPeerSyncError.unauthenticatedRefusal }
+            guard try !mustSeal(keys, exchange) else { throw YapPeerSyncError.unauthenticatedRefusal }
             return answer
         }
+    }
+
+    public func requireSealing(token: String) throws {
+        try pin(YapPhoneSyncE2EE.Keys(token: token))
     }
 
     // MARK: Sending
@@ -170,7 +186,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
     private func sendPlain(
         _ request: YapHTTPRequest, _ keys: YapPhoneSyncE2EE.Keys, _ exchange: Exchange
     ) async throws -> YapHTTPResponse? {
-        guard try !mustSeal(keys) else { return nil }
+        guard try !mustSeal(keys, exchange) else { return nil }
         return try await deliver(request, exchange)
     }
 
@@ -203,7 +219,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
             case .sealed(_, let frame):
                 return YapHTTPResponse(status: frame.status, headers: frame.headers, body: frame.body)
             case .plain(let answer):
-                return try refusal(answer, keys)
+                return try refusal(answer, keys, exchange)
             }
         }
         throw YapPeerSyncError.badResponse
@@ -227,7 +243,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
             noteAdvertisement(false, at: exchange.endpoint)
             return .unsupported
         case .plain(let response):
-            return .refused(try refusal(response, keys))
+            return .refused(try refusal(response, keys, exchange))
         }
     }
 
@@ -256,7 +272,9 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
     }
 
     /// What a Mac said in the clear to a sealed request, cut down to what may be passed on.
-    private func refusal(_ answer: YapHTTPResponse, _ keys: YapPhoneSyncE2EE.Keys) throws -> YapHTTPResponse {
+    private func refusal(
+        _ answer: YapHTTPResponse, _ keys: YapPhoneSyncE2EE.Keys, _ exchange: Exchange
+    ) throws -> YapHTTPResponse {
         guard Self.plainRefusals.contains(answer.status) else { throw YapPeerSyncError.badResponse }
         if answer.status == 401 {
             // A Mac from before this says 401 to a header it cannot read. One that can read it
@@ -264,7 +282,7 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
             guard YapPhoneSyncE2EE.isAdvertised(in: answer.headers) else { throw Self.noLongerSealed }
             // A Mac that has forgotten the key cannot prove that it has, and neither can anyone
             // pretending. An app told 401 forgets the pairing, so it is not told that.
-            guard try !mustSeal(keys) else { throw YapPeerSyncError.unauthenticatedRefusal }
+            guard try !mustSeal(keys, exchange) else { throw YapPeerSyncError.unauthenticatedRefusal }
         }
         return YapHTTPResponse(status: answer.status)
     }
@@ -313,8 +331,8 @@ public final class YapPhoneSyncE2EETransport: YapSyncTransport, @unchecked Senda
         }
     }
 
-    private func mustSeal(_ keys: YapPhoneSyncE2EE.Keys) throws -> Bool {
-        try requireEncryption || isPinned(keys)
+    private func mustSeal(_ keys: YapPhoneSyncE2EE.Keys, _ exchange: Exchange) throws -> Bool {
+        try requireEncryption || exchange.endpoint.isNearby || isPinned(keys)
     }
 
     /// From here on the pairing is sealed, whether or not that can be written down. Throws when

@@ -188,6 +188,9 @@ public actor YapThinClientStream {
     private var chunker: YapAudioStreamChunker
     private var waiting: [YapComputeStreamChunkRequest] = []
     private var sender: Task<Void, Never>?
+    private var finisher: Task<YapComputeStreamFinishResponse, Error>?
+    /// Telling the Mac to drop the stream. Nothing waits for it but a test.
+    private(set) var farewell: Task<Void, Never>?
     public private(set) var state: State = .streaming
     /// The words the Mac has so far.
     public private(set) var liveText = ""
@@ -290,7 +293,7 @@ public actor YapThinClientStream {
                 if !mode.gathers, !isItsOwn || answer.text == nil { everyPieceAnswered = false }
                 if isItsOwn { note(answer) }
             } catch {
-                await fail(YapMacComputeAPI.failure(for: error))
+                fail(YapMacComputeAPI.failure(for: error))
                 break
             }
         }
@@ -330,11 +333,20 @@ public actor YapThinClientStream {
     }
 
     /// The Mac let go. It is told to drop what it has, and nothing more is sent.
-    private func fail(_ failure: YapComputeFailure) async {
+    private func fail(_ failure: YapComputeFailure) {
         guard !state.isOver else { return }
         state = .failed(failure)
+        letGo()
+    }
+
+    /// Ends whatever is on its way and tells the Mac, without waiting for either: this iPhone
+    /// may have to read the audio itself, and starts now.
+    private func letGo() {
         waiting.removeAll()
-        await transport.cancel(sessionId)
+        sender?.cancel()
+        finisher?.cancel()
+        let (transport, sessionId) = (transport, sessionId)
+        farewell = Task.detached(priority: .utility) { await transport.cancel(sessionId) }
     }
 
     // MARK: Ending It
@@ -366,13 +378,19 @@ public actor YapThinClientStream {
         guard state == .finishing else { return .cancelled }
         // A Mac that heard nothing has nothing to write.
         guard acceptedChunkCount > 0 else {
-            await fail(.badResponse)
+            fail(.badResponse)
             return .fallBack(samples: chunker.fallbackSamples, failure: .badResponse)
         }
         do {
-            let answer = try await transport.finish(
-                YapComputeStreamFinishRequest(sessionId: sessionId, mode: mode, applyPolish: applyPolish, language: language)
-            )
+            let request = YapComputeStreamFinishRequest(
+                sessionId: sessionId, mode: mode, applyPolish: applyPolish, language: language)
+            let finisher = Task { [transport] in try await transport.finish(request) }
+            self.finisher = finisher
+            let answer = try await withTaskCancellationHandler {
+                try await finisher.value
+            } onCancel: {
+                finisher.cancel()
+            }
             guard state == .finishing else { return .cancelled }
             guard answer.sessionId.isEmpty || answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
             // A piece whose words are missing or under another number, and nothing in `finish` to
@@ -383,8 +401,11 @@ public actor YapThinClientStream {
             state = .finished
             return .text(settled(answer))
         } catch {
+            // Ended from this side while the Mac was writing: that is why, not the error it caused.
+            if state == .cancelled { return .cancelled }
+            if case .failed(let why) = state { return .fallBack(samples: chunker.fallbackSamples, failure: why) }
             let failure = YapMacComputeAPI.failure(for: error)
-            await fail(failure)
+            fail(failure)
             return .fallBack(samples: chunker.fallbackSamples, failure: failure)
         }
     }
@@ -394,14 +415,14 @@ public actor YapThinClientStream {
     public func cancel() async {
         guard !state.isOver else { return }
         state = .cancelled
-        waiting.removeAll()
-        await transport.cancel(sessionId)
+        letGo()
     }
 
     /// Gives up on the Mac from this side, for a reason of this iPhone's own (it took too
-    /// long). The same as the Mac failing: it is cancelled there, and the audio is here.
+    /// long). The same as the Mac failing: it is cancelled there, and the audio is here. Returns
+    /// at once, however long the Mac takes to hear of it.
     public func abandon(_ failure: YapComputeFailure = .timeout) async -> [Float] {
-        await fail(failure)
+        fail(failure)
         return chunker.fallbackSamples
     }
 }

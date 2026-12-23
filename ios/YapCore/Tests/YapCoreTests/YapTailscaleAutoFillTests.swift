@@ -35,7 +35,7 @@ final class YapTailscaleAutoFillTests: XCTestCase {
 
     private func pair(_ transport: MacTransport) async throws -> YapSyncPairResponse {
         try await YapPeerSyncClient(transport: transport)
-            .pair(bonjour, pin: "123456", deviceName: "iPhone", deviceId: "dev-1")
+            .pair(YapSyncEndpoint(host: "192.168.1.20"), pin: "123456", deviceName: "iPhone", deviceId: "dev-1")
     }
 
     private func sync(_ transport: MacTransport) async throws -> YapSyncResponse {
