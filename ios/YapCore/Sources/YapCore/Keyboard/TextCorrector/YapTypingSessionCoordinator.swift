@@ -54,9 +54,9 @@ public struct YapTypingResult: Equatable, Sendable {
     public var reconcile: YapShadowReconcileOutcome?
     /// Call `handleHostCallback` again on the next run loop: the host is behind.
     public var needsReconcileRetry: Bool
-    /// A bar the typing engine decided by itself, to show at once and whatever the mode:
-    /// the alternates of a word just swiped, or the Undo pill after a Delete swipe. `nil`
-    /// when there is neither. It stands until the next edit or cursor move.
+    /// A bar the typing engine decided by itself, to show at once and whatever the mode: the
+    /// other words a swipe that was just taken back could have been, or the Undo pill after a
+    /// Delete swipe. `nil` when there is neither. It stands until the next edit or cursor move.
     public var pinnedQuickType: YapQuickTypeBarState? = nil
 
     public func contains(_ event: Event) -> Bool {
@@ -103,13 +103,29 @@ public final class YapTypingSessionCoordinator {
         didSet {
             learner.model = personalModel
             corrector.personalModel = personalModel
+            if let personalModel { sentenceEngine?.personalModel = personalModel }
         }
     }
+    /// What finishes sentences, and where the ones typed here are learned. `nil`, as it
+    /// starts, offers and learns none. Its own `isPrivacyLocked` and `isLearningEnabled`
+    /// decide what it may know, and nothing is learned where `personalModel` may not learn.
+    public var sentenceEngine: YapSentencePredictionEngine? {
+        didSet {
+            typedRun.forget()
+            if let personalModel { sentenceEngine?.personalModel = personalModel }
+        }
+    }
+    /// Where the text being typed is going, if the keyboard can tell places apart: a sentence
+    /// is offered a little sooner where it was written before.
+    public var sentenceContextKey: String?
     /// The field holds an email address, a web address or a name of an account although its
     /// traits do not say so: nothing typed in it is learned. Set it before the call that
     /// starts the field.
     public var isSensitiveContent = false {
-        didSet { syncLearner() }
+        didSet {
+            syncLearner()
+            if isSensitiveContent { typedRun.forget() }
+        }
     }
     /// The conveniences that are on. None, unless the keyboard asks for them.
     public var superpowers: YapTextSuperpowers = [] {
@@ -131,11 +147,16 @@ public final class YapTypingSessionCoordinator {
     /// The date `/today` and the others are worked out from.
     public var currentDate: () -> Date = { Date() }
     private var learner = YapTypingLearner()
+    /// How much of the text before the cursor was typed here, for a sentence to be learned.
+    private var typedRun = YapTypedRun()
 
     /// Punctuation that finishes the word before it, as Space does.
     public static let correctionTriggers: Set<Character> = [
         ".", ",", "!", "?", ";", ":", ")", "]", "}", "\"", "”"
     ]
+
+    /// What ends a sentence when it is typed, besides Return.
+    private static let sentenceEnders: Set<Character> = [".", "!", "?", "…"]
 
     /// A Backspace that found an undo the host did not show yet, and the cursor position it
     /// was pressed at. It deletes nothing anywhere else.
@@ -302,14 +323,15 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: Glide and sweep records
 
-    /// The word a glide just typed, for Backspace to take out whole and for the bar to
-    /// swap for one of its alternates. Gone with the next edit or cursor move.
+    /// The word a glide just typed, for Backspace to take out whole and for one of its
+    /// alternates to take the place of. Gone with the next edit or cursor move.
     private struct GlideRecord {
         /// The space that went in before the word, or nothing.
         var prefix: String
         /// The word as it stands in the text.
         var word: String
-        /// What the bar offers, best first, each in the case it would be typed in.
+        /// It and the others the swipe could have been, best first, each in the case it would
+        /// be typed in. The bar offers the others once Backspace has taken this one out.
         var candidates: [String]
         var documentID: String?
         var cursorToken: UInt64
@@ -320,6 +342,31 @@ public final class YapTypingSessionCoordinator {
     }
 
     private var glide: GlideRecord?
+
+    /// The swipe Backspace just took back, for the bar to offer the other words it could have
+    /// been. Gone with the next edit or cursor move.
+    private struct UndoneGlide {
+        /// The space that went in before the word, and goes in before whichever is picked.
+        var prefix: String
+        var candidates: [String]
+        var documentID: String?
+        var cursorToken: UInt64
+        var generation: UInt64
+    }
+
+    private var undoneGlide: UndoneGlide?
+
+    /// The sentence that was just picked, while Backspace would take it back out.
+    private struct PickedSentence {
+        var text: String
+        /// The text it was offered after.
+        var context: String
+        /// With the space before it and the one after.
+        var insertedCount: Int
+        var generation: UInt64
+    }
+
+    private var pickedSentence: PickedSentence?
 
     /// A swipe left from Delete, while the finger is still down.
     private struct Sweep {
@@ -374,14 +421,17 @@ public final class YapTypingSessionCoordinator {
     private var lastRemoved: String?
 
     /// Lets go of every piece of the user's text that is kept to be given back: the word
-    /// a glide typed and its alternates, what a Delete swipe has taken and its Undo pill,
-    /// and what the Delete key took out as it came down.
+    /// a glide typed and its alternates, a sentence picked from the bar, what a Delete swipe
+    /// has taken and its Undo pill, and what the Delete key took out as it came down.
     ///
     /// Every way a session ends comes through here (another document, a field that
     /// became secure or restricted, the keyboard going away, short memory), so nothing
     /// typed or deleted in one field can be offered, or sit in memory, in the next.
     private func forgetRememberedText() {
         glide = nil
+        undoneGlide = nil
+        pickedSentence = nil
+        typedRun.forget()
         sweep = nil
         sweepUndo = nil
         touchDeleted = nil
@@ -399,6 +449,8 @@ public final class YapTypingSessionCoordinator {
     var rememberedText: [String] {
         var held: [String] = []
         if let glide { held += [glide.inserted] + glide.candidates }
+        if let undoneGlide { held += undoneGlide.candidates }
+        if let pickedSentence { held += [pickedSentence.text, pickedSentence.context] }
         if let sweep { held += sweep.chunks + [sweep.seed].compactMap { $0 } }
         if let sweepUndo { held.append(sweepUndo.text) }
         if let touchDeleted { held.append(touchDeleted.text) }
@@ -501,7 +553,7 @@ public final class YapTypingSessionCoordinator {
     public var quickTypeRequest: YapCorrectorContext? {
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return nil }
         beginRead()
-        return correctorContext(context())
+        return correctorContext(barContext())
     }
 
     /// The last word before the cursor, when the cursor follows it directly or after
@@ -515,8 +567,9 @@ public final class YapTypingSessionCoordinator {
         return YapKeyboardCorrectorEngine.trailingToken(in: trimmed)?.text
     }
 
-    /// The bar the typing engine pins by itself: a swiped word's alternates, or the Undo
-    /// pill after a Delete swipe. `nil` when there is neither.
+    /// The bar the typing engine pins by itself: the other words a swipe that was just taken
+    /// back could have been, or the Undo pill after a Delete swipe. `nil` when there is
+    /// neither. A word that was just swiped pins nothing: the bar goes on to the next one.
     public var pinnedQuickType: YapQuickTypeBarState? {
         pinnedBar()
     }
@@ -636,10 +689,14 @@ public final class YapTypingSessionCoordinator {
             && (character.isLetter || character.isNumber)
             && currentGlide().map { current.text.hasSuffix($0.word) } == true
             && !replacesSelection()
+        let typedBefore = typedRun.count
         if edit.deleteBefore > 0 {
             replace(deleting: edit.deleteBefore, inserting: edit.insert, now: now)
         } else {
             insert((startsWordAfterGlide ? " " : "") + edit.insert, now: now)
+        }
+        if character.isNewline || Self.sentenceEnders.contains(character) {
+            learnSentence(endingIn: current, with: character, typed: typedBefore)
         }
 
         shadowEngine.invalidateTransientRecords()
@@ -721,6 +778,7 @@ public final class YapTypingSessionCoordinator {
         trustsShadow = true
         backspace.end()
         shadowEngine.recordInsert(text, now: now)
+        noteTyped(text)
         noteLocalEdit()
         learner.letterTyped()
         punctuation.noteLetter()
@@ -771,6 +829,7 @@ public final class YapTypingSessionCoordinator {
 
         switch spaceEdit {
         case .period(let deleteBefore, let inserted):
+            let typedBefore = typedRun.count
             replace(deleting: deleteBefore, inserting: inserted, now: now)
             shadowEngine.invalidateTransientRecords()
             shadowEngine.autoPeriodUndo = AutoPeriodUndo(
@@ -781,6 +840,7 @@ public final class YapTypingSessionCoordinator {
                 timestamp: now
             )
             punctuation.noteUnrelatedAction()
+            learnSentence(endingIn: current, with: ".", typed: typedBefore)
             events = [.doubleSpacePeriod]
 
         case .space:
@@ -831,11 +891,17 @@ public final class YapTypingSessionCoordinator {
            let decision = verifiedCorrection(in: current) {
             replace(deleting: decision.original.count, inserting: decision.replacement + "\n", now: now)
             noteWordFinished(in: current, applying: decision)
+            var corrected = current
+            corrected.text = current.text.dropLast(decision.original.count) + decision.replacement
+            learnSentence(endingIn: corrected, with: "\n", typed: typedRun.count - 1)
             applied = decision
             events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
         } else {
             insert("\n", now: now)
-            if let current { noteWordFinished(in: current, correction: nil) }
+            if let current {
+                noteWordFinished(in: current, correction: nil)
+                learnSentence(endingIn: current, with: "\n", typed: typedRun.count - 1)
+            }
         }
         shadowEngine.invalidateTransientRecords()
         if let applied {
@@ -938,6 +1004,7 @@ public final class YapTypingSessionCoordinator {
             forgetTextReads()
             let removed = shadowEngine.recordDelete(graphemes: step.graphemesToDelete, now: now)
             learner.deleted(step.graphemesToDelete, removed: removed)
+            typedRun.deleted(step.graphemesToDelete)
             noteLocalEdit()
             project(from: current, deleting: step.graphemesToDelete, inserting: "")
             // Still the whole of what this press took out, while every part of it is known.
@@ -1027,6 +1094,7 @@ public final class YapTypingSessionCoordinator {
         shadowEngine.recordDelete(graphemes: count, now: now)
         shadowEngine.invalidateTransientRecords()
         learner.deleted(count, removed: chunk)
+        typedRun.deleted(count)
         noteLocalEdit()
         project(from: current, deleting: count, inserting: "")
         active.chunks.append(chunk)
@@ -1057,6 +1125,8 @@ public final class YapTypingSessionCoordinator {
             active.seed = nil
         }
         insert(chunk, now: now)
+        // It may have been there before the keyboard was.
+        typedRun.forget()
         learner.wordBroken()
         shadowEngine.invalidateTransientRecords()
         sweep = active
@@ -1093,8 +1163,8 @@ public final class YapTypingSessionCoordinator {
     // MARK: - Glide
 
     /// A word was swiped. The best candidate goes in at once, after a space where the
-    /// text before the cursor ends in a word or closing punctuation, and the bar offers
-    /// the others in its place.
+    /// text before the cursor ends in a word or closing punctuation, and the bar goes on to
+    /// what may come next. Backspace takes the word back out and has the bar offer the others.
     ///
     /// - Parameter candidates: The decoder's words, best first, as the lexicon writes
     ///   them. Shift and Caps Lock are applied here.
@@ -1201,6 +1271,7 @@ public final class YapTypingSessionCoordinator {
             }
             sweepUndo = nil
             insert(undo.text, now: now)
+            typedRun.forget()
             learner.wordBroken()
             shadowEngine.invalidateTransientRecords()
             punctuation.noteUnrelatedAction()
@@ -1208,6 +1279,11 @@ public final class YapTypingSessionCoordinator {
         }
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return finish([.ignored]) }
 
+        if candidate.kind == .glide, let undone = currentUndoneGlide() {
+            // The swipe was taken back, and this is what it was meant for.
+            guard !hasSelection, undone.candidates.contains(candidate.text) else { return finish([.ignored]) }
+            return retype(candidate.text, for: undone, now: now)
+        }
         if candidate.kind == .glide {
             // One of the other words the swipe could have been: it takes the place of the
             // one that went in, once the host shows that word before the cursor.
@@ -1226,10 +1302,14 @@ public final class YapTypingSessionCoordinator {
 
         // With text selected there is no word under the cursor to replace.
         let current = context()
-        let token = hasSelection ? nil : YapKeyboardCorrectorEngine.trailingToken(in: current.text)
+        // A word that was just swiped is finished: what the bar offers next goes in after it,
+        // with the space nobody has typed yet.
+        let gap = candidate.kind == .nextWord && currentGlide() != nil && !hasSelection
+            && Self.needsSpaceBeforeWord(after: current.text) ? " " : ""
+        let token = hasSelection || !gap.isEmpty ? nil : YapKeyboardCorrectorEngine.trailingToken(in: current.text)
         func noteTaken() {
             learner.suggestionTaken(
-                candidate.text, inPlaceOf: token?.text, after: token?.prefix ?? current.text,
+                candidate.text, inPlaceOf: token?.text, after: token?.prefix ?? current.text + gap,
                 startsAtFieldStart: current.startsAtFieldStart,
                 isCapsLockActive: shift.state == .capsLock, traits: traits
             )
@@ -1267,7 +1347,7 @@ public final class YapTypingSessionCoordinator {
             markAutoSpace(after: token.text)
 
         case .nextWord where token == nil:
-            insert(candidate.text + " ", now: now)
+            insert(gap + candidate.text + " ", now: now)
             noteTaken()
             shadowEngine.invalidateTransientRecords()
             corrector.noteAccepted(candidate.text)
@@ -1299,6 +1379,130 @@ public final class YapTypingSessionCoordinator {
         shift.handleSeparator()
         shift.consumeForInsertedCharacter(isLetter: true)
         return finish(events)
+    }
+
+    /// Puts in another word the swipe that was just taken back could have been. It stands as
+    /// the swiped word from here on: Backspace takes it out whole, and offers what is left.
+    private func retype(_ word: String, for undone: UndoneGlide, now: TimeInterval) -> YapTypingResult {
+        let current = context()
+        insert(undone.prefix + word, now: now)
+        learner.swipeRetyped(
+            word, after: current.text + undone.prefix, startsAtFieldStart: current.startsAtFieldStart,
+            isCapsLockActive: shift.state == .capsLock, traits: traits
+        )
+        shadowEngine.invalidateTransientRecords()
+        punctuation.noteUnrelatedAction()
+        shift.consumeForInsertedCharacter(isLetter: true)
+        undoneGlide = nil
+        glide = GlideRecord(
+            prefix: undone.prefix,
+            word: word,
+            candidates: [word] + undone.candidates.filter { $0 != word },
+            documentID: shadowEngine.shadow.documentID,
+            cursorToken: shadowEngine.shadow.cursorToken,
+            generation: editGeneration
+        )
+        return finish([.glideReplaced])
+    }
+
+    // MARK: - Sentences
+
+    /// Sentences, or the rest of one, that may go in at the cursor, likeliest first, each
+    /// written as it would go in. A word right before the cursor counts as finished, whether
+    /// it was typed or swiped.
+    ///
+    /// Empty without a `sentenceEngine`, where nothing is predicted, and in a field that holds
+    /// an address or a name. It reads what the last action worked out: ask after every one.
+    public func sentencePredictions(limit: Int = 3) -> [YapSentenceCandidate] {
+        guard let sentenceEngine, limit > 0, policy.allowsPredictions, shadowEngine.isEnabled,
+              !isSensitiveContent, selection != .some
+        else { return [] }
+        beginRead()
+        let current = context()
+        let gap = Self.needsSpaceBeforeWord(after: current.text) ? " " : ""
+        let text = current.text + gap
+        // Not in the middle of "#tag" or "(aside".
+        if let last = text.last, !last.isWhitespace { return [] }
+        let startsSentence = YapAutoCapEvaluator.isSentenceStart(
+            contextBefore: text, startsAtFieldStart: current.startsAtFieldStart
+        )
+        let found = sentenceEngine.predictions(
+            after: text,
+            limit: limit,
+            startsSentence: startsSentence,
+            contextKey: sentenceContextKey,
+            isSensitiveField: personalModel?.isPrivacyLocked == true
+        )
+        // As for a swiped word: the space that goes in first may be what starts a sentence.
+        var isCapital = shift.isUppercaseActive
+        if !gap.isEmpty, shift.state == .off {
+            isCapital = YapAutoCapEvaluator.shouldCapitalize(
+                contextBefore: text, startsAtFieldStart: current.startsAtFieldStart, traits: traits, policy: policy
+            )
+        }
+        return found.map { candidate in
+            var shaped = candidate
+            if shift.state == .capsLock {
+                shaped.text = candidate.text.uppercased()
+            } else {
+                shaped.text = YapSentenceText.opening(candidate.text, isCapital: isCapital)
+            }
+            shaped.text = YapKeyboardCorrectorEngine.apostrophe(shaped.text, curly: policy.allowsSmartQuotes)
+            return shaped
+        }
+    }
+
+    /// One of `sentencePredictions` was tapped. It goes in after a space where the text needs
+    /// one, and before one of Yap's own, which the next punctuation mark takes away again.
+    /// Backspace straight after it takes all of it back out.
+    @discardableResult
+    public func handleSentenceSuggestionTap(_ candidate: YapSentenceCandidate, now: TimeInterval) -> YapTypingResult {
+        prepare(now: now)
+        backspace.end()
+        guard policy.allowsPredictions, shadowEngine.isEnabled, !isSensitiveContent, !candidate.text.isEmpty
+        else { return finish([.ignored]) }
+
+        let current = context()
+        let replacesSelection = hasSelection
+        let gap = !replacesSelection && Self.needsSpaceBeforeWord(after: current.text) ? " " : ""
+        let inserted = gap + candidate.text + " "
+        insert(inserted, now: now)
+        // The word before it stands as it is. The sentence's own words are not learned one by
+        // one: the engine counts the sentence.
+        noteWordFinished(in: current, correction: nil)
+        learner.placeLost()
+        shadowEngine.invalidateTransientRecords()
+
+        let offeredAfter = current.text + gap
+        let isUnlocked = personalModel?.isPrivacyLocked != true
+        if isUnlocked, policy.allowsLearning {
+            sentenceEngine?.noteAccepted(candidate.text, after: offeredAfter)
+        }
+        if !replacesSelection {
+            var undo = LastAutoReplacement(
+                original: "",
+                replacement: gap + candidate.text,
+                triggerSuffix: " ",
+                kind: .suggestion,
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                timestamp: now
+            )
+            // The shadow keeps no more than this of a long one to know it again by.
+            undo.expectedTail = YapTextClass.tail(inserted, graphemes: YapTextShadow.maxTailGraphemes)
+            shadowEngine.lastAutoReplacement = undo
+            pickedSentence = PickedSentence(
+                text: candidate.text,
+                context: YapTextClass.tail(offeredAfter, graphemes: YapSentenceText.contextLimit),
+                insertedCount: inserted.count,
+                generation: editGeneration
+            )
+        }
+        markAutoSpace(after: candidate.text)
+        punctuation.noteUnrelatedAction()
+        shift.handleSeparator()
+        shift.consumeForInsertedCharacter(isLetter: true)
+        return finish([.suggestionAccepted])
     }
 
     // MARK: - Superpowers
@@ -1335,6 +1539,7 @@ public final class YapTypingSessionCoordinator {
             replace(deleting: last.text.count, inserting: result, now: now)
         }
         learner.placeLost()
+        typedRun.forget()
         shadowEngine.invalidateTransientRecords()
         punctuation.noteUnrelatedAction()
         if edit == .cycleCase { caseCycle = CaseCycle(text: result, generation: editGeneration) }
@@ -1370,6 +1575,7 @@ public final class YapTypingSessionCoordinator {
             else { return nil }
             insert(wrapped, now: now)
             learner.placeLost()
+            typedRun.forget()
             shadowEngine.invalidateTransientRecords()
             return done([.inserted])
         }
@@ -1425,6 +1631,7 @@ public final class YapTypingSessionCoordinator {
         trustsShadow = false
         projectedContext = nil
         shadowEngine.recordCursorMove()
+        typedRun.forget()
         editGeneration &+= 1
         shift.handleCursorMove()
     }
@@ -1456,10 +1663,45 @@ public final class YapTypingSessionCoordinator {
         if learner.isSensitiveField != isSensitive { learner.isSensitiveField = isSensitive }
     }
 
+    /// The epoch what is typed now belongs to, and `nil` where no sentence may be learned.
+    private func sentenceEpoch() -> Int? {
+        guard let sentenceEngine, policy.allowsLearning, !isSensitiveContent,
+              personalModel?.allowsLearning(isSensitiveField: false) ?? true
+        else { return nil }
+        let conditions = sentenceEngine.learningConditions
+        return conditions.allowsLearning ? conditions.epoch : nil
+    }
+
+    private func noteTyped(_ text: String) {
+        guard sentenceEngine != nil else { return }
+        typedRun.inserted(text, epoch: sentenceEpoch())
+    }
+
+    /// A sentence was finished: what `current` ends with, before the mark that ended it.
+    ///
+    /// It is learned only if all of it was typed here, where it may be learned, and since that
+    /// was last so. Text that was in the field already, or was typed under Privacy Lock, is not.
+    ///
+    /// - Parameter typed: How much of the end of `current` was typed here.
+    private func learnSentence(endingIn current: YapEffectiveContext, with mark: Character, typed: Int) {
+        guard let sentenceEngine, typed > 0, let epoch = sentenceEpoch(), epoch == typedRun.epoch else { return }
+        // "Dr." and "3." end nothing.
+        if mark == "." {
+            guard current.text.last?.isNumber != true, !YapAutoCapEvaluator.isNonTerminalPeriod(Substring(current.text + "."))
+            else { return }
+        }
+        let open = YapSentenceText.openSentence(in: current.text)
+        guard open.hasBeginning || (current.startsAtFieldStart && current.text.count <= YapSentenceText.contextLimit),
+              open.reach <= typed, typedRun.finishes(open.text)
+        else { return }
+        sentenceEngine.recordSentence(open.text, contextKey: sentenceContextKey, isSensitiveField: false)
+    }
+
     /// The session is over: the last word stands, and what was learned is saved.
     private func endLearning() {
         learner.placeLost()
         personalModel?.flushInBackground()
+        sentenceEngine?.flushInBackground()
     }
 
     /// - Parameter current: The text up to the end of the word, corrected already.
@@ -1573,6 +1815,7 @@ public final class YapTypingSessionCoordinator {
         projectedContext = nil
         shadowEngine.recordCursorMove()
         learner.placeLost()
+        typedRun.forget()
         pairClosers = []
         editGeneration &+= 1
         shift.handleCursorMove()
@@ -1636,6 +1879,7 @@ public final class YapTypingSessionCoordinator {
         selection = .unknown
         shadowEngine.recordCursorMove()
         learner.placeLost()
+        typedRun.forget()
         pairClosers = []
         editGeneration &+= 1
         shift.handleCursorMove()
@@ -1771,6 +2015,7 @@ public final class YapTypingSessionCoordinator {
     private func reconcile(now: TimeInterval, looksAtSelection: Bool = true) -> YapShadowReconcileOutcome {
         let before = hostBefore()
         let hasText = hostHasText(given: before)
+        let written = typedRun.count > 0 ? shadowEngine.localContext : nil
         let outcome = shadowEngine.reconcile(
             proxyBefore: before,
             hasText: hasText,
@@ -1779,6 +2024,11 @@ public final class YapTypingSessionCoordinator {
             now: now
         )
         if outcome.invalidatedRecords {
+            if outcome == .fieldReset, let written {
+                // The field is empty all at once: a message was sent, full stop or no.
+                learnSentence(endingIn: written, with: "\n", typed: typedRun.count)
+            }
+            typedRun.forget()
             learner.placeLost()
             editGeneration &+= 1
             shift.handleCursorMove()
@@ -1959,23 +2209,33 @@ public final class YapTypingSessionCoordinator {
     private func computeQuickType() -> YapQuickTypeBarState {
         if let pinned = pinnedBar() { return pinned }
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return .suppressed }
-        return corrector.barState(in: correctorContext(context()))
+        return corrector.barState(in: correctorContext(barContext()))
+    }
+
+    /// The text the bar is worked out for. A word that was just swiped is finished, though no
+    /// space follows it yet: the bar goes straight on to the next one.
+    private func barContext() -> YapEffectiveContext {
+        var current = context()
+        if currentGlide() != nil, Self.needsSpaceBeforeWord(after: current.text) { current.text += " " }
+        return current
     }
 
     /// The bar the typing engine pins by itself, while what it is about still stands: the
-    /// other words a swipe could have been, or the Undo pill after a Delete swipe.
+    /// other words a swipe that was taken back could have been, or the Undo pill after a
+    /// Delete swipe.
     private func pinnedBar() -> YapQuickTypeBarState? {
         if let undo = currentSweepUndo() {
             return YapQuickTypeBarState(primary: YapQuickTypeCandidate(
                 text: undo.text, displayText: Self.sweepUndoLabel(for: undo.text), kind: .restoreDeleted
             ))
         }
-        if let record = currentGlide(), record.candidates.count > 1, policy.allowsPredictions {
-            let slots = record.candidates.map {
-                YapQuickTypeCandidate(text: $0, kind: .glide, willAutoApply: $0 == record.word)
-            }
+        if let undone = currentUndoneGlide(), policy.allowsPredictions {
+            let others = undone.candidates.prefix(3).map { YapQuickTypeCandidate(text: $0, kind: .glide) }
+            // The likeliest is in the middle, where the bar has its best guess.
             return YapQuickTypeBarState(
-                verbatim: slots[0], primary: slots[1], secondary: slots.count > 2 ? slots[2] : nil
+                verbatim: others.count > 2 ? others[2] : nil,
+                primary: others.first,
+                secondary: others.count > 1 ? others[1] : nil
             )
         }
         return nil
@@ -1992,6 +2252,14 @@ public final class YapTypingSessionCoordinator {
               shadowEngine.isCurrent(documentID: glide.documentID, cursorToken: glide.cursorToken)
         else { return nil }
         return glide
+    }
+
+    /// The swipe Backspace took back, while that is still the last thing that happened here.
+    private func currentUndoneGlide() -> UndoneGlide? {
+        guard let undoneGlide, undoneGlide.generation == editGeneration,
+              shadowEngine.isCurrent(documentID: undoneGlide.documentID, cursorToken: undoneGlide.cursorToken)
+        else { return nil }
+        return undoneGlide
     }
 
     /// The Delete swipe in hand, while the cursor is still where it has been working.
@@ -2034,6 +2302,8 @@ public final class YapTypingSessionCoordinator {
         }
         // A record that no longer stands is let go, so nothing typed outlives its use.
         if glide != nil, currentGlide() == nil { glide = nil }
+        if undoneGlide != nil, currentUndoneGlide() == nil { undoneGlide = nil }
+        if let pickedSentence, pickedSentence.generation != editGeneration { self.pickedSentence = nil }
         if sweepUndo != nil, currentSweepUndo() == nil { sweepUndo = nil }
         if let touchDeleted, touchDeleted.generation != editGeneration { self.touchDeleted = nil }
         if let caseCycle, caseCycle.generation != editGeneration { self.caseCycle = nil }
@@ -2083,6 +2353,7 @@ public final class YapTypingSessionCoordinator {
         bridge.insertText(text)
         noteOwnEdit(inserted: !text.isEmpty)
         shadowEngine.recordInsert(text, now: now)
+        noteTyped(text)
         noteLocalEdit()
         project(from: basis, deleting: 0, inserting: text)
     }
@@ -2097,6 +2368,8 @@ public final class YapTypingSessionCoordinator {
         }
         noteOwnEdit(inserted: !text.isEmpty)
         shadowEngine.recordReplace(deleting: count, inserting: text, now: now)
+        typedRun.deleted(count)
+        noteTyped(text)
         noteLocalEdit()
         project(from: basis, deleting: max(0, count), inserting: text)
     }
@@ -2130,6 +2403,7 @@ public final class YapTypingSessionCoordinator {
             // Deleting a selection leaves the text before it as it was.
             lastRemoved = shadowEngine.recordDelete(graphemes: 1, now: now)
             learner.deleted(1, removed: lastRemoved)
+            typedRun.deleted(1)
         } else {
             learner.placeLost()
         }
@@ -2215,9 +2489,20 @@ public final class YapTypingSessionCoordinator {
             noteOwnEdit(inserted: false)
             shadowEngine.recordDelete(graphemes: count, now: now)
             shadowEngine.invalidateTransientRecords()
+            typedRun.deleted(count)
             noteLocalEdit()
             project(from: basis, deleting: count, inserting: "")
             glide = nil
+            let others = record.candidates.filter { $0 != record.word }
+            if !others.isEmpty {
+                undoneGlide = UndoneGlide(
+                    prefix: record.prefix,
+                    candidates: others,
+                    documentID: record.documentID,
+                    cursorToken: record.cursorToken,
+                    generation: editGeneration
+                )
+            }
             learner.swipeUndone()
             lastRemoved = record.inserted
             return .undidGlide
@@ -2231,8 +2516,15 @@ public final class YapTypingSessionCoordinator {
             shadowEngine.invalidateTransientRecords()
             return .undidAutoPeriod
         case .replacement(let replacement):
-            // The exact tail goes, and the word comes back without the space that followed.
-            replace(deleting: replacement.expectedTail.count, inserting: replacement.original, now: now)
+            // The exact tail goes, and the word comes back without the space that followed. Of a
+            // long sentence the tail is only the end: it went in as one, and goes as one.
+            let sentence = pickedSentence.flatMap { $0.generation == editGeneration ? $0 : nil }
+            pickedSentence = nil
+            let count = sentence?.insertedCount ?? replacement.expectedTail.count
+            replace(deleting: count, inserting: replacement.original, now: now)
+            if let sentence, personalModel?.isPrivacyLocked != true {
+                sentenceEngine?.noteRejected(sentence.text, after: sentence.context)
+            }
             shadowEngine.invalidateTransientRecords()
             corrector.suppress(replacement.original)
             learner.replacementUndone(

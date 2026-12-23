@@ -158,11 +158,20 @@ public struct YapTouchGestureOptions: Equatable, Sendable {
     public var spaceSlide: Bool
     /// Sliding left from Delete takes out whole words, and back right restores them.
     public var backspaceSweep: Bool
+    /// How little of that slide each word takes: `YapKeyboardPreferences` has the number the
+    /// user set, from 0.4 to 2. At 1 the distances are the arbiter's own.
+    public var backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity {
+        didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
+    }
 
-    public init(glide: Bool = false, spaceSlide: Bool = false, backspaceSweep: Bool = false) {
+    public init(
+        glide: Bool = false, spaceSlide: Bool = false, backspaceSweep: Bool = false,
+        backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity
+    ) {
         self.glide = glide
         self.spaceSlide = spaceSlide
         self.backspaceSweep = backspaceSweep
+        self.backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity)
     }
 
     public static let none = YapTouchGestureOptions()
@@ -338,7 +347,8 @@ public struct YapTouchArbiter: Sendable {
     public static let cancelBelow: CGFloat = 36
     /// How far along Space a finger slides before it moves the cursor, with no hold.
     public static let spaceSlideThreshold: CGFloat = 10
-    /// How far left of where it landed a finger on Delete slides before it sweeps words.
+    /// How far left of where it landed a finger on Delete slides before it sweeps words, at a
+    /// `backspaceSwipeSensitivity` of 1. So are the two after it.
     public static let sweepThreshold: CGFloat = 14
     /// How much further left each next word is.
     public static let sweepStep: CGFloat = 24
@@ -369,6 +379,19 @@ public struct YapTouchArbiter: Sendable {
     /// The sliding gestures to look for. Read when a finger lands: one that is already
     /// down keeps what it landed with.
     public var gestures = YapTouchGestureOptions.none
+    /// A thumb rolls about this far in an ordinary tap. No sensitivity makes that a swipe.
+    static let shortestSweepThreshold: CGFloat = 10
+
+    /// The three distances of a Delete swipe as the user has set them.
+    public var effectiveSweepThreshold: CGFloat {
+        max(YapBackspaceSwipe.scaled(Self.sweepThreshold, by: gestures.backspaceSwipeSensitivity), Self.shortestSweepThreshold)
+    }
+    public var effectiveSweepStep: CGFloat {
+        YapBackspaceSwipe.scaled(Self.sweepStep, by: gestures.backspaceSwipeSensitivity)
+    }
+    public var effectiveSweepHysteresis: CGFloat {
+        YapBackspaceSwipe.scaled(Self.sweepHysteresis, by: gestures.backspaceSwipeSensitivity)
+    }
     /// Fingers that are down, in the order they landed.
     public private(set) var touches: [YapActiveTouch] = []
 
@@ -897,7 +920,7 @@ public struct YapTouchArbiter: Sendable {
             guard touches[index].sweepCandidate, !touches[index].backspaceEnded else { return [] }
             let began = touches[index].beganPoint
             let left = began.x - event.point.x
-            guard left >= Self.sweepThreshold, left >= abs(event.point.y - began.y) else { return [] }
+            guard left >= effectiveSweepThreshold, left >= abs(event.point.y - began.y) else { return [] }
             // Slid left off the key: no more repeating, whole words from here.
             let touchID = touches[index].id
             touches[index].sweepCandidate = false
@@ -932,11 +955,13 @@ public struct YapTouchArbiter: Sendable {
         let touchID = touches[index].id
         var level = touches[index].sweepLevel
         var effects: [YapTouchEffect] = []
-        while left >= Self.sweepThreshold + Self.sweepStep * CGFloat(level) {
+        let threshold = effectiveSweepThreshold, step = effectiveSweepStep
+        while left >= threshold + step * CGFloat(level) {
             level += 1
             effects.append(.backspaceSweepDelete(touchID: touchID))
         }
-        while level > 0, left < Self.sweepThreshold + Self.sweepStep * CGFloat(level - 1) - Self.sweepHysteresis {
+        let slack = effectiveSweepHysteresis
+        while level > 0, left < threshold + step * CGFloat(level - 1) - slack {
             level -= 1
             effects.append(.backspaceSweepRestore(touchID: touchID))
         }

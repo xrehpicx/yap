@@ -248,6 +248,21 @@ struct YapTypingLearner {
         )
     }
 
+    /// The swiped word was taken back, and this one of its other readings was picked instead.
+    ///
+    /// Where the swipe itself was not noted, neither is this: it says what the hidden word was.
+    mutating func swipeRetyped(
+        _ word: String, after text: String, startsAtFieldStart: Bool, isCapsLockActive: Bool, traits: YapTextFieldTraits
+    ) {
+        guard isListening() else { return }
+        wordBroken()
+        guard let reading = refusedSwipes.last else { return }
+        hold(
+            word, after: text, startsAtFieldStart: startsAtFieldStart,
+            isCapsLockActive: isCapsLockActive, traits: traits, swipedAs: reading
+        )
+    }
+
     /// Another candidate took the swiped word's place.
     mutating func swipeReplaced(by word: String) {
         guard isListening(), finished?.swipedAs != nil else { return }

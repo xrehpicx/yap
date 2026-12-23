@@ -1237,9 +1237,16 @@ final class YapKeyboardCustomizationTests: XCTestCase {
         XCTAssertEqual(old.themeID, .bramsOrange)
         XCTAssertEqual(old.glideTrailColor, .custom(hex: 0xFF5A1F))
         XCTAssertEqual(old.dictionaryResetGeneration, 2)
-        // Written again it is the same file, key for key and value for value.
+        XCTAssertEqual(old.backspaceSwipeSensitivity, 1)
+        XCTAssertTrue(old.useAmbientContextForPredictions)
+        // Written again it is the same file, key for key and value for value, with the two
+        // settings Build 15 added at their defaults.
         func object(_ data: Data) throws -> NSDictionary { try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary) }
-        XCTAssertEqual(try object(encoder.encode(old)), try object(Data(build13.utf8)))
+        let again = NSMutableDictionary(dictionary: try object(encoder.encode(old)))
+        XCTAssertEqual(again["backspaceSwipeSensitivity"] as? Double, 1)
+        XCTAssertEqual(again["useAmbientContextForPredictions"] as? Bool, true)
+        again.removeObjects(forKeys: ["backspaceSwipeSensitivity", "useAmbientContextForPredictions"])
+        XCTAssertEqual(again, try object(Data(build13.utf8)))
         XCTAssertEqual(YapKeyboardRuntimeSettings(preferences: old).customization, .default)
 
         // With a studio's worth of changes, the settings Build 13 knows are still as it reads them.

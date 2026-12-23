@@ -123,7 +123,8 @@ final class YapSettingsSearchTests: XCTestCase {
             "defaultDeckMode": YapKeyboardDeckMode.voice.rawValue,
             "themeID": YapKeyboardThemeID.glassBlank.rawValue,
             "themeAppearance": YapKeyboardThemeAppearance.dark.rawValue,
-            "glideTrailColor": YapGlideTrailColor.ocean.storageValue
+            "glideTrailColor": YapGlideTrailColor.ocean.storageValue,
+            "backspaceSwipeSensitivity": 1.6
         ]
         var checked = 0
         for (key, value) in saved where !key.hasPrefix("dictionaryReset") {
