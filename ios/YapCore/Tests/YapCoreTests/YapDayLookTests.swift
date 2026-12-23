@@ -421,14 +421,159 @@ final class YapDayLookTests: XCTestCase {
             XCTAssertTrue(settings.snapPasteEnabled)
             XCTAssertFalse(settings.dayChordEnabled)
         }
-        for (query, id) in [
-            ("day look", "vibes.dayLook"), ("look off for documents", "vibes.lookOffDocuments"), ("glimpse", "vibes.glimpse"),
-            ("snap context", "vibes.snapContext"), ("snap paste", "vibes.snapPaste"), ("day chord", "vibes.dayChord")
-        ] {
+        for (query, id) in [("day look", "vibes.dayLook"), ("look off for documents", "vibes.lookOffDocuments")] {
             let found = try XCTUnwrap(YapSettingsCatalog.shown.search(query: query).first, query)
             XCTAssertEqual(found.id, id)
             XCTAssertEqual(YapSettingsCatalog.target(for: id)?.screen, .vibes)
         }
+    }
+
+    /// The four that switch nothing yet are saved, and are neither in Settings nor found by search.
+    func testASwitchForWhatIsNotBuiltYetIsNowhereToBeSeen() throws {
+        let page = try String(contentsOf: repository.appendingPathComponent("ios/Yap/Views/VibesSettingsView.swift"), encoding: .utf8)
+        XCTAssertEqual(YapSettingsCatalog.notBuiltYet, ["vibes.glimpse", "vibes.snapContext", "vibes.snapPaste", "vibes.dayChord"])
+        for id in YapSettingsCatalog.notBuiltYet {
+            let title = try XCTUnwrap(YapSettingsCatalog.registry.setting(id: id), id).title
+            XCTAssertNil(YapSettingsCatalog.shown.setting(id: id), id)
+            XCTAssertNil(YapSettingsCatalog.target(for: id), id)
+            XCTAssertFalse(YapSettingsCatalog.shown.search(query: title).contains { $0.id == id }, id)
+            XCTAssertFalse(page.contains(title), id)
+        }
+        XCTAssertFalse(page.contains("on their way"))
+        XCTAssertTrue(page.contains("\\.dayLookEnabled") && page.contains("\\.lookOffForDocuments"))
+    }
+
+    // MARK: - Privacy Lock
+
+    private static let settingsKey = "yap.shared.settings.v1"
+    private var settingsFile: URL { folder.appendingPathComponent("\(Self.settingsKey).json") }
+
+    func testThereIsNoLookUnlessEverySavedCopySaysTheLockIsOff() throws {
+        XCTAssertNil(store.lookPermit(), "nothing saved")
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        let off = try Data(contentsOf: settingsFile)
+        XCTAssertNotNil(store.lookPermit())
+
+        // The keyboard or a widget locked it: what another store saved counts at once.
+        let other = YapSharedStore(
+            customContainerURL: folder, customDefaults: UserDefaults(suiteName: suite)!, enableDarwinNotifications: false)
+        other.saveSettings(YapSettings(privacyLockEnabled: true))
+        let on = try Data(contentsOf: settingsFile)
+        XCTAssertNil(store.lookPermit(), "locked by another process")
+
+        let defaults = UserDefaults(suiteName: suite)!
+        for (file, copy, why) in [
+            (off, on, "the copy says it is on"), (on, off, "the file says it is on"), (Data("{".utf8), off, "a damaged file"),
+            (off, Data("{".utf8), "a damaged copy"), (Data("{}".utf8), off, "a file that does not say")
+        ] {
+            try file.write(to: settingsFile)
+            defaults.set(copy, forKey: Self.settingsKey)
+            XCTAssertNil(store.lookPermit(), why)
+        }
+        try FileManager.default.removeItem(at: settingsFile)
+        defaults.removeObject(forKey: Self.settingsKey)
+        XCTAssertNil(store.lookPermit(), "gone")
+        try off.write(to: settingsFile)
+        defaults.set(off, forKey: Self.settingsKey)
+        XCTAssertNotNil(store.lookPermit())
+    }
+
+    func testALockThatCameOnSinceTheShutterTakesTheLookFromWhatIsStored() throws {
+        func save(locked: Bool) { XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: locked))) }
+        /// Stored the way the camera stores it, and read back from the disk.
+        func stored(_ shutter: YapCaptureLook, locksSeen: Int = 0) throws -> YapLookRecipe? {
+            let photo = YapVisualMoment(
+                capturedAt: now, kind: .ambientPhoto, look: shutter.look(under: store.lookPermit(locksSeen: locksSeen)), calendar: utc)
+            XCTAssertTrue(store.addVisualMoment(photo, jpegData: Data("photo".utf8)))
+            return try XCTUnwrap(store.loadVisualMoments().first { $0.id == photo.id }).look
+        }
+        save(locked: false)
+        var shutter = YapCaptureLook(try look(), permit: store.lookPermit())
+        XCTAssertEqual(try stored(shutter), try look())
+        // Another setting saved meanwhile is no lock.
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false, autoCopyDictations: true)))
+        XCTAssertEqual(try stored(shutter), try look())
+
+        save(locked: true)
+        XCTAssertNil(try stored(shutter), "locked while the photo was prepared")
+        XCTAssertNil(try stored(YapCaptureLook(try look(), permit: store.lookPermit())), "locked all along")
+        save(locked: false)
+        XCTAssertNil(try stored(shutter), "locked and unlocked again while it was prepared")
+
+        shutter = YapCaptureLook(try look(), permit: store.lookPermit())
+        XCTAssertEqual(try stored(shutter), try look())
+        XCTAssertNil(try stored(shutter, locksSeen: 1), "a lock the app saw and could not save")
+        try Data("{".utf8).write(to: settingsFile)
+        XCTAssertNil(try stored(shutter), "no telling any more")
+    }
+
+    func testNoLookIsSentToTheMacUnlessTheLockIsKnownToBeOff() throws {
+        let photo = try moment()
+        func sent() throws -> YapLookRecipe? { try store.mediaUploadRequest(for: photo, jpegData: Data("photo".utf8)).look }
+        XCTAssertNil(try sent())
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        XCTAssertNotNil(try sent())
+        // The file still says off, and is what `loadSettings` goes by.
+        var locked = YapSettings()
+        locked.privacyLockEnabled = true
+        UserDefaults(suiteName: suite)!.set(try JSONEncoder().encode(locked), forKey: Self.settingsKey)
+        XCTAssertFalse(store.loadSettings().privacyLockEnabled)
+        XCTAssertNil(try sent())
+    }
+
+    /// Missing settings count as locked, and somebody who never changed one has none.
+    func testANewInstallHasItsSettingsWrittenDownAndLostOnesStayLost() throws {
+        XCTAssertNil(store.lookPermit())
+        XCTAssertTrue(store.saveSettingsOnNewInstall())
+        XCTAssertNotNil(store.lookPermit())
+        XCTAssertEqual(store.loadSettings(), YapSettings())
+        XCTAssertFalse(store.saveSettingsOnNewInstall(), "once")
+
+        store.saveSettings(YapSettings(privacyLockEnabled: true))
+        XCTAssertFalse(store.saveSettingsOnNewInstall())
+        XCTAssertTrue(store.loadSettings().privacyLockEnabled)
+        try FileManager.default.removeItem(at: settingsFile)
+        UserDefaults(suiteName: suite)!.removeObject(forKey: Self.settingsKey)
+        XCTAssertFalse(store.saveSettingsOnNewInstall(), "they were there")
+        XCTAssertNil(store.lookPermit())
+
+        try Data("{".utf8).write(to: settingsFile)
+        XCTAssertFalse(store.saveSettingsOnNewInstall(), "damaged")
+        XCTAssertEqual(try Data(contentsOf: settingsFile), Data("{".utf8))
+    }
+
+    /// The app's side of the above: it asks as the shutter is pressed, and again as it stores.
+    func testTheCameraAsksTheSavedSettingsAtTheShutterAndAgainBeforeItStores() throws {
+        func source(_ path: String) throws -> String {
+            try String(contentsOf: repository.appendingPathComponent("ios/Yap/\(path)"), encoding: .utf8)
+        }
+        func ordered(_ parts: [String], in text: Substring, line: UInt = #line) {
+            var rest = text
+            for part in parts {
+                guard let found = rest.range(of: part) else { return XCTFail("\(part) is not there, or too early", line: line) }
+                rest = rest[found.upperBound...]
+            }
+        }
+        let service = try source("Services/YapVisualCaptureService.swift")
+        let photo = try XCTUnwrap(service.range(of: "        photoData: Data,"))
+        ordered([
+            "let look = shutterLook ?? lookAtShutter(takenAt: capturedAt)", "await Task.detached",
+            "look: look.look(under: lookPermit()),", "store.addVisualMoment(moment, jpegData:"
+        ], in: service[photo.upperBound...])
+        let clip = try XCTUnwrap(service.range(of: "        clip: YapRecordedClip,"))
+        ordered([
+            "let look = shutterLook ?? lookAtShutter()", "await YapVisualVideoProcessor.prepare",
+            "look: look.look(under: lookPermit()).map {", "store.addVisualMoment(moment, posterJPEG:"
+        ], in: service[clip.upperBound...])
+        XCTAssertTrue(service.contains("self?.isLockedNow() ?? true"), "what is sent asks the saved settings too")
+
+        let camera = try source("Views/YapCameraCaptureView.swift")
+        ordered(["let look = visual.lookAtShutter()", "camera.capturePhoto {", "look: look)"], in: camera[...])
+        ordered(["let look = visual.lookAtShutter()", "camera.startRecording {", "look: look,"], in: camera[...])
+        XCTAssertTrue(camera.contains(".onAppear {\n            visual.refreshPrivacyLock()"))
+        let model = try source("Services/YapDictationBridge.swift")
+        XCTAssertTrue(try XCTUnwrap(model.components(separatedBy: "private func adoptStoredSettings() {").last)
+            .prefix(300).contains("refreshPrivacyLock()"))
     }
 
     // MARK: - On the Screen
@@ -438,11 +583,13 @@ final class YapDayLookTests: XCTestCase {
             try String(contentsOf: repository.appendingPathComponent("ios/Yap/\(path)"), encoding: .utf8)
         }
         let service = try source("Services/YapVisualCaptureService.swift")
-        XCTAssertTrue(service.contains("isPrivacyLocked: app.settings.privacyLockEnabled"))
+        XCTAssertFalse(service.contains("isPrivacyLocked: app.settings.privacyLockEnabled"))
+        XCTAssertTrue(service.contains("var looks: [YapLookRecipe] { looks(isPrivacyLocked: isPrivacyLocked) }"))
         let camera = try source("Views/YapCameraCaptureView.swift")
         // The lamp and the strip are both drawn from the looks there are, and there are none.
         XCTAssertEqual(camera.components(separatedBy: "let looks = visual.looks\n        if !looks.isEmpty {").count - 1, 2)
         XCTAssertTrue(camera.contains("if locked { isChoosingLook = false }"))
+        XCTAssertTrue(camera.contains("model.settings.privacyLockEnabled || visual.isPrivacyLocked"))
         let page = try source("Views/YapVisualMomentViews.swift")
         let lock = try XCTUnwrap(page.components(separatedBy: ".onChange(of: isPrivacyLocked, initial: true)").last?
             .components(separatedBy: "\n        }").first)

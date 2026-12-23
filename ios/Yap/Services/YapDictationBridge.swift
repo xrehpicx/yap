@@ -926,6 +926,9 @@ final class YapAppModel: ObservableObject {
     /// While what was chosen here is not saved yet, every setting changed here stays as it
     /// is, and only the others are taken over. Saving it would otherwise undo them.
     private func adoptStoredSettings() {
+        // Before anything is compared: copies that do not agree are a lock to the camera, and may
+        // be no change here.
+        YapVisualCaptureService.shared.refreshPrivacyLock()
         let stored = store.loadSettingsWithSource()
         let loaded = storedSettings.adopt(stored, over: settings, isWaiting: settingsSaveRetry != nil)
         guard loaded != settings else { return }

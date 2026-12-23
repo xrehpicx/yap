@@ -483,6 +483,28 @@ public final class YapSharedStore: @unchecked Sendable {
         return isSaved
     }
 
+    /// Writes the default settings down on a new install, where nothing has been saved yet.
+    ///
+    /// What asks for Privacy Lock to be confirmed off takes missing settings for a lock
+    /// (`isPrivacyLockConfirmedOff`), and somebody who never changed a setting has none. Only where
+    /// Yap never saved any: the lock file, which every save writes to, is not there or is empty.
+    /// Settings that were there and are gone stay missing, and count as locked.
+    @discardableResult
+    public func saveSettingsOnNewInstall() -> Bool {
+        guard savedPrivacyLock() == .neverSaved, let file = try? lockSettingsFile() else { return false }
+        defer { close(file) }
+        let isSaved = lock.withLock {
+            // Looked at again with the other process kept out: it may have saved a lock just now.
+            var info = stat()
+            guard fstat(file, &info) == 0, info.st_size == 0, !hasUncountedPrivacyLock,
+                  savedSettingsCopiesUnlocked().isEmpty else { return false }
+            writeHighestGeneration(0, to: file)
+            return saveUnlocked(YapSettings(), for: .settings, mirrorToDefaults: true)
+        }
+        if isSaved { notifier?.post(.storeUpdated) }
+        return isSaved
+    }
+
     /// Puts Privacy Lock on in the copy in the defaults, and changes nothing else there.
     private func keepPrivacyLockOnUnlocked(generation: UInt64) {
         var kept = defaults.data(forKey: Key.settings.rawValue).flatMap(decodeSettings) ?? YapSettings()

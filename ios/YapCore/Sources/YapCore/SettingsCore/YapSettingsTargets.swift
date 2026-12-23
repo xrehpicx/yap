@@ -247,10 +247,6 @@ public extension YapSettingsCatalog {
             "vibes.saveToPhotos": .init(.vibes, "vibes_settings_save_to_photos", section: covers),
             "vibes.dayLook": .init(.vibes, "vibes_settings_day_look", section: snaps),
             "vibes.lookOffDocuments": .init(.vibes, "vibes_settings_look_off_documents", section: snaps),
-            "vibes.glimpse": .init(.vibes, "vibes_settings_glimpse", section: snaps),
-            "vibes.snapContext": .init(.vibes, "vibes_settings_snap_context", section: snaps),
-            "vibes.snapPaste": .init(.vibes, "vibes_settings_snap_paste", section: snaps),
-            "vibes.dayChord": .init(.vibes, "vibes_settings_day_chord", section: snaps),
             "vibes.sounds": .init(.vibes, "vibes_settings_sound_tagging", section: audio),
             "vibes.moods": .init(.vibes, "vibes_settings_mood_analysis", section: audio),
 

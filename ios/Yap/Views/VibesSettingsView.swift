@@ -29,18 +29,10 @@ struct VibesSettingsView: View {
                     .yapSettingRow("vibes_settings_day_look")
                 Toggle("Look Off for Documents", isOn: model.settingBinding(\.lookOffForDocuments))
                     .yapSettingRow("vibes_settings_look_off_documents")
-                Toggle("Glimpse", isOn: model.settingBinding(\.glimpseEnabled))
-                    .yapSettingRow("vibes_settings_glimpse")
-                Toggle("Snap Context", isOn: model.settingBinding(\.snapContextEnabled))
-                    .yapSettingRow("vibes_settings_snap_context")
-                Toggle("Snap Paste", isOn: model.settingBinding(\.snapPasteEnabled))
-                    .yapSettingRow("vibes_settings_snap_paste")
-                Toggle("Day Chord", isOn: model.settingBinding(\.dayChordEnabled))
-                    .yapSettingRow("vibes_settings_day_chord")
             } header: {
                 Text("Look & Snaps")
             } footer: {
-                Text("Day Look shows photos and clips in the gentle colors of their day. The photo itself is never changed: touch and hold one to see the original. Whiteboards, documents and anything else with writing on it stay as they are while Look Off for Documents is on.\n\nGlimpse, Snap Context, Snap Paste and Day Chord are on their way.")
+                Text("Day Look shows photos and clips in the gentle colors of their day. The photo itself is never changed: touch and hold one to see the original. Whiteboards, documents and anything else with writing on it stay as they are while Look Off for Documents is on.")
             }
 
             Section {

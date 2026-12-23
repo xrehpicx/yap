@@ -64,6 +64,46 @@ public extension YapDayLook.Day {
     }
 }
 
+/// Leave to use a look, which is made from the day's Vibes: Privacy Lock is off, and every saved copy
+/// of the settings says so. Two that are equal mean that it was not on in between either.
+public struct YapLookPermit: Equatable, Sendable {
+    let generation: UInt64
+    let locksSeen: Int
+}
+
+/// The look of a photo or a clip that is being taken, as it was when the shutter was pressed. It is
+/// some time before what was taken can be stored, and Privacy Lock can come on meanwhile.
+public struct YapCaptureLook: Equatable, Sendable {
+    private let look: YapLookRecipe?
+    private let permit: YapLookPermit?
+
+    public init(_ look: YapLookRecipe?, permit: YapLookPermit?) {
+        self.look = permit == nil ? nil : look
+        self.permit = permit
+    }
+
+    /// What is stored with it. `nil` when Privacy Lock is on by now, or was at any time since the
+    /// shutter was pressed.
+    ///
+    /// - Parameter permit: asked for now, right before it is stored.
+    public func look(under permit: YapLookPermit?) -> YapLookRecipe? {
+        guard let permit, permit == self.permit else { return nil }
+        return look
+    }
+}
+
+public extension YapSharedStore {
+    /// `nil` while Privacy Lock is on or there is no telling: settings that are missing, cannot be
+    /// read or do not agree count as locked (`isPrivacyLockConfirmedOff`).
+    ///
+    /// - Parameter locksSeen: how often the app itself saw the lock go on. One that could not be
+    ///   saved counts too, and the saved settings know nothing of it.
+    func lookPermit(locksSeen: Int = 0) -> YapLookPermit? {
+        guard case .off(let generation) = savedPrivacyLock() else { return nil }
+        return YapLookPermit(generation: generation, locksSeen: locksSeen)
+    }
+}
+
 /// The looks there are to choose from.
 public enum YapLookStrip {
     /// Days before today that are looked at.

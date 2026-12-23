@@ -14,7 +14,7 @@ public enum YapSettingsCatalog {
 
     /// What Settings shows: search, the "N changed" labels and the rows are read from this one.
     public static let shown = YapSettingsRegistry<State>(
-        settings: registry.settings.filter { !notReadByTheKeyboard.contains($0.id) },
+        settings: registry.settings.filter { !notReadByTheKeyboard.contains($0.id) && !notBuiltYet.contains($0.id) },
         destinations: registry.destinations,
         sections: targets.compactMapValues(\.section)
     )
@@ -26,6 +26,10 @@ public enum YapSettingsCatalog {
         "keyboard.autocorrect", "keyboard.autocorrect.aggressiveness",
         "keyboard.glideSensitivity", "keyboard.trailWidth"
     ]
+
+    /// Saved, but what they switch is not in Yap yet. As above: out of here, with a row in
+    /// `VibesSettingsView` and a target, once it is.
+    public static let notBuiltYet: Set<String> = ["vibes.glimpse", "vibes.snapContext", "vibes.snapPaste", "vibes.dayChord"]
 
     // MARK: - Look & Feel, Sound
 

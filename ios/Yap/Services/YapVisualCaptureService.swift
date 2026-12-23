@@ -43,6 +43,12 @@ final class YapVisualCaptureService: ObservableObject {
     @Published private(set) var access = YapMomentAccess()
     /// Goes up when the words of a locked moment changed, which its record does not show.
     @Published private(set) var sealedRevision = 0
+    /// Privacy Lock is on, or the saved settings do not say for certain that it is off. What the
+    /// camera draws goes by this, many times a second; whatever is stored or sent asks the settings
+    /// themselves, as they are then (`isLockedNow`).
+    @Published private(set) var isPrivacyLocked: Bool
+    /// How often the lock went on while Yap ran, also when it could not be saved.
+    private var locksSeen = 0
     /// Which surface the camera is asked to show. A link can ask while it is open.
     @Published var requestedSurface: YapCameraSurface = .capture
     /// The look the camera takes photos in, as the lamp has it.
@@ -98,6 +104,7 @@ final class YapVisualCaptureService: ObservableObject {
 
     init(store: YapSharedStore = .shared) {
         self.store = store
+        self.isPrivacyLocked = !store.isPrivacyLockConfirmedOff()
         self.mediaSync = YapVisualMediaSync(store: store)
         let gate = YapPhotoSaveGate(settings: { store.loadSettings() }, isHoldSaved: false)
         self.photoSaves = gate
@@ -131,8 +138,8 @@ final class YapVisualCaptureService: ObservableObject {
             await self?.takeIn(lockedClip: url, file) ?? false
         }
         // No photo leaves this iPhone while Privacy Lock is on.
-        mediaSync.isPrivacyLockEnabled = { [weak app] in
-            app?.settings.privacyLockEnabled ?? true
+        mediaSync.isPrivacyLockEnabled = { [weak self] in
+            self?.isLockedNow() ?? true
         }
         // Nor while "Sync Visual Captures to Paired Mac" is off.
         mediaSync.isMediaSyncEnabled = { [weak app] in
@@ -156,6 +163,8 @@ final class YapVisualCaptureService: ObservableObject {
         // were still to be followed by.
         finishProtecting()
         mediaSync.takeBackPending()
+        // Or somebody who never changed a setting would be locked out of the camera's looks.
+        store.saveSettingsOnNewInstall()
         // The gate goes by the lock as the app has it, from here on.
         privacyLockChanged(to: app.settings.privacyLockEnabled)
         app.$settings
@@ -390,21 +399,48 @@ final class YapVisualCaptureService: ObservableObject {
 
     /// The looks the lamp can be lit in: today's, and those of the last week. None under Privacy
     /// Lock, and none while "Day Look" is off.
-    var looks: [YapLookRecipe] {
+    var looks: [YapLookRecipe] { looks(isPrivacyLocked: isPrivacyLocked) }
+
+    private func looks(isPrivacyLocked: Bool) -> [YapLookRecipe] {
         guard let app else { return [] }
         return YapLookStrip.looks(
-            days: app.vibes.snapshot.days, calendar: .current, isPrivacyLocked: app.settings.privacyLockEnabled,
+            days: app.vibes.snapshot.days, calendar: .current, isPrivacyLocked: isPrivacyLocked,
             rules: YapLookRules(app.settings)
         )
     }
 
-    /// The look for a photo or a clip that is being kept. With the lamp out it still has its day's,
-    /// switched off, so that it can be turned on later.
+    /// Leave to use a look, from the settings as they are saved now. `nil` under Privacy Lock.
+    private func lookPermit() -> YapLookPermit? {
+        guard app?.settings.privacyLockEnabled == false else { return nil }
+        return store.lookPermit(locksSeen: locksSeen)
+    }
+
+    /// Privacy Lock is on, or there is no telling, as of now.
+    private func isLockedNow() -> Bool {
+        app?.settings.privacyLockEnabled != false || !store.isPrivacyLockConfirmedOff()
+    }
+
+    /// Looks at Privacy Lock again: when the camera comes up, and whenever anything was saved, here or
+    /// by Yap Keyboard.
     ///
-    /// - Parameter date: when it was taken, for one that was not taken just now: a photo from the
-    ///   locked camera gets the look of its own day.
-    private func look(takenAt date: Date? = nil) -> YapLookRecipe? {
-        let looks = looks
+    /// - Parameter enabled: the lock as the app has it, while its settings still hold the old one.
+    func refreshPrivacyLock(enabled: Bool? = nil) {
+        let isLocked = enabled ?? (app?.settings.privacyLockEnabled != false) || !store.isPrivacyLockConfirmedOff()
+        if isPrivacyLocked != isLocked { isPrivacyLocked = isLocked }
+    }
+
+    /// The look for a photo or a clip, asked for as the shutter is pressed.
+    ///
+    /// - Parameter date: when it was taken, for one that was not taken just now: one from the locked
+    ///   camera gets the look of its own day.
+    func lookAtShutter(takenAt date: Date? = nil) -> YapCaptureLook {
+        let permit = lookPermit()
+        return YapCaptureLook(permit == nil ? nil : look(takenAt: date), permit: permit)
+    }
+
+    /// With the lamp out it still has its day's, switched off, so that it can be turned on later.
+    private func look(takenAt date: Date?) -> YapLookRecipe? {
+        let looks = looks(isPrivacyLocked: false)
         let today = YapVibesDates.dayKey(for: Date(), calendar: .current)
         if let date {
             let key = YapVibesDates.dayKey(for: date, calendar: .current)
@@ -417,7 +453,7 @@ final class YapVisualCaptureService: ObservableObject {
 
     /// Shows a photo in its look, or as it was taken. Its file stays as it is either way.
     func setLook(_ id: UUID, _ choice: YapLookChoice?) {
-        guard moment(id)?.look != nil else { return }
+        guard moment(id)?.look != nil, !isLockedNow() else { return }
         change(id) { $0.look?.choice = choice }
         mediaSync.uploadPendingSoon(reason: .afterEdit)
     }
@@ -438,6 +474,7 @@ final class YapVisualCaptureService: ObservableObject {
     /// - Parameter flattensPage: look for a page in it, and lay it flat. The original is kept
     ///   beside it. `nil` looks for one in a whiteboard or a slide, and nowhere else.
     /// - Parameter subject: what it is of, when the caller knows.
+    /// - Parameter shutterLook: its look, from the moment the shutter was pressed. `nil` is now.
     /// - Parameter undoFor: how long "Saved · Undo · Lock" will be up for it. The photo goes
     ///   nowhere until `releaseCapture`. `nil`, for a photo with no pill, holds nothing.
     @discardableResult
@@ -449,6 +486,7 @@ final class YapVisualCaptureService: ObservableObject {
         meetingId recordedMeetingId: UUID? = nil,
         flattensPage: Bool? = nil,
         subject knownSubject: YapVisualSubject? = nil,
+        look shutterLook: YapCaptureLook? = nil,
         undoFor: TimeInterval? = nil
     ) async -> YapVisualMoment? {
         let startedAt = Date()
@@ -456,7 +494,7 @@ final class YapVisualCaptureService: ObservableObject {
         // What is kept on Scan was there to be read. As the lamp is while the shutter is pressed.
         let subject = knownSubject
             ?? (capturedAt == nil && isCameraPresented && requestedSurface == .scan ? .document : nil)
-        let look = look(takenAt: capturedAt)
+        let look = shutterLook ?? lookAtShutter(takenAt: capturedAt)
         let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
         // "Save Snaps to Photos" is settled now, as the shutter is pressed, and not once
         // the photo has been prepared: Privacy Lock coming on in between calls the copy
@@ -485,7 +523,8 @@ final class YapVisualCaptureService: ObservableObject {
             useAsDayCover: useAsDayCover || kind == .dayCover,
             dominantPalette: palette,
             page: prepared.quad.map { YapVisualPage(quad: $0, otherFilename: YapVisualMoment.imageFilename(for: UUID())) },
-            look: look,
+            // Asked again here: Privacy Lock may have come on while the photo was being prepared.
+            look: look.look(under: lookPermit()),
             subject: subject
         )
         // Before it is in the store, where a pass that is running would find it.
@@ -563,7 +602,7 @@ final class YapVisualCaptureService: ObservableObject {
         guard isCopied else { return false }
         return await capture(
             clip: YapRecordedClip(url: copy, startedAt: file.capturedAt, hasAudio: false),
-            kind: file.kind, meetingId: file.meetingId
+            kind: file.kind, meetingId: file.meetingId, look: lookAtShutter(takenAt: file.capturedAt)
         ) != nil
     }
 
@@ -740,12 +779,15 @@ final class YapVisualCaptureService: ObservableObject {
     ///
     /// - Parameter recordedMeetingId: the meeting that was being recorded as the clip
     ///   began. The clip is that meeting's, also when it has been stopped since.
+    /// - Parameter shutterLook: its look, from the moment it began. `nil` is now.
     @discardableResult
     func capture(
         clip: YapRecordedClip,
         kind requestedKind: YapVisualMomentKind,
-        meetingId recordedMeetingId: UUID? = nil
+        meetingId recordedMeetingId: UUID? = nil,
+        look shutterLook: YapCaptureLook? = nil
     ) async -> YapVisualMoment? {
+        let look = shutterLook ?? lookAtShutter()
         // A day's cover is a picture, and the Mac's cover of the day is a photo it was
         // sent. A clip taken with Cover selected is a moment.
         let kind = Self.clipKind(for: requestedKind)
@@ -781,8 +823,9 @@ final class YapVisualCaptureService: ObservableObject {
                 hasAudio: clip.hasAudio,
                 byteCount: prepared.byteCount
             ),
-            // The day's look, leaning to the room it was filmed in.
-            look: look().map {
+            // The day's look, leaning to the room it was filmed in. None when Privacy Lock was on at
+            // any time since it began.
+            look: look.look(under: lookPermit()).map {
                 YapRoomLook.recipe($0, liveliness: YapLookStrip.liveliness(
                     turns: app?.turns ?? [], from: clip.startedAt, seconds: prepared.durationSeconds
                 ))
@@ -865,10 +908,12 @@ final class YapVisualCaptureService: ObservableObject {
     /// permission prompt, or on the Photos library, finds this out at its next step and
     /// stops there. Turning the lock off again does not bring it back.
     func setPrivacyLock(_ enabled: Bool, saving save: () -> Void) {
+        if enabled { locksSeen += 1 }
         let cancelled = photoSaves.setPrivacyLock(enabled, write: save)
         if enabled {
             dropPhotoSaveTasks(cancelled: cancelled)
         }
+        refreshPrivacyLock(enabled: enabled)
     }
 
     /// Privacy Lock is on or off now, however that came about. The setting is saved

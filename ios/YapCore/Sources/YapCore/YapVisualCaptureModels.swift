@@ -1029,7 +1029,10 @@ public extension YapSharedStore {
                 throw YapPrivateCoverError.dayNotRecorded
             }
         }
-        return YapMediaUploadRequest(moment: moment, jpegData: jpegData, looks: YapLookRules(loadSettings()))
+        // A look is made from the day's Vibes: it goes nowhere unless Privacy Lock is known to be off.
+        var looks = YapLookRules(loadSettings())
+        if !isPrivacyLockConfirmedOff() { looks.isOn = false }
+        return YapMediaUploadRequest(moment: moment, jpegData: jpegData, looks: looks)
     }
 
     /// Whether what is on disk says `moment` was sent to be its day's cover. Read back from

@@ -1483,8 +1483,9 @@ struct YapCameraCaptureView: View {
     /// The camera was opened for a clip and has said how one is taken. Once.
     @State private var hasExplainedClips = false
 
+    /// The lock as the app has it, or as the saved settings do: either is enough.
     private var isPrivacyLocked: Bool {
-        model.settings.privacyLockEnabled
+        model.settings.privacyLockEnabled || visual.isPrivacyLocked
     }
 
     /// The photo "Saved · Undo · Lock" is about, while it is still there.
@@ -1578,6 +1579,7 @@ struct YapCameraCaptureView: View {
         .animation(.easeOut(duration: 0.2), value: surface)
         .animation(.easeOut(duration: 0.18), value: hint)
         .onAppear {
+            visual.refreshPrivacyLock()
             // A clip only ever takes the microphone when nothing else in Yap has it.
             camera.clips.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
             camera.clips.activateAudioSession = { [speech = model.speechService] in try speech.activateClipAudioSession($0, switchOn: $1) }
@@ -2289,6 +2291,7 @@ struct YapCameraCaptureView: View {
         // A page is laid flat when its edge was on the screen: the user has seen what is meant.
         let outline = camera.pageOutline
         takenOutline = outline
+        let look = visual.lookAtShutter()
         camera.capturePhoto {
             // The camera has taken it on. Not before: a blink is a photo.
             YapHaptics.light()
@@ -2304,14 +2307,14 @@ struct YapCameraCaptureView: View {
                 YapHaptics.warning()
                 return
             }
-            save(data, flattensPage: outline != nil || camera.isSimulated)
+            save(data, flattensPage: outline != nil || camera.isSimulated, look: look)
         }
     }
 
     /// Where a photo went, when nothing is being recorded for it to go with.
     private static let ordinaryPlace = "Ambient"
 
-    private func save(_ photoData: Data, flattensPage: Bool) {
+    private func save(_ photoData: Data, flattensPage: Bool, look: YapCaptureLook) {
         let kind = visual.defaultKind
         // Where it goes is what is being recorded as the shutter is pressed.
         let destination = visual.captureDestinationLabel(for: kind) ?? Self.ordinaryPlace
@@ -2319,7 +2322,7 @@ struct YapCameraCaptureView: View {
         isSaving = true
         Task { @MainActor in
             let moment = await visual.capture(
-                photoData: photoData, kind: kind, flattensPage: flattensPage, undoFor: seconds
+                photoData: photoData, kind: kind, flattensPage: flattensPage, look: look, undoFor: seconds
             )
             isSaving = false
             if let moment {
@@ -2348,7 +2351,7 @@ struct YapCameraCaptureView: View {
 
     /// "Keep photo" on the Scan surface: the one way anything there is kept.
     private func keepPhoto(_ photoData: Data) {
-        save(photoData, flattensPage: false)
+        save(photoData, flattensPage: false, look: visual.lookAtShutter())
     }
 
     /// The pages of the system's scanner, laid flat by it already, each a photo of its own.
@@ -2391,6 +2394,7 @@ struct YapCameraCaptureView: View {
         let destination = visual.clipDestinationLabel(for: kind) ?? Self.ordinaryPlace
         let meetingId = model.activeMeeting?.id
         YapHaptics.medium()
+        let look = visual.lookAtShutter()
         AccessibilityNotification.Announcement(clipSound.hasSound ? "Recording" : "Recording without sound").post()
         camera.startRecording { clip in
             guard let clip else {
@@ -2400,17 +2404,19 @@ struct YapCameraCaptureView: View {
                 finishClosing()
                 return
             }
-            save(clip, kind: kind, meetingId: meetingId, destination: destination)
+            save(clip, kind: kind, meetingId: meetingId, look: look, destination: destination)
         }
     }
 
-    private func save(_ clip: YapRecordedClip, kind: YapVisualMomentKind, meetingId: UUID?, destination: String) {
+    private func save(
+        _ clip: YapRecordedClip, kind: YapVisualMomentKind, meetingId: UUID?, look: YapCaptureLook, destination: String
+    ) {
         isSaving = true
         // The lock button ends a clip as well, and Yap is on its way to the background then.
         let hold = YapBackgroundHold(name: "YapClipSave")
         Task { @MainActor in
             defer { hold.end() }
-            let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId)
+            let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look)
             isSaving = false
             if let moment {
                 show(

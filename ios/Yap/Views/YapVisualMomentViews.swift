@@ -406,7 +406,7 @@ struct YapVisualMomentDetailView: View {
 
     /// Wherever it was opened from, nothing of the photo or the clip is here under the lock.
     private var isPrivacyLocked: Bool {
-        model.settings.privacyLockEnabled
+        model.settings.privacyLockEnabled || visual.isPrivacyLocked
     }
 
     private var shownID: UUID { swipedTo ?? momentID }
