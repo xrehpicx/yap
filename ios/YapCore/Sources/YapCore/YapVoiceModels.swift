@@ -1175,14 +1175,19 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
     /// Set when the dictation was started by opening Yap from a cold keyboard: the trip
     /// there and back, which decides how its text is placed on return.
     public var wake: YapWakeReturn?
+    /// The words are to come from Silent Lip-Reading in Yap, not from the microphone. `nil`
+    /// for a dictation.
+    public var isLipReading: Bool?
 
     public init(
         id: UUID = UUID(),
         startedAt: Date = Date(),
         trigger: YapDictationTrigger = .tap,
         anchor: YapDocumentAnchor? = nil,
-        wake: YapWakeReturn? = nil
+        wake: YapWakeReturn? = nil,
+        isLipReading: Bool? = nil
     ) {
+        self.isLipReading = isLipReading
         self.id = id
         self.startedAt = startedAt.timeIntervalSince1970
         self.trigger = trigger

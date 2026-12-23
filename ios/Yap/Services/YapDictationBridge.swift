@@ -961,7 +961,7 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - Deep Links
     // `yap://dictate`, `yap://quick-dictate`, `yap://island-dictate`, `yap://catchup`,
-    // `yap://keyboard`, `yap://camera`, and from the Live Activity: `yap://mark-moment`,
+    // `yap://keyboard`, `yap://camera`, `yap://lip-read`, and from the Live Activity: `yap://mark-moment`,
     // `yap://stop-session`, `yap://finish-dictation`, `yap://cancel-dictation`,
     // `yap://pause-dictation`, `yap://resume-dictation`, `yap://pause-session`,
     // `yap://resume-session`, `yap://live-session`. From a widget, besides those:
@@ -1028,6 +1028,9 @@ final class YapAppModel: ObservableObject {
             openSettings(YapSettingsRoute(linkName: name))
         case "camera":
             YapVisualCaptureService.shared.openCamera(from: .link)
+        case YapLipReadLink.host:
+            // From Yap Keyboard (`?source=keyboard`), which may not use the camera itself.
+            YapLipReadingService.shared.open(in: self, link: YapLipReadLink.request(from: url))
         case "meeting", "meetings":
             // The Meetings tab, on its list. `yap://meeting/live` opens the workspace of
             // the meeting being recorded, when there is one.

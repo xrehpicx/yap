@@ -98,6 +98,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var idlePhaseGeneration: UInt64 = 0
     private var activeRequest: YapKeyboardPendingRequest?
     private var lastHandledFinalId: UUID?
+    /// What waits behind Insert and Discard is in Yap's history. A lip-read sentence is not.
+    private var pendingIsInHistory = true
     private var undo = YapKeyboardUndoStack()
     private var undoCheck: Task<Void, Never>?
     private var lastOwnEditAt = Date.distantPast
@@ -250,6 +252,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         isOnScreen = true
         countWakeReturn()
         refreshSession()
+        dropUnansweredLipReading()
         beginPresence()
         // One that was posted while the keyboard was still coming up.
         handleDirectDelivery()
@@ -435,6 +438,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             log("direct.insert", ["chars": delivery.text.count, "inserted": showsResultActions])
         case .askFirst:
             pendingText = delivery.text
+            pendingIsInHistory = true
             showsResultActions = false
             store.saveKeyboardDeliveryAck(YapKeyboardDeliveryAck(id: delivery.id, outcome: .pending))
             log("direct.ask", ["chars": delivery.text.count])
@@ -744,6 +748,44 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
+    /// Opens Silent Lip-Reading in Yap: `yap://lip-read?source=keyboard`. The camera is Yap's
+    /// alone, and iOS lets no keyboard near it.
+    ///
+    /// The field is noted in the shared store, as it is for a dictation, and the sentence that
+    /// is chosen in Yap comes back the way a dictation does: `keyboardWillAppear` picks the
+    /// request up, and `place` decides whether it may go in without asking.
+    func openLipReading() {
+        guard hasFullAccess else {
+            flash("Lip-reading needs Full Access")
+            return
+        }
+        guard activeRequest == nil, !phase.isBusy else {
+            flash("Finish dictating first")
+            return
+        }
+        guard let openHostApp else { return }
+        let request = YapKeyboardPendingRequest(anchor: currentAnchor?(), wake: YapWakeReturn(), isLipReading: true)
+        store.savePendingKeyboardRequest(request)
+        log("lip_read.requested", ["request": request.id])
+        flash("Opening Yap…", duration: 3)
+        openHostApp(YapLipReadLink.url(fromKeyboard: true, requestID: request.id)) { [weak self] opened in
+            Task { @MainActor [weak self] in
+                guard let self, !opened else { return }
+                self.store.clearPendingKeyboardRequest()
+                self.flash("Open Yap, then come back", duration: 4)
+            }
+        }
+    }
+
+    /// Back from Yap with no sentence chosen: nothing is on its way. One chosen later finds no
+    /// request, and waits behind Insert and Discard (`YapSharedStore.stageLipReadText`).
+    private func dropUnansweredLipReading() {
+        guard let request = activeRequest, request.isLipReading == true else { return }
+        log("lip_read.unanswered", ["request": request.id])
+        abandonRequest()
+        refreshIdlePhase()
+    }
+
     private func failWake() {
         log("wake.failed", ["request": activeRequest?.id])
         lastWakeRequestedAt = nil
@@ -977,6 +1019,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         case .askFirst(let reason):
             log("deliver", ["request": request.id, "decision": "ask", "reason": reason.rawValue, "chars": text.count])
             pendingText = text
+            pendingIsInHistory = request.isLipReading != true
             showsResultActions = false
         }
     }
@@ -1050,7 +1093,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         pendingText = nil
         stopTimingSend()
         log("pending.discard")
-        flash("Discarded · Still in Yap")
+        flash(pendingIsInHistory ? "Discarded · Still in Yap" : "Discarded · Still Copied")
     }
 
     // MARK: - Result Actions
@@ -1603,7 +1646,8 @@ final class KeyboardViewController: UIInputViewController {
                 self?.isQwerty = isQwerty
                 self?.drawerOpen = drawerOpen
                 self?.updateHeight(animated: true)
-            }
+            },
+            onLipRead: { [weak self] in self?.viewModel.openLipReading() }
         )
 
         // The keyboard's settings: Settings → Keyboard, read from the shared store and

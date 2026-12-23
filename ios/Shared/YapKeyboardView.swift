@@ -285,6 +285,8 @@ public struct YapKeyboardActions {
     public var onNextKeyboard: (() -> Void)?
     /// Called when the deck changes size, so a keyboard extension can update its height constraint.
     public var onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)?
+    /// The lip-reading tile in the drawers: the host opens it in Yap. `nil` hides the tile.
+    public var onLipRead: (() -> Void)?
 
     public init(
         onVoiceTap: @escaping () -> Void,
@@ -304,7 +306,8 @@ public struct YapKeyboardActions {
         onCatchUpOpen: (() -> Void)? = nil,
         onInsertPunctuation: ((String) -> Void)? = nil,
         onNextKeyboard: (() -> Void)? = nil,
-        onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)? = nil
+        onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)? = nil,
+        onLipRead: (() -> Void)? = nil
     ) {
         self.onVoiceTap = onVoiceTap
         self.onVoiceHoldBegan = onVoiceHoldBegan
@@ -324,6 +327,7 @@ public struct YapKeyboardActions {
         self.onInsertPunctuation = onInsertPunctuation
         self.onNextKeyboard = onNextKeyboard
         self.onLayoutChange = onLayoutChange
+        self.onLipRead = onLipRead
     }
 }
 
@@ -783,7 +787,8 @@ public struct YapKeyboardView: View {
                     coversLetters: isQwerty,
                     onInsert: { actions.onInsertText($0) },
                     onDelete: actions.onDeleteBackward,
-                    onDeleteWord: actions.onDeleteWord
+                    onDeleteWord: actions.onDeleteWord,
+                    onLipRead: actions.onLipRead
                 )
                 .padding(.leading, isQwerty ? typing.barInsets.left : 0)
                 .padding(.trailing, isQwerty ? typing.barInsets.right : 0)

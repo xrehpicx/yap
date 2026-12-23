@@ -2526,6 +2526,93 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         }
     }
 
+    // MARK: - Silent Lip-Reading
+
+    /// The keyboard sends the user to Yap to read their lips, and the sentence chosen there
+    /// comes back as a dictation does: straight into the field it was asked for in, never by
+    /// itself into another, and with nothing left waiting when none was chosen.
+    func testALipReadSentenceComesBackToTheFieldItWasAskedForIn() throws {
+        func field(_ context: String) -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: UUID(), contextBeforeInput: context)
+        }
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { UserDefaults.standard.removePersistentDomain(forName: id) }
+        let store = YapSharedStore(
+            customContainerURL: storeFolder.appendingPathComponent(id, isDirectory: true), customDefaults: defaults,
+            enableDarwinNotifications: false
+        )
+        let viewModel = KeyboardExtensionViewModel(store: store, diagnostics: YapDiagnosticLog(directory: store.containerURL))
+        var current = field("A message that is long enough ")
+        var inserted: [String] = []
+        var opened: [URL] = []
+        var opens = true
+        viewModel.currentAnchor = { current }
+        viewModel.currentDocumentID = { current.documentID }
+        viewModel.isSensitiveField = { false }
+        viewModel.insertText = { inserted.append($0); return true }
+        viewModel.openHostApp = { url, completion in
+            opened.append(url)
+            completion(opens)
+        }
+        func appear() {
+            viewModel.keyboardWillAppear()
+            viewModel.keyboardDidAppear()
+        }
+        /// The tile, and the request Yap is opened with.
+        func ask() throws -> UUID {
+            viewModel.openLipReading()
+            let link = try XCTUnwrap(YapLipReadLink.request(from: try XCTUnwrap(opened.last)))
+            XCTAssertTrue(link.isFromKeyboard)
+            XCTAssertEqual(store.loadPendingKeyboardRequest()?.id, link.requestID)
+            viewModel.keyboardDidDisappear()
+            return try XCTUnwrap(link.requestID)
+        }
+
+        // Without Full Access there is no store to meet Yap in.
+        viewModel.hasFullAccess = false
+        viewModel.openLipReading()
+        XCTAssertEqual(opened, [])
+        viewModel.hasFullAccess = true
+        appear()
+
+        // Back in the same field: it goes in.
+        XCTAssertNotNil(store.stageLipReadText("On my way", requestID: try ask()))
+        appear()
+        XCTAssertEqual(inserted, ["On my way "])
+        XCTAssertNil(viewModel.pendingText)
+        XCTAssertNil(store.loadPendingKeyboardRequest())
+
+        // Back in another one: it asks first.
+        XCTAssertNotNil(store.stageLipReadText("Call me later", requestID: try ask()))
+        current = field("Somebody else's conversation ")
+        appear()
+        XCTAssertEqual(inserted.count, 1)
+        XCTAssertEqual(viewModel.pendingText, "Call me later")
+        viewModel.discardPending()
+        XCTAssertEqual(viewModel.note, "Discarded · Still Copied", "a lip-read sentence is not in Yap's history")
+
+        // Back with nothing chosen: nothing is waited for. One chosen after all asks first.
+        let unanswered = try ask()
+        appear()
+        XCTAssertNil(store.loadPendingKeyboardRequest())
+        XCTAssertFalse(viewModel.phase.isBusy)
+        viewModel.keyboardDidDisappear()
+        XCTAssertNotNil(store.stageLipReadText("Yes please", requestID: unanswered))
+        appear()
+        XCTAssertEqual(inserted.count, 1)
+        XCTAssertEqual(viewModel.pendingText, "Yes please")
+        viewModel.insertPending()
+        XCTAssertEqual(inserted.last, "Yes please ")
+
+        // Yap could not be opened: nothing stays behind.
+        opens = false
+        viewModel.openLipReading()
+        wait { store.loadPendingKeyboardRequest() == nil }
+        XCTAssertNil(store.loadPendingKeyboardRequest())
+        viewModel.keyboardDidDisappear()
+    }
+
     /// A field whose app leaves out some of the optional traits, or all of them.
     private final class SilentProxy: NSObject, UITextDocumentProxy {
         static let telling = ["isSecureTextEntry", "keyboardType", "textContentType"]

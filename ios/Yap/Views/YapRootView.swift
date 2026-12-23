@@ -86,6 +86,8 @@ struct YapRootView: View {
         }
         // Yap's camera, wherever it was asked for.
         .modifier(YapCameraCaptureHost())
+        // Silent Lip-Reading, from Dictation or asked for by Yap Keyboard.
+        .modifier(YapLipReadingHost())
     }
 }
 

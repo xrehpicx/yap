@@ -46,7 +46,7 @@
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Yap reads the meetings about to start to show you a short brief before each one. Your calendar is read on this iPhone, is never changed, and never leaves it.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac.</string>
+	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac. Silent Lip-Reading uses the front camera to follow your lips: that happens on this iPhone, and no picture or video of your face is saved or sent.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>With Save Snaps to Photos turned on, Yap adds the whiteboards, slides and moments you capture to your photo library. Yap never reads your library.</string>
 	<key>NSMicrophoneUsageDescription</key>

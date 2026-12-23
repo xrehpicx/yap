@@ -221,6 +221,9 @@ struct DictateContentView: View {
                         autoPastePill
                             .padding(.top, 6)
                     }
+
+                    lipReadPill
+                        .padding(.top, sync.isPaired ? 2 : 6)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -310,6 +313,27 @@ struct DictateContentView: View {
         .accessibilityLabel(isOn ? "Action Button dictations are pasted on \(mac)" : "Action Button dictations are copied only")
         .accessibilityHint("Double tap to change")
         .accessibilityIdentifier("dictate_auto_paste_pill")
+    }
+
+    /// Silent Lip-Reading: the same sentence, without a sound.
+    private var lipReadPill: some View {
+        Button {
+            YapHaptics.light()
+            YapLipReadingService.shared.open(in: model)
+        } label: {
+            Label("Silent Lip-Read (Beta)", systemImage: "mouth")
+                .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.25))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 11)
+                .frame(minHeight: 30)
+                .background(YapEditorialPalette.control, in: Capsule())
+                .overlay { Capsule().strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.5) }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isAppDictation)
+        .accessibilityHint("Reads your lips with the front camera")
+        .accessibilityIdentifier("dictate_lip_read")
     }
 
     private var caption: String {

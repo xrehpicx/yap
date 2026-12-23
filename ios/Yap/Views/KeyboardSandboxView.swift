@@ -1055,7 +1055,8 @@ struct KeyboardSandboxView: View {
                         sandbox.isQwerty = isQwerty
                         sandbox.drawerOpen = drawerOpen
                     }
-                }
+                },
+                onLipRead: { YapLipReadingService.shared.open(in: model) }
             )
         )
     }
