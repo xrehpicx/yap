@@ -74,14 +74,14 @@ final class MacSettingsCatalogTests: XCTestCase {
         }
     }
 
-    /// Where each of the 75 rows is. A row that moves has to be moved here too.
+    /// Where each of the 78 rows is. A row that moves has to be moved here too.
     func testEveryRowIsOnItsPage() {
         let expected: [(MacSettingsSection, AppStore.SettingsCategory, [String])] = [
             (.hotkey, .shortcuts, ["hotkey-key"]),
             (.meetingShortcuts, .shortcuts, ["hotkey-meeting", "hotkey-bookmark"]),
             (.actionShortcuts, .shortcuts, ["hotkey-read", "hotkey-speak-image", "hotkey-catchup", "hotkey-rewrite", "hotkey-scan"]),
             (.text, .dictation, ["dictation-deliver", "dictation-live-typing", "dictation-caret-pill", "dictation-space", "dictation-clipboard"]),
-            (.cleanup, .dictation, ["dictation-format", "dictation-digits", "dictation-polish"]),
+            (.cleanup, .dictation, ["dictation-format", "dictation-digits", "dictation-polish", "dictation-system-model"]),
             (.translation, .dictation, ["dictation-translate"]),
             (.accuracy, .dictation, ["dictation-screen", "dictation-learn"]),
             (.voicecommands, .dictation, ["dictation-voice-commands"]),
@@ -101,7 +101,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.ambientPrivacy, .ambient, ["ambient-privacy", "ambient-vault", "ambient-presence"]),
             (.ambientNotices, .ambient, ["ambient-alerts", "ambient-names", "ambient-loops", "ambient-search"]),
             (.ambientPower, .ambient, ["ambient-defer"]),
-            (.tts, .voice, ["models-tts", "models-music"]),
+            (.tts, .voice, ["models-tts", "models-music", "models-personal-voice"]),
             (.lyla, .voice, ["lyla"]),
             (.iphone, .devices, ["general-iphone", "general-iphone-paste", "general-iphone-compute"]),
             (.nearby, .devices, ["meetings-nearby"]),
@@ -111,7 +111,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.sounds, .appearance, ["general-sounds"]),
             (.homeHeader, .appearance, ["general-stats"]),
             (.vibesLayout, .appearance, ["vibes-layout"]),
-            (.feedback, .appearance, ["general-feedback"]),
+            (.feedback, .appearance, ["general-feedback", "general-trackpad"]),
             (.storage, .models, ["models-storage"]),
             (.model, .models, ["models-speed"]),
             (.localllm, .models, ["models-localllm"]),
@@ -121,7 +121,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.history, .general, ["general-history"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 75)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 78)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {

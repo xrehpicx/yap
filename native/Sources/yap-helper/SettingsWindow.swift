@@ -1105,6 +1105,8 @@ final class AppStore: ObservableObject {
     var previewAudioState: (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float])? = nil
     /// Optional preview timeline state (zoom, hover, sound filter) for deterministic renders.
     var previewTimeline: MeetingTimelinePreviewState? = nil
+    /// A search of the meetings asked for from outside the window.
+    @Published var librarySearchRequest: String?
     /// Optional transcript search query applied when a preview meeting opens.
     var previewTranscriptSearch: String? = nil
     /// Optional deterministic cover art URLs for off-screen preview tests (never set in production).
@@ -7221,6 +7223,11 @@ private struct SettingsView: View {
 
                 NarrationMusicModelRow()
             }
+
+            Toggle(isOn: binding(\.system.craft.personalVoiceReadBack)) {
+                Text("Read Aloud in my Personal Voice")
+                Text("Uses the voice you made in System Settings → Accessibility → Personal Voice, on this Mac only.")
+            }
         } header: {
             Text("Read Aloud Voice")
         } footer: {
@@ -7292,6 +7299,11 @@ private struct SettingsView: View {
                 Text("Polish & format with local AI")
                 Text(localPolishNote)
             }
+            Toggle(isOn: binding(\.system.craft.systemLanguageModel)) {
+                Text("Use Apple Intelligence until it’s ready")
+                Text("Polishes with the model built into macOS 26 and later while yours is loading or not downloaded. Nothing leaves this Mac.")
+            }
+            .disabled(!store.config.localPolish)
         } header: {
             Text("Cleanup")
         }
@@ -7454,6 +7466,10 @@ private struct SettingsView: View {
             Toggle(isOn: binding(\.hud)) {
                 Text("Show floating indicators")
                 Text("Shows the dictation pill and the draggable meeting recording chip.")
+            }
+            Toggle(isOn: binding(\.system.craft.trackpadFeedback)) {
+                Text("Trackpad feedback & Force Click")
+                Text("Taps the trackpad at marks and speaker changes while you scrub. Force Click beside a transcript line to bookmark it.")
             }
         }
     }

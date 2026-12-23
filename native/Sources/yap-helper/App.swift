@@ -185,6 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var transcriber: Transcriber!
     private var dictationSpanStartUptime: TimeInterval?
     private var ttsSpanStartUptime: TimeInterval?
+    /// Since when a system pack has been speaking for Yap (`MacSystemActions.setReadBackActive`).
+    private var readBackSpanStartUptime: TimeInterval?
     private var narrationInterruption = NarrationInterruptionTracker()
     private var pendingDeliveryProbeTake: Int?
     private var loadTask: Task<Void, Error>?
@@ -300,6 +302,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private weak var toggleMeetingHUDMenuItem: NSMenuItem?
     private let speakerCollapseMigrationRunner = MeetingSpeakerCollapseMigrationRunner()
     private let nearbyAmbientToast = NearbyAmbientToastController()
+    /// Services, trackpad, hardware and widgets: whatever macOS itself offers Yap.
+    private let systemPacks = MacSystemPacks()
+    private let fileTranscriber = MacFileTranscriber()
+    /// The take a system button is held for.
+    private var systemTalkTake: Int?
     private var quickVoiceCheckRecorder: Recorder?
     private var quickVoiceCheckRequest: NearbyAmbientVoiceCheckRequest?
     private var quickVoiceCheckAutoStopWork: DispatchWorkItem?
@@ -684,6 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
         startMeetingIPCServer()
         meetingController.scanRecoverableSessions(autoQueueConfig: config)
+        systemPacks.install(makeSystemActions(), config: config)
         refresh()
 
         let launchedAsLoginItem =
@@ -714,6 +722,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         ResourceUsageMonitor.shared.stop()
+        systemPacks.shutdown()
+        fileTranscriber.cancel()
         BilingualSubtitles.engine.setTarget(nil)
         liveTyper.cancel()
         flushPendingNotesSave()
@@ -728,7 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientSearch?.stop()
         ambientController.stop()
         meetingController.stopForShutdown(
-            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
+            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime ?? readBackSpanStartUptime)
         speaker.shutdown()
         onUpdater { $0.installOnQuitIfReady() }
     }
@@ -1565,6 +1575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             configureLyla()
         }
         if persist { config.save() }
+        systemPacks.configChanged(from: previous, to: normalized)
         meetingController.setStemPinchMode(normalized.activeStemPinchMode)
         if previous.meetingReminderSync != normalized.meetingReminderSync { configureReminderSync() }
         if previous.hooksEnabled != normalized.hooksEnabled || previous.history != normalized.history {
@@ -2053,6 +2064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         configureAmbientSearch()
         if paused {
             lylaAssistant?.reset()
+            systemPacks.stopSpeaking()
             take += 1
             pendingHandsFreeStop = false
             editObserver.cancel()
@@ -2082,14 +2094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             cancelVoiceSampleRecording(message: "Voice sample cancelled — you started dictating.")
         }
         hotkeyDownAt = Date()
-        LocalImageGenerator.recordDictationHotkeyActivity(held: true)
-        // Zero-latency dictation guarantee: pressing the hotkey cancels any pending or in-flight
-        // background Home cover render immediately so live typing never loses a millisecond.
-        homeCoverEvolutionWork?.cancel()
-        homeCoverEvolutionWork = nil
-        homeCoverRenderTask?.cancel()
-        homeCoverRenderTask = nil
-        Task { await LocalImageGenerator.shared.cancelActiveBackgroundCoverRender() }
+        yieldCoverRenderToDictation()
         isCleanTap = true
         // Tapping the hotkey again ends a hands-free or toggle take.
         if case .recording(_, handsFree: true) = phase {
@@ -2121,6 +2126,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .toggle:
             if !spec.isModifierOnly { toggleRecording() }
         }
+    }
+
+    /// Zero-latency dictation guarantee: pressing the hotkey cancels any pending or in-flight
+    /// background Home cover render immediately so live typing never loses a millisecond.
+    private func yieldCoverRenderToDictation() {
+        LocalImageGenerator.recordDictationHotkeyActivity(held: true)
+        homeCoverEvolutionWork?.cancel()
+        homeCoverEvolutionWork = nil
+        homeCoverRenderTask?.cancel()
+        homeCoverRenderTask = nil
+        Task { await LocalImageGenerator.shared.cancelActiveBackgroundCoverRender() }
     }
 
     private func hotkeyUp(_ spec: HotkeySpec) {
@@ -2771,6 +2787,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             DispatchQueue.main.async { [weak self] in self?.speaker.stop() }
             return true
         }
+        if readBackSpanStartUptime != nil {
+            DispatchQueue.main.async { [weak self] in self?.systemPacks.stopSpeaking() }
+            return true
+        }
         if hud.isShowingSpeakerReplay {
             DispatchQueue.main.async { [weak self] in self?.hud.hide() }
             return true
@@ -2804,6 +2824,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
             return
         }
+        systemPacks.stopSpeaking()
+        systemPacks.dictationWillBegin(config: config)
         if narrationInterruption.beginDictation(isSpeaking: speaker.isSpeaking, isPaused: speaker.isPaused) {
             speaker.setPaused(true, notify: false)
             syncTTSSpan()
@@ -4844,11 +4866,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     @objc private func readClipboard() {
-        speaker.speak(textToNarrate(), mode: .smart, voice: SpeakOptions.fromConfig(config))
+        readAloud(textToNarrate(), mode: .smart)
     }
 
     @objc private func readClipboardVerbatim() {
-        speaker.speak(textToNarrate(), mode: .verbatim, voice: SpeakOptions.fromConfig(config))
+        readAloud(textToNarrate(), mode: .verbatim)
+    }
+
+    /// Text the user asked to hear, from the hotkey, the menu or a Service. Everything else that
+    /// speaks (LYLA, hooks, recaps, samples) goes to `speaker` itself.
+    private func readAloud(_ text: String, mode: Speaker.Mode) {
+        speaker.speak(text, mode: mode, voice: SpeakOptions.fromConfig(config))
     }
 
     private func replayLastNarration() {
@@ -4858,6 +4886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     @objc private func stopReading() {
         speaker.stop()
+        systemPacks.stopSpeaking()
     }
 
     @objc private func toggleReadingPauseFromMenu() {
@@ -4869,7 +4898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func toggleReadClipboardFromHotkey() {
-        guard !config.paused, phase.isIdle else { return }
+        guard !config.paused, phase.isIdle, !systemPacks.stopSpeaking() else { return }
         if speaker.isSpeaking {
             speaker.stop()
         } else {
@@ -4908,6 +4937,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             meetingController.recordExcludedSpan(
                 startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
         }
+    }
+
+    /// A pack speaks with a voice that is not `speaker`'s. As with Read Aloud, the time is left out
+    /// of the meeting and of Ambient; and what their microphones hear is silence, so that no
+    /// recording ever holds that voice.
+    private func setReadBackActive(_ on: Bool) {
+        guard on != (readBackSpanStartUptime != nil) else { return }
+        meetingController.setReadBackActive(on)
+        ambientController.readBackGate.setReadBack(on)
+        if on {
+            readBackSpanStartUptime = ProcessInfo.processInfo.systemUptime
+        } else if let start = readBackSpanStartUptime {
+            readBackSpanStartUptime = nil
+            meetingController.recordExcludedSpan(
+                startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime + CollabSourceZeroGate.readBackHoldSeconds)
+        }
+        syncAmbientDictationFlag()
     }
 
     private func restoreNarrationAfterDictation() {
@@ -5224,11 +5270,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
     private func syncAmbientDictationFlag() {
         if !phase.isIdle { lylaAssistant?.reset() }
-        if !phase.isIdle || speaker.isSpeaking {
+        let busy = !phase.isIdle || speaker.isSpeaking || readBackSpanStartUptime != nil
+        if busy {
             ambientSearch?.reset()
             if config.meetingQuestionSearch != .off { meetingSearch.reset() }
         }
-        ambientController.setDictationOrTTSActive(!phase.isIdle || speaker.isSpeaking)
+        ambientController.setDictationOrTTSActive(busy)
     }
 
     private func configureLyla() {
@@ -6069,7 +6116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingHUD.hide()
         let queued = meetingController.stop(
             config: config,
-            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime,
+            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime ?? readBackSpanStartUptime,
             hasNotes: hasNotes,
             endRoomForAll: endRoomForAll)
         ambientController.setPausedForManualMeeting(false)
@@ -7073,6 +7120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func startQuickVoiceCheck(request: NearbyAmbientVoiceCheckRequest) {
+        systemPacks.stopSpeaking()
         cancelQuickVoiceCheck()
         if let problem = voiceSampleBlocker() {
             store?.nearbyAmbientQuickVoiceCheckState = .failed(problem)
@@ -7199,6 +7247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func startVoiceSampleRecorder(for target: VoiceSampleTarget, duration: TimeInterval = 10) -> Bool {
+        systemPacks.stopSpeaking()
         let rec = Recorder(learnsVoice: false)
         rec.keepsPrepared = false
         do {
@@ -7341,6 +7390,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menuItem.state = showing && store?.selectedTab == tab ? .on : .off
         }
         return true
+    }
+
+    // MARK: - System packs
+
+    /// What macOS may ask of Yap, each with the checks of the control it stands in for.
+    private func makeSystemActions() -> MacSystemActions {
+        var actions = MacSystemActions()
+        actions.isRecordingMeeting = { [weak self] in self?.meetingController.isRecording ?? false }
+        actions.startMeeting = { [weak self] in
+            guard let self, !self.config.paused else { return false }
+            if self.meetingController.isRecording { return true }
+            guard case .success = self.startMeetingRecording(title: nil) else { return false }
+            self.playSound(.press)
+            return true
+        }
+        actions.stopMeeting = { [weak self] in
+            guard let self, self.meetingController.isRecording else { return }
+            self.playSound(.release)
+            self.stopMeetingRecording()
+        }
+        actions.markMoment = { [weak self] in
+            guard let self, self.meetingController.isRecording else { return false }
+            self.addMeetingMoment(openComposer: false)
+            return true
+        }
+        actions.pinNote = { [weak self] text in self?.pinNoteToMeeting(text) ?? false }
+        actions.pushToTalkDown = { [weak self] in self?.systemTalkDown() }
+        actions.pushToTalkUp = { [weak self] in self?.systemTalkUp() }
+        actions.setPrivacyMute = { [weak self] on in self?.ambientController.setPrivacyMuted(on, durationSeconds: nil) }
+        actions.openQuickCatchUp = { [weak self] in self?.toggleQuickRecapFromHotkey() }
+        actions.jogPlayback = { seconds in
+            guard let player = MeetingAudioPlayer.lastPlayed, player.isAvailable else { return false }
+            player.skip(by: seconds)
+            return true
+        }
+        actions.rewriteText = { text, bundleID in await SelectionRewriteCapsule.localRewrite(text, bundleID) }
+        actions.readAloud = { [weak self] text in
+            guard let self, !self.config.paused, self.phase.isIdle else { return }
+            self.readAloud(text, mode: .smart)
+        }
+        actions.transcribeFile = { [weak self] url in self?.transcribeFileForUser(url) }
+        actions.searchMeetings = { [weak self] query in
+            self?.openActiveMeetingFromMenu()
+            self?.store?.viewingLiveMeeting = false
+            self?.store?.librarySearchRequest = query
+        }
+        actions.openMeeting = { [weak self] id in
+            guard let self, let store = self.store else { return }
+            if store.meetingSessions.first(where: { $0.id == id })?.isAmbient == true {
+                store.openAmbientMoment(id: id, focused: true, autoplay: false)
+                self.openSettings()
+                return
+            }
+            store.showingSpeakerProfiles = false
+            store.viewingLiveMeeting = false
+            store.selectMeeting(id: id)
+            self.openSettings(tab: .home)
+        }
+        actions.privacy = { [ambientVaultSwitch, ambientController] in
+            MacSystemPrivacy(
+                privacyLocked: ambientController.isPrivacyMutedOrAboutToBe, vaultLocked: ambientVaultSwitch.isOn,
+                macLocked: MacSystemPrivacy.isMacLocked)
+        }
+        actions.notify = { [weak self] symbol, title, detail in
+            guard let self, self.config.hud, self.phase.isIdle else { return }
+            self.hud.flash(symbol: symbol, title, detail: detail, for: 2.4)
+        }
+        actions.setReadBackActive = { [weak self] on in self?.setReadBackActive(on) }
+        return actions
+    }
+
+    /// A moment of its own at this second of the meeting, with `text` as its note.
+    private func pinNoteToMeeting(_ text: String) -> Bool {
+        let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty, meetingController.isRecording, let sessionId = meetingController.activeSessionID else { return false }
+        if meetingMomentsSessionId != sessionId {
+            resetActiveMeetingMoments(
+                sessionId: sessionId, moments: MeetingStore.loadMoments(in: MeetingStore.sessionDirectory(id: sessionId)))
+        }
+        var moments = meetingMoments
+        let (moment, _) = MeetingStore.mergeOrAppendMoment(
+            timestamp: meetingController.currentSessionSeconds, userNote: note, into: &moments)
+        commitActiveMeetingMoments(moments, sessionId: sessionId, inserting: [moment.id])
+        // Without the text: a hook's output is kept in its run history, and this came out of another app.
+        hookEngine.emit(
+            .meetingMomentAdded(
+                meetingId: sessionId, momentId: moment.id, timestampSeconds: moment.timestampSeconds,
+                clockLabel: moment.clockLabel, userNote: nil, merged: false, isNoteUpdate: false))
+        return true
+    }
+
+    /// A button outside the keyboard is held: a take for as long as it is, in either hotkey mode.
+    private func systemTalkDown() {
+        guard !config.paused, !hotkeySuspended, phase.isIdle else { return }
+        if voiceSampleRecorder != nil {
+            cancelVoiceSampleRecording(message: "Voice sample cancelled — you started dictating.")
+        }
+        yieldCoverRenderToDictation()
+        beginRecording()
+        if case .recording = phase { systemTalkTake = take }
+    }
+
+    private func systemTalkUp() {
+        LocalImageGenerator.recordDictationHotkeyActivity(held: false)
+        let held = systemTalkTake
+        systemTalkTake = nil
+        guard held == take, case .recording(let since, _) = phase else { return }
+        if Date().timeIntervalSince(since) < Self.minimumHold { cancelRecording() } else { finishRecording() }
+    }
+
+    private func transcribeFileForUser(_ url: URL) {
+        guard !config.paused else { return }
+        guard !fileTranscriber.isBusy else {
+            hud.flash(symbol: "waveform", "Already transcribing a file", for: 2)
+            return
+        }
+        if phase.isIdle { hud.flash(symbol: "waveform", "Transcribing…", detail: "The text will show up here", for: 2.6) }
+        fileTranscriber.transcribe(url) { [weak self] result in self?.showFileTranscript(result) }
+    }
+
+    /// Waits for a dictation to end: its indicator and its clipboard come first.
+    private func showFileTranscript(_ result: Result<String, MacFileTranscriber.Failure>) {
+        guard phase.isIdle else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.showFileTranscript(result) }
+            return
+        }
+        switch result {
+        case .success(let text) where config.autoCopyWhenNoField || !config.hud:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            if config.hud { hud.flash(symbol: "doc.on.clipboard.fill", "Transcript copied", detail: "⌘V to paste", for: 3) }
+        case .success(let text):
+            hud.showCopyPrompt(text: text, for: 30)
+        case .failure(.empty):
+            hud.flash(symbol: "waveform.slash", "No speech in that file", for: 2.6)
+        case .failure:
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Could not transcribe that file", for: 2.6)
+        }
     }
 
     // MARK: - Home Day Cover Evolution (`B. Horizon`)

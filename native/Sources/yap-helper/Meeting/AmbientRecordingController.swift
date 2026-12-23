@@ -551,6 +551,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     private let dictationLock = NSLock()
     private var dictationOrTTSActive = false
 
+    /// Closed while Yap reads in the user's own voice: nothing of that is kept, not even unheard.
+    let readBackGate = CollabSourceZeroGate()
+
     var isDictationOrTTSActive: Bool {
         dictationLock.lock(); defer { dictationLock.unlock() }
         return dictationOrTTSActive
@@ -2193,8 +2196,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         let suppressOnset = isDictationOrTTSActive
 
         while scratchMic16.count >= chunkN {
-            let micChunk = Array(scratchMic16.prefix(chunkN))
+            var micChunk = Array(scratchMic16.prefix(chunkN))
             scratchMic16.removeFirst(chunkN)
+            readBackGate.apply(&micChunk)
 
             let sysChunk: [Float]?
             if tapCaptureStorage != nil, scratchSys16.count >= chunkN {

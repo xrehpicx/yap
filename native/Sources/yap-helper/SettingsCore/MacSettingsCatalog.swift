@@ -148,6 +148,7 @@ enum MacSettingsCatalog {
         Entry("dictation-format", .cleanup, "Tidy up what I say", "format formatting filler words scratch that new line lists"),
         Entry("dictation-digits", .cleanup, "Write amounts and dates as digits", "numbers digits dates currency dollars percent itn inverse text normalization"),
         Entry("dictation-polish", .cleanup, "Polish & format with local AI", "local ai polish llm lfm2.5 rewrite format"),
+        Entry("dictation-system-model", .cleanup, "Use Apple Intelligence until it’s ready", "apple intelligence foundation models system language model bridge polish cold loading download local ai"),
         Entry("dictation-translate", .translation, "Translate my dictations", "translation translate language offline pack hindi spanish french english canary bilingual speak paste"),
         Entry("dictation-screen", .accuracy, "Use what’s on screen", "screen context names terms spelling"),
         Entry("dictation-learn", .accuracy, "Learn from my corrections", "learn edits corrections fixes"),
@@ -190,6 +191,7 @@ enum MacSettingsCatalog {
         // Read Aloud & LYLA
         Entry("models-tts", .tts, "Read Aloud Voice", "model lyla narration caramel voice automatic tone and pauses phonon tts engine emotion language"),
         Entry("models-music", .tts, "Background music for long narration", "model music level volume narration read aloud ducking"),
+        Entry("models-personal-voice", .tts, "Read Aloud in my Personal Voice", "personal voice own voice read back accessibility speech narration"),
         Entry("lyla", .lyla, "LYLA assistant (Beta)", "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell computer control"),
         // iPhone & Nearby
         Entry("general-iphone", .iphone, "iPhone Sync", "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets"),
@@ -206,6 +208,7 @@ enum MacSettingsCatalog {
         Entry("general-stats", .homeHeader, "Home stats header style", "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon"),
         Entry("vibes-layout", .vibesLayout, "Voice Vibes layout style", "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance"),
         Entry("general-feedback", .feedback, "Show floating indicators", "feedback hud floating pill indicator chip"),
+        Entry("general-trackpad", .feedback, "Trackpad feedback & Force Click", "trackpad haptic haptics force touch force click detents tap scrub bookmark"),
         // Models
         Entry("models-storage", .storage, "Model storage & tiers", "storage tier disk space free reclaim trim delete core essentials smart expressive full studio pack model manager"),
         Entry("models-speed", .model, "Speed & Accuracy models", "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer advanced individual"),

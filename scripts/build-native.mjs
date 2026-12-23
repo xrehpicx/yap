@@ -7,6 +7,7 @@
 //   YAP_APP_DIR=/custom/dir node scripts/build-native.mjs
 //   YAP_CODESIGN_IDENTITY="..." node scripts/build-native.mjs
 //   YAP_SKIP_MLX=1 node scripts/build-native.mjs   # skip the MLX helper (llama-server fallback only)
+//   node scripts/build-native.mjs --help       # says this, and builds nothing
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -24,10 +25,15 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
+import { mergePlistFragments } from './plist-fragments.mjs'
 import { sourceHash } from './source-hash.mjs'
 
 const args = new Set(process.argv.slice(2))
 const installMode = args.has('--install')
+if (args.has('--help') || args.has('-h')) {
+  console.log('usage: node scripts/build-native.mjs [--install]\n\nBuilds dist/Yap.app, or /Applications/Yap.app with --install.')
+  process.exit(0)
+}
 
 const root = path.resolve(import.meta.dirname, '..')
 const native = path.join(root, 'native')
@@ -246,6 +252,15 @@ writeFileSync(
 </plist>
 `,
 )
+
+// What features add of their own (native/Resources/InfoPlist.d/*.plist). Before signing, which seals it.
+try {
+  mergePlistFragments(path.join(contents, 'Info.plist'))
+} catch (error) {
+  console.error(`yap: Info.plist fragments: ${error.message}`)
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
+}
 
 // A real signing identity keeps Microphone and Accessibility grants across rebuilds.
 // Prefer Developer ID Application (supports Hardened Runtime + timestamp), then Apple Development,

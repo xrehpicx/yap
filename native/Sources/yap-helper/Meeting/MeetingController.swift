@@ -1130,6 +1130,12 @@ final class MeetingController: @unchecked Sendable {
         collabManager?.setDictationActive(active)
     }
 
+    /// Yap speaks in the user's own voice: the microphone track is silent until it is done.
+    /// Holds for a meeting that starts meanwhile, too.
+    func setReadBackActive(_ active: Bool) {
+        recorder.sourceZeroGate.setReadBack(active)
+    }
+
     /// A caption broadcast by the room's host (peers only).
     func appendRoomCaption(_ segment: MeetingSegment) {
         guard isRecording else { return }

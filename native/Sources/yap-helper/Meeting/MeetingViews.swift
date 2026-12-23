@@ -818,6 +818,13 @@ struct HomeNotetakerView: View {
             .task(id: librarySearchTaskKey) {
                 await runLibrarySearch()
             }
+            .onChange(of: store.librarySearchRequest, initial: true) { _, request in
+                guard let request else { return }
+                librarySearchQuery = request
+                librarySearchOpen = true
+                // Asked for once: not again when this view is made anew.
+                DispatchQueue.main.async { store.librarySearchRequest = nil }
+            }
             .alert(
                 "Leave or end this room?",
                 isPresented: $showHostLeaveOrEndDialog
