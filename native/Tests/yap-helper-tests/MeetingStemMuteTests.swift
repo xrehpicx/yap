@@ -781,6 +781,143 @@ final class MeetingStemMuteTests: XCTestCase {
         }
     }
 
+    /// macOS never answers, so each squeeze looks like the answer to a request to unmute that is
+    /// still open: after on, off, on there are two of those, and after on there is one. The second
+    /// squeeze comes before macOS has been asked about the first (0.1 s), or after it (0.4 s).
+    func testTwoQuickSqueezesThatLookLikeAnswersMarkAndNeverOpenTheGate() throws {
+        for presses in [[true, false, true], [true]] {
+            for gap in [0.1, 0.4] {
+                let fake = FakeSystem(answers: .never)
+                let gate = CollabSourceZeroGate()
+                var now: TimeInterval = 50
+                let stem = MeetingStemMute(
+                    system: fake.system, mode: .privacyMuteAndDoublePinchMark, uptime: { now })
+                var marks = 0
+                stem.onMark = { marks += 1 }
+                var state = MeetingMuteState()
+                state.begin(at: stem.begin(gate: gate, onChange: { _ = state.apply($0, at: $1) }))
+                stem.waitForSystem()
+                for press in presses {
+                    _ = state.apply(press, at: try XCTUnwrap(stem.setMuted(press)))
+                    stem.waitForSystem()
+                }
+
+                try fake.set(false)
+                XCTAssertTrue(gate.isMuted)
+                wait(gap)
+                now += gap
+                XCTAssertTrue(gate.isMuted)
+                try fake.set(false)
+                let end = Date().addingTimeInterval(2)
+                while Date() < end {
+                    guard gate.isMuted, state.isMuted else { break }
+                    wait(0.01)
+                }
+                XCTAssertTrue(gate.isMuted, "\(presses), \(gap) s: the unmute that was waiting is dropped")
+                XCTAssertTrue(state.isMuted)
+                XCTAssertEqual(marks, 1, "\(presses), \(gap) s")
+                XCTAssertTrue(fake.isMuted, "and macOS is told that it is still muted")
+
+                // One squeeze still unmutes.
+                now += 5
+                try fake.set(false)
+                let deadline = Date().addingTimeInterval(20)
+                while state.isMuted, Date() < deadline { wait(0.01) }
+                XCTAssertFalse(state.isMuted)
+                XCTAssertFalse(gate.isMuted)
+                XCTAssertEqual(marks, 1)
+                stem.end()
+                stem.waitForSystem()
+            }
+        }
+    }
+
+    /// macOS never answers and also refuses to be muted again after the first squeeze. The second
+    /// one then mutes it, and looks like the answer to the chip.
+    func testASecondSqueezeThatLooksLikeTheAnswerToTheChipKeepsTheMicMuted() throws {
+        let fake = FakeSystem(answers: .never)
+        let gate = CollabSourceZeroGate()
+        let stem = MeetingStemMute(
+            system: fake.system, mode: .privacyMuteAndDoublePinchMark, checkDelay: 0.02, heldUnmuteDelay: 1.5,
+            uptime: { 1 })
+        var marks = 0
+        stem.onMark = { marks += 1 }
+        stem.begin(gate: gate, onChange: { _, _ in })
+        for press in [true, false, true] {
+            XCTAssertNotNil(stem.setMuted(press))
+            stem.waitForSystem()
+        }
+        fake.refusals = 1
+        try fake.set(false)
+        let deadline = Date().addingTimeInterval(20)
+        while fake.refusals > 0, Date() < deadline { wait(0.01) }
+        stem.waitForSystem()
+        XCTAssertFalse(fake.isMuted)
+        try fake.set(true)
+        wait(2)
+        XCTAssertEqual(marks, 1)
+        XCTAssertTrue(gate.isMuted)
+        XCTAssertTrue(fake.isMuted)
+        stem.end()
+        stem.waitForSystem()
+    }
+
+    /// The time of a pair runs from the squeeze itself, not from when macOS was asked about it.
+    func testASecondSqueezeThatIsTooLateForAPairLeavesTheMicMuted() throws {
+        let fake = FakeSystem(answers: .never)
+        let gate = CollabSourceZeroGate()
+        var now: TimeInterval = 50
+        let stem = MeetingStemMute(
+            system: fake.system, mode: .privacyMuteAndDoublePinchMark, checkDelay: 0.2, heldUnmuteDelay: 1.5,
+            uptime: { now })
+        var marks = 0
+        stem.onMark = { marks += 1 }
+        stem.begin(gate: gate, onChange: { _, _ in })
+        for press in [true, false, true] {
+            XCTAssertNotNil(stem.setMuted(press))
+            stem.waitForSystem()
+        }
+        try fake.set(false)
+        now += 0.3
+        let deadline = Date().addingTimeInterval(20)
+        while !fake.isMuted, Date() < deadline { wait(0.01) }
+        now += 0.4
+        try fake.set(false)
+        wait(2)
+        XCTAssertEqual(marks, 0)
+        XCTAssertTrue(gate.isMuted)
+        XCTAssertTrue(fake.isMuted)
+        stem.end()
+        stem.waitForSystem()
+    }
+
+    /// Why a request to unmute is not forgotten when the chip mutes again: its answer may still
+    /// come, and would pass for a squeeze that is to unmute.
+    func testLateAnswersAfterTheChipHasMutedAgainNeitherUnmuteNorMark() throws {
+        let fake = FakeSystem(answers: .whenLetGo)
+        let gate = CollabSourceZeroGate()
+        let stem = MeetingStemMute(
+            system: fake.system, mode: .privacyMuteAndDoublePinchMark, checkDelay: 0.02, heldUnmuteDelay: 0.1)
+        var marks = 0
+        stem.onMark = { marks += 1 }
+        stem.begin(gate: gate, onChange: { _, _ in })
+        stem.waitForSystem()
+        for press in [true, false, true] {
+            XCTAssertNotNil(stem.setMuted(press))
+            stem.waitForSystem()
+        }
+        XCTAssertEqual(fake.heldAnswers, 4)
+        while fake.heldAnswers > 0 {
+            fake.letGo()
+            wait(0.4)
+            XCTAssertTrue(gate.isMuted)
+        }
+        XCTAssertEqual(marks, 0)
+        XCTAssertTrue(fake.isMuted)
+        stem.end()
+        stem.waitForSystem()
+    }
+
     func testOneSqueezeWhileMutedUnmutesOnceNoSecondOneCanCome() throws {
         // `.never`: macOS has not answered that the recording began unmuted, and the squeeze looks
         // like that answer.

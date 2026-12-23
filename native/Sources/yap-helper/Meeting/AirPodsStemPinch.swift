@@ -62,12 +62,18 @@ struct StemPinchDetector: Equatable, Sendable {
 
     /// Returns whether this squeeze is the second of a pair. A third begins the next pair.
     mutating func pinch(at time: TimeInterval) -> Bool {
-        if let first, time >= first, time - first <= window {
-            self.first = nil
+        if awaitsSecond(at: time) {
+            first = nil
             return true
         }
         first = time
         return false
+    }
+
+    /// Whether a squeeze now would be the second of a pair.
+    func awaitsSecond(at time: TimeInterval) -> Bool {
+        guard let first else { return false }
+        return time >= first && time - first <= window
     }
 
     mutating func reset() {
