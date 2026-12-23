@@ -45,6 +45,12 @@ struct MeetingsTabView: View {
                     LiveMeetingView(path: $model.meetingsNavigation.path)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
+                case .people:
+                    YapPeopleView(people: model.people)
+                case .person(let id):
+                    YapPersonView(people: model.people, personID: id)
+                case .syncHistory:
+                    YapSyncHistoryView(people: model.people)
                 }
             }
         }
@@ -112,6 +118,8 @@ private struct MeetingsLibraryView: View {
 
                     YapWhisperBriefCard()
 
+                    YapSortReminderCard(people: model.people)
+
                     if let remote = model.remoteMacSession {
                         YapRemoteMacSessionCard(session: remote)
                             .padding(.top, 14)
@@ -162,6 +170,12 @@ private struct MeetingsLibraryView: View {
         .yapEditorialCanvas()
         .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
         .toolbar {
+            // Two items here too, for the colour.
+            if isDeckUnderBar {
+                ToolbarItem(placement: .topBarLeading) { peopleButton }
+            } else {
+                ToolbarItem(placement: .topBarLeading) { peopleButton }
+            }
             #if DEBUG
             // Two items, for the bar to make a new button when it goes from the housing's to
             // the page's: the one it has keeps the colour it was first drawn in.
@@ -213,6 +227,12 @@ private struct MeetingsLibraryView: View {
         return YapHybridSearch.related(to: shown.map(\.id), semantic: hits).compactMap { hit in
             open[hit.documentID].map { ($0, hit.text) }
         }
+    }
+
+    private var peopleButton: some View {
+        Button { path.append(.people) } label: { Image(systemName: "person.crop.circle") }
+            .accessibilityLabel("People & Voices")
+            .accessibilityIdentifier("meetings_people_button")
     }
 
     // MARK: Header, Search & Filters

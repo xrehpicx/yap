@@ -209,6 +209,21 @@ enum SyncHistoryFormat {
         var isListed: Bool
     }
 
+    /// An iPhone syncs after every dictation. Receipts of one device within half an hour, with
+    /// nothing in them to decide about, are one line. Newest first, as they come.
+    static func joined(_ syncs: [SyncReceipt]) -> [SyncReceipt] {
+        var out: [SyncReceipt] = []
+        for sync in syncs {
+            if let last = out.last, last.peer == sync.peer, !last.items.isEmpty,
+               !(last.items + sync.items).contains(where: \.kind.isRevertible), last.at.timeIntervalSince(sync.at) < 1800 {
+                out[out.count - 1].items += sync.items
+            } else {
+                out.append(sync)
+            }
+        }
+        return out
+    }
+
     private static func isWord(_ kind: SyncLedgerItem.Kind) -> Bool {
         switch kind {
         case .vocabulary, .replacement, .snippet, .correction: return true

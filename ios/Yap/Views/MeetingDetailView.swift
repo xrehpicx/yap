@@ -269,6 +269,14 @@ struct MeetingDetailView: View {
     /// The page, kept in step with the meeting and with Privacy Lock.
     private func page(_ entry: YapMeetingLibraryEntry) -> some View {
         pageWithSheets(entry)
+        // Over the end of the page, where it is seen without scrolling past the deck.
+        .safeAreaInset(edge: .bottom) {
+            if !isPrivacyLocked, let session = entry.session {
+                YapMeetingNewVoicesLine(people: model.people, session: session)
+                    .padding(.horizontal, YapEditorialPalette.margin)
+                    .padding(.bottom, 8)
+            }
+        }
         .onAppear {
             // Coming back from a photo's sheet must not put the stored notes over what
             // was typed a moment ago.

@@ -143,6 +143,10 @@
 		E3B13A200000000000000004 /* YapEarTape.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000004 /* YapEarTape.swift */; };
 		E3B13A200000000000000005 /* YapKnockToKeep.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000005 /* YapKnockToKeep.swift */; };
 		E3B13A200000000000000006 /* YapMacStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000006 /* YapMacStudio.swift */; };
+		9E0FCE200000000000000001 /* YapPeopleModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000001 /* YapPeopleModel.swift */; };
+		9E0FCE200000000000000002 /* YapPeopleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000002 /* YapPeopleView.swift */; };
+		9E0FCE200000000000000003 /* YapQuickSortView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000003 /* YapQuickSortView.swift */; };
+		9E0FCE200000000000000004 /* YapSyncHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000004 /* YapSyncHistoryView.swift */; };
 		DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000008 /* YapDeckMeter.swift */; };
 		A21D0A2000000000000000A1 /* YapLiveMicRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = A21D0A1000000000000000A1 /* YapLiveMicRoute.swift */; };
 		DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000009 /* YapMeetingAudio.swift */; };
@@ -438,6 +442,10 @@
 		E3B13A100000000000000004 /* YapEarTape.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEarTape.swift"; path = "Yap/Services/YapEarTape.swift"; sourceTree = "<group>"; };
 		E3B13A100000000000000005 /* YapKnockToKeep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKnockToKeep.swift"; path = "Yap/Services/YapKnockToKeep.swift"; sourceTree = "<group>"; };
 		E3B13A100000000000000006 /* YapMacStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMacStudio.swift"; path = "Yap/Services/YapMacStudio.swift"; sourceTree = "<group>"; };
+		9E0FCE100000000000000001 /* YapPeopleModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPeopleModel.swift"; path = "Yap/Services/YapPeopleModel.swift"; sourceTree = "<group>"; };
+		9E0FCE100000000000000002 /* YapPeopleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPeopleView.swift"; path = "Yap/Views/YapPeopleView.swift"; sourceTree = "<group>"; };
+		9E0FCE100000000000000003 /* YapQuickSortView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQuickSortView.swift"; path = "Yap/Views/YapQuickSortView.swift"; sourceTree = "<group>"; };
+		9E0FCE100000000000000004 /* YapSyncHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncHistoryView.swift"; path = "Yap/Views/YapSyncHistoryView.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000008 /* YapDeckMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckMeter.swift"; path = "Yap/Services/YapDeckMeter.swift"; sourceTree = "<group>"; };
 		A21D0A1000000000000000A1 /* YapLiveMicRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveMicRoute.swift"; path = "Yap/Services/YapLiveMicRoute.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000009 /* YapMeetingAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingAudio.swift"; path = "Yap/Services/YapMeetingAudio.swift"; sourceTree = "<group>"; };
@@ -706,6 +714,10 @@
 				E3B13A100000000000000004 /* YapEarTape.swift */,
 				E3B13A100000000000000005 /* YapKnockToKeep.swift */,
 				E3B13A100000000000000006 /* YapMacStudio.swift */,
+				9E0FCE100000000000000001 /* YapPeopleModel.swift */,
+				9E0FCE100000000000000002 /* YapPeopleView.swift */,
+				9E0FCE100000000000000003 /* YapQuickSortView.swift */,
+				9E0FCE100000000000000004 /* YapSyncHistoryView.swift */,
 				DC12A1000000000000000008 /* YapDeckMeter.swift */,
 				A21D0A1000000000000000A1 /* YapLiveMicRoute.swift */,
 				DC12A1000000000000000009 /* YapMeetingAudio.swift */,
@@ -1227,6 +1239,10 @@
 				E3B13A200000000000000004 /* YapEarTape.swift in Sources */,
 				E3B13A200000000000000005 /* YapKnockToKeep.swift in Sources */,
 				E3B13A200000000000000006 /* YapMacStudio.swift in Sources */,
+				9E0FCE200000000000000001 /* YapPeopleModel.swift in Sources */,
+				9E0FCE200000000000000002 /* YapPeopleView.swift in Sources */,
+				9E0FCE200000000000000003 /* YapQuickSortView.swift in Sources */,
+				9E0FCE200000000000000004 /* YapSyncHistoryView.swift in Sources */,
 				DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */,
 				A21D0A2000000000000000A1 /* YapLiveMicRoute.swift in Sources */,
 				DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */,

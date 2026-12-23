@@ -301,6 +301,18 @@ final class YapPeopleVoicesTests: XCTestCase {
         XCTAssertTrue(try library.memory.load().voices.allSatisfy { $0.taughtTo == nil })
     }
 
+    func testClearingTheTimelineTakesTheVoicesWithIt() throws {
+        let library = try library()
+        try meeting("One", day: 3, [("Speaker 1", 60, axis(1)), ("Speaker 2", 50, axis(2))], into: library)
+        let card = library.contents(now: now).cards[0]
+        _ = try library.name(card, "Maya", heard: [card.id], now: now)
+        try library.removeOrphans()
+        XCTAssertEqual(try library.memory.load().voices.count, 2)
+        store.clearTurns()
+        try library.removeOrphans()
+        XCTAssertEqual(try library.memory.load().voices.map { $0.taughtTo != nil }, [true])
+    }
+
     func testOptingOutDeletesEveryVoiceAndTheFilesArePrivate() throws {
         let library = try library()
         try meeting("One", day: 3, [("Speaker 1", 60, axis(1))], into: library)
@@ -537,5 +549,42 @@ final class YapPeopleVoicesTests: XCTestCase {
         try sync(YapSyncSnapshot(vocabulary: snapshot.vocabulary + [entry("Yap")]), journal, at: now.addingTimeInterval(7_200))
         isLocked = false
         XCTAssertEqual(try journal.receipts(now: now).count, 2)
+    }
+
+    // MARK: In the App
+
+    func testTheAppLocksAndWritesDownBeforeItChangesAnything() throws {
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        func source(_ path: String) throws -> String { try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8) }
+        let app = try source("Yap/Services/YapDictationBridge.swift")
+        let effects = try XCTUnwrap(app.range(of: "private func applyPrivacyLockEffects("))
+        XCTAssertTrue(app[effects.upperBound...].prefix(1_200).contains("people.setPrivacyLocked(settings.privacyLockEnabled)"))
+        // The receipt comes before every save of a sync.
+        let sync = try source("Yap/Services/YapSyncManager.swift")
+        let receipt = try XCTUnwrap(sync.range(of: "try journal.record("))
+        XCTAssertLessThan(receipt.lowerBound, try XCTUnwrap(sync.range(of: "store.saveHistory(merged.history)")).lowerBound)
+        // The voices are in the app's own container, and nowhere the keyboard can reach.
+        let model = try source("Yap/Services/YapPeopleModel.swift")
+        XCTAssertTrue(model.contains(".applicationSupportDirectory"))
+        XCTAssertFalse(model.contains("containerURL"))
+        XCTAssertFalse(model.contains("applicationIconBadgeNumber"))
+        XCTAssertFalse(model.contains("UNUserNotificationCenter"))
+        // Not a name, a word or a number of a voice in the log.
+        for line in model.components(separatedBy: .newlines) where line.contains("yapLog(") {
+            XCTAssertTrue(line.contains("YapDiagnosticLog.code(for: error)"), line)
+        }
+    }
+
+    /// The Mac's rules are these, word for word.
+    func testTheMacSortsByTheSameRules() throws {
+        let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        func rules(_ path: String) throws -> [String] {
+            try String(contentsOf: repository.appendingPathComponent(path), encoding: .utf8).replacingOccurrences(of: "public ", with: "")
+                .components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+        }
+        XCTAssertEqual(
+            try rules("ios/YapCore/Sources/YapCore/People/YapQuickSort.swift"), try rules("native/Sources/yap-helper/People/QuickSort.swift")
+        )
     }
 }

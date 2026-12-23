@@ -39,6 +39,7 @@ struct YapApp: App {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 model.sceneDidBecomeActive()
+                model.people.appOpened()
                 model.sync.resumeBrowsing()
             }
             if phase == .background {

@@ -192,7 +192,7 @@ enum MacSettingsCatalog {
         Entry("models-music", .tts, "Background music for long narration", "model music level volume narration read aloud ducking"),
         Entry("lyla", .lyla, "LYLA assistant (Beta)", "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell computer control"),
         // iPhone & Nearby
-        Entry("general-iphone", .iphone, "iPhone Sync", "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets"),
+        Entry("general-iphone", .iphone, "iPhone Sync", "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets sync history revert undo"),
         Entry("general-iphone-paste", .iphone, "Allow iPhone Action Button auto-paste", "iphone action button auto-paste autopaste paste"),
         Entry("general-iphone-compute", .iphone, "Allow iPhone compute offload", "mac compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook"),
         Entry("meetings-nearby", .nearby, "Nearby Yappers & Voice ID sync", "meetings nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms"),

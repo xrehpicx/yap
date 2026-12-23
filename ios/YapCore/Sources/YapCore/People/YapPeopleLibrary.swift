@@ -11,7 +11,8 @@ public struct YapPersonSummary: Equatable, Identifiable, Sendable, YapPrivateCon
         public var turnCount: Int
     }
 
-    /// The voiceprint's id, or "name:" and the name of somebody known by name only.
+    /// The voiceprint's id, or "name:" and a number made from the name of somebody known by name
+    /// only. It does not say who they are: it is kept in places that outlast a lock.
     public var id: String
     public var name: String
     public var isYou: Bool
@@ -225,7 +226,7 @@ public final class YapPeopleLibrary {
             if isYou { contents.you = person } else { contents.people.append(person) }
         }
         for (key, found) in conversations where !seen.contains(key) {
-            let person = summary(Self.nameOnlyPrefix + key, found.name, key, nil)
+            let person = summary(Self.nameOnlyPrefix + YapVoiceprintProfile.opaqueID(key), found.name, key, nil)
             if key == "you" { contents.you = person } else { contents.people.append(person) }
         }
         contents.people.sort { a, b in
@@ -242,6 +243,11 @@ public final class YapPeopleLibrary {
                 personID: profile.id, name: profile.displayName, score: Double(score), isSelf: YapSpeakerPalette.isYou(profile.displayName)
             )
         }
+    }
+
+    /// One meeting's turns, oldest first: to find where in its audio one of them is.
+    public func turns(of meeting: UUID) -> [YapTranscriptTurn] {
+        isLocked() ? [] : store.loadTurns().filter { $0.sessionId == meeting }.sorted { $0.timestamp < $1.timestamp }
     }
 
     /// New voices of one meeting that can be sorted.
@@ -310,6 +316,15 @@ public final class YapPeopleLibrary {
             let prefix = meeting.uuidString.lowercased() + ":"
             content.verdicts = content.verdicts.filter { !$0.key.hasPrefix(prefix) }
             content.answers = content.answers.filter { !$0.key.hasPrefix(prefix) }
+        }
+    }
+
+    /// Lets go of voices whose turns are all gone, as after Clear Timeline: there is nothing left to
+    /// ask about them. What the user had them teach stays with that person.
+    public func removeOrphans() throws {
+        let turns = Set(store.loadTurns().map(\.id))
+        try memory.change { content in
+            content.voices.removeAll { $0.taughtTo == nil && turns.isDisjoint(with: $0.turnIDs) }
         }
     }
 

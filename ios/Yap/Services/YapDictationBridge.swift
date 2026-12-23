@@ -30,6 +30,11 @@ enum YapMeetingsRoute: Hashable {
     case live
     /// One meeting, by its id in the library.
     case meeting(String)
+    /// People & Voices.
+    case people
+    /// One person, by their id there.
+    case person(String)
+    case syncHistory
 }
 
 /// A page of Settings that can be opened from outside it: by a link
@@ -386,6 +391,8 @@ final class YapAppModel: ObservableObject {
     /// like, and which speaker that makes it. In memory only, and thrown away the moment
     /// the meeting is saved or deleted.
     private var speakerSessions: [UUID: YapMeetingSpeakerSession] = [:]
+    /// People & Voices, Quick Sort and Sync History.
+    let people: YapPeopleModel
     /// The meetings a title is being worked out for.
     @Published private(set) var namingMeetingIDs: Set<UUID> = []
     /// Meetings Yap has tried to name by itself since it was opened. Once each.
@@ -428,7 +435,10 @@ final class YapAppModel: ObservableObject {
 
     init(store: YapSharedStore = .shared) {
         self.store = store
+        let people = YapPeopleModel(store: store, isLocked: store.loadSettings().privacyLockEnabled)
+        self.people = people
         let sync = YapSyncManager(store: store)
+        sync.journal = people.journal
         self.sync = sync
         self.remoteMac = YapRemoteMacSessionService(store: store, api: sync.remoteAPI)
         self.modelStorage = YapModelStorageManager(speech: speechService, tasks: .shared)
@@ -533,6 +543,20 @@ final class YapAppModel: ObservableObject {
         }
         sync.onDataMerged = { [weak self] in
             self?.reloadFromStore()
+            self?.people.reload()
+        }
+        people.speech = speechService
+        people.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
+        people.recordingMeeting = { [weak self] in self?.activeMeeting?.id ?? self?.finishingMeeting?.id }
+        people.onTurnsChanged = { [weak self] in
+            guard let self else { return }
+            self.reloadFromStore()
+            self.recapEngine.clearCache()
+            self.sync.requestAutoSync(after: 6)
+        }
+        people.onSyncDecided = { [weak self] in
+            self?.reloadFromStore()
+            self?.sync.requestAutoSync(after: 2)
         }
         // A paired Mac may take a dictation's audio before the on-device models run.
         var computeHook = sync.computeHook
@@ -2764,7 +2788,7 @@ final class YapAppModel: ObservableObject {
     /// The meeting is over and its last words are in: every utterance is looked at
     /// again next to all the others, fragments of one voice are joined, and the turns
     /// get the speakers that come out of it. Then everything measured of the voices is
-    /// forgotten: nothing of it is ever written to disk.
+    /// forgotten, unless the user turned on Remember Voices (`YapPeopleModel.remember`).
     ///
     /// The looking takes a moment and is done off the main thread, and the user can do
     /// two things in that moment. Name a speaker: the name stays. Delete the meeting:
@@ -2800,6 +2824,14 @@ final class YapAppModel: ObservableObject {
             meetings[index].speakerEngine = session.engine
             store.saveMeetings(meetings)
         }
+        // What each of them sounded like is kept only for somebody who asked Yap to remember
+        // voices, and those it is sure of get their name.
+        let ended = Date()
+        let voices = await Task.detached(priority: .userInitiated) {
+            session.heardVoices(assignments, heardAt: ended)
+        }.value
+        guard meetings.contains(where: { $0.id == id }) else { return }
+        if people.remember(voices) { turns = store.loadTurns() }
         // How many, and how they were told apart. Never who, and never what they said.
         yapLog(.app, "meeting.speakers", [
             "engine": session.engine?.rawValue,
@@ -2818,6 +2850,7 @@ final class YapAppModel: ObservableObject {
         let changed = store.renameSpeaker(inMeetingID: id, from: old, to: name)
         yapLog(.app, "meeting.speaker_renamed", ["turns": changed])
         guard changed > 0 else { return }
+        if activeMeeting?.id != uuid { people.noteNamed(meeting: uuid, from: old, to: name) }
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()
@@ -3285,6 +3318,7 @@ final class YapAppModel: ObservableObject {
         // What its voices sounded like, if it was only just stopped: with this gone,
         // the speakers still being worked out for it are never written down.
         speakerSessions[uuid] = nil
+        people.forget(meeting: uuid)
         if identifyingSpeakersMeetingID == uuid {
             identifyingSpeakersMeetingID = nil
         }
@@ -3650,6 +3684,7 @@ final class YapAppModel: ObservableObject {
 
     func clearAmbientTurns() {
         store.clearTurns()
+        people.timelineCleared()
         store.clearBookmarks()
         forgetTimelineGaps()
         YapOfflineTranslationService.shared.forgetEverything(turns: turns.map(\.id))
@@ -4637,6 +4672,8 @@ final class YapAppModel: ObservableObject {
             YapWidgetReloader.shared.privacyLockChanged()
         }
         privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
+        // Every name, clip and sync detail, and the card being sorted.
+        people.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // And every translation and subtitle, which are what was said in other words.

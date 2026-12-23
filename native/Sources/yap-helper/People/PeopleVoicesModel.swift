@@ -40,6 +40,8 @@ final class PeoplePrivacyGate: ObservableObject {
         on(DistributedNotificationCenter.default(), .init("com.apple.screenIsUnlocked")) { $0.setScreenLocked(false) }
         on(NSWorkspace.shared.notificationCenter, NSWorkspace.sessionDidResignActiveNotification) { $0.setUserAway(true) }
         on(NSWorkspace.shared.notificationCenter, NSWorkspace.sessionDidBecomeActiveNotification) { $0.setUserAway(false) }
+        // Whoever opens the lid may not be who unlocked the page.
+        on(NSWorkspace.shared.notificationCenter, NSWorkspace.willSleepNotification) { $0.leave() }
     }
 
     deinit { tokens.forEach { $0.0.removeObserver($0.1) } }
@@ -97,6 +99,19 @@ final class PeoplePrivacyGate: ObservableObject {
     }
 }
 
+/// What ⌘Z does in Yap's window while a batch is open: what was typed into the name field first,
+/// then the last answer. Without it ⌘Z would undo something done on another page.
+final class QuickSortUndoManager: UndoManager, @unchecked Sendable {
+    fileprivate weak var model: PeopleVoicesModel?
+
+    override var canUndo: Bool { super.canUndo || (model?.batch?.canUndo == true && model?.isWorking == false) }
+    override var undoMenuItemTitle: String { super.canUndo ? super.undoMenuItemTitle : "Undo Answer" }
+
+    override func undo() {
+        if super.canUndo { super.undo() } else { model?.undoLast() }
+    }
+}
+
 /// What the People & Voices page and Quick Sort show, and what they do. Main thread; the files are
 /// read and written off it, one thing at a time.
 final class PeopleVoicesModel: ObservableObject {
@@ -104,6 +119,7 @@ final class PeopleVoicesModel: ObservableObject {
 
     let gate: PeoplePrivacyGate
     let player = AmbientClipPlayer()
+    let undoManager = QuickSortUndoManager()
     @Published private(set) var contents = Desk.Contents()
     @Published private(set) var hasLoaded = false
     @Published private(set) var batch: YapQuickSortBatch<Desk.Receipt>?
@@ -138,6 +154,7 @@ final class PeopleVoicesModel: ObservableObject {
     init(root: URL = MeetingStore.rootDirectory, gate: PeoplePrivacyGate = PeoplePrivacyGate()) {
         self.root = root
         self.gate = gate
+        undoManager.model = self
         relay = player.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         gate.watch { [weak self] isShut in
             guard let self else { return }
@@ -243,6 +260,8 @@ final class PeopleVoicesModel: ObservableObject {
     }
 
     private func openCard() {
+        // The field that was typed in is gone with the last card.
+        undoManager.removeAllActions()
         taps = 0
         heard = []
         player.stop()
@@ -504,7 +523,9 @@ final class SyncHistoryModel: ObservableObject {
         }
         guard asked == generation, !gate.isShut else { return }
         switch read {
-        case .success(let syncs): if syncs != self.syncs { self.syncs = syncs }
+        case .success(let read):
+            let syncs = SyncHistoryFormat.joined(read)
+            if syncs != self.syncs { self.syncs = syncs }
         case .failure(let error): problem = error.localizedDescription
         }
     }

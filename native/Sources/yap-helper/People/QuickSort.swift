@@ -35,7 +35,7 @@ enum YapVoiceStrength: Int, Codable, Sendable, CaseIterable, Comparable {
 
     var label: String {
         switch self {
-        case .none: return "Voice not learned yet"
+        case .none: return "Not learned yet"
         case .learning: return "Learning"
         case .good: return "Good"
         case .strong: return "Strong"

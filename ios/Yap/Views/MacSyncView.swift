@@ -155,6 +155,8 @@ struct MacSyncView: View {
             }
             .disabled(sync.activity == .syncing)
             .accessibilityIdentifier("mac_sync_now")
+            NavigationLink { YapSyncHistoryView(people: model.people) } label: { Text("Sync History") }
+                .accessibilityIdentifier("mac_sync_history")
         } footer: {
             if case .failed(let message) = sync.activity {
                 Text(message)

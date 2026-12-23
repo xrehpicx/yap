@@ -27,6 +27,8 @@ final class YapSyncManager: ObservableObject {
         case failed(String)
     }
 
+    /// Sync History: what each sync changed here.
+    var journal: YapSyncJournal?
     @Published private(set) var state: YapSyncState
     @Published private(set) var activity: Activity = .idle
     @Published private(set) var discovered: [YapDiscoveredMac] = []
@@ -920,6 +922,24 @@ final class YapSyncManager: ObservableObject {
             deletedTurnIds: Set(next.deletedTurnIds ?? []),
             macClockOffset: next.primaryMac.flatMap { clockSkew[$0.id]?.offset } ?? 0
         )
+
+        // What this changes is written down first, with what was here before, so that it can be
+        // taken back. Without that nothing is changed, and the next sync offers it again.
+        if let journal {
+            do {
+                let mac = next.primaryMac
+                try journal.record(
+                    YapSyncJournal.changes(from: local, to: merged), deviceID: mac?.id.uuidString ?? "",
+                    deviceName: mac?.macName ?? response.macName, deviceSymbol: mac?.resolvedIconSymbolName ?? "laptopcomputer",
+                    // Only a Mac the user has paired gets here.
+                    trust: .ownDevice
+                )
+            } catch {
+                yapLog(.sync, "journal.failed", ["code": YapDiagnosticLog.code(for: error)])
+                activity = .failed("Yap couldn’t write down what this sync would change, so nothing was changed. Try again.")
+                return
+            }
+        }
 
         var changed = false
         var isAllSaved = true

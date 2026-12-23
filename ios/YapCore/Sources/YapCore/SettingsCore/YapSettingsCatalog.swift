@@ -429,7 +429,7 @@ public enum YapSettingsCatalog {
         .init(id: "dictation.vocabulary", title: "Vocabulary", keywords: ["words", "names", "dictionary"], page: .dictation),
         .init(id: "dictation.learned", title: "Learned Corrections", keywords: ["fixes"], page: .dictation),
         .init(id: "dictation.snippets", title: "Snippets", keywords: ["text expansion", "phrases"], page: .dictation),
-        .init(id: "mac.pairing", title: "Paired Computers & Sync", keywords: ["mac", "pair", "pin", "tailscale", "bonjour"], page: .mac),
+        .init(id: "mac.pairing", title: "Paired Computers & Sync", keywords: ["mac", "pair", "pin", "tailscale", "bonjour", "sync history", "revert"], page: .mac),
         .init(id: "mac.unpair", title: "Unpair This Mac", keywords: ["remove", "forget", "disconnect"],
               page: .mac, isDestructive: true),
         .init(id: "mac.compute", title: "Compute & Streaming", keywords: ["mac", "offload", "remote", "fallback"], page: .mac),

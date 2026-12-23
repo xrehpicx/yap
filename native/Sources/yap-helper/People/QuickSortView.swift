@@ -110,8 +110,6 @@ struct QuickSortView: View {
             Button("Undo") { model.undoLast() }
                 .buttonStyle(MatteButtonStyle())
                 .disabled(!batch.canUndo || model.isWorking)
-                // In the name field ⌘Z is about what was typed.
-                .keyboardShortcut(isNaming ? nil : KeyboardShortcut("z", modifiers: .command))
                 .help("⌘Z")
             Button("Done") { model.endSorting() }.buttonStyle(MatteButtonStyle())
         }

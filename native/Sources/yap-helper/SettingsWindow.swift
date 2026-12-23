@@ -2753,7 +2753,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
-        store.undoManager
+        store.selectedTab == .people && store.peopleVoices.batch != nil ? store.peopleVoices.undoManager : store.undoManager
     }
 
     private func syncWindowVisibilityState() {

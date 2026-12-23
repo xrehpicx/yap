@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import yap_helper
@@ -507,5 +509,68 @@ final class QuickSortTests: XCTestCase {
         XCTAssertFalse(gate.isShut)
         gate.setUserAway(true)
         XCTAssertTrue(gate.isShut)
+    }
+
+    /// The keys, pressed in a real window.
+    @MainActor
+    func testEveryAnswerHasAKey() async throws {
+        try session("a", [Speaker(id: "S1", voice: axis(1), turns: [30])], audio: false)
+        try session("b", [Speaker(id: "S1", voice: axis(2), turns: [20])], audio: false)
+        try session("c", [Speaker(id: "S1", voice: axis(3, leaning: 4, by: 0.9), turns: [10])], audio: false)
+        try session("d", [Speaker(id: "S1", voice: axis(6), turns: [9])], audio: false)
+        SpeakerVoiceprintStore.enroll(name: "Priya", embedding: axis(3), root: root)
+        let model = PeopleVoicesModel(root: root, gate: PeoplePrivacyGate(isScreenLocked: false, observing: false))
+        await model.reloadNow()
+        model.startSorting()
+        let window = NSWindow(
+            contentRect: NSRect(x: -4_000, y: -4_000, width: 780, height: 620), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: QuickSortView(model: model))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func settle(_ isDone: @escaping () -> Bool) async {
+            for _ in 0..<300 where !isDone() { try? await Task.sleep(for: .milliseconds(20)) }
+        }
+        func press(_ characters: String, _ code: UInt16) {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                let event = NSEvent.keyEvent(
+                    with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                    isARepeat: false, keyCode: code)!
+                window.sendEvent(event)
+            }
+        }
+        await settle { window.firstResponder !== window }
+        try await Task.sleep(for: .milliseconds(200))
+        guard window.firstResponder !== window else { throw XCTSkip("no keyboard focus without a screen") }
+
+        press("x", 7)
+        await settle { model.batch?.index == 1 && !model.isWorking }
+        XCTAssertEqual(model.batch?.answers, [.notAPerson])
+        // What the window hands the Undo command to, as `SettingsWindow` does.
+        XCTAssertTrue(model.undoManager.canUndo)
+        model.undoManager.undo()
+        await settle { model.batch?.index == 0 && !model.isWorking }
+        XCTAssertEqual(model.batch?.answers, [])
+        XCTAssertFalse(model.undoManager.canUndo)
+        press("s", 1)
+        await settle { model.batch?.index == 1 && !model.isWorking }
+        // 1 is Me, 2 the likeliest person.
+        press("2", 19)
+        await settle { model.batch?.index == 2 && !model.isWorking }
+        XCTAssertEqual(model.batch?.answers, [.notSure, .named("Priya")])
+        XCTAssertEqual(try label("b", "S1"), "Priya")
+        press("1", 18)
+        await settle { model.batch?.index == 3 && !model.isWorking }
+        XCTAssertEqual(model.batch?.current?.suggestion?.name, "Priya")
+        press("\r", 36)
+        await settle { model.batch?.isFinished == true && !model.isWorking }
+        XCTAssertEqual(try label("c", "S1"), "Priya")
+        XCTAssertEqual(model.batch?.summary, "3 voices sorted · 3 turns named")
+        model.undoAll()
+        await settle { model.batch?.canUndo == false && !model.isWorking }
+        for id in ["a", "b", "c", "d"] { XCTAssertEqual(try label(id, "S1"), "Speaker 1") }
     }
 }
