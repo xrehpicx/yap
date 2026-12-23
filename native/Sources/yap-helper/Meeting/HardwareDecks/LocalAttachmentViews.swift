@@ -185,6 +185,8 @@ enum AmbientAttachmentActions {
 
     static func quickLook(_ attachment: AmbientLocalAttachment, privacy: AmbientLocalAttachmentPrivacy) {
         guard let url = file(attachment, privacy: privacy) else { return }
+        // Pictures and clips open in Yap's own viewer. Every other file is Quick Look's.
+        if MainActor.assumeIsolated({ MediaViewerController.shared.toggle(attachment) }) { return }
         AttachmentQuickLook.shared.toggle(url)
     }
 

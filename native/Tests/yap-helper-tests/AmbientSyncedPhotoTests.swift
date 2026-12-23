@@ -1388,7 +1388,7 @@ final class AmbientSyncedPhotoTests: XCTestCase {
     }
 
     @MainActor
-    func testTimelineRendersMomentPhotosStandalonePhotosAndTheLightbox() throws {
+    func testTimelineRendersMomentPhotosStandalonePhotosAndTheViewer() throws {
         let cal = Calendar.current
         let start = cal.startOfDay(for: Date()).addingTimeInterval(10 * 3600)
         var doc = MeetingTranscriptDocument(
@@ -1474,19 +1474,17 @@ final class AmbientSyncedPhotoTests: XCTestCase {
         XCTAssertNotNil(host(
             reader.background(Color(nsColor: .windowBackgroundColor)), size: CGSize(width: 760, height: 560),
             name: "ambient-photos-reader"))
+        let viewer = MediaViewerModel(store: store, lockKey: .touchID)
+        viewer.previewImages = ["p-B": swatch]
+        viewer.open(MediaViewerItem(board), among: [MediaViewerItem(board), MediaViewerItem(alone)])
+        XCTAssertNotNil(host(MediaViewerView(model: viewer), size: CGSize(width: 900, height: 620), name: "ambient-photos-viewer"))
+        viewer.open(MediaViewerItem(alone), among: [MediaViewerItem(alone)])
         XCTAssertNotNil(host(
-            AmbientPhotoLightboxView(photo: board, previewImage: swatch) {}
-                .background(Color(nsColor: .windowBackgroundColor)),
-            size: CGSize(width: 640, height: 620), name: "ambient-photos-lightbox"))
-        XCTAssertNotNil(host(
-            AmbientPhotoLightboxView(photo: alone) {}, size: CGSize(width: 640, height: 480),
-            name: "ambient-photos-lightbox-missing"))
+            MediaViewerView(model: viewer), size: CGSize(width: 640, height: 480), name: "ambient-photos-viewer-missing"))
+        viewer.close()
         XCTAssertEqual(AmbientPhotoActions.copyableText(board), "Q3 goals\nShip sync\nHire two")
         XCTAssertEqual(AmbientPhotoActions.copyableText(alone), "Receipt")
         XCTAssertEqual(board.ocrExcerpt(lines: 2), "Q3 goals\nShip sync")
-        XCTAssertFalse(AmbientPhotoLightboxView.needsScrolling("Q3 goals\nShip sync\nHire two"))
-        XCTAssertTrue(AmbientPhotoLightboxView.needsScrolling(String(repeating: "line\n", count: 12)))
-        XCTAssertTrue(AmbientPhotoLightboxView.needsScrolling(String(repeating: "word ", count: 200)))
     }
 
     func testThumbnailsAreDecodedSmallAndNeverThroughALink() async throws {

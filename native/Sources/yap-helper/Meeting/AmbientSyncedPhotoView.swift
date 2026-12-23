@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Synced photos in Ambient (thumbnails, inline card, strip, lightbox)
+// MARK: - Synced photos in Ambient (thumbnails, inline card, strip)
 
 /// Decoded pictures of synced photos, small enough to draw. Nothing here decodes on the main
 /// thread, and nothing decodes a photo at the size it was kept: every decode is the endpoint's
@@ -10,13 +10,14 @@ import SwiftUI
 enum AmbientPhotoImageCache {
     /// Longest edge, in pixels, of a thumbnail (an 88 pt card at 2x, with room to spare).
     static let thumbnailPixels = 320
-    /// Longest edge of the picture the lightbox shows.
+    /// Longest edge of the picture the media viewer first shows. It decodes a full size by itself, only for
+    /// a picture that is zoomed (`MediaFullResolution`).
     static let lightboxPixels = 1_600
 
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 160
-        // Decoded bytes: a few lightbox pictures, or a great many thumbnails.
+        // Decoded bytes: a few viewer pictures, or a great many thumbnails.
         cache.totalCostLimit = 96 * 1024 * 1024
         return cache
     }()
@@ -109,7 +110,8 @@ struct AmbientPhotoThumbnail: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
         )
-        .task(id: photo.id) {
+        // A photo that was redacted or locked keeps its identifier and not its picture.
+        .task(id: "\(photo.id)|\(photo.bytes)") {
             guard previewImage == nil else { return }
             // Another photo's picture never stands in for this one while it loads.
             image = nil
@@ -329,170 +331,10 @@ enum AmbientPhotoActions {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    /// Puts the picture on the pasteboard, at the size the lightbox shows it.
-    @MainActor
-    static func copyImage(_ photo: AmbientSyncedPhoto) async -> Bool {
-        guard let image = await AmbientPhotoImageCache.image(
-            for: photo, maxPixels: AmbientPhotoImageCache.lightboxPixels)
-        else { return false }
-        NSPasteboard.general.clearContents()
-        return NSPasteboard.general.writeObjects([image])
-    }
-
+    /// The photo's own file, which for a redacted one is the redacted copy.
     static func revealInFinder(_ photo: AmbientSyncedPhoto) {
         // Only a regular file of this Mac's own is shown: never what a link points at.
         guard PhoneSyncFileStamp.of(photo.imageURL) != nil else { return }
         NSWorkspace.shared.activateFileViewerSelecting([photo.imageURL])
-    }
-}
-
-/// One synced photo opened large, as a sheet: the picture, what kind it is, when it was taken,
-/// its caption, everything the iPhone read in it (selectable), and Copy Text, Copy Image and
-/// Reveal in Finder. Escape or Done closes it.
-struct AmbientPhotoLightboxView: View {
-    let photo: AmbientSyncedPhoto
-    var previewImage: NSImage? = nil
-    let onClose: () -> Void
-
-    @Environment(\.colorScheme) private var scheme
-    @State private var image: NSImage?
-    @State private var failed = false
-    @State private var copiedText = false
-    @State private var copiedImage = false
-
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEEE, MMM d · h:mm a"
-        return formatter
-    }()
-
-    /// Whether what was read is long enough to need its own scrolling space.
-    static func needsScrolling(_ text: String) -> Bool {
-        text.count > 480 || text.reduce(0) { $0 + ($1.isNewline ? 1 : 0) } >= 8
-    }
-
-    private var caption: String {
-        (photo.caption ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    private var readText: String {
-        (photo.ocrText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    private var shown: NSImage? {
-        previewImage ?? image ?? AmbientPhotoImageCache.cached(photo, maxPixels: AmbientPhotoImageCache.lightboxPixels)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                AmbientPhotoKindBadge(photo: photo, size: 12)
-                Text(Self.dateFormatter.string(from: photo.capturedAt))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 12)
-                Button("Done", action: onClose)
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.small)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Rectangle().fill(Surface.hairline(scheme)).frame(height: 0.5)
-
-            picture
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 240, maxHeight: 460)
-                .background(Color.black.opacity(scheme == .dark ? 0.35 : 0.06))
-
-            Rectangle().fill(Surface.hairline(scheme)).frame(height: 0.5)
-
-            VStack(alignment: .leading, spacing: 8) {
-                if !caption.isEmpty {
-                    Text(caption)
-                        .font(.system(size: 13, weight: .medium))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if !readText.isEmpty {
-                    Text("Text in this picture")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                    let read = Text(readText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.primary.opacity(0.85))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    // A few lines sit as they are; a whole whiteboard scrolls in a fixed space.
-                    if Self.needsScrolling(readText) {
-                        ScrollView { read }.frame(height: 132)
-                    } else {
-                        read.fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                HStack(spacing: 14) {
-                    Button(copiedText ? "Copied" : "Copy Text") {
-                        AmbientPhotoActions.copyText(photo)
-                        copiedText = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedText = false }
-                    }
-                    .buttonStyle(TimelineActionStyle())
-                    .disabled(AmbientPhotoActions.copyableText(photo).isEmpty)
-                    .help("Copy what was read in this picture")
-
-                    Button(copiedImage ? "Copied" : "Copy Image") {
-                        Task { @MainActor in
-                            guard await AmbientPhotoActions.copyImage(photo) else { return }
-                            copiedImage = true
-                            try? await Task.sleep(nanoseconds: 1_400_000_000)
-                            copiedImage = false
-                        }
-                    }
-                    .buttonStyle(TimelineActionStyle())
-                    .disabled(failed)
-                    .help("Copy the picture")
-
-                    Button("Reveal in Finder") { AmbientPhotoActions.revealInFinder(photo) }
-                        .buttonStyle(TimelineActionStyle())
-                        .help("Show the picture’s file in Finder")
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, caption.isEmpty && readText.isEmpty ? 0 : 2)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-        .frame(width: 640)
-        .task(id: photo.id) {
-            guard previewImage == nil else { return }
-            let loaded = await AmbientPhotoImageCache.image(
-                for: photo, maxPixels: AmbientPhotoImageCache.lightboxPixels)
-            guard !Task.isCancelled else { return }
-            image = loaded
-            failed = loaded == nil
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(photo.kindLabel), \(Self.dateFormatter.string(from: photo.capturedAt))")
-    }
-
-    @ViewBuilder
-    private var picture: some View {
-        if let shown {
-            Image(nsImage: shown)
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .padding(10)
-                .accessibilityLabel(caption.isEmpty ? photo.kindLabel : caption)
-        } else if failed {
-            VStack(spacing: 6) {
-                Image(systemName: photo.kindSymbol)
-                    .font(.system(size: 22))
-                    .foregroundStyle(.tertiary)
-                Text("This picture isn’t on this Mac any more.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            ProgressView().controlSize(.small)
-        }
     }
 }
