@@ -102,6 +102,18 @@ extension YapSentencePredictionEngine {
         guard useAmbientContextForPredictions, !isPrivacyLocked else { return }
         updateAmbientContext(snippets: Self.extractAmbientPhrases(from: store))
     }
+
+    /// Takes in what was learned before and what is in the store now: for an engine that was made
+    /// with nothing read, each time the keyboard appears. Off the main thread.
+    ///
+    /// - Returns: `false` when the store has Privacy Lock on, or there is no telling whether it
+    ///   is. Nothing was read then, and nothing may be learned: turn `isPrivacyLocked` on.
+    public func load(from store: YapSharedStore) -> Bool {
+        guard !isPrivacyLocked, !YapDrawerSharedFiles(store: store).isPrivacyLocked else { return false }
+        refresh()
+        refreshAmbientContext(from: store)
+        return true
+    }
 }
 
 public extension YapSharedStore {
@@ -123,5 +135,18 @@ public extension YapSharedStore {
         )
         engine.refreshAmbientContext(from: self)
         return engine
+    }
+
+    /// The same engine with nothing in it yet, for the main thread: no file is read. Give it what
+    /// there is with `load(from:)`, off the main thread.
+    func makeUnloadedSentencePredictionEngine(
+        isLearningEnabled: Bool = true, useAmbientContextForPredictions: Bool = true
+    ) -> YapSentencePredictionEngine {
+        YapSentencePredictionEngine(
+            storageURL: sentenceModelURL,
+            isLearningEnabled: isLearningEnabled,
+            useAmbientContextForPredictions: useAmbientContextForPredictions,
+            loadsNow: false
+        )
     }
 }

@@ -551,6 +551,9 @@ struct KeyboardSandboxView: View {
         }
         .onAppear {
             // The Mic key on the letters: push-to-talk right there, the letters still up.
+            sandbox.session.studio.onHideLearningIndicator = {
+                model.updateKeyboardPreferences { $0.customization.fields.showsLearningLamp = false }
+            }
             sandbox.session.onMicTap = { voiceTapped() }
             sandbox.session.onMicHoldBegan = { voiceHoldBegan() }
             sandbox.session.onMicHoldEnded = { voiceHoldEnded() }

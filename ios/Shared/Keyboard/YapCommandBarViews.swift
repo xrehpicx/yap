@@ -323,7 +323,9 @@ struct YapBlendSlider: View {
 
 // MARK: - Lamps
 
-/// Whether Yap learns from this field, as one small light. A tap says what to do about it.
+/// Whether Yap learns from this field: a small brain, green while it does, amber with a pause
+/// mark while that is paused, and grey and struck out where it never does. A tap says so in words
+/// and what can be done about it.
 struct YapLearningLampView: View {
     let state: YapLearningLamp
     let palette: YapKeyboardPalette
@@ -332,21 +334,56 @@ struct YapLearningLampView: View {
 
     var body: some View {
         Button(action: action) {
-            Group {
-                switch state {
-                case .active: Circle().fill(YapTheme.success)
-                case .paused: Circle().fill(YapTheme.warning)
-                case .off: Circle().strokeBorder(palette.secondaryLabel, lineWidth: 1)
-                }
-            }
-            .frame(width: 7, height: 7)
-            .frame(width: 20, height: height)
-            .contentShape(Rectangle())
+            Image(systemName: Self.symbolName)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint)
+                .overlay { if state == .off { strike } }
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(tint.opacity(state == .off ? 0 : 0.16)))
+                .overlay(alignment: .bottomTrailing) { if state == .paused { pauseMark } }
+                .frame(width: Self.width, height: height)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Learning")
-        .accessibilityValue(state == .active ? "On in fields like this" : state == .paused ? "Paused in fields like this" : "Off here")
+        .accessibilityLabel("Learning Indicator")
+        .accessibilityValue(value)
+        .accessibilityHint("Says what this means, and lets you pause it or hide it")
         .accessibilityIdentifier("yap_bar_learning_lamp")
+    }
+
+    static let symbolName = "brain"
+    static let width: CGFloat = 24
+
+    private var tint: Color {
+        switch state {
+        case .active: return YapTheme.success
+        case .paused: return YapTheme.warning
+        case .off: return palette.secondaryLabel
+        }
+    }
+
+    private var value: String {
+        switch state {
+        case .active: return "On in fields like this"
+        case .paused: return "Paused in fields like this"
+        case .off: return "Off here"
+        }
+    }
+
+    /// Not by color alone: the mark is there for someone who does not see green from amber.
+    private var pauseMark: some View {
+        Image(systemName: "pause.circle.fill")
+            .font(.system(size: 9, weight: .bold))
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(Color.black, tint)
+            .offset(x: 2, y: 2)
+    }
+
+    private var strike: some View {
+        Capsule()
+            .fill(tint)
+            .frame(width: 17, height: 1.5)
+            .rotationEffect(.degrees(-45))
     }
 }
 

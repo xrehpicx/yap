@@ -627,8 +627,9 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         session.end()
     }
 
-    /// The alternates of the word just swiped are pinned to the bar. They go with everything
-    /// else when Privacy Lock goes on, and a tap where one was changes nothing.
+    /// The bar goes on to the next word as soon as one is swiped. Backspace takes the swipe back
+    /// and pins the other words it could have been. They go with everything else when Privacy Lock
+    /// goes on, and a tap where one was changes nothing.
     func testPrivacyLockTakesASwipedWordsAlternatesOffAnOpenKeyboard() throws {
         for predictiveBar in [true, false] {
             var settings = YapKeyboardRuntimeSettings.default
@@ -649,16 +650,27 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
                     session.character(String(letter), isShiftChord: false, now: now)
                 }
             }
+            let before = bridge.text
             session.glide(
                 points: geometry.idealPath(for: "xylotest"), snapshot: snapshot, now: YapKeyboardTypingSession.now())
+            let swiped = bridge.text.dropFirst(before.count).lowercased()
+            XCTAssertTrue(swiped.contains("xylot"), swiped)
+            XCTAssertNil(session.coordinator.pinnedQuickType, "nothing stands in the way of the next word")
+            XCTAssertFalse(session.quickType.slots.contains { $0?.kind == .glide })
+
             func learnedOnBar() -> [Int] {
                 session.quickType.slots.indices.filter {
                     session.quickType.slots[$0]?.text.lowercased().hasPrefix("xylot") == true
                 }
             }
-            XCTAssertEqual(learnedOnBar().count, 2, "both learned words are offered: \(session.quickType)")
+            let now = YapKeyboardTypingSession.now()
+            session.backspaceDown(now: now)
+            session.backspaceUp(now: now + 0.05)
             let text = bridge.text
-            XCTAssertTrue(text.lowercased().contains("and xylot"))
+            XCTAssertEqual(text, before, "the swipe is gone, whole")
+            XCTAssertNotNil(session.coordinator.pinnedQuickType)
+            XCTAssertFalse(learnedOnBar().isEmpty, "the other learned word is offered: \(session.quickType)")
+            XCTAssertTrue(session.quickType.slots.compactMap { $0 }.allSatisfy { $0.kind == .glide })
 
             session.isPrivacyLocked = true
             XCTAssertEqual(learnedOnBar(), [], "gone at once")

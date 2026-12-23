@@ -237,6 +237,13 @@ extension YapKeyboardSurfaceController: UIGestureRecognizerDelegate {
         let start = CGPoint(x: point.x - moved.x, y: point.y - moved.y)
         let bar = reed.isShown ? reed.barHeight : deck.snapshot.accessoryBarFrame.height
         guard start.y < bar, !session.barMicFrame.contains(start) else { return false }
+        return Self.isPull(moved: moved, speed: speed)
+    }
+
+    /// Whether a finger on the bar pulls it up or down. One that goes along the bar is not this
+    /// recognizer's: it goes from words to sentences, or scrolls what is there.
+    static func isPull(moved: CGPoint, speed: CGPoint) -> Bool {
+        guard abs(moved.x) <= 1.2 * abs(moved.y) else { return false }
         return abs(speed.y) > 1.2 * abs(speed.x)
     }
 }

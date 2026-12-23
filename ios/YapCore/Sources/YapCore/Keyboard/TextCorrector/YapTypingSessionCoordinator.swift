@@ -1162,6 +1162,9 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: - Glide
 
+    /// The word that goes in and one for each of the bar's three slots, once that is taken back.
+    public static let maximumGlideCandidates = 4
+
     /// A word was swiped. The best candidate goes in at once, after a space where the
     /// text before the cursor ends in a word or closing punctuation, and the bar goes on to
     /// what may come next. Backspace takes the word back out and has the bar offer the others.
@@ -1206,7 +1209,7 @@ public final class YapTypingSessionCoordinator {
             glide = GlideRecord(
                 prefix: prefix,
                 word: word,
-                candidates: Array(shaped.prefix(3)),
+                candidates: Array(shaped.prefix(Self.maximumGlideCandidates)),
                 documentID: shadowEngine.shadow.documentID,
                 cursorToken: shadowEngine.shadow.cursorToken,
                 generation: editGeneration

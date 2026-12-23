@@ -156,7 +156,7 @@ private struct YapStudioVoicePage: View {
 
             toggle("Meeting-Notes Profile", "While Yap records a meeting, starts lines with bullets and adds a timestamp key beside Space", \.fields.meetingNotesProfile)
                 .yapSettingRow("studio_meeting_notes")
-            toggle("Learning Indicator", "A dot beside the smiley: green while Yap learns from what you type, orange when paused. Tap it on the keyboard to pause learning.", \.fields.showsLearningLamp)
+            toggle("Learning Indicator", "A small brain beside the smiley: green while Yap learns from what you type, orange when paused. Tap it on the keyboard to pause learning or hide it.", \.fields.showsLearningLamp)
                 .yapSettingRow("studio_learning_lamp")
         } header: {
             Text("Where You Are Typing")

@@ -2379,8 +2379,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // Yap, Yap Keyboard, the widget extension, the tests and, since Build 9, the locked
         // camera extension, Debug and Release.
         XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 10))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "14", count: 10))
-        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (14)")
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "15", count: 10))
+        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (15)")
 
         // Each target by its name, Debug and Release: none is left a build behind.
         for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "YapCoreTests"] {
@@ -2401,7 +2401,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 let settings = String(project[start.upperBound..<close.lowerBound])
                 XCTAssertTrue(settings.contains("isa = XCBuildConfiguration;"), "\(target) \(id)")
                 XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), "\(target) \(id)")
-                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 14;"), "\(target) \(id)")
+                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 15;"), "\(target) \(id)")
             }
         }
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 8;"))
@@ -2486,7 +2486,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         build8Tests += try FileManager.default
             .contentsOfDirectory(atPath: ios.appendingPathComponent("YapCore/Tests/YapCoreTests").path)
             .filter { $0.hasPrefix("YapWidget") && $0.hasSuffix(".swift") }
-        XCTAssertEqual(build8Tests.count, 21)
+        XCTAssertEqual(build8Tests.count, 22)
         for file in build8Tests {
             XCTAssertTrue(tests.contains(file), file)
             XCTAssertFalse(app.contains(file), file)

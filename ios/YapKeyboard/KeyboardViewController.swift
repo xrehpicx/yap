@@ -565,6 +565,22 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     private var blendSave: Task<Void, Never>?
 
+    /// "Hide Indicator" on the bar: the switch in the Studio, turned off from here. It is no part
+    /// of a Shortcut's profile, so it is saved whichever one is on. Without Full Access it holds
+    /// for as long as the keyboard is up.
+    func hideLearningIndicator() {
+        guard keyboardPreferences.customization.fields.showsLearningLamp else { return }
+        let previous = keyboardPreferences
+        savedKeyboardPreferences.customization.fields.showsLearningLamp = false
+        keyboardPreferences.customization.fields.showsLearningLamp = false
+        // An older read that is still on its way must not bring it back.
+        keyboardPreferencesGeneration &+= 1
+        onKeyboardPreferencesChanged?(previous)
+        guard hasFullAccess else { return }
+        let store = self.store
+        ioQueue.async { _ = store.updateKeyboardPreferences { $0.customization.fields.showsLearningLamp = false } }
+    }
+
     /// The bar was pulled down to Reed, or back up. The Studio's switch says the same
     /// afterwards. Returns whether anything will: without Full Access nothing can be saved.
     func reedPulled(_ isReed: Bool) -> Bool {
@@ -1700,6 +1716,7 @@ final class KeyboardViewController: UIInputViewController {
         studio.onUndo = { [weak self] in self?.performUndo() }
         studio.onInsertDictation = { [weak self] text in self?.viewModel.insertProofed(text) }
         studio.onBlendChange = { [weak self] blend in self?.viewModel.setBlend(blend) }
+        studio.onHideLearningIndicator = { [weak self] in self?.viewModel.hideLearningIndicator() }
         studio.onCatchUpOpen = { [weak self] in self?.viewModel.loadTurnsIfNeeded() }
         studio.snippets = { [weak self] in self?.viewModel.settings.activeSnippets ?? [] }
         typing.feedback.soundPack = viewModel.settings.soundPack

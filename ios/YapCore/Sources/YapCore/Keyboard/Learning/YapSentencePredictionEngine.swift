@@ -123,12 +123,16 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
 
     /// Reads what was saved, if anything. A few milliseconds: make it off the main thread.
     ///
-    /// - Parameter now: The clock the weights fade by. Tests pass their own.
+    /// - Parameters:
+    ///   - loadsNow: `false` reads nothing, and can be made anywhere. `load(from:)` or `refresh`
+    ///     reads it later.
+    ///   - now: The clock the weights fade by. Tests pass their own.
     public init(
         storageURL: URL?,
         isLearningEnabled: Bool = true,
         isPrivacyLocked: Bool = false,
         useAmbientContextForPredictions: Bool = true,
+        loadsNow: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.storageURL = storageURL
@@ -136,7 +140,7 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
         learningEnabled = isLearningEnabled
         privacyLocked = isPrivacyLocked
         usesAmbient = useAmbientContextForPredictions
-        refresh()
+        if loadsNow { refresh() }
     }
 
     /// Where the sentences live inside the shared container: beside the words the keyboard

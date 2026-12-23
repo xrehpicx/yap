@@ -4656,6 +4656,15 @@ final class YapAppModel: ObservableObject {
     func resetKeyboardLearning() {
         adoptKeyboardPreferences(keyboardPreferences.resettingDictionary())
         yapLog(.app, "keyboard.dictionary_reset", ["generation": keyboardPreferences.dictionaryResetGeneration])
+        // The sentences are in a file of the keyboard's, which may not come up again for days. It
+        // may be writing to it just now, so this can wait a moment, and not on the main thread. A
+        // keyboard that has not heard of the reset forgets them too when it is next up.
+        let store = store
+        Task.detached(priority: .userInitiated) {
+            let sentences = store.makeUnloadedSentencePredictionEngine(isLearningEnabled: false)
+            let isComplete = sentences.resetAllLearnedData()
+            yapLog(.app, "keyboard.sentences_reset", ["complete": isComplete])
+        }
     }
 
     /// "Reset Keyboard Settings": every keyboard setting back to its default.

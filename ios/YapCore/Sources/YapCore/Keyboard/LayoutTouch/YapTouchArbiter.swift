@@ -341,6 +341,9 @@ public struct YapTouchArbiter: Sendable {
     public static let calloutLinger: TimeInterval = 0.065
     /// How far into another key's keycap a sliding finger must go before that key takes it.
     public static let retargetHysteresis: CGFloat = 4
+    /// How far a thumb held on a key rolls without meaning to. A finger no further than this from
+    /// where it landed keeps the key it landed on, and goes on waiting for that key's alternates.
+    public static let restingSlop: CGFloat = 5
     /// A finger this far above the deck has left the keyboard.
     public static let cancelAbove: CGFloat = 28
     /// A finger this far below the deck has left the keyboard.
@@ -1063,6 +1066,15 @@ public struct YapTouchArbiter: Sendable {
         return nearest
     }
 
+    /// The finger is on the character it landed on and has only rolled about there. At the edge
+    /// of a key that can take it well onto the next one, and is no slide all the same.
+    private func isResting(_ touch: YapActiveTouch) -> Bool {
+        guard touch.role == .character, touch.regionID == touch.startKey else { return false }
+        let dx = touch.currentPoint.x - touch.beganPoint.x
+        let dy = touch.currentPoint.y - touch.beganPoint.y
+        return (dx * dx + dy * dy).squareRoot() <= Self.restingSlop
+    }
+
     /// Follows a sliding finger from key to key. A character finger picks up whatever
     /// character it slides onto; a Shift or layer finger does the same and types it on lift.
     private mutating func retarget(at index: Int, event: YapTouchEvent) -> [YapTouchEffect] {
@@ -1070,7 +1082,7 @@ public struct YapTouchArbiter: Sendable {
         // reached the bezel, and still counts as on the edge key.
         if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
         let point = snapshot.clampedToDeck(event.point)
-        guard let target = slideTarget(at: point, for: touches[index]) else { return [] }
+        guard !isResting(touches[index]), let target = slideTarget(at: point, for: touches[index]) else { return [] }
         touches[index].regionID = target.id
         touches[index].regionFrame = target.visualFrame
 

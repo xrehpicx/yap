@@ -298,6 +298,31 @@ final class YapSentencePredictionTests: XCTestCase {
         XCTAssertEqual(own(locked, "let's "), [])
     }
 
+    /// The keyboard makes its engine on the main thread with nothing read, and fills it later.
+    func testAnUnloadedEngineReadsNothingUntilItIsToldAndNothingUnderTheLock() throws {
+        let store = store()
+        store.appendDictation(YapDictationItem(rawText: "", formattedText: "Order the cake for Saturday"))
+        let writer = store.makeSentencePredictionEngine()
+        XCTAssertTrue(writer.recordSentence("The kiln opens at noon"))
+        XCTAssertTrue(try writer.flush())
+
+        let engine = store.makeUnloadedSentencePredictionEngine()
+        XCTAssertEqual(engine.storageURL, url)
+        XCTAssertEqual(engine.learnedCount, 0)
+        XCTAssertEqual(engine.ambientCount, 0)
+        XCTAssertTrue(engine.load(from: store))
+        XCTAssertEqual(engine.learnedCount, 1)
+        XCTAssertGreaterThan(engine.ambientCount, 0)
+
+        var settings = store.loadSettings()
+        settings.privacyLockEnabled = true
+        XCTAssertTrue(store.saveSettings(settings))
+        let locked = store.makeUnloadedSentencePredictionEngine()
+        XCTAssertFalse(locked.load(from: store), "the store has the last word")
+        XCTAssertEqual(locked.learnedCount, 0)
+        XCTAssertEqual(locked.ambientCount, 0)
+    }
+
     func testNothingOfALockedMomentComesOut() throws {
         func iso(_ minutesAgo: Double) -> String {
             ISO8601DateFormatter().string(from: Date().addingTimeInterval(-minutesAgo * 60))

@@ -1115,9 +1115,10 @@ final class YapKeyboardThemeTests: XCTestCase {
         let settings = code(try source("Yap/Views/KeyboardSettingsView.swift"))
         let section = try XCTUnwrap(settings.range(of: "private var themeSection: some View {"))
         let end = try XCTUnwrap(settings[section.upperBound...].range(of: "\n    }\n"))
-        XCTAssertTrue(settings[section.upperBound..<end.lowerBound].contains(
-            "toggle(\"Blend with Bottom Dock\", \\.blendWithBottomDock, id: \"blend_dock\")"
-        ))
+        // The name, what it does, and the setting it is.
+        let row = settings[section.upperBound..<end.lowerBound]
+        XCTAssertTrue(row.contains("\"Blend with Bottom Dock\", "))
+        XCTAssertTrue(row.contains("\\.blendWithBottomDock, id: \"blend_dock\""))
         let deck = code(try source("Shared/Keyboard/YapKeyDeckSurfaceView.swift"))
         XCTAssertEqual(count(of: "blendsWithDock: session.settings.blendWithBottomDock", in: deck), 2)
         let view = code(try source("Shared/YapKeyboardView.swift"))

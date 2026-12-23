@@ -915,6 +915,8 @@ public final class YapCalloutOverlayView: UIView {
         }
         ribbon.selectedIndex = nil
         select(selectedIndex, in: ribbon)
+        // Over any bubble still lingering from the key before.
+        bringSubviewToFront(ribbon.plate)
         ribbon.plate.isHidden = false
     }
 

@@ -921,18 +921,8 @@ public struct YapKeyboardView: View {
             HStack(spacing: 0) {
                 drawerKey
                 lamps
-                Group {
-                    if let takeover {
-                        takeoverBar(takeover)
-                    } else if let macChip {
-                        continueFromMacBar(macChip)
-                    } else if let state = quickTypeState {
-                        quickTypeBar(state)
-                    } else {
-                        yapControlsBar
-                    }
-                }
-                .frame(maxWidth: .infinity)
+                suggestionArea
+                    .frame(maxWidth: .infinity)
                 barMicKey
             }
             .padding(.leading, typing.barInsets.left)
@@ -949,6 +939,168 @@ public struct YapKeyboardView: View {
                 }
             }
         }
+    }
+
+    // MARK: Words and Sentences
+
+    /// What the bar has between the drawers' key and the microphone: words, or whole sentences.
+    /// A swipe along it goes from one to the other.
+    private var suggestionArea: some View {
+        Group {
+            if let takeover {
+                takeoverBar(takeover)
+            } else if let macChip {
+                continueFromMacBar(macChip)
+            } else if typing.isSentenceMode, offersSentences {
+                sentenceBar
+            } else if let state = quickTypeState {
+                quickTypeBar(state)
+            } else {
+                yapControlsBar
+            }
+        }
+        .contentShape(Rectangle())
+        // Before the buttons under it: a finger that goes along the bar taps none of them. Where
+        // the bar has something else on it, that has the finger to itself.
+        .highPriorityGesture(sentenceSwipe, including: offersSentences ? .all : .subviews)
+        .accessibilityAction(named: typing.isSentenceMode ? "Show Words" : "Show Sentences") {
+            if offersSentences { typing.toggleSentenceMode() }
+        }
+    }
+
+    /// The bar has nothing to say of its own, and sentences may be offered in this field.
+    private var offersSentences: Bool {
+        guard typing.allowsSentenceMode, barMode == .standard, statusText.isEmpty else { return false }
+        return takeover == nil && macChip == nil && !typing.quickType.isPinned
+    }
+
+    private var sentenceSwipe: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onEnded { value in
+                guard Self.isSentenceSwipe(value.translation) else { return }
+                typing.toggleSentenceMode()
+                typing.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
+            }
+    }
+
+    /// Along the bar, either way, and further than a finger slips in a tap.
+    static func isSentenceSwipe(_ translation: CGSize) -> Bool {
+        let across = abs(translation.width), upright = abs(translation.height)
+        return across > 28 && across > upright * 1.4
+    }
+
+    /// One sentence at a time, whole: the way back to words, the sentence, and the next one.
+    private var sentenceBar: some View {
+        HStack(spacing: 4) {
+            sentenceModePill
+            if let sentence = typing.currentSentence {
+                sentencePill(sentence)
+                if typing.sentenceCandidates.count > 1 { nextSentenceButton }
+            } else {
+                noSentences
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: barHeight)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("yap_keyboard_sentence_bar")
+    }
+
+    private var sentenceModePill: some View {
+        Button {
+            typing.feedback.tap()
+            typing.toggleSentenceMode()
+        } label: {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.functionKeyLabel)
+                .frame(width: 32, height: candidateCapsuleHeight)
+                .background(Capsule().fill(palette.functionKey))
+                .frame(height: barHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Sentence Mode, tap for Words")
+        .accessibilityIdentifier("yap_keyboard_sentence_mode")
+    }
+
+    private func sentencePill(_ sentence: YapSentenceCandidate) -> some View {
+        Button {
+            typing.feedback.tap()
+            typing.acceptCurrentSentence()
+        } label: {
+            HStack(spacing: 5) {
+                if sentence.source == .ambient {
+                    // Heard or dictated lately, and not something the user has typed.
+                    Image(systemName: "waveform")
+                        .font(.system(size: 10, weight: .semibold))
+                        .opacity(0.7)
+                }
+                sentenceText(sentence.text)
+            }
+            .foregroundStyle(palette.activeCandidateLabel)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: candidateCapsuleHeight)
+            .background(Capsule().fill(palette.activeCandidateFill))
+            .frame(height: barHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(sentence.text)
+        .accessibilityValue(sentence.source == .ambient ? "From Ambient" : "")
+        .accessibilityHint("Types this sentence")
+        .accessibilityIdentifier("yap_keyboard_sentence")
+    }
+
+    /// On one line where it fits, and on two small ones where the bar is tall enough for them.
+    private func sentenceText(_ text: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Text(text)
+                .font(.system(size: 15))
+                .lineLimit(1)
+            Text(text)
+                .font(.system(size: 12))
+                .lineLimit(candidateCapsuleHeight >= 32 ? 2 : 1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
+        }
+    }
+
+    private var nextSentenceButton: some View {
+        Button {
+            typing.cycleSentenceCandidate()
+            typing.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
+        } label: {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.secondaryLabel)
+                .frame(width: 30, height: barHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Next Sentence")
+        .accessibilityValue("\(typing.sentenceIndex + 1) of \(typing.sentenceCandidates.count)")
+        .accessibilityIdentifier("yap_keyboard_sentence_next")
+    }
+
+    private var noSentences: some View {
+        Button {
+            typing.feedback.tap()
+            typing.toggleSentenceMode()
+        } label: {
+            Text("Keep typing for sentence ideas…")
+                .font(.system(size: 14))
+                .foregroundStyle(palette.secondaryLabel)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity)
+                .frame(height: barHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Goes back to words")
+        .accessibilityIdentifier("yap_keyboard_sentence_empty")
     }
 
     // MARK: What the Studio Puts on the Bar
@@ -1011,26 +1163,34 @@ public struct YapKeyboardView: View {
         }
     }
 
-    /// "Remember for fields like this": which profile, and whether Yap learns there.
+    /// What the indicator says, in words, and what there is to do about it: hide the indicator,
+    /// pause the learning, or choose what to remember for fields like this one.
     private var fieldProfileBar: some View {
-        let remembered = studio.rememberedChoice
-        let isPaused = studio.profile?.learning == .paused
-        var chips: [YapBarChips.Chip] = YapKeyboardStudio.fieldChoices.map { choice in
-            .init(id: "field_\(choice.rawValue)", title: choice.title, isOn: remembered == choice) { studio.remember(choice) }
+        let isBlocked = typing.policy.isRestricted || typing.isPrivacyLocked
+        var chips: [YapBarChips.Chip] = []
+        if customization.fields.showsLearningLamp {
+            // First, and with no symbol: on the narrowest iPhone it is there without scrolling.
+            chips.append(.init(id: "field_hide_indicator", title: "Hide Indicator") { studio.hideLearningIndicator() })
         }
-        chips.append(.init(
-            id: "field_learning", title: isPaused ? "Learning Off" : "Learning On", symbol: isPaused ? "pause.circle" : "circle.fill"
-        ) { studio.toggleLearning() })
-        let blocked = typing.policy.isRestricted || typing.isPrivacyLocked
+        if !isBlocked {
+            let isPaused = studio.profile?.learning == .paused
+            chips.append(.init(
+                id: "field_learning", title: isPaused ? "Resume Learning" : "Pause Learning", symbol: isPaused ? "play" : "pause"
+            ) { studio.toggleLearning() })
+        }
+        if !isBlocked {
+            let remembered = studio.rememberedChoice
+            chips += YapKeyboardStudio.fieldChoices.map { choice in
+                .init(id: "field_\(choice.rawValue)", title: choice.title, isOn: remembered == choice) { studio.remember(choice) }
+            }
+        }
         return YapBarChips(
-            heading: "Fields like this:", chips: blocked ? [] : chips,
-            emptyText: typing.isPrivacyLocked ? "Privacy Lock is on" : "Nothing is remembered of this field",
-            palette: palette, height: barHeight, feedback: typing.feedback,
+            heading: studio.learningHeading, chips: chips, palette: palette, height: barHeight, feedback: typing.feedback,
             onClose: { studio.panel = nil }
         )
     }
 
-    /// The Learning Lamp where it was asked for, and the Exact one for whoever uses Reed.
+    /// The learning indicator where it was asked for, and the Exact one for whoever uses Reed.
     @ViewBuilder
     private var lamps: some View {
         if customization.fields.showsLearningLamp, !phase.isCapturing, let learning = studio.profile?.learning {
@@ -1109,18 +1269,8 @@ public struct YapKeyboardView: View {
         switch module {
         case .mic: barMicKey
         case .suggestions:
-            Group {
-                if let takeover {
-                    takeoverBar(takeover)
-                } else if let macChip {
-                    continueFromMacBar(macChip)
-                } else if let state = quickTypeState {
-                    quickTypeBar(state)
-                } else {
-                    yapControlsBar
-                }
-            }
-            .clipped()
+            suggestionArea
+                .clipped()
         case .tapeUndo:
             moduleButton("arrow.uturn.backward", "Undo", isEnabled: studio.canUndo) { studio.undo() }
                 .contextMenu { Button("Redo", systemImage: "arrow.uturn.forward") { studio.redo() }.disabled(!studio.canRedo) }

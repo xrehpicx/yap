@@ -975,9 +975,13 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         XCTAssertEqual(studio.receive("the quick fox"), .insert("The Quick Fox"))
         XCTAssertEqual(studio.receive("the quick fox"), .insert("the quick fox"), "it was for that one alone")
 
-        // A swiped word has others on the bar: said, the other takes its place.
-        host.session.reedWord(["their", "there", "theme"], now: YapKeyboardTypingSession.now())
-        XCTAssertEqual(host.session.quickType.slots.compactMap { $0?.text }, ["their", "there", "theme"])
+        // A word that is taken back has the others it could have been on the bar: said, one of
+        // those goes in.
+        host.session.reedWord(["their", "there", "theme", "then"], now: YapKeyboardTypingSession.now())
+        XCTAssertEqual(field.text.lowercased(), "their")
+        try tapDelete(host)
+        // The likeliest in the middle.
+        XCTAssertEqual(host.session.quickType.slots.compactMap { $0?.text }, ["then", "there", "theme"])
         XCTAssertEqual(studio.receive("the third one"), .taken)
         XCTAssertEqual(field.text.lowercased(), "theme")
     }
@@ -1117,6 +1121,398 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         XCTAssertTrue(loud.keyboardClicks)
         XCTAssertTrue(loud.customization.fields.darkroom.isEnabled)
         XCTAssertTrue(loud.startsInReed)
+    }
+
+    // MARK: - Build 15: After a Swipe
+
+    /// A finger swipes `word` over the real deck.
+    private func swipe(_ host: Host, _ word: String) throws {
+        let geometry = try XCTUnwrap(YapGlideKeyboardGeometry(snapshot: host.deck.snapshot))
+        drag(host.deck, through: geometry.idealPath(for: word), duration: 0.4)
+    }
+
+    /// The bar has the suggestions to itself: nothing to say of Full Access or the bridge.
+    private func clearTheBar(_ host: Host) {
+        host.viewModel.hasFullAccess = true
+        host.viewModel.phase = .ready
+        pump(0.05)
+    }
+
+    private func tapDelete(_ host: Host) throws {
+        tap(host.deck, try XCTUnwrap(host.deck.snapshot.key(.delete)))
+    }
+
+    func testTheNextWordIsOfferedRightAfterASwipeAndATapBringsItsSpace() throws {
+        let host = showKeyboard()
+        try swipe(host, "thank")
+        XCTAssertEqual(field.text.lowercased(), "thank")
+        let swiped = field.text
+        wait("the bar has gone on to the next word") {
+            host.session.quickType.slots.contains { $0?.kind == .nextWord }
+        }
+        XCTAssertNil(host.session.coordinator.pinnedQuickType)
+        clearTheBar(host)
+        host.surface.overlay.dismissAll()
+        try save(picture: host, "b15-next-word", when: true)
+        let slot = try XCTUnwrap(host.session.quickType.slots.firstIndex { $0?.kind == .nextWord })
+        let next = try XCTUnwrap(host.session.quickType.slots[slot]).text
+        // Nobody has pressed Space.
+        host.session.suggestionTapped(slot: slot)
+        XCTAssertEqual(field.text, "\(swiped) \(next) ")
+    }
+
+    func testDeleteAfterASwipeOffersTheOtherWordsItCouldHaveBeen() throws {
+        let host = showKeyboard()
+        try tap(host.deck, typing: "so ")
+        try swipe(host, "hello")
+        XCTAssertEqual(field.text, "so hello")
+        try tapDelete(host)
+        XCTAssertEqual(field.text, "so ", "one tap takes the word out whole")
+        let offered = host.session.quickType.slots.compactMap { $0 }
+        XCTAssertFalse(offered.isEmpty)
+        XCTAssertTrue(offered.allSatisfy { $0.kind == .glide })
+        XCTAssertFalse(offered.contains { $0.text == "hello" }, "not the one that was just taken back")
+        clearTheBar(host)
+        host.surface.overlay.dismissAll()
+        try save(picture: host, "b15-glide-alternates", when: true)
+        let slot = try XCTUnwrap(host.session.quickType.slots.firstIndex { $0 != nil })
+        let other = try XCTUnwrap(host.session.quickType.slots[slot]).text
+        host.session.suggestionTapped(slot: slot)
+        XCTAssertEqual(field.text, "so " + other)
+    }
+
+    // MARK: - Build 15: Holding a Key
+
+    /// The row of alternates as the overlay shows it, or `nil` while there is none.
+    private func openRow(_ host: Host, for key: YapKeySpec) throws -> (plate: UIView, geometry: YapAlternateRibbonGeometry)? {
+        let geometry = try XCTUnwrap(YapKeyLayoutEngine.alternateRibbonGeometry(for: key, in: host.deck.snapshot, shifted: false))
+        let plate = host.surface.overlay.subviews.last { !$0.isHidden && $0.frame == geometry.frame }
+        return plate.map { ($0, geometry) }
+    }
+
+    /// A thumb held on a key in real time, rolling about under itself, with the keyboard's own
+    /// timer to open the row: on the system's glass, and where there are no letters to see.
+    func testHoldingALetterOpensItsAlternatesOnEveryGlass() throws {
+        for (theme, appearance) in [
+            (YapKeyboardThemeID.systemGlass, YapKeyboardThemeAppearance.dark), (.phantomGlass, .dark), (.glassBlank, .dark),
+            (.phantomGlass, .light)
+        ] {
+            let host = showKeyboard {
+                $0.themeID = theme
+                $0.themeAppearance = appearance
+            }
+            XCTAssertTrue(host.session.settings.glideTyping, "with swiping on, as it is by default")
+            for letter in ["q", "t", "e"] {
+                let name = "\(theme.rawValue) \(appearance.rawValue) \(letter)"
+                let key = try XCTUnwrap(host.deck.snapshot.key(typing: letter), name)
+                let middle = CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY)
+                let before = field.text
+                let finger = Finger()
+                let began = YapKeyboardTypingSession.now()
+                finger.point = middle
+                finger.time = began
+                host.deck.touchesBegan([finger], with: nil)
+                XCTAssertNil(try openRow(host, for: key), name)
+                var step: CGFloat = 0
+                while YapKeyboardTypingSession.now() - began < 0.3 {
+                    pump(0.016)
+                    step += 1
+                    finger.point = CGPoint(x: middle.x + 3 * sin(step), y: middle.y + 3 * cos(step))
+                    finger.time = YapKeyboardTypingSession.now()
+                    host.deck.touchesMoved([finger], with: nil)
+                }
+                // Still from here on: nothing but the timer can open it.
+                wait("\(name): the row is up") { (try? self.openRow(host, for: key)) != nil }
+                XCTAssertLessThan(YapKeyboardTypingSession.now() - began, 0.8, name)
+                let row = try XCTUnwrap(try openRow(host, for: key), name)
+                XCTAssertGreaterThan(row.geometry.items.count, 1, name)
+                if letter == "e" { try save(picture: host, "b15-alternates-\(theme.rawValue)-\(appearance.rawValue)", when: true) }
+
+                let picked = try XCTUnwrap(row.geometry.items.indices.first { $0 != row.geometry.defaultIndex }, name)
+                let cell = row.geometry.cellFrames[picked]
+                finger.point = CGPoint(x: cell.midX, y: cell.midY)
+                finger.time = YapKeyboardTypingSession.now()
+                host.deck.touchesMoved([finger], with: nil)
+                host.deck.touchesEnded([finger], with: nil)
+                XCTAssertEqual(field.text, before + row.geometry.items[picked], name)
+                XCTAssertNil(try openRow(host, for: key), "\(name): gone with the finger")
+            }
+        }
+    }
+
+    /// The row reads on its plate, and the plate stands off the glass, on every glass theme.
+    func testTheRowOfAlternatesIsSeenOnBlankGlass() {
+        for theme in YapKeyboardThemeID.allCases where theme.isGlass {
+            for isDark in [true, false] {
+                let palette = YapKeyboardSurfacePalette.resolve(
+                    appearance: isDark ? .dark : .light, fallbackIsDark: isDark, overSystemBackdrop: true,
+                    accessibility: YapKeyboardAccessibility(), theme: theme
+                )
+                let name = "\(theme.rawValue) \(isDark ? "dark" : "light")"
+                let plate = YapThemeColor(palette.plateFill)
+                XCTAssertEqual(plate.alpha, 1, name)
+                XCTAssertGreaterThanOrEqual(YapThemeColor(palette.label).contrast(against: plate), 4.5, name)
+                XCTAssertGreaterThanOrEqual(
+                    YapThemeColor(palette.selectionLabel).contrast(against: YapThemeColor(palette.selectionFill)), 3, name
+                )
+                XCTAssertGreaterThan(palette.plateShadowOpacity, 0, name)
+                if isDark {
+                    let glass = YapKeyboardThemeVariant.systemBackdrop(isDark: true)
+                    XCTAssertGreaterThanOrEqual(plate.contrast(against: glass), 3, name)
+                }
+            }
+        }
+    }
+
+    // MARK: - Build 15: Sentences
+
+    func testTheBarGoesFromWordsToSentencesAndPutsOneIn() throws {
+        let host = showKeyboard()
+        let session = host.session
+        XCTAssertFalse(session.isSentenceMode)
+        XCTAssertEqual(session.sentenceCandidates, [], "nothing is worked out while the bar is on words")
+
+        session.toggleSentenceMode()
+        XCTAssertTrue(session.isSentenceMode)
+        XCTAssertEqual(session.sentenceCandidates.count, 3)
+        XCTAssertEqual(session.sentenceIndex, 0)
+        clearTheBar(host)
+        host.surface.overlay.dismissAll()
+        try save(picture: host, "b15-sentences", when: true)
+        session.cycleSentenceCandidate()
+        XCTAssertEqual(session.sentenceIndex, 1)
+        session.cycleSentenceCandidate()
+        session.cycleSentenceCandidate()
+        XCTAssertEqual(session.sentenceIndex, 0, "round to the first again")
+        session.cycleSentenceCandidate()
+
+        let first = try XCTUnwrap(session.currentSentence)
+        session.acceptCurrentSentence()
+        XCTAssertEqual(field.text, first.text + " ")
+        XCTAssertTrue(session.isSentenceMode, "ready for the next one")
+        XCTAssertEqual(session.sentenceIndex, 0)
+        // Straight back out with Delete.
+        try tapDelete(host)
+        XCTAssertEqual(field.text, "")
+
+        // It keeps up with what is typed, and has the rest of what was begun.
+        try tap(host.deck, typing: "thank ")
+        let rest = try XCTUnwrap(session.currentSentence, "\(session.sentenceCandidates)")
+        session.acceptCurrentSentence()
+        XCTAssertEqual(field.text, "thank \(rest.text) ")
+
+        try tap(host.deck, typing: "zxq ")
+        XCTAssertEqual(session.sentenceCandidates, [])
+        XCTAssertTrue(session.isSentenceMode, "the bar says to keep typing")
+        clearTheBar(host)
+        host.surface.overlay.dismissAll()
+        try save(picture: host, "b15-sentences-none", when: true)
+        let text = field.text
+        session.acceptCurrentSentence()
+        XCTAssertEqual(field.text, text)
+        session.toggleSentenceMode()
+        XCTAssertFalse(session.isSentenceMode)
+    }
+
+    func testSentencesAreOnlyOfferedWhereWordsAre() throws {
+        let host = showKeyboard()
+        let session = host.session
+        session.toggleSentenceMode()
+        XCTAssertTrue(session.isSentenceMode)
+        moveTo(host) { $0.isSecureTextEntry = true }
+        XCTAssertFalse(session.isSentenceMode, "a password")
+        XCTAssertEqual(session.sentenceCandidates, [])
+        session.toggleSentenceMode()
+        XCTAssertFalse(session.isSentenceMode, "nor can it be turned on there")
+
+        moveTo(host) { _ in }
+        session.toggleSentenceMode()
+        XCTAssertFalse(session.sentenceCandidates.isEmpty)
+        session.isPrivacyLocked = true
+        XCTAssertTrue(session.sentenceEngine.isPrivacyLocked)
+        XCTAssertFalse(session.isSentenceMode, "at once")
+        XCTAssertEqual(session.sentenceCandidates, [])
+        session.toggleSentenceMode()
+        XCTAssertFalse(session.isSentenceMode)
+        session.isPrivacyLocked = false
+        XCTAssertFalse(session.sentenceEngine.isPrivacyLocked)
+        session.toggleSentenceMode()
+        XCTAssertTrue(session.isSentenceMode)
+
+        // The predictive bar is what they are on.
+        store.updateKeyboardPreferences { $0.predictiveTextBar = false }
+        wait("the bar is off") { !session.settings.predictiveBar }
+        XCTAssertFalse(session.isSentenceMode)
+    }
+
+    func testAFingerAlongTheBarIsForSentencesAndOneDownItForReed() {
+        for across in [-60, 60] as [CGFloat] {
+            XCTAssertTrue(YapKeyboardView.isSentenceSwipe(CGSize(width: across, height: 12)))
+            XCTAssertFalse(YapKeyboardView.isSentenceSwipe(CGSize(width: across, height: 60)), "aslant is neither")
+            XCTAssertFalse(YapKeyboardSurfaceController.isPull(
+                moved: CGPoint(x: across / 4, y: 3), speed: CGPoint(x: across * 10, y: 90)
+            ))
+            // It set off along the bar, and only then turned.
+            XCTAssertFalse(YapKeyboardSurfaceController.isPull(
+                moved: CGPoint(x: across / 4, y: 3), speed: CGPoint(x: 0, y: 300)
+            ))
+        }
+        XCTAssertFalse(YapKeyboardView.isSentenceSwipe(CGSize(width: 26, height: 0)), "a tap that slips")
+        XCTAssertFalse(YapKeyboardView.isSentenceSwipe(CGSize(width: 0, height: 60)))
+        XCTAssertTrue(YapKeyboardSurfaceController.isPull(moved: CGPoint(x: 1, y: 10), speed: CGPoint(x: 20, y: 400)))
+        XCTAssertTrue(YapKeyboardSurfaceController.isPull(moved: CGPoint(x: 0, y: -10), speed: CGPoint(x: 0, y: -400)))
+    }
+
+    /// What was written is there for the next keyboard, and not after the dictionary is reset.
+    func testSentencesAreKeptForTheNextKeyboardUntilTheDictionaryIsReset() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        func write(_ session: YapKeyboardTypingSession) {
+            for letter in "the kiln opens at noon." {
+                let now = YapKeyboardTypingSession.now()
+                if letter == " " { session.space(now: now) } else { session.character(String(letter), isShiftChord: false, now: now) }
+            }
+        }
+        let host = showKeyboard { $0.autoCorrection = false }
+        pump(0.2)
+        write(host.session)
+        XCTAssertEqual(host.session.sentenceEngine.learnedCount, 1)
+        host.controller.viewWillDisappear(false)
+        XCTAssertFalse(host.session.isSentenceMode)
+        wait("it is saved as the keyboard goes") {
+            ((try? String(contentsOf: self.store.sentenceModelURL, encoding: .utf8)) ?? "").contains("kiln")
+        }
+
+        field = TextField()
+        let next = showKeyboard { $0.autoCorrection = false }
+        wait("the next keyboard has it") { next.session.sentenceEngine.learnedCount == 1 }
+        try tap(next.deck, typing: "the kiln ")
+        next.session.toggleSentenceMode()
+        XCTAssertEqual(next.session.currentSentence?.text, "opens at noon")
+        XCTAssertEqual(next.session.currentSentence?.source, .personal)
+
+        next.session.forgetLearning()
+        wait("it is forgotten") { next.session.sentenceEngine.learnedCount == 0 }
+        wait("on disk as well") {
+            (try? String(contentsOf: self.store.sentenceModelURL, encoding: .utf8))?.contains("kiln") == false
+        }
+    }
+
+    func testAmbientFinishesSentencesOnlyWhileItsSwitchIsOn() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        store.appendDictation(YapDictationItem(rawText: "", formattedText: "Order the cake for Saturday"))
+        let host = showKeyboard()
+        let session = host.session
+        wait("Ambient's phrases are read") { session.sentenceEngine.ambientCount > 0 }
+        try tap(host.deck, typing: "we should ")
+        session.toggleSentenceMode()
+        let heard = try XCTUnwrap(session.sentenceCandidates.first { $0.source == .ambient })
+        XCTAssertEqual(heard.text, "order the cake for Saturday")
+        clearTheBar(host)
+        host.surface.overlay.dismissAll()
+        try save(picture: host, "b15-sentences-ambient", when: true)
+
+        store.updateKeyboardPreferences { $0.useAmbientContextForPredictions = false }
+        wait("the switch is off") { !session.sentenceEngine.useAmbientContextForPredictions }
+        XCTAssertEqual(session.sentenceEngine.ambientCount, 0)
+        XCTAssertFalse(session.sentenceCandidates.contains { $0.source == .ambient }, "off the bar as well")
+        store.updateKeyboardPreferences { $0.useAmbientContextForPredictions = true }
+        wait("and on again") { session.sentenceEngine.ambientCount > 0 }
+
+        var settings = store.loadSettings()
+        settings.privacyLockEnabled = true
+        XCTAssertTrue(store.saveSettings(settings))
+        session.isPrivacyLocked = true
+        XCTAssertEqual(session.sentenceEngine.ambientCount, 0)
+        session.begin(field: session.field)
+        pump(0.3)
+        XCTAssertEqual(session.sentenceEngine.ambientCount, 0, "nothing is read under the lock")
+    }
+
+    // MARK: - Build 15: Delete Swipe Sensitivity
+
+    func testDeleteSwipeSensitivitySetsHowFarEachWordIs() throws {
+        let words = "one two three four five six seven eight nine ten"
+        func left(at sensitivity: Double, pulling distance: CGFloat) throws -> Int {
+            field = TextField()
+            field.before = words
+            let host = showKeyboard { $0.backspaceSwipeSensitivity = sensitivity }
+            let key = try XCTUnwrap(host.deck.snapshot.key(.delete)).visualFrame
+            flick(host.deck, from: CGPoint(x: key.midX, y: key.midY), dx: -distance)
+            return field.text.split(separator: " ").count
+        }
+        // The first word at 14 points and one more every 24.
+        XCTAssertEqual(try left(at: 1, pulling: 100), 6)
+        // At 2 the first is at 10, no less, and the others every 12.
+        XCTAssertEqual(try left(at: 2, pulling: 100), 2)
+        // At 0.4 the first is at 25 and the others every 43.
+        XCTAssertEqual(try left(at: 0.4, pulling: 100), 8)
+        XCTAssertEqual(try left(at: 0.4, pulling: 20), 10, "not far enough for a word")
+
+        // Moved in Settings with the keyboard up.
+        field = TextField()
+        field.before = words
+        let host = showKeyboard()
+        store.updateKeyboardPreferences { $0.backspaceSwipeSensitivity = 2 }
+        wait("it is heard of") { host.session.settings.backspaceSwipeSensitivity == 2 }
+        host.layOut()
+        let key = try XCTUnwrap(host.deck.snapshot.key(.delete)).visualFrame
+        flick(host.deck, from: CGPoint(x: key.midX, y: key.midY), dx: -100)
+        XCTAssertEqual(field.text.split(separator: " ").count, 2)
+    }
+
+    func testReedGoesByTheSameSensitivity() throws {
+        func left(at sensitivity: Double, live: Bool) throws -> Int {
+            field = TextField()
+            field.before = "one two three four five six seven eight nine ten"
+            let host = showKeyboard {
+                $0.customization.fusion.blend = 0.5
+                if !live { $0.backspaceSwipeSensitivity = sensitivity }
+            }
+            if live {
+                store.updateKeyboardPreferences { $0.backspaceSwipeSensitivity = sensitivity }
+                wait("it is heard of") { host.session.settings.backspaceSwipeSensitivity == sensitivity }
+            }
+            let strip = try XCTUnwrap(host.session.reed.layout).stripFrame
+            flick(host.deck, from: CGPoint(x: strip.maxX - 40, y: strip.midY), dx: -160)
+            return field.text.split(separator: " ").count
+        }
+        let usual = try left(at: 1, live: false)
+        XCTAssertLessThan(try left(at: 2, live: false), usual)
+        XCTAssertGreaterThan(try left(at: 0.4, live: false), usual)
+        XCTAssertLessThan(try left(at: 2, live: true), usual)
+    }
+
+    // MARK: - Build 15: The Learning Indicator
+
+    func testTheLearningIndicatorSaysWhatItIsAndCanBeHidden() throws {
+        XCTAssertNotNil(UIImage(systemName: YapLearningLampView.symbolName))
+        let host = showKeyboard { $0.customization.fields.showsLearningLamp = true }
+        clearTheBar(host)
+        let studio = host.session.studio
+        try save(picture: host, "b15-indicator-on", when: true)
+        XCTAssertEqual(studio.learningHeading, "Learning On · Writing")
+        moveTo(host) { $0.returnKeyType = .send }
+        XCTAssertEqual(studio.learningHeading, "Learning On · Chat")
+        studio.toggle(.fieldProfile)
+        try save(picture: host, "b15-indicator-panel", when: true)
+        studio.toggleLearning()
+        XCTAssertEqual(studio.learningHeading, "Learning Paused · Chat")
+        XCTAssertFalse(host.session.sentenceEngine.isLearningEnabled, "no sentence is learned here either")
+        studio.panel = nil
+        try save(picture: host, "b15-indicator-paused", when: true)
+        moveTo(host) { $0.isSecureTextEntry = true }
+        XCTAssertEqual(studio.learningHeading, "Learning Off · Private field")
+        try save(picture: host, "b15-indicator-off", when: true)
+
+        moveTo(host) { _ in }
+        studio.toggle(.fieldProfile)
+        studio.hideLearningIndicator()
+        XCTAssertNil(studio.panel)
+        XCTAssertFalse(host.session.settings.customization.fields.showsLearningLamp, "at once")
+        wait("and for good") { !self.store.loadKeyboardPreferences().customization.fields.showsLearningLamp }
+        pump(0.2)
+        XCTAssertFalse(host.session.settings.customization.fields.showsLearningLamp)
+        XCTAssertEqual(studio.profile?.learning, .active, "only the indicator went")
     }
 
     // MARK: - Pictures

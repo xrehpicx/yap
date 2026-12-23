@@ -205,6 +205,7 @@
 		2A179EE66AF446E0434CB731 /* YapKeyboardTypeLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FADC4110AFC6A7536D4E50F /* YapKeyboardTypeLayoutTests.swift */; };
 		03AD1274056AE1FF31F9EC3A /* YapLayoutTouchTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17E96D26ECEC707EC96B6F3E /* YapLayoutTouchTestSupport.swift */; };
 		894F7FC7DDF8CA84C206B51C /* YapTouchArbiterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC1EDDD6C6185D47AFCF4B5A /* YapTouchArbiterTests.swift */; };
+		DB15E0200000000000000001 /* YapLongPressReliabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB15E0100000000000000001 /* YapLongPressReliabilityTests.swift */; };
 		D30294662DD02EC1ECEAB146 /* YapBackspaceTrackpadEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1E39F26D05F1B100B59B5A1 /* YapBackspaceTrackpadEngineTests.swift */; };
 		F2A023D43FAD1523C952AD7F /* YapKeyboardCorrectorEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 889EBC3F159919DA0C1CD06B /* YapKeyboardCorrectorEngineTests.swift */; };
 		BFF98F6AEEE9810470B6519C /* YapShiftEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E458520F7C8AD63F771AB1C6 /* YapShiftEngineTests.swift */; };
@@ -465,6 +466,7 @@
 		889EBC3F159919DA0C1CD06B /* YapKeyboardCorrectorEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardCorrectorEngineTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardTextCorrectorTests/YapKeyboardCorrectorEngineTests.swift"; sourceTree = "<group>"; };
 		D1E39F26D05F1B100B59B5A1 /* YapBackspaceTrackpadEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBackspaceTrackpadEngineTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardTextCorrectorTests/YapBackspaceTrackpadEngineTests.swift"; sourceTree = "<group>"; };
 		DC1EDDD6C6185D47AFCF4B5A /* YapTouchArbiterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTouchArbiterTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardLayoutTouchTests/YapTouchArbiterTests.swift"; sourceTree = "<group>"; };
+		DB15E0100000000000000001 /* YapLongPressReliabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLongPressReliabilityTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardLayoutTouchTests/YapLongPressReliabilityTests.swift"; sourceTree = "<group>"; };
 		17E96D26ECEC707EC96B6F3E /* YapLayoutTouchTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLayoutTouchTestSupport.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardLayoutTouchTests/YapLayoutTouchTestSupport.swift"; sourceTree = "<group>"; };
 		8FADC4110AFC6A7536D4E50F /* YapKeyboardTypeLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardTypeLayoutTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardLayoutTouchTests/YapKeyboardTypeLayoutTests.swift"; sourceTree = "<group>"; };
 		0728CAE494DE7C3C2058EC9A /* YapKeyLayoutGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyLayoutGeometryTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardLayoutTouchTests/YapKeyLayoutGeometryTests.swift"; sourceTree = "<group>"; };
@@ -773,6 +775,7 @@
 				889EBC3F159919DA0C1CD06B /* YapKeyboardCorrectorEngineTests.swift */,
 				D1E39F26D05F1B100B59B5A1 /* YapBackspaceTrackpadEngineTests.swift */,
 				DC1EDDD6C6185D47AFCF4B5A /* YapTouchArbiterTests.swift */,
+				DB15E0100000000000000001 /* YapLongPressReliabilityTests.swift */,
 				17E96D26ECEC707EC96B6F3E /* YapLayoutTouchTestSupport.swift */,
 				8FADC4110AFC6A7536D4E50F /* YapKeyboardTypeLayoutTests.swift */,
 				0728CAE494DE7C3C2058EC9A /* YapKeyLayoutGeometryTests.swift */,
@@ -1255,6 +1258,7 @@
 				2A179EE66AF446E0434CB731 /* YapKeyboardTypeLayoutTests.swift in Sources */,
 				03AD1274056AE1FF31F9EC3A /* YapLayoutTouchTestSupport.swift in Sources */,
 				894F7FC7DDF8CA84C206B51C /* YapTouchArbiterTests.swift in Sources */,
+				DB15E0200000000000000001 /* YapLongPressReliabilityTests.swift in Sources */,
 				D30294662DD02EC1ECEAB146 /* YapBackspaceTrackpadEngineTests.swift in Sources */,
 				F2A023D43FAD1523C952AD7F /* YapKeyboardCorrectorEngineTests.swift in Sources */,
 				BFF98F6AEEE9810470B6519C /* YapShiftEngineTests.swift in Sources */,
@@ -1381,7 +1385,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -1406,7 +1410,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -1430,7 +1434,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -1456,7 +1460,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -1480,7 +1484,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -1501,7 +1505,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -1524,7 +1528,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -1550,7 +1554,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -1576,7 +1580,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;
@@ -1602,7 +1606,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;

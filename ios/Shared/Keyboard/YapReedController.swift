@@ -107,6 +107,7 @@ public final class YapReedController {
     /// Settings, a Shortcut or the field's profile changed.
     func settingsDidChange(_ settings: YapKeyboardRuntimeSettings) {
         arbiter?.periodShortcut = settings.doubleSpacePeriod
+        arbiter?.backspaceSwipeSensitivity = settings.backspaceSwipeSensitivity
         let blend = settings.customization.fusion.blend
         // The Studio's switch says it now, and once that is off again nothing older counts.
         if blend != nil { memory?.prefersReed = nil }
@@ -160,6 +161,7 @@ public final class YapReedController {
             layout: layout, snapshot: source, posture: wantsReed ? .reed : .full,
             periodShortcut: session.settings.doubleSpacePeriod
         )
+        made.backspaceSwipeSensitivity = session.settings.backspaceSwipeSensitivity
         // It starts in this field, not on its way into it.
         _ = made.fieldDidChange(session.field.traits, isNewDocument: false)
         arbiter = made

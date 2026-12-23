@@ -114,7 +114,7 @@ public enum YapSettingsCatalog {
             id: "keyboard.themeAppearance", title: "Theme Appearance", keywords: ["light", "dark", "auto"],
             page: .keyboard, keyPath: \State.keyboard.themeAppearance
         ).erased(),
-        toggle("keyboard.predictiveBar", "Predictive Text Bar", ["suggestions", "quicktype"],
+        toggle("keyboard.predictiveBar", "Predictive Text Bar", ["suggestions", "quicktype", "sentence mode", "full sentence", "next word"],
                .keyboard, .primary, \.keyboard.predictiveTextBar),
         toggle("keyboard.glideTyping", "Slide to Type", ["glide", "swipe", "gesture"],
                .keyboard, .primary, \.keyboard.glideTyping),
@@ -135,8 +135,8 @@ public enum YapSettingsCatalog {
         toggle("keyboard.gestures", "Spacebar Slide & Swipe Delete", ["gboard", "gesture"],
                .keyboard, .primary, \.keyboard.gboardGestures),
         YapSetting(
-            id: "keyboard.backspaceSensitivity", title: "Swipe Delete Sensitivity",
-            keywords: ["backspace", "delete", "pull left", "swipe", "distance", "gentle", "sensitive", "words"],
+            id: "keyboard.backspaceSensitivity", title: "Delete Swipe Sensitivity",
+            keywords: ["backspace", "swipe delete", "pull left", "distance", "gentle", "balanced", "fast", "sensitive", "words"],
             page: .keyboard, keyPath: \State.keyboard.backspaceSwipeSensitivity
         ).erased(),
         toggle("keyboard.ambientPredictions", "Use Ambient Context for Predictions",
@@ -219,7 +219,7 @@ public enum YapSettingsCatalog {
 
         studio("fieldProfiles", "Suit the Field", ["field fingerprints", "chat", "search", "send", "relaxed"], \.fields.returnKeyProfiles),
         studio("meetingNotes", "Meeting-Notes Profile", ["bullets", "timestamp", "notes"], \.fields.meetingNotesProfile),
-        studio("learningLamp", "Learning Lamp", ["privacy", "indicator", "light"], \.fields.showsLearningLamp),
+        studio("learningLamp", "Learning Indicator", ["privacy", "lamp", "light", "green dot", "brain"], \.fields.showsLearningLamp),
         studio("darkroom", "Darkroom Safelight", ["red", "night", "schedule", "dark"], \.fields.darkroom),
         studio("micShutter", "Close the Shutter with Privacy Lock", ["microphone", "mic cap"], \.fields.closesShutterWhenLocked),
 

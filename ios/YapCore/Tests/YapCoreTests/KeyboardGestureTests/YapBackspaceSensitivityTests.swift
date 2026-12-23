@@ -2,7 +2,7 @@ import CoreGraphics
 import XCTest
 @testable import YapCore
 
-/// "Swipe Delete Sensitivity": how far the finger goes for each word.
+/// "Delete Swipe Sensitivity": how far the finger goes for each word.
 final class YapBackspaceSensitivityTests: XCTestCase {
     private func options(_ sensitivity: Double) -> YapTouchGestureOptions {
         YapTouchGestureOptions(backspaceSweep: true, backspaceSwipeSensitivity: sensitivity)

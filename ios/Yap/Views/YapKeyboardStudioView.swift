@@ -666,6 +666,8 @@ struct YapStudioSlider: View {
     let value: String
     @Binding var position: Double
     let range: ClosedRange<Double>
+    /// How far apart the places it stops at are. `nil` for anywhere.
+    var step: Double?
     var onEnd: () -> Void = {}
 
     var body: some View {
@@ -677,14 +679,25 @@ struct YapStudioSlider: View {
                 if let note { YapStudioNote(text: note) }
             }
             .accessibilityHidden(true)
+            slider
+                .accessibilityLabel(title)
+                .accessibilityValue(value)
+                .accessibilityHint(note ?? "")
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var slider: some View {
+        if let step {
+            Slider(value: $position, in: range, step: step) { isEditing in
+                if !isEditing { onEnd() }
+            }
+        } else {
             Slider(value: $position, in: range) { isEditing in
                 if !isEditing { onEnd() }
             }
-            .accessibilityLabel(title)
-            .accessibilityValue(value)
-            .accessibilityHint(note ?? "")
         }
-        .padding(.vertical, 2)
     }
 }
 

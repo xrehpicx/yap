@@ -329,7 +329,7 @@ struct YapStudioPainter {
     /// The microphone's part of the bar, the drawers' key and the learning indicator's.
     private static let barMicWidth: CGFloat = 50
     private static let drawerKeyWidth: CGFloat = 36
-    private static let lampWidth: CGFloat = 20
+    private static let lampWidth = YapLearningLampView.width
 
     let look: YapStudioLook
     let variant: YapKeyboardThemeVariant
@@ -523,8 +523,9 @@ struct YapStudioPainter {
         let drawers = CGRect(x: frame.minX + 4, y: frame.minY, width: Self.drawerKeyWidth, height: frame.height)
         symbol("face.smiling", at: drawers, size: 18, ink: bar.secondaryLabel, context: &context)
         guard look.customization.fields.showsLearningLamp else { return drawers.maxX }
-        let lamp = CGRect(x: drawers.maxX + Self.lampWidth / 2 - 3.5, y: frame.midY - 3.5, width: 7, height: 7)
-        context.fill(Path(ellipseIn: lamp), with: .color(YapTheme.success))
+        let lamp = CGRect(x: drawers.maxX + Self.lampWidth / 2 - 10, y: frame.midY - 10, width: 20, height: 20)
+        context.fill(Path(ellipseIn: lamp), with: .color(YapTheme.success.opacity(0.16)))
+        symbol(YapLearningLampView.symbolName, at: lamp, size: 11, weight: .semibold, ink: YapTheme.success, context: &context)
         return drawers.maxX + Self.lampWidth
     }
 

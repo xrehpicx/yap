@@ -112,8 +112,23 @@ public final class YapKeyboardTypingSession: ObservableObject {
             // The bar is only worked out while the letter keys are up.
             requestedGeneration = nil
             refreshQuickType()
+            // Nor is a sentence finished where none is typed.
+            if isDeckActive { loadSentences() }
+            refreshSentences()
         }
     }
+    /// The bar offers whole sentences in place of words. A swipe along it goes from one to the
+    /// other. It goes off by itself wherever no sentence may be offered.
+    @Published public var isSentenceMode = false {
+        didSet {
+            guard isSentenceMode != oldValue else { return }
+            refreshSentences(always: true)
+        }
+    }
+    /// What may go in at the cursor, likeliest first. Empty but in `isSentenceMode`.
+    @Published public private(set) var sentenceCandidates: [YapSentenceCandidate] = []
+    /// Which of them the bar shows.
+    @Published public var sentenceIndex = 0
     /// Height of the accessory bar the deck is laid out under.
     @Published public private(set) var barHeight: CGFloat = YapCore.YapKeyboardMetrics.portraitAccessoryBarHeight
     /// What the bar keeps clear of at its two ends: the sensor housing and the rounded
@@ -225,6 +240,22 @@ public final class YapKeyboardTypingSession: ObservableObject {
             unigrams: 1_000, bigrams: 2_000, trigrams: 500, swipeCorrections: 64, refusals: 64, emoji: 16
         )
     )
+    /// What finishes sentences: the ones written here before, Ambient's and Yap's own. Unlike
+    /// `recentWriting` it is kept, with `keepsakes`, and `end()` saves it. Nothing is read as it
+    /// is made: `loadSentences` does that, off the main thread, when the keyboard comes up.
+    let sentenceEngine: YapSentencePredictionEngine
+    private let sentenceStore: YapSharedStore?
+    private let sentenceQueue = DispatchQueue(label: "app.yap.keyboard.sentences.load", qos: .userInitiated)
+    /// Goes up with each load, so that the answer of an older one is dropped.
+    private var sentenceLoads = 0
+    /// What `sentenceCandidates` was worked out for.
+    private var sentencePlace: SentencePlace?
+
+    private struct SentencePlace: Equatable {
+        var generation: UInt64
+        var shift: YapShiftState
+    }
+
     /// Privacy Lock: nothing typed is noted, not even for as long as the keyboard is up, and
     /// what was noted before it went on is forgotten.
     ///
@@ -238,6 +269,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
             macDraft.setPrivacyLocked(newValue)
             guard recentWriting.isPrivacyLocked != newValue else { return }
             recentWriting.isPrivacyLocked = newValue
+            sentenceEngine.isPrivacyLocked = newValue
+            // On, the bar is back to words at once. Off, what was saved is read again.
+            refreshSentences(always: true)
+            if !newValue { loadSentences() }
             if newValue {
                 studio.forgetPrivateContent()
                 reed.forgetWhatWasSaid()
@@ -275,8 +310,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// - Parameters:
     ///   - drawers: what the drawers show. Left out, they keep nothing and read nothing.
     ///   - macDraft: what the Mac has to continue. Left out, there is never anything.
-    ///   - keepsakes: where Reed's touch model, the keys' wear and what is remembered of kinds
-    ///     of field are kept. Left out, they last as long as the session.
+    ///   - keepsakes: where Reed's touch model, the keys' wear, the sentences and what is
+    ///     remembered of kinds of field are kept. Left out, they last as long as the session.
     public init(
         bridge: any YapTextInputBridge,
         settings: YapKeyboardRuntimeSettings = .default,
@@ -299,6 +334,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.studio = YapKeyboardStudio(store: keepsakes, bridge: taped)
         self.checker = checker
         self.language = language
+        self.sentenceStore = keepsakes
+        self.sentenceEngine = keepsakes?.makeUnloadedSentencePredictionEngine(
+            useAmbientContextForPredictions: settings.useAmbientContextForPredictions
+        ) ?? YapSentencePredictionEngine(
+            storageURL: nil, useAmbientContextForPredictions: settings.useAmbientContextForPredictions
+        )
         self.settings = settings
         self.chosenSettings = settings
         self.field = field
@@ -316,6 +357,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.lastDocumentID = deferInitialSessionSync ? nil : bridge.documentIdentifier
         coordinator.quickTypeMode = .deferred
         coordinator.personalModel = recentWriting
+        // It is handed `recentWriting` too, for sentences put together from the user's own words.
+        coordinator.sentenceEngine = sentenceEngine
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
         reed.session = self
         studio.session = self
@@ -331,10 +374,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
             .store(in: &stickerPurges)
     }
 
-    /// The clock every call here uses: seconds since boot, the same one `UITouch.timestamp`
-    /// is on.
-    public static func now() -> TimeInterval {
-        ProcessInfo.processInfo.systemUptime
+    /// The clock every call here uses: the one `UITouch.timestamp` is on, seconds since boot
+    /// less the time asleep. A deadline is worked out from a touch and waited for on this, so
+    /// the two may never be on different clocks.
+    public nonisolated static func now() -> TimeInterval {
+        CACurrentMediaTime()
     }
 
     // MARK: State the deck reads
@@ -485,7 +529,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// What Reed says of itself, for the bar.
     func reedDidChange(isReed: Bool, showsExactLamp: Bool, isLoupeOpen: Bool) {
         if self.isLoupeOpen != isLoupeOpen { self.isLoupeOpen = isLoupeOpen }
-        if self.isReed != isReed { self.isReed = isReed }
+        if self.isReed != isReed {
+            self.isReed = isReed
+            // Reed has a bar of its own, with no sentences on it.
+            refreshSentences()
+        }
         if self.showsExactLamp != showsExactLamp { self.showsExactLamp = showsExactLamp }
     }
 
@@ -539,7 +587,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
             .filter { word in !decoder.lexicons.contains { $0.contains(word) } }
         if !own.isEmpty { decoder.lexicons.append(YapGlideLexicon(userWords: own)) }
         let candidates = decoder.decode(
-            path: points, geometry: geometry, previousWord: coordinator.previousWordHint
+            path: points, geometry: geometry, previousWord: coordinator.previousWordHint,
+            limit: YapTypingSessionCoordinator.maximumGlideCandidates
         )
         guard !candidates.isEmpty else { return false }
         if settings.customization.craft.glideTrailNodes, let read = candidates.first { onGlideRead?(read.anchors) }
@@ -653,10 +702,97 @@ public final class YapKeyboardTypingSession: ObservableObject {
         finish(coordinator.handleSuggestionTap(slot: slot, now: now), now: now)
     }
 
+    // MARK: Sentences
+
+    /// Whether whole sentences may be offered here: on the letter keys, with the predictive bar
+    /// on, where words are predicted at all, and never under Privacy Lock.
+    public var allowsSentenceMode: Bool {
+        isDeckActive && !isReed && settings.predictiveBar && !isPrivacyLocked && coordinator.policy.allowsPredictions
+    }
+
+    /// From words to sentences on the bar, and back.
+    public func toggleSentenceMode() {
+        isSentenceMode.toggle()
+    }
+
+    /// Shows the next of the sentences, and after the last the first again.
+    public func cycleSentenceCandidate() {
+        guard sentenceCandidates.count > 1 else { return }
+        sentenceIndex = (sentenceIndex + 1) % sentenceCandidates.count
+    }
+
+    /// The sentence the bar shows.
+    public var currentSentence: YapSentenceCandidate? {
+        sentenceCandidates.indices.contains(sentenceIndex) ? sentenceCandidates[sentenceIndex] : nil
+    }
+
+    /// The sentence on the bar was tapped: it goes in, and the bar has what may follow it.
+    /// Backspace straight after takes it back out.
+    public func acceptCurrentSentence(now: TimeInterval = YapKeyboardTypingSession.now()) {
+        // One worked out for older text belongs somewhere else.
+        guard isSentenceMode, let candidate = currentSentence, sentencePlace?.generation == coordinator.editGeneration
+        else { return }
+        finish(coordinator.handleSentenceSuggestionTap(candidate, now: now), now: now)
+    }
+
+    /// Works out the sentences for the text as it is now, or goes back to words where none may
+    /// be offered. Nothing is worked out while the bar is on words, nor twice for one place.
+    private func refreshSentences(always: Bool = false) {
+        guard isSentenceMode, allowsSentenceMode else {
+            sentencePlace = nil
+            if !sentenceCandidates.isEmpty { sentenceCandidates = [] }
+            if sentenceIndex != 0 { sentenceIndex = 0 }
+            if isSentenceMode { isSentenceMode = false }
+            return
+        }
+        let place = SentencePlace(generation: coordinator.editGeneration, shift: coordinator.shiftState)
+        guard always || place != sentencePlace else { return }
+        sentencePlace = place
+        let found = coordinator.sentencePredictions(limit: 3)
+        guard found.map(\.text) != sentenceCandidates.map(\.text) else { return }
+        // The first of the new ones, and never a moment with a place past their end.
+        sentenceIndex = 0
+        sentenceCandidates = found
+    }
+
+    /// Reads the sentences learned before and what Ambient has, off the main thread.
+    private func loadSentences() {
+        guard let sentenceStore, !isPrivacyLocked else { return }
+        sentenceLoads += 1
+        let load = sentenceLoads, engine = sentenceEngine
+        sentenceQueue.async { [weak self] in
+            let isUnlocked = engine.load(from: sentenceStore)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.sentenceLoads == load else { return }
+                    // Where there is no telling whether the lock is on, nothing is kept.
+                    if !isUnlocked { engine.isPrivacyLocked = true }
+                    self.refreshSentences(always: true)
+                }
+            }
+        }
+    }
+
+    /// Forgets the sentences for good, on disk as well. It may have to wait for another process
+    /// that has the file, so it is not done on the main thread.
+    private func forgetSentences() {
+        let engine = sentenceEngine
+        sentenceQueue.async { [weak self] in
+            // One that could not be written is tried again each time the engine reads or saves.
+            _ = engine.resetAllLearnedData()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.refreshSentences(always: true) }
+            }
+        }
+    }
+
     // MARK: Host
 
     /// The keyboard appeared, or the focused field changed. Starts a clean session.
     public func begin(field: YapKeyboardFieldContext) {
+        // An earlier look at the store may have found no telling whether it was locked.
+        sentenceEngine.isPrivacyLocked = isPrivacyLocked
+        if isDeckActive { loadSentences() }
         update(field: field, forceNewDocument: true)
         macDraft.refresh()
         reed.keyboardWillAppear()
@@ -690,7 +826,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         finish(coordinator.handleIdle(now: now), now: now, isLocalEdit: false)
     }
 
-    /// The keyboard is going away. Everything typed is forgotten.
+    /// The keyboard is going away. Everything typed is forgotten, but for the sentences that
+    /// were learned, which are saved.
     public func end() {
         newestGeneration.invalidate()
         requestedGeneration = nil
@@ -700,6 +837,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         studio.end()
         feedback.rest()
         releaseGlide()
+        isSentenceMode = false
+        // The coordinator has `recentWriting` and `sentenceEngine` save what is new in them.
         let result = coordinator.handleDisappear()
         recentWriting.resetAllLearnedData()
         checker.forget()
@@ -771,6 +910,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         guard studio.missedReset(generation: generation) else { return }
         reed.forgetLearning()
         studio.forgetLearning()
+        forgetSentences()
     }
 
     /// "Reset Keyboard Dictionary": everything the typing engine picked up while this
@@ -779,6 +919,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         end()
         reed.forgetLearning()
         studio.forgetLearning()
+        forgetSentences()
         update(field: field, forceNewDocument: true)
         macDraft.refresh()
         // The keyboard is still up: `end` let the word list go, and it is wanted again.
@@ -823,6 +964,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         // A field the user asked Yap not to learn from teaches the swipes nothing either.
         let learns = profile.learning != .paused
         if recentWriting.isLearningEnabled != learns { recentWriting.isLearningEnabled = learns }
+        if sentenceEngine.isLearningEnabled != learns { sentenceEngine.isLearningEnabled = learns }
         return profile.applied(to: chosenSettings)
     }
 
@@ -903,6 +1045,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         finish(result, now: now, isLocalEdit: false)
         // Slide to Type may have been switched off, or on.
         syncGlideMemory()
+        if sentenceEngine.useAmbientContextForPredictions != settings.useAmbientContextForPredictions {
+            sentenceEngine.useAmbientContextForPredictions = settings.useAmbientContextForPredictions
+            if settings.useAmbientContextForPredictions, isDeckActive { loadSentences() }
+        }
+        refreshSentences(always: true)
     }
 
     private func update(field newField: YapKeyboardFieldContext, forceNewDocument: Bool) {
@@ -951,6 +1098,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             syncGlideMemory()
         }
         refreshQuickType()
+        refreshSentences()
         studio.textDidChange(result, isLocalEdit: isLocalEdit, now: now)
         if isLocalEdit, result.events.contains(where: Self.changesText) {
             macDraft.passOver()

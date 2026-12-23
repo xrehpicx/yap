@@ -196,10 +196,8 @@ public extension YapSettingsCatalog {
             "keyboard.callouts": key("callouts", touch),
             "keyboard.trackpad": key("trackpad", touch),
             "keyboard.gestures": key("gboard_gestures", touch),
-            // No rows of their own yet: search opens the page. Name them here once they are there,
-            // as key("backspace_sensitivity", touch) and key("ambient_predictions", typing).
-            "keyboard.backspaceSensitivity": .init(.keyboard, section: touch),
-            "keyboard.ambientPredictions": .init(.keyboard, section: typing),
+            "keyboard.backspaceSensitivity": key("backspace_sensitivity", touch),
+            "keyboard.ambientPredictions": key("ambient_predictions", typing),
             "keyboard.alternates": key("alternates", touch),
             "keyboard.slideChords": key("slide_chords", touch),
             "keyboard.voiceBridge": .init(.keyboard, "voice_bridge_toggle", section: layout),

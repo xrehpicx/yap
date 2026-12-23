@@ -1001,7 +1001,8 @@ public final class YapKeyDeckSurfaceView: UIView {
         let gestures = YapTouchGestureOptions(
             glide: session.allowsGlide,
             spaceSlide: settings.gboardGestures && settings.spacebarTrackpad,
-            backspaceSweep: settings.gboardGestures && policy.allowsShadowBuffer
+            backspaceSweep: settings.gboardGestures && policy.allowsShadowBuffer,
+            backspaceSwipeSensitivity: settings.backspaceSwipeSensitivity
         )
         if arbiter.gestures != gestures {
             arbiter.gestures = gestures

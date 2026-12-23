@@ -49,6 +49,9 @@ public final class YapKeyboardStudio: ObservableObject {
     public var onUndo: (() -> Void)?
     /// The blend slider was moved on the keyboard itself.
     public var onBlendChange: ((Double) -> Void)?
+    /// The learning indicator was hidden from the bar: the host saves that with the user's
+    /// settings, and the change comes back with them.
+    public var onHideLearningIndicator: (() -> Void)?
     /// Catch-Up was opened on the bar: the host reads the transcript now.
     public var onCatchUpOpen: (() -> Void)?
     public var snippets: () -> [YapSnippet] = { [] }
@@ -223,6 +226,33 @@ public final class YapKeyboardStudio: ObservableObject {
     @discardableResult
     public func toggleLearning() -> Bool {
         changeBook { $0.pausesLearning = $0.pausesLearning == true ? nil : true }
+    }
+
+    /// Whether Yap learns here, in words, and which fields that goes for.
+    public var learningHeading: String {
+        guard let session else { return "Learning Off" }
+        if session.isPrivacyLocked { return "Learning Off · Privacy Lock is on" }
+        let kind: String
+        switch YapFieldStyleBucket(returnKeyType: session.field.returnKeyType, keyboardType: session.field.keyboardType) {
+        case .chatSend: kind = "Chat"
+        case .searchGo: kind = "Search"
+        case .composeReturn: kind = "Writing"
+        }
+        switch profile?.learning ?? .off {
+        case .active: return "Learning On · \(kind)"
+        case .paused: return "Learning Paused · \(kind)"
+        case .off: return "Learning Off · Private field"
+        }
+    }
+
+    /// Takes the learning indicator off the bar, as its switch in Keyboard Studio does.
+    public func hideLearningIndicator() {
+        panel = nil
+        guard let onHideLearningIndicator else {
+            session?.settings.customization.fields.showsLearningLamp = false
+            return
+        }
+        onHideLearningIndicator()
     }
 
     private func changeBook(_ change: @escaping @Sendable (inout YapFieldProfile) -> Void) -> Bool {

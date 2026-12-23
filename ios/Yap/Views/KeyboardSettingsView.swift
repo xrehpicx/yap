@@ -349,9 +349,16 @@ struct KeyboardSettingsView: View {
                 \.autoCorrection, id: "auto_correction"
             )
             toggle(
-                "Predictive Text Bar", "Shows up to three suggested words above the keys. Tap one to type it.",
+                "Predictive Text Bar",
+                "Shows next-word suggestions above the keys right after typing or swiping. Swipe sideways across the suggestion bar to switch into Full-Sentence Prediction mode.",
                 \.predictiveTextBar, id: "predictive_bar"
             )
+            toggle(
+                "Use Ambient Context for Predictions",
+                "Lets Full-Sentence Prediction draw from your unlocked Ambient Mode moments and synced Mac context. On iPhone, iOS restricts keyboards from reading other apps’ screens.",
+                \.useAmbientContextForPredictions, id: "ambient_predictions"
+            )
+            .disabled(!prefs.predictiveTextBar)
             toggle(
                 "Slide to Type", "Swipe typing: glide one finger from letter to letter, then lift to type the word",
                 \.glideTyping, id: "glide_typing"
@@ -359,7 +366,7 @@ struct KeyboardSettingsView: View {
         } header: {
             Text("Typing & Autocorrect")
         } footer: {
-            Text("After a swipe, the bar shows other words it could have been. Tap one to swap it in, or tap Delete once to remove the whole word.")
+            Text("After a swipe, the bar suggests the next word. Tap Delete once to remove the swiped word, and the bar shows other words it could have been.")
         }
     }
 
@@ -393,11 +400,45 @@ struct KeyboardSettingsView: View {
                 "Slide along Space to move the cursor without waiting, or drag left from ⌫ to delete whole words",
                 \.gboardGestures, id: "gboard_gestures"
             )
+            deleteSwipeSensitivity
         } header: {
             Text("Touch, Sound & Feedback")
         } footer: {
             Text("Deleted too much with a swipe? Slide back to the right before you lift to restore words, or tap Undo above the keys.")
         }
+    }
+
+    private var deleteSwipeSensitivity: some View {
+        let sensitivity = prefs.backspaceSwipeSensitivity
+        return YapStudioSlider(
+            title: "Delete Swipe Sensitivity",
+            note: "Controls how far left you pull from ⌫ to delete each word (lower = more precise, higher = faster).",
+            value: Self.sensitivityLabel(sensitivity),
+            position: Binding(
+                get: { sensitivity },
+                set: { position in
+                    // The slider's own tenths are a hair off, and 1 has to be 1 to be the default.
+                    let tenths = (position * 10).rounded() / 10
+                    model.updateKeyboardPreferences { $0.backspaceSwipeSensitivity = tenths }
+                }
+            ),
+            range: YapBackspaceSwipe.sensitivityRange,
+            step: 0.1
+        )
+        .disabled(!prefs.gboardGestures)
+        .yapSettingRow("keyboard_pref_backspace_sensitivity")
+    }
+
+    /// "Balanced · 1.0×".
+    private static func sensitivityLabel(_ sensitivity: Double) -> String {
+        let name: String
+        switch sensitivity {
+        case ..<0.85: name = "Gentle"
+        case ..<1.25: name = "Balanced"
+        default: name = "Fast"
+        }
+        let times = sensitivity.formatted(.number.precision(.fractionLength(1)))
+        return "\(name) · \(times)×"
     }
 
     // MARK: - Voice & Layout
@@ -485,7 +526,7 @@ struct KeyboardSettingsView: View {
                     YapHaptics.success()
                 }
             } message: {
-                Text("Yap Keyboard forgets the words it has learned and the corrections you turned down. Your settings, vocabulary and snippets stay.")
+                Text("Yap Keyboard forgets the words and sentences it has learned and the corrections you turned down. Your settings, vocabulary and snippets stay.")
             }
 
             Button("Reset Keyboard Settings", role: .destructive) {

@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 15,
+            date: "2026-12-22",
+            headline: "Yap Keyboard finishes whole sentences, suggests the next word right after a swipe, opens alternates on every letter, and lets you set how fast swipe delete goes.",
+            highlights: [
+                YapChangelogHighlight("Full-Sentence Prediction", "Swipe sideways across the suggestion bar to switch from words to whole sentences, drawn from what you have written before and, if you allow it, your unlocked Ambient moments. Everything stays on this iPhone, and Privacy Lock turns it off.", category: .keyboard),
+                YapChangelogHighlight("Next Words Right After a Swipe", "The bar moves on to the next word as soon as you lift, and a tap adds the space for you. Tap Delete once to take the word back and pick another reading. Everyday words no longer pick up a capital from a contact’s name.", category: .keyboard),
+                YapChangelogHighlight("Alternates on Every Letter", "Hold any letter for its accents, number or symbol. The row now opens on time even when your thumb rolls a little on the key.", category: .keyboard),
+                YapChangelogHighlight("Delete Swipe Sensitivity", "Set how far you pull left from Delete for each word, from gentle to fast, in Settings under Keyboard.", category: .keyboard),
+                YapChangelogHighlight("A Learning Indicator That Explains Itself", "The green dot above the keys is now a small brain that says whether Yap is learning in this kind of field, with one tap to pause it or hide it.", category: .privacy)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 14,
             date: "2026-12-22",
             headline: "Native Keyboard is now the default, alongside Keyboard Studio, Reed one-row compact mode, minimal swipe trails, Blank Canvas backdrops, and Shortcuts keyboard profiles.",
