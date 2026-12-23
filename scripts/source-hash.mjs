@@ -16,6 +16,7 @@ const inputs = [
   'native/Package.swift',
   'native/Package.resolved',
   'native/Sources',
+  'native/Extensions',
   'native/Resources',
   'native/mlx-llm/Package.swift',
   'native/mlx-llm/Package.resolved',

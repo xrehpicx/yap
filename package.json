@@ -36,6 +36,7 @@
     "native/Package.swift",
     "native/Package.resolved",
     "native/Sources",
+    "native/Extensions",
     "native/Tests",
     "native/Resources",
     "native/mlx-llm/Package.swift",

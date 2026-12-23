@@ -15,7 +15,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Vocabulary
     case learned, vocabulary, replacements, snippets
     // Meetings
-    case meetings, recordedApps, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingAdvanced
+    case meetings, recordedApps, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingSurfaces, meetingAdvanced
     // Ambient
     case ambient, subtitles, trace, ambientPrivacy, ambientNotices, ambientPower
     // Read Aloud & LYLA
@@ -38,7 +38,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .hotkey, .meetingShortcuts, .actionShortcuts, .hardwareTriggers: return .shortcuts
         case .text, .cleanup, .translation, .accuracy, .voicecommands, .autosend: return .dictation
         case .learned, .vocabulary, .replacements, .snippets: return .vocabulary
-        case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingAdvanced: return .meetings
+        case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingSurfaces, .meetingAdvanced: return .meetings
         case .ambient, .subtitles, .trace, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
         case .tts, .lyla: return .voice
         case .iphone, .nearby: return .devices
@@ -178,6 +178,8 @@ enum MacSettingsCatalog {
         Entry("vibes-mood", .vibesMood, "Mood analysis & rescan", "vibes mood model sensevoice emotion download rescan scan meetings analysis retag"),
         Entry("meetings-storage", .meetingStorage, "Audio storage limit", "storage budget disk space gb recordings"),
         Entry("meetings-retention", .meetingStorage, "Keep meeting audio", "retention days forever delete recordings playback"),
+        Entry("meetings-spotlight", .meetingSurfaces, "Show meetings in Spotlight", "spotlight search index macos find titles siri shortcuts"),
+        Entry("meetings-folder", .meetingSurfaces, "Keep copies in a Yap Meetings folder", "finder folder mirror copy export markdown files m4a quick look plain"),
         Entry("meetings-embedder", .meetingAdvanced, "Speaker matching in long meetings", "cam++ campplus wespeaker embedder advanced"),
         Entry("meetings-denoise", .meetingAdvanced, "Clean noisy room audio", "noise denoise localvqe echo reverb hum advanced"),
         Entry("meetings-music", .meetingAdvanced, "Leave music out of transcripts", "music singing suppression"),

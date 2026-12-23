@@ -1055,6 +1055,10 @@ case "hook", "hooks":
 case "loops", "loop":
     LoopsCLI.run(Array(arguments.dropFirst()))
 
+case "intents":
+    // intents: the Shortcuts actions this Yap.app lists, once each was found in it. For the build.
+    do { printJSON(["actions": try SystemSurfaceIntents.listed(in: Bundle.main)]) } catch { fail("\(error)") }
+
 case "send-time":
     // send-time [--reset]: how long dictations take from start to send, as JSON.
     let store = DictationSendLatencyStore()
