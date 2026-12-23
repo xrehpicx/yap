@@ -835,6 +835,44 @@ final class YapSilentSensorsTests: XCTestCase {
         XCTAssertEqual(camera.told, ["run", "picture", "halt"])
     }
 
+    /// As ARKit's pictures go: let in, measured, handed over and shown, with a stop at each point.
+    func testNothingMadeOfAPictureGoesOutOnceTheCameraIsStopped() {
+        let queue = DispatchQueue(label: "yap.tests.lip-camera"), camera = Camera()
+        let capture = YapLipCaptureSwitch(queue: queue)
+        func picture(measuring: () -> Void = {}, handedOver: () -> Void = {}) {
+            guard let token = capture.token else { return }
+            measuring()
+            guard capture.isLive(token) else { return }
+            camera.tell("observation")
+            handedOver()
+            if capture.isLive(token) { camera.tell("preview") }
+        }
+        func stop() { capture.stop { camera.tell("clear") } }
+
+        picture()
+        XCTAssertEqual(camera.told, [], "not started")
+        capture.startAtOnce()
+        XCTAssertTrue(capture.isLive)
+        picture()
+        XCTAssertEqual(camera.told, ["observation", "preview"])
+
+        // Stopped while it is measured: neither goes out, though the queue has not come to the stop.
+        queue.suspend()
+        picture(measuring: stop)
+        XCTAssertEqual(camera.told, ["observation", "preview"])
+        // Started again in that moment: still a picture from before the stop.
+        capture.startAtOnce()
+        picture(measuring: { stop(); capture.startAtOnce() })
+        XCTAssertEqual(camera.told, ["observation", "preview"])
+        // Stopped between the two: it is not shown.
+        picture(handedOver: stop)
+        XCTAssertEqual(camera.told, ["observation", "preview", "observation"])
+        XCTAssertNil(capture.token)
+        queue.resume()
+        queue.sync {}
+        XCTAssertEqual(camera.told.suffix(3), ["clear", "clear", "clear"], "what was on screen goes last")
+    }
+
     /// Both cameras ask before they do anything with a picture, and again with what was read in it.
     func testTheCamerasGoByTheSwitch() throws {
         let engines = try source("Yap/Services/YapLipCaptureEngines.swift")
@@ -851,10 +889,16 @@ final class YapSilentSensorsTests: XCTestCase {
         XCTAssertTrue(picture.contains("if capture.isLive { events.observed(observation) }"))
 
         let depth = String(engines[arkit...])
-        XCTAssertTrue(try body("func stop()", in: depth).contains("{\n        isLive.withLock { $0 = false }\n        session.pause()"))
+        XCTAssertTrue(try body("func start()", in: depth).contains("capture.startAtOnce()\n        session.run("))
+        XCTAssertTrue(try body("func stop()", in: depth).contains("capture.stop { [feed] in feed.clear() }\n        session.pause()"))
         let frame = try body("func session(_ session: ARSession, didUpdate", in: depth)
-        XCTAssertTrue(frame.contains("{\n        guard isLive.withLock({ $0 }) else { return }"))
-        XCTAssertTrue(frame.contains("if isLive.withLock({ $0 }) { events.observed(observation) }"))
+        XCTAssertTrue(frame.contains("{\n        guard let token = capture.token else { return }"))
+        // Each way out asks right before it, by the token the picture came in with.
+        XCTAssertTrue(frame.contains("guard capture.isLive(token) else { return }\n        events.observed(observation)"))
+        XCTAssertTrue(frame.contains("if capture.isLive(token) { events.observed(observation) }"))
+        XCTAssertTrue(frame.contains("if showsNext, capture.isLive(token) { feed.show(buffer) }"))
+        XCTAssertEqual(frame.components(separatedBy: "events.observed(").count, 3, "no other way out")
+        XCTAssertEqual(depth.components(separatedBy: "feed.show(").count, 2, "no other way out")
     }
 
     /// The settings may be gone from an iPhone that was locked: no switch says that the lock is off.

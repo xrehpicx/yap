@@ -18,6 +18,21 @@ public final class YapLipCaptureSwitch: @unchecked Sendable {
     /// Pictures may be taken in. Asked for each one, and again for what was made of it.
     public var isLive: Bool { lock.withLock { isOn } }
 
+    /// For a picture that takes a moment to go through: asked for as it comes in, and handed to
+    /// `isLive(_:)` before anything that was made of it goes out. `nil` when it is to be turned away.
+    public var token: Int? { lock.withLock { isOn ? generation : nil } }
+
+    /// It has not been stopped since `token` was given, not even to be started again.
+    public func isLive(_ token: Int) -> Bool { lock.withLock { isOn && generation == token } }
+
+    /// For a camera that needs no queue to start on. Whoever calls this starts it right after.
+    public func startAtOnce() {
+        lock.withLock {
+            generation += 1
+            isOn = true
+        }
+    }
+
     /// - Parameters:
     ///   - prepare: makes the camera ready, on the queue. `false` when it can't be.
     ///   - run: starts it, on the queue. Neither is called once `stop` was.

@@ -400,7 +400,7 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
     private let followsGaze: Bool
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.lip-arkit", qos: .userInteractive)
     /// ARKit starts and stops at once, but its pictures wait on `queue`: those are turned away by this.
-    private let isLive = OSAllocatedUnfairLock(initialState: false)
+    private let capture: YapLipCaptureSwitch
     // On `queue`.
     private var mouthLoop: [Int]?
     private var lastTimestamp: TimeInterval?
@@ -421,6 +421,7 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
         self.events = events
         self.followsGaze = followsGaze
         reader = comparesWithVision ? YapLipVisionReader() : nil
+        capture = YapLipCaptureSwitch(queue: queue)
         super.init()
         session.delegate = self
         session.delegateQueue = queue
@@ -445,19 +446,18 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
             framesPerSecond = rate
             lastTimestamp = nil
         }
-        isLive.withLock { $0 = true }
+        capture.startAtOnce()
         session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
 
     func stop() {
-        isLive.withLock { $0 = false }
+        // Cleared after a picture that was let in just before.
+        capture.stop { [feed] in feed.clear() }
         session.pause()
-        // After a picture that was let in just before.
-        queue.async { [feed] in feed.clear() }
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard isLive.withLock({ $0 }) else { return }
+        guard let token = capture.token else { return }
         let timestamp = frame.timestamp
         if let lastTimestamp {
             let missed = Int(((timestamp - lastTimestamp) * framesPerSecond).rounded()) - 1
@@ -482,17 +482,19 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
             observation.contours = [mouth(of: face, in: frame.camera, orientation)]
             if followsGaze, orientation == .portrait { observation.gaze = gaze(of: face, seenBy: frame.camera) }
         }
+        // All of that takes a moment, in which the camera may have been stopped.
+        guard capture.isLive(token) else { return }
         events.observed(observation)
 
         if let reader {
-            // Reading it takes a moment, in which the camera may have been stopped.
-            let isRead = reader.read(buffer, at: timestamp, orientation: orientation) { [isLive, events] observation in
-                if isLive.withLock({ $0 }) { events.observed(observation) }
+            // So does this.
+            let isRead = reader.read(buffer, at: timestamp, orientation: orientation) { [capture, events] observation in
+                if capture.isLive(token) { events.observed(observation) }
             }
             if !isRead { events.dropped(.visionVisual, 1) }
         }
         // Every other one is plenty to look at.
-        if showsNext { feed.show(buffer) }
+        if showsNext, capture.isLive(token) { feed.show(buffer) }
         showsNext.toggle()
     }
 
