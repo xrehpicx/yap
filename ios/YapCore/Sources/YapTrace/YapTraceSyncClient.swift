@@ -1,0 +1,73 @@
+import Foundation
+import YapCore
+
+/// `POST /v1/trace` to a paired Mac.
+public struct YapTraceSyncClient: Sendable {
+    /// What one go came to.
+    public enum Outcome: Equatable, Sendable {
+        case done(sent: Int, received: Int, isLocked: Bool)
+        /// A Mac from before there was a trace. It is not asked again until Yap is started again.
+        case notSupported
+        case failed(YapPeerSyncError)
+        /// Trace is off, in `session`, or the iPhone is locked.
+        case nothingToDo
+    }
+
+    static let maxRounds = 12
+    private let transport: YapSyncTransport
+    private let timeout: TimeInterval
+
+    public init(transport: YapSyncTransport, timeout: TimeInterval = 8) {
+        self.transport = transport
+        self.timeout = timeout
+    }
+
+    #if canImport(Network)
+    public init(timeout: TimeInterval = 8) {
+        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout)
+    }
+    #endif
+
+    /// Sends the Mac what it has not had and takes in what is new there, until both have it all.
+    ///
+    /// - Parameter mac: the paired Mac this is, as this iPhone names it.
+    public func exchange(
+        store: YapTraceStore, mac: String, endpoint: YapSyncEndpoint, token: String, identity: YapTraceIdentity
+    ) async -> Outcome {
+        var sent = 0, received = 0, isLocked = false
+        for _ in 0..<Self.maxRounds {
+            guard !Task.isCancelled, let (body, moreToSend) = store.request(for: mac, identity: identity) else {
+                return sent + received > 0 ? .done(sent: sent, received: received, isLocked: isLocked) : .nothingToDo
+            }
+            do {
+                let response = try await send(body, to: endpoint, token: token)
+                store.apply(response, to: body, mac: mac)
+                sent += body.events.count
+                received += response.events.count
+                isLocked = response.locked
+                // A Mac that says there is more and does not move on is not asked for ever.
+                let movedOn = !response.events.isEmpty && response.cursor > body.cursor
+                guard moreToSend || (response.more && movedOn) else { break }
+            } catch let error as YapPeerSyncError {
+                if case .server(let status, _) = error, status == 404 || status == 405 { return .notSupported }
+                return .failed(error)
+            } catch {
+                return .failed(.badResponse)
+            }
+        }
+        return .done(sent: sent, received: received, isLocked: isLocked)
+    }
+
+    private func send(_ body: YapTraceSyncRequest, to endpoint: YapSyncEndpoint, token: String) async throws -> YapTraceSyncResponse {
+        let response = try await transport.send(
+            YapHTTPRequest(
+                method: "POST", path: YapTraceSyncRequest.path, headers: ["Authorization": "Bearer \(token)"],
+                body: try JSONEncoder().encode(body)),
+            to: endpoint, timeout: timeout)
+        try YapPeerSyncClient.check(response)
+        guard let answer = try? JSONDecoder().decode(YapTraceSyncResponse.self, from: response.body) else {
+            throw YapPeerSyncError.badResponse
+        }
+        return answer
+    }
+}

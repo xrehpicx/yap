@@ -17,11 +17,25 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         var all: [YapAmbientTimelineRow]
         var bookmarked: [YapAmbientTimelineRow]
         var visuals: [YapAmbientTimelineRow]
+        var activity: [YapAmbientTimelineRow] = []
+        /// What was going on around each item, for the ones Trace knows something of.
+        var contexts: [String: String] = [:]
 
-        init(items: [YapAmbientTimelineItem], gaps: [YapTimelineGapSpan]) {
+        init(key: String, items: [YapAmbientTimelineItem], gaps: [YapTimelineGapSpan], trace: YapAmbientTraceDay?) {
             all = YapAmbientTimeline.rows(items, gaps: gaps, filter: .all)
             bookmarked = YapAmbientTimeline.rows(items, gaps: gaps, filter: .bookmarked)
             visuals = YapAmbientTimeline.rows(items, gaps: gaps, filter: .visuals)
+            guard let trace else { return }
+            if let start = YapVibesDates.date(fromDayKey: key, calendar: .current),
+               let day = Calendar.current.dateInterval(of: .day, for: start)
+            {
+                all = YapAmbientTimeline.rows(all, with: trace, on: day)
+            }
+            activity = YapAmbientTimeline.activityRows(trace)
+            for item in items where !item.isQuiet {
+                contexts[item.id] = YapTraceCoalescer.context(
+                    from: item.start.timeIntervalSince1970, to: item.end.timeIntervalSince1970, in: trace.events)
+            }
         }
     }
 
@@ -48,6 +62,7 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     /// Where each day is in `dayKeys`.
     private var dayIndexByKey: [String: Int] = [:]
     private var gaps: [String: [YapTimelineGapSpan]] = [:]
+    private var trace: [String: YapAmbientTraceDay] = [:]
     private var rails: [String: Rail] = [:]
 
     public init() {}
@@ -79,6 +94,18 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         return changed
     }
 
+    /// Takes what Ambient Trace has of each day (`YapAmbientTimeline.traceByDay`). Returns the days
+    /// whose rows were worked out again: none when nothing is different.
+    @discardableResult
+    public mutating func update(trace next: [String: YapAmbientTraceDay]) -> Set<String> {
+        let changed = Self.changedKeys(trace, next)
+        guard !changed.isEmpty else { return [] }
+        trace = next
+        rebuild(changed)
+        search(changed)
+        return changed
+    }
+
     /// Picks the day to show: `nil`, or a day the timeline does not have, is today.
     public mutating func select(_ key: String?) {
         selectedDay = key.flatMap { rails[$0] == nil ? nil : $0 }
@@ -90,7 +117,7 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         let isSame = needle == Self.needle(query)
         query = text
         guard !isSame else { return }
-        found = needle.isEmpty ? nil : days.compactMap { Self.matches(in: $0, for: needle) }
+        found = needle.isEmpty ? nil : days.compactMap { matches(in: $0, for: needle) }
     }
 
     private mutating func rebuild(_ keys: Set<String>) {
@@ -98,7 +125,8 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         for key in keys {
             let kept = daysByKey[key]?.items ?? []
             let missing = gaps[key] ?? []
-            let rail = kept.isEmpty && missing.isEmpty ? nil : Rail(items: kept, gaps: missing)
+            let rail = kept.isEmpty && missing.isEmpty && trace[key] == nil
+                ? nil : Rail(key: key, items: kept, gaps: missing, trace: trace[key])
             if (rail == nil) != (rails[key] == nil) { daysCameOrWent = true }
             rails[key] = rail
         }
@@ -113,7 +141,7 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         let needle = Self.needle(query)
         let before = Dictionary(uniqueKeysWithValues: found.map { ($0.key, $0) })
         self.found = days.compactMap { day in
-            changed.contains(day.key) ? Self.matches(in: day, for: needle) : before[day.key]
+            changed.contains(day.key) ? matches(in: day, for: needle) : before[day.key]
         }
     }
 
@@ -121,8 +149,8 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func matches(in day: YapAmbientDay, for needle: String) -> FoundDay? {
-        let items = YapAmbientTimeline.search(day.items, for: needle)
+    private func matches(in day: YapAmbientDay, for needle: String) -> FoundDay? {
+        let items = YapAmbientTimeline.search(day.items, for: needle, trace: trace[day.key]?.events ?? [])
         return items.isEmpty ? nil : FoundDay(key: day.key, rows: items.map(YapAmbientTimelineRow.item))
     }
 
@@ -148,8 +176,18 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         case .all: return rail.all
         case .bookmarked: return rail.bookmarked
         case .visuals: return rail.visuals
+        case .activity: return rail.activity
         }
     }
+
+    /// There is something from Trace on some day, so its filter has something to show.
+    public var hasTrace: Bool { !trace.isEmpty }
+
+    /// How many spans of work, and things made on this iPhone, a day has.
+    public func activityCount(on key: String) -> Int { trace[key]?.count ?? 0 }
+
+    /// `While at Office · Xcode · MediaViewer.swift`: what was going on around an item.
+    public func context(of item: String, on key: String) -> String? { rails[key]?.contexts[item] }
 
     /// The nearest day before `key` to step to. Today is always one, with nothing in it or not.
     public func day(before key: String, today: String) -> String? {

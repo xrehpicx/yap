@@ -263,11 +263,11 @@ struct AmbientTabView: View {
 
                     let rows = library.ambient.rows(on: dayKey, filter: filter)
                     // A day with nothing but gaps is still an empty one. They say why, under it.
-                    if rows.allSatisfy(\.isGap) {
+                    if rows.allSatisfy(\.isAside), filter != .activity || rows.isEmpty {
                         emptyState(day)
                     }
                     if !rows.isEmpty {
-                        rail(rows, palette: vibesDay?.displayPalette)
+                        rail(rows, on: dayKey, palette: vibesDay?.displayPalette)
                             .padding(.top, 12)
                     }
                 }
@@ -296,6 +296,10 @@ struct AmbientTabView: View {
         // What the lock hides is not searched either.
         .onChange(of: isPrivacyLocked) { _, locked in
             if locked { endSearch() }
+        }
+        // Its tab goes with the last of it, as it does with the lock.
+        .onChange(of: showsActivity) { _, shows in
+            if !shows, filter == .activity { filter = .all }
         }
         .sheet(isPresented: $model.isShowingCatchUpSheet) {
             QuickCatchUpSheetView()
@@ -441,19 +445,17 @@ struct AmbientTabView: View {
     /// the end of it. With Privacy Lock on there is nothing to search.
     private func filterBar(_ day: YapAmbientDay, scroller: ScrollViewProxy) -> some View {
         HStack(spacing: 20) {
-            AmbientFilterTab(title: "All", selected: filter == .all) {
-                withAnimation(.snappy(duration: 0.2)) { filter = .all }
+            // Four of them do not fit on a small iPhone.
+            ScrollViewReader { tabs in
+                ScrollView(.horizontal) {
+                    filterTabs(day)
+                }
+                .scrollIndicators(.never)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .onChange(of: filter) { _, chosen in
+                    withAnimation(.snappy(duration: 0.2)) { tabs.scrollTo(chosen) }
+                }
             }
-            .accessibilityIdentifier("ambient_filter_all")
-            AmbientFilterTab(title: "Bookmarked", count: day.bookmarkedCount, selected: filter == .bookmarked) {
-                withAnimation(.snappy(duration: 0.2)) { filter = .bookmarked }
-            }
-            .accessibilityIdentifier("ambient_filter_bookmarked")
-            AmbientFilterTab(title: "Visuals", count: day.visualCount, selected: filter == .visuals) {
-                withAnimation(.snappy(duration: 0.2)) { filter = .visuals }
-            }
-            .accessibilityIdentifier("ambient_filter_visuals")
-            Spacer(minLength: 0)
             if hasTimeline, !isPrivacyLocked, !isSearching {
                 if YapAppleOfflineTranslator.isSupported {
                     YapSubtitleToggle()
@@ -478,6 +480,36 @@ struct AmbientTabView: View {
             }
         }
         .overlay(alignment: .bottom) { YapHairline() }
+    }
+
+    /// Only when Trace has something to show, and so never under Privacy Lock.
+    private var showsActivity: Bool { library.ambient.hasTrace }
+
+    private func filterTabs(_ day: YapAmbientDay) -> some View {
+        HStack(spacing: 20) {
+            AmbientFilterTab(title: "All", selected: filter == .all) {
+                withAnimation(.snappy(duration: 0.2)) { filter = .all }
+            }
+            .accessibilityIdentifier("ambient_filter_all")
+            .id(YapAmbientFilter.all)
+            AmbientFilterTab(title: "Bookmarked", count: day.bookmarkedCount, selected: filter == .bookmarked) {
+                withAnimation(.snappy(duration: 0.2)) { filter = .bookmarked }
+            }
+            .accessibilityIdentifier("ambient_filter_bookmarked")
+            AmbientFilterTab(title: "Visuals", count: day.visualCount, selected: filter == .visuals) {
+                withAnimation(.snappy(duration: 0.2)) { filter = .visuals }
+            }
+            .accessibilityIdentifier("ambient_filter_visuals")
+            if showsActivity {
+                AmbientFilterTab(
+                    title: "Activity", count: library.ambient.activityCount(on: day.key), selected: filter == .activity
+                ) {
+                    withAnimation(.snappy(duration: 0.2)) { filter = .activity }
+                }
+                .accessibilityIdentifier("ambient_filter_activity")
+                .id(YapAmbientFilter.activity)
+            }
+        }
     }
 
     // MARK: - Privacy Lock
@@ -513,15 +545,17 @@ struct AmbientTabView: View {
 
     // MARK: - Rail
 
-    private func rail(_ rows: [YapAmbientTimelineRow], palette: YapVibesPalette?) -> some View {
+    private func rail(_ rows: [YapAmbientTimelineRow], on day: String, palette: YapVibesPalette?) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(rows) { row in
                 // One view a row whichever kind it is, so the lazy stack can count its rows
                 // without building them.
                 VStack(alignment: .leading, spacing: 0) {
                     switch row {
-                    case .item(let item): railRow(item, palette: palette)
+                    case .item(let item):
+                        railRow(item, context: library.ambient.context(of: item.id, on: day), palette: palette)
                     case .gap(let gap): AmbientRailGapRow(gap: gap)
+                    case .trace(let row): AmbientTraceRowView(row: row)
                     }
                 }
                 .id(row.id)
@@ -539,12 +573,13 @@ struct AmbientTabView: View {
         .accessibilityIdentifier("ambient_rail")
     }
 
-    private func railRow(_ item: YapAmbientTimelineItem, palette: YapVibesPalette?) -> some View {
+    private func railRow(_ item: YapAmbientTimelineItem, context: String?, palette: YapVibesPalette?) -> some View {
         AmbientRailRow(
             item: item,
             isExpanded: expanded.contains(item.id),
             isPrivacyLocked: isPrivacyLocked,
             wash: palette?.dominant.color,
+            context: context,
             onToggle: {
                 withAnimation(.snappy(duration: 0.24)) {
                     if expanded.contains(item.id) {
@@ -593,7 +628,7 @@ struct AmbientTabView: View {
                     .padding(.top, 18)
                     .padding(.bottom, 2)
                     .accessibilityAddTraits(.isHeader)
-                rail(day.rows, palette: nil)
+                rail(day.rows, on: day.key, palette: nil)
             }
             if !related.isEmpty {
                 YapRelatedHeader()
@@ -625,7 +660,13 @@ struct AmbientTabView: View {
     @ViewBuilder
     private func emptyState(_ day: YapAmbientDay) -> some View {
         VStack(spacing: 8) {
-            if !day.isEmpty {
+            if filter == .activity {
+                Text("No Activity")
+                    .font(.yap(16, .semibold, relativeTo: .headline))
+                Text("Nothing was noted on this day.")
+                    .font(.yap(14, relativeTo: .subheadline))
+                    .foregroundStyle(.secondary)
+            } else if !day.isEmpty {
                 // The day has something; the filter shows none of it.
                 Text(filter == .bookmarked ? "No Bookmarks" : "No Photos")
                     .font(.yap(16, .semibold, relativeTo: .headline))

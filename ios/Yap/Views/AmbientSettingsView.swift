@@ -9,12 +9,14 @@ struct AmbientSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
     @ObservedObject private var translation = YapOfflineTranslationService.shared
+    @ObservedObject private var trace = YapTraceService.shared
 
     var body: some View {
         Form {
             captureSection
             subtitlesSection
             privacySection
+            traceSection
             alertsSection
             meetingAudioSection
             airPodsSection
@@ -85,6 +87,27 @@ struct AmbientSettingsView: View {
             Text("Privacy")
         } footer: {
             Text(YapPrivacyLock.explanation)
+        }
+    }
+
+    // MARK: - Trace
+
+    private var traceSection: some View {
+        Section {
+            NavigationLink {
+                TraceSettingsView()
+            } label: {
+                LabeledContent {
+                    Text(trace.settings.isOn ? "On" : "Off")
+                } label: {
+                    YapRowLabel("Trace", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                }
+            }
+            .yapSettingRow("ambient_settings_trace")
+        } header: {
+            Text("Ambient Trace")
+        } footer: {
+            Text("Where you were and what you were working on around a moment. A trace, not a recording.")
         }
     }
 

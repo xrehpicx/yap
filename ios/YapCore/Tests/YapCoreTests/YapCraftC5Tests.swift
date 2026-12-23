@@ -836,6 +836,7 @@ final class YapCraftC5Tests: XCTestCase {
         rows.map { row in
             switch row {
             case .gap(let gap): return gap.label
+            case .trace(let row): return row.id
             case .item(let item): return item.isQuiet ? "quiet" : "moment"
             }
         }
@@ -859,6 +860,7 @@ final class YapCraftC5Tests: XCTestCase {
         let starts = rows.map { row -> Date in
             switch row {
             case .gap(let gap): return gap.startDate
+            case .trace(let row): return row.start
             case .item(let item): return item.start
             }
         }
@@ -981,6 +983,7 @@ final class YapCraftC5Tests: XCTestCase {
             let starts = rows.map { row -> Date in
                 switch row {
                 case .gap(let gap): return gap.startDate
+                case .trace(let row): return row.start
                 case .item(let item): return item.start
                 }
             }

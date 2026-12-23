@@ -266,6 +266,11 @@
 		D9A100000000000000000018 /* YapLockedCameraCapture.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000008 /* YapLockedCameraCapture.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		7ACEA2000000000000000001 /* YapTraceContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000001 /* YapTraceContractTests.swift */; };
 		7ACEA2000000000000000002 /* YapTraceExtensionLeakTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000002 /* YapTraceExtensionLeakTests.swift */; };
+		7ACEA2000000000000000003 /* YapTraceService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000003 /* YapTraceService.swift */; };
+		7ACEA2000000000000000004 /* AmbientTraceRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000004 /* AmbientTraceRows.swift */; };
+		7ACEA2000000000000000005 /* TraceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000005 /* TraceSettingsView.swift */; };
+		7ACEA2000000000000000006 /* TracePlacesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000006 /* TracePlacesView.swift */; };
+		7ACEA2000000000000000007 /* YapTraceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000007 /* YapTraceTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -553,6 +558,11 @@
 		D9A100000000000000000008 /* YapLockedCameraCapture.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = YapLockedCameraCapture.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		7ACEA1000000000000000001 /* YapTraceContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTraceContractTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTraceContractTests.swift"; sourceTree = "<group>"; };
 		7ACEA1000000000000000002 /* YapTraceExtensionLeakTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTraceExtensionLeakTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTraceExtensionLeakTests.swift"; sourceTree = "<group>"; };
+		7ACEA1000000000000000003 /* YapTraceService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTraceService.swift"; path = "Yap/Services/YapTraceService.swift"; sourceTree = "<group>"; };
+		7ACEA1000000000000000004 /* AmbientTraceRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientTraceRows.swift"; path = "Yap/Views/AmbientTraceRows.swift"; sourceTree = "<group>"; };
+		7ACEA1000000000000000005 /* TraceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TraceSettingsView.swift"; path = "Yap/Views/TraceSettingsView.swift"; sourceTree = "<group>"; };
+		7ACEA1000000000000000006 /* TracePlacesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TracePlacesView.swift"; path = "Yap/Views/TracePlacesView.swift"; sourceTree = "<group>"; };
+		7ACEA1000000000000000007 /* YapTraceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTraceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTraceTests.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -639,6 +649,10 @@
 				D9B1A1000000000000000004 /* LiveMeetingView.swift */,
 				D9B1A1000000000000000005 /* AmbientTimelineRows.swift */,
 				5E3AA1000000000000000001 /* YapRelatedResults.swift */,
+				7ACEA1000000000000000006 /* TracePlacesView.swift */,
+				7ACEA1000000000000000005 /* TraceSettingsView.swift */,
+				7ACEA1000000000000000004 /* AmbientTraceRows.swift */,
+				7ACEA1000000000000000003 /* YapTraceService.swift */,
 				C5A7E1000000000000000001 /* YapTimelineGapHairlineView.swift */,
 				D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */,
 				D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */,
@@ -867,6 +881,7 @@
 				C6A0A1000000000000000002 /* YapCraftC6Tests.swift */,
 				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
 				5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */,
+				7ACEA1000000000000000007 /* YapTraceTests.swift */,
 				7ACEA1000000000000000002 /* YapTraceExtensionLeakTests.swift */,
 				7ACEA1000000000000000001 /* YapTraceContractTests.swift */,
 				DC12A100000000000000000B /* YapHardwareDeckTests.swift */,
@@ -1165,6 +1180,10 @@
 				D9B1A2000000000000000004 /* LiveMeetingView.swift in Sources */,
 				D9B1A2000000000000000005 /* AmbientTimelineRows.swift in Sources */,
 				5E3AA2000000000000000001 /* YapRelatedResults.swift in Sources */,
+				7ACEA2000000000000000006 /* TracePlacesView.swift in Sources */,
+				7ACEA2000000000000000005 /* TraceSettingsView.swift in Sources */,
+				7ACEA2000000000000000004 /* AmbientTraceRows.swift in Sources */,
+				7ACEA2000000000000000003 /* YapTraceService.swift in Sources */,
 				C5A7E2000000000000000001 /* YapTimelineGapHairlineView.swift in Sources */,
 				D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */,
 				D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */,
@@ -1368,6 +1387,7 @@
 				C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */,
 				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,
 				5E3AA2000000000000000002 /* YapSemanticSearchTests.swift in Sources */,
+				7ACEA2000000000000000007 /* YapTraceTests.swift in Sources */,
 				7ACEA2000000000000000002 /* YapTraceExtensionLeakTests.swift in Sources */,
 				7ACEA2000000000000000001 /* YapTraceContractTests.swift in Sources */,
 				DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */,

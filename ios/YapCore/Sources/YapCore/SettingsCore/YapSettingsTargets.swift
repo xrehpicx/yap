@@ -226,6 +226,7 @@ public extension YapSettingsCatalog {
 
             "ambient.catchUp": .init(.ambient, "ambient_settings_catchup_window", section: "Capture & Catch-Up"),
             "ambient.autoStart": .init(.ambient, "ambient_settings_auto_start", section: "Capture & Catch-Up"),
+            "ambient.trace": .init(.ambient, "ambient_settings_trace", section: "Ambient Trace"),
             "ambient.subtitles": .init(.ambient, "ambient_settings_subtitles", section: "Subtitles"),
             "ambient.mentionAlerts": .init(.alerts, "alerts_mention_toggle", section: "Alerts & Mentions"),
             "ambient.soundAlerts": .init(.alerts, "alerts_sound_toggle", section: "Alerts & Mentions"),

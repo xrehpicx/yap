@@ -286,12 +286,15 @@ public struct YapAmbientDay: Identifiable, Equatable, Sendable {
 public enum YapAmbientTimelineRow: Identifiable, Equatable, Sendable {
     case item(YapAmbientTimelineItem)
     case gap(YapTimelineGapSpan)
+    /// From Ambient Trace: where this was, and what was being worked on.
+    case trace(YapAmbientTraceRow)
 
     /// An item's own id, so that scrolling to an item finds its row.
     public var id: String {
         switch self {
         case .item(let item): return item.id
         case .gap(let gap): return "gap-" + gap.id.uuidString
+        case .trace(let row): return row.id
         }
     }
 
@@ -299,6 +302,58 @@ public enum YapAmbientTimelineRow: Identifiable, Equatable, Sendable {
         if case .gap = self { return true }
         return false
     }
+
+    /// It says something about the day, and is not something that was kept from it: a day with
+    /// nothing else is an empty one.
+    public var isAside: Bool {
+        if case .item = self { return false }
+        return true
+    }
+}
+
+/// A line of the timeline that comes from Ambient Trace.
+public enum YapAmbientTraceRow: Identifiable, Equatable, Sendable {
+    /// "Arrived at Office", among the day's moments.
+    case arrived(YapTraceStay)
+    /// "Left Office".
+    case left(YapTraceStay, at: Double)
+    /// `Office · 9:14 AM – 6:40 PM`, over what was done there. Only in Activity.
+    case place(YapTraceStay, section: String)
+    /// `Xcode · MediaViewer.swift · 14m`.
+    case work(YapTraceEvent)
+
+    public var id: String {
+        switch self {
+        case .arrived(let stay): return "trace-arrived-" + stay.id
+        case .left(let stay, _): return "trace-left-" + stay.id
+        case .place(_, let section): return "trace-place-" + section
+        case .work(let event): return "trace-" + event.id
+        }
+    }
+
+    public var start: Date {
+        switch self {
+        case .arrived(let stay), .place(let stay, _): return Date(timeIntervalSince1970: stay.start)
+        case .left(_, let time): return Date(timeIntervalSince1970: time)
+        case .work(let event): return Date(timeIntervalSince1970: event.start)
+        }
+    }
+}
+
+/// What Trace has of one day, and how much of it goes among the day's moments.
+public struct YapAmbientTraceDay: Equatable, Sendable {
+    public var events: [YapTraceEvent]
+    public var showsPlacesInAll: Bool
+    public var showsWorkInAll: Bool
+
+    public init(events: [YapTraceEvent], showsPlacesInAll: Bool = true, showsWorkInAll: Bool = false) {
+        self.events = events
+        self.showsPlacesInAll = showsPlacesInAll
+        self.showsWorkInAll = showsWorkInAll
+    }
+
+    /// Spans of work and what this iPhone made. Places are where those were.
+    public var count: Int { events.lazy.filter { $0.kind != .place }.count }
 }
 
 // MARK: - Building It
@@ -480,7 +535,81 @@ public enum YapAmbientTimeline {
                 if case .visual = item { return true }
                 return false
             }
+        // What Trace has is not an item of the day: `traceRows`.
+        case .activity:
+            return []
         }
+    }
+
+    // MARK: Ambient Trace
+
+    /// What Trace has, by day.
+    ///
+    /// None at all under Privacy Lock, as with gaps: this is the only way it gets to the Ambient tab.
+    public static func traceByDay(
+        _ events: [YapTraceEvent],
+        isPrivacyLocked: Bool,
+        showsPlacesInAll: Bool = true,
+        showsWorkInAll: Bool = false,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [String: YapAmbientTraceDay] {
+        guard !isPrivacyLocked else { return [:] }
+        var days: [String: [YapTraceEvent]] = [:]
+        for event in events {
+            var day = calendar.dateInterval(of: .day, for: Date(timeIntervalSince1970: event.start))
+            // A stay is on every day it reaches into. Everything else is on the day it began.
+            let end = event.kind == .place ? event.end ?? now.timeIntervalSince1970 : event.start
+            while let current = day {
+                days[YapVibesDates.dayKey(for: current.start, calendar: calendar), default: []].append(event)
+                guard current.end.timeIntervalSince1970 < end else { break }
+                day = calendar.dateInterval(of: .day, for: current.end)
+            }
+        }
+        return days.mapValues {
+            YapAmbientTraceDay(events: $0, showsPlacesInAll: showsPlacesInAll, showsWorkInAll: showsWorkInAll)
+        }
+    }
+
+    /// The Activity list of a day: places, and under each what was done there, newest first.
+    static func activityRows(_ trace: YapAmbientTraceDay) -> [YapAmbientTimelineRow] {
+        YapTraceCoalescer.sections(trace.events).flatMap { section -> [YapAmbientTimelineRow] in
+            let head = section.stay.map { [YapAmbientTimelineRow.trace(.place($0, section: section.id))] } ?? []
+            return head + section.rows.map { .trace(.work($0)) }
+        }
+    }
+
+    /// `rows` with the day's arrivals and departures, and its work if that is wanted, where they were.
+    static func rows(_ rows: [YapAmbientTimelineRow], with trace: YapAmbientTraceDay, on day: DateInterval) -> [YapAmbientTimelineRow] {
+        var added: [YapAmbientTraceRow] = []
+        if trace.showsPlacesInAll {
+            for stay in YapTraceCoalescer.stays(trace.events) where stay.precision != .desk {
+                added.append(.arrived(stay))
+                if let end = stay.end { added.append(.left(stay, at: end)) }
+            }
+        }
+        if trace.showsWorkInAll { added += trace.events.filter { $0.kind == .work }.map(YapAmbientTraceRow.work) }
+        // A stay that began the day before did not begin today.
+        added = added.filter { day.contains($0.start) }.sorted { $0.start != $1.start ? $0.start > $1.start : $0.id < $1.id }
+        guard !added.isEmpty else { return rows }
+        func start(_ row: YapAmbientTimelineRow) -> Date {
+            switch row {
+            case .item(let item): return item.start
+            case .gap(let gap): return gap.startDate
+            case .trace(let row): return row.start
+            }
+        }
+        var out: [YapAmbientTimelineRow] = []
+        out.reserveCapacity(rows.count + added.count)
+        var next = 0
+        for row in rows {
+            while next < added.count, added[next].start >= start(row) {
+                out.append(.trace(added[next]))
+                next += 1
+            }
+            out.append(row)
+        }
+        return out + added[next...].map(YapAmbientTimelineRow.trace)
     }
 
     /// The gaps of each day, by the day they began on, like everything else here.
@@ -567,9 +696,26 @@ public enum YapAmbientTimeline {
 
     /// Moments, meetings and photos whose words contain `query`. Nothing is matched under
     /// an empty query: the caller shows the day as it is.
-    public static func search(_ items: [YapAmbientTimelineItem], for query: String) -> [YapAmbientTimelineItem] {
+    ///
+    /// With `trace`, `redaction at the office` also finds what was said about redaction while there.
+    public static func search(
+        _ items: [YapAmbientTimelineItem], for query: String, trace: [YapTraceEvent] = []
+    ) -> [YapAmbientTimelineItem] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return items }
+        if let during = trace.isEmpty ? nil : YapTraceCoalescer.search(needle, in: trace) {
+            let words = during.rest.split(separator: " ").map(String.init)
+            let found = items.filter { item in
+                guard !item.isQuiet else { return false }
+                let from = item.start.timeIntervalSince1970
+                let span = from...max(from, item.end.timeIntervalSince1970)
+                return during.spans.contains { $0.overlaps(span) } && words.allSatisfy { !search([item], for: $0).isEmpty }
+            }
+            // And whatever has the words as they were typed.
+            let ids = Set(found.map(\.id))
+            let typed = Set(search(items, for: needle).map(\.id))
+            return items.filter { ids.contains($0.id) || typed.contains($0.id) }
+        }
         func has(_ text: String?) -> Bool {
             text?.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
@@ -592,6 +738,7 @@ public enum YapAmbientFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All"
     case bookmarked = "Bookmarked"
     case visuals = "Visuals"
+    case activity = "Activity"
 
     public var id: String { rawValue }
 }
