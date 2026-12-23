@@ -6,11 +6,11 @@ import YapCore
 /// Where things sit across a row of the rail: the time, the hairline, then what happened.
 enum AmbientRailMetrics {
     /// The time gutter: "10:14a" in the monospaced face.
-    static let gutter: CGFloat = 50
+    static let gutter: CGFloat = 44
     /// The hairline's x, measured from the row's leading edge.
-    static let railX: CGFloat = 60
+    static let railX: CGFloat = 52
     /// Where a row's content starts.
-    static let contentX: CGFloat = 76
+    static let contentX: CGFloat = 64
 }
 
 // MARK: - Day Scrubber
@@ -25,9 +25,12 @@ struct AmbientDayScrubber: View {
     var accent: Color = YapEditorialPalette.accent
     let onSelect: (String) -> Void
 
-    private static let baselineY: CGFloat = 16
-    /// A capsule is 3.5 pt tall and is hit over this much.
-    private static let hitHeight: CGFloat = 30
+    /// How tall the strip is: the pill that marks now, the line, and the hours under it.
+    static let height: CGFloat = 56
+    private static let baselineY: CGFloat = 28
+    private static let markHeight: CGFloat = 6
+    /// A capsule is `markHeight` tall and is hit over this much.
+    private static let hitHeight: CGFloat = 44
 
     private var range: ClosedRange<Date> {
         let calendar = Calendar.current
@@ -78,13 +81,13 @@ struct AmbientDayScrubber: View {
                     Rectangle()
                         .fill(YapEditorialPalette.hairline)
                         .frame(width: 0.5, height: major ? 5 : 3)
-                        .offset(x: x(hour), y: Self.baselineY + 3)
+                        .offset(x: x(hour), y: Self.baselineY + 5)
                     if major {
                         Text(YapEditorialFormat.hourLabel(hour))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
                             .fixedSize()
-                            .offset(x: min(max(0, x(hour) - 7), width - 22), y: Self.baselineY + 10)
+                            .offset(x: min(max(0, x(hour) - 7), width - 22), y: Self.baselineY + 12)
                     }
                 }
 
@@ -109,13 +112,13 @@ struct AmbientDayScrubber: View {
         switch item {
         case .episode(let episode):
             let from = x(episode.start)
-            let width = max(4, x(episode.end) - from)
+            let width = max(Self.markHeight, x(episode.end) - from)
             Button {
                 onSelect(item.id)
             } label: {
                 Capsule(style: .continuous)
                     .fill(accent)
-                    .frame(width: width, height: 3.5)
+                    .frame(width: width, height: Self.markHeight)
                     .frame(width: max(24, width + 8), height: Self.hitHeight)
                     .contentShape(Rectangle())
             }
@@ -128,18 +131,18 @@ struct AmbientDayScrubber: View {
                 Rectangle()
                     .fill(YapEditorialPalette.ochre)
                     .frame(width: 1.5, height: 5)
-                    .offset(x: from + width / 2, y: Self.baselineY - 9)
+                    .offset(x: from + width / 2, y: Self.baselineY - 10)
                     .accessibilityHidden(true)
             }
         case .meeting(let meeting):
             let from = x(meeting.start)
-            let width = max(4, x(meeting.end) - from)
+            let width = max(Self.markHeight, x(meeting.end) - from)
             Button {
                 onSelect(item.id)
             } label: {
                 Capsule(style: .continuous)
                     .fill(YapEditorialPalette.ink.opacity(0.42))
-                    .frame(width: width, height: 3.5)
+                    .frame(width: width, height: Self.markHeight)
                     .frame(width: max(24, width + 8), height: Self.hitHeight)
                     .contentShape(Rectangle())
             }
@@ -150,8 +153,8 @@ struct AmbientDayScrubber: View {
         case .visual(let moment):
             Circle()
                 .strokeBorder(YapEditorialPalette.ink.opacity(0.5), lineWidth: 1)
-                .frame(width: 5, height: 5)
-                .offset(x: x(moment.capturedAt) - 2.5, y: Self.baselineY - 9)
+                .frame(width: Self.markHeight, height: Self.markHeight)
+                .offset(x: x(moment.capturedAt) - Self.markHeight / 2, y: Self.baselineY - 11)
                 .accessibilityHidden(true)
         case .bookmark, .quiet:
             EmptyView()
@@ -206,6 +209,7 @@ struct AmbientRailRow: View {
                 frame(time: episode.start, mark: { lockMark }) {
                     lockedLine("Moment", detail: YapEditorialFormat.compactDuration(episode.durationSeconds))
                 }
+                .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("ambient_episode_locked")
             } else {
                 episodeRow(episode)
@@ -215,6 +219,7 @@ struct AmbientRailRow: View {
                 frame(time: moment.capturedAt, mark: { lockMark }) {
                     lockedLine(moment.kind.displayLabel, detail: nil)
                 }
+                .accessibilityElement(children: .combine)
             } else {
                 visualRow(moment)
             }
@@ -272,16 +277,13 @@ struct AmbientRailRow: View {
         }
     }
 
+    /// "Locked moment · 4m", after its time in the gutter. What locked it is said once, over
+    /// the rail.
     private func lockedLine(_ what: String, detail: String?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Locked \(what.lowercased())")
-                .font(.yap(15, .semibold, relativeTo: .subheadline))
-                .foregroundStyle(.secondary)
-            Text(detail.map { "\($0) · Hidden by Privacy Lock" } ?? "Hidden by Privacy Lock")
-                .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                .foregroundStyle(.tertiary)
-        }
-        .accessibilityElement(children: .combine)
+        Text(["Locked \(what.lowercased())", detail].compactMap { $0 }.joined(separator: " · "))
+            .font(.yap(14, relativeTo: .subheadline).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
     }
 
     // MARK: Moment
@@ -293,52 +295,24 @@ struct AmbientRailRow: View {
                     dot(episode.dominantMood.map { YapEditorialPalette.paperMood($0, scheme) } ?? Color.secondary)
                 }) {
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(episode.headline)
-                                .font(.yap(15, .semibold, relativeTo: .subheadline))
-                                .tracking(-0.2)
-                                .foregroundStyle(YapEditorialPalette.ink)
-                                .lineLimit(isExpanded ? 4 : 2)
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            if !episode.bookmarks.isEmpty {
-                                Image(systemName: "bookmark.fill")
-                                    .font(.yap(11, relativeTo: .caption2, limit: 1.2))
-                                    .foregroundStyle(YapEditorialPalette.ochre)
-                                    .accessibilityLabel("Bookmarked")
-                            }
-                            Image(systemName: "chevron.down")
-                                .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
-                                .foregroundStyle(.tertiary)
-                                .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                                .accessibilityHidden(true)
-                        }
-                        Text(episode.metaLine)
-                            .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        Text(episode.headline)
+                            .font(.yap(16, .semibold, relativeTo: .callout))
+                            .tracking(-0.2)
+                            .foregroundStyle(YapEditorialPalette.ink)
+                            .lineLimit(isExpanded ? 4 : 2)
+                            .multilineTextAlignment(.leading)
+                            // Clear of the bookmark, which is a button of its own.
+                            .padding(.trailing, 30)
                         if !isExpanded, !episode.preview.isEmpty {
                             Text(episode.preview)
-                                .font(.yap(14, relativeTo: .subheadline))
+                                .font(.yap(15, relativeTo: .subheadline))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
+                        metaLine(episode)
                         ForEach(Array(episode.openLoops.prefix(isExpanded ? 3 : 1).enumerated()), id: \.offset) { _, loop in
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Circle()
-                                    .strokeBorder(YapEditorialPalette.ochre, lineWidth: 1.5)
-                                    .frame(width: 9, height: 9)
-                                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 0.5 }
-                                    .accessibilityHidden(true)
-                                Text(loop)
-                                    .font(.yap(13, .medium, relativeTo: .footnote))
-                                    .foregroundStyle(YapEditorialPalette.ochre)
-                                    .lineLimit(isExpanded ? 3 : 1)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel("Open: \(loop)")
+                            openLoop(loop)
                         }
                     }
                 }
@@ -349,18 +323,83 @@ struct AmbientRailRow: View {
             .accessibilityAddTraits(isExpanded ? .isSelected : [])
             .accessibilityIdentifier("ambient_episode_row")
             .contextMenu { episodeMenu(episode) }
+            .overlay(alignment: .topTrailing) { bookmarkToggle(episode) }
 
             if isExpanded {
                 AmbientMomentDrawer(episode: episode, wash: wash, onToast: onToast)
-                    .padding(.leading, AmbientRailMetrics.contentX - 10)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 12)
                     .transition(.opacity)
             }
         }
     }
 
+    /// Whose voices, as dots of their colors, and how long: `●●● 4m · 3 speakers · Maya, You`.
+    private func metaLine(_ episode: YapAmbientEpisode) -> some View {
+        let tints = YapSpeakerPalette.tints(for: episode.speakers)
+        return HStack(spacing: 6) {
+            HStack(spacing: 3) {
+                ForEach(Array(episode.speakers.prefix(3).enumerated()), id: \.offset) { _, speaker in
+                    Circle()
+                        .fill(YapSpeakerPalette.tint(for: speaker, in: tints).fillColor)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .accessibilityHidden(true)
+            Text(episode.metaLine)
+                .font(.yap(12, relativeTo: .caption1).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private func openLoop(_ loop: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Circle()
+                .strokeBorder(YapEditorialPalette.ochre, lineWidth: 1.5)
+                .frame(width: 9, height: 9)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 0.5 }
+                .accessibilityHidden(true)
+            Text(loop)
+                .font(.yap(13, .medium, relativeTo: .footnote))
+                .foregroundStyle(YapEditorialPalette.ochre)
+                .lineLimit(isExpanded ? 3 : 1)
+                .multilineTextAlignment(.leading)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Open: \(loop)")
+    }
+
+    /// Bookmarked or not, and the way to change it, without opening the moment.
+    private func bookmarkToggle(_ episode: YapAmbientEpisode) -> some View {
+        let isBookmarked = !episode.bookmarks.isEmpty
+        return Button {
+            model.toggleBookmark(on: episode)
+        } label: {
+            Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                .font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.2))
+                .foregroundStyle(isBookmarked ? AnyShapeStyle(YapEditorialPalette.ochre) : AnyShapeStyle(.tertiary))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // The glyph, not its 44 pt, is what lines up with the page's margin.
+        .padding(.trailing, -14)
+        .accessibilityLabel("Bookmark")
+        .accessibilityValue(isBookmarked ? "On" : "Off")
+        .accessibilityAddTraits(isBookmarked ? .isSelected : [])
+        .accessibilityIdentifier("ambient_row_bookmark")
+    }
+
     @ViewBuilder
     private func episodeMenu(_ episode: YapAmbientEpisode) -> some View {
+        Button {
+            model.toggleBookmark(on: episode)
+        } label: {
+            Label(
+                episode.bookmarks.isEmpty ? "Bookmark" : "Remove Bookmark",
+                systemImage: episode.bookmarks.isEmpty ? "bookmark" : "bookmark.slash"
+            )
+        }
         Button {
             model.copyToClipboard(episode.shareableText)
             onToast("Copied")
@@ -385,9 +424,10 @@ struct AmbientRailRow: View {
                 dot(YapEditorialPalette.ink.opacity(0.55), size: 7, hollow: true)
             }) {
                 HStack(alignment: .top, spacing: 10) {
-                    YapVisualThumbnail(moment: moment, side: 56, cornerRadius: 9)
+                    // A clip says on its picture how long it is.
+                    YapDeckVisualThumb(moment: moment, width: 132, height: 99, radius: 9)
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
+                        VibeFlowLayout(spacing: 6, lineSpacing: 4) {
                             YapEditorialTag(title: moment.kind.displayLabel, systemImage: moment.kind.symbolName)
                             if moment.useAsDayCover, moment.kind != .dayCover || !model.settings.useRealPhotoDayCovers {
                                 YapVibesCoverMark(isShownInVibes: model.settings.useRealPhotoDayCovers)
@@ -412,6 +452,12 @@ struct AmbientRailRow: View {
                             Text("Reading text…")
                                 .font(.yap(13, relativeTo: .footnote))
                                 .foregroundStyle(.secondary)
+                        }
+                        if let status = moment.syncStatus(isPaired: model.sync.isPaired) {
+                            Text(status)
+                                .font(.yap(12, relativeTo: .caption1))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityIdentifier("ambient_visual_sync")
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -456,40 +502,47 @@ struct AmbientRailRow: View {
 
     // MARK: Meeting
 
+    /// The whole row leads to the meeting.
     private func meetingRow(_ meeting: YapAmbientMeetingMarker) -> some View {
-        frame(time: meeting.start, mark: {
-            // A bar, not a dot: this stretch of the day was a meeting.
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(meeting.isRecording ? YapEditorialPalette.accent : YapEditorialPalette.ink.opacity(0.7))
-                .frame(width: 3, height: 14)
-                .background(YapEditorialPalette.canvas.frame(width: 9, height: 20))
-        }) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(meeting.isRecording ? "Recording meeting" : "Recorded in meeting") · \(meeting.title)")
-                        .font(.yap(14, .medium, relativeTo: .subheadline))
-                        .foregroundStyle(YapEditorialPalette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Text(meeting.isRecording
-                        ? "Live now"
-                        : YapEditorialFormat.clock(meeting.durationSeconds))
-                        .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    onOpenMeeting(meeting)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("Open")
-                        Image(systemName: "arrow.right").imageScale(.small)
+        VStack(spacing: 0) {
+            Button {
+                onOpenMeeting(meeting)
+            } label: {
+                frame(time: meeting.start, mark: {
+                    // A bar, not a dot: this stretch of the day was a meeting.
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(meeting.isRecording ? YapEditorialPalette.accent : YapEditorialPalette.ink.opacity(0.7))
+                        .frame(width: 3, height: 14)
+                        .background(YapEditorialPalette.canvas.frame(width: 9, height: 20))
+                }) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(meeting.isRecording ? "Recording meeting" : "Recorded in meeting") · \(meeting.title)")
+                                .font(.yap(15, .medium, relativeTo: .subheadline))
+                                .foregroundStyle(YapEditorialPalette.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            HStack(spacing: 6) {
+                                if meeting.isRecording {
+                                    YapPulsingDot(size: 6)
+                                }
+                                Text(meeting.isRecording ? "Live now" : YapEditorialFormat.clock(meeting.durationSeconds))
+                                    .font(.yap(12, relativeTo: .caption1).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.right")
+                            .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.2))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
                 }
-                .buttonStyle(YapQuietActionStyle(emphasized: true))
-                .accessibilityLabel("Open \(meeting.title)")
-                .accessibilityIdentifier("ambient_meeting_open")
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the meeting")
+            .accessibilityIdentifier("ambient_meeting_open")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_meeting_row")
@@ -523,33 +576,72 @@ struct AmbientRailRow: View {
     }
 
     private func quietRow(_ gap: YapAmbientQuietGap) -> some View {
-        frame(time: nil, mark: { Color.clear.frame(height: 1) }) {
-            Text("· · ·  \(gap.label)")
-                .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                .foregroundStyle(.tertiary)
+        AmbientRailBreak(time: gap.start) {
+            AmbientQuietRule(label: gap.label)
         }
-        .padding(.vertical, -4)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(VibeFormat.duration(gap.durationSeconds)) quiet, nothing saved")
         .accessibilityIdentifier("ambient_quiet_row")
     }
 }
 
-// MARK: - Gap Row
+// MARK: - Breaks in the Rail
+
+/// A stretch with nothing in it, set into the rail where it began: its time in the gutter,
+/// and what it was on a rule across the rest.
+private struct AmbientRailBreak<Rule: View>: View {
+    let time: Date
+    @ViewBuilder var rule: Rule
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(YapEditorialFormat.railTime(time))
+                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
+            rule
+                .padding(.leading, AmbientRailMetrics.contentX - AmbientRailMetrics.gutter)
+        }
+    }
+}
+
+/// `──── 42m quiet · nothing saved ────`, drawn as `YapTimelineGapHairlineView` draws a gap
+/// that Yap knows the reason for.
+private struct AmbientQuietRule: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            hairline
+            Text(label)
+                .font(.yap(11, relativeTo: .caption2, limit: 1.4).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .layoutPriority(1)
+            hairline
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(YapEditorialPalette.hairline)
+            .frame(minWidth: 12)
+            .frame(height: 0.5)
+    }
+}
 
 /// Why nothing was recorded for a while, set into the rail where it began.
 struct AmbientRailGapRow: View {
     let gap: YapTimelineGapSpan
 
     var body: some View {
-        HStack(spacing: 0) {
-            Text(YapEditorialFormat.railTime(gap.startDate))
-                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
+        AmbientRailBreak(time: gap.startDate) {
             YapTimelineGapHairlineView(gap: gap)
-                .padding(.leading, AmbientRailMetrics.contentX - AmbientRailMetrics.gutter)
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("ambient_gap_row")
@@ -564,8 +656,9 @@ private extension String {
 
 // MARK: - Moment Drawer
 
-/// A moment opened where it sits on the rail: what can be done with it, its mood from start
-/// to end, and every turn with who said it and when.
+/// A moment opened where it sits on the rail, from margin to margin: its mood from start to
+/// end along the top edge, every turn with who said it and when, and at the foot, where the
+/// reading ends, what can be done with it.
 struct AmbientMomentDrawer: View {
     let episode: YapAmbientEpisode
     var wash: Color?
@@ -578,59 +671,74 @@ struct AmbientMomentDrawer: View {
         let tints = YapSpeakerPalette.tints(for: episode.speakers)
         let bands = YapMoodRibbon.bands(turns: episode.turns, start: episode.start, end: episode.end)
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 18) {
-                Button {
-                    model.copyToClipboard(episode.shareableText)
-                    onToast("Copied")
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(episode.turns.enumerated()), id: \.element.id) { index, turn in
+                if index > 0 {
+                    YapHairline(faint: true)
                 }
-                .accessibilityIdentifier("ambient_drawer_copy")
-                Button {
-                    model.toggleBookmark(on: episode)
-                } label: {
-                    Label(
-                        episode.bookmarks.isEmpty ? "Bookmark" : "Bookmarked",
-                        systemImage: episode.bookmarks.isEmpty ? "bookmark" : "bookmark.fill"
-                    )
-                }
-                .accessibilityIdentifier("ambient_drawer_bookmark")
-                ShareLink(item: episode.shareableText) {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                }
-                Spacer(minLength: 0)
+                turnRow(turn, tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints))
             }
-            .buttonStyle(YapQuietActionStyle(emphasized: true))
-
             if !bands.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    YapEditorialMoodRibbon(bands: bands, height: 4, tint: .paper)
-                    YapMoodLegend(moods: bands.compactMap(\.mood))
-                }
+                YapMoodLegend(moods: bands.compactMap(\.mood))
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
             }
-
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(episode.turns.enumerated()), id: \.element.id) { index, turn in
-                    if index > 0 {
-                        YapHairline(faint: true)
-                    }
-                    turnRow(turn, tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints))
-                }
-            }
+            YapHairline()
+            actions
         }
         .padding(.horizontal, 12)
-        .padding(.top, 2)
-        .padding(.bottom, 6)
+        .padding(.top, 6)
         .background {
+            // Opaque under its tint: the rail runs behind the card, and is not seen through it.
+            shape.fill(YapEditorialPalette.canvas)
             shape.fill(YapEditorialPalette.stage)
             if let wash {
                 shape.fill(wash.opacity(scheme == .dark ? 0.12 : 0.07))
             }
         }
+        .overlay(alignment: .top) {
+            if !bands.isEmpty {
+                YapEditorialMoodRibbon(bands: bands, height: 3, tint: .paper)
+            }
+        }
+        .clipShape(shape)
         .overlay { shape.strokeBorder(YapEditorialPalette.faintHairline, lineWidth: 0.5) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_moment_drawer")
+    }
+
+    private var actions: some View {
+        HStack(spacing: 0) {
+            Button {
+                model.copyToClipboard(episode.shareableText)
+                onToast("Copied")
+            } label: {
+                action("Copy", "doc.on.doc")
+            }
+            .accessibilityIdentifier("ambient_drawer_copy")
+            Button {
+                model.toggleBookmark(on: episode)
+            } label: {
+                action(
+                    episode.bookmarks.isEmpty ? "Bookmark" : "Bookmarked",
+                    episode.bookmarks.isEmpty ? "bookmark" : "bookmark.fill"
+                )
+            }
+            .accessibilityIdentifier("ambient_drawer_bookmark")
+            ShareLink(item: episode.shareableText) {
+                action("Share", "square.and.arrow.up")
+            }
+            .accessibilityIdentifier("ambient_drawer_share")
+        }
+        .buttonStyle(YapQuietActionStyle(emphasized: true))
+    }
+
+    /// A third of the card's width and 44 pt tall, all of it the button.
+    private func action(_ title: String, _ symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity, minHeight: 44)
     }
 
     private func turnRow(_ turn: YapTranscriptTurn, tint: YapSpeakerTint) -> some View {
@@ -650,7 +758,7 @@ struct AmbientMomentDrawer: View {
                 Spacer(minLength: 0)
             }
             Text(turn.text)
-                .font(.yap(15, relativeTo: .subheadline))
+                .font(.yap(16, relativeTo: .callout))
                 .lineSpacing(2.5)
                 .foregroundStyle(YapEditorialPalette.ink)
                 .fixedSize(horizontal: false, vertical: true)

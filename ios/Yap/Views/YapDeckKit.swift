@@ -174,8 +174,13 @@ extension View {
 
     /// The bars of a page that opens on a deck and scrolls on past it: the housing's while
     /// the deck is against them, the system's own once it is not. For a `ScrollView`.
-    func yapDeckScrollBars(_ deck: YapDeck, viewport: CGFloat, deckHeight: CGFloat) -> some View {
-        modifier(YapDeckScrollBars(deck: deck, viewport: viewport, deckHeight: deckHeight))
+    ///
+    /// - Parameter holdsTabBar: the page has keys of the housing pinned at its foot, so the
+    ///   tab bar under them is the housing's however far the page is scrolled.
+    func yapDeckScrollBars(
+        _ deck: YapDeck, viewport: CGFloat, deckHeight: CGFloat, holdsTabBar: Bool = false
+    ) -> some View {
+        modifier(YapDeckScrollBars(deck: deck, viewport: viewport, deckHeight: deckHeight, holdsTabBar: holdsTabBar))
     }
 
     /// More of the housing above a deck at the top of a page, seen where the page is pulled
@@ -226,12 +231,16 @@ private struct YapDeckScrollBars: ViewModifier {
     let deck: YapDeck
     let viewport: CGFloat
     let deckHeight: CGFloat
+    let holdsTabBar: Bool
 
     @Environment(\.yapIsTabShown) private var isShown
     @State private var edges = YapDeckEdges()
 
+    private var coversBottom: Bool { holdsTabBar || edges.coversBottom }
+
     func body(content: Content) -> some View {
         tracked(content)
+            .modifier(YapDeckScrollEdgeEffects(coversTop: edges.coversTop, coversBottom: coversBottom))
             // Both plates are the page's own and fade: a bar's background cannot be
             // animated, and one that is set never goes back to being the system's glass.
             .overlay(alignment: .top) {
@@ -247,14 +256,14 @@ private struct YapDeckScrollBars: ViewModifier {
                 // Always there, seen or not, so that the page never changes its height.
                 YapDeckSeam(deck: deck)
                     .background(deck.chassisBottom, ignoresSafeAreaEdges: .bottom)
-                    .opacity(edges.coversBottom ? 1 : 0)
+                    .opacity(coversBottom ? 1 : 0)
                     .allowsHitTesting(false)
             }
             .animation(.easeInOut(duration: 0.2), value: edges)
             .toolbarBackground(edges.coversTop ? .hidden : .automatic, for: .navigationBar)
             .toolbarColorScheme(edges.coversTop ? deck.scheme : nil, for: .navigationBar)
             // Only from the tab on screen: the one bar is shared (`YapDeckTabBar`).
-            .toolbarColorScheme(isShown && edges.coversBottom ? deck.scheme : nil, for: .tabBar)
+            .toolbarColorScheme(isShown && coversBottom ? deck.scheme : nil, for: .tabBar)
     }
 
     @ViewBuilder
@@ -284,6 +293,30 @@ private struct YapDeckScrollBars: ViewModifier {
     }
 }
 
+/// iOS 26 blurs and dims a page where it goes under a bar. Under the housing there is
+/// nothing to see through: its plates are opaque, and the effect would only smear their edge.
+/// Once the housing is off the navigation bar, the page's own text goes under that bar, and
+/// is cut off there cleanly.
+private struct YapDeckScrollEdgeEffects: ViewModifier {
+    let coversTop: Bool
+    let coversBottom: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .scrollEdgeEffectStyle(.hard, for: .top)
+                .scrollEdgeEffectHidden(coversTop, for: .top)
+                .scrollEdgeEffectHidden(coversBottom, for: .bottom)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
 /// How far the page is scrolled, for iOS 17, which has no `onScrollGeometryChange`. The
 /// deck says so while it is on the page; with it gone, the page is past it.
 struct YapDeckOffsetKey: PreferenceKey {
@@ -295,8 +328,7 @@ struct YapDeckOffsetKey: PreferenceKey {
 }
 
 /// The foot of a housing that a page carries on under: the chassis turns down over rounded
-/// corners, with a lit edge, and stands a little above the page. At rest it is behind the
-/// tab bar; it is seen as the deck is scrolled away.
+/// corners, with a lit edge, and stands a little above the page.
 struct YapDeckLip: View {
     static let height: CGFloat = 24
     static let radius: CGFloat = 26
@@ -371,40 +403,6 @@ struct YapDeckLegend: View {
         } else {
             label.fixedSize()
         }
-    }
-}
-
-/// The newest words of a line that is longer than its strip: the line is set at its end,
-/// and what does not fit runs off under a fade at the leading edge, as on a ticker. A line
-/// that fits is set from the leading edge, whole.
-struct YapDeckTicker: View {
-    let text: String
-    var font: Font
-    var color: Color
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            line.frame(maxWidth: .infinity, alignment: .leading)
-            GeometryReader { geo in
-                line
-                    .frame(width: geo.size.width, height: geo.size.height, alignment: .trailing)
-                    .clipped()
-                    .mask(
-                        LinearGradient(
-                            stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.16)],
-                            startPoint: .leading, endPoint: .trailing)
-                    )
-            }
-        }
-        .accessibilityLabel(text)
-    }
-
-    private var line: some View {
-        Text(text)
-            .font(font)
-            .foregroundStyle(color)
-            .lineLimit(1)
-            .fixedSize()
     }
 }
 
@@ -577,10 +575,20 @@ struct YapDeckPad: View {
     var height: CGFloat = 78
     var legendSize: CGFloat = 12
     var symbolSize: CGFloat = 16
+    /// The name is under the pad, as on a round key: for one too narrow to have it on it.
+    var isLegendBelow = false
 
     var body: some View {
         YapDeckKeyButton(key: key) {
-            keycap.contentShape(Rectangle())
+            if isLegendBelow {
+                VStack(spacing: 7) {
+                    keycap
+                    YapDeckLegend(key.label, color: deck.ink2, fitted: true)
+                }
+                .contentShape(Rectangle())
+            } else {
+                keycap.contentShape(Rectangle())
+            }
         }
     }
 
@@ -602,22 +610,32 @@ struct YapDeckPad: View {
                 )
                 .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.2), radius: 1.2, y: 1.6)
                 .padding(3)
-            VStack(alignment: .leading, spacing: 0) {
-                YapDeckLegend(key.label, size: legendSize, color: ink, weight: .semibold, fitted: true)
-                Spacer(minLength: 0)
-                HStack {
-                    if let lamp = key.lamp {
-                        YapDeckLED(deck: deck, color: lamp)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: key.symbol)
-                        .font(.system(size: symbolSize, weight: .medium))
-                        .foregroundStyle(ink.opacity(0.82))
+            if isLegendBelow {
+                Image(systemName: key.symbol)
+                    .font(.system(size: symbolSize, weight: .medium))
+                    .foregroundStyle(ink.opacity(0.82))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let lamp = key.lamp {
+                    YapDeckLED(deck: deck, color: lamp).padding(9)
                 }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    YapDeckLegend(key.label, size: legendSize, color: ink, weight: .semibold, fitted: true)
+                    Spacer(minLength: 0)
+                    HStack {
+                        if let lamp = key.lamp {
+                            YapDeckLED(deck: deck, color: lamp)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: key.symbol)
+                            .font(.system(size: symbolSize, weight: .medium))
+                            .foregroundStyle(ink.opacity(0.82))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 9)
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 10)
-            .padding(.bottom, 9)
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
