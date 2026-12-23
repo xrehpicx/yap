@@ -4,7 +4,7 @@ import UIKit
 import UniformTypeIdentifiers
 import YapCore
 
-// The drawers over the keys: emoji, kaomoji, the clipboard and stickers. What they show and
+// The drawers over the keys: emoji, kaomoji, the clipboard, notes and stickers. What they show and
 // what may be shown is `YapKeyboardDrawerModel`'s; this draws it in the theme's colors.
 //
 // A keyboard extension is ended by the system at a few tens of megabytes, so nothing here is
@@ -32,6 +32,12 @@ struct YapKeyboardDrawerPanel: View {
     /// Opens Silent Lip-Reading in Yap: a keyboard may not use the camera. Without it there
     /// is no tile for it.
     var onLipRead: (() -> Void)?
+    /// Writes in the open note on the letter keys. Without it there are none to write with.
+    var onJot: (() -> Void)?
+    /// Speaks into a note. Without it there is no microphone on the card.
+    var onDictateNote: ((UUID) -> Void)?
+    /// Heard so far, while it is spoken into.
+    var liveText = ""
 
     private var stripHeight: CGFloat { isCompact ? 34 : 42 }
 
@@ -48,6 +54,11 @@ struct YapKeyboardDrawerPanel: View {
                     YapKaomojiDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
                 case .clipboard:
                     YapClipboardDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
+                case .notes:
+                    YapNoteCardView(
+                        model: model.notes, palette: palette, feedback: feedback, liveText: liveText,
+                        actions: .init(onInsert: onInsert, onJot: onJot, onDictate: onDictateNote)
+                    )
                 case .stickers:
                     YapStickerDrawer(
                         model: model, thumbnails: thumbnails, palette: palette, feedback: feedback, onInsert: onInsert
@@ -150,7 +161,7 @@ private struct YapDrawerTab: View {
 }
 
 /// A line of text where a drawer has nothing to show.
-private struct YapDrawerMessage: View {
+struct YapDrawerMessage: View {
     let text: String
     let palette: YapKeyboardPalette
 

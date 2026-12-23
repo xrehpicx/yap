@@ -110,6 +110,29 @@ final class YapNotesModel: ObservableObject {
         if cleanSheetID != desk.clean.id { cleanSheetID = desk.clean.id }
     }
 
+    /// Yap Keyboard may have written in the notes. What was typed here is saved first, and then
+    /// they are as the file has them. Nothing is read that nobody has looked at yet.
+    func refresh() {
+        guard !isPrivacyLocked, !desk.isSealed else { return }
+        flush()
+        guard let stored = try? writer.load() else { return }
+        let changed = desk.refresh(stored)
+        if let id = page.editing?.id, changed.contains(id) { page.editing = desk.editing(id) }
+        publish()
+        endLostDictation()
+    }
+
+    /// Writes down what was said for a note from Yap Keyboard. It may be any note, or a new one,
+    /// and nobody need have looked at the notes. Returns `false` when it is not in the file yet.
+    func add(_ text: String, to id: UUID) -> Bool {
+        if desk.isSealed { open() } else { refresh() }
+        guard desk.add(text, to: id) else { return false }
+        if page.editing?.id == id { page.editing = desk.editing(id) }
+        publish()
+        flush()
+        return !unsaved.contains(id)
+    }
+
     // MARK: - The Page
 
     /// Opens a note to write in. Returns `false` when there is no such note, or it may not be shown.
@@ -144,11 +167,14 @@ final class YapNotesModel: ObservableObject {
         desk.keep(id)
         page.editing = desk.editing(id)
         if desk.hasChanges { saveSoon() }
-        if page.dictation != nil, page.editing?.isSpeaking == false {
-            page.dictation = nil
-            onDictationLost?()
-        }
+        endLostDictation()
         return page.editing
+    }
+
+    private func endLostDictation() {
+        guard page.dictation != nil, page.editing?.isSpeaking == false else { return }
+        page.dictation = nil
+        onDictationLost?()
     }
 
     // MARK: - The Wall

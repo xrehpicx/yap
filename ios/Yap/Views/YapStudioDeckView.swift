@@ -675,7 +675,7 @@ private struct YapStudioDrawersPage: View {
                     session.change { $0.commandBar.drawerTabs.move(all[source], to: to > source ? to - 1 : to) }
                 }
             } footer: {
-                Text("Drag to reorder. Privacy Lock puts the Clipboard and Stickers away, and there is always one tab.")
+                Text("Drag to reorder. Privacy Lock puts the Clipboard, Notes and Stickers away, and there is always one tab. Notes are never shown in a field for a password or a code.")
             }
         }
         .environment(\.editMode, .constant(.active))

@@ -2085,6 +2085,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let session = surface.session
         let height = host.askedHeight
         XCTAssertFalse(surface.deck.isHidden)
+        XCTAssertFalse(session.drawers.available.contains(.notes), "not over a field that has not said what it is")
+        session.hostDidChange(field: YapKeyboardFieldContext(inputTraits: UITextField(), needsInputModeSwitchKey: true))
         for drawer in YapKeyboardDrawer.allCases {
             session.drawers.hasStorage = true
             session.drawers.show(drawer)

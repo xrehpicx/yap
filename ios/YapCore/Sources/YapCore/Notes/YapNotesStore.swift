@@ -70,6 +70,35 @@ public struct YapNotesStore: Sendable {
         }
     }
 
+    /// Changes some of the notes as they are in the file at this moment, in one step, and returns
+    /// all of them. For the keyboard, which holds no note for long enough to write a whole one.
+    ///
+    /// Unlike `save` it asks Privacy Lock, before the file is touched and again with it open:
+    /// nothing is read or written once the lock is on.
+    ///
+    /// - Parameter changes: what is to become of each note. It is handed an empty one for a note
+    ///   that is not there, and that is only kept with something on it. `nil` leaves the note as
+    ///   it is.
+    @discardableResult
+    func change(_ changes: [(id: UUID, work: @Sendable (YapNote) -> YapNote?)]) throws -> [YapNote] {
+        guard !isPrivacyLocked() else { throw YapNotesStoreError.privacyLocked }
+        let notes = try settingAsideWhatMakesNoSense {
+            try file.update(default: []) { notes in
+                guard !isPrivacyLocked() else { throw YapNotesStoreError.privacyLocked }
+                for (id, work) in changes {
+                    let place = notes.firstIndex { $0.id == id }
+                    let note = place.map { notes[$0] } ?? YapNote(id: id, paper: YapNotesDesk.nextPaper(after: notes))
+                    guard let next = work(note), next.id == id, place != nil || !next.isBlank else { continue }
+                    if let place { notes[place] = next } else { notes.append(next) }
+                }
+                notes.sort(by: YapNotesDesk.inOrder)
+                // It can have come on while the change was made.
+                guard !isPrivacyLocked() else { throw YapNotesStoreError.privacyLocked }
+            }
+        }
+        return notes
+    }
+
     /// A file that can be read and makes no sense is moved out of the way, in one piece, and
     /// the work done again without it. Never written over: somebody may still get the words out.
     private func settingAsideWhatMakesNoSense<Result>(_ work: () throws -> Result) throws -> Result {

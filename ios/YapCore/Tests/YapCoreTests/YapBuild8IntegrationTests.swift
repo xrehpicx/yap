@@ -2445,7 +2445,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // The key deck is in the app (for the sandbox) and the keyboard, and nowhere else.
         let deck = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent("Shared/Keyboard").path)
             .filter { $0.hasSuffix(".swift") }
-        XCTAssertEqual(deck.count, 27)
+        XCTAssertEqual(deck.count, 29)
         for file in deck + ["YapKeyboardView.swift"] {
             XCTAssertTrue(app.contains(file), file)
             XCTAssertTrue(keyboard.contains(file), file)

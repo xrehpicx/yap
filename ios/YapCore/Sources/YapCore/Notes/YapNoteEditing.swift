@@ -359,6 +359,12 @@ public struct YapNoteEditing: Sendable {
         marks = settle(moved)
     }
 
+    /// The same for something of its own, that does not go on in bold because the words before it are.
+    mutating func inputPlain(_ typed: YapNoteEdit) {
+        chooseNext([], at: typed.start)
+        input(typed)
+    }
+
     private static func withPlainBreaks(_ text: String) -> String {
         guard text.utf16.contains(where: { $0 == 0x0D || $0 == 0x2028 || $0 == 0x2029 }) else { return text }
         return text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
@@ -453,6 +459,25 @@ public struct YapNoteEditing: Sendable {
         var next = marks
         for edit in edits { next = make(edit, next) }
         marks = settle(next)
+    }
+
+    /// Makes this the note `next` is. See `adopt`.
+    mutating func take(_ next: YapNote) -> Bool {
+        let looks = settle(next.marks)
+        let edit = YapNoteEdit.between(units, next.text)
+        guard edit != nil || looks != marks || next.paper != paper || next.isPinned != isPinned else {
+            note = next
+            return false
+        }
+        if edit != nil || looks != marks { remember(nil) }
+        if let edit { _ = make(edit, marks) }
+        marks = settle(next.marks)
+        paper = next.paper
+        isPinned = next.isPinned
+        note = next
+        // As it is here, or it would seem written in the next time anybody asks.
+        note.marks = marks
+        return true
     }
 
     /// The cursor `steps` characters along, for a drag on the space bar.

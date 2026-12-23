@@ -1472,8 +1472,8 @@ final class YapNotesTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".swift") }.sorted()
         XCTAssertEqual(files, [
-            "YapNote.swift", "YapNoteEditing.swift", "YapNotePaper.swift", "YapNoteText.swift", "YapNotesDesk.swift",
-            "YapNotesStore.swift",
+            "YapNote.swift", "YapNoteCard.swift", "YapNoteEditing.swift", "YapNotePaper.swift", "YapNoteText.swift",
+            "YapNotesDesk.swift", "YapNotesStore.swift",
         ])
         for file in files {
             let imports = try source("\(folder)/\(file)").components(separatedBy: "\n").filter { $0.contains("import ") && !$0.contains("//") }
@@ -1535,7 +1535,7 @@ final class YapNotesTests: XCTestCase {
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
         let start = try XCTUnwrap(bridge.range(of: "        speechService.startDictation(\n"))
         let end = try XCTUnwrap(bridge[start.upperBound...].range(of: "onCaptureStarted:"))
-        XCTAssertTrue(bridge[start.upperBound..<end.lowerBound].contains("            usesPairedMac: note == nil,\n"))
+        XCTAssertTrue(bridge[start.upperBound..<end.lowerBound].contains("            usesPairedMac: !isForNote,\n"))
         XCTAssertEqual(bridge.components(separatedBy: "speechService.startDictation(").count - 1, 1, "there is no other way in")
 
         // And with that off, the speech service opens no stream to one, and sends it nothing.

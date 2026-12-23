@@ -238,7 +238,8 @@ extension YapKeyboardSurfaceController: UIGestureRecognizerDelegate {
     public func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
         guard recognizer === pull else { return true }
         let reed = session.reed
-        guard reed.onTransition != nil, session.isDeckActive, session.drawers.open == nil, !session.voicePhase.isCapturing
+        guard reed.onTransition != nil, session.isDeckActive, session.drawers.open == nil, !session.isJotting,
+              !session.voicePhase.isCapturing
         else { return false }
         let point = pull.location(in: view), moved = pull.translation(in: view), speed = pull.velocity(in: view)
         let start = CGPoint(x: point.x - moved.x, y: point.y - moved.y)

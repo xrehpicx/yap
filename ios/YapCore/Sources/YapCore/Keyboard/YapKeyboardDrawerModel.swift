@@ -10,18 +10,20 @@ public enum YapKeyboardDrawer: String, CaseIterable, Identifiable, Sendable {
     case emoji
     case kaomoji
     case clipboard
+    case notes
     case stickers
 
     public var id: String { rawValue }
 
-    /// Holds something the user copied or made. Privacy Lock takes these away.
-    public var isPrivate: Bool { self == .clipboard || self == .stickers }
+    /// Holds something the user copied, wrote or made. Privacy Lock takes these away.
+    public var isPrivate: Bool { self == .clipboard || self == .notes || self == .stickers }
 
     public var title: String {
         switch self {
         case .emoji: return "Emoji"
         case .kaomoji: return "Kaomoji"
         case .clipboard: return "Clipboard"
+        case .notes: return "Notes"
         case .stickers: return "Stickers"
         }
     }
@@ -31,6 +33,7 @@ public enum YapKeyboardDrawer: String, CaseIterable, Identifiable, Sendable {
         case .emoji: return "face.smiling"
         case .kaomoji: return "textformat"
         case .clipboard: return "doc.on.clipboard"
+        case .notes: return "note.text"
         case .stickers: return "star.square"
         }
     }
@@ -48,7 +51,7 @@ public enum YapKeyboardDrawer: String, CaseIterable, Identifiable, Sendable {
 
 /// What work that waits its turn off the main thread asks before it does anything: whether
 /// what it was for is still wanted, and whether Privacy Lock went on since.
-private final class YapDrawerTickets: @unchecked Sendable {
+final class YapDrawerTickets: @unchecked Sendable {
     private let lock = NSLock()
     private var generation = 0
     private var lockCount = 0
@@ -108,7 +111,17 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// One line about what was just done, or could not be.
     @Published public private(set) var note: String?
     /// The shared store can be read and written. Without Full Access it cannot.
-    @Published public var hasStorage: Bool
+    @Published public var hasStorage: Bool {
+        didSet { if notes.hasStorage != hasStorage { notes.hasStorage = hasStorage } }
+    }
+    /// What the notes drawer shows. It has the letters write a line, too, with no drawer open.
+    public let notes: YapNoteCardModel
+    /// The field is known to be one where notes may be shown: `setField`.
+    @Published public private(set) var offersNotes = false
+    /// The letters write a line for a note. Here as well as in `notes`, whose every letter is
+    /// published: the keyboard is not drawn again for each.
+    @Published public private(set) var isJotting = false
+    private var jotting: AnyCancellable?
 
     /// Runs work that touches the disk, off the main thread and one after another.
     public typealias Worker = @Sendable (@escaping @Sendable () -> Void) -> Void
@@ -144,9 +157,38 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             let queue = DispatchQueue(label: "app.yap.keyboard.drawers", qos: .userInitiated)
             work = { queue.async(execute: $0) }
         }
+        notes = YapNoteCardModel(store: store, worker: work)
+        notes.onLockFound = { [weak self] in
+            self?.setPrivacyLocked(true)
+            // It may be over already. What was here went all the same.
+            if let store, YapDrawerSharedFiles(store: store).unlockedGeneration() != nil { self?.setPrivacyLocked(false) }
+        }
+        notes.onWrite = { store?.postIfNotifying(.notesChanged) }
+        jotting = notes.$draft.map { $0 != nil }.removeDuplicates().sink { [weak self] isJotting in
+            if self?.isJotting != isJotting { self?.isJotting = isJotting }
+        }
     }
 
-    public var available: [YapKeyboardDrawer] { YapKeyboardDrawer.available(isPrivacyLocked: isPrivacyLocked) }
+    public var available: [YapKeyboardDrawer] {
+        YapKeyboardDrawer.available(isPrivacyLocked: isPrivacyLocked).filter { $0 != .notes || offersNotes }
+    }
+
+    /// The tabs to show, as the user arranged them. There is always one.
+    public func tabs(_ layout: YapDrawerTabLayout) -> [YapKeyboardDrawer] {
+        let available = available
+        let shown = layout.tabs(isPrivacyLocked: isPrivacyLocked).filter(available.contains)
+        return shown.isEmpty ? Array(layout.all.filter(available.contains).prefix(1)) : shown
+    }
+
+    /// Which kind of field the cursor is in. Notes are the user's own words, and are only out where
+    /// it is known to be an ordinary one: where an app does not say, it may be a password's.
+    public func setField(_ sensitivity: YapFieldSensitivity) {
+        let isOrdinary = sensitivity == .ordinary
+        notes.setFieldOrdinary(isOrdinary)
+        guard offersNotes != isOrdinary else { return }
+        offersNotes = isOrdinary
+        if !isOrdinary, open == .notes { close() }
+    }
 
     // MARK: Opening And Closing
 
@@ -185,6 +227,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         guard isPrivacyLocked != isLocked else { return }
         // First of all, for work that is about to start.
         tickets.setLocked(isLocked)
+        notes.setPrivacyLocked(isLocked)
         isPrivacyLocked = isLocked
         if isLocked {
             letGo(ofEverything: true)
@@ -202,6 +245,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     ///   Otherwise what can be read again goes, and without Full Access the emoji cannot.
     private func letGo(ofEverything: Bool = false) {
         tickets.letGo()
+        notes.close()
         changedWhileReading = nil
         expectsOwnEmoji = !ofEverything && (expectsOwnEmoji || hasOwnEmoji)
         if ofEverything || canStoreEmoji {
@@ -226,11 +270,13 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     }
 
     private func load(_ drawer: YapKeyboardDrawer) {
+        // They have something to show without Full Access too.
+        if drawer == .notes { return notes.open() }
         guard let store, hasStorage else { return }
         switch drawer {
         case .emoji:
             loadShelf()
-        case .kaomoji:
+        case .kaomoji, .notes:
             break
         case .clipboard:
             run(onlyWhileOpen: true, { YapClipboardHistoryStore(store: store).items() }) { model, items in model.clipboard = items }
@@ -438,6 +484,22 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         outdateShelf()
     }
 
+    // MARK: Writing in a Note
+
+    /// From the notes drawer to the letters, which write a line for the open note now.
+    public func beginJotting() {
+        guard open == .notes, notes.beginDraft() else { return }
+        open = nil
+    }
+
+    /// The line is written down, and the note is there again.
+    public func endJotting() {
+        guard notes.draft != nil else { return }
+        notes.keepDraft()
+        guard open == nil, available.contains(.notes) else { return }
+        if notes.page == .note { open = .notes } else { show(.notes) }
+    }
+
     // MARK: Looking for an Emoji
 
     /// From the emoji drawer to the letters, which look for one now.
@@ -469,7 +531,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
 
     /// A finger landed on the emoji key, and may stay: what the ribbon shows is read meanwhile.
     public func prepareRibbon() {
-        guard open == nil, searchQuery == nil else { return }
+        guard open == nil, searchQuery == nil, notes.draft == nil else { return }
         loadShelf()
     }
 
@@ -502,7 +564,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
 
     /// The ribbon is rolled up, and what was read for it is let go of.
     public func endRibbon() {
-        if open == nil, searchQuery == nil { letGo() }
+        if open == nil, searchQuery == nil, notes.draft == nil { letGo() }
     }
 
     /// "Reset Keyboard Dictionary": the pins, the counts, the recent ones and every skin tone go,

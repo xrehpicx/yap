@@ -15,6 +15,8 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case keyboardDeliveryAck = "com.yap-dictate.ios.darwin.keyboardDeliveryAck"
     /// The keyboard's own settings (`YapKeyboardPreferences`) were saved.
     case keyboardPreferencesChanged = "com.yap-dictate.ios.darwin.keyboardPreferencesChanged"
+    /// Yap Keyboard wrote in the notes. It says that much and nothing of what they say.
+    case notesChanged = "com.yap-dictate.ios.darwin.notesChanged"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)
@@ -131,6 +133,9 @@ public final class YapSharedStore: @unchecked Sendable {
 
     public let appGroupID: String
     public let isUsingAppGroupContainer: Bool
+    /// There is no App Group to be had. What is kept here is this process's own, and neither Yap
+    /// nor Yap Keyboard sees what the other keeps.
+    public let isUsingFallbackContainer: Bool
     public let containerURL: URL
 
     private let defaults: UserDefaults
@@ -178,11 +183,13 @@ public final class YapSharedStore: @unchecked Sendable {
         if let customContainerURL {
             self.containerURL = customContainerURL
             self.isUsingAppGroupContainer = false
+            self.isUsingFallbackContainer = false
         } else if let groupURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupID
         ) {
             self.containerURL = groupURL.appendingPathComponent("YapShared", isDirectory: true)
             self.isUsingAppGroupContainer = true
+            self.isUsingFallbackContainer = false
         } else {
             let appSupport = FileManager.default.urls(
                 for: .applicationSupportDirectory,
@@ -190,6 +197,7 @@ public final class YapSharedStore: @unchecked Sendable {
             ).first ?? FileManager.default.temporaryDirectory
             self.containerURL = appSupport.appendingPathComponent("YapSharedFallback", isDirectory: true)
             self.isUsingAppGroupContainer = false
+            self.isUsingFallbackContainer = true
         }
 
         if let customDefaults {

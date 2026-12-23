@@ -94,8 +94,12 @@
 		DB18A0300000000000000002 /* YapEmojiRibbonView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000002 /* YapEmojiRibbonView.swift */; };
 		DB18A0200000000000000003 /* YapEmojiSearchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000003 /* YapEmojiSearchViews.swift */; };
 		DB18A0200000000000000004 /* YapEmojiPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000004 /* YapEmojiPickerView.swift */; };
+		DB18A0200000000000000005 /* YapNoteBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000005 /* YapNoteBridge.swift */; };
+		DB18A0200000000000000006 /* YapNoteCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000006 /* YapNoteCardView.swift */; };
 		DB18A0300000000000000003 /* YapEmojiSearchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000003 /* YapEmojiSearchViews.swift */; };
 		DB18A0300000000000000004 /* YapEmojiPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000004 /* YapEmojiPickerView.swift */; };
+		DB18A0300000000000000005 /* YapNoteBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000005 /* YapNoteBridge.swift */; };
+		DB18A0300000000000000006 /* YapNoteCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000006 /* YapNoteCardView.swift */; };
 		B13A30A200000000000000A1 /* YapKeyboardDrawerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */; };
 		B13A30A300000000000000A1 /* YapKeyboardDrawerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */; };
 		22A3B8ECB50F0862CFE72A1B /* YapKeyboardSurfaceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBC918662FB23B749A447C1D /* YapKeyboardSurfaceController.swift */; };
@@ -267,6 +271,7 @@
 		D9A100000000000000000014 /* YapBuild9KeyboardCameraTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */; };
 		DB18A0200000000000000010 /* YapKeyboardHandsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000010 /* YapKeyboardHandsTests.swift */; };
 		DB18A0200000000000000014 /* YapEmojiPickerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000014 /* YapEmojiPickerTests.swift */; };
+		DB18A0200000000000000015 /* YapNoteCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB18A0100000000000000015 /* YapNoteCardTests.swift */; };
 		DAA100000000000000000011 /* YapBuild10KeyboardLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */; };
 		DAFE00000000000000000011 /* YapKeyboardPerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */; };
 		DB11A2000000000000000001 /* YapGlideDecoderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000001 /* YapGlideDecoderTests.swift */; };
@@ -420,6 +425,8 @@
 		DB18A0100000000000000002 /* YapEmojiRibbonView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEmojiRibbonView.swift"; path = "Shared/Keyboard/YapEmojiRibbonView.swift"; sourceTree = "<group>"; };
 		DB18A0100000000000000003 /* YapEmojiSearchViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEmojiSearchViews.swift"; path = "Shared/Keyboard/YapEmojiSearchViews.swift"; sourceTree = "<group>"; };
 		DB18A0100000000000000004 /* YapEmojiPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEmojiPickerView.swift"; path = "Shared/Keyboard/YapEmojiPickerView.swift"; sourceTree = "<group>"; };
+		DB18A0100000000000000005 /* YapNoteBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNoteBridge.swift"; path = "Shared/Keyboard/YapNoteBridge.swift"; sourceTree = "<group>"; };
+		DB18A0100000000000000006 /* YapNoteCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNoteCardView.swift"; path = "Shared/Keyboard/YapNoteCardView.swift"; sourceTree = "<group>"; };
 		B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardDrawerViews.swift"; path = "Shared/Keyboard/YapKeyboardDrawerViews.swift"; sourceTree = "<group>"; };
 		EBC918662FB23B749A447C1D /* YapKeyboardSurfaceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardSurfaceController.swift"; path = "Shared/Keyboard/YapKeyboardSurfaceController.swift"; sourceTree = "<group>"; };
 		1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardViewController.swift"; path = "YapKeyboard/KeyboardViewController.swift"; sourceTree = "<group>"; };
@@ -570,6 +577,7 @@
 		D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9KeyboardCameraTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9KeyboardCameraTests.swift"; sourceTree = "<group>"; };
 		DB18A0100000000000000010 /* YapKeyboardHandsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardHandsTests.swift"; path = "YapCore/Tests/YapCoreTests/YapKeyboardHandsTests.swift"; sourceTree = "<group>"; };
 		DB18A0100000000000000014 /* YapEmojiPickerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEmojiPickerTests.swift"; path = "YapCore/Tests/YapCoreTests/YapEmojiPickerTests.swift"; sourceTree = "<group>"; };
+		DB18A0100000000000000015 /* YapNoteCardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNoteCardTests.swift"; path = "YapCore/Tests/YapCoreTests/YapNoteCardTests.swift"; sourceTree = "<group>"; };
 		DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild10KeyboardLayoutTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild10KeyboardLayoutTests.swift"; sourceTree = "<group>"; };
 		DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardPerformanceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapKeyboardPerformanceTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000001 /* YapGlideDecoderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlideDecoderTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapGlideDecoderTests.swift"; sourceTree = "<group>"; };
@@ -823,6 +831,8 @@
 				DB18A0100000000000000002 /* YapEmojiRibbonView.swift */,
 				DB18A0100000000000000003 /* YapEmojiSearchViews.swift */,
 				DB18A0100000000000000004 /* YapEmojiPickerView.swift */,
+				DB18A0100000000000000005 /* YapNoteBridge.swift */,
+				DB18A0100000000000000006 /* YapNoteCardView.swift */,
 			);
 			name = Keyboard;
 			sourceTree = "<group>";
@@ -921,6 +931,7 @@
 				D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */,
 				DB18A0100000000000000010 /* YapKeyboardHandsTests.swift */,
 				DB18A0100000000000000014 /* YapEmojiPickerTests.swift */,
+				DB18A0100000000000000015 /* YapNoteCardTests.swift */,
 				DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */,
 				DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */,
 				DB11A1000000000000000001 /* YapGlideDecoderTests.swift */,
@@ -1343,6 +1354,8 @@
 				DB18A0200000000000000002 /* YapEmojiRibbonView.swift in Sources */,
 				DB18A0200000000000000003 /* YapEmojiSearchViews.swift in Sources */,
 				DB18A0200000000000000004 /* YapEmojiPickerView.swift in Sources */,
+				DB18A0200000000000000005 /* YapNoteBridge.swift in Sources */,
+				DB18A0200000000000000006 /* YapNoteCardView.swift in Sources */,
 				E5735812D88C0F436FD458E1 /* YapRemoteMacSessionService.swift in Sources */,
 				D3B4A39C4F9950B9FA566B6A /* YapChangelogView.swift in Sources */,
 			);
@@ -1381,6 +1394,8 @@
 				DB18A0300000000000000002 /* YapEmojiRibbonView.swift in Sources */,
 				DB18A0300000000000000003 /* YapEmojiSearchViews.swift in Sources */,
 				DB18A0300000000000000004 /* YapEmojiPickerView.swift in Sources */,
+				DB18A0300000000000000005 /* YapNoteBridge.swift in Sources */,
+				DB18A0300000000000000006 /* YapNoteCardView.swift in Sources */,
 				54D6705E7D5ACEA76FA023A9 /* KeyboardViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1414,6 +1429,7 @@
 				D9A100000000000000000014 /* YapBuild9KeyboardCameraTests.swift in Sources */,
 				DB18A0200000000000000010 /* YapKeyboardHandsTests.swift in Sources */,
 				DB18A0200000000000000014 /* YapEmojiPickerTests.swift in Sources */,
+				DB18A0200000000000000015 /* YapNoteCardTests.swift in Sources */,
 				DAA100000000000000000011 /* YapBuild10KeyboardLayoutTests.swift in Sources */,
 				DAFE00000000000000000011 /* YapKeyboardPerformanceTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapGlideDecoderTests.swift in Sources */,
