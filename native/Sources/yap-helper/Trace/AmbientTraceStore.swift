@@ -52,6 +52,9 @@ final class AmbientTraceStore: @unchecked Sendable {
         var tokens: [String] = []
     }
 
+    /// What came in could not be kept now, and may be sent again.
+    struct NotKept: Error {}
+
     private struct Segment {
         var day: String
         var name: String
@@ -105,8 +108,8 @@ final class AmbientTraceStore: @unchecked Sendable {
     private var recognition: AmbientTraceRecognition? = AmbientTraceRecognition()
     /// The segment being written for each hour, and its key while it is sealed.
     private var writing: [String: (name: String, key: SymmetricKey?)] = [:]
-    /// The ids of the events of the days being written.
-    private var written: [String: Set<String>] = [:]
+    /// The events of the days being written: the newest `rev` there is a line for, by their ids.
+    private var written: [String: [String: Double]] = [:]
     private var lastRev: Double = 0
     /// Sealing failed with the vault on. What could not be saved for it waits in memory.
     private var cannotSeal = false
@@ -149,8 +152,12 @@ final class AmbientTraceStore: @unchecked Sendable {
             if vaultOn { lockSideFiles() } else { reopenSideFiles() }
             if isSession {
                 removeEveryDay()
-                // Memory is not what the vault is for: there is nothing on this Mac to unlock.
-                if vaultOn { events = [:] }
+                // Memory is not what the vault is for: there is nothing on this Mac to unlock. A day
+                // that could not be removed is sealed, or it is said that it cannot be.
+                if vaultOn {
+                    events = [:]
+                    sealAll()
+                }
                 loaded = true
             } else {
                 if vaultOn {
@@ -273,26 +280,27 @@ final class AmbientTraceStore: @unchecked Sendable {
                 // One after the other, whatever the clock does, so "since then" misses nothing.
                 event.rev = max(event.rev, lastRev + 0.001)
                 lastRev = event.rev
-                _ = put(event)
+                _ = try? put(event)
             }
             announce()
         }
     }
 
+    /// False for an event that is not for keeping, now or later. Throws when it is, and could not be.
     @discardableResult
-    private func put(_ raw: Event) -> Bool {
-        guard loaded, !cannotSeal, let event = AmbientTraceSanitizer.event(raw), event.expires > now().timeIntervalSince1970,
-              !forgotten.covers(event)
+    private func put(_ raw: Event) throws -> Bool {
+        guard let event = AmbientTraceSanitizer.event(raw), event.expires > now().timeIntervalSince1970, !forgotten.covers(event)
         else { return false }
+        guard loaded, !cannotSeal else { throw NotKept() }
         let hour = self.hour(of: event)
         guard retentionDays != 0 else { return keep(event) }
         do {
             let line = try JSONEncoder.trace.encode(event)
             let folder = try SessionFolder.create(at: root.appendingPathComponent(hour.day, isDirectory: true))
             let slot = "\(hour.day)/\(hour.hour)"
-            var ids = written[hour.day] ?? Set(segments(on: hour.day).flatMap { $0.lines.map(\.id) })
-            guard ids.contains(event.id) || ids.count < Self.maxEventsPerDay else { return false }
-            ids.insert(event.id)
+            var known = written[hour.day] ?? revs(on: hour.day)
+            guard known[event.id] != nil || known.count < Self.maxEventsPerDay else { return false }
+            known[event.id] = max(event.rev, known[event.id] ?? 0)
             var text = ""
             if writing[slot] == nil {
                 let name = "seg-\(hour.hour)-\(UUID().uuidString.prefix(8).lowercased())"
@@ -304,20 +312,32 @@ final class AmbientTraceStore: @unchecked Sendable {
                 }
                 writing[slot] = (name, key)
             }
-            guard let target = writing[slot] else { return false }
+            guard let target = writing[slot] else { throw NotKept() }
             let payload = try target.key.map { try Self.seal(line, id: event.id, day: hour.day, name: target.name, key: $0) }
                 ?? String(decoding: line, as: UTF8.self)
             text += Line(id: event.id, rev: event.rev, expires: event.expires, payload: payload).text
             try folder.append(Data(text.utf8), to: target.name, sync: false)
-            written[hour.day] = ids
+            written[hour.day] = known
         } catch {
             // Nothing readable is written instead.
             writing["\(hour.day)/\(hour.hour)"] = nil
             Log.info("trace: an event was not kept (code=\(AmbientVault.failureCode(error)))")
-            return false
+            throw error
         }
         if !vaultOn || unlockedDay == hour.day { keep(event) }
         return true
+    }
+
+    private func revs(on day: String) -> [String: Double] {
+        Dictionary(segments(on: day).flatMap { $0.lines.map { ($0.id, $0.rev) } }, uniquingKeysWith: max)
+    }
+
+    /// Whether there is a line for it, sealed or not. An iPhone sends everything again when not all of
+    /// it could be kept.
+    private func isWritten(_ event: Event) -> Bool {
+        let day = hour(of: event).day
+        if written[day] == nil { written[day] = revs(on: day) }
+        return written[day]?[event.id].map { $0 >= event.rev } ?? false
     }
 
     /// In memory, unless something newer is there.
@@ -376,6 +396,8 @@ final class AmbientTraceStore: @unchecked Sendable {
     /// Takes lines out of every segment that has them, and the segment with its last one.
     private func drop(_ isGone: (Line, Segment) -> Bool) {
         for day in dayNames() {
+            // It may hold the same lines.
+            if let folder = try? SessionFolder(root).openSubfolder(day) { try? removeDrafts(in: folder) }
             for segment in segments(on: day) {
                 let kept = segment.lines.filter { !isGone($0, segment) }
                 guard kept.count < segment.lines.count else { continue }
@@ -385,6 +407,7 @@ final class AmbientTraceStore: @unchecked Sendable {
     }
 
     private func rewrite(_ segment: Segment, lines: [Line]) {
+        written[segment.day] = nil
         do {
             let folder = try SessionFolder(root.appendingPathComponent(segment.day, isDirectory: true))
             guard !lines.isEmpty else {
@@ -427,11 +450,12 @@ final class AmbientTraceStore: @unchecked Sendable {
     }
 
     private func removeEveryDay() {
-        writing = [:]
+        (writing, written) = ([:], [:])
         for day in dayNames() { remove(day: day) }
     }
 
     private func remove(day: String) {
+        written[day] = nil
         do {
             let folder = try SessionFolder(root)
             if let inside = folder.subfolder(day) { for name in try inside.names() { try inside.remove(name) } }
@@ -508,53 +532,78 @@ final class AmbientTraceStore: @unchecked Sendable {
             try openSideFiles(rowKeys)
             if vaultOn { letGoOfPlaces() }
             announce()
-            return keys.isEmpty ? 0 : try convert { keys[$0.day + "/" + $0.name] }
+            return keys.isEmpty ? 0 : try openForGood { keys[$0.day + "/" + $0.name] }
         }
     }
 
-    private func seal() throws -> Int { try convert(opening: nil) }
+    /// Seals every segment that is readable, and removes what a write that was cut short left behind.
+    /// Returns only when nothing readable is left. What cannot be looked into may be readable, so it
+    /// counts as that, and does not keep the others from being sealed.
+    private func seal() throws -> Int {
+        var count = 0
+        var failure: Error?
+        func attempt(_ body: () throws -> Void) { do { try body() } catch { failure = failure ?? error } }
+        for day in try days() {
+            attempt {
+                let folder = try SessionFolder(root).openSubfolder(day)
+                attempt { try removeDrafts(in: folder) }
+                for name in try folder.names().sorted() where name.hasPrefix("seg-") {
+                    attempt {
+                        let segment = Self.segment(try folder.read(name), day: day, name: name)
+                        guard segment.envelope == nil else { return }
+                        let key = SymmetricKey(size: .bits256)
+                        var text = try header(for: key, day: day, name: name)
+                        for var line in segment.lines {
+                            line.payload = try Self.seal(Data(line.payload.utf8), id: line.id, day: day, name: name, key: key)
+                            text += line.text
+                        }
+                        // In one step, so there is never a sealed copy and a readable one.
+                        try folder.write(Data(text.utf8), to: name)
+                        writing = writing.filter { $0.value.name != name }
+                        count += 1
+                    }
+                }
+            }
+        }
+        if count > 0 { wereConverted() }
+        if let failure { throw failure }
+        return count
+    }
+
+    private func removeDrafts(in folder: SessionFolder) throws {
+        for name in try folder.names() where name.hasPrefix(".seg-") && name.hasSuffix(".tmp") { try folder.remove(name) }
+    }
+
+    private func wereConverted() {
+        if vaultOn { events = [:] } else { loadEvents() }
+        announce()
+    }
 
     private func sealAll() {
         do { _ = try seal() } catch { sealingFailed(error) }
     }
 
-    /// Seals what is readable or, given `key`, opens for good every segment that has one.
-    private func convert(opening key: ((Segment) -> SymmetricKey?)?) throws -> Int {
+    /// Makes every sealed segment there is a key for readable.
+    private func openForGood(_ key: (Segment) -> SymmetricKey?) throws -> Int {
         var count = 0
         for day in dayNames() {
-            for segment in segments(on: day) where (segment.envelope == nil) == (key == nil) {
-                let folder = try SessionFolder(root.appendingPathComponent(day, isDirectory: true))
-                var text: String
-                if key == nil {
-                    let key = SymmetricKey(size: .bits256)
-                    text = try header(for: key, day: day, name: segment.name)
-                    for var line in segment.lines {
-                        line.payload = try Self.seal(
-                            Data(line.payload.utf8), id: line.id, day: day, name: segment.name, key: key)
-                        text += line.text
-                    }
-                } else {
-                    guard let key = key?(segment) else { continue }
-                    text = ""
-                    for line in segment.lines {
-                        guard let event = Self.open(line, in: segment, key: key) else { throw AmbientVaultError.decryptionFailed }
-                        // Sent again by an iPhone while what was forgotten was locked.
-                        if forgotten.covers(event) { continue }
-                        text += Line(
-                            id: line.id, rev: line.rev, expires: line.expires,
-                            payload: String(decoding: try JSONEncoder.trace.encode(event), as: UTF8.self)).text
-                    }
+            for segment in segments(on: day) where segment.envelope != nil {
+                guard let key = key(segment) else { continue }
+                var text = ""
+                for line in segment.lines {
+                    guard let event = Self.open(line, in: segment, key: key) else { throw AmbientVaultError.decryptionFailed }
+                    // Sent again by an iPhone while what was forgotten was locked.
+                    if forgotten.covers(event) { continue }
+                    text += Line(
+                        id: line.id, rev: line.rev, expires: line.expires,
+                        payload: String(decoding: try JSONEncoder.trace.encode(event), as: UTF8.self)).text
                 }
-                // In one step, so there is never a sealed copy and a readable one.
-                try folder.write(Data(text.utf8), to: segment.name)
+                try SessionFolder(root.appendingPathComponent(day, isDirectory: true)).write(Data(text.utf8), to: segment.name)
                 writing = writing.filter { $0.value.name != segment.name }
                 count += 1
             }
         }
-        if count > 0 {
-            if vaultOn { events = [:] } else { loadEvents() }
-            announce()
-        }
+        if count > 0 { wereConverted() }
         return count
     }
 
@@ -609,27 +658,35 @@ final class AmbientTraceStore: @unchecked Sendable {
         }
     }
 
-    private func dayNames() -> [String] {
-        guard let folder = try? SessionFolder(root), let names = try? folder.names() else { return [] }
-        return names.filter { date(of: $0) != nil }.sorted()
+    /// The days there are. Throws when that cannot be told: none is not the same.
+    private func days() throws -> [String] {
+        let folder: SessionFolder
+        do { folder = try SessionFolder(root) } catch SessionFolder.Failure.io(ENOENT) { return [] }
+        return try folder.names().filter { date(of: $0) != nil }.sorted()
     }
 
+    /// The days that can be reached. Not to be relied on for there being nothing else.
+    private func dayNames() -> [String] { (try? days()) ?? [] }
+
+    /// The segments that can be read, and no word of the others.
     private func segments(on day: String) -> [Segment] {
         guard let folder = try? SessionFolder(root).subfolder(day), let names = try? folder.names() else { return [] }
         return names.filter { $0.hasPrefix("seg-") }.sorted().compactMap { name in
-            guard let data = try? folder.read(name) else { return nil }
-            var rows = String(decoding: data, as: UTF8.self).split(separator: "\n")
-            var envelope: AmbientVaultEnvelope?
-            if let first = rows.first, first.hasPrefix("#\t") {
-                rows.removeFirst()
-                // Without its key nothing in it can be read, and still any of it can be forgotten.
-                envelope = Data(base64Encoded: String(first.dropFirst(2)))
-                    .flatMap { try? JSONDecoder().decode(AmbientVaultEnvelope.self, from: $0) }
-                    ?? AmbientVaultEnvelope(
-                        sessionId: "", keyId: "", ephemeralPublicKey: Data(), wrappedDEK: Data(), createdAt: "")
-            }
-            return Segment(day: day, name: name, envelope: envelope, lines: rows.compactMap(Line.init))
+            (try? folder.read(name)).map { Self.segment($0, day: day, name: name) }
         }
+    }
+
+    private static func segment(_ data: Data, day: String, name: String) -> Segment {
+        var rows = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        var envelope: AmbientVaultEnvelope?
+        if let first = rows.first, first.hasPrefix("#\t") {
+            rows.removeFirst()
+            // Without its key nothing in it can be read, and still any of it can be forgotten.
+            envelope = Data(base64Encoded: String(first.dropFirst(2)))
+                .flatMap { try? JSONDecoder().decode(AmbientVaultEnvelope.self, from: $0) }
+                ?? AmbientVaultEnvelope(sessionId: "", keyId: "", ephemeralPublicKey: Data(), wrappedDEK: Data(), createdAt: "")
+        }
+        return Segment(day: day, name: name, envelope: envelope, lines: rows.compactMap(Line.init))
     }
 
     // MARK: - Places and what was forgotten, on disk
@@ -721,7 +778,10 @@ final class AmbientTraceStore: @unchecked Sendable {
         if let failure { throw failure }
         guard vaultOn else { return }
         if !unsavedPlaces.isEmpty {
-            try save(unsavedPlaces, to: .places, readable: false)
+            // While they are open this takes the place of the rows they came from, so it has to be all
+            // of them, and not the changed ones alone.
+            if placesOpen { merge(unsavedPlaces) }
+            try save(placesOpen ? savedPlaces : unsavedPlaces, to: .places, readable: false)
             unsavedPlaces = []
         }
         if isForgottenUnsaved {
@@ -915,12 +975,17 @@ final class AmbientTraceStore: @unchecked Sendable {
     ///
     /// - Parameters:
     ///   - deviceId: the paired iPhone's own id. Events of any other device are not taken from it.
-    ///   - keeps: whether Trace is on here, and events may be kept and sent. Forgetting always works.
+    ///   - keeps: whether Trace is on here, and events and places may be kept and sent. Forgetting always
+    ///     works.
+    /// - Throws: when an event that is for keeping could not be. The iPhone has to be told, or it would
+    ///   never send it again. What it asked to be forgotten is forgotten, and that and the places it
+    ///   sends each time.
     func exchange(
         _ request: AmbientTraceSyncRequest, deviceId: String, macId: String, macName: String, keeps: Bool,
         keepsDeviceEvents: Bool
-    ) -> AmbientTraceSyncResponse {
-        queue.sync {
+    ) throws -> AmbientTraceSyncResponse {
+        try queue.sync {
+            defer { announce() }
             sealAgain()
             let time = now().timeIntervalSince1970
             let before = forgotten
@@ -936,17 +1001,16 @@ final class AmbientTraceStore: @unchecked Sendable {
                 let newer = request.places.filter { $0.rev > known[$0.id] ?? 0 }
                 if !newer.isEmpty { keep(newer.map { SavedPlace(name: $0) }) }
             }
-            if keeps, loaded {
+            if keeps {
                 let limit = AmbientTraceSyncRequest.maxEvents
                 for event in request.events.prefix(limit)
                 where PhoneSyncText.sameID(event.deviceId, deviceId) && !event.deviceClass.isMac && event.start < time + 86_400
-                    && (event.device == nil || keepsDeviceEvents) && event.rev > (events[event.id]?.rev ?? 0)
+                    && (event.device == nil || keepsDeviceEvents) && event.rev > (events[event.id]?.rev ?? 0) && !isWritten(event)
                 {
-                    put(event)
+                    try put(event)
                 }
             }
             pruneNow()
-            announce()
 
             var response = AmbientTraceSyncResponse(macId: macId, macName: macName, cursor: request.cursor)
             (response.forgotten, response.forgottenRanges) = forgotten.newest
@@ -955,9 +1019,10 @@ final class AmbientTraceStore: @unchecked Sendable {
                 response.locked = true
                 return response
             }
+            guard keeps else { return response }
             response.places = Array(savedPlaces.map(\.name).prefix(AmbientTraceSyncRequest.maxPlaces))
             // `session` never leaves this Mac's memory.
-            guard keeps, retentionDays != 0 else { return response }
+            guard retentionDays != 0 else { return response }
             let mine = visible().filter { $0.deviceId == macId && $0.rev > request.cursor }.sorted { $0.rev < $1.rev }
             // Half of what a body may hold: an event is a few hundred bytes, and places come too.
             var room = AmbientTraceSyncRequest.maxBodyBytes / 2

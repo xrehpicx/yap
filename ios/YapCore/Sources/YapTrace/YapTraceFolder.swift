@@ -7,7 +7,8 @@ import Foundation
 /// a file is replaced whole by a rename, protected before there is anything in it. One that others
 /// may read, or that is protected less, is put right before a byte of it is read, or is not read.
 ///
-/// A file here cannot be read while the iPhone is locked, and can still be replaced or added then.
+/// A file here cannot be read while the iPhone is locked, and one can still be added then. It could be
+/// replaced as well, which is for the store to refuse.
 struct YapTraceFolder: Sendable {
     enum Contents: Equatable {
         case data(Data)

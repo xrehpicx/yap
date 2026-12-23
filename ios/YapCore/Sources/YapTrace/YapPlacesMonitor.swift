@@ -113,6 +113,22 @@ public final class YapPlacesMonitor {
         guard store.isReadable else { return store.hold(visit) }
         let settings = store.settings
         guard settings.isOn, settings.places else { return }
+        // `session` has nothing to lose with Yap.
+        if since == nil, !settings.isSession {
+            guard !store.isClosed else {
+                store.hold(visit)
+                // What may not go on here does not wait.
+                if visit.left != nil { return follow(.record) }
+                guard case .named(let id) = visit.name, let name = store.places.first(where: { $0.name.id == id })?.name
+                else { return follow(.record) }
+                return follow(name.policy)
+            }
+            // The ones that waited came first.
+            if store.hasHeldVisits {
+                catchUp()
+                guard isRunning, !store.isPrivacyLocked else { return }
+            }
+        }
         var place: YapTraceEvent.Place
         var policy = YapTracePlaceName.Policy.record
         let me = identity()

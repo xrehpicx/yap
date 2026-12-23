@@ -56,7 +56,17 @@ public struct YapTraceSyncClient: Sendable {
                 let movedOn = !response.events.isEmpty && response.cursor > body.cursor
                 guard moreToSend || (response.more && movedOn) else { break }
             } catch let error as YapPeerSyncError {
-                if case .server(let status, _) = error, status == 404 || status == 405 { return .notSupported }
+                guard case .server(let status, _) = error else { return .failed(error) }
+                if status == 404 || status == 405 { return .notSupported }
+                // It could not keep the events. They stay unsent, and what else it has to say does not
+                // wait for them: that it is locked, and what was forgotten there.
+                if status == 503, !body.events.isEmpty, !Task.isCancelled {
+                    var rest = body
+                    rest.events = []
+                    if let response = try? await send(rest, to: endpoint, token: token) {
+                        store.apply(response, to: rest, mac: mac)
+                    }
+                }
                 return .failed(error)
             } catch {
                 return .failed(.badResponse)

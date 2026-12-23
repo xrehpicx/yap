@@ -29,13 +29,26 @@ extension PhoneSyncEngine {
             return .error(400, "Invalid JSON body")
         }
         let before = await trace.state()
-        var response = trace.store.exchange(
-            body, deviceId: device.deviceId, macId: macId, macName: macName, keeps: before.enabled,
-            keepsDeviceEvents: before.keepsDeviceEvents)
-        // The switch may have been flipped while this was put together.
-        if await trace.state().vaultLocked || before.vaultLocked {
-            response.locked = true
+        var response: AmbientTraceSyncResponse
+        do {
+            response = try trace.store.exchange(
+                body, deviceId: device.deviceId, macId: macId, macName: macName, keeps: before.enabled,
+                keepsDeviceEvents: before.keepsDeviceEvents)
+        } catch {
+            Log.info("phone sync: trace not kept (code=\(AmbientVault.failureCode(error)))")
+            // Forgetting worked, and does not wait for the rest.
+            var heard = body
+            heard.events = []
+            if before.enabled { await trace.received(heard, connection.isSameNetwork) }
+            // Not a 200: the iPhone goes on from there, and would never send these again.
+            return .error(503, "Trace could not be saved on this Mac")
+        }
+        // Either switch may have been flipped while this was put together.
+        let after = await trace.state()
+        response.locked = response.locked || before.vaultLocked || after.vaultLocked
+        if response.locked || !after.enabled {
             response.events = []
+            response.places = []
             response.more = false
             response.cursor = body.cursor
         }

@@ -54,7 +54,8 @@ public struct YapTraceSettings: Codable, Equatable, Sendable {
 /// memory. What was asked to be forgotten still goes, and what waits goes on waiting.
 ///
 /// A file that is damaged is not taken for an empty one. It is left as it is and nothing is written
-/// over it, and Trace does without, or stands still, until somebody has it deleted.
+/// over it, and Trace does without, or stands still, until somebody has it deleted. Nor is anything
+/// written over one that cannot be read just now: what it was to say stays in memory until `open`.
 ///
 /// Any thread.
 public final class YapTraceStore: @unchecked Sendable {
@@ -117,6 +118,8 @@ public final class YapTraceStore: @unchecked Sendable {
     private var hasPlaces = false
     /// The files that are there and make no sense.
     private var damaged: Set<String> = []
+    /// The files that say less than what is in memory, because they could not be written.
+    private var unsaved: Set<String> = []
     /// Privacy Lock was looked at for what is being done now, which is done whole or not at all.
     private var isDecided = false
     private var isOutOfBackups = false
@@ -214,6 +217,7 @@ public final class YapTraceStore: @unchecked Sendable {
         placesFile = PlacesFile()
         (isOpen, hasPlaces) = (false, false)
         damaged.formIntersection(["settings.json"])
+        unsaved.formIntersection(["settings.json"])
     }
 
     private func endStay(_ stay: YapTraceEvent, at end: Double) {
@@ -276,11 +280,14 @@ public final class YapTraceStore: @unchecked Sendable {
     public func open() {
         let changed: Bool = locked {
             guard loadSettings() else { return false }
+            if unsaved.contains("settings.json") { write(settingsValue, "settings.json") }
             guard mayWork() else {
                 pruneNow()
                 return false
             }
-            return loadPlaces() && load()
+            guard loadPlaces(), load() else { return false }
+            saveAgain()
+            return true
         }
         if changed { onChange?() }
     }
@@ -310,6 +317,11 @@ public final class YapTraceStore: @unchecked Sendable {
             guard isWhole, let forgotten = load(ForgottenFile(), "forgotten.json"), let known = load([String: Peer](), "sync.json")
             else { return false }
             (forgottenFile, peers) = (forgotten, known)
+            // Forgotten while its day could not be written.
+            for event in found.values where forgotten.forgotten.covers(event) {
+                found[event.id] = nil
+                unsaved.insert("days/\(dayName(event.start)).json")
+            }
             events.merge(found) { $0.rev >= $1.rev ? $0 : $1 }
             lastRev = max(lastRev, events.values.map(\.rev).filter { $0 < time + 86_400 }.max() ?? 0)
             isOpen = true
@@ -317,7 +329,7 @@ public final class YapTraceStore: @unchecked Sendable {
         var filed: [String] = []
         for name in names(in: "inbox") {
             guard case .value(let event) = look(YapTraceEvent.self, "inbox/\(name)") else { continue }
-            keep(event)
+            if !forgottenFile.forgotten.covers(event) { keep(event) }
             filed.append(name)
         }
         pruneNow()
@@ -326,10 +338,29 @@ public final class YapTraceStore: @unchecked Sendable {
         return true
     }
 
+    /// What could not be written when it changed.
+    private func saveAgain() {
+        if unsaved.contains("places.json") { savePlaces() }
+        guard isOpen, !settingsValue.isSession else { return }
+        if unsaved.contains("forgotten.json") { write(forgottenFile, "forgotten.json") }
+        if unsaved.contains("sync.json") { savePeers() } else if unsaved.contains(where: { $0.hasPrefix("days/") }) { saveDays() }
+    }
+
     // MARK: - Visits that wait
 
     /// The settings and the places can be read, so it is known what a visit is to them.
     var isReadable: Bool { locked { hasSettings && hasPlaces } }
+
+    /// The places are in memory, and could not be written now: the iPhone was locked since they were
+    /// read. What a visit comes to would be lost with Yap, so the visit itself waits on disk.
+    var isClosed: Bool {
+        locked {
+            guard case .unreadable = look(PlacesFile.self, "places.json") else { return false }
+            return true
+        }
+    }
+
+    var hasHeldVisits: Bool { locked { !names(in: "visits").isEmpty } }
 
     /// Whether visits are listened to, which can be told also when nothing here can be read.
     public private(set) var listensToVisits: Bool {
@@ -373,7 +404,7 @@ public final class YapTraceStore: @unchecked Sendable {
     /// Under Privacy Lock none is read, and coming on in between it leaves the others where they are.
     func fileHeldVisits(_ file: (HeldVisit) -> Void) {
         locked {
-            guard mayWork(), hasSettings, hasPlaces else { return }
+            guard mayWork(), hasSettings, hasPlaces, !isClosed else { return }
             for name in names(in: "visits") {
                 guard mayWork() else { return }
                 guard case .value(let visit) = look(YapTraceVisit.self, "visits/\(name)") else { continue }
@@ -410,6 +441,7 @@ public final class YapTraceStore: @unchecked Sendable {
 
     private func record(_ new: [YapTraceEvent]) {
         guard settingsValue.isOn else { return }
+        var noted: [YapTraceEvent] = []
         for event in new {
             var event = event
             event.rev = max(event.rev, lastRev + 0.001)
@@ -417,9 +449,11 @@ public final class YapTraceStore: @unchecked Sendable {
             else { continue }
             lastRev = clean.rev
             keep(clean)
-            if !settingsValue.isSession, !isOpen { write(clean, "inbox/\(clean.id).json") }
+            noted.append(clean)
         }
-        if isOpen { saveDays() }
+        if isOpen, saveDays() { return }
+        guard !settingsValue.isSession else { return }
+        for event in noted { write(event, "inbox/\(event.id).json") }
     }
 
     private func keep(_ event: YapTraceEvent) {
@@ -480,6 +514,11 @@ public final class YapTraceStore: @unchecked Sendable {
         guard !settingsValue.isSession else { return }
         write(forgottenFile, "forgotten.json")
         saveDays()
+        for name in names(in: "inbox") {
+            if case .value(let event) = look(YapTraceEvent.self, "inbox/\(name)"), forgottenFile.forgotten.covers(event) {
+                remove("inbox/\(name)")
+            }
+        }
     }
 
     // MARK: - Retention
@@ -516,12 +555,21 @@ public final class YapTraceStore: @unchecked Sendable {
         var isSaved = true
         let days = Dictionary(grouping: events.values) { dayName($0.start) + ".json" }
         for name in names(in: "days") where days[name] == nil {
-            if case .damaged = look([YapTraceEvent].self, "days/\(name)") { continue }
-            remove("days/\(name)")
+            switch look([YapTraceEvent].self, "days/\(name)") {
+            case .damaged: continue
+            case .unreadable:
+                unsaved.insert("days/\(name)")
+                isSaved = false
+            case .value, .missing: remove("days/\(name)")
+            }
         }
         for (name, day) in days {
             let day = day.sorted { ($0.start, $0.id) < ($1.start, $1.id) }
-            if load([YapTraceEvent](), "days/\(name)") != day { isSaved = write(day, "days/\(name)") && isSaved }
+            if load([YapTraceEvent](), "days/\(name)") == day {
+                unsaved.remove("days/\(name)")
+            } else {
+                isSaved = write(day, "days/\(name)") && isSaved
+            }
         }
         return isSaved
     }
@@ -693,9 +741,8 @@ public final class YapTraceStore: @unchecked Sendable {
             }
             pruneNow()
             if forgottenFile.forgotten != before { erase() }
-            saveDays()
             peers[mac] = peer
-            write(peers, "sync.json")
+            savePeers()
         }
         onChange?()
     }
@@ -707,11 +754,15 @@ public final class YapTraceStore: @unchecked Sendable {
                 guard let gone = peers.removeValue(forKey: mac) else { return }
                 events = events.filter { $0.value.deviceId != gone.macId }
                 guard !settingsValue.isSession else { return }
-                saveDays()
-                write(peers, "sync.json")
+                savePeers()
             }
         }
         onChange?()
+    }
+
+    /// The days first: a Mac is not asked again for what is before its cursor.
+    private func savePeers() {
+        if saveDays() { write(peers, "sync.json") } else { unsaved.insert("sync.json") }
     }
 
     // MARK: - Damage
@@ -731,8 +782,7 @@ public final class YapTraceStore: @unchecked Sendable {
             savePlaces()
             if isOpen, !settingsValue.isSession {
                 write(forgottenFile, "forgotten.json")
-                write(peers, "sync.json")
-                saveDays()
+                savePeers()
             }
         }
         onChange?()
@@ -778,6 +828,7 @@ public final class YapTraceStore: @unchecked Sendable {
     private func remove(_ name: String) {
         folder.remove(name)
         damaged = damaged.filter { $0 != name && !$0.hasPrefix(name + "/") }
+        unsaved = unsaved.filter { $0 != name && !$0.hasPrefix(name + "/") }
     }
 
     private func names(in name: String) -> [String] {
@@ -793,10 +844,19 @@ public final class YapTraceStore: @unchecked Sendable {
         }
     }
 
-    /// Never over a file that is damaged.
+    /// Never over a file that is damaged, and never over one that cannot be read, which may be.
     @discardableResult
     private func write<Value: Codable>(_ value: Value, _ name: String) -> Bool {
-        if case .damaged = look(Value.self, name) { return false }
+        let isSaved = replace(name, with: value)
+        if isSaved { unsaved.remove(name) } else { unsaved.insert(name) }
+        return isSaved
+    }
+
+    private func replace<Value: Codable>(_ name: String, with value: Value) -> Bool {
+        switch look(Value.self, name) {
+        case .damaged, .unreadable: return false
+        case .value, .missing: break
+        }
         do {
             if !isOutOfBackups {
                 // Before the first word is in it, at every launch: a restored folder is an ordinary one.

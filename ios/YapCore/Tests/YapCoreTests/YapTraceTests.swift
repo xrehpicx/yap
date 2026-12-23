@@ -49,8 +49,12 @@ private actor Mac: YapSyncTransport {
     private(set) var requests: [YapTraceSyncRequest] = []
     private(set) var largest = 0
     private var meanwhile: (@Sendable () -> Void)?
+    private var refusesEvents = false
 
-    func answer(_ responses: [YapTraceSyncResponse], status: Int = 200, meanwhile: (@Sendable () -> Void)? = nil) {
+    func answer(
+        _ responses: [YapTraceSyncResponse], status: Int = 200, refusesEvents: Bool = false, meanwhile: (@Sendable () -> Void)? = nil
+    ) {
+        self.refusesEvents = refusesEvents
         self.responses = responses
         self.status = status
         self.meanwhile = meanwhile
@@ -62,6 +66,7 @@ private actor Mac: YapSyncTransport {
         largest = max(largest, request.body.count)
         requests.append(try JSONDecoder().decode(YapTraceSyncRequest.self, from: request.body))
         meanwhile?()
+        if refusesEvents, requests.last?.events.isEmpty == false { return YapHTTPResponse(status: 503, body: Data("{}".utf8)) }
         guard status == 200 else { return YapHTTPResponse(status: status, body: Data("{}".utf8)) }
         let answer = responses.isEmpty ? YapTraceSyncResponse(macId: "mac", macName: "Mac Studio") : responses.removeFirst()
         return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(answer))
@@ -570,6 +575,116 @@ final class YapTraceTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: other.path)[.posixPermissions] as? Int, 0o644)
     }
 
+    /// As with the iPhone locked, or a file whose protection cannot be put right any more.
+    private func setReadable(_ isReadable: Bool, _ names: some Sequence<String>) throws {
+        for name in names {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: isReadable ? 0o600 : 0], ofItemAtPath: root.appendingPathComponent(name).path)
+        }
+    }
+
+    func testAFileThatCanNoLongerBeReadIsNeitherWrittenOverNorRemoved() async throws {
+        let store = filled()
+        let mac = Mac()
+        await mac.answer([YapTraceSyncResponse(macId: "mac", macName: "Mac", cursor: nine + 90, events: [work("Xcode", 0, 90)])])
+        _ = await exchange(store, mac)
+        let names = files().keys.filter { !$0.hasPrefix("visits/") }, before = files()
+        XCTAssertEqual(Set(names), ["settings.json", "places.json", "forgotten.json", "sync.json", "days/2026-12-23.json"])
+        try setReadable(false, names)
+        // Everything that writes or removes.
+        store.update { $0.showsWorkInAll = true }
+        _ = named("Gym", in: store)
+        store.setCurrentStay(place("Mitte", 0))
+        store.write([place("Spandau", 300, 400)])
+        await mac.answer([YapTraceSyncResponse(
+            macId: "mac", macName: "Mac", cursor: nine + 500, events: [work("Safari", 100, 500)], forgotten: ["y"])])
+        _ = await exchange(store, mac)
+        store.prune()
+        let forgotten = try XCTUnwrap(store.allEvents.first { $0.place?.label == "Wedding" })
+        store.forget(ids: [forgotten.id])
+        try setReadable(true, names)
+        for name in names { XCTAssertEqual(files()[name], before[name], name) }
+
+        // Yap ends here. What this iPhone noted waited beside its day, and the Mac is asked again.
+        let killed = again()
+        killed.open()
+        XCTAssertTrue(killed.allEvents.contains { $0.place?.label == "Spandau" })
+        XCTAssertEqual(killed.request(for: "paired", identity: phone)?.body.cursor, nine + 90)
+
+        // Or it goes on, and what was refused is written now that it can be seen what is there.
+        store.open()
+        let next = again()
+        next.open()
+        XCTAssertTrue(next.settings.showsWorkInAll)
+        XCTAssertEqual(Set(next.places.map(\.name.label)), ["Office", "Gym"])
+        XCTAssertEqual(next.currentStay?.place?.label, "Mitte")
+        XCTAssertEqual(Set(next.allEvents.compactMap { $0.place?.label }), ["Mitte", "Spandau"])
+        XCTAssertEqual(Set(next.allEvents.compactMap { $0.work?.app }), ["Xcode", "Safari"])
+        XCTAssertEqual(next.request(for: "paired", identity: phone)?.body.cursor, nine + 500)
+        XCTAssertFalse(files().values.contains { $0.contains("Wedding") })
+    }
+
+    func testADayThatCannotBeReadIsNotRemovedWithItsLastEvent() throws {
+        let store = makeStore()
+        store.open()
+        let one = place("Mitte", 0, 60)
+        store.write([one])
+        let day = "days/2026-12-23.json", before = files()[day]
+        XCTAssertNotNil(before)
+        try setReadable(false, [day])
+        store.forget(ids: [one.id])
+        XCTAssertEqual(store.allEvents, [])
+        try setReadable(true, [day])
+        XCTAssertEqual(files()[day], before)
+        // Forgotten all the same, also by another launch, and gone from the disk once it can be.
+        let next = again()
+        next.open()
+        XCTAssertEqual(next.allEvents, [])
+        XCTAssertNil(files()[day])
+    }
+
+    /// Read before the iPhone was locked, everything is in memory and nothing can be saved.
+    func testAVisitWithTheIPhoneLockedSinceSurvivesYapBeingEnded() throws {
+        for isEnded in [false, true] {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            let store = makeStore(), visits = Visits(), monitor = monitor(store, visits)
+            _ = named("Home", in: store)
+            _ = named("Gym", .pause, in: store)
+            _ = named("Office", in: store)
+            store.open()
+            func visit(_ label: String, from: Double, to: Double? = nil) {
+                visits.onVisit?(.init(
+                    name: .named(store.places.first { $0.name.label == label }!.name.id), tokens: ["t-\(label)"],
+                    arrived: Date(timeIntervalSince1970: nine + from), left: to.map { Date(timeIntervalSince1970: nine + $0) }))
+            }
+            visit("Home", from: 10)
+            let names = files().keys.filter { $0.hasSuffix(".json") }, before = files()
+            try setReadable(false, names)
+            clock.advance(1_000)
+            visit("Home", from: 10, to: 900)
+            clock.advance(100)
+            visit("Gym", from: 1_050)
+            XCTAssertEqual(monitor.policy, .pause, "a rule does not wait")
+            clock.advance(1_000)
+            visit("Gym", from: 1_050, to: 2_000)
+            XCTAssertEqual(monitor.policy, .record)
+            clock.advance(200)
+            visit("Office", from: 2_200)
+            try setReadable(true, names)
+            for name in names { XCTAssertEqual(files()[name], before[name], name) }
+
+            let next = isEnded ? again() : store
+            next.open()
+            let last = isEnded ? self.monitor(next, Visits()) : monitor
+            last.catchUp()
+            XCTAssertEqual(next.allEvents.map { $0.place?.label }, ["Home", "Office"], "\(isEnded)")
+            XCTAssertEqual(next.allEvents.map(\.end), [nine + 900, nil], "\(isEnded)")
+            XCTAssertEqual(next.currentStay?.place?.label, "Office", "\(isEnded)")
+            XCTAssertFalse(files().keys.contains { $0.hasPrefix("visits/") })
+        }
+    }
+
     // MARK: Damage
 
     func testADamagedFileIsNeitherTakenForEmptyNorWrittenOver() throws {
@@ -1062,11 +1177,31 @@ final class YapTraceTests: XCTestCase {
         await mac.answer([], status: 404)
         let missing = await exchange(store, mac)
         XCTAssertEqual(missing, .notSupported)
-        await mac.answer([], status: 500)
-        guard case .failed = await exchange(store, mac) else { return XCTFail("a 500 is a failure") }
+        // 503 is what a Mac says that could not keep what it was sent.
+        for status in [500, 503] {
+            await mac.answer([], status: status)
+            guard case .failed = await exchange(store, mac) else { return XCTFail("a \(status) is a failure") }
+            XCTAssertEqual(store.request(for: "paired", identity: phone)?.body.events.count, 1, "\(status)")
+        }
         await mac.answer([])
         let sent = await exchange(store, mac)
         XCTAssertEqual(sent, .done(sent: 1, received: 0, isLocked: false))
+        XCTAssertEqual(store.request(for: "paired", identity: phone)?.body.events.count, 0)
+    }
+
+    func testAMacThatCannotKeepWhatItIsSentIsStillHeardSayingItIsLocked() async {
+        let store = makeStore()
+        store.open()
+        let mac = Mac()
+        await mac.answer([YapTraceSyncResponse(macId: "mac", macName: "Mac", cursor: nine + 700, events: [work("Xcode", 0, 700)])])
+        _ = await exchange(store, mac)
+        store.write([place("Mitte", 0, 600)])
+        await mac.answer([YapTraceSyncResponse(macId: "mac", macName: "Mac", locked: true)], refusesEvents: true)
+        guard case .failed(.server(status: 503, _)) = await exchange(store, mac) else { return XCTFail("it was not kept") }
+        XCTAssertEqual(store.allEvents.map(\.kind), [.place], "what the Mac told goes")
+        XCTAssertEqual(store.request(for: "paired", identity: phone)?.body.events.count, 1, "and this is still to be sent")
+        let requests = await mac.requests
+        XCTAssertEqual(requests.map(\.events.count), [0, 1, 0])
     }
 
     func testAMacThatLocksTakesBackWhatItTold() async {
