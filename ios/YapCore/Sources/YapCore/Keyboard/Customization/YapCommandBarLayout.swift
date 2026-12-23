@@ -16,6 +16,8 @@ public enum YapCommandBarModule: String, CaseIterable, Codable, Identifiable, Se
     case toneDial
     case mathResult
     case clipboardPeek
+    case pocket
+    case reply
 
     public var id: String { rawValue }
 
@@ -30,6 +32,8 @@ public enum YapCommandBarModule: String, CaseIterable, Codable, Identifiable, Se
         case .toneDial: return "Tone Dial"
         case .mathResult: return "Math Result"
         case .clipboardPeek: return "Clipboard Peek"
+        case .pocket: return "Pocket"
+        case .reply: return "Reply"
         }
     }
 
@@ -37,7 +41,7 @@ public enum YapCommandBarModule: String, CaseIterable, Codable, Identifiable, Se
     var width: CGFloat {
         switch self {
         case .suggestions: return 0
-        case .mic, .tapeUndo, .snippets, .catchUp: return 40
+        case .mic, .tapeUndo, .snippets, .catchUp, .pocket, .reply: return 40
         case .cursorNudge: return 72
         case .toneDial: return 64
         case .mathResult, .clipboardPeek: return 84
@@ -45,11 +49,16 @@ public enum YapCommandBarModule: String, CaseIterable, Codable, Identifiable, Se
     }
 
     /// Shows what was said, copied or saved: not under Privacy Lock.
-    public var isPrivate: Bool { self == .catchUp || self == .clipboardPeek }
+    public var isPrivate: Bool {
+        switch self {
+        case .catchUp, .clipboardPeek, .pocket, .reply: return true
+        case .mic, .suggestions, .tapeUndo, .cursorNudge, .snippets, .toneDial, .mathResult: return false
+        }
+    }
 
     /// Which go first on a bar too narrow for all of them. The microphone never goes.
     static let givesWayOrder: [YapCommandBarModule] = [
-        .clipboardPeek, .cursorNudge, .toneDial, .catchUp, .snippets, .tapeUndo, .mathResult
+        .clipboardPeek, .cursorNudge, .toneDial, .catchUp, .reply, .pocket, .snippets, .tapeUndo, .mathResult
     ]
 }
 
@@ -82,7 +91,8 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
         YapCommandBarSlot(.mic), YapCommandBarSlot(.suggestions), YapCommandBarSlot(.snippets), YapCommandBarSlot(.catchUp),
         YapCommandBarSlot(.tapeUndo, isOn: false), YapCommandBarSlot(.cursorNudge, isOn: false),
         YapCommandBarSlot(.toneDial, isOn: false), YapCommandBarSlot(.mathResult, isOn: false),
-        YapCommandBarSlot(.clipboardPeek, isOn: false)
+        YapCommandBarSlot(.clipboardPeek, isOn: false),
+        YapCommandBarSlot(.pocket, isOn: false), YapCommandBarSlot(.reply, isOn: false)
     ]
     /// The suggestions are not squeezed under this.
     static let minimumSuggestionWidth: CGFloat = 132
@@ -172,10 +182,15 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
         public var canUndo: Bool
         public var hasMathResult: Bool
         public var hasClipboard: Bool
+        /// There is a Pocket draft, and it may be shown.
+        public var offersPocket: Bool
+        /// There is a message to answer.
+        public var offersReply: Bool
 
         public init(
             allowsSuggestions: Bool = true, showsExtras: Bool = true, isPrivacyLocked: Bool = false,
-            isSensitiveField: Bool = false, canUndo: Bool = false, hasMathResult: Bool = false, hasClipboard: Bool = false
+            isSensitiveField: Bool = false, canUndo: Bool = false, hasMathResult: Bool = false, hasClipboard: Bool = false,
+            offersPocket: Bool = false, offersReply: Bool = false
         ) {
             self.allowsSuggestions = allowsSuggestions
             self.showsExtras = showsExtras
@@ -184,6 +199,8 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
             self.canUndo = canUndo
             self.hasMathResult = hasMathResult
             self.hasClipboard = hasClipboard
+            self.offersPocket = offersPocket
+            self.offersReply = offersReply
         }
     }
 
@@ -199,6 +216,8 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
             case .catchUp: return context.showsExtras
             case .mathResult: return context.hasMathResult
             case .clipboardPeek: return context.hasClipboard
+            case .pocket: return context.offersPocket
+            case .reply: return context.offersReply
             }
         }.map(\.module)
     }

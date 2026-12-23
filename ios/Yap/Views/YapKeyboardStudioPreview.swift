@@ -504,7 +504,8 @@ struct YapStudioPainter {
         }
         // Every module with something to show, so it can be seen where it stands.
         let everything = YapCommandBarLayout.Context(
-            showsExtras: look.showsExtras, canUndo: true, hasMathResult: true, hasClipboard: true
+            showsExtras: look.showsExtras, canUndo: true, hasMathResult: true, hasClipboard: true,
+            offersPocket: true, offersReply: true
         )
         for place in layout.placements(in: everything, size: rest.size) {
             let rect = place.frame.offsetBy(dx: rest.minX, dy: rest.minY)
@@ -554,6 +555,8 @@ struct YapStudioPainter {
         case .toneDial: drawToneDial(in: rect, context: &context)
         case .mathResult: drawChip("= 42", in: rect, context: &context)
         case .clipboardPeek: drawChip("Copied", in: rect, context: &context)
+        case .pocket: symbol("tray.and.arrow.up", at: rect, size: 16, ink: bar.label, context: &context)
+        case .reply: symbol("arrowshape.turn.up.left", at: rect, size: 16, ink: bar.label, context: &context)
         }
     }
 

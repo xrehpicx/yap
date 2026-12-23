@@ -63,12 +63,17 @@ final class YapDeckGestures {
         var moved: CGFloat = 0
         var ended: (point: CGPoint, time: TimeInterval)?
         var selection: YapRadialPunctuationKey.Selection?
+        /// Silent & Fast Typing had nothing to do for its flick: it is not asked again.
+        var passes = false
     }
 
     private unowned let host: YapDeckGestureHost
     private var fingers: [Finger] = []
     private var leader = YapSpaceLeaderChordEngine()
     private var map = YapGestureMapConfig.default
+    /// What each gesture is for in this field: the user's map, and Silent & Fast Typing where
+    /// that leaves room.
+    private var owners: [YapKeyboardGesture: YapGestureAction] = [:]
     private var radialKey = YapRadialPunctuationKey.default
     /// Nothing is mapped, bound or on the deck.
     private var isIdle = true
@@ -94,13 +99,16 @@ final class YapDeckGestures {
         map = customization.gestures
         radialKey = customization.layout.radialKey
         if leader.config != customization.spaceLeader { leader.config = customization.spaceLeader }
-        isIdle = map.isEmpty && !leader.config.isEnabled && !hasActionKeys
+        owners = host.session.silent.gestureOwners(map: map)
+        isIdle = owners.isEmpty && !leader.config.isEnabled && !hasActionKeys
     }
 
     var nextDeadline: TimeInterval? {
         guard !isIdle else { return nil }
         return [repeatDeadline?.at, holdDeadline?.at, pairDeadline, singleTapDeadline].compactMap { $0 }.min()
     }
+
+    private func claims(_ gesture: YapKeyboardGesture) -> Bool { owners[gesture] != nil }
 
     private func index(of id: UInt64) -> Int? { fingers.firstIndex { $0.id == id } }
 
@@ -120,16 +128,17 @@ final class YapDeckGestures {
             fingers[0].role = .pair
             finger.role = .pair
             fingers.append(finger)
-            pairDeadline = min(fingers[0].began, time) + YapGestureResolver.twoFingerTapDuration
+            pairDeadline = min(fingers[0].began, time) + (claims(.twoFingerHold) && isOnLetters(fingers[0]) && isOnLetters(finger)
+                ? YapGestureResolver.holdDuration + 0.001 : YapGestureResolver.twoFingerTapDuration)
             return .taken
         }
         switch key.role {
         case .space:
             leader.began(at: point, time: time)
         case .delete:
-            let maps = map[.deleteUp] != .none || map[.deleteDown] != .none
+            let maps = claims(.deleteUp) || claims(.deleteDown)
             takenByDelete = maps ? characterBeforeCursor() : nil
-        case .return where map[.returnHold] != .none:
+        case .return where claims(.returnHold):
             holdDeadline = (id, time + YapGestureResolver.holdDuration)
         default: break
         }
@@ -159,10 +168,17 @@ final class YapDeckGestures {
 
     /// Two fingers on typing keys that came down as one, where a tap of two means something.
     private func isPair(with finger: Finger, role: YapKeyRole) -> Bool {
-        guard map[.twoFingerTap] != .none || map[.twoFingerDoubleTap] != .none, fingers.count == 1,
+        let taps = claims(.twoFingerTap) || claims(.twoFingerDoubleTap)
+        guard taps || claims(.twoFingerHold), fingers.count == 1,
               finger.began - fingers[0].began <= YapGestureResolver.twoFingerWindow, fingers[0].moved <= 10,
               case .typing(let first) = fingers[0].role else { return false }
-        return Self.isTyping(first) && Self.isTyping(role)
+        // Held, it is only for letters: Space held is the cursor.
+        return taps ? Self.isTyping(first) && Self.isTyping(role) : first == .character && role == .character
+    }
+
+    /// Whether the finger came down on a letter. With Space in it a pair is never held for anything.
+    private func isOnLetters(_ finger: Finger) -> Bool {
+        host.snapshot.hitKey(at: finger.origin)?.role == .character
     }
 
     private static func isTyping(_ role: YapKeyRole) -> Bool { role == .character || role == .space }
@@ -184,7 +200,10 @@ final class YapDeckGestures {
                 return .taken
             }
             if fingers[index].moved > 10, holdDeadline?.id == id { holdDeadline = nil }
-            guard let gesture = YapGestureResolver.flick(from: role, dx: dx, dy: dy) else { return .pass }
+            // Shorthand's flick is a quick one. Slower, the finger is on its way to a letter, or lost.
+            if role == .space, map[.spaceUp] == .none, dy <= -YapGestureResolver.flickDistance,
+               time - fingers[index].began >= YapSpaceLeaderChordEngine.holdDelay { fingers[index].passes = true }
+            guard !fingers[index].passes, let gesture = YapGestureResolver.flick(from: role, dx: dx, dy: dy) else { return .pass }
             return perform(gesture, by: index, at: time) ? .taken : .pass
         case .action(let key, _):
             let isInside = key.hitFrame.insetBy(dx: -8, dy: -8).contains(host.snapshot.clampedToDeck(point))
@@ -263,7 +282,10 @@ final class YapDeckGestures {
             return .pass
         case .pair:
             fingers[index].ended = (point, time)
-            finishPair(at: time)
+            let isTap = (claims(.twoFingerTap) || claims(.twoFingerDoubleTap))
+                && time - finger.began <= YapGestureResolver.twoFingerTapDuration
+            // One has lifted: they are not being held, and if it was no tap they are two letters.
+            if isTap { finishPair(at: time) } else { releasePair() }
         case .spent:
             fingers.remove(at: index)
         }
@@ -311,33 +333,54 @@ final class YapDeckGestures {
     /// then.
     private func perform(_ gesture: YapKeyboardGesture, by index: Int, at time: TimeInterval) -> Bool {
         let studio = host.session.studio
-        guard map[gesture] != .none,
-              let action = YapGestureResolver.action(for: gesture, map: map, context: studio.gestureContext()) else { return false }
+        guard let (action, answer) = resolve(gesture) else {
+            fingers[index].passes = owners[gesture]?.silentFeature != nil
+            return false
+        }
         let id = fingers[index].id
         host.withdraw(id, at: time)
         fingers[index].role = .spent
         if gesture == .deleteUp || gesture == .deleteDown, let taken = takenByDelete { studio.insert(taken) }
         takenByDelete = nil
         host.session.feedback.gestureRecognized()
-        studio.perform(action)
+        carryOut(action, answer)
         return true
+    }
+
+    /// What a gesture does here and now. Silent & Fast Typing says so before the finger is taken
+    /// from its key: with nothing to write out, Space is a space.
+    private func resolve(_ gesture: YapKeyboardGesture) -> (YapGestureAction, YapSilentAnswer)? {
+        let session = host.session
+        guard claims(gesture), let action = YapGestureResolver.action(
+            for: gesture, map: map, context: session.studio.gestureContext(), silent: session.silent.gate
+        ) else { return nil }
+        guard action.silentFeature != nil else { return (action, .pass) }
+        let answer = session.silent.answer(to: action)
+        return answer == .pass ? nil : (action, answer)
+    }
+
+    private func carryOut(_ action: YapGestureAction, _ answer: YapSilentAnswer) {
+        if action.silentFeature != nil {
+            host.session.silent.carryOut(action, answer)
+        } else {
+            host.session.studio.perform(action)
+        }
     }
 
     /// A second quick tap of Space, where that means something. The space the first one typed
     /// goes again: it was half of a gesture.
     private func isSecondTap(_ finger: Finger, at time: TimeInterval) -> Bool {
-        guard map[.spaceDoubleTap] != .none, finger.moved <= 10, time - finger.began < YapGestureResolver.twoFingerTapDuration
+        guard claims(.spaceDoubleTap), finger.moved <= 10, time - finger.began < YapGestureResolver.twoFingerTapDuration
         else { return false }
         guard spaceTaps.tapped(at: time) else { return false }
-        let studio = host.session.studio
-        guard let action = YapGestureResolver.action(for: .spaceDoubleTap, map: map, context: studio.gestureContext()) else { return false }
+        guard let (action, answer) = resolve(.spaceDoubleTap) else { return false }
         host.withdraw(finger.id, at: time)
         if host.session.coordinator.typingContext.text.last == " " {
             host.session.backspaceDown(now: time)
             host.session.backspaceUp(now: time)
         }
         host.session.feedback.gestureRecognized()
-        studio.perform(action)
+        carryOut(action, answer)
         return true
     }
 
@@ -353,7 +396,7 @@ final class YapDeckGestures {
         if isSecond {
             singleTapDeadline = nil
             performTap(.twoFingerDoubleTap)
-        } else if map[.twoFingerDoubleTap] == .none {
+        } else if !claims(.twoFingerDoubleTap) {
             pairTaps = YapTapCounter()
             performTap(.twoFingerTap)
         } else {
@@ -363,10 +406,25 @@ final class YapDeckGestures {
     }
 
     private func performTap(_ gesture: YapKeyboardGesture) {
-        let studio = host.session.studio
-        guard let action = YapGestureResolver.action(for: gesture, map: map, context: studio.gestureContext()) else { return }
+        guard let (action, answer) = resolve(gesture) else { return }
         host.session.feedback.gestureRecognized()
-        studio.perform(action)
+        carryOut(action, answer)
+    }
+
+    /// Both fingers are still where they landed. Returns whether that was for something.
+    private func performHold(at time: TimeInterval) -> Bool {
+        let pair = fingers.indices.filter { if case .pair = fingers[$0].role { return true } else { return false } }
+        guard pair.count == 2, pair.allSatisfy({ fingers[$0].ended == nil && isOnLetters(fingers[$0]) }),
+              let gesture = YapGestureResolver.twoFingerHold(
+                  began: fingers[pair[0]].began, fingers[pair[1]].began, now: time,
+                  moved: max(fingers[pair[0]].moved, fingers[pair[1]].moved)
+              ),
+              let (action, answer) = resolve(gesture) else { return false }
+        pairDeadline = nil
+        for index in pair { fingers[index].role = .spent }
+        host.session.feedback.gestureRecognized()
+        carryOut(action, answer)
+        return true
     }
 
     /// They were two quick letters after all: both are typed, in the order they landed.
@@ -399,7 +457,7 @@ final class YapDeckGestures {
                 _ = perform(gesture, by: index, at: now)
             }
         }
-        if let due = pairDeadline, due <= now { releasePair() }
+        if let due = pairDeadline, due <= now, !performHold(at: now) { releasePair() }
         if let due = singleTapDeadline, due <= now {
             singleTapDeadline = nil
             if pairTaps.isSingle(at: now) { performTap(.twoFingerTap) }

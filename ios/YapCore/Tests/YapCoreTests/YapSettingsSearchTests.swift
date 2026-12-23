@@ -182,7 +182,7 @@ final class YapSettingsSearchTests: XCTestCase {
             .hub: "SettingsTabView", .keyboard: "KeyboardSettingsView", .dictation: "DictationSettingsView",
             .ambient: "AmbientSettingsView", .alerts: "SettingsDetailViews", .vibes: "VibesSettingsView",
             .compute: "ComputeSettingsView", .privacy: "PrivacySettingsView",
-            .keyboardStudio: "YapKeyboardStudioView", .studioKeycaps: "YapStudioCraftView", .studioCanvas: "YapStudioCraftView",
+            .silentTyping: "YapSilentTypingSettingsView", .keyboardStudio: "YapKeyboardStudioView", .studioKeycaps: "YapStudioCraftView", .studioCanvas: "YapStudioCraftView",
             .studioErgonomics: "YapStudioDeckView", .studioCommandBar: "YapStudioDeckView", .studioVoice: "YapStudioVoiceView"
         ]
         for id in ids {

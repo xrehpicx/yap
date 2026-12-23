@@ -14,6 +14,7 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
     case keyboard
     case keyboardSandbox = "keyboard-sandbox"
     case keyboardThemes = "keyboard-themes"
+    case silentTyping = "silent-typing"
     case dictation
     case ambient
     case vibes
@@ -83,6 +84,7 @@ public extension YapSettingsCatalog {
     internal static let targets: [String: YapSettingsTarget] = {
         let appearance = "Appearance", typing = "Typing & Autocorrect", touch = "Touch, Sound & Feedback"
         let layout = "Voice & Layout", delivery = "Output & Delivery", cleanup = "Formatting & Repair"
+        let shorthand = "Shorthand", eyesFree = "Eyes-Free & One-Handed", sensors = "Sensors (Beta)"
         let covers = "Day Covers & Visual Capture", audio = "Audio Intelligence"
         let snaps = "Look & Snaps"
         func key(_ name: String, _ section: String?) -> YapSettingsTarget {
@@ -91,6 +93,9 @@ public extension YapSettingsCatalog {
         // The heading is the page in the Studio, which says more than the one on that page.
         func studio(_ screen: YapSettingsScreen, _ name: String) -> YapSettingsTarget {
             YapSettingsTarget(screen, "studio_\(name)", section: studioPages[screen])
+        }
+        func silent(_ name: String, _ section: String) -> YapSettingsTarget {
+            YapSettingsTarget(.silentTyping, "silent_\(name)", section: section)
         }
         return [
             "page.keyboard": .init(.keyboard),
@@ -175,6 +180,31 @@ public extension YapSettingsCatalog {
             "studio.landing": studio(.studioVoice, "landing"),
             "studio.micCap": studio(.studioVoice, "mic_cap"),
             "studio.micShutter": studio(.studioVoice, "mic_shutter"),
+
+            "silent": .init(.silentTyping),
+            "silent.expand": silent("expand", shorthand),
+            "silent.stubs": silent("stubs", shorthand),
+            "silent.telegraph": silent("telegraph", shorthand),
+            "silent.initials": silent("initials", shorthand),
+            "silent.safetyChips": silent("safety_chips", shorthand),
+            "silent.gist": silent("gist", shorthand),
+            "silent.pocket": silent("pocket", eyesFree),
+            "silent.pocketKeep": silent("pocket_keep", eyesFree),
+            "silent.burst": silent("burst", eyesFree),
+            "silent.burstTicks": silent("burst_ticks", eyesFree),
+            "silent.replyPad": silent("reply_pad", eyesFree),
+            "silent.replyAmbient": silent("reply_ambient", eyesFree),
+            "silent.murmur": silent("murmur", sensors),
+            "silent.murmurInhale": silent("murmur_inhale", sensors),
+            "silent.lipTaps": silent("lip_taps", sensors),
+            "silent.glance": silent("glance", sensors),
+            "silent.backbeat": silent("backbeat", sensors),
+            "silent.backbeatSensitivity": silent("backbeat_sensitivity", sensors),
+            "silent.calibrate": silent("calibrate", sensors),
+            "silent.yourStubs": silent("your_stubs", "Reset"),
+            "silent.pocketDrafts": silent("pocket_drafts", "Reset"),
+            "silent.emptyPocket": silent("empty_pocket", "Reset"),
+            "silent.reset": silent("reset", "Reset"),
 
             "keyboard.sandbox": .init(.keyboardSandbox),
             "keyboard.mode": key("default_mode", nil),

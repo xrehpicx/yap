@@ -10,6 +10,7 @@ import YapCore
 ///   Setup                     whether the keyboard is added and has Full Access
 ///   Keyboard Sandbox          the keyboard itself, full screen, to try out
 ///   Keyboard Mode             Native Keyboard, the default, or Voice-Only
+///   Silent & Fast Typing      typing without talking, and without looking: a page of its own
 ///   Theme                     what the keys look like, in Light and in Dark, the trail
 ///                             behind a swipe, and what a blank keyboard shows
 ///   Preset                    six of the switches below, set together in one tap
@@ -47,6 +48,7 @@ struct KeyboardSettingsView: View {
             }
             sandboxSection
             modeSection
+            silentTypingSection
             themeSection
             presetSection
             typingSection
@@ -208,6 +210,31 @@ struct KeyboardSettingsView: View {
             Text("Keyboard Mode")
         } footer: {
             Text("Native Keyboard is the default: type as usual, or hold the microphone above the keys to talk. Choose Voice-Only if you mostly dictate: it swaps the letters for one large pad to hold and talk.")
+        }
+    }
+
+    // MARK: - Silent & Fast Typing
+
+    private var silentTypingSection: some View {
+        Section {
+            NavigationLink(value: YapSettingsRoute.silentTyping) {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Silent & Fast Typing")
+                            .foregroundStyle(YapTheme.textPrimary)
+                        Text("Shorthand, eyes-free and sensor typing for when you can’t talk")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("Now: \(prefs.customization.silent.summary)")
+                            .font(.footnote)
+                            .foregroundStyle(.tertiary)
+                    }
+                } icon: {
+                    YapSettingsBadge(systemImage: "hand.draw")
+                }
+                .padding(.vertical, 2)
+            }
+            .accessibilityIdentifier("keyboard_silent_typing")
         }
     }
 

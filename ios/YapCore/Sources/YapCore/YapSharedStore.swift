@@ -508,14 +508,17 @@ public final class YapSharedStore: @unchecked Sendable {
             file = try lockSettingsFile()
         } catch {
             guard settings.privacyLockEnabled else { return false }
-            lock.withLock {
+            let isKept = lock.withLock {
                 hasUncountedPrivacyLock = true
-                guard error as? YapDrawerStorageError == .unreadable else { return }
+                guard error as? YapDrawerStorageError == .unreadable else { return false }
                 // Not by `saveUnlocked`: the folder may be back by now, and nobody has its lock.
                 keepPrivacyLockOnUnlocked(
                     generation: nextPrivacyLockGenerationUnlocked(for: settings, lockFile: nil)
                 )
+                return true
             }
+            // The lock is on in that copy: whoever shows what it hides has to hear of it.
+            if isKept { notifier?.post(.storeUpdated) }
             return false
         }
         // Closing it is what lets go of the lock.

@@ -1998,6 +1998,8 @@ final class KeyboardViewController: UIInputViewController {
         // Off: only now is anything looked for on the clipboard, from Yap and from the Mac.
         viewModel.onPrivacyLockKnown = { [weak self] in self?.syncPrivacyLock() }
         viewModel.onStoreUpdated = { [weak typing] in
+            // The lock may be on in one saved copy only, which `settings` does not show.
+            typing?.silent.gateMayHaveChanged()
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
         }
@@ -2126,6 +2128,7 @@ final class KeyboardViewController: UIInputViewController {
         studio.onDismiss = { [weak self] in self?.dismissKeyboard() }
         studio.onUndo = { [weak self] in self?.performUndo() }
         studio.onInsertDictation = { [weak self] text in self?.viewModel.insertProofed(text) }
+        studio.fieldSensitivity = { [weak self] in self?.currentField().sensitivity ?? .unknown }
         studio.onBlendChange = { [weak self] blend in self?.viewModel.setBlend(blend) }
         studio.onHideLearningIndicator = { [weak self] in self?.viewModel.hideLearningIndicator() }
         studio.onCatchUpOpen = { [weak self] in self?.viewModel.loadTurnsIfNeeded() }
@@ -2142,7 +2145,15 @@ final class KeyboardViewController: UIInputViewController {
         }
         // Another row over the letters, or none: another height.
         typing.onLayoutOptionsChange = { [weak self] in self?.updateHeight(animated: false) }
-        viewModel.onKeyboardFilesChanged = { [weak studio] in studio?.reload() }
+        viewModel.onKeyboardFilesChanged = { [weak studio, weak typing] in
+            studio?.reload()
+            typing?.silent.reload()
+        }
+        // Murmur, and a message to be written whole, are Yap's to do: no keyboard has the microphone.
+        typing.silent.onOpenYap = { [weak self] url, completion in
+            guard let open = self?.viewModel.openHostApp else { return completion(false) }
+            open(url, completion)
+        }
         viewModel.onHeartbeat = { [weak studio, weak typing] in
             studio?.refreshSurroundings()
             typing?.incoming.refreshClipboard()
