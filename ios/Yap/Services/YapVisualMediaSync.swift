@@ -70,9 +70,9 @@ final class YapVisualMediaSync {
     /// broke off, or whose answer Yap was ended before, may have reached the Mac all the same.
     private var inFlight: YapMediaUploadInFlight?
     /// Uploads that were called back and reached the Mac, or may have, and of which that could not
-    /// be written down. Nothing of these photos goes before it is (`takeBackPending`). On disk each is
-    /// an upload that is under way still, which Yap's next run takes back should this one be ended
-    /// first (`YapSharedStore.finishProtectingVisualMoments`).
+    /// be written down. Nothing of these photos goes before it is (`takeBackPending`). The list of
+    /// uploads says of each that it was called back, and Yap's next run takes it back should this one
+    /// be ended first (`YapSharedStore.finishProtectingVisualMoments`).
     private var owed: [YapMediaUploadInFlight] = []
     /// The pass that is asking the Mac to drop photos now.
     private var removalPass: Task<Void, Never>?
@@ -228,7 +228,7 @@ final class YapVisualMediaSync {
         let primary = store.loadSyncState().primaryMac?.id
         let waiting = Set(store.loadPendingMediaRemovals().entries.filter { $0.macID == primary }.map(\.momentID))
             .union(owed.map(\.moment.id))
-            .union(store.interruptedMediaUploads())
+            .union(store.calledBackMediaUploads())
         return hold.sendable(store.pendingVisualMoments(), waitingRemovals: waiting)
     }
 

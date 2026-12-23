@@ -1665,14 +1665,14 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
             let full = try launch()
             XCTAssertNil(removals(full.store)[photo.id], name)
             XCTAssertEqual(full.store.mediaUploads(of: photo.id).macs, [mac], name)
-            XCTAssertEqual(full.store.interruptedMediaUploads().contains(photo.id), true, "\(name): does not go before")
+            XCTAssertEqual(full.store.calledBackMediaUploads().contains(photo.id), true, "\(name): does not go before")
 
             try blockRemovals(false)
             let next = try launch()
             XCTAssertEqual(removals(next.store)[photo.id], [mac], name)
             XCTAssertTrue(next.store.loadPendingMediaRemovals().ids(forMoment: photo.id).contains(photo.uploadId), name)
             XCTAssertEqual(next.store.mediaUploads(of: photo.id).macs, [], name)
-            XCTAssertEqual(next.store.interruptedMediaUploads(), [], name)
+            XCTAssertEqual(next.store.calledBackMediaUploads(), [], name)
             // Not one that was sent. Should it go again, it goes as another version.
             let now = try XCTUnwrap(next.store.loadVisualMoments().first { $0.id == photo.id })
             XCTAssertFalse(now.isSyncedToMac, name)
@@ -1739,6 +1739,175 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         XCTAssertEqual(removals(try launch().store), [photo.id: [mac]])
     }
 
+    /// `photo`, which `mac` has, with a caption that it does not have yet.
+    private func syncedPhotoWithAnUpdate(on mac: UUID) async throws -> YapVisualMoment {
+        let photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        try await deliver(photo, to: mac)
+        store.markVisualMomentSynced(photo, at: now)
+        XCTAssertTrue(try XCTUnwrap(store.loadVisualMoments().first { $0.id == photo.id }).isSyncedToMac)
+        return try XCTUnwrap(store.updateVisualMoment(id: photo.id) { $0.caption = "Plan" })
+    }
+
+    /// The two ways a photo goes from this iPhone and not from the Mac.
+    private let leaving: [(String, (YapSharedStore) -> Void)] = [
+        ("cleared", { $0.clearVisualMoments() }), ("pruned", { $0.pruneVisualMoments(maxCount: 0) }),
+    ]
+
+    /// The Mac drops every version of a photo it is asked to drop one of: with the photo gone from
+    /// here, asking over an update that broke off would take the only copy.
+    func testAnUpdateThatBrokeOffDoesNotTakeTheLastCopyFromTheMac() async throws {
+        for (name, leave) in leaving {
+            // It goes while the update is on its way, and Yap is ended before the Mac answers.
+            let mac = UUID(), during = try await syncedPhotoWithAnUpdate(on: mac)
+            _ = try await send(during, to: mac, hold: { .init() }) { [store] _ in
+                leave(store!)
+                XCTAssertEqual(store!.loadVisualMoments(), [], name)
+                let next = try self.launch().store
+                XCTAssertEqual(self.removals(next), [:], name)
+                XCTAssertEqual(try self.launch().store.loadPendingMediaRemovals().entries, [], "\(name): nor later")
+            }
+            XCTAssertEqual(removals(store), [:], "\(name): nor once the Mac has answered")
+
+            // Yap is ended first, and the photo goes in its next run.
+            let before = try await syncedPhotoWithAnUpdate(on: mac)
+            try await sendAndEndYap(before, to: mac)
+            let next = try launch().store
+            XCTAssertEqual(removals(next), [:], "\(name): it is here, and is sent again")
+            XCTAssertEqual(next.pendingVisualMoments().map(\.uploadId), [before.uploadId], name)
+            XCTAssertEqual(next.calledBackMediaUploads(), [], name)
+            leave(next)
+            let last = try launch().store
+            XCTAssertEqual(removals(last), [:], name)
+            XCTAssertEqual(last.mediaUploads(of: before.id).macs, [], "\(name): nothing left to remember")
+        }
+    }
+
+    func testAnUpdateThatWasRecalledIsTakenBackAlsoWhenThePhotoHasGoneFromHere() async throws {
+        let blocks = YapRedactionRecipe([YapRedactionRect(x: 0, y: 0, width: 1, height: 0.5)])
+        // As the app does it, and by what the photo is alone, with nobody having called it back.
+        let ways: [(String, (inout YapMediaUploadInFlight) throws -> Void)] = [
+            ("recalled", { [self] in store.callBackMediaUpload(&$0) }),
+            ("held", { [self] upload in
+                var hold = launched(store)
+                hold.keep(upload.moment.id, because: .lockFailed)
+                store.keepCaptureHold(&hold)
+                XCTAssertEqual(hold.record, .saved)
+            }),
+            ("locked", { [self] upload in XCTAssertNotNil(store.lockVisualMoment(id: upload.moment.id, keys: keys)) }),
+            ("covered", { [self] upload in
+                XCTAssertNotNil(store.redactVisualMoment(
+                    id: upload.moment.id, recipe: blocks, flattened: Data("blocks".utf8), visibleText: nil, macs: []
+                ))
+            }),
+        ]
+        defer { try? blockRemovals(false) }
+        for (wayName, recall) in ways {
+            for (leaveName, leave) in leaving {
+                let name = "\(wayName), \(leaveName)", mac = UUID()
+                let photo = try await syncedPhotoWithAnUpdate(on: mac)
+                _ = try await send(photo, to: mac, hold: { .init() }) { [store] upload in
+                    // What the Mac is to be asked cannot be written: only the list of uploads tells.
+                    try self.blockRemovals(true)
+                    try recall(&upload)
+                    if wayName == "locked" || wayName == "covered" {
+                        // These go once what they were to take back is written down, and not before.
+                        leave(store!)
+                        XCTAssertEqual(store!.loadVisualMoments().map(\.id), [photo.id], name)
+                        try self.blockRemovals(false)
+                        store!.finishProtectingVisualMoments()
+                        leave(store!)
+                    } else {
+                        leave(store!)
+                        XCTAssertNil(self.removals(store!)[photo.id], name)
+                        try self.blockRemovals(false)
+                    }
+                    XCTAssertEqual(store!.loadVisualMoments(), [], name)
+                    // Yap is ended here.
+                    let next = try self.launch().store
+                    XCTAssertEqual(self.removals(next)[photo.id], [mac], name)
+                    XCTAssertTrue(next.loadPendingMediaRemovals().ids(forMoment: photo.id).contains(photo.uploadId), name)
+                    XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [], name)
+                }
+            }
+        }
+    }
+
+    /// Only the list of uploads tells of the Mac, and the record that says what the photo is goes.
+    func testAPhotoThatIsLockedOrCoveredAsItGoesIsTakenBackFromTheMac() async throws {
+        for (name, leave) in leaving {
+            let mac = UUID()
+            let locked = try await syncedPhotoWithAnUpdate(on: mac), covered = try await syncedPhotoWithAnUpdate(on: mac)
+            let plain = try await syncedPhotoWithAnUpdate(on: mac)
+            for photo in [locked, covered, plain] { try await sendAndEndYap(photo, to: mac) }
+            store.updateVisualMoment(id: locked.id, keepsSyncState: true) { $0.protection = YapVisualProtection(isLocked: true) }
+            store.updateVisualMoment(id: covered.id, keepsSyncState: true) {
+                $0.imageFilename = YapVisualMoment.imageFilename(for: UUID())
+                $0.redaction = YapRedactionRecipe([YapRedactionRect(x: 0, y: 0, width: 1, height: 1)])
+            }
+            leave(store)
+            XCTAssertEqual(store.loadVisualMoments(), [], name)
+            let found = removals(try launch().store)
+            XCTAssertEqual(found[locked.id], [mac], name)
+            XCTAssertEqual(found[covered.id], [mac], name)
+            XCTAssertNil(found[plain.id], name)
+        }
+    }
+
+    /// Nothing at all can be written in the folder as it is called back, and Yap is ended.
+    func testARecallThatCouldNotBeWrittenToTheListIsStillKnownAfterwards() async throws {
+        defer { try? fillTheDisk(false) }
+        let suite = "yap-surfaces-\(UUID().uuidString)"
+        func run() throws -> YapSharedStore {
+            YapSharedStore(
+                customContainerURL: store.containerURL, customDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)),
+                enableDarwinNotifications: false
+            )
+        }
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        for (name, leave) in leaving {
+            store = try run()
+            let mac = UUID(), photo = try await syncedPhotoWithAnUpdate(on: mac)
+            _ = try await send(photo, to: mac, hold: { .init() }) { upload in
+                try self.fillTheDisk(true)
+                self.store.callBackMediaUpload(&upload)
+                let full = try run()
+                full.finishProtectingVisualMoments()
+                XCTAssertEqual(full.calledBackMediaUploads(), [photo.id], "\(name): does not go before")
+                try self.fillTheDisk(false)
+                leave(full)
+                let next = try run()
+                next.finishProtectingVisualMoments()
+                XCTAssertEqual(self.removals(next)[photo.id], [mac], name)
+                XCTAssertEqual(next.calledBackMediaUploads(), [], name)
+            }
+        }
+    }
+
+    func testAnUploadThatIsCalledBackRightBeforeItIsBegunIsNotForgotten() throws {
+        let mac = UUID(), photo = moment()
+        store.addVisualMoment(photo, jpegData: Data("photo".utf8))
+        try blockRemovals(true)
+        var upload = YapMediaUploadInFlight(photo, to: mac)
+        store.callBackMediaUpload(&upload)
+        try store.rememberMediaUpload(of: photo, to: mac)
+        try blockRemovals(false)
+        XCTAssertEqual(removals(try launch().store), [photo.id: [mac]])
+    }
+
+    /// The photo went first, with the Mac's copy to stay. That the hold of another one cannot be
+    /// written after that (`callBackAll`) is not about it.
+    func testWhatIsCalledBackAfterThePhotoWasClearedStaysOnTheMac() async throws {
+        let mac = UUID(), photo = try await syncedPhotoWithAnUpdate(on: mac)
+        let sent = try await send(photo, to: mac, hold: { .unread }) { [store] upload in
+            XCTAssertTrue(store!.clearVisualMoments())
+            store!.callBackMediaUpload(&upload)
+        }
+        XCTAssertEqual(sent.end, .counts)
+        XCTAssertEqual(removals(store), [:])
+        XCTAssertEqual(removals(try launch().store), [:])
+    }
+
     // MARK: - Deletions
 
     private func removals(_ store: YapSharedStore) -> [UUID: Set<UUID>] {
@@ -1759,8 +1928,7 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         let next = try relaunched()
         next.finishProtectingVisualMoments()
         XCTAssertEqual(removals(next), [photo.id: [mac]])
-        XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [], "on the other list")
-        try next.rememberMediaUpload(of: photo, to: mac)
+        XCTAssertEqual(next.mediaUploads(of: photo.id).macs, [mac], "that it broke off is no reason to take it off this one")
 
         // One whoever deletes it names, and one that only the list knows.
         XCTAssertTrue(next.deleteVisualMoment(photo, takingBackFrom: [primary]))
@@ -2411,7 +2579,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         // What could not be written is tried again, and nothing of the photo goes before.
         assertInOrder(["owed.removeAll { store.takeBackMediaUpload($0) }", "guard removalPass == nil"], in: try block(sync, "func takeBackPending() {"))
         XCTAssertTrue(try block(sync, "private func sendable() -> [YapVisualMoment] {").contains(".union(owed.map(\\.moment.id))"))
-        XCTAssertTrue(try block(sync, "private func sendable() -> [YapVisualMoment] {").contains(".union(store.interruptedMediaUploads())"))
+        XCTAssertTrue(try block(sync, "private func sendable() -> [YapVisualMoment] {").contains(".union(store.calledBackMediaUploads())"))
     }
 
     func testADeletionThatFailedSaysSoWhereverItWasAskedFor() throws {

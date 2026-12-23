@@ -1113,7 +1113,8 @@ public extension YapSharedStore {
 
     /// Everything goes from this iPhone, and what the Mac was sent stays there. Not a version from
     /// before a lock or blocks: that is taken back, as it was to be, and so is a photo that was
-    /// deleted before this.
+    /// deleted before this, and one that was called back or is held (`leaveMediaUploadsOnMac`). An
+    /// upload that merely broke off takes nothing back.
     ///
     /// The records are the only place that says what a lock or blocks were still to take back. So
     /// that is on disk elsewhere first, and then that the rest stays, before a record goes; and the
@@ -1240,8 +1241,9 @@ public extension YapSharedStore {
     /// stays. Files in the directory that no record names are removed too. Returns the ids
     /// of the moments that were removed.
     ///
-    /// They go from this iPhone only: the Mac keeps the copies it was sent. One of which a version
-    /// is still to be taken back stays until that has been written down.
+    /// They go from this iPhone only: the Mac keeps the copies it was sent, but for one that was
+    /// called back or is held (`leaveMediaUploadsOnMac`). One of which a version is still to be taken
+    /// back stays until that has been written down.
     @discardableResult
     func pruneVisualMoments(
         keeping kept: UUID? = nil,
