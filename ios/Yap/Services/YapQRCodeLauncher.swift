@@ -85,7 +85,10 @@ final class YapQRCodeLauncher: ObservableObject {
             copySecret(password)
             return .copied("Password copied. Join in Settings › Wi-Fi.")
         }
-        if YapQRCodeAction.holdsSecret(scanned) {
+        if case .contactAction(_, let value) = action {
+            // What the pill says, without a message or a subject the code may bring along.
+            UIPasteboard.general.string = value
+        } else if YapQRCodeAction.holdsSecret(scanned) {
             copySecret(scanned)
         } else {
             UIPasteboard.general.string = scanned

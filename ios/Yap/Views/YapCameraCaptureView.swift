@@ -272,10 +272,12 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// The viewfinder is gone. Called on the main thread. From this line on no start that
     /// is still under way may turn the camera on, and the shutter does nothing.
     ///
-    /// Nothing is published: the screen is on its way out and has nothing left to draw.
+    /// Nothing is published but that the QR code is gone: the screen is on its way out and has
+    /// nothing left to draw.
     func stop() {
         lifecycle.stop()
         heldZoom = nil
+        codes.purge()
         // Holds on to the controller, whose last reference SwiftUI may drop before this runs:
         // the microphone is still to be let go of.
         queue.async { [self] in
@@ -1504,8 +1506,6 @@ struct YapCameraCaptureView: View {
     @State private var closesAfterClip = false
     /// The row of looks under the lamp is open.
     @State private var isChoosingLook = false
-    /// The payment the user is choosing an app for, held down on its pill.
-    @State private var choosingUPIApp: YapUPIPayload?
     /// The camera was opened for a clip and has said how one is taken. Once.
     @State private var hasExplainedClips = false
 
@@ -1551,8 +1551,7 @@ struct YapCameraCaptureView: View {
 
     /// A QR code in the picture is offered: not during a clip, and not under anything else.
     private var isReadingCodes: Bool {
-        model.settings.cameraLiveQREnabled && isViewfinderClear && !camera.isRecording
-            && !isChoosingLook && choosingUPIApp == nil
+        model.settings.cameraLiveQREnabled && isViewfinderClear && !camera.isRecording && !isChoosingLook
     }
 
     var body: some View {
@@ -1603,7 +1602,6 @@ struct YapCameraCaptureView: View {
         .animation(.easeOut(duration: 0.18), value: camera.lensOptions)
         .animation(.easeOut(duration: 0.2), value: surface)
         .animation(.easeOut(duration: 0.18), value: hint)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: choosingUPIApp)
         .onAppear {
             visual.refreshPrivacyLock()
             // A clip only ever takes the microphone when nothing else in Yap has it.
@@ -1689,6 +1687,7 @@ struct YapCameraCaptureView: View {
             if locked { viewing = nil }
             if locked { flattening = nil }
             if locked { isChoosingLook = false }
+            if locked { camera.codes.purge() }
         }
         .fullScreenCover(isPresented: $isScanningPages) {
             YapDocumentCamera { pages in
@@ -1722,7 +1721,6 @@ struct YapCameraCaptureView: View {
         visual.requestedSurface = wanted
         hint = nil
         isChoosingLook = false
-        choosingUPIApp = nil
         if wanted == .scan {
             camera.stop()
             camera.whenIdle { if surface == .scan { scan.begin() } }
@@ -2046,37 +2044,19 @@ struct YapCameraCaptureView: View {
     @ViewBuilder
     private var codeOffer: some View {
         if surface == .capture {
-            if let payload = choosingUPIApp {
-                YapUPIAppCard(
-                    payload: payload, defaultApp: model.settings.defaultUPIApp,
-                    onOpen: { app in
-                        choosingUPIApp = nil
-                        open(.upi(payload), scanned: "", upiApp: app)
-                    },
-                    onSetDefault: { app in
-                        YapHaptics.light()
-                        model.settings.defaultUPIApp = app
-                        model.saveSettings()
-                    },
-                    onCopyID: {
-                        choosingUPIApp = nil
-                        model.copyToClipboard(payload.payeeAddress)
-                        show(hint: "UPI ID copied")
-                    },
-                    onClose: { choosingUPIApp = nil }
-                )
-                .padding(.bottom, 10)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else {
-                YapQRCodePill(
-                    live: camera.codes, preferredUPIApp: model.settings.defaultUPIApp,
-                    onOpen: { open($0.action, scanned: $0.payload, upiApp: model.settings.defaultUPIApp) },
-                    onChooseApp: { payload in
-                        YapHaptics.medium()
-                        choosingUPIApp = payload
-                    }
-                )
-            }
+            YapQRCodeOffer(
+                live: camera.codes, defaultUPIApp: model.settings.defaultUPIApp,
+                onOpen: { open($0, scanned: $1, upiApp: $2) },
+                onSetDefault: { app in
+                    YapHaptics.light()
+                    model.settings.defaultUPIApp = app
+                    model.saveSettings()
+                },
+                onCopyID: { address in
+                    model.copyToClipboard(address)
+                    show(hint: "UPI ID copied")
+                }
+            )
         }
     }
 
@@ -2269,7 +2249,7 @@ struct YapCameraCaptureView: View {
             // A volume button pressed while a photo is open at full size is not a shutter.
             guard camera.isOperable, isViewfinderClear else { return }
             isChoosingLook = false
-            choosingUPIApp = nil
+            camera.codes.endChoice()
             press.began(at: now)
             holdTimer?.cancel()
             holdTimer = Task { @MainActor in

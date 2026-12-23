@@ -67,26 +67,113 @@ final class YapQRCodeAndUPITests: XCTestCase {
 
     func testTheNameIsFitToBeShown() throws {
         func name(_ raw: String) throws -> String? { try payload("upi://pay?pa=a@b&pn=\(raw)").payeeName }
-        XCTAssertEqual(try name("Raj%00%0A%E2%80%AEesh"), "Raj esh")
         XCTAssertEqual(try name("Cafe+Coffee"), "Cafe Coffee")
         XCTAssertEqual(try name("Cafe Coffee"), "Cafe Coffee")
         XCTAssertEqual(try name("100%"), "100%", "badly escaped, and still a name")
         XCTAssertEqual(try name("%E0%A4%B0%E0%A4%BE%E0%A4%9C"), "राज")
-        XCTAssertNil(try name("%20%0A"))
+        XCTAssertEqual(try name("%E0%A4%95%E0%A5%8D%E2%80%8D%E0%A4%B7"), "क्‍ष", "a joiner is part of the word")
+        XCTAssertNil(try name("%20+"))
         XCTAssertEqual(try name(String(repeating: "a", count: 200))?.count, 40)
     }
 
-    func testOnlyPlainAmountsAreShown() throws {
+    func testAmountsAreShownAsTheyArePassedOn() throws {
         func label(_ raw: String, _ more: String = "") throws -> String? {
             try payload("upi://pay?pa=a@b&am=\(raw)\(more)").amountLabel
         }
         XCTAssertEqual(try label("250"), "₹250")
         XCTAssertEqual(try label("250.00"), "₹250")
         XCTAssertEqual(try label("250.5"), "₹250.50")
+        XCTAssertEqual(try label("%32%35%30"), "₹250")
         XCTAssertEqual(try label("125000.50"), "₹1,25,000.50")
+        XCTAssertEqual(try label("9999999999.99"), "₹9,99,99,99,999.99")
         XCTAssertEqual(try label("12", "&cu=usd"), "USD 12")
-        for odd in ["", "0", "0.00", "-5", "1e9", "1,000", "abc", "NaN", "1.234", "%D9%A1", "99999999999"] {
-            XCTAssertNil(try label(odd), odd)
+    }
+
+    /// Text to copy, and no payment: in no app, and not in `upi://` either.
+    private func assertRefused(_ text: String, line: UInt = #line) {
+        XCTAssertNil(YapUPIPayload(text), text, line: line)
+        let action = YapQRCodeAction(scanned: text)
+        XCTAssertEqual(action, .plainText(text), text, line: line)
+        XCTAssertFalse(action.opensSomething, text, line: line)
+        XCTAssertTrue(action.openings(preferredUPIApp: .googlePay, canOpen: { _ in true }).isEmpty, text, line: line)
+    }
+
+    /// The pill would leave the amount out while the payment app is given it.
+    func testAnAmountThatIsNoneIsRefused() {
+        for odd in [
+            "", "0", "0.00", "-5", "+5", "%2B5", "1e9", "1,000", "abc", "NaN", "nan", "inf", "Infinity", "0x10", "1.234", "1.2.3", "1..2",
+            ".5", "5.", ".", "%20 5", "5%20", "5%0A", "\u{0661}", "%D9%A1", "5\u{301}", "99999999999", "₹5"
+        ] {
+            assertRefused("upi://pay?pa=a@b&am=\(odd)")
+            assertRefused("upi://mandate?pa=a@b&am=\(odd)&cu=INR")
+        }
+        assertRefused("upi://pay?pa=a@b&am")
+    }
+
+    /// The pill would say rupees.
+    func testACurrencyThatIsNoneIsRefused() {
+        for odd in ["", "IN", "INRR", "I1R", "₹", "IN%52R", "INR%20", "INR%0A", "INR,USD", "\u{0406}NR", "INR\u{301}", "%FF%FE%FD"] {
+            assertRefused("upi://pay?pa=a@b&am=5&cu=\(odd)")
+        }
+        assertRefused("upi://pay?pa=a@b&am=5&cu")
+    }
+
+    /// In a field Yap shows or in one it does not, in its name or in its value.
+    func testAMarkThatIsNotSeenIsRefusedEverywhere() {
+        let hidden = [
+            "%0a", "%0A", "%0d", "%0D%0A", "%00", "%09", "%1B", "%7F", "%C2%85", "%E2%80%A8", "%E2%80%A9",
+            "%D8%9C", "%E2%80%8E", "%E2%80%8F", "%E2%80%AA", "%E2%80%AB", "%E2%80%AC", "%E2%80%AD", "%E2%80%AE",
+            "%E2%81%A6", "%E2%81%A7", "%E2%81%A8", "%E2%81%A9", "%E2%80%8B", "%EF%BB%BF", "\u{202E}", "\u{2066}", "\u{0}", "\n"
+        ]
+        for mark in hidden {
+            for field in ["pn", "tn", "tr", "mc", "url", "sign"] {
+                assertRefused("upi://pay?pa=a@b&\(field)=x\(mark)y&am=5&cu=INR")
+            }
+            for place in ["pa=a\(mark)@b", "pa=a@b\(mark)&am=5", "pa=a@b&am=5\(mark)&x=1", "pa=a@b&cu=INR\(mark)&x=1", "pa=a@b&x\(mark)=1", "pa=a@b&\(mark)&am=5"] {
+                assertRefused("upi://pay?\(place)")
+            }
+        }
+        // Bytes that are no text could be anything: `%C0%8A` is a line break to a careless reader.
+        for broken in ["%C0%8A", "%FF", "%E0%A4"] { assertRefused("upi://pay?pa=a@b&tr=\(broken)") }
+    }
+
+    /// To Swift, `&` or `=` with an accent after it is one character and no longer a mark between two
+    /// items. To the payment app it still is one.
+    func testAnAccentDoesNotHideWhereAnItemEnds() throws {
+        for accent in ["\u{301}", "\u{20E3}", "\u{FE0F}", "\u{200D}"] {
+            assertRefused("upi://pay?pa=cafe@okaxis&pa=\(accent)evil@okaxis")
+            assertRefused("upi://pay?pa=cafe@okaxis&am=1&am=\(accent)9000")
+            assertRefused("upi://pay?pa=cafe@okaxis&pn=Cafe&pn=\(accent)Evil")
+            assertRefused("upi://pay?pa=cafe@okaxis&cu=\(accent)USD")
+            assertRefused("upi://pay?pa=cafe@okaxis&am=\(accent)")
+            assertRefused("upi://pay?\(accent)pa=cafe@okaxis")
+
+            let code = try payload("upi://pay?pa=cafe@okaxis&\(accent)x=1&am=5&tr=\(accent)2")
+            XCTAssertEqual(code.payeeAddress, "cafe@okaxis")
+            XCTAssertEqual(code.amount, 5)
+            let escaped = accent.utf8.map { String(format: "%%%02X", $0) }.joined()
+            XCTAssertEqual(YapUPIApp.phonePe.url(for: code)?.absoluteString, "phonepe://pay?pa=cafe@okaxis&\(escaped)x=1&am=5&tr=\(escaped)2")
+        }
+    }
+
+    /// What is passed on, read again by somebody else's reader, says what the pill said.
+    func testWhatIsPassedOnIsWhatWasRead() throws {
+        for text in [
+            merchant, "upi://pay?&&pa=a@b&&am=5&", "upi://pay?pa=a@b&pn=Cafe%26am%3D9000&tn=a=b=c", "upi://pay?%70a=a%40b&%61m=5&x&=y",
+            "upi://pay?pa=a@b&pn=Shop #4 100%&am=5", "upi://pay?PA=a@b&AM=5.50&CU=inr&\u{301}am=7&tn=\u{301}"
+        ] {
+            let code = try payload(text)
+            for app in YapUPIApp.priority {
+                let url = try XCTUnwrap(app.url(for: code))
+                let query = try XCTUnwrap(url.absoluteString.components(separatedBy: "?").last)
+                XCTAssertTrue(url.absoluteString.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F }, text)
+                XCTAssertEqual(try payload("upi://pay?\(query)"), code, text)
+                let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+                func value(_ name: String) -> [String?] { items.filter { $0.name.lowercased() == name }.map(\.value) }
+                XCTAssertEqual(value("pa"), [code.payeeAddress], text)
+                XCTAssertEqual(value("am").map { $0.flatMap { Decimal(string: $0) } }, code.amount.map { [$0] } ?? [], text)
+                XCTAssertEqual(value("cu").map { $0?.uppercased() }, value("cu").isEmpty ? [] : [code.currency], text)
+            }
         }
     }
 
@@ -233,26 +320,47 @@ final class YapQRCodeAndUPITests: XCTestCase {
 
     // MARK: - Contacts
 
-    func testContactsAreCheckedAndPutTogetherAgain() {
-        func contact(_ text: String) -> [String]? {
-            guard case .contactAction(let kind, let url, let shown) = YapQRCodeAction(scanned: text) else { return nil }
-            return [kind.rawValue, url.absoluteString, shown]
+    func testContactsAreCopiedAndNeverOpened() {
+        for (text, kind, shown) in [
+            ("tel:+91 (98) 765-43210", YapQRCodeAction.Contact.phone, "+919876543210"),
+            ("TEL://+919876543210", .phone, "+919876543210"),
+            ("mailto:hi@example.com", .email, "hi@example.com"),
+            ("MAILTO:hi@example.com?subject=Hi%20there&bcc=evil@example.com", .email, "hi@example.com"),
+            ("sms:+14155550132?body=Hi%20%26%20bye", .sms, "+14155550132"),
+            ("sms:+14155550132&body=Hi", .sms, "+14155550132"),
+            ("SMSTO:12345:JOIN", .sms, "12345"),
+            ("facetime://hi@example.com", .facetime, "hi@example.com"),
+            ("facetime:+14155550132", .facetime, "+14155550132"),
+            ("facetime-audio://+14155550132", .facetime, "+14155550132")
+        ] {
+            let action = YapQRCodeAction(scanned: text)
+            XCTAssertEqual(action, .contactAction(kind: kind, displayValue: shown), text)
+            XCTAssertEqual(action.title, shown)
+            XCTAssertTrue(action.subtitle(upiApp: nil).hasPrefix("Copy "), text)
+            XCTAssertFalse(action.opensSomething, text)
+            XCTAssertTrue(action.openings(preferredUPIApp: .automatic, canOpen: { _ in true }).isEmpty, text)
         }
-        XCTAssertEqual(contact("tel:+91 (98) 765-43210"), ["phone", "tel:+919876543210", "+919876543210"])
-        XCTAssertEqual(contact("mailto:hi@example.com"), ["email", "mailto:hi@example.com", "hi@example.com"])
-        XCTAssertEqual(
-            contact("MAILTO:hi@example.com?subject=Hi%20there&bcc=evil@example.com"),
-            ["email", "mailto:hi@example.com?subject=Hi%20there", "hi@example.com"]
-        )
-        XCTAssertEqual(contact("sms:+14155550132?body=Hi%20%26%20bye"), ["sms", "sms:+14155550132&body=Hi%20%26%20bye", "+14155550132"])
-        XCTAssertEqual(contact("SMSTO:12345:JOIN"), ["sms", "sms:12345&body=JOIN", "12345"])
-        XCTAssertEqual(contact("facetime://hi@example.com"), ["facetime", "facetime://hi@example.com", "hi@example.com"])
         for text in [
-            "tel:*%2306%23", "tel:*21*123#", "tel:123,456", "tel:", "tel:12", "tel:12345678901234567890", "mailto:", "mailto:x",
-            "mailto:a@b.com,c@d.com", "sms:", "sms:abc", "facetime:", "facetime:javascript"
+            "tel:*%2306%23", "tel:*21*123#", "tel:123,456", "tel:", "tel:12", "tel:12345678901234567890", "tel:12345%0A", "mailto:", "mailto:x",
+            "mailto:a@b.com,c@d.com", "mailto:a@b.com%0A", "sms:", "sms:abc", "facetime:", "facetime:javascript"
         ] {
             assertText(text)
         }
+    }
+
+    func testOnlyWebAndPaymentLinksAreEverOpened() {
+        let codes = [
+            merchant, "upi://mandate?pa=a@b", "https://example.com", "HTTP://example.com", "tel:12345", "sms:12345", "smsto:12345:Hi",
+            "mailto:a@b.com", "facetime:a@b.com", "facetime-audio:12345", "WIFI:S:a;P:b;;", "yap://camera", "tez://upi/pay?pa=a@b", "text"
+        ]
+        let allowed = Set(["http", "https"] + YapUPIApp.queriedSchemes)
+        var opened: [String] = []
+        for code in codes {
+            let openings = YapQRCodeAction(scanned: code).openings(preferredUPIApp: .automatic, canOpen: { _ in true })
+            for opening in openings { XCTAssertTrue(allowed.contains(opening.url.scheme ?? ""), code) }
+            if !openings.isEmpty { opened.append(code) }
+        }
+        XCTAssertEqual(opened, Array(codes.prefix(4)))
     }
 
     // MARK: - Wi-Fi
@@ -341,15 +449,63 @@ final class YapQRCodeAndUPITests: XCTestCase {
     func testNothingIsOfferedDuringAClipOrUnderAnythingElse() {
         var tracker = YapQRCodeTracker()
         tracker.see([sighting("a")], at: 0)
-        tracker.suppress(true)
+        tracker.suppress(true, at: 0.05)
         XCTAssertNil(tracker.shown, "at once")
         tracker.see([sighting("a")], at: 0.1)
         XCTAssertNil(tracker.shown)
         XCTAssertNil(tracker.nextExpiry)
-        tracker.suppress(false)
+        tracker.suppress(false, at: 0.15)
         XCTAssertNil(tracker.shown, "nothing is kept meanwhile")
         tracker.see([sighting("a")], at: 0.2)
         XCTAssertEqual(tracker.shown?.payload, "a")
+    }
+
+    func testTheListOfAppsStaysWhereverTheCameraPoints() {
+        var tracker = YapQRCodeTracker()
+        tracker.see([sighting("https://example.com")], at: 0)
+        tracker.choose()
+        XCTAssertNil(tracker.choosing, "a list for payments alone")
+        tracker.see([sighting(merchant)], at: 1)
+        tracker.choose()
+        XCTAssertEqual(tracker.choosing, YapUPIPayload(merchant))
+        XCTAssertNil(tracker.shown)
+        tracker.see([sighting("b")], at: 1.1)
+        tracker.expire(at: 60)
+        XCTAssertNotNil(tracker.choosing)
+        XCTAssertNil(tracker.shown)
+        tracker.endChoice()
+        tracker.see([sighting("b")], at: 61)
+        XCTAssertEqual(tracker.shown?.payload, "b")
+    }
+
+    /// Privacy Lock comes on, a clip begins, or the camera goes.
+    func testNothingOfACodeIsLeftAfterAPurge() {
+        for isSuppressed in [false, true] {
+            func clear(_ tracker: inout YapQRCodeTracker, at now: TimeInterval) {
+                if isSuppressed { tracker.suppress(true, at: now) } else { tracker.purge(at: now) }
+            }
+            var shown = YapQRCodeTracker()
+            shown.see([sighting(merchant)], at: 1)
+            var choosing = shown
+            choosing.choose()
+            XCTAssertNotNil(choosing.choosing)
+            var dismissed = shown
+            dismissed.dismiss(at: 1.1)
+            for var tracker in [shown, choosing, dismissed] {
+                clear(&tracker, at: 2)
+                XCTAssertNil(tracker.shown)
+                XCTAssertNil(tracker.choosing)
+                XCTAssertNil(tracker.nextExpiry)
+                XCTAssertFalse(String(reflecting: tracker).contains("okaxis"), "nor anywhere else in it")
+                tracker.choose()
+                XCTAssertNil(tracker.choosing)
+                tracker.suppress(false, at: 2.1)
+                tracker.see([sighting(merchant)], at: 1.9)
+                XCTAssertNil(tracker.shown, "a frame from before that was still on its way")
+                tracker.see([sighting(merchant)], at: 2.2)
+                XCTAssertEqual(tracker.shown?.payload, merchant, "still in the picture, it is read anew")
+            }
+        }
     }
 
     // MARK: - Settings
@@ -453,10 +609,21 @@ final class YapQRCodeAndUPITests: XCTestCase {
     func testTheCameraReadsCodesOnlyWhileTheViewfinderIsClear() throws {
         let camera = try source("Yap/Views/YapCameraCaptureView.swift")
         let reading = try XCTUnwrap(camera.components(separatedBy: "private var isReadingCodes: Bool {").last?.components(separatedBy: "\n    }").first)
-        for part in ["cameraLiveQREnabled", "isViewfinderClear", "!camera.isRecording", "!isChoosingLook", "choosingUPIApp == nil"] {
+        for part in ["cameraLiveQREnabled", "isViewfinderClear", "!camera.isRecording", "!isChoosingLook"] {
             XCTAssertTrue(reading.contains(part), part)
         }
         XCTAssertTrue(camera.contains("camera.codes.setActive(isReading)"))
+        // The list of apps is the tracker's, and goes with everything else of a code.
+        XCTAssertFalse(camera.contains("YapUPIPayload"))
+        XCTAssertTrue(camera.contains("if locked { camera.codes.purge() }"))
+        func body(of start: String, in text: String) throws -> String {
+            try XCTUnwrap(text.components(separatedBy: start).dropFirst().first?.components(separatedBy: "\n    }").first, start)
+        }
+        XCTAssertTrue(try body(of: "    func stop() {", in: camera).contains("codes.purge()"))
+        let watcher = try source("Yap/Services/YapQRCodeWatcher.swift")
+        XCTAssertTrue(try body(of: "    func purge() {", in: watcher).contains("watcher.forget()"))
+        XCTAssertTrue(try body(of: "    func setActive(_ isActive: Bool) {", in: watcher).contains("if !isActive { watcher.forget() }"))
+        XCTAssertTrue(try source("Yap/Views/YapScanSurfaceView.swift").contains("if locked, scan.item?.code != nil { scan.dismissItem() }"))
         // Photos, clips and the page's edge have the session first.
         let pages = try XCTUnwrap(camera.range(of: "pages.attach(to: session)"))
         let codes = try XCTUnwrap(camera.range(of: "codes.watcher.attach(to: session)"))

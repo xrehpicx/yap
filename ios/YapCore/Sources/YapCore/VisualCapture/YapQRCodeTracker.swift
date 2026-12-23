@@ -32,7 +32,8 @@ public struct YapQRCodeSighting: Equatable, Sendable {
 /// the iPhone moves as a thumb comes down on the pill. And no other code takes its place just then,
 /// or the tap would open what the user has not read.
 ///
-/// It is told the time and has no clock, and keeps one code and only while it is shown.
+/// It is told the time and has no clock. It keeps the code that is shown, the payment an app is being
+/// chosen for and the code that was sent away, and `purge` lets go of all three.
 public struct YapQRCodeTracker: Sendable {
     /// How long a code is offered once it is out of the picture.
     public static let grace: TimeInterval = 1.2
@@ -49,17 +50,21 @@ public struct YapQRCodeTracker: Sendable {
     }
 
     public private(set) var shown: Shown?
+    /// The payment whose apps are listed. No other code is offered meanwhile.
+    public private(set) var choosing: YapUPIPayload?
     /// A clip is recorded, or something is over the viewfinder: nothing is offered.
     public private(set) var isSuppressed = false
     private var lastSeen: TimeInterval = 0
     /// Sent away, and not offered again before it has been out of the picture.
     private var dismissed: (payload: String, lastSeen: TimeInterval)?
+    /// Frames from before this are not looked at: they may still be on their way.
+    private var purged: TimeInterval = -.infinity
 
     public init() {}
 
-    /// The codes in a frame, which may be none.
+    /// The codes in the frame of `now`, which may be none.
     public mutating func see(_ sightings: [YapQRCodeSighting], at now: TimeInterval) {
-        guard !isSuppressed else { return }
+        guard !isSuppressed, choosing == nil, now > purged else { return }
         if let gone = dismissed {
             if now - gone.lastSeen >= Self.grace {
                 dismissed = nil
@@ -105,8 +110,25 @@ public struct YapQRCodeTracker: Sendable {
         self.shown = nil
     }
 
-    public mutating func suppress(_ isSuppressed: Bool) {
+    /// Lists the apps for the payment that is shown.
+    public mutating func choose() {
+        guard case .upi(let payload)? = shown?.action else { return }
+        choosing = payload
+        shown = nil
+    }
+
+    public mutating func endChoice() { choosing = nil }
+
+    /// Forgets every code: Privacy Lock came on, or the camera is gone.
+    public mutating func purge(at now: TimeInterval) {
+        shown = nil
+        choosing = nil
+        dismissed = nil
+        purged = now
+    }
+
+    public mutating func suppress(_ isSuppressed: Bool, at now: TimeInterval) {
         self.isSuppressed = isSuppressed
-        if isSuppressed { shown = nil }
+        if isSuppressed { purge(at: now) }
     }
 }

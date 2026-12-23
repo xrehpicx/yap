@@ -138,49 +138,75 @@ public struct YapUPIPayload: Equatable, Sendable {
     public let payeeAddress: String
     /// `pn`, fit to be shown. The code says so itself: only the payment app knows whose the ID is.
     public let payeeName: String?
-    /// `am`. `nil` when the code leaves it open, as `0` does.
+    /// `am`. `nil` when the code leaves it open.
     public let amount: Decimal?
     /// `cu`.
     public let currency: String
     /// `tn`, fit to be shown.
     public let note: String?
     /// All that was after the `?`, in its order and as it was written: `tr`, `mc`, `sign` and the
-    /// rest matter to the payment app. Only what may not be in a link at all, such as a bare
-    /// space, is escaped.
-    let query: String
+    /// rest matter to the payment app. These are the very items that were checked, so what is
+    /// passed on cannot say anything that was not read here.
+    private let items: [Item]
 
-    /// `nil` for everything that is not a UPI payment or mandate to somebody. A code that says
-    /// twice whom to pay, or how much, is refused as well: Yap could show one of them and the
-    /// payment app take the other.
+    /// `items` as the end of a link.
+    var query: String { items.map(\.text).joined(separator: "&") }
+
+    /// `nil` for everything that is not a UPI payment or mandate to somebody. Refused as well, since
+    /// Yap could show one thing and the payment app take another: a code that says twice whom to pay
+    /// or how much, one with an amount or a currency that is none, and one with a mark in it that is
+    /// not seen.
     public init?(_ scanned: String) {
-        let text = scanned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.lowercased().hasPrefix("upi:"),
-              !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
-              let mark = text.firstIndex(of: "?") else { return nil }
-        var verb = text[..<mark].dropFirst(4).lowercased()[...]
+        // In bytes, as the payment app reads it. To Swift an `&` with an accent after it is one
+        // character, and no `&`.
+        let bytes = Array(scanned.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        guard let mark = bytes.firstIndex(of: UInt8(ascii: "?")) else { return nil }
+        let start = String(decoding: bytes[..<mark], as: UTF8.self).lowercased()
+        guard start.hasPrefix("upi:") else { return nil }
+        var verb = start.dropFirst(4)
         if verb.hasPrefix("//") { verb = verb.dropFirst(2) }
         if verb.hasSuffix("/") { verb = verb.dropLast() }
         guard let kind = Kind(rawValue: String(verb)) else { return nil }
 
-        let rawQuery = text[text.index(after: mark)...]
-        var values: [String: String] = [:]
-        for item in rawQuery.split(separator: "&") {
-            let parts = item.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard let name = String(parts[0]).removingPercentEncoding?.lowercased() else { continue }
+        let items = bytes[(mark + 1)...].split(separator: UInt8(ascii: "&")).map(Item.init)
+        var read: [String: (raw: String, plain: String)] = [:]
+        for item in items {
+            let raw = item.value ?? ""
+            guard let name = Self.plain(item.name)?.lowercased(), let value = Self.plain(raw) else { return nil }
             guard Self.readNames.contains(name) else { continue }
-            guard values[name] == nil else { return nil }
-            values[name] = parts.count == 2 ? String(parts[1]) : ""
+            guard read.updateValue((raw, value), forKey: name) == nil else { return nil }
         }
-        guard let address = values["pa"]?.removingPercentEncoding, Self.isAddress(address) else { return nil }
+        guard let address = read["pa"]?.plain, Self.isAddress(address) else { return nil }
+        var amount: Decimal?
+        if let text = read["am"]?.plain {
+            guard let value = Self.amount(text) else { return nil }
+            amount = value
+        }
+        let currency = read["cu"]?.plain ?? "INR"
+        guard currency.range(of: "^[A-Za-z]{3}\\z", options: .regularExpression) != nil else { return nil }
 
         self.kind = kind
+        self.items = items
         payeeAddress = address
-        payeeName = Self.shown(values["pn"], limit: 40)
-        amount = values["am"]?.removingPercentEncoding.flatMap(Self.amount)
-        let code = values["cu"]?.removingPercentEncoding?.uppercased() ?? ""
-        currency = code.range(of: "^[A-Z]{3}$", options: .regularExpression) == nil ? "INR" : code
-        note = Self.shown(values["tn"], limit: 80)
-        query = Self.escaped(rawQuery)
+        payeeName = Self.shown(read["pn"]?.raw, limit: 40)
+        self.amount = amount
+        self.currency = currency.uppercased()
+        note = Self.shown(read["tn"]?.raw, limit: 80)
+    }
+
+    /// One `name=value`, escaped where a link needs it and otherwise as it was written.
+    private struct Item: Equatable, Sendable {
+        let name: String
+        /// After the first `=`. `nil` when there is none.
+        let value: String?
+
+        init(_ bytes: ArraySlice<UInt8>) {
+            let parts = bytes.split(separator: UInt8(ascii: "="), maxSplits: 1, omittingEmptySubsequences: false)
+            name = YapUPIPayload.escaped(parts[0])
+            value = parts.count == 2 ? YapUPIPayload.escaped(parts[1]) : nil
+        }
+
+        var text: String { value.map { "\(name)=\($0)" } ?? name }
     }
 
     /// The items Yap reads. Each may be there once.
@@ -204,14 +230,22 @@ public struct YapUPIPayload: Equatable, Sendable {
 
     // MARK: Reading It
 
+    /// What an escaped `text` says. `nil` when that is no text, or has a line break, a control or a
+    /// mark in it that is not seen or turns the rest around.
+    private static func plain(_ text: String) -> String? {
+        guard let plain = text.removingPercentEncoding,
+              !plain.unicodeScalars.contains(where: YapQRCodeAction.isHiddenMark) else { return nil }
+        return plain
+    }
+
     /// `name@bank`: one `@`, with letters, digits, dots, dashes and underscores round it.
     private static func isAddress(_ text: String) -> Bool {
-        text.count <= 255 && text.range(of: "^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$", options: .regularExpression) != nil
+        text.count <= 255 && text.range(of: "^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\\z", options: .regularExpression) != nil
     }
 
     /// Plain digits with at most two decimals, and more than nothing.
     private static func amount(_ text: String) -> Decimal? {
-        guard text.range(of: "^[0-9]{1,10}(\\.[0-9]{1,2})?$", options: .regularExpression) != nil,
+        guard text.range(of: "^[0-9]{1,10}(\\.[0-9]{1,2})?\\z", options: .regularExpression) != nil,
               let value = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")), value > 0 else { return nil }
         return value
     }
@@ -224,8 +258,8 @@ public struct YapUPIPayload: Equatable, Sendable {
         return text.isEmpty ? nil : text
     }
 
-    private static func escaped(_ query: Substring) -> String {
-        let bytes = Array(query.utf8)
+    private static func escaped(_ slice: ArraySlice<UInt8>) -> String {
+        let bytes = Array(slice)
         func isHex(_ index: Int) -> Bool {
             index < bytes.count && Character(UnicodeScalar(bytes[index])).isHexDigit && bytes[index] < 0x80
         }

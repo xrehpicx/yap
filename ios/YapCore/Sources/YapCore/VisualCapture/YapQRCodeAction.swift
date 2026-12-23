@@ -1,8 +1,8 @@
 import Foundation
 
 // What a QR code is, and what may be done with it. Anybody can print one and stick it over
-// another, so nothing in a code is trusted: only a short list of links is ever opened, each
-// checked and put together again here, and everything else is text to be copied.
+// another, so nothing in a code is trusted: only `http`, `https` and checked `upi` links are ever
+// opened, and everything else is text to be copied.
 //
 // Nothing of a code is logged or kept, but for its `Kind`.
 
@@ -12,7 +12,8 @@ public enum YapQRCodeAction: Equatable, Sendable {
     case webLink(URL, hostLabel: String, knownAppName: String?)
     /// Its password is not in here: `wifiPassword(in:)`, once the user asks for it.
     case wifi(ssid: String, security: String, hasPassword: Bool)
-    case contactAction(kind: Contact, url: URL, displayValue: String)
+    /// An address or a number. Copied, and never called or written to.
+    case contactAction(kind: Contact, displayValue: String)
     /// Copied, and never opened.
     case plainText(String)
 
@@ -67,7 +68,7 @@ public enum YapQRCodeAction: Equatable, Sendable {
         guard !text.contains("\\"), !text.unicodeScalars.contains(where: { isInvisible($0) || $0.properties.isWhitespace }),
               var parts = URLComponents(string: text), parts.user == nil, parts.password == nil,
               let host = parts.encodedHost?.lowercased(),
-              host.range(of: "^([a-z0-9_-]+\\.)*[a-z0-9_-]+\\.?$|^\\[[0-9a-f:.]+\\]$", options: .regularExpression) != nil
+              host.range(of: "^([a-z0-9_-]+\\.)*[a-z0-9_-]+\\.?\\z|^\\[[0-9a-f:.]+\\]\\z", options: .regularExpression) != nil
         else { return nil }
         // The name of the site in capitals is common in codes: they are smaller that way.
         parts.scheme = parts.scheme?.lowercased()
@@ -176,59 +177,30 @@ public enum YapQRCodeAction: Equatable, Sendable {
 
     // MARK: Contacts
 
-    /// Each link is made anew from the parts that were understood. What else is in it is left out.
+    /// Whose it is, and no link: a code could have the iPhone call or write to anybody.
     private static func contact(_ scheme: String, _ rest: String) -> YapQRCodeAction? {
         let target = rest.hasPrefix("//") ? String(rest.dropFirst(2)) : rest
+        // `mailto:a@b.com?subject=Hi`, `sms:+123?body=Hi`, `SMSTO:+123:Hi`.
+        let person = String(target.prefix { !"?&;:".contains($0) })
+        let email = person.removingPercentEncoding.flatMap { isEmail($0) ? $0 : nil }
         switch scheme {
-        case "mailto":
-            let parts = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            guard let address = parts.first?.removingPercentEncoding, isEmail(address) else { return nil }
-            var link = URLComponents()
-            link.scheme = "mailto"
-            link.path = address
-            // No copies to people the user is not told about.
-            let kept = URLComponents(string: "mailto:?\(parts.count > 1 ? parts[1] : "")")?.queryItems?.filter {
-                ["subject", "body"].contains($0.name.lowercased())
-            } ?? []
-            if !kept.isEmpty { link.queryItems = kept }
-            return link.url.map { .contactAction(kind: .email, url: $0, displayValue: address) }
-        case "tel":
-            guard let number = phoneNumber(target) else { return nil }
-            return URL(string: "tel:\(number)").map { .contactAction(kind: .phone, url: $0, displayValue: number) }
-        case "sms", "smsto":
-            // `sms:+123?body=Hi`, and `SMSTO:+123:Hi`. The message is seen before it is sent.
-            let split = target.firstIndex { "?&;:".contains($0) } ?? target.endIndex
-            guard let number = phoneNumber(String(target[..<split])) else { return nil }
-            var body: String?
-            if split < target.endIndex {
-                let tail = String(target[target.index(after: split)...])
-                body = target[split] == ":" ? tail
-                    : tail.split(separator: "&").first { $0.lowercased().hasPrefix("body=") }
-                        .map { String($0.dropFirst(5)).removingPercentEncoding ?? "" }
-            }
-            var link = "sms:\(number)"
-            if let body, !body.isEmpty,
-               let escaped = body.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
-                link += "&body=\(escaped)"
-            }
-            return URL(string: link).map { .contactAction(kind: .sms, url: $0, displayValue: number) }
-        default:
-            guard let plain = target.removingPercentEncoding,
-                  let person = isEmail(plain) ? plain : phoneNumber(plain) else { return nil }
-            return URL(string: "\(scheme)://\(person)").map { .contactAction(kind: .facetime, url: $0, displayValue: person) }
+        case "mailto": return email.map { .contactAction(kind: .email, displayValue: $0) }
+        case "tel": return phoneNumber(target).map { .contactAction(kind: .phone, displayValue: $0) }
+        case "sms", "smsto": return phoneNumber(person).map { .contactAction(kind: .sms, displayValue: $0) }
+        default: return (email ?? phoneNumber(person)).map { .contactAction(kind: .facetime, displayValue: $0) }
         }
     }
 
     private static func isEmail(_ text: String) -> Bool {
         text.count <= 254 && text.range(
-            of: "^[A-Za-z0-9._+-]+@([A-Za-z0-9-]+\\.)+[A-Za-z]{2,}$", options: .regularExpression
+            of: "^[A-Za-z0-9._+-]+@([A-Za-z0-9-]+\\.)+[A-Za-z]{2,}\\z", options: .regularExpression
         ) != nil
     }
 
     /// Digits with an optional `+`. No `*`, `#` or pauses: those are commands to the network.
     private static func phoneNumber(_ text: String) -> String? {
         guard let plain = text.removingPercentEncoding,
-              plain.range(of: "^\\+?[0-9 ().-]+$", options: .regularExpression) != nil else { return nil }
+              plain.range(of: "^\\+?[0-9 ().-]+\\z", options: .regularExpression) != nil else { return nil }
         let number = plain.filter { "+0123456789".contains($0) }
         return (3...16).contains(number.count) ? number : nil
     }
@@ -250,7 +222,7 @@ public enum YapQRCodeAction: Equatable, Sendable {
         case .upi(let payload): return "\(payload.kind == .pay ? "Pay" : "AutoPay for") \(payload.payeeLabel)"
         case .webLink(_, let host, let name): return name ?? host
         case .wifi(let ssid, _, _): return ssid
-        case .contactAction(_, _, let value): return value
+        case .contactAction(_, let value): return value
         case .plainText(let text): return Self.secretName(text) ?? Self.oneLine(text, limit: 80)
         }
     }
@@ -262,12 +234,12 @@ public enum YapQRCodeAction: Equatable, Sendable {
         case .webLink(_, let host, let name): return name == nil ? "Open link" : host
         case .wifi(_, let security, let hasPassword):
             return "Wi-Fi · \(security) · " + (hasPassword ? "Copy password" : "Copy name")
-        case .contactAction(let kind, _, _):
+        case .contactAction(let kind, _):
             switch kind {
-            case .email: return "Write an email"
-            case .phone: return "Call"
-            case .sms: return "Write a message"
-            case .facetime: return "FaceTime"
+            case .email: return "Copy email address"
+            case .phone: return "Copy phone number"
+            case .sms: return "Copy message number"
+            case .facetime: return "Copy FaceTime contact"
             }
         case .plainText: return "Copy text"
         }
@@ -278,7 +250,7 @@ public enum YapQRCodeAction: Equatable, Sendable {
         case .upi: return "indianrupeesign.circle.fill"
         case .webLink(_, _, let name): return Self.sites.first { $0.name == name }?.symbol ?? "safari"
         case .wifi: return "wifi"
-        case .contactAction(let kind, _, _):
+        case .contactAction(let kind, _):
             switch kind {
             case .email: return "envelope"
             case .phone: return "phone"
@@ -292,8 +264,8 @@ public enum YapQRCodeAction: Equatable, Sendable {
     /// A tap opens something, and does not copy.
     public var opensSomething: Bool {
         switch self {
-        case .upi, .webLink, .contactAction: return true
-        case .wifi, .plainText: return false
+        case .upi, .webLink: return true
+        case .wifi, .contactAction, .plainText: return false
         }
     }
 
@@ -316,6 +288,16 @@ public enum YapQRCodeAction: Equatable, Sendable {
         }
         let line = String(visible).split(separator: " ").joined(separator: " ")
         return line.count <= limit ? line : line.prefix(limit - 1).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    /// A control, a line break, or a mark that is not seen or turns the text around it. Not the
+    /// joiners, which names in Hindi and other Indian languages are written with.
+    static func isHiddenMark(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: return true
+        case .format: return scalar != "\u{200C}" && scalar != "\u{200D}"
+        default: return false
+        }
     }
 
     private static func isInvisible(_ scalar: UnicodeScalar) -> Bool {
@@ -343,9 +325,7 @@ public enum YapQRCodeAction: Equatable, Sendable {
                 .map { [Opening(url: $0.url, universalLinksOnly: false)] } ?? []
         case .webLink(let url, _, _):
             return [Opening(url: url, universalLinksOnly: true), Opening(url: url, universalLinksOnly: false)]
-        case .contactAction(_, let url, _):
-            return [Opening(url: url, universalLinksOnly: false)]
-        case .wifi, .plainText:
+        case .wifi, .contactAction, .plainText:
             return []
         }
     }

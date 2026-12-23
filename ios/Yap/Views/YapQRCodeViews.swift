@@ -59,13 +59,55 @@ private struct YapQRCodeGlass: ViewModifier {
 
 // MARK: - The Pill
 
+/// The pill, or the payment apps in its place once it is held down. Apart from the camera, which is
+/// not drawn again for a code.
+struct YapQRCodeOffer: View {
+    @ObservedObject var live: YapLiveQRCode
+    let defaultUPIApp: YapUPIApp
+    let onOpen: (YapQRCodeAction, _ scanned: String, YapUPIApp) -> Void
+    let onSetDefault: (YapUPIApp) -> Void
+    let onCopyID: (String) -> Void
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if let payload = live.choosing {
+                YapUPIAppCard(
+                    payload: payload, defaultApp: defaultUPIApp,
+                    onOpen: { app in
+                        live.endChoice()
+                        onOpen(.upi(payload), "", app)
+                    },
+                    onSetDefault: onSetDefault,
+                    onCopyID: {
+                        live.endChoice()
+                        onCopyID(payload.payeeAddress)
+                    },
+                    onClose: { live.endChoice() }
+                )
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                YapQRCodePill(
+                    live: live, preferredUPIApp: defaultUPIApp,
+                    onOpen: { onOpen($0.action, $0.payload, defaultUPIApp) },
+                    onChooseApp: {
+                        YapHaptics.medium()
+                        live.choose()
+                    }
+                )
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: live.choosing)
+    }
+}
+
 /// The code in view, in a few words. A tap opens it. A hold on a payment offers the other apps.
 struct YapQRCodePill: View {
     @ObservedObject var live: YapLiveQRCode
     @ObservedObject private var launcher = YapQRCodeLauncher.shared
     let preferredUPIApp: YapUPIApp
     let onOpen: (YapLiveQRCode.Offer) -> Void
-    let onChooseApp: (YapUPIPayload) -> Void
+    let onChooseApp: () -> Void
 
     var body: some View {
         ZStack {
@@ -90,7 +132,7 @@ struct YapQRCodePill: View {
             YapQRCodePillBody(
                 action: offer.action, app: app(for: offer.action),
                 onTap: { onOpen(offer) },
-                onHold: payment(offer.action).map { payload in { onChooseApp(payload) } }
+                onHold: offer.action.kind == .upi ? onChooseApp : nil
             )
             Button {
                 YapHaptics.light()
@@ -202,7 +244,7 @@ private struct YapQRCodePillBody: View {
 // MARK: - Another Payment App
 
 /// The payment apps on this iPhone, for one payment. It stays until something is chosen, wherever
-/// the camera points meanwhile.
+/// the camera points meanwhile, and goes with the viewfinder or when Privacy Lock comes on.
 struct YapUPIAppCard: View {
     let payload: YapUPIPayload
     let defaultApp: YapUPIApp

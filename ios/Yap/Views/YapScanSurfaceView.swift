@@ -194,6 +194,7 @@ struct YapScanSurfaceView: View {
         }
         .onChange(of: isPrivacyLocked) { _, locked in
             if locked { receipt = nil }
+            if locked, scan.item?.code != nil { scan.dismissItem() }
         }
         .onReceive(scan.codeTaps, perform: open)
         .accessibilityElement(children: .contain)

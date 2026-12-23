@@ -12,8 +12,9 @@ import YapCore
 /// It is the last thing the session is given, and one that will not take it is left as it is: photos,
 /// clips and the page's edge come first.
 final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
-    /// On a queue of its own. The bounds are the camera's, and not the viewfinder's.
-    var onSee: (([YapQRCodeSighting]) -> Void)?
+    /// On a queue of its own, with the time of the frame. The bounds are the camera's, and not the
+    /// viewfinder's.
+    var onSee: (([YapQRCodeSighting], TimeInterval) -> Void)?
 
     private let output = AVCaptureMetadataOutput()
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.codes", qos: .userInitiated)
@@ -37,6 +38,11 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
         set { lock.withLock { enabled = newValue } }
     }
 
+    /// Lets go of the codes of the last frame.
+    func forget() {
+        queue.async { self.lastCodes = [] }
+    }
+
     /// Inside a configuration, on the session queue, each time the session is given a camera.
     func attach(to session: AVCaptureSession) {
         if !session.outputs.contains(output) {
@@ -51,6 +57,7 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     func metadataOutput(
         _ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection
     ) {
+        let now = ProcessInfo.processInfo.systemUptime
         guard !isPaused else { return }
         let sightings = metadataObjects.compactMap { object -> YapQRCodeSighting? in
             guard let code = object as? AVMetadataMachineReadableCodeObject, let text = code.stringValue else { return nil }
@@ -61,11 +68,10 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
         }
         // The same codes a few times a second are enough to follow them.
         let codes = sightings.map(\.payload)
-        let now = ProcessInfo.processInfo.systemUptime
         guard codes != lastCodes || now - lastTold >= 0.08 else { return }
         lastCodes = codes
         lastTold = now
-        onSee?(sightings)
+        onSee?(sightings, now)
     }
 }
 
@@ -83,6 +89,8 @@ final class YapLiveQRCode: ObservableObject {
     }
 
     @Published private(set) var offer: Offer?
+    /// The payment whose apps are listed in place of the pill.
+    @Published private(set) var choosing: YapUPIPayload?
     let outline = YapQRCodeOutline()
     let watcher = YapQRCodeWatcher()
     /// From the camera's bounds to the viewfinder's points.
@@ -92,30 +100,52 @@ final class YapLiveQRCode: ObservableObject {
     private var isExpiryPending = false
 
     init() {
-        tracker.suppress(true)
-        watcher.onSee = { [weak self] sightings in
-            DispatchQueue.main.async { self?.see(sightings) }
+        tracker.suppress(true, at: Self.now)
+        watcher.onSee = { [weak self] sightings, time in
+            DispatchQueue.main.async { self?.see(sightings, at: time) }
         }
     }
 
-    /// Codes are offered. Off, the one that is shown goes at once.
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Codes are offered. Off, the one that is shown goes at once, and so does the list of apps.
     func setActive(_ isActive: Bool) {
         guard tracker.isSuppressed == isActive else { return }
         watcher.isPaused = !isActive
-        tracker.suppress(!isActive)
+        tracker.suppress(!isActive, at: Self.now)
+        if !isActive { watcher.forget() }
         publish()
         #if DEBUG && targetEnvironment(simulator)
         showSample()
         #endif
     }
 
-    func dismiss() {
-        tracker.dismiss(at: ProcessInfo.processInfo.systemUptime)
+    /// Forgets every code, and closes the list of apps. A code that is still in the picture is read
+    /// anew.
+    func purge() {
+        tracker.purge(at: Self.now)
+        watcher.forget()
         publish()
     }
 
-    private func see(_ sightings: [YapQRCodeSighting]) {
-        tracker.see(sightings, at: ProcessInfo.processInfo.systemUptime)
+    func dismiss() {
+        tracker.dismiss(at: Self.now)
+        publish()
+    }
+
+    /// The pill was held down: the payment apps for it.
+    func choose() {
+        tracker.choose()
+        publish()
+    }
+
+    func endChoice() {
+        tracker.endChoice()
+        publish()
+    }
+
+    private func see(_ sightings: [YapQRCodeSighting], at time: TimeInterval) {
+        tracker.see(sightings, at: time)
         publish()
     }
 
@@ -123,6 +153,7 @@ final class YapLiveQRCode: ObservableObject {
         let shown = tracker.shown
         let next = shown.map { Offer(payload: $0.payload, action: $0.action) }
         if next != offer { offer = next }
+        if tracker.choosing != choosing { choosing = tracker.choosing }
         let frame = shown?.bounds
             .map { frameInViewfinder(CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)) }
             .flatMap { $0.isNull || $0.isInfinite || $0.isEmpty || $0.minX.isNaN || $0.minY.isNaN ? nil : $0.integral }
@@ -134,11 +165,11 @@ final class YapLiveQRCode: ObservableObject {
     private func scheduleExpiry() {
         guard !isExpiryPending, let next = tracker.nextExpiry else { return }
         isExpiryPending = true
-        let wait = max(0.02, next - ProcessInfo.processInfo.systemUptime)
+        let wait = max(0.02, next - Self.now)
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self else { return }
             self.isExpiryPending = false
-            self.tracker.expire(at: ProcessInfo.processInfo.systemUptime)
+            self.tracker.expire(at: Self.now)
             self.publish()
         }
     }
@@ -147,7 +178,7 @@ final class YapLiveQRCode: ObservableObject {
     /// The Simulator has no camera. `-YapSampleQR "upi://pay?pa=cafe@okaxis"` holds a code up to it.
     private func showSample() {
         guard !tracker.isSuppressed, let text = UserDefaults.standard.string(forKey: "YapSampleQR") else { return }
-        see([YapQRCodeSighting(payload: text, bounds: YapQRCodeBounds(x: 0.3, y: 0.3, width: 0.4, height: 0.19))])
+        see([YapQRCodeSighting(payload: text, bounds: YapQRCodeBounds(x: 0.3, y: 0.3, width: 0.4, height: 0.19))], at: Self.now)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.showSample() }
     }
     #endif
