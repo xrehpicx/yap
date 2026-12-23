@@ -273,6 +273,7 @@ enum AmbientAttachmentActions {
         case .cameraPhoto: verb = "Snapped"
         case .cameraVideo: verb = "Filmed"
         case .screenGrab: verb = "Grabbed"
+        case .slide: verb = "Caught"
         }
         return "\(verb) \(AmbientFormat.time.string(from: attachment.capturedAt))"
     }

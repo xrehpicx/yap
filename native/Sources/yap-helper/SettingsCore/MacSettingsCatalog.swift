@@ -9,13 +9,13 @@ import Foundation
 /// anchor a link scrolls to, so it stays the same when a section moves to another page.
 enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Shortcuts
-    case hotkey, meetingShortcuts, actionShortcuts
+    case hotkey, meetingShortcuts, actionShortcuts, hardwareTriggers
     // Dictation
     case text, cleanup, translation, accuracy, voicecommands, autosend
     // Vocabulary
     case learned, vocabulary, replacements, snippets
     // Meetings
-    case meetings, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingAdvanced
+    case meetings, recordedApps, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingAdvanced
     // Ambient
     case ambient, subtitles, ambientPrivacy, ambientNotices, ambientPower
     // Read Aloud & LYLA
@@ -35,10 +35,10 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
 
     var category: AppStore.SettingsCategory {
         switch self {
-        case .hotkey, .meetingShortcuts, .actionShortcuts: return .shortcuts
+        case .hotkey, .meetingShortcuts, .actionShortcuts, .hardwareTriggers: return .shortcuts
         case .text, .cleanup, .translation, .accuracy, .voicecommands, .autosend: return .dictation
         case .learned, .vocabulary, .replacements, .snippets: return .vocabulary
-        case .meetings, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingAdvanced: return .meetings
+        case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingAdvanced: return .meetings
         case .ambient, .subtitles, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
         case .tts, .lyla: return .voice
         case .iphone, .nearby: return .devices
@@ -139,6 +139,8 @@ enum MacSettingsCatalog {
         Entry("hotkey-catchup", .actionShortcuts, "Quick Catch-Up shortcut", "catch up catchup recap summary summarize window minutes keybind shortcut"),
         Entry("hotkey-rewrite", .actionShortcuts, "Rewrite Selection shortcut", "rewrite selection selected text polish improve local ai preview replace keybind shortcut"),
         Entry("hotkey-scan", .actionShortcuts, "Scan to Cursor shortcut", "scan text camera ocr continuity camera iphone paper insert cursor caret keybind shortcut"),
+        Entry("hardware-triggers", .hardwareTriggers, "Foot pedals, clickers & MIDI", "foot pedal clicker footswitch midi controller knob dial jog stream deck hardware button usb hid trigger push to talk presenter"),
+        Entry("hardware-hid", .hardwareTriggers, "Listen to USB pedals and dials", "usb hid device pedal dial deck input monitoring keyboard keypad"),
         // Dictation
         Entry("dictation-deliver", .text, "Deliver text & auto-copy", "paste clipboard auto copy when no text field is focused"),
         Entry("dictation-live-typing", .text, "Type as you speak & liquid ink shimmer", "live typing type as you speak stream real time realtime shimmer liquid ink animation caret glow cursor"),
@@ -165,6 +167,8 @@ enum MacSettingsCatalog {
         Entry("meetings-exclude", .meetings, "Keep my dictations out of transcripts", "exclude dictation meeting"),
         Entry("meetings-mic", .meetings, "Move to a better microphone automatically", "auto mic switch microphone"),
         Entry("meetings-stem", .meetings, "AirPods Stem Pinch", "airpods stem squeeze pinch mute mark moment double headphones"),
+        Entry("recording-calls", .recordedApps, "Record only the call during a call", "process audio tap profile zoom teams facetime browser meet system audio call only other sounds music"),
+        Entry("recording-apps", .recordedApps, "Apps left out of recordings", "exclude app excluded apps mute while recording silence spotify system audio slides privacy"),
         Entry("meetings-settings", .meetingSpeakers, "Meetings & diarization", "meeting diarization nemotron wespeaker speaker models download"),
         Entry("meetings-sensitivity", .meetingSpeakers, "Speaker auto-identification sensitivity", "voice id voiceprint sensitivity strict balanced relaxed confidence unsure names"),
         Entry("meetings-brief", .meetingNotes, "Write a brief when a meeting ends", "brief summary decisions action items questions"),

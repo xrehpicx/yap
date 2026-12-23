@@ -6174,6 +6174,7 @@ private struct SettingsView: View {
         case .hotkey: hotkeySection
         case .meetingShortcuts: meetingShortcutsSection
         case .actionShortcuts: actionShortcutsSection
+        case .hardwareTriggers: HardwareTriggerSettings(store: store)
         case .text: textSection
         case .cleanup: cleanupSection
         case .translation: DictationTranslationSection(store: store)
@@ -6185,6 +6186,7 @@ private struct SettingsView: View {
         case .replacements: replacementsSection
         case .snippets: snippetsSection
         case .meetings: meetingsSection
+        case .recordedApps: RecordedAppsSettings(store: store)
         case .meetingSpeakers: meetingSpeakersSection
         case .meetingNotes: meetingNotesSection
         case .vibesMood: vibesMoodSection

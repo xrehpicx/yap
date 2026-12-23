@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 
@@ -166,6 +167,33 @@ enum CallAudioGuard {
             if let users = identifiedMicrophoneUsers(among: readings) { return users }
         }
         return nil
+    }
+
+    /// Every process CoreAudio knows, with whose it is, or nil when it does not give the whole list.
+    static func audioProcesses() -> [AudioProcess]? {
+        guard #available(macOS 14.2, *) else { return nil }
+        return processObjects()?.compactMap { process in
+            // One that quit since the list was made.
+            guard let pid = read(process, kAudioProcessPropertyPID, into: pid_t(0)) else { return nil }
+            var owners = [readString(process, kAudioProcessPropertyBundleID)]
+            if let app = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier { owners.append(app) }
+            if let app = enclosingApp(of: pid) { owners.append(app) }
+            var seen: Set<String> = [""]
+            return AudioProcess(
+                object: process, pid: pid, owners: owners.filter { seen.insert($0).inserted },
+                isPlaying: read(process, kAudioProcessPropertyIsRunningOutput, into: UInt32(0)).map { $0 != 0 } ?? false,
+                hasMicrophone: read(process, kAudioProcessPropertyIsRunningInput, into: UInt32(0)).map { $0 != 0 } ?? false)
+        }
+    }
+
+    /// The app whose bundle holds the program `pid` runs: for a helper, the app it helps.
+    private static func enclosingApp(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        let path = String(cString: buffer)
+        guard let end = path.range(of: ".app/") else { return nil }
+        let app = String(path[..<end.lowerBound]) + ".app"
+        return Bundle(path: app)?.bundleIdentifier
     }
 
     /// Every process CoreAudio knows, with audio running or not. Nil when it does not say, or when
@@ -370,6 +398,17 @@ final class CallAudioListeners: @unchecked Sendable {
         // Before that, CoreAudio does not say who has the microphone, and nothing depends on it.
         guard #available(macOS 14.2, *) else { return [] }
         return properties()
+    }
+
+    /// What decides whom a tap hears: who there is, and who plays or listens.
+    @available(macOS 14.2, *)
+    static func processProperties() -> Set<Property> {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var wanted: Set<Property> = [Property(object: system, selector: kAudioHardwarePropertyProcessObjectList)]
+        for process in CallAudioGuard.processObjects() ?? [] {
+            wanted.insert(Property(object: process, selector: kAudioProcessPropertyIsRunning))
+        }
+        return wanted
     }
 
     @available(macOS 14.2, *)

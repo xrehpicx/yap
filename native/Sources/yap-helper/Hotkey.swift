@@ -363,6 +363,10 @@ final class HotkeyMonitor {
         }
     }
 
+    /// Keys of pedals and clickers that type. They come through this tap, so nothing more is asked
+    /// of the user for them.
+    var triggerKeys: HotkeyTriggerKeys = .shared
+
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     /// The hotkey being held, if any.
@@ -488,6 +492,7 @@ final class HotkeyMonitor {
         swallowSpaceUp = false
         swallowReturnUp = nil
         swallowedFnDown = false
+        triggerKeys.releaseHeld()
     }
 
     // MARK: - Auxiliary shortcuts
@@ -581,6 +586,7 @@ final class HotkeyMonitor {
                 slots[i].taps.reset()
             }
             lastPressed = 0
+            triggerKeys.releaseWhatIsUp()
             // If macOS disabled the tap while the hotkey was held and we missed the release,
             // check the real HID state so the microphone is never left stuck recording.
             if let held {
@@ -603,6 +609,14 @@ final class HotkeyMonitor {
         if event.getIntegerValueField(.eventSourceUserData) == HotkeyMonitor.syntheticEventTag { return false }
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        if type == .keyDown || type == .keyUp {
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            // Yap's own shortcuts come first: a key that is one of them is never a trigger as well.
+            if triggerKeys.handle(
+                isDown: type == .keyDown, keyCode: keyCode, flags: event.flags, isRepeat: isRepeat,
+                taken: specs + slots.map(\.spec)
+            ) { return true }
+        }
         switch type {
         case .flagsChanged:
             let pressed = event.flags.rawValue & HotkeySpec.pressedMask

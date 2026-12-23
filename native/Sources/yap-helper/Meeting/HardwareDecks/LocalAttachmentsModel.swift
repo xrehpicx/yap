@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -35,6 +36,14 @@ final class LocalAttachmentsModel: ObservableObject {
     private(set) var privacy = AmbientLocalAttachmentPrivacy(ambientVaultLocked: true, unlockedSessionId: nil)
     private var generation = 0
     private var noticeWork: DispatchWorkItem?
+    private var slides: AnyCancellable?
+
+    init() {
+        // A slide is kept without anyone attaching it.
+        slides = NotificationCenter.default.publisher(for: .yapSlidesChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.reload() }
+    }
 
     /// Ambient's attachments, oldest first.
     var ambient: [AmbientLocalAttachment] { visible.filter { !$0.isMeetings } }

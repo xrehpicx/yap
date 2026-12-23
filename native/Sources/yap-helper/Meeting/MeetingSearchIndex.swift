@@ -9,13 +9,16 @@ import SQLite3
 final class MeetingSearchIndex: @unchecked Sendable {
     static let shared = MeetingSearchIndex(
         databaseURL: MeetingStore.rootDirectory.appendingPathComponent("meetings.sqlite"),
-        semantics: YapSemanticSearchIndex(provider: YapAppleEmbeddings.shared)
+        semantics: YapSemanticSearchIndex(provider: YapAppleEmbeddings.shared),
+        slides: AmbientLocalAttachmentStore.rootDirectory
     )
 
     let databaseURL: URL
     /// The same sessions by what they mean. In memory only, and it forgets a session the moment
     /// its words change or leave this index: sealed, forgotten or deleted.
     let semantics: YapSemanticSearchIndex?
+    /// Where slides are kept. Their words are looked up there and are never in this database.
+    let slides: URL?
     /// Posted by the index, on whatever thread it is on, when it forgot a session or its words.
     static let didForget = Notification.Name("yap.meetingSearchIndex.didForget")
     private let lock = NSLock()
@@ -23,9 +26,10 @@ final class MeetingSearchIndex: @unchecked Sendable {
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(databaseURL: URL, semantics: YapSemanticSearchIndex? = nil) {
+    init(databaseURL: URL, semantics: YapSemanticSearchIndex? = nil, slides: URL? = nil) {
         self.databaseURL = databaseURL
         self.semantics = semantics
+        self.slides = slides
     }
 
     deinit {
@@ -167,6 +171,10 @@ final class MeetingSearchIndex: @unchecked Sendable {
 
     func remove(id: String) {
         forget(id)
+        // It leaves when it is deleted, with its slides, and when it is sealed: then they are as well.
+        if let slides {
+            DispatchQueue.global(qos: .utility).async { AmbientLocalAttachmentStore.sealSlides(root: slides) }
+        }
         lock.lock()
         defer { lock.unlock() }
         guard let db = openLocked() else { return }
@@ -209,6 +217,14 @@ final class MeetingSearchIndex: @unchecked Sendable {
         for rec in records {
             upsert(rec)
         }
+    }
+
+    /// The sessions with a slide that has every word of `query` on it, newest slide first. Apart from
+    /// `search`, whose readers look for the words in the record itself, where a slide's never are.
+    func sessions(withSlidesSaying query: String) -> [String] {
+        guard let slides else { return [] }
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return AmbientLocalAttachmentStore.sessions(withSlidesSaying: terms, root: slides)
     }
 
     /// Full-text prefix-aware FTS5 search across title, speaker names, sound labels, transcript,
