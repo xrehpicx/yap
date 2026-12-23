@@ -35,6 +35,9 @@ enum AmbientPhotoImageCache {
         var count = 0
         /// Photos being locked or redacted right now. Nothing is decoded of them meanwhile.
         var withheld: Set<String> = []
+        /// What each photo was kept under, at every size and in every look it was shown in: all of
+        /// it goes with the photo, not only what it is shown in now.
+        var kept: [String: Set<String>] = [:]
     }
 
     private static let evictions = OSAllocatedUnfairLock(initialState: Evictions())
@@ -52,13 +55,15 @@ enum AmbientPhotoImageCache {
     /// also when its file is as large as it was.
     static func revision(_ photo: AmbientSyncedPhoto) -> String { "\(photo.id)|\(photo.bytes)|\(photo.revision)" }
 
-    static func key(_ photo: AmbientSyncedPhoto, maxPixels: Int) -> NSString {
-        "\(revision(photo))|\(maxPixels)" as NSString
+    /// `inLook` is the picture as its look has it, and otherwise it is the photo as it was taken.
+    static func key(_ photo: AmbientSyncedPhoto, maxPixels: Int, inLook: Bool = false) -> NSString {
+        let look = inLook ? photo.drawnLook().map { "|\($0.drawingKey)" } ?? "" : ""
+        return "\(revision(photo))|\(maxPixels)\(look)" as NSString
     }
 
     /// The picture if it has been decoded at this size already. Main thread, no I/O.
-    static func cached(_ photo: AmbientSyncedPhoto, maxPixels: Int) -> NSImage? {
-        cache(for: maxPixels).object(forKey: key(photo, maxPixels: maxPixels))
+    static func cached(_ photo: AmbientSyncedPhoto, maxPixels: Int, inLook: Bool = false) -> NSImage? {
+        cache(for: maxPixels).object(forKey: key(photo, maxPixels: maxPixels, inLook: inLook))
     }
 
     /// Reads and downsamples off the calling thread. Nil for a file that is gone, is a link, is
@@ -70,10 +75,11 @@ enum AmbientPhotoImageCache {
 
     /// What may be shown of a photo: its picture, or the drawn placeholder when it is locked. The
     /// file of a locked photo is never read, for a lock that was cut short leaves the picture in it.
-    static func shown(_ photo: AmbientSyncedPhoto, maxPixels: Int) -> CGImage? {
+    static func shown(_ photo: AmbientSyncedPhoto, maxPixels: Int, inLook: Bool = false) -> CGImage? {
         let files = MediaMomentFiles(id: photo.id, media: photo.imageURL)
         if !files.isLocked {
             let decoded = decode(url: photo.imageURL, maxPixels: maxPixels)
+                .map { YapLookRenderer.image($0, in: inLook ? photo.drawnLook() : nil) }
             // Asked again: it may have been locked while it was being read.
             if !files.isLocked { return decoded }
         }
@@ -81,13 +87,13 @@ enum AmbientPhotoImageCache {
     }
 
     /// The picture at `maxPixels` on its longest edge, decoded on a background task and kept.
-    static func image(for photo: AmbientSyncedPhoto, maxPixels: Int) async -> NSImage? {
-        if let hit = cached(photo, maxPixels: maxPixels) { return hit }
+    static func image(for photo: AmbientSyncedPhoto, maxPixels: Int, inLook: Bool = false) async -> NSImage? {
+        if let hit = cached(photo, maxPixels: maxPixels, inLook: inLook) { return hit }
         for _ in 0..<3 {
             let (began, isWithheld) = evictions.withLock { ($0.count, $0.withheld.contains(photo.id)) }
             guard !isWithheld else { return nil }
             let decoded = await Task.detached(priority: .utility) {
-                shown(photo, maxPixels: maxPixels).map(Decoded.init(image:))
+                shown(photo, maxPixels: maxPixels, inLook: inLook).map(Decoded.init(image:))
             }.value
             guard let decoded, !Task.isCancelled else { return nil }
             let image = NSImage(
@@ -96,8 +102,10 @@ enum AmbientPhotoImageCache {
             // under the same lock, or an eviction could come between the check and the keeping.
             let isKept = evictions.withLockUnchecked {
                 guard $0.count == began else { return false }
+                let key = key(photo, maxPixels: maxPixels, inLook: inLook)
+                $0.kept[photo.id, default: []].insert(key as String)
                 cache(for: maxPixels).setObject(
-                    image, forKey: key(photo, maxPixels: maxPixels), cost: decoded.image.bytesPerRow * decoded.image.height)
+                    image, forKey: key, cost: decoded.image.bytesPerRow * decoded.image.height)
                 return true
             }
             if isKept { return image }
@@ -109,11 +117,13 @@ enum AmbientPhotoImageCache {
     /// again, or forgotten.
     static func evict(_ photos: [AmbientSyncedPhoto]) {
         guard !photos.isEmpty else { return }
-        evictions.withLock { $0.count += 1 }
-        for photo in photos {
-            for size in [thumbnailPixels, lightboxPixels] {
-                cache(for: size).removeObject(forKey: key(photo, maxPixels: size))
-            }
+        let gone = evictions.withLock { state in
+            state.count += 1
+            return photos.flatMap { state.kept.removeValue(forKey: $0.id) ?? [] }
+        }
+        for key in gone {
+            thumbnails.removeObject(forKey: key as NSString)
+            large.removeObject(forKey: key as NSString)
         }
         NotificationCenter.default.post(name: withdrawn, object: Set(photos.map(\.id)))
     }
@@ -154,13 +164,13 @@ struct AmbientPhotoThumbnail: View {
     /// Goes up when what was read has to leave the screen, and be read again.
     @State private var round = 0
 
-    private var revision: String { AmbientPhotoImageCache.revision(photo) }
+    private var revision: String { AmbientPhotoImageCache.key(photo, maxPixels: maxPixels, inLook: true) as String }
 
     /// Never another picture than this photo's as it is now, not even for one frame.
     private var shown: NSImage? {
         if let previewImage { return previewImage }
         if let loaded, loaded.revision == revision { return loaded.image }
-        return AmbientPhotoImageCache.cached(photo, maxPixels: maxPixels)
+        return AmbientPhotoImageCache.cached(photo, maxPixels: maxPixels, inLook: true)
     }
 
     var body: some View {
@@ -191,7 +201,7 @@ struct AmbientPhotoThumbnail: View {
             guard previewImage == nil else { return }
             loaded = nil
             let wanted = revision, begun = round
-            let image = await AmbientPhotoImageCache.image(for: photo, maxPixels: maxPixels)
+            let image = await AmbientPhotoImageCache.image(for: photo, maxPixels: maxPixels, inLook: true)
             // Withdrawn on its way here: this task may not have been cancelled for it yet.
             if !Task.isCancelled, round == begun { loaded = image.map { (wanted, $0) } }
         }

@@ -227,7 +227,9 @@ final class MediaViewerTests: XCTestCase {
         XCTAssertEqual(command(24, "+", [.command, .shift]), .zoomIn)
         XCTAssertEqual(command(27, "-", .command), .zoomOut)
         XCTAssertEqual(command(29, "0", .command), .actualFit)
-        XCTAssertNil(command(8, "c", [.command, .option]))
+        XCTAssertEqual(command(8, "c", [.command, .option]), .copyOriginal)
+        XCTAssertNil(command(8, "c", [.command, .option, .shift]))
+        XCTAssertNil(command(8, "c", .option))
         XCTAssertNil(command(0, "a"))
         // Redacting, Escape leaves that and not the viewer, and nothing moves on by accident.
         XCTAssertEqual(command(53, redacting: true), .leaveRedaction)

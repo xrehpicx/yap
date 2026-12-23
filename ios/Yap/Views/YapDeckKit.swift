@@ -1158,6 +1158,7 @@ struct YapDeckVisualThumb: View {
     var showsDuration = true
 
     @State private var picture: YapDecodedPicture?
+    @ObservedObject private var looks = YapLookSwitches.shared
 
     init(moment: YapVisualMoment, width: CGFloat? = nil, height: CGFloat, radius: CGFloat = 7, showsDuration: Bool = true) {
         self.moment = moment
@@ -1204,7 +1205,7 @@ struct YapDeckVisualThumb: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: moment.imageFilename) {
+        .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: YapVisualThumbnail.pixelSize)
             guard !Task.isCancelled else { return }
             picture = loaded

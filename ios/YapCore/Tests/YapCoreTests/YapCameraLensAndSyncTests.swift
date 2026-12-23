@@ -601,7 +601,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         }
         // A clip is the meeting's it was begun in.
         XCTAssertTrue(camera.contains("let meetingId = model.activeMeeting?.id\n        YapHaptics.medium()"))
-        XCTAssertTrue(camera.contains("visual.capture(clip: clip, kind: kind, meetingId: meetingId)"))
+        XCTAssertTrue(camera.contains("visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look)"))
     }
 
     func testTheShutterSavesAtOnceAndASmallPillOffersUndo() throws {
@@ -613,8 +613,8 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertFalse(camera.contains("reviewID"))
 
         // Saved as the shutter is pressed, with where it went.
-        let save = block(in: camera, from: "private func save(_ photoData: Data, flattensPage: Bool) {")
-        XCTAssertTrue(save.contains("photoData: photoData, kind: kind, flattensPage: flattensPage, undoFor: seconds"))
+        let save = block(in: camera, from: "private func save(_ photoData: Data, flattensPage: Bool, look: YapCaptureLook) {")
+        XCTAssertTrue(save.contains("photoData: photoData, kind: kind, flattensPage: flattensPage, look: look, undoFor: seconds"))
         XCTAssertTrue(save.contains("visual.captureDestinationLabel(for: kind)"))
         XCTAssertTrue(save.contains(".saved(id: moment.id, destination: destination)"))
 

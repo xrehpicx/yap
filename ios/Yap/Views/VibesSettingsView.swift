@@ -25,6 +25,17 @@ struct VibesSettingsView: View {
             }
 
             Section {
+                Toggle("Day Look", isOn: model.settingBinding(\.dayLookEnabled))
+                    .yapSettingRow("vibes_settings_day_look")
+                Toggle("Look Off for Documents", isOn: model.settingBinding(\.lookOffForDocuments))
+                    .yapSettingRow("vibes_settings_look_off_documents")
+            } header: {
+                Text("Look & Snaps")
+            } footer: {
+                Text("Day Look shows photos and clips in the gentle colors of their day. The photo itself is never changed: touch and hold one to see the original. Whiteboards, documents and anything else with writing on it stay as they are while Look Off for Documents is on.")
+            }
+
+            Section {
                 Toggle("Sound Tagging", isOn: model.settingBinding(\.soundTaggingEnabled))
                     .yapSettingRow("vibes_settings_sound_tagging")
                 Toggle("Mood Analysis", isOn: model.settingBinding(\.moodAnalysisEnabled))

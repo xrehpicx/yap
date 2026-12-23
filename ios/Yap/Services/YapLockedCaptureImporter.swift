@@ -34,7 +34,8 @@ final class YapLockedCaptureImporter {
             // Through the same door as a photo from Yap's own camera, at the time it was
             // taken and for the meeting it was taken in: that meeting may have ended since.
             return await YapVisualCaptureService.shared.capture(
-                photoData: data, kind: file.kind, capturedAt: file.capturedAt, meetingId: file.meetingId
+                photoData: data, kind: file.kind, capturedAt: file.capturedAt, meetingId: file.meetingId,
+                look: file.shutterLook
             ) != nil
         },
         remove: { url in

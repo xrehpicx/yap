@@ -16,20 +16,34 @@ import YapCore
 
 /// A decoded picture and the file it was decoded from. A moment whose photo is another one now, or
 /// is behind a lock, has another file name, and what was decoded before is not its picture.
+///
+/// It is drawn in the moment's look, when it has one that is on.
+@MainActor
 struct YapDecodedPicture {
     let filename: String
     let image: UIImage
 
     static func ready(for moment: YapVisualMoment, maxPixel: Int) -> YapDecodedPicture? {
         guard !moment.isLocked else { return nil }
-        return YapVisualImageLoader.shared.memoryImage(filename: moment.imageFilename, maxPixel: maxPixel)
+        return YapVisualImageLoader.shared
+            .memoryImage(filename: moment.imageFilename, maxPixel: maxPixel, look: look(of: moment))
             .map { YapDecodedPicture(filename: moment.imageFilename, image: $0) }
     }
 
     static func load(for moment: YapVisualMoment, maxPixel: Int) async -> YapDecodedPicture? {
         guard !moment.isLocked else { return nil }
-        return await YapVisualImageLoader.shared.image(filename: moment.imageFilename, maxPixel: maxPixel)
+        return await YapVisualImageLoader.shared
+            .image(filename: moment.imageFilename, maxPixel: maxPixel, look: look(of: moment))
             .map { YapDecodedPicture(filename: moment.imageFilename, image: $0) }
+    }
+
+    private static func look(of moment: YapVisualMoment) -> YapLookRecipe? {
+        moment.drawnLook(YapLookSwitches.shared.rules)
+    }
+
+    /// Changes whenever another picture is to be drawn.
+    static func key(of moment: YapVisualMoment, _ rules: YapLookRules) -> String {
+        "\(moment.imageFilename)|\(moment.drawnLook(rules)?.drawingKey ?? "")"
     }
 
     func shows(_ moment: YapVisualMoment) -> Bool {
@@ -64,6 +78,7 @@ struct YapVisualThumbnail: View {
     static let pixelSize = 320
 
     @State private var picture: YapDecodedPicture?
+    @ObservedObject private var looks = YapLookSwitches.shared
 
     init(moment: YapVisualMoment, side: CGFloat = 64, cornerRadius: CGFloat = 12) {
         self.moment = moment
@@ -97,7 +112,7 @@ struct YapVisualThumbnail: View {
             shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         }
         .accessibilityHidden(true)
-        .task(id: moment.imageFilename) {
+        .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: Self.pixelSize)
             guard !Task.isCancelled else { return }
             picture = loaded
@@ -378,10 +393,20 @@ struct YapVisualMomentDetailView: View {
     /// What is played and shared: a copy, and never the file Yap keeps. It is deleted with
     /// this page.
     @State private var staged: YapStagedMoment?
+    /// The picture in its look. `image` stays as it was taken: that is what is read, and what is
+    /// shown while it is held.
+    @State private var graded: UIImage?
+    /// The same, as a copy to share. Deleted with `staged`.
+    @State private var stagedInLook: YapStagedMoment?
+    /// The clip is played in its look by this, and as it was filmed without.
+    @State private var clipLook: AVVideoComposition?
+    /// The picture is held, to see the original.
+    @State private var isPeeking = false
+    @ObservedObject private var looks = YapLookSwitches.shared
 
     /// Wherever it was opened from, nothing of the photo or the clip is here under the lock.
     private var isPrivacyLocked: Bool {
-        model.settings.privacyLockEnabled
+        model.settings.privacyLockEnabled || visual.isPrivacyLocked
     }
 
     private var shownID: UUID { swipedTo ?? momentID }
@@ -444,6 +469,7 @@ struct YapVisualMomentDetailView: View {
             player = nil
             dropStagedCopy()
             image = nil
+            dropLook()
             letGoOfWords()
             isEditingCaption = false
             captionDraft = ""
@@ -472,6 +498,7 @@ struct YapVisualMomentDetailView: View {
             player = nil
             dropStagedCopy()
             image = nil
+            dropLook()
             letGoOfWords()
             visual.closeLockedMoments()
         }
@@ -493,7 +520,14 @@ struct YapVisualMomentDetailView: View {
         player = nil
         dropStagedCopy()
         image = nil
+        dropLook()
         letGoOfWords()
+    }
+
+    private func dropLook() {
+        graded = nil
+        clipLook = nil
+        isPeeking = false
     }
 
     private func letGoOfWords() {
@@ -525,9 +559,16 @@ struct YapVisualMomentDetailView: View {
                 filename: moment.imageFilename, maxPixel: YapVisualImageProcessor.maxLongEdge
             )
         }
+        // Drawn before it is shown, so that it is not seen changing.
+        let look = drawnLook(moment)
+        let inLook = moment.isVideo ? nil : await Self.drawn(loaded, in: look)
         guard !Task.isCancelled, isOpen, shownID == moment.id else { return }
         image = loaded
+        graded = inLook
         await stage(moment)
+        await stageLook(moment, look)
+        // It was changed while it was being drawn.
+        if let current = visual.moment(moment.id), drawnLook(current) != look { await drawLook(current) }
         // Where the lines are, once there is nothing more urgent. Not of a clip: it has no words
         // to zoom to.
         guard !moment.isVideo, !Task.isCancelled, let picture = loaded?.cgImage else { return }
@@ -558,6 +599,61 @@ struct YapVisualMomentDetailView: View {
     private func dropStagedCopy() {
         staged?.remove()
         staged = nil
+        stagedInLook?.remove()
+        stagedInLook = nil
+    }
+
+    // MARK: Look
+
+    /// The look the moment is shown in, or `nil` when it is shown as it was taken.
+    private func drawnLook(_ moment: YapVisualMoment) -> YapLookRecipe? {
+        moment.drawnLook(looks.rules, words: words)
+    }
+
+    private static func drawn(_ image: UIImage?, in look: YapLookRecipe?) async -> UIImage? {
+        guard let look, let picture = image?.cgImage else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            UIImage(cgImage: YapLookRenderer.image(picture, in: look))
+        }.value
+    }
+
+    /// Draws the picture that is open again: its look was turned on or off, or text was found in it.
+    private func drawLook(_ moment: YapVisualMoment) async {
+        let look = drawnLook(moment)
+        let inLook = moment.isVideo ? nil : await Self.drawn(image, in: look)
+        guard isDrawn(moment.id, in: look), image != nil else { return }
+        graded = inLook
+        await stageLook(moment, look)
+    }
+
+    /// Whether a picture that was being drawn in `look` is still the one to show: not when the page
+    /// was turned, locked, or given another look meanwhile.
+    private func isDrawn(_ id: UUID, in look: YapLookRecipe?) -> Bool {
+        guard !Task.isCancelled, isOpen, shownID == id, let current = visual.moment(id) else { return false }
+        return drawnLook(current) == look
+    }
+
+    /// What is shared of a photo in its look, and what a clip is played with. The clip itself is
+    /// shared as it was filmed.
+    private func stageLook(_ moment: YapVisualMoment, _ look: YapLookRecipe?) async {
+        if moment.isVideo {
+            var composition: AVVideoComposition?
+            if let look, let asset = player?.currentItem?.asset {
+                composition = await YapLookRenderer.composition(for: asset, in: look)
+            }
+            guard isDrawn(moment.id, in: look) else { return }
+            clipLook = composition
+            return
+        }
+        var copy: YapStagedMoment?
+        if let look, let picture = image?.cgImage {
+            copy = await Task.detached(priority: .userInitiated) {
+                YapLookRenderer.jpegData(picture, in: look).flatMap { YapStagedMoment(jpegData: $0) }
+            }.value
+        }
+        guard isDrawn(moment.id, in: look) else { return }
+        stagedInLook?.remove()
+        stagedInLook = copy
     }
 
     private func updateTranscript(_ moment: YapVisualMoment) {
@@ -642,6 +738,10 @@ struct YapVisualMomentDetailView: View {
         // The text has been read, or a caption was said.
         .onChange(of: [moment.caption, moment.ocrText]) { _, _ in words = visual.words(of: moment) }
         .onChange(of: visual.sealedRevision) { _, _ in words = visual.words(of: moment) }
+        .onChange(of: drawnLook(moment)) { _, _ in
+            guard image != nil else { return }
+            Task { await drawLook(moment) }
+        }
         // A meeting that is still being recorded says more.
         .onChange(of: model.turns.count) { _, _ in if isOpen { updateTranscript(moment) } }
         .confirmationDialog(moment.isVideo ? "Delete Clip?" : "Delete Photo?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
@@ -676,19 +776,24 @@ struct YapVisualMomentDetailView: View {
                 .transition(.identity)
         } else if isShown, moment.isVideo, let player {
             // The clip itself, with the system's own controls.
-            YapClipPlayer(player: player, bottomInset: bottomInset)
+            YapClipPlayer(player: player, bottomInset: bottomInset, look: clipLook) { isPeeking = $0 }
+                .overlay(alignment: .top) { peekBadge }
                 .accessibilityLabel("\(moment.displayLabel), \(moment.video?.durationLabel ?? "")")
                 .accessibilityIdentifier("visual_detail_video")
                 .transition(.identity)
         } else if isShown, !moment.isVideo, let image {
-            YapMomentCanvas(
-                image: image, lines: lines, isLiveTextEnabled: redacting == nil,
-                isChromeVisible: isChromeVisible, bottomInset: bottomInset,
-                onTap: {
-                    if isDrawerOpen { isDrawerOpen = false } else { isChromeVisible.toggle() }
-                },
-                onSelection: { selection = $0 }
-            )
+            YapGlimpsePlayerView(moment: moment) {
+                YapMomentCanvas(
+                    image: image, graded: graded, lines: lines, isLiveTextEnabled: redacting == nil,
+                    isChromeVisible: isChromeVisible, bottomInset: bottomInset,
+                    onTap: {
+                        if isDrawerOpen { isDrawerOpen = false } else { isChromeVisible.toggle() }
+                    },
+                    onSelection: { selection = $0 },
+                    onPeek: { isPeeking = $0 }
+                )
+            }
+            .overlay(alignment: .top) { peekBadge }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("\(moment.kind.displayLabel) photo")
             .accessibilityIdentifier("visual_detail_photo")
@@ -697,6 +802,11 @@ struct YapVisualMomentDetailView: View {
             YapMomentPoster(moment: moment)
                 .transition(.identity)
         }
+    }
+
+    @ViewBuilder
+    private var peekBadge: some View {
+        if isPeeking { YapLookPeekBadge().padding(.top, 118) }
     }
 
     // MARK: Over the Photo
@@ -798,7 +908,11 @@ struct YapVisualMomentDetailView: View {
     private func toolbar(_ moment: YapVisualMoment) -> some View {
         HStack(spacing: 0) {
             Group {
-                if let staged {
+                if let staged, let stagedInLook, graded != nil {
+                    YapLookShareMenu(moment: moment, drawn: stagedInLook, original: staged) {
+                        toolLabel("Share", "square.and.arrow.up")
+                    }
+                } else if let staged {
                     // The picture as it is shown: blocks are in it, solid.
                     ShareLink(item: staged.url) {
                         toolLabel("Share", "square.and.arrow.up")
@@ -975,6 +1089,17 @@ struct YapVisualMomentDetailView: View {
             captionCard(moment)
             if moment.kind.readsText { textCard(moment) }
             if let page = moment.page, !moment.isRedacted, !moment.isLocked { pageCard(moment, page) }
+            if let look = moment.look, let state = moment.lookState(looks.rules, words: words) {
+                YapDrawerCard {
+                    YapLookRow(
+                        state: state,
+                        options: YapLookBypass.options(
+                            for: look, isDocument: moment.isDocument(words: words),
+                            staysOffDocuments: looks.rules.staysOffDocuments
+                        )
+                    ) { visual.setLook(moment.id, YapLookBypass.choice(for: $0)) }
+                }
+            }
             // A day's cover is a picture: a clip is not offered as one, nor a photo behind a lock.
             if !moment.isVideo, !moment.isLocked { coverCard(moment) }
         } else {
@@ -1269,6 +1394,7 @@ private struct YapDrawerKey: ViewModifier {
 private struct YapMomentPoster: View {
     let moment: YapVisualMoment
     @State private var picture: YapDecodedPicture?
+    @ObservedObject private var looks = YapLookSwitches.shared
 
     var body: some View {
         ZStack {
@@ -1277,7 +1403,7 @@ private struct YapMomentPoster: View {
                 Image(uiImage: picture.image).resizable().scaledToFit().transition(.identity)
             }
         }
-        .task(id: moment.imageFilename) {
+        .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: YapVisualImageProcessor.maxLongEdge)
             guard !Task.isCancelled else { return }
             picture = loaded

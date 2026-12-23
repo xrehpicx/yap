@@ -84,6 +84,19 @@ struct MediaViewerItem: Identifiable, Equatable, Sendable {
         return (photo.ocrText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The look it came with, and the item without one: changing how a photo is drawn does not make
+    /// it another photo.
+    var look: YapLookRecipe? {
+        guard case .photo(let photo) = content else { return nil }
+        return photo.look
+    }
+
+    func with(look: YapLookRecipe?) -> MediaViewerItem {
+        guard case .photo(var photo) = content else { return self }
+        photo.look = look
+        return MediaViewerItem(photo)
+    }
+
     var ambientSessionId: String? {
         switch content {
         case .photo(let photo): return photo.sessionId
@@ -152,6 +165,11 @@ struct MediaFilmstrip: Equatable {
         return true
     }
 
+    /// Draws `id` in another look from now on.
+    mutating func setLook(_ look: YapLookRecipe?, of id: String) {
+        items = items.map { $0.id == id ? $0.with(look: look) : $0 }
+    }
+
     enum Outcome: Equatable {
         /// The open one is still there and is as it was.
         case unchanged
@@ -176,7 +194,7 @@ struct MediaFilmstrip: Equatable {
         }
         items = Self.day(of: next, in: all, calendar: calendar)
         selectedID = next.id
-        return next == current ? .unchanged : .reload
+        return next.with(look: nil) == current.with(look: nil) ? .unchanged : .reload
     }
 }
 
@@ -189,6 +207,8 @@ enum MediaViewerCommand: Equatable {
     case previous
     case next
     case copy
+    /// The picture as it was taken, whatever look it is shown in.
+    case copyOriginal
     /// Puts the selected words where the user was typing, or copies them when that is not possible.
     case insert
     case zoomIn
@@ -211,6 +231,7 @@ enum MediaViewerCommand: Equatable {
     static func command(
         keyCode: UInt16, characters: String, modifiers: Modifiers, redacting: Bool, isClip: Bool = false
     ) -> MediaViewerCommand? {
+        if modifiers == [.command, .option], characters.lowercased() == "c" { return .copyOriginal }
         if modifiers.contains(.option) || modifiers.contains(.control) { return nil }
         if modifiers.contains(.command) {
             switch characters.lowercased() {

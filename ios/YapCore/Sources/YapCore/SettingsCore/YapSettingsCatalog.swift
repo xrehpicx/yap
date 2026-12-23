@@ -14,7 +14,7 @@ public enum YapSettingsCatalog {
 
     /// What Settings shows: search, the "N changed" labels and the rows are read from this one.
     public static let shown = YapSettingsRegistry<State>(
-        settings: registry.settings.filter { !notReadByTheKeyboard.contains($0.id) },
+        settings: registry.settings.filter { !notReadByTheKeyboard.contains($0.id) && !notBuiltYet.contains($0.id) },
         destinations: registry.destinations,
         sections: targets.compactMapValues(\.section)
     )
@@ -26,6 +26,10 @@ public enum YapSettingsCatalog {
         "keyboard.autocorrect", "keyboard.autocorrect.aggressiveness",
         "keyboard.glideSensitivity", "keyboard.trailWidth"
     ]
+
+    /// Saved, but what they switch is not in Yap yet. As above: out of here, with a row in
+    /// `VibesSettingsView` and a target, once it is.
+    public static let notBuiltYet: Set<String> = ["vibes.glimpse", "vibes.snapContext", "vibes.snapPaste", "vibes.dayChord"]
 
     // MARK: - Look & Feel, Sound
 
@@ -381,7 +385,19 @@ public enum YapSettingsCatalog {
         toggle("vibes.syncPhotos", "Sync Visual Captures to Paired Mac", ["photos", "upload"],
                .vibes, .primary, \.settings.syncVisualMediaToMac),
         toggle("vibes.saveToPhotos", "Save Snaps to Photos", ["camera roll", "library"],
-               .vibes, .primary, \.settings.saveSnapsToPhotos)
+               .vibes, .primary, \.settings.saveSnapsToPhotos),
+        toggle("vibes.dayLook", "Day Look", ["filter", "colour", "color", "grade", "lut"],
+               .vibes, .primary, \.settings.dayLookEnabled),
+        toggle("vibes.lookOffDocuments", "Look Off for Documents", ["whiteboard", "receipt", "original", "filter"],
+               .vibes, .primary, \.settings.lookOffForDocuments),
+        toggle("vibes.glimpse", "Glimpse", ["motion", "live photo", "moving"],
+               .vibes, .primary, \.settings.glimpseEnabled),
+        toggle("vibes.snapContext", "Snap Context", ["people", "who", "meeting"],
+               .vibes, .primary, \.settings.snapContextEnabled),
+        toggle("vibes.snapPaste", "Snap Paste", ["scan", "clipboard", "keyboard", "text"],
+               .vibes, .primary, \.settings.snapPasteEnabled),
+        toggle("vibes.dayChord", "Day Chord", ["sound", "music"],
+               .vibes, .primary, \.settings.dayChordEnabled)
     ]
 
     // MARK: - Mac, Privacy & Storage

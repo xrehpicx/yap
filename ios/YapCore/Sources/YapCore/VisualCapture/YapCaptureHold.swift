@@ -754,7 +754,7 @@ public struct YapClipSound: Equatable, Sendable {
 
 // MARK: - Surfaces
 
-/// The camera's two surfaces. Capture keeps a photo or a clip; Scan reads what is in front of
+/// The camera's two surfaces. Snap keeps a photo or a clip; Scan reads what is in front of
 /// it and keeps nothing.
 public enum YapCameraSurface: String, CaseIterable, Identifiable, Sendable {
     case capture
@@ -763,7 +763,7 @@ public enum YapCameraSurface: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 
     public var title: String {
-        self == .capture ? "Capture" : "Scan"
+        self == .capture ? "Snap" : "Scan"
     }
 
     public var symbolName: String {

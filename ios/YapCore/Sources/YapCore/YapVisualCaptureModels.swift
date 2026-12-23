@@ -105,6 +105,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     /// What of this moment is in the vault: all of it when it is locked, the photo from
     /// before the blocks when it is redacted.
     public var protection: YapVisualProtection?
+    /// The look it was taken with. Only ever drawn: the photo's file is as the camera took it.
+    public var look: YapLookRecipe?
+    /// What it is of, where that says more than its kind.
+    public var subject: YapVisualSubject?
+    /// The bit of motion round it. A lock takes it away, until the vault can hold one.
+    public var glimpse: YapGlimpse?
+    /// Who was talking, and what about.
+    public var context: YapSnapContext?
 
     public init(
         id: UUID = UUID(),
@@ -124,6 +132,10 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         page: YapVisualPage? = nil,
         redaction: YapRedactionRecipe? = nil,
         protection: YapVisualProtection? = nil,
+        look: YapLookRecipe? = nil,
+        subject: YapVisualSubject? = nil,
+        glimpse: YapGlimpse? = nil,
+        context: YapSnapContext? = nil,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -146,12 +158,17 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         self.page = page
         self.redaction = redaction
         self.protection = protection
+        self.look = look
+        self.subject = subject
+        self.glimpse = glimpse
+        self.context = context
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, capturedAt, kind, imageFilename, dateKey, meetingId, caption, ocrText, useAsDayCover
         case dominantPalette, uploadId, syncedToMacAt, macReceipt, video
         case page, redaction, protection
+        case look, subject, glimpse, context
     }
 
     /// A record with a field missing or unreadable keeps the rest.
@@ -189,6 +206,12 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
             protection = (try? c.decodeIfPresent(YapVisualProtection.self, forKey: .protection))
                 ?? YapVisualProtection(isLocked: true)
         }
+        // Not in a record from before them. One that cannot be read is not there.
+        look = try? c.decodeIfPresent(YapLookRecipe.self, forKey: .look)
+        subject = try? c.decodeIfPresent(YapVisualSubject.self, forKey: .subject)
+        let motion = try? c.decodeIfPresent(YapGlimpse.self, forKey: .glimpse)
+        glimpse = motion.flatMap { YapGlimpse.isValidFilename($0.filename) ? $0 : nil }
+        context = try? c.decodeIfPresent(YapSnapContext.self, forKey: .context)
     }
 
     /// The two times are written as `YapMediaTimestamp` writes them, with their milliseconds,
@@ -214,6 +237,10 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         try c.encodeIfPresent(page, forKey: .page)
         try c.encodeIfPresent(redaction, forKey: .redaction)
         try c.encodeIfPresent(protection, forKey: .protection)
+        try c.encodeIfPresent(look, forKey: .look)
+        try c.encodeIfPresent(subject, forKey: .subject)
+        try c.encodeIfPresent(glimpse, forKey: .glimpse)
+        try c.encodeIfPresent(context, forKey: .context)
     }
 
     /// A video clip, not a photo.
@@ -263,7 +290,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var filenames: [String] {
         if let protection, protection.isLocked, protection.photo != nil { return protection.filenames }
         return [imageFilename] + (video.map { [$0.filename] } ?? []) + (page.map { [$0.otherFilename] } ?? [])
-            + (protection?.filenames ?? [])
+            + (glimpse.map { [$0.filename] } ?? []) + (protection?.filenames ?? [])
     }
 
     /// The photos that were in `before` and are in `after` no longer: deleted, cleared, or
@@ -973,6 +1000,8 @@ public extension YapSharedStore {
             // on. The record of a locked moment has no words in it, whoever writes to it.
             moment.caption = nil
             moment.ocrText = nil
+            moment.subject = nil
+            moment.context = nil
             moment.useAsDayCover = false
         }
         guard moment != before else { return moment }
@@ -1000,7 +1029,10 @@ public extension YapSharedStore {
                 throw YapPrivateCoverError.dayNotRecorded
             }
         }
-        return YapMediaUploadRequest(moment: moment, jpegData: jpegData)
+        // A look is made from the day's Vibes: it goes nowhere unless Privacy Lock is known to be off.
+        var looks = YapLookRules(loadSettings())
+        if !isPrivacyLockConfirmedOff() { looks.isOn = false }
+        return YapMediaUploadRequest(moment: moment, jpegData: jpegData, looks: looks)
     }
 
     /// Whether what is on disk says `moment` was sent to be its day's cover. Read back from
@@ -1309,7 +1341,8 @@ public extension YapSharedStore {
     /// Deletes everything the moment has here, in the vault as well.
     private func removeVisualMomentImage(_ moment: YapVisualMoment) {
         removeVisualMomentFiles(moment.filenames.filter {
-            YapVisualMoment.isValidImageFilename($0) || YapVisualVideo.isValidFilename($0) || YapVisualProtection.isValidFilename($0)
+            YapVisualMoment.isValidImageFilename($0) || YapVisualVideo.isValidFilename($0)
+                || YapVisualProtection.isValidFilename($0) || YapGlimpse.isValidFilename($0)
         })
     }
 
@@ -1840,6 +1873,9 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
     /// The picture has blocks painted over it, and the text is what they leave. Only sent when
     /// it is so. A locked photo has nothing to say here: it is not sent.
     public var isRedacted: Bool?
+    /// The look to draw it in. The picture in `imageBase64` never has it on. A Mac from before
+    /// looks leaves this unread, and shows the photo as it is.
+    public var look: YapLookRecipe?
     public var mimeType: String
     public var imageBase64: String
 
@@ -1859,6 +1895,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         ocrText: String? = nil,
         useAsDayCover: Bool = false,
         isRedacted: Bool? = nil,
+        look: YapLookRecipe? = nil,
         mimeType: String = YapMediaUploadRequest.jpegMimeType,
         imageBase64: String
     ) {
@@ -1871,11 +1908,12 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         self.ocrText = ocrText
         self.useAsDayCover = useAsDayCover
         self.isRedacted = isRedacted
+        self.look = look
         self.mimeType = mimeType
         self.imageBase64 = imageBase64
     }
 
-    public init(moment: YapVisualMoment, jpegData: Data) {
+    public init(moment: YapVisualMoment, jpegData: Data, looks: YapLookRules = YapLookRules()) {
         self.init(
             id: YapSyncID.string(from: moment.uploadId),
             momentId: YapSyncID.string(from: moment.id),
@@ -1886,6 +1924,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
             ocrText: moment.trimmedOCRText.map { String($0.prefix(YapVisualOCRText.maxCharacters)) },
             useAsDayCover: moment.useAsDayCover,
             isRedacted: moment.isRedacted ? true : nil,
+            look: looks.isOn ? moment.sentLook(staysOffDocuments: looks.staysOffDocuments) : nil,
             imageBase64: jpegData.base64EncodedString()
         )
     }

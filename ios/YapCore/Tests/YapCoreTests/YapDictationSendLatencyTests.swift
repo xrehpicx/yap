@@ -391,7 +391,8 @@ final class YapDictationSendLatencyTests: XCTestCase {
         let off = try settings(locked: false)
         XCTAssertTrue(try isRecorded(file: off, mirrored: off))
         XCTAssertTrue(try isRecorded(file: off, mirrored: nil))
-        XCTAssertTrue(try isRecorded(file: nil, mirrored: off))
+        // The file was lost, and may have had the lock on.
+        XCTAssertFalse(try isRecorded(file: nil, mirrored: off))
     }
 
     func testNoSendIsRecordedWhileTheLockIsOn() throws {

@@ -72,8 +72,12 @@ private struct YapMomentFadeIn: ViewModifier {
 /// under it to the width of the screen, or zooms in where there is none; a finger moves the
 /// photo only while it is zoomed, and otherwise goes to the next one; a long press selects a
 /// word or lifts the subject, which is Live Text's own.
+///
+/// A photo in a look is held to see it as it was taken. What is read is always that.
 struct YapMomentCanvas: UIViewRepresentable {
     let image: UIImage
+    /// The same picture in its look, when it is shown in one.
+    var graded: UIImage?
     /// Where the lines of text are, for the double tap.
     var lines: [YapRedactionRect] = []
     /// Off while blocks are being placed: a drag is a block then.
@@ -84,6 +88,7 @@ struct YapMomentCanvas: UIViewRepresentable {
     var bottomInset: CGFloat = 0
     var onTap: () -> Void = {}
     var onSelection: (String) -> Void = { _ in }
+    var onPeek: (Bool) -> Void = { _ in }
 
     func makeUIView(context: Context) -> YapMomentCanvasView {
         YapMomentCanvasView()
@@ -92,8 +97,9 @@ struct YapMomentCanvas: UIViewRepresentable {
     func updateUIView(_ view: YapMomentCanvasView, context: Context) {
         view.onTap = onTap
         view.onSelection = onSelection
+        view.onPeek = onPeek
         view.lines = lines
-        view.show(image)
+        view.show(image, graded: graded)
         view.setLiveText(enabled: isLiveTextEnabled, isChromeVisible: isChromeVisible, bottomInset: bottomInset)
     }
 
@@ -105,10 +111,15 @@ struct YapMomentCanvas: UIViewRepresentable {
 final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate, ImageAnalysisInteractionDelegate {
     var onTap: () -> Void = {}
     var onSelection: (String) -> Void = { _ in }
+    var onPeek: (Bool) -> Void = { _ in }
     var lines: [YapRedactionRect] = []
 
     private static let analyzer = ImageAnalyzer.isSupported ? ImageAnalyzer() : nil
     private let picture = UIImageView()
+    /// As it was taken, and in its look. `picture` has one or the other.
+    private var original: UIImage?
+    private var graded: UIImage?
+    private let peek = UILongPressGestureRecognizer()
     private let liveText = ImageAnalysisInteraction()
     private var analysis: Task<Void, Never>?
     private var isLiveTextEnabled = false
@@ -139,6 +150,12 @@ final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRe
         once.require(toFail: twice)
         once.delegate = self
         addGestureRecognizer(once)
+        peek.addTarget(self, action: #selector(held(_:)))
+        peek.minimumPressDuration = YapLookPeek.holdSeconds
+        peek.allowableMovement = YapLookPeek.slop
+        peek.delegate = self
+        peek.isEnabled = false
+        addGestureRecognizer(peek)
         settlePan()
     }
 
@@ -149,9 +166,17 @@ final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRe
 
     // MARK: Picture
 
-    func show(_ image: UIImage) {
-        guard picture.image !== image else { return }
-        picture.image = image
+    func show(_ image: UIImage, graded: UIImage?) {
+        if self.graded !== graded {
+            self.graded = graded
+            // Only for a photo with something to compare. Live Text has the long press of the rest.
+            peek.isEnabled = graded != nil
+            settleLiveTextTypes()
+            if original === image { settlePicture() }
+        }
+        guard original !== image else { return }
+        original = image
+        settlePicture()
         liveText.analysis = nil
         onSelectionEnded()
         fittedTo = .zero
@@ -164,6 +189,34 @@ final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRe
         analysis?.cancel()
         liveText.analysis = nil
         picture.image = nil
+        original = nil
+        graded = nil
+    }
+
+    private var isHeld: Bool { peek.state == .began || peek.state == .changed }
+
+    private func settlePicture() {
+        let next = isHeld ? original : graded ?? original
+        if picture.image !== next { picture.image = next }
+    }
+
+    @objc private func held(_ press: UILongPressGestureRecognizer) {
+        settlePicture()
+        switch press.state {
+        case .began: onPeek(true)
+        case .ended, .cancelled, .failed: onPeek(false)
+        default: break
+        }
+    }
+
+    /// Lifting the subject is a long press too, and what it lifts is the picture that is shown. A
+    /// photo in a look is held to see the original instead.
+    private var liveTextTypes: ImageAnalysisInteraction.InteractionTypes {
+        graded == nil ? [.textSelection, .dataDetectors, .imageSubject] : [.textSelection, .dataDetectors]
+    }
+
+    private func settleLiveTextTypes() {
+        if isLiveTextEnabled, liveText.analysis != nil { liveText.preferredInteractionTypes = liveTextTypes }
     }
 
     override func layoutSubviews() {
@@ -235,6 +288,8 @@ final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRe
 
     /// Links, numbers and Live Text's button take their own taps.
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // On words a long press selects them.
+        if recognizer === peek { return graded != nil && !liveText.hasText(at: touch.location(in: picture)) }
         guard let tap = recognizer as? UITapGestureRecognizer, tap.numberOfTapsRequired == 1 else { return true }
         let point = touch.location(in: picture)
         return !liveText.hasDataDetector(at: point) && !liveText.hasSupplementaryInterface(at: point)
@@ -252,7 +307,7 @@ final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRe
         }
         guard enabled != isLiveTextEnabled else { return }
         isLiveTextEnabled = enabled
-        liveText.preferredInteractionTypes = enabled ? [.textSelection, .dataDetectors, .imageSubject] : []
+        liveText.preferredInteractionTypes = enabled ? liveTextTypes : []
         if enabled {
             analyze()
         } else {
@@ -264,13 +319,13 @@ final class YapMomentCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRe
 
     private func analyze() {
         analysis?.cancel()
-        guard isLiveTextEnabled, let analyzer = Self.analyzer, let image = picture.image else { return }
+        guard isLiveTextEnabled, let analyzer = Self.analyzer, let image = original else { return }
         analysis = Task { [weak self] in
             let found = try? await analyzer.analyze(image, configuration: .init([.text, .machineReadableCode]))
             // Another photo, or blocks being placed, by the time it is done.
-            guard !Task.isCancelled, let self, self.isLiveTextEnabled, self.picture.image === image else { return }
+            guard !Task.isCancelled, let self, self.isLiveTextEnabled, self.original === image else { return }
             self.liveText.analysis = found
-            self.liveText.preferredInteractionTypes = [.textSelection, .dataDetectors, .imageSubject]
+            self.liveText.preferredInteractionTypes = self.liveTextTypes
         }
     }
 
@@ -292,6 +347,12 @@ struct YapClipPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
     /// How much of the bottom the drawer covers: the player's controls stay above it.
     var bottomInset: CGFloat = 0
+    /// What the clip is shown in. The movie itself is not changed.
+    var look: AVVideoComposition?
+    /// It is held, to see it as it was filmed.
+    var onPeek: (Bool) -> Void = { _ in }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
@@ -301,6 +362,7 @@ struct YapClipPlayer: UIViewControllerRepresentable {
         // A moment is not something that goes on playing over other apps or on the Lock Screen.
         controller.allowsPictureInPicturePlayback = false
         controller.updatesNowPlayingInfoCenter = false
+        context.coordinator.watch(controller.view)
         return controller
     }
 
@@ -309,11 +371,57 @@ struct YapClipPlayer: UIViewControllerRepresentable {
         if controller.additionalSafeAreaInsets.bottom != bottomInset {
             controller.additionalSafeAreaInsets.bottom = bottomInset
         }
+        context.coordinator.onPeek = onPeek
+        context.coordinator.show(look, on: player)
     }
 
-    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: ()) {
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
         controller.player?.pause()
         controller.player = nil
+    }
+
+    /// Puts the look on what is played, and takes it off for as long as the clip is held. The
+    /// player's own controls have their touches as before.
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onPeek: (Bool) -> Void = { _ in }
+        private weak var item: AVPlayerItem?
+        private var look: AVVideoComposition?
+        private let press = UILongPressGestureRecognizer()
+
+        func watch(_ view: UIView) {
+            press.addTarget(self, action: #selector(held(_:)))
+            press.minimumPressDuration = YapLookPeek.holdSeconds
+            press.allowableMovement = YapLookPeek.slop
+            press.cancelsTouchesInView = false
+            press.delegate = self
+            view.addGestureRecognizer(press)
+        }
+
+        func show(_ look: AVVideoComposition?, on player: AVPlayer) {
+            guard self.look !== look || item !== player.currentItem else { return }
+            self.look = look
+            item = player.currentItem
+            settle()
+        }
+
+        private func settle() {
+            item?.videoComposition = press.state == .began || press.state == .changed ? nil : look
+        }
+
+        @objc private func held(_ press: UILongPressGestureRecognizer) {
+            guard look != nil else { return }
+            switch press.state {
+            case .began: onPeek(true)
+            case .ended, .cancelled, .failed: onPeek(false)
+            default: return
+            }
+            settle()
+        }
+
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
     }
 }
 
