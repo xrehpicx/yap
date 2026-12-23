@@ -11,9 +11,9 @@ enum VibeRoute: Hashable {
     case rhythm
 }
 
-/// The Vibes tab: the persona the Mac wrote, the last week or month at a glance, recent days
-/// as covers, and recent meetings and moments. It shows what this iPhone heard on its own,
-/// and adds the paired Mac's Vibes and cover art when there is one.
+/// The Vibes tab: today on its cover, the persona the Mac wrote, the last week or month as an
+/// almanac, recent days as covers, and recent meetings and moments. It shows what this iPhone
+/// heard on its own, and adds the paired Mac's Vibes and cover art when there is one.
 struct VibesTabView: View {
     @EnvironmentObject private var model: YapAppModel
 
@@ -37,9 +37,11 @@ private struct VibesScreen: View {
     @ObservedObject var vibes: YapVibesModel
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
+    @EnvironmentObject private var library: YapEditorialLibraryModel
 
     @State private var path: [VibeRoute] = []
     @State private var window: VibeWindow = .week
+    @State private var filter: YapVibesFilter = .all
     /// The part of the page a widget's link asked for, until it has been scrolled to.
     @State private var requestedAnchor: VibeAnchor?
 
@@ -49,6 +51,14 @@ private struct VibesScreen: View {
 
     private var snapshot: YapVibesSnapshot {
         vibes.snapshot
+    }
+
+    /// Today, also when nothing has been heard yet: the page opens on it either way.
+    private var today: YapVibesDay {
+        let calendar = VibeFormat.calendar(for: snapshot)
+        let key = YapVibesDates.dayKey(for: Date(), calendar: calendar)
+        return snapshot.days.first { $0.date == key }
+            ?? YapVibesDay(date: key, title: YapVibesDates.dayTitle(for: Date(), calendar: calendar))
     }
 
     var body: some View {
@@ -63,6 +73,7 @@ private struct VibesScreen: View {
                             content
                         }
                     }
+                    .yapFloatingBarClearance()
                     .refreshable {
                         await refresh()
                     }
@@ -75,7 +86,15 @@ private struct VibesScreen: View {
                     }
                 }
             }
-            .background(YapTheme.background)
+            .background(alignment: .top) {
+                ZStack(alignment: .top) {
+                    YapEditorialPalette.canvas
+                    if !snapshot.isEmpty {
+                        VibeDayCrown(day: today, height: 460)
+                    }
+                }
+                .ignoresSafeArea()
+            }
             .navigationTitle("Vibes")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(for: VibeRoute.self) { route in
@@ -137,19 +156,26 @@ private struct VibesScreen: View {
     // MARK: - Content
 
     private var content: some View {
-        LazyVStack(alignment: .leading, spacing: 30) {
+        let today = today
+        return LazyVStack(alignment: .leading, spacing: 34) {
+            VStack(alignment: .leading, spacing: 18) {
+                VibeStatusPill(macName: snapshot.macName)
+                hero(today)
+            }
+            .padding(.horizontal, YapEditorialPalette.margin)
+
             if let persona = snapshot.persona {
-                VibePersonaHero(persona: persona)
-                    .padding(.horizontal, 20)
+                VibePersonaCard(persona: persona)
+                    .padding(.horizontal, YapEditorialPalette.margin)
                     .id(VibeAnchor.persona)
+            } else if !sync.isPaired {
+                VibePairMacRow()
+                    .padding(.horizontal, YapEditorialPalette.margin)
             }
 
-            VibeOverviewCard(trends: snapshot.trends, snapshot: snapshot, window: $window)
-                .padding(.horizontal, 20)
+            VibeAlmanac(snapshot: snapshot, window: $window)
+                .padding(.horizontal, YapEditorialPalette.margin)
                 .id(VibeAnchor.trends)
-
-            rhythmSection
-                .padding(.horizontal, 20)
 
             if !snapshot.days.isEmpty {
                 daysSection
@@ -157,11 +183,34 @@ private struct VibesScreen: View {
             if !snapshot.meetings.isEmpty {
                 meetingsSection
             }
-            sourceFooter
-                .padding(.horizontal, 20)
+            rhythmSection
+                .padding(.horizontal, YapEditorialPalette.margin)
+            footer
+                .padding(.horizontal, YapEditorialPalette.margin)
         }
-        .padding(.top, 8)
-        .padding(.bottom, 28)
+        .padding(.top, 4)
+        .task(id: coveredDays) {
+            library.showDayCovers(for: coveredDays)
+        }
+    }
+
+    /// The days that wear a cover on this page.
+    private var coveredDays: [YapVibesDay] {
+        Array(snapshot.days.prefix(Self.carouselDays))
+    }
+
+    @ViewBuilder
+    private func hero(_ today: YapVibesDay) -> some View {
+        if snapshot.days.contains(where: { $0.date == today.date }) {
+            NavigationLink(value: VibeRoute.day(today.date)) {
+                VibeTodayHero(day: today, snapshot: snapshot)
+            }
+            .buttonStyle(VibeRowButtonStyle())
+            .accessibilityIdentifier("vibes_today_hero")
+        } else {
+            VibeTodayHero(day: today, snapshot: snapshot)
+                .accessibilityIdentifier("vibes_today_hero")
+        }
     }
 
     /// The week as a heatmap, and how fast words come. Under Privacy Lock one line says that
@@ -178,7 +227,7 @@ private struct VibesScreen: View {
                 VStack(alignment: .leading, spacing: 18) {
                     VibeRhythmSummary(result: insights.rhythm)
                     if !insights.isPrivacyLocked {
-                        Divider()
+                        YapHairline()
                         VibeSpeedRow(speeds: window == .week ? insights.last7Days : insights.last30Days)
                     }
                 }
@@ -190,93 +239,78 @@ private struct VibesScreen: View {
     private var daysSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             VibeSectionHeader(title: "Recent Days") {
-                if snapshot.days.count > 3 {
+                if snapshot.days.count > 2 {
                     seeAll(.allDays, identifier: "vibes_days_see_all")
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, YapEditorialPalette.margin)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(snapshot.days.prefix(Self.carouselDays)) { day in
+                LazyHStack(alignment: .top, spacing: 16) {
+                    ForEach(coveredDays) { day in
                         NavigationLink(value: VibeRoute.day(day.date)) {
                             VibeDayCard(day: day, label: VibeFormat.dayLabel(day.date, in: snapshot))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(VibeRowButtonStyle())
                         .accessibilityIdentifier("vibes_day_\(day.date)")
                     }
                 }
                 .scrollTargetLayout()
             }
             .scrollTargetBehavior(.viewAligned)
-            .contentMargins(.horizontal, 20, for: .scrollContent)
+            .contentMargins(.horizontal, YapEditorialPalette.margin, for: .scrollContent)
+            // The glow under a sleeve reaches past the row.
+            .scrollClipDisabled()
         }
     }
 
     private var meetingsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let shown = Array(
+            YapVibesPresentation.listed(snapshot.meetings, filter: filter).prefix(Self.listedMeetings)
+        )
+        return VStack(alignment: .leading, spacing: 0) {
             VibeSectionHeader(title: "Meetings & Moments") {
                 if snapshot.meetings.count > Self.listedMeetings {
                     seeAll(.allMeetings, identifier: "vibes_meetings_see_all")
                 }
             }
-            VibeMeetingList(meetings: Array(snapshot.meetings.prefix(Self.listedMeetings)))
+            VibeFilterBar(filter: $filter, meetings: snapshot.meetings)
+                .padding(.top, 4)
+            if shown.isEmpty {
+                VibeNothingListed(filter: filter)
+            } else {
+                VibeMomentRows(meetings: shown)
+            }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, YapEditorialPalette.margin)
+        .vibeCovers(for: shown)
     }
 
     private func seeAll(_ route: VibeRoute, identifier: String) -> some View {
         NavigationLink(value: route) {
             Text("See All")
-                .font(.subheadline)
+                .font(.yap(14, .medium, relativeTo: .subheadline, limit: 1.25))
+                .foregroundStyle(.secondary)
         }
         .accessibilityIdentifier(identifier)
     }
 
-    /// Where the page came from, in one quiet line.
-    private var sourceFooter: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if snapshot.hasMacData {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(macLine(now: context.date))
-                }
+    /// What is missing from the page, and why. Nothing on most days.
+    @ViewBuilder
+    private var footer: some View {
+        if snapshot.isPartial || model.settings.privacyLockEnabled {
+            VStack(alignment: .leading, spacing: 10) {
                 if snapshot.isPartial {
                     Text("\(snapshot.macName) is still reading recent meetings. Some moods and sounds will fill in shortly.")
                 }
-            } else {
-                Text("From this iPhone. Pair your Mac to add its Vibes and cover art.")
-                if !sync.isPaired {
-                    NavigationLink(value: VibeRoute.pairMac) {
-                        Text("Pair Mac")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .foregroundStyle(YapTheme.textPrimary)
-                    .accessibilityIdentifier("vibes_pair_mac")
+                if model.settings.privacyLockEnabled {
+                    Label("Privacy Lock is on. Summaries, Ambient moments and your rhythm are hidden.", systemImage: "lock.fill")
                 }
             }
-            if model.settings.privacyLockEnabled {
-                Label("Privacy Lock is on. Summaries, Ambient moments and your rhythm are hidden.", systemImage: "lock.fill")
-            }
+            .font(.yap(13, relativeTo: .footnote))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func macLine(now: Date) -> String {
-        var line = "From \(snapshot.macName) and this iPhone"
-        if sync.isPaired {
-            switch sync.activity {
-            case .syncing:
-                line += " · Syncing…"
-            case .failed:
-                line += " · Not reachable"
-            case .idle:
-                line += " · " + YapSyncStatusFormatter.syncedLabel(lastSyncedAt: sync.state.lastSyncedAt, now: now)
-            }
-        }
-        return line
     }
 
     // MARK: - Empty
@@ -310,124 +344,58 @@ private struct VibesScreen: View {
     }
 }
 
-// MARK: - Voice Persona
+// MARK: - Almanac
 
-/// The persona the Mac wrote from the last weeks of talking, on the cover painted for it.
-private struct VibePersonaHero: View {
-    let persona: YapVibesPersona
-
-    var body: some View {
-        let palette = persona.displayPalette
-        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
-        VStack(alignment: .leading, spacing: 14) {
-            YapArtworkView(reference: persona.artwork, palette: palette)
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    // Darkens the lower half only, so the title reads on any cover.
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.42),
-                            .init(color: .black.opacity(0.62), location: 1),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-                .overlay(alignment: .bottomLeading) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Voice Persona")
-                            .font(.caption.weight(.semibold))
-                            .textCase(.uppercase)
-                            .tracking(0.6)
-                            .foregroundStyle(.white.opacity(0.78))
-                        Text(persona.title)
-                            .font(.title.weight(.bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                        if let caption = persona.caption {
-                            Text(caption)
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.9))
-                                .lineLimit(2)
-                        }
-                    }
-                    .padding(20)
-                }
-                .clipShape(shape)
-                .overlay {
-                    shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                }
-                .shadow(color: palette.dominant.color.opacity(0.32), radius: 22, y: 12)
-                .frame(maxWidth: 460)
-                .frame(maxWidth: .infinity)
-
-            if !persona.summary.isEmpty {
-                Text(persona.summary)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("vibes_persona_card")
-    }
-}
-
-// MARK: - Overview
-
-/// The last 7 or 30 days: the chill score and how it moved, the mood that led, how the days
-/// went, speaking against listening, and the sounds heard most.
-private struct VibeOverviewCard: View {
-    let trends: YapVibesTrends
+/// The last 7 or 30 days: the chill score and how it moved, every day as a stack of its
+/// moods, speaking against listening, and the sounds heard most.
+private struct VibeAlmanac: View {
     let snapshot: YapVibesSnapshot
     @Binding var window: VibeWindow
 
-    private var summary: YapVibesWindowSummary {
-        window == .week ? trends.last7Days : trends.last30Days
-    }
+    @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var points: [YapVibesDailyPoint] {
-        Array(trends.daily.suffix(window == .week ? 7 : 30))
+    private var summary: YapVibesWindowSummary {
+        window == .week ? snapshot.trends.last7Days : snapshot.trends.last30Days
     }
 
     var body: some View {
-        VibeCard {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    Text(window == .week ? "Last 7 Days" : "Last 30 Days")
-                        .font(.headline)
-                    Spacer(minLength: 12)
-                    Picker("Window", selection: $window) {
-                        Text("7D").tag(VibeWindow.week)
-                        Text("30D").tag(VibeWindow.month)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 124)
-                    .accessibilityIdentifier("vibes_window_picker")
+        VStack(alignment: .leading, spacing: 14) {
+            VibeSectionHeader(title: "Almanac") {
+                Picker("Window", selection: $window) {
+                    Text("7D").tag(VibeWindow.week)
+                    Text("30D").tag(VibeWindow.month)
                 }
-
+                .pickerStyle(.segmented)
+                .frame(width: 116)
+                .accessibilityIdentifier("vibes_window_picker")
+            }
+            VibeCard {
                 if summary.isEmpty, summary.chillScore == nil {
                     Text("Nothing in this window yet.")
-                        .font(.subheadline)
+                        .font(.yap(14, relativeTo: .subheadline))
                         .foregroundStyle(.secondary)
                 } else {
-                    headline
-                    if points.contains(where: { $0.chillScore != nil }) {
-                        VibeDailyStrip(points: points, snapshot: snapshot, showsWeekdays: window == .week)
-                    }
-                    if summary.speakingMinutes > 0 || summary.listeningMinutes > 0 {
-                        VibeTalkBalance(
-                            speakingSeconds: summary.speakingMinutes * 60,
-                            listeningSeconds: summary.listeningMinutes * 60
+                    VStack(alignment: .leading, spacing: 20) {
+                        headline
+                        VibeAlmanacBars(
+                            points: Array(snapshot.trends.daily.suffix(window == .week ? 7 : 30)),
+                            snapshot: snapshot, showsWeekdays: window == .week
                         )
+                        if summary.speakingMinutes > 0 || summary.listeningMinutes > 0 {
+                            VibeTalkBalance(
+                                speakingSeconds: summary.speakingMinutes * 60,
+                                listeningSeconds: summary.listeningMinutes * 60
+                            )
+                        }
+                        if !summary.topSounds.isEmpty {
+                            VibeSoundPills(sounds: summary.topSounds, limit: 6)
+                        }
+                        Text(countsLine)
+                            .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.3))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                            .minimumScaleFactor(0.75)
                     }
-                    if !summary.topSounds.isEmpty {
-                        VibeSoundPills(sounds: Array(summary.topSounds.prefix(6)))
-                    }
-                    Text(countsLine)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -436,36 +404,32 @@ private struct VibeOverviewCard: View {
     }
 
     private var headline: some View {
-        HStack(alignment: .center, spacing: 18) {
-            VibeChillRing(score: summary.chillScore, mood: summary.vibeMood)
-                .frame(width: 96, height: 96)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Chill Score")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if summary.chillScore == nil {
-                    Text("Shows up once a few moods have been heard.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let change = summary.chillChange {
-                    VibeChangeBadge(change: change)
-                }
-                if let label = summary.dominantMoodLabel {
-                    HStack(spacing: 6) {
-                        VibeMoodDot(mood: summary.vibeMood)
-                        Text("Mostly \(label)")
-                            .font(.subheadline.weight(.medium))
+        VStack(alignment: .leading, spacing: 4) {
+            if let archetype = summary.archetype {
+                Text(archetype.title)
+                    .font(.vibeSerif(21, relativeTo: .title3))
+                    .foregroundStyle(YapEditorialPalette.ink)
+            }
+            if let score = summary.chillScore {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    VibeChillFigure(score: score, change: summary.chillChange, since: "last week", size: 34)
+                    Spacer(minLength: 8)
+                    if let label = summary.dominantMoodLabel {
+                        HStack(spacing: 6) {
+                            VibeMoodDot(mood: summary.vibeMood, size: 7)
+                            Text("Mostly \(label)")
+                                .font(.yap(13, .medium, relativeTo: .footnote))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
-                if let archetype = summary.archetype {
-                    Text(archetype.title)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+            } else {
+                Text("The chill score shows up once a few moods have been heard.")
+                    .font(.yap(13, relativeTo: .footnote))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
         }
     }
 
@@ -473,121 +437,93 @@ private struct VibeOverviewCard: View {
         var parts: [String] = []
         if summary.dictationCount > 0 { parts.append(VibeFormat.count(summary.dictationCount, "dictation")) }
         if summary.meetingCount > 0 { parts.append(VibeFormat.count(summary.meetingCount, "meeting")) }
-        if summary.ambientCount > 0 { parts.append(VibeFormat.count(summary.ambientCount, "Ambient moment")) }
+        if summary.ambientCount > 0 { parts.append(VibeFormat.count(summary.ambientCount, "moment")) }
         parts.append(VibeFormat.count(summary.activeDays, "active day"))
         return parts.joined(separator: " · ")
     }
 }
 
-/// The chill score as a ring that fills with it, the number in the middle.
-private struct VibeChillRing: View {
-    let score: Int?
-    let mood: YapVibeMood?
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(Color(uiColor: .quaternarySystemFill), lineWidth: 9)
-            if let score {
-                Circle()
-                    .trim(from: 0, to: CGFloat(max(0.02, Double(score) / 100)))
-                    .stroke(
-                        mood?.scaleColor ?? Color.primary,
-                        style: StrokeStyle(lineWidth: 9, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-            }
-            Text(score.map(String.init) ?? "–")
-                .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
-                .contentTransition(.numericText())
-        }
-        .padding(4.5)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Chill score")
-        .accessibilityValue(score.map { "\($0) out of 100" } ?? "Not enough yet")
-    }
-}
-
-/// How the chill score moved against the week before. More or less chill is neither good
-/// nor bad, so the badge is not colored.
-private struct VibeChangeBadge: View {
-    let change: Int
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: change > 0 ? "arrow.up" : (change < 0 ? "arrow.down" : "equal"))
-                .font(.caption2.weight(.bold))
-            Text(change == 0 ? "No change" : "\(abs(change))")
-                .font(.footnote.weight(.semibold).monospacedDigit())
-            Text("vs. last week")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(change == 0
-            ? "No change from last week"
-            : "\(change > 0 ? "Up" : "Down") \(abs(change)) from last week")
-    }
-}
-
-/// One bar a day: as tall as that day's chill score, in the color of its mood. A day with
-/// nothing in it is a tick on the baseline.
-private struct VibeDailyStrip: View {
+/// One bar a day, stacked from the moods of that day, calm at the foot. A day with none is a
+/// tick on the baseline.
+private struct VibeAlmanacBars: View {
     let points: [YapVibesDailyPoint]
     let snapshot: YapVibesSnapshot
     let showsWeekdays: Bool
 
-    private static let barHeight: CGFloat = 56
+    @Environment(\.colorScheme) private var scheme
+
+    private static let barHeight: CGFloat = 64
+
+    private struct Bar {
+        var date: String
+        var score: Int?
+        var shares: [YapVibesMoodShare]
+    }
+
+    private var bars: [Bar] {
+        let days = Dictionary(snapshot.days.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
+        return points.map { point in
+            // A day Vibes has only the point of, still in the color of its one known mood.
+            let day = days[point.date] ?? YapVibesDay(date: point.date, title: "", dominantMood: point.dominantMood)
+            return Bar(date: point.date, score: point.chillScore, shares: YapVibesPresentation.moods(of: day))
+        }
+    }
 
     var body: some View {
+        let bars = bars
+        let gap: CGFloat = showsWeekdays ? 12 : 3
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .bottom, spacing: showsWeekdays ? 10 : 2) {
-                ForEach(points) { point in
-                    VStack(spacing: 6) {
-                        bar(point)
-                        if showsWeekdays {
-                            Text(weekday(point.date))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
+            // Drawn in one pass: thirty days of five moods are not a hundred and fifty views.
+            Canvas { context, size in
+                let width = max(1, (size.width - gap * CGFloat(max(0, bars.count - 1))) / CGFloat(max(1, bars.count)))
+                for (index, bar) in bars.enumerated() {
+                    let column = CGRect(x: CGFloat(index) * (width + gap), y: 0, width: width, height: size.height)
+                    draw(bar, in: column, context: context)
                 }
             }
-            if !showsWeekdays, let first = points.first, let last = points.last {
+            .frame(height: Self.barHeight)
+            if showsWeekdays {
+                HStack(spacing: gap) {
+                    ForEach(bars, id: \.date) { bar in
+                        Text(weekday(bar.date))
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.25))
+                .foregroundStyle(.secondary)
+            } else if let first = bars.first, let last = bars.last {
                 HStack {
                     Text(VibeFormat.dayLabel(first.date, in: snapshot))
                     Spacer()
                     Text(VibeFormat.dayLabel(last.date, in: snapshot))
                 }
-                .font(.caption2)
+                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.25))
                 .foregroundStyle(.secondary)
             }
-            VibeMoodLegend(moods: points.compactMap(\.vibeMood))
+            YapMoodLegend(moods: bars.flatMap { $0.shares.compactMap(\.vibeMood) })
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Chill score by day")
-        .accessibilityValue(spoken)
+        .accessibilityLabel("Moods by day")
+        .accessibilityValue(spoken(bars))
     }
 
-    private func bar(_ point: YapVibesDailyPoint) -> some View {
-        let radius: CGFloat = showsWeekdays ? 4 : 2
-        return ZStack(alignment: .bottom) {
-            Color.clear.frame(height: Self.barHeight)
-            if let score = point.chillScore {
-                UnevenRoundedRectangle(topLeadingRadius: radius, topTrailingRadius: radius, style: .continuous)
-                    .fill(point.vibeMood?.scaleColor ?? Color(uiColor: .tertiaryLabel))
-                    .frame(height: max(6, Self.barHeight * CGFloat(score) / 100))
-            } else {
-                Capsule()
-                    .fill(Color(uiColor: .quaternaryLabel))
-                    .frame(height: 2)
-            }
+    private func draw(_ bar: Bar, in column: CGRect, context: GraphicsContext) {
+        let bands = YapMoodRibbon.bands(shares: bar.shares)
+        guard !bands.isEmpty else {
+            let tick = CGRect(x: column.minX, y: column.maxY - 2, width: column.width, height: 2)
+            context.fill(Path(roundedRect: tick, cornerRadius: 1), with: .color(YapEditorialPalette.hairline))
+            return
         }
-        .frame(maxWidth: showsWeekdays ? 22 : .infinity)
+        var context = context
+        context.clip(to: Path(roundedRect: column, cornerRadius: showsWeekdays ? 5 : 2, style: .continuous))
+        for band in bands {
+            guard let mood = band.mood else { continue }
+            let rect = CGRect(
+                x: column.minX, y: column.maxY - CGFloat(band.end) * column.height,
+                width: column.width, height: CGFloat(band.end - band.start) * column.height
+            )
+            context.fill(Path(rect), with: .color(YapEditorialPalette.paperMood(mood, scheme)))
+        }
     }
 
     private func weekday(_ key: String) -> String {
@@ -599,13 +535,12 @@ private struct VibeDailyStrip: View {
     }
 
     /// The same bars, said out loud.
-    private var spoken: String {
-        let active = points.filter { $0.chillScore != nil }
+    private func spoken(_ bars: [Bar]) -> String {
+        let active = bars.filter { !$0.shares.isEmpty }
         guard !active.isEmpty else { return "No active days" }
-        return active.map { point in
-            let label = VibeFormat.dayLabel(point.date, in: snapshot)
-            let mood = point.vibeMood.map { ", \($0.label)" } ?? ""
-            return "\(label): \(point.chillScore ?? 0)\(mood)"
+        return active.map { bar in
+            let score = bar.score.map { ", chill score \($0)" } ?? ""
+            return "\(VibeFormat.dayLabel(bar.date, in: snapshot)): \(bar.shares[0].label)\(score)"
         }.joined(separator: ". ")
     }
 }
@@ -617,203 +552,50 @@ private struct VibeDayCard: View {
     let day: YapVibesDay
     let label: String
 
-    private static let width: CGFloat = 158
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VibeCover(
-                reference: day.artwork,
-                palette: day.displayPalette,
-                glyph: day.glyph,
-                glyphSize: 44,
-                cornerRadius: 14,
-                localCoverFilename: day.localCoverFilename
-            )
-            .frame(width: Self.width, height: Self.width)
-            .overlay(alignment: .topTrailing) {
-                // The cover is a photo taken that day, not painted art.
-                if day.localCoverFilename != nil {
-                    YapRealPhotoBadge()
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 10) {
+            VibeDaySleeve(day: day, style: .vibesCard)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(label)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.yap(15, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(YapEditorialPalette.ink)
                     .lineLimit(1)
                 VibeDayMoodLine(day: day)
                 if let archetype = day.archetype {
                     Text(archetype.title)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .font(.vibeSerif(13, relativeTo: .footnote))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
         }
-        .frame(width: Self.width, alignment: .leading)
+        .frame(width: YapEditorialCoverSleeve.Style.vibesCard.side, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 }
 
-/// "● Upbeat · 73", or what there is to say about a day without a mood.
+/// "● Upbeat 73", or what there is to say about a day without a mood.
 struct VibeDayMoodLine: View {
     let day: YapVibesDay
 
     var body: some View {
         HStack(spacing: 5) {
-            if let label = day.dominantMoodLabel {
+            if let mood = YapVibesPresentation.mood(day.dominantMoodLabel, chillScore: day.chillScore) {
                 VibeMoodDot(mood: day.vibeMood, size: 7)
-                Text(day.chillScore.map { "\(label) · \($0)" } ?? label)
-            } else if day.lockedCount > 0 {
-                Text(VibeFormat.count(day.lockedCount, "locked moment"))
-            } else if day.dictationCount > 0 {
-                Text(VibeFormat.count(day.dictationCount, "dictation"))
+                Text(mood)
             } else {
-                Text(VibeFormat.count(day.turnCount, "turn"))
+                Text(YapVibesPresentation.counts(of: day))
             }
         }
-        .font(.footnote)
+        .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.3))
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spoken)
-    }
-
-    private var spoken: String {
-        if let label = day.dominantMoodLabel {
-            return day.chillScore.map { "\(label), chill score \($0)" } ?? label
-        }
-        if day.lockedCount > 0 { return VibeFormat.count(day.lockedCount, "locked moment") }
-        if day.dictationCount > 0 { return VibeFormat.count(day.dictationCount, "dictation") }
-        return VibeFormat.count(day.turnCount, "turn")
-    }
-}
-
-// MARK: - Meetings
-
-/// Meetings and moments as the rows of a grouped list. A locked moment is listed and cannot
-/// be opened.
-struct VibeMeetingList: View {
-    let meetings: [YapVibesMeeting]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(meetings.enumerated()), id: \.element.id) { index, meeting in
-                if meeting.isLocked {
-                    VibeMeetingRow(meeting: meeting)
-                        .accessibilityIdentifier("vibes_meeting_locked")
-                } else {
-                    NavigationLink(value: VibeRoute.meeting(meeting.id)) {
-                        VibeMeetingRow(meeting: meeting)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("vibes_meeting_\(index)")
-                }
-                if index < meetings.count - 1 {
-                    Divider()
-                        .padding(.leading, 16 + 56 + 12)
-                }
-            }
-        }
-        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-}
-
-struct VibeMeetingRow: View {
-    let meeting: YapVibesMeeting
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Group {
-                if meeting.isLocked {
-                    VibeLockedTile(cornerRadius: 10)
-                } else {
-                    VibeCover(
-                        reference: meeting.artwork,
-                        palette: meeting.displayPalette,
-                        glyph: meeting.glyph,
-                        glyphSize: 20,
-                        cornerRadius: 10
-                    )
-                }
-            }
-            .frame(width: 56, height: 56)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(meeting.title)
-                    .font(.body)
-                    .foregroundStyle(meeting.isLocked ? .secondary : .primary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if !meeting.isLocked {
-                    details
-                }
-            }
-            Spacer(minLength: 8)
-            if meeting.isLocked {
-                Image(systemName: "lock.fill")
-                    .font(.footnote)
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            } else {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spoken)
-    }
-
-    /// The mood ribbon, and the sounds heard, under the title.
-    @ViewBuilder
-    private var details: some View {
-        let segments = VibeMoodSegment.segments(for: meeting)
-        if !segments.isEmpty || !meeting.sounds.isEmpty {
-            HStack(spacing: 10) {
-                if !segments.isEmpty {
-                    VibeMoodRibbon(segments: segments, height: 5)
-                        .frame(maxWidth: 120)
-                }
-                HStack(spacing: 6) {
-                    ForEach(meeting.sounds.prefix(3)) { sound in
-                        Image(systemName: VibeFormat.symbol(for: sound))
-                            .symbolVariant(.none)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 2)
-        }
-    }
-
-    private var subtitle: String {
-        var parts = [VibeFormat.momentLabel(meeting)]
-        if meeting.durationSeconds > 0 { parts.append(VibeFormat.duration(meeting.durationSeconds)) }
-        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    private var spoken: String {
-        var parts = [meeting.title, subtitle]
-        if meeting.isLocked {
-            parts.append("Kept private")
-        } else {
-            if let label = meeting.dominantMoodLabel { parts.append("Mostly \(label)") }
-            if !meeting.sounds.isEmpty {
-                parts.append("Sounds: " + meeting.sounds.prefix(3).map(\.label).joined(separator: ", "))
-            }
-        }
-        return parts.joined(separator: ", ")
+        .accessibilityLabel(
+            day.dominantMoodLabel.map { label in day.chillScore.map { "\(label), chill score \($0)" } ?? label }
+                ?? YapVibesPresentation.counts(of: day)
+        )
     }
 }
 
@@ -822,50 +604,51 @@ struct VibeMeetingRow: View {
 struct VibeAllDaysView: View {
     @ObservedObject var vibes: YapVibesModel
 
+    @EnvironmentObject private var library: YapEditorialLibraryModel
+
     var body: some View {
         let snapshot = vibes.snapshot
-        List(snapshot.days) { day in
-            NavigationLink(value: VibeRoute.day(day.date)) {
-                HStack(spacing: 12) {
-                    VibeCover(
-                        reference: day.artwork,
-                        palette: day.displayPalette,
-                        glyph: day.glyph,
-                        glyphSize: 20,
-                        cornerRadius: 10,
-                        localCoverFilename: day.localCoverFilename
-                    )
-                    .frame(width: 56, height: 56)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(VibeFormat.dayLabel(day.date, in: snapshot))
-                        VibeDayMoodLine(day: day)
-                        if let archetype = day.archetype {
-                            Text(archetype.title)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(snapshot.days) { day in
+                    NavigationLink(value: VibeRoute.day(day.date)) {
+                        row(day, label: VibeFormat.dayLabel(day.date, in: snapshot))
                     }
+                    .buttonStyle(VibeRowButtonStyle())
                 }
-                .padding(.vertical, 2)
             }
+            .padding(.horizontal, YapEditorialPalette.margin)
+            .padding(.top, 4)
         }
+        .yapFloatingBarClearance()
+        .task(id: snapshot.days) { library.showDayCovers(for: snapshot.days) }
+        .yapEditorialCanvas()
         .navigationTitle("Recent Days")
         .navigationBarTitleDisplayMode(.inline)
     }
-}
 
-struct VibeAllMeetingsView: View {
-    @ObservedObject var vibes: YapVibesModel
-
-    var body: some View {
-        ScrollView {
-            VibeMeetingList(meetings: vibes.snapshot.meetings)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+    private func row(_ day: YapVibesDay, label: String) -> some View {
+        HStack(spacing: 12) {
+            VibeDaySleeve(day: day, style: .vibesRow)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label)
+                    .font(.yap(15, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(YapEditorialPalette.ink)
+                VibeDayMoodLine(day: day)
+                if let archetype = day.archetype {
+                    Text(archetype.title)
+                        .font(.vibeSerif(13, relativeTo: .footnote))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
+                .foregroundStyle(.quaternary)
+                .accessibilityHidden(true)
         }
-        .background(YapTheme.background)
-        .navigationTitle("Meetings & Moments")
-        .navigationBarTitleDisplayMode(.inline)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
     }
 }

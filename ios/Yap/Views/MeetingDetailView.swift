@@ -188,8 +188,8 @@ struct MeetingDetailView: View {
                 }
                 .padding(.horizontal, YapEditorialPalette.margin)
                 .padding(.top, 6)
-                .padding(.bottom, 36)
             }
+            .yapFloatingBarClearance()
             .coordinateSpace(name: Self.scrollSpace)
             .scrollDismissesKeyboard(.interactively)
             }

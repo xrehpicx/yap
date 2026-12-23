@@ -156,6 +156,27 @@ extension View {
     func yapEditorialCard(radius: CGFloat = YapEditorialPalette.cardRadius, wash: Color? = nil) -> some View {
         modifier(YapEditorialCard(radius: radius, wash: wash))
     }
+
+    /// For a `ScrollView` whose page ends under the floating tab bar: the last row comes to
+    /// rest clear of the bar, and what goes under the bar fades there instead of being cut.
+    func yapFloatingBarClearance() -> some View {
+        modifier(YapFloatingBarClearance())
+    }
+}
+
+private struct YapFloatingBarClearance: ViewModifier {
+    func body(content: Content) -> some View {
+        let clear = content.contentMargins(.bottom, 24, for: .scrollContent)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            clear.scrollEdgeEffectStyle(.soft, for: .bottom)
+        } else {
+            clear
+        }
+        #else
+        clear
+        #endif
+    }
 }
 
 /// A half-point rule.
@@ -351,8 +372,14 @@ struct YapEditorialCoverSleeve: View {
         case crispThumb
         /// 44 pt, beside the Ambient tab's date.
         case ambientSmall
+        /// 56 pt, in a row of Vibes.
+        case vibesRow
         /// 92 pt, where there is nothing to list yet.
         case heroMedium
+        /// 132 pt, today at the top of Vibes.
+        case vibesHero
+        /// 148 pt, a day in Vibes.
+        case vibesCard
         /// 200 pt, centered at the top of a meeting's page.
         case heroLarge
 
@@ -360,7 +387,10 @@ struct YapEditorialCoverSleeve: View {
             switch self {
             case .crispThumb: return 46
             case .ambientSmall: return 44
+            case .vibesRow: return 56
             case .heroMedium: return 92
+            case .vibesHero: return 132
+            case .vibesCard: return 148
             case .heroLarge: return 200
             }
         }
@@ -368,25 +398,31 @@ struct YapEditorialCoverSleeve: View {
         var radius: CGFloat {
             switch self {
             case .crispThumb, .ambientSmall: return 8
+            case .vibesRow: return 10
             case .heroMedium: return 14
+            case .vibesHero, .vibesCard: return 16
             case .heroLarge: return 22
             }
         }
 
         var bloomRadius: CGFloat {
             switch self {
-            case .crispThumb: return 0
+            case .crispThumb, .vibesRow: return 0
             case .ambientSmall: return 11
+            case .vibesCard: return 12
             case .heroMedium: return 18
+            case .vibesHero: return 24
             case .heroLarge: return 34
             }
         }
 
         var bloomY: CGFloat {
             switch self {
-            case .crispThumb: return 0
+            case .crispThumb, .vibesRow: return 0
             case .ambientSmall: return 5
+            case .vibesCard: return 6
             case .heroMedium: return 8
+            case .vibesHero: return 12
             case .heroLarge: return 18
             }
         }
@@ -525,7 +561,9 @@ struct YapCoverPicture: View {
         if localCoverFilename == nil, let generated {
             YapGeneratedCoverImage(cover: generated, pixels: pixels)
         } else {
-            YapArtworkView(reference: reference, palette: palette, localCoverFilename: localCoverFilename)
+            YapArtworkView(
+                reference: reference, palette: palette, localCoverFilename: localCoverFilename, maxPixel: pixels
+            )
         }
     }
 }
@@ -645,8 +683,8 @@ struct YapCoverCrownBackdrop: View {
                         palette: palette ?? triad.palette,
                         localCoverFilename: localCoverFilename,
                         generated: generated,
-                        // It is about to be blurred: a small one will do.
-                        pixels: 256
+                        // It is about to be blurred: the size of a row's will do.
+                        pixels: 168
                     )
                 }
                 .scaleEffect(1.16)

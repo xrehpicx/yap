@@ -5,29 +5,6 @@ import YapCore
 // or Privacy Lock being switched on, shows on a page that is already open. A meeting or a
 // moment opens `MeetingDetailView`, the same page the Meetings tab opens.
 
-/// The large cover at the top of a detail page, with a glow in its own color.
-private struct VibeDetailCover: View {
-    let reference: YapArtworkReference?
-    let palette: YapVibesPalette
-    let glyph: String
-    var localCoverFilename: String?
-
-    var body: some View {
-        VibeCover(
-            reference: reference,
-            palette: palette,
-            glyph: glyph,
-            glyphSize: 84,
-            cornerRadius: 26,
-            localCoverFilename: localCoverFilename
-        )
-            .frame(maxWidth: 300)
-            .shadow(color: palette.dominant.color.opacity(0.34), radius: 26, y: 14)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 8)
-    }
-}
-
 /// A mood and a chill score, side by side under a title.
 private struct VibeMoodChips: View {
     let mood: YapVibeMood?
@@ -58,10 +35,10 @@ private struct VibeMoodChips: View {
 private struct VibeChip: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .font(.subheadline.weight(.medium))
+            .font(.yap(13, .medium, mono: true, relativeTo: .footnote, limit: 1.3))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            .background(YapEditorialPalette.control, in: Capsule())
     }
 }
 
@@ -74,7 +51,8 @@ private struct VibeTitledCard<Content: View>: View {
         VibeCard {
             VStack(alignment: .leading, spacing: 14) {
                 Text(title)
-                    .font(.headline)
+                    .font(.yap(16, .semibold, relativeTo: .headline))
+                    .foregroundStyle(YapEditorialPalette.ink)
                     .accessibilityAddTraits(.isHeader)
                 content
             }
@@ -88,15 +66,19 @@ struct VibeDayDetailView: View {
     @ObservedObject var vibes: YapVibesModel
     let date: String
 
+    @EnvironmentObject private var library: YapEditorialLibraryModel
+
     var body: some View {
         let snapshot = vibes.snapshot
+        let day = snapshot.days.first { $0.date == date }
         Group {
-            if let day = snapshot.days.first(where: { $0.date == date }) {
+            if let day {
                 ScrollView {
                     content(day, snapshot: snapshot)
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 28)
+                        .padding(.horizontal, YapEditorialPalette.margin)
                 }
+                .yapFloatingBarClearance()
+                .task(id: day) { library.showDayCovers(for: [day]) }
             } else {
                 ContentUnavailableView(
                     "Nothing for This Day",
@@ -105,7 +87,15 @@ struct VibeDayDetailView: View {
                 )
             }
         }
-        .background(YapTheme.background)
+        .background(alignment: .top) {
+            ZStack(alignment: .top) {
+                YapEditorialPalette.canvas
+                if let day {
+                    VibeDayCrown(day: day, height: 470)
+                }
+            }
+            .ignoresSafeArea()
+        }
         .navigationTitle(VibeFormat.dayLabel(date, in: snapshot))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("vibes_day_detail")
@@ -115,19 +105,18 @@ struct VibeDayDetailView: View {
         let meetings = snapshot.meetings(onDay: day.date)
         return VStack(alignment: .leading, spacing: 20) {
             VStack(spacing: 14) {
-                VibeDetailCover(
-                    reference: day.artwork,
-                    palette: day.displayPalette,
-                    glyph: day.glyph,
-                    localCoverFilename: day.localCoverFilename
-                )
+                VibeDaySleeve(day: day, style: .heroLarge)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
                 VStack(spacing: 6) {
                     Text(day.title)
-                        .font(.title2.weight(.bold))
+                        .font(.yap(24, .bold, relativeTo: .title2, limit: 1.3))
+                        .tracking(-0.4)
+                        .foregroundStyle(YapEditorialPalette.ink)
                         .multilineTextAlignment(.center)
                     if let caption = day.caption {
                         Text(caption)
-                            .font(.subheadline)
+                            .font(.vibeSerif(16, relativeTo: .subheadline))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -188,11 +177,12 @@ struct VibeDayDetailView: View {
             }
 
             if !meetings.isEmpty {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
                     VibeSectionHeader("Meetings & Moments")
-                    VibeMeetingList(meetings: meetings)
+                    VibeMomentRows(meetings: meetings, showsDays: false)
                 }
                 .padding(.top, 6)
+                .vibeCovers(for: meetings)
             }
         }
     }
@@ -218,13 +208,13 @@ struct VibeRhythmDetailView: View {
             } else {
                 ScrollView {
                     content(insights)
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, YapEditorialPalette.margin)
                         .padding(.top, 8)
-                        .padding(.bottom, 28)
                 }
+                .yapFloatingBarClearance()
             }
         }
-        .background(YapTheme.background)
+        .yapEditorialCanvas()
         .navigationTitle("Your Rhythm")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("vibes_rhythm_detail")

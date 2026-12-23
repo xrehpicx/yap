@@ -44,6 +44,10 @@ actor YapArtworkCache {
     /// happened. `YapWidgetReloader` reloads Today's Vibe for it.
     static let widgetArtworkDidChange = Notification.Name("com.yap-dictate.ios.widgetArtworkDidChange")
 
+    /// Posted when the Mac has taken a cover back, with its id as the object, on whatever
+    /// thread that happened. A view that has it up takes it down.
+    static let artworkGone = Notification.Name("com.yap-dictate.ios.artworkGone")
+
     /// Asks the Mac for a cover. `nil` means it could not be reached.
     typealias Fetcher = @Sendable (_ id: String, _ cachedEtag: String?) async -> YapArtworkResponse?
 
@@ -307,6 +311,7 @@ actor YapArtworkCache {
         case .gone?:
             // Off the disk, out of memory and out of the widgets' container, now.
             removeFiles(id)
+            NotificationCenter.default.post(name: Self.artworkGone, object: id)
             return (nil, .gone)
         case nil:
             return (cachedImage(for: id), .failed)

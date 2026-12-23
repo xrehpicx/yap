@@ -136,9 +136,9 @@ private struct MeetingsLibraryView: View {
                     }
                 }
                 .padding(.horizontal, YapEditorialPalette.margin)
-                .padding(.bottom, 32)
             }
         }
+        .yapFloatingBarClearance()
         .coordinateSpace(.named(Self.page))
         .task { await model.nameRecentMeetings() }
         .scrollDismissesKeyboard(.interactively)

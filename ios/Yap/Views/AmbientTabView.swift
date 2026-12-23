@@ -273,8 +273,8 @@ struct AmbientTabView: View {
             }
             .padding(.horizontal, YapEditorialPalette.margin)
             .padding(.top, 4)
-            .padding(.bottom, 32)
         }
+        .yapFloatingBarClearance()
         .scrollDismissesKeyboard(.interactively)
         // Before the bars: the housing goes on from the dock under the tab bar.
         .safeAreaInset(edge: .bottom, spacing: 0) { dock }

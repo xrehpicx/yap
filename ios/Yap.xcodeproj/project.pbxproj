@@ -30,6 +30,7 @@
 		D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */; };
 		DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */; };
 		E2D0A2000000000000000001 /* YapVibesCoverParityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D0A1000000000000000001 /* YapVibesCoverParityTests.swift */; };
+		E2D0B2000000000000000003 /* YapVibes2DesignTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D0B1000000000000000003 /* YapVibes2DesignTests.swift */; };
 		DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */; };
 		C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A0A1000000000000000002 /* YapCraftC6Tests.swift */; };
 		DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A100000000000000000B /* YapHardwareDeckTests.swift */; };
@@ -149,6 +150,8 @@
 		C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */; };
 		B5B0A2000000000000000003 /* VibesComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000003 /* VibesComponents.swift */; };
 		B5B0A2000000000000000004 /* VibesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000004 /* VibesTabView.swift */; };
+		E2D0B2000000000000000001 /* VibesHero.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D0B1000000000000000001 /* VibesHero.swift */; };
+		E2D0B2000000000000000002 /* VibesMomentRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D0B1000000000000000002 /* VibesMomentRows.swift */; };
 		B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000005 /* VibeDetailViews.swift */; };
 		2D175B5D8004023127A743D1 /* SettingsDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */; };
 		5AD4040C5220E224071F3F90 /* YapSyncAndBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */; };
@@ -336,6 +339,7 @@
 		D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9MeetingsAmbientTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9MeetingsAmbientTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild10MeetingTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild10MeetingTests.swift"; sourceTree = "<group>"; };
 		E2D0A1000000000000000001 /* YapVibesCoverParityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibesCoverParityTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVibesCoverParityTests.swift"; sourceTree = "<group>"; };
+		E2D0B1000000000000000003 /* YapVibes2DesignTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibes2DesignTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVibes2DesignTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraLensAndSyncTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCameraLensAndSyncTests.swift"; sourceTree = "<group>"; };
 		C6A0A1000000000000000002 /* YapCraftC6Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCraftC6Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapCraftC6Tests.swift"; sourceTree = "<group>"; };
 		DC12A100000000000000000B /* YapHardwareDeckTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapHardwareDeckTests.swift"; path = "YapCore/Tests/YapCoreTests/YapHardwareDeckTests.swift"; sourceTree = "<group>"; };
@@ -433,6 +437,8 @@
 		C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVisualCaptureTests.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000003 /* VibesComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesComponents.swift"; path = "Yap/Views/VibesComponents.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000004 /* VibesTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesTabView.swift"; path = "Yap/Views/VibesTabView.swift"; sourceTree = "<group>"; };
+		E2D0B1000000000000000001 /* VibesHero.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesHero.swift"; path = "Yap/Views/VibesHero.swift"; sourceTree = "<group>"; };
+		E2D0B1000000000000000002 /* VibesMomentRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesMomentRows.swift"; path = "Yap/Views/VibesMomentRows.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000005 /* VibeDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibeDetailViews.swift"; path = "Yap/Views/VibeDetailViews.swift"; sourceTree = "<group>"; };
 		E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SettingsDetailViews.swift"; path = "Yap/Views/SettingsDetailViews.swift"; sourceTree = "<group>"; };
 		F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncAndBridgeTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSyncAndBridgeTests.swift"; sourceTree = "<group>"; };
@@ -655,6 +661,8 @@
 				D8A0A100000000000000000B /* YapWidgetReloader.swift */,
 				B5B0A1000000000000000003 /* VibesComponents.swift */,
 				B5B0A1000000000000000004 /* VibesTabView.swift */,
+				E2D0B1000000000000000001 /* VibesHero.swift */,
+				E2D0B1000000000000000002 /* VibesMomentRows.swift */,
 				B5B0A1000000000000000005 /* VibeDetailViews.swift */,
 				C7A0A1000000000000000001 /* YapVisualCaptureService.swift */,
 				11B0A1000000000000000003 /* YapLipReadingSheet.swift */,
@@ -831,6 +839,7 @@
 				D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */,
 				DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */,
 				E2D0A1000000000000000001 /* YapVibesCoverParityTests.swift */,
+				E2D0B1000000000000000003 /* YapVibes2DesignTests.swift */,
 				DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */,
 				C6A0A1000000000000000002 /* YapCraftC6Tests.swift */,
 				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
@@ -1167,6 +1176,8 @@
 				D8A0A200000000000000000B /* YapWidgetReloader.swift in Sources */,
 				B5B0A2000000000000000003 /* VibesComponents.swift in Sources */,
 				B5B0A2000000000000000004 /* VibesTabView.swift in Sources */,
+				E2D0B2000000000000000001 /* VibesHero.swift in Sources */,
+				E2D0B2000000000000000002 /* VibesMomentRows.swift in Sources */,
 				B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */,
 				C7A0A2000000000000000001 /* YapVisualCaptureService.swift in Sources */,
 				11B0A2000000000000000003 /* YapLipReadingSheet.swift in Sources */,
@@ -1319,6 +1330,7 @@
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,
 				DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */,
 				E2D0A2000000000000000001 /* YapVibesCoverParityTests.swift in Sources */,
+				E2D0B2000000000000000003 /* YapVibes2DesignTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */,
 				C6A0A2000000000000000002 /* YapCraftC6Tests.swift in Sources */,
 				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,
