@@ -616,6 +616,18 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var syncVisualMediaToMac: Bool
     /// Also keep a copy of each photo taken in Yap in the Photos library.
     public var saveSnapsToPhotos: Bool
+    /// Show photos and clips in the gentle colours of their day (`YapDayLook`).
+    public var dayLookEnabled: Bool
+    /// Show anything with writing on it as it was taken, until its look is turned on.
+    public var lookOffForDocuments: Bool
+    /// Keep a bit of motion round each photo.
+    public var glimpseEnabled: Bool
+    /// Note who was talking, and what about, as a photo was taken.
+    public var snapContextEnabled: Bool
+    /// Offer the text of a scan on Yap Keyboard for a short while.
+    public var snapPasteEnabled: Bool
+    /// Play a quiet chord made from a past day as it is opened.
+    public var dayChordEnabled: Bool
     /// Tag turns with the sounds heard around them, like laughter or applause.
     public var soundTaggingEnabled: Bool
     /// Read a mood off each turn.
@@ -685,6 +697,12 @@ public struct YapSettings: Codable, Equatable, Sendable {
         visualCaptureAutoOCR: Bool = true,
         syncVisualMediaToMac: Bool = true,
         saveSnapsToPhotos: Bool = false,
+        dayLookEnabled: Bool = true,
+        lookOffForDocuments: Bool = true,
+        glimpseEnabled: Bool = true,
+        snapContextEnabled: Bool = true,
+        snapPasteEnabled: Bool = true,
+        dayChordEnabled: Bool = false,
         soundTaggingEnabled: Bool = true,
         moodAnalysisEnabled: Bool = true,
         hardwareDeckStyle: YapHardwareDeckStyle = .default,
@@ -723,6 +741,12 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.visualCaptureAutoOCR = visualCaptureAutoOCR
         self.syncVisualMediaToMac = syncVisualMediaToMac
         self.saveSnapsToPhotos = saveSnapsToPhotos
+        self.dayLookEnabled = dayLookEnabled
+        self.lookOffForDocuments = lookOffForDocuments
+        self.glimpseEnabled = glimpseEnabled
+        self.snapContextEnabled = snapContextEnabled
+        self.snapPasteEnabled = snapPasteEnabled
+        self.dayChordEnabled = dayChordEnabled
         self.soundTaggingEnabled = soundTaggingEnabled
         self.moodAnalysisEnabled = moodAnalysisEnabled
         self.hardwareDeckStyle = hardwareDeckStyle
@@ -781,6 +805,12 @@ public struct YapSettings: Codable, Equatable, Sendable {
         visualCaptureAutoOCR = flag(.visualCaptureAutoOCR, d.visualCaptureAutoOCR)
         syncVisualMediaToMac = flag(.syncVisualMediaToMac, d.syncVisualMediaToMac)
         saveSnapsToPhotos = flag(.saveSnapsToPhotos, d.saveSnapsToPhotos)
+        dayLookEnabled = flag(.dayLookEnabled, d.dayLookEnabled)
+        lookOffForDocuments = flag(.lookOffForDocuments, d.lookOffForDocuments)
+        glimpseEnabled = flag(.glimpseEnabled, d.glimpseEnabled)
+        snapContextEnabled = flag(.snapContextEnabled, d.snapContextEnabled)
+        snapPasteEnabled = flag(.snapPasteEnabled, d.snapPasteEnabled)
+        dayChordEnabled = flag(.dayChordEnabled, d.dayChordEnabled)
         soundTaggingEnabled = flag(.soundTaggingEnabled, d.soundTaggingEnabled)
         moodAnalysisEnabled = flag(.moodAnalysisEnabled, d.moodAnalysisEnabled)
         // Added with the hardware decks. Settings from before have neither: the decks are

@@ -381,7 +381,19 @@ public enum YapSettingsCatalog {
         toggle("vibes.syncPhotos", "Sync Visual Captures to Paired Mac", ["photos", "upload"],
                .vibes, .primary, \.settings.syncVisualMediaToMac),
         toggle("vibes.saveToPhotos", "Save Snaps to Photos", ["camera roll", "library"],
-               .vibes, .primary, \.settings.saveSnapsToPhotos)
+               .vibes, .primary, \.settings.saveSnapsToPhotos),
+        toggle("vibes.dayLook", "Day Look", ["filter", "colour", "color", "grade", "lut"],
+               .vibes, .primary, \.settings.dayLookEnabled),
+        toggle("vibes.lookOffDocuments", "Look Off for Documents", ["whiteboard", "receipt", "original", "filter"],
+               .vibes, .primary, \.settings.lookOffForDocuments),
+        toggle("vibes.glimpse", "Glimpse", ["motion", "live photo", "moving"],
+               .vibes, .primary, \.settings.glimpseEnabled),
+        toggle("vibes.snapContext", "Snap Context", ["people", "who", "meeting"],
+               .vibes, .primary, \.settings.snapContextEnabled),
+        toggle("vibes.snapPaste", "Snap Paste", ["scan", "clipboard", "keyboard", "text"],
+               .vibes, .primary, \.settings.snapPasteEnabled),
+        toggle("vibes.dayChord", "Day Chord", ["sound", "music"],
+               .vibes, .primary, \.settings.dayChordEnabled)
     ]
 
     // MARK: - Mac, Privacy & Storage

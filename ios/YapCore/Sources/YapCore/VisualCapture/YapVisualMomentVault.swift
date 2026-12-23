@@ -108,10 +108,25 @@ public struct YapVisualProtection: Codable, Equatable, Sendable {
 public struct YapSealedWords: Codable, Equatable, Sendable {
     public var caption: String?
     public var ocrText: String?
+    public var subject: YapVisualSubject?
+    public var context: YapSnapContext?
 
-    public init(caption: String? = nil, ocrText: String? = nil) {
+    public init(
+        caption: String? = nil, ocrText: String? = nil, subject: YapVisualSubject? = nil, context: YapSnapContext? = nil
+    ) {
         self.caption = caption
         self.ocrText = ocrText
+        self.subject = subject
+        self.context = context
+    }
+
+    /// One that cannot be read does not cost the others.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        caption = try c.decodeIfPresent(String.self, forKey: .caption)
+        ocrText = try c.decodeIfPresent(String.self, forKey: .ocrText)
+        subject = try? c.decodeIfPresent(YapVisualSubject.self, forKey: .subject)
+        context = try? c.decodeIfPresent(YapSnapContext.self, forKey: .context)
     }
 }
 
@@ -291,7 +306,10 @@ public extension YapSharedStore {
                 guard protection.photo != nil, before.video == nil || protection.clip != nil else {
                     throw YapDrawerStorageError.unreadable
                 }
-                let words = YapSealedWords(caption: before.trimmedCaption, ocrText: before.trimmedOCRText)
+                let words = YapSealedWords(
+                    caption: before.trimmedCaption, ocrText: before.trimmedOCRText, subject: before.subject,
+                    context: before.context
+                )
                 protection.words = try Self.writeWords(words, key: key, in: folder)
                 made.append(protection.words ?? "")
                 return protection
@@ -306,6 +324,9 @@ public extension YapSharedStore {
         moment.page?.otherFilename = YapVisualMoment.imageFilename(for: UUID())
         moment.caption = nil
         moment.ocrText = nil
+        moment.subject = nil
+        moment.context = nil
+        moment.glimpse = nil
         moment.useAsDayCover = false
         moment.settleCoverKind()
         moment.needsUploadAgain()
@@ -344,6 +365,8 @@ public extension YapSharedStore {
         }
         moment.caption = words?.caption
         moment.ocrText = words?.ocrText
+        moment.subject = words?.subject
+        moment.context = words?.context
         var left = YapVisualProtection()
         left.original = protection.original
         left.originalOther = protection.originalOther
@@ -362,7 +385,10 @@ public extension YapSharedStore {
     /// The caption and text of `moment`, wherever they are.
     func words(of moment: YapVisualMoment, access: YapMomentAccess, keys: YapMomentKeyStoring) -> YapSealedWords {
         guard moment.isLocked else {
-            return YapSealedWords(caption: moment.trimmedCaption, ocrText: moment.trimmedOCRText)
+            return YapSealedWords(
+                caption: moment.trimmedCaption, ocrText: moment.trimmedOCRText, subject: moment.subject,
+                context: moment.context
+            )
         }
         return sealedWords(of: moment, access: access, keys: keys) ?? YapSealedWords()
     }
@@ -475,6 +501,8 @@ public extension YapSharedStore {
         moment.page?.otherFilename = YapVisualMoment.imageFilename(for: UUID())
         moment.protection = protection
         moment.redaction = recipe
+        // It shows what the blocks cover.
+        moment.glimpse = nil
         moment.ocrText = visibleText
         moment.needsUploadAgain()
         let unfinished = unfinished(from: before, to: moment, macs: macs)

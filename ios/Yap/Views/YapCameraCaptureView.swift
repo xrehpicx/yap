@@ -136,6 +136,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     private var input: AVCaptureDeviceInput?
     /// Looks for a page in what the viewfinder shows.
     private let pages = YapPageWatcher()
+    /// The frames the viewfinder shows.
+    var frames: YapCameraFrameTap { pages.frames }
     /// The user wants clips with sound. Main thread.
     private var wantsClipSound = false
     /// What the session is set up to record with a clip. Only touched on the session queue.
@@ -1187,6 +1189,8 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     /// The settled page, in the frame's own terms, or `nil` once there is none. On a queue of
     /// its own, and only when it has changed.
     var onChange: ((YapPageQuad?) -> Void)?
+    /// The same frames, for whoever else wants them: a camera gives them once.
+    let frames = YapCameraFrameTap()
 
     private let output = AVCaptureVideoDataOutput()
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.page", qos: .utility)
@@ -1231,6 +1235,7 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        frames.pass(sampleBuffer)
         let now = ProcessInfo.processInfo.systemUptime
         guard !isPaused, now - lastLook >= (isSlowedDown ? 0.6 : 0.16),
               let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -2563,7 +2568,9 @@ private struct YapCaptureUndoPill: View {
                 } else if isStuck {
                     Text("Saved on this iPhone only")
                 } else {
-                    Text("Saved to \(destination)")
+                    YapSnapOfferSlot(moment: moment) {
+                        Text("Saved to \(destination)")
+                    }
                 }
             }
                 .font(.subheadline.weight(.semibold))
