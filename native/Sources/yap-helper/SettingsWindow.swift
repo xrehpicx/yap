@@ -7298,7 +7298,7 @@ private struct SettingsView: View {
             }
             Toggle(isOn: binding(\.system.craft.systemLanguageModel)) {
                 Text("Use Apple Intelligence until it’s ready")
-                Text("Polishes with the model built into macOS 26 and later while yours is loading or not downloaded. Nothing leaves this Mac.")
+                Text("Polishes with the model built into macOS 26 and later while yours is loading or not downloaded. Not while Privacy Lock or the Ambient Vault is on. Nothing leaves this Mac.")
             }
             .disabled(!store.config.localPolish)
         } header: {

@@ -8,7 +8,8 @@ final class MacServices {
     enum Refusal: String, Error, Equatable {
         case yapIsOff = "Yap is switched off."
         case macLocked = "This Mac is locked."
-        case privacyLocked = "Privacy Lock is on, so nothing was pinned."
+        case privacyLocked = "Privacy Lock is on."
+        case vaultLocked = "The Ambient Vault is on."
         case noMeeting = "No meeting is being recorded."
         case empty = "There is no text selected."
         case tooLong = "That is too much text to pin."
@@ -33,9 +34,10 @@ final class MacServices {
     }
 
     /// The text to put in place of the selection: `text` itself, to the letter, when there is no
-    /// answer in time, when the guard turns it down, or when anything is locked or off.
+    /// answer in time, when the guard turns it down, or when anything is off, or locked or
+    /// forgotten before it is done.
     func rewrite(_ text: String, bundleID: String?) -> String {
-        guard !isOff, !isRewriting, !actions.privacy().macLocked, DictationRewriter.shouldPolish(text, formattingRaw: true),
+        guard !isOff, !isRewriting, let pass = actions.privacyPass(), DictationRewriter.shouldPolish(text, formattingRaw: true),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return text }
         isRewriting = true
@@ -44,17 +46,18 @@ final class MacServices {
         let work = Task.detached(priority: .userInitiated) { first.give(await rewriteText(text, bundleID)) }
         // Not a plain wait: the keyboard is listened to on this thread.
         let end = Date().addingTimeInterval(deadline)
-        while first.given == nil, Date() < end {
+        while first.given == nil, Date() < end, pass.isValid {
             if CFRunLoopRunInMode(.defaultMode, min(0.02, max(0, end.timeIntervalSinceNow)), false) == .finished { usleep(5_000) }
         }
         work.cancel()
-        guard let answer = first.given ?? nil, !isOff, !actions.privacy().macLocked else { return text }
+        guard let answer = first.given ?? nil else { return text }
         // Past the guard whoever answered, with the rules the rewriter had for the same app.
         let words = text.split(whereSeparator: \.isWhitespace).count
         let outcome = DictationRewriter.guarded(
             response: answer, for: text, formattingRaw: words < DictationRewriter.minimumPolishWords,
             literal: DictationStyle.forApp(bundleIdentifier: bundleID) == .technical)
-        guard outcome.verdict == .accept else { return text }
+        // Looked at last: nothing comes between this and the pasteboard.
+        guard outcome.verdict == .accept, !isOff, pass.isValid else { return text }
         return SelectionRewriteCapsule.keepingEdges(of: text, around: outcome.text)
     }
 
@@ -67,7 +70,6 @@ final class MacServices {
     /// Into the meeting being recorded, if there is one and nothing is locked.
     func pin(_ text: String) throws {
         try checkOpen()
-        guard !actions.privacy().isClosed else { throw Refusal.privacyLocked }
         guard actions.isRecordingMeeting() else { throw Refusal.noMeeting }
         let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !note.isEmpty else { throw Refusal.empty }
@@ -82,13 +84,21 @@ final class MacServices {
         actions.transcribeFile(file)
     }
 
+    /// Why nothing goes through any of the four now, or nil when it does.
+    private var refusal: Refusal? {
+        if isOff { return .yapIsOff }
+        let now = actions.privacy()
+        if now.macLocked { return .macLocked }
+        if now.privacyLocked { return .privacyLocked }
+        return now.vaultLocked ? .vaultLocked : nil
+    }
+
     private func checkOpen() throws {
-        if isOff { throw Refusal.yapIsOff }
-        if actions.privacy().macLocked { throw Refusal.macLocked }
+        if let refusal { throw refusal }
     }
 
     func sayUnchanged() {
-        actions.notify("text.badge.checkmark", "Your text was left as it is", nil)
+        actions.notify("text.badge.checkmark", "Your text was left as it is", refusal?.rawValue)
     }
 
     func say(_ refusal: Refusal) {

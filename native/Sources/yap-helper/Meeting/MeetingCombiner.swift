@@ -514,6 +514,12 @@ extension MeetingStore {
                 collab: nil
             )
             if !mergedMicSwitches.isEmpty { mergedDoc.micSwitches = mergedMicSwitches }
+            // Their audio comes along, and with it what was never for it. Not known of one, not known of all.
+            let excluded = zip(parts, partOffsets).map { part, offset in
+                RecordingExclusions.ofSound(in: part.doc, manifest: readManifest(in: part.dir))?
+                    .map { [$0.lowerBound + offset, $0.upperBound + offset] }
+            }
+            if !excluded.contains(where: { $0 == nil }) { mergedDoc.excludedAudioSpans = excluded.flatMap { $0 ?? [] } }
 
             let combinedNotes: String
             if noteSections.count <= 1 {

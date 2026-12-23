@@ -80,6 +80,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func dropPendingEdit() {
         learningLocks.noteLocked()
         editObserver.cancel()
+        systemPrivacyClosed()
+    }
+    /// Every lock and every Forget, for what macOS asks of Yap (`MacSystemActions.privacyEpoch`).
+    private let systemPrivacyEpoch = MacPrivacyEpoch()
+
+    /// Something was locked or forgotten: nothing a system feature began before this is used, and
+    /// what it still has under way ends. Any thread; on the main one it has ended on return.
+    private func systemPrivacyClosed() {
+        systemPrivacyEpoch.advance()
+        let end = { [weak self] in
+            guard let self else { return }
+            self.systemPacks.privacyClosed()
+            self.fileTranscriber.cancel()
+            self.hud.privacyClosed()
+        }
+        if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
     }
     /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
     /// On until the config has been read, so nothing Ambient is taken before then.
@@ -4308,6 +4324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func forgetLearned(id: String) {
+        systemPrivacyClosed()
         if let entry = learnedStore.entries.first(where: { $0.id == id }) {
             let learning = editLearning
             DispatchQueue.global(qos: .utility).async { learning.forget(heard: entry.heard, meant: entry.intended) }
@@ -4317,6 +4334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func forgetAllLearned() {
+        systemPrivacyClosed()
         learnedStore.forgetAll()
         benchVocabulary.reset { done in
             if !done { Log.info("bench vocabulary: the file is in use, forgetting it will be tried again") }
@@ -5410,6 +5428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func setupAmbientController() {
+        ambientController.onPrivacyClosing = { [weak self] in self?.systemPrivacyClosed() }
         syncAmbientDictationFlag()
         configureLyla()
         ambientController.onSnapshotChange = { [weak self] snapshot in
@@ -7438,7 +7457,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let self, !self.config.paused, self.phase.isIdle else { return }
             self.readAloud(text, mode: .smart)
         }
-        actions.transcribeFile = { [weak self] url in self?.transcribeFileForUser(url) }
         actions.searchMeetings = { [weak self] query in
             self?.openActiveMeetingFromMenu()
             self?.store?.viewingLiveMeeting = false
@@ -7461,6 +7479,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 privacyLocked: ambientController.isPrivacyMutedOrAboutToBe, vaultLocked: ambientVaultSwitch.isOn,
                 macLocked: MacSystemPrivacy.isMacLocked)
         }
+        actions.privacyEpoch = { [systemPrivacyEpoch] in systemPrivacyEpoch.count }
+        let pass = actions.privacyPass
+        actions.transcribeFile = { [weak self] url in self?.transcribeFileForUser(url, pass: pass()) }
         actions.notify = { [weak self] symbol, title, detail in
             guard let self, self.config.hud, self.phase.isIdle else { return }
             self.hud.flash(symbol: symbol, title, detail: detail, for: 2.4)
@@ -7508,29 +7529,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if Date().timeIntervalSince(since) < Self.minimumHold { cancelRecording() } else { finishRecording() }
     }
 
-    private func transcribeFileForUser(_ url: URL) {
-        guard !config.paused else { return }
+    /// `pass` is nil while anything is locked.
+    private func transcribeFileForUser(_ url: URL, pass: MacPrivacyPass?) {
+        guard !config.paused, let pass else { return }
         guard !fileTranscriber.isBusy else {
             hud.flash(symbol: "waveform", "Already transcribing a file", for: 2)
             return
         }
         if phase.isIdle { hud.flash(symbol: "waveform", "Transcribing…", detail: "The text will show up here", for: 2.6) }
-        fileTranscriber.transcribe(url) { [weak self] result in self?.showFileTranscript(result) }
+        fileTranscriber.transcribe(url, pass: pass) { [weak self] result in self?.showFileTranscript(result, pass: pass) }
     }
 
     /// Waits for a dictation to end: its indicator and its clipboard come first.
-    private func showFileTranscript(_ result: Result<String, MacFileTranscriber.Failure>) {
+    /// Asked every time: something can be locked or forgotten while it waits.
+    private func showFileTranscript(_ result: Result<String, MacFileTranscriber.Failure>, pass: MacPrivacyPass) {
         guard phase.isIdle else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.showFileTranscript(result) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.showFileTranscript(result, pass: pass) }
             return
         }
-        switch result {
+        switch pass.isValid ? result : .failure(.locked) {
         case .success(let text) where config.autoCopyWhenNoField || !config.hud:
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
             if config.hud { hud.flash(symbol: "doc.on.clipboard.fill", "Transcript copied", detail: "⌘V to paste", for: 3) }
         case .success(let text):
-            hud.showCopyPrompt(text: text, for: 30)
+            hud.showCopyPrompt(text: text, for: 30, untilLocked: true)
+        case .failure(.locked):
+            hud.flash(symbol: "lock.fill", "Transcript thrown away", detail: "Something was locked or forgotten meanwhile", for: 2.6)
         case .failure(.empty):
             hud.flash(symbol: "waveform.slash", "No speech in that file", for: 2.6)
         case .failure:

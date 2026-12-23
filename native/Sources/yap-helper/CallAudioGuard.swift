@@ -131,19 +131,62 @@ enum CallAudioGuard {
         }
     }
 
-    /// Every process CoreAudio knows, with audio running or not.
+    /// What CoreAudio says of one process. Nil is what it would not say.
+    struct ProcessReading: Equatable, Sendable {
+        var isRunningInput: Bool?
+        var pid: pid_t?
+        var bundleID: String?
+    }
+
+    /// Who else has the microphone, or nil when that is not known of every one of them. A process
+    /// that has audio coming in and cannot be told, or that will not even say whether it has, may
+    /// be on a call. For what must not be heard on one; a click goes by `currentMicrophoneUsers`.
+    static func identifiedMicrophoneUsers(among processes: [ProcessReading], ownPID: pid_t = getpid()) -> [MicrophoneUser]? {
+        var users: [MicrophoneUser] = []
+        for process in processes where process.isRunningInput != false {
+            if let pid = process.pid, pid == ownPID { continue }
+            guard process.isRunningInput == true, let pid = process.pid, let bundleID = process.bundleID, !bundleID.isEmpty else { return nil }
+            users.append(MicrophoneUser(pid: pid, bundleID: bundleID))
+        }
+        return users
+    }
+
+    /// The same of this moment. Nil too when CoreAudio does not give the whole list.
+    static func identifiedMicrophoneUsers() -> [MicrophoneUser]? {
+        guard #available(macOS 14.2, *) else { return nil }
+        // One that quit since the list was made cannot be read either, and is not on the next.
+        for _ in 0..<3 {
+            guard let processes = processObjects() else { return nil }
+            let readings = processes.map { process in
+                ProcessReading(
+                    isRunningInput: read(process, kAudioProcessPropertyIsRunningInput, into: UInt32(0)).map { $0 != 0 },
+                    pid: read(process, kAudioProcessPropertyPID, into: pid_t(0)),
+                    bundleID: readString(process, kAudioProcessPropertyBundleID))
+            }
+            if let users = identifiedMicrophoneUsers(among: readings) { return users }
+        }
+        return nil
+    }
+
+    /// Every process CoreAudio knows, with audio running or not. Nil when it does not say, or when
+    /// there may be more than it gave.
     @available(macOS 14.2, *)
     fileprivate static func processObjects() -> [AudioObjectID]? {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var address = address(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
-        guard size > 0 else { return [] }
-        var processes = [AudioObjectID](
-            repeating: AudioObjectID(kAudioObjectUnknown), count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return nil }
-        // The list can have become shorter between the two calls.
-        return Array(processes.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+        let width = MemoryLayout<AudioObjectID>.size
+        for _ in 0..<3 {
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+            // The list can have changed between the two calls. With room to spare, one that is cut
+            // off can be told from one that is whole.
+            var processes = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: Int(size) / width + 16)
+            size = UInt32(processes.count * width)
+            guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return nil }
+            let count = Int(size) / width
+            if count < processes.count { return Array(processes.prefix(count)) }
+        }
+        return nil
     }
 
     fileprivate static func address(

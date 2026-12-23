@@ -386,6 +386,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         var pinOnCommit = false
         /// Episode-relative spans when dictation / TTS was active during capture.
         var excludedSpans: [(start: Double, end: Double)] = []
+        /// When such a span ended while nothing was being kept, by the episode's clock: the pre-roll
+        /// of what came next may still have the last of it.
+        var excludedBeforeOnset: [Double] = []
+        /// Where the kept audio has what was not for it. What was heard before such a span ended is
+        /// taken out of the capture buffer up to `readBackHoldSeconds` after it.
+        var excludedAudioSpans: [[Double]] {
+            (excludedBeforeOnset.map { (start: $0, end: $0) } + excludedSpans)
+                .map { [max(0, $0.start), $0.end + CollabSourceZeroGate.readBackHoldSeconds] }.filter { $0[1] > 0 }
+        }
         /// An early (first-minute) LLM title has been requested for this episode.
         var earlyTitleRequested = false
         var closedAt: Date?
@@ -550,6 +559,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// and read lock-free-ish from `workQueue` and the finalizer threads.
     private let dictationLock = NSLock()
     private var dictationOrTTSActive = false
+    /// workQueue: how much was captured since the last chunk that was dictation or Yap speaking.
+    private var secondsSinceExcluded = Double.infinity
 
     /// Closed while Yap reads in the user's own voice: nothing of that is kept, not even unheard.
     let readBackGate = CollabSourceZeroGate()
@@ -596,6 +607,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// (Fast / Balanced tier, not dictating) so long conversations get a real title early.
     var onEpisodeEarlyTitle: ((MeetingTranscriptDocument) -> Void)?
     var onAmbientAlert: ((AmbientAlertEvent) -> Void)?
+    /// A Privacy Mute or a Forget was asked for: at the click, on the caller's thread, before any of
+    /// it is done. Set once, at launch.
+    var onPrivacyClosing: (@Sendable () -> Void)?
     /// After a Forget (window or single moment) finishes: what was erased, as identifiers only.
     var onForgotten: ((ForgetReceipt) -> Void)?
     var onOpenLoopsUpdated: (([AmbientOpenLoop]) -> Void)?
@@ -638,6 +652,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             pendingPrivacyMutes += 1
             privacyMutesAsked += 1
         }
+        onPrivacyClosing?()
         workQueue.async { [self] in
             mute()
             snapshotLock.withLock { pendingPrivacyMutes -= 1 }
@@ -1197,6 +1212,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Permanently forgets one ambient moment: its folder, open loops, and room cues heard during it.
     func forgetSession(id: String, completion: ((Bool) -> Void)? = nil) {
+        onPrivacyClosing?()
         workQueue.async { [self] in
             let storage = self.storage
             var span: ClosedRange<Date>? = nil
@@ -1373,6 +1389,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Time windows match any episode whose span **overlaps** the window (`end >= cutoff`).
     func forget(_ window: ForgetWindow, completion: ((Int) -> Void)? = nil) {
         BilingualSubtitles.engine.beginForgetting()
+        onPrivacyClosing?()
         workQueue.async { [self] in
             let storage = self.storage
             onAssistantReset?()
@@ -2284,6 +2301,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
 
+        secondsSinceExcluded = suppressOnset ? 0 : secondsSinceExcluded + chunkSeconds
         var speech = micSpeech
         if suppressOnset && stateMachine.state == .idle {
             speech = false
@@ -2313,6 +2331,9 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
             let ep = ensureActiveEpisodeLocked(createdAt: Date().addingTimeInterval(-stateMachine.episodeElapsedSeconds))
             attachRecentIdleSoundCuesToActiveEpisodeLocked(ep)
+            if secondsSinceExcluded.isFinite {
+                ep.excludedBeforeOnset.append(stateMachine.episodeElapsedSeconds - secondsSinceExcluded)
+            }
             capturingStartedAt = Date()
             publishSnapshotLocked()
         }
@@ -3418,6 +3439,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
         doc.moodScanVersion = ep.moodScanVersion
         doc.ambientPresence = ep.presence
+        doc.excludedAudioSpans = ep.excludedAudioSpans
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = ep.speakerRenames.filter { present.contains($0.key) }
         doc.speakerMatchDecisions = Dictionary(

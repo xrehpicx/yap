@@ -193,6 +193,7 @@ final class SystemCraftTests: XCTestCase {
         var prewarms: [[[String: String]]] { lock.withLock { warmed } }
 
         func prewarm(history: [[String: String]]) { lock.withLock { warmed.append(history) } }
+        func discardPrepared() { lock.withLock { warmed = [] } }
         func respond(to prompt: String, history: [[String: String]], maxTokens: Int) async throws -> String {
             lock.withLock { asked.append((prompt, history, maxTokens)) }
             return try await answer(prompt)
@@ -203,8 +204,8 @@ final class SystemCraftTests: XCTestCase {
 
     /// The whole way a dictation takes with the engine cold: through `SpeechRewriter.complete`, the
     /// bridge, and the guard.
-    private func polish(_ text: String = said, with model: StubModel, isBlocked: @escaping @Sendable () -> Bool = { false }) async -> String? {
-        SystemLanguagePolisher.shared.open(model, isBlocked: isBlocked)
+    private func polish(_ text: String = said, with model: StubModel, at desk: Desk = Desk()) async -> String? {
+        SystemLanguagePolisher.shared.open(model, pass: desk.actions().privacyPass)
         defer { SystemLanguagePolisher.shared.close() }
         // With the log as talkative as it gets.
         return await DictationRewriter.polishIfAnswered(text, logsRejectedWords: true, startsEngine: false)
@@ -239,24 +240,71 @@ final class SystemCraftTests: XCTestCase {
     }
 
     func testTheBridgeIsShutWhileAnythingIsLocked() async {
-        let model = StubModel { _ in "Send the quarterly numbers to the whole team before lunch." }
-        let blocked = await polish(with: model, isBlocked: { true })
-        XCTAssertNil(blocked)
+        let good = "Send the quarterly numbers to the whole team before lunch."
+        let model = StubModel { _ in good }
+        for lock in Self.locks {
+            let desk = Desk()
+            desk.privacy[keyPath: lock] = true
+            let blocked = await polish(with: model, at: desk)
+            XCTAssertNil(blocked)
+        }
         let missing = await polish(with: StubModel(isAvailable: false) { _ in "x" })
         XCTAssertNil(missing)
         XCTAssertTrue(model.requests.isEmpty, "locked, and asked all the same")
         // Closed is how it starts, and how it is left.
         XCTAssertFalse(SystemLanguagePolisher.shared.isOpen)
 
-        // A lock that comes on while the model is thinking.
-        let locked = PhoneSyncLiveFlag(false)
-        let late = StubModel { _ in
-            locked.set(true)
-            return "Send the quarterly numbers to the whole team before lunch."
+        // A lock that comes on while the model is thinking, and is still on, or is over again.
+        for lock in Self.locks {
+            for isOver in [false, true] {
+                let desk = Desk()
+                let late = StubModel { _ in
+                    desk.lock(lock)
+                    if isOver { desk.privacy = .open }
+                    return good
+                }
+                let dropped = await polish(with: late, at: desk)
+                XCTAssertNil(dropped, "over: \(isOver)")
+                XCTAssertEqual(late.requests.count, 1)
+            }
         }
-        let dropped = await polish(with: late, isBlocked: { locked.isOn })
+        // Forgotten: nothing is locked, and the answer goes all the same.
+        let desk = Desk()
+        let forgotten = await polish(with: StubModel { _ in
+            desk.epoch.advance()
+            return good
+        }, at: desk)
+        XCTAssertNil(forgotten)
+        let after = await polish(with: model, at: desk)
+        XCTAssertEqual(after, good, "the next one is a new one")
+    }
+
+    /// A lock does not wait for the model: the request is cancelled, and a prepared session goes.
+    func testALockCancelsWhatTheModelIsWorkingOn() async throws {
+        let isCancelled = PhoneSyncLiveFlag(false), hasBegun = PhoneSyncLiveFlag(false), desk = Desk()
+        let model = StubModel { _ in
+            hasBegun.set(true)
+            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch {
+                isCancelled.set(true)
+                throw error
+            }
+            return "late"
+        }
+        let polisher = SystemLanguagePolisher()
+        polisher.open(model, pass: desk.actions().privacyPass)
+        polisher.prewarm(isEngineRunning: { false })
+        for _ in 0..<300 where model.prewarms.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(model.prewarms.isEmpty)
+        let started = Date()
+        async let answer = polisher.complete(messages: [["role": "user", "content": "text"]], maxTokens: 9, timeoutSeconds: 20)
+        for _ in 0..<300 where !hasBegun.isOn { try await Task.sleep(nanoseconds: 10_000_000) }
+        polisher.invalidate()
+        let dropped = await answer
         XCTAssertNil(dropped)
-        XCTAssertEqual(late.requests.count, 1)
+        for _ in 0..<300 where !isCancelled.isOn { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(isCancelled.isOn)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+        XCTAssertTrue(model.prewarms.isEmpty, "the prepared session was kept")
     }
 
     func testTheBridgeKeepsItsDeadlineAndItsErrorsToItself() async {
@@ -269,7 +317,7 @@ final class SystemCraftTests: XCTestCase {
         polisher.open(StubModel { _ in
             await withCheckedContinuation { done in DispatchQueue.global().asyncAfter(deadline: .now() + 3) { done.resume() } }
             return "late"
-        }, isBlocked: { false })
+        }, pass: Desk().actions().privacyPass)
         let started = Date()
         let late = await polisher.complete(messages: [["role": "user", "content": "text"]], maxTokens: 9, timeoutSeconds: 0.1)
         XCTAssertNil(late)
@@ -279,7 +327,7 @@ final class SystemCraftTests: XCTestCase {
     /// Titles, briefs and art direction have no guard, so the bridge is not theirs.
     func testOnlyTheGuardedCallerGetsTheBridge() async throws {
         let model = StubModel { _ in "anything" }
-        SystemLanguagePolisher.shared.open(model, isBlocked: { false })
+        SystemLanguagePolisher.shared.open(model, pass: Desk().actions().privacyPass)
         defer { SystemLanguagePolisher.shared.close() }
         let unguarded = await SpeechRewriter().complete(messages: [["role": "user", "content": "text"]], maxTokens: 9)
         XCTAssertNil(unguarded)
@@ -291,7 +339,7 @@ final class SystemCraftTests: XCTestCase {
     func testTheModelIsWarmedOnlyWhenItWillBeNeeded() async throws {
         let model = StubModel { _ in "" }
         let polisher = SystemLanguagePolisher()
-        polisher.open(model, isBlocked: { false })
+        polisher.open(model, pass: Desk().actions().privacyPass)
         polisher.prewarm(isEngineRunning: { true })
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertTrue(model.prewarms.isEmpty)
@@ -302,6 +350,8 @@ final class SystemCraftTests: XCTestCase {
 
     // MARK: - #13 Services
 
+    private static let locks: [WritableKeyPath<MacSystemPrivacy, Bool>] = [\.privacyLocked, \.vaultLocked, \.macLocked]
+
     private final class Desk: @unchecked Sendable {
         private let lock = NSLock()
         private var state = MacSystemPrivacy.open
@@ -309,6 +359,13 @@ final class SystemCraftTests: XCTestCase {
             get { lock.withLock { state } }
             set { lock.withLock { state = newValue } }
         }
+        let epoch = MacPrivacyEpoch()
+        /// As the app does it: closed first, then counted.
+        func lock(_ which: WritableKeyPath<MacSystemPrivacy, Bool>) {
+            privacy[keyPath: which] = true
+            epoch.advance()
+        }
+        var pass: MacPrivacyPass { actions().privacyPass()! }
         var isRecording = true
         var pinned: [String] = []
         var read: [String] = []
@@ -318,6 +375,7 @@ final class SystemCraftTests: XCTestCase {
         func actions(rewrite: @escaping @Sendable (String) async -> String? = { _ in nil }) -> MacSystemActions {
             var actions = MacSystemActions()
             actions.privacy = { self.privacy }
+            actions.privacyEpoch = { [epoch] in epoch.count }
             actions.isRecordingMeeting = { self.isRecording }
             actions.pinNote = { self.pinned.append($0); return true }
             actions.readAloud = { self.read.append($0) }
@@ -337,7 +395,7 @@ final class SystemCraftTests: XCTestCase {
         desk.isRecording = false
         XCTAssertThrowsError(try services.pin("text")) { XCTAssertEqual($0 as? MacServices.Refusal, .noMeeting) }
         desk.isRecording = true
-        for (lock, refusal) in [(\MacSystemPrivacy.privacyLocked, MacServices.Refusal.privacyLocked), (\.vaultLocked, .privacyLocked), (\.macLocked, .macLocked)] {
+        for (lock, refusal) in [(\MacSystemPrivacy.privacyLocked, MacServices.Refusal.privacyLocked), (\.vaultLocked, .vaultLocked), (\.macLocked, .macLocked)] {
             desk.privacy = .open
             desk.privacy[keyPath: lock] = true
             XCTAssertThrowsError(try services.pin("text")) { XCTAssertEqual($0 as? MacServices.Refusal, refusal) }
@@ -350,16 +408,38 @@ final class SystemCraftTests: XCTestCase {
         XCTAssertEqual(desk.pinned.count, 1, "refused, and pinned all the same")
     }
 
-    func testReadingAndTranscribingStopAtALockedMac() throws {
+    func testAPassIsTakenBackByTheFirstLockOrForget() {
+        for lock in Self.locks {
+            let desk = Desk()
+            let pass = desk.pass
+            XCTAssertTrue(pass.isValid)
+            desk.lock(lock)
+            XCTAssertFalse(pass.isValid)
+            XCTAssertNil(desk.actions().privacyPass(), "nobody gets one while it is locked")
+            desk.privacy = .open
+            XCTAssertFalse(pass.isValid, "open again, and it was locked in between")
+            XCTAssertTrue(desk.pass.isValid)
+            // One nobody counted is seen for as long as it is on.
+            let next = desk.pass
+            desk.privacy[keyPath: lock] = true
+            XCTAssertFalse(next.isValid)
+        }
+        XCTAssertNil(MacSystemActions().privacyPass(), "closed until the app says otherwise")
+    }
+
+    func testReadingAndTranscribingStopAtAnyLock() throws {
         let desk = Desk()
         let services = MacServices(desk.actions())
         let file = URL(fileURLWithPath: "/tmp/a.wav")
         try services.readAloud("text")
         try services.transcribe([URL(string: "https://example.com/a.wav")!, file])
         XCTAssertThrowsError(try services.transcribe([])) { XCTAssertEqual($0 as? MacServices.Refusal, .notAFile) }
-        desk.privacy.macLocked = true
-        XCTAssertThrowsError(try services.readAloud("text"))
-        XCTAssertThrowsError(try services.transcribe([file]))
+        for lock in Self.locks {
+            desk.privacy = .open
+            desk.privacy[keyPath: lock] = true
+            XCTAssertThrowsError(try services.readAloud("text"))
+            XCTAssertThrowsError(try services.transcribe([file]))
+        }
         XCTAssertEqual(desk.read, ["text"])
         XCTAssertEqual(desk.files, [file])
     }
@@ -378,7 +458,150 @@ final class SystemCraftTests: XCTestCase {
         // The service does not trust the caller before it: the guard is asked here as well.
         XCTAssertEqual(rewrite("\"\(good) https://evil.example\""), text)
         XCTAssertEqual(rewrite("Don't send the quarterly numbers to the whole team before lunch."), text)
-        XCTAssertEqual(rewrite(good) { $0.privacy.macLocked = true }, text)
+        for lock in Self.locks {
+            XCTAssertEqual(rewrite(good) { $0.privacy[keyPath: lock] = true }, text)
+            // While it is being rewritten, and still, or over again by the time there is an answer.
+            for isOver in [false, true] {
+                let desk = Desk()
+                let services = MacServices(desk.actions { _ in
+                    desk.lock(lock)
+                    if isOver { desk.privacy = .open }
+                    return good
+                }, deadline: 2)
+                XCTAssertEqual(services.rewrite(text, bundleID: nil), text)
+            }
+        }
+        let desk = Desk()
+        let services = MacServices(desk.actions { _ in
+            desk.epoch.advance()
+            return good
+        }, deadline: 2)
+        XCTAssertEqual(services.rewrite(text, bundleID: nil), text, "forgotten meanwhile")
+    }
+
+    /// Stands in for `yap transcribe`: says what it was given to read.
+    private func transcriber(_ script: String = #"printf '{"text": "%s"}' "$(cat "$2")""#) throws -> MacFileTranscriber {
+        let tool = tmp.appendingPathComponent("tool-\(UUID().uuidString)")
+        try Data("#!/bin/sh\n\(script)\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        return MacFileTranscriber(executable: tool, ownFolders: [tmp.appendingPathComponent("own")])
+    }
+
+    private func transcript(
+        of file: URL, by transcriber: MacFileTranscriber, pass: MacPrivacyPass, meanwhile: () -> Void = {}
+    ) -> Result<String, MacFileTranscriber.Failure>? {
+        var result: Result<String, MacFileTranscriber.Failure>?
+        transcriber.transcribe(file, pass: pass) { result = $0 }
+        meanwhile()
+        settle({ result != nil }, for: 10)
+        return result
+    }
+
+    func testATranscriptIsThrownAwayAfterALock() throws {
+        let file = tmp.appendingPathComponent("a.wav")
+        try Data("hello".utf8).write(to: file)
+        XCTAssertEqual(transcript(of: file, by: try transcriber(), pass: Desk().pass), .success("hello"))
+        for lock in Self.locks {
+            for isOver in [false, true] {
+                let desk = Desk()
+                XCTAssertEqual(transcript(of: file, by: try transcriber(), pass: desk.pass, meanwhile: {
+                    desk.lock(lock)
+                    if isOver { desk.privacy = .open }
+                }), .failure(.locked))
+            }
+        }
+        let desk = Desk(), pass = desk.pass
+        XCTAssertEqual(transcript(of: file, by: try transcriber(), pass: pass, meanwhile: desk.epoch.advance), .failure(.locked))
+        XCTAssertEqual(transcript(of: file, by: try transcriber(), pass: pass), .failure(.locked), "and none is begun with it")
+
+        // Between the answer and the clipboard: the app looks again, each time it had to wait.
+        let app = try source("App.swift")
+        let shown = try XCTUnwrap(app.range(of: "private func showFileTranscript("))
+        let body = app[shown.upperBound...]
+        let asked = try XCTUnwrap(body.range(of: "switch pass.isValid ? result : .failure(.locked) {"))
+        let copied = try XCTUnwrap(body.range(of: "NSPasteboard.general"))
+        XCTAssertLessThan(asked.lowerBound, copied.lowerBound)
+        XCTAssertTrue(body.contains("hud.showCopyPrompt(text: text, for: 30, untilLocked: true)"))
+    }
+
+    func testOnlyAPlainFileOutsideYapIsTranscribed() throws {
+        let files = FileManager.default
+        let own = tmp.appendingPathComponent("own/Meetings/one", isDirectory: true), out = tmp.appendingPathComponent("out", isDirectory: true)
+        for folder in [own, out] { try files.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let secret = own.appendingPathComponent("audio.wav"), plain = out.appendingPathComponent("a.wav")
+        try Data("secret".utf8).write(to: secret)
+        try Data("plain".utf8).write(to: plain)
+        let link = out.appendingPathComponent("link.wav"), harmless = out.appendingPathComponent("harmless.wav")
+        try files.createSymbolicLink(at: link, withDestinationURL: secret)
+        try files.createSymbolicLink(at: harmless, withDestinationURL: plain)
+        let folderLink = tmp.appendingPathComponent("folder")
+        try files.createSymbolicLink(at: folderLink, withDestinationURL: out)
+        let pipe = out.appendingPathComponent("pipe.wav")
+        XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+        let staged = tmp.appendingPathComponent("yap-ambient-x", isDirectory: true)
+        try files.createDirectory(at: staged, withIntermediateDirectories: true)
+        try Data("slice".utf8).write(to: staged.appendingPathComponent("mic.wav"))
+        let around = URL(fileURLWithPath: out.path + "/../own/Meetings/one/audio.wav")
+        let shouting = URL(fileURLWithPath: secret.path.replacingOccurrences(of: "/own/", with: "/OWN/"))
+        for refused in [secret, link, harmless, folderLink.appendingPathComponent("a.wav"), pipe, out, around, shouting,
+                        staged.appendingPathComponent("mic.wav"), out.appendingPathComponent("none.wav"), URL(string: "https://example.com/a.wav")!] {
+            XCTAssertEqual(transcript(of: refused, by: try transcriber(), pass: Desk().pass), .failure(.notAllowed), refused.path)
+        }
+        XCTAssertEqual(transcript(of: plain, by: try transcriber(), pass: Desk().pass), .success("plain"))
+        // The folder next to it only begins with the same letters.
+        let beside = tmp.appendingPathComponent("own-music", isDirectory: true)
+        try files.createDirectory(at: beside, withIntermediateDirectories: true)
+        try Data("song".utf8).write(to: beside.appendingPathComponent("a.wav"))
+        XCTAssertEqual(transcript(of: beside.appendingPathComponent("a.wav"), by: try transcriber(), pass: Desk().pass), .success("song"))
+
+        // Swapped for a link to a recording once it was checked: the child still reads the checked one.
+        let late = try transcriber(#"sleep 0.5; printf '{"text": "%s"}' "$(cat "$2")""#)
+        XCTAssertEqual(transcript(of: plain, by: late, pass: Desk().pass, meanwhile: {
+            try? files.removeItem(at: plain)
+            try? files.createSymbolicLink(at: plain, withDestinationURL: secret)
+        }), .success("plain"))
+        XCTAssertTrue(try source("SystemCraft/MacFileTranscriber.swift").contains("ownFolders: [URL] = [Paths.support]"))
+    }
+
+    /// Everything that locks or forgets is counted, and ends what is under way.
+    func testTheAppTellsOfEveryLockAndForget() throws {
+        let app = try source("App.swift")
+        func body(_ start: String, _ length: Int = 500) throws -> Substring {
+            app[try XCTUnwrap(app.range(of: start), start).upperBound...].prefix(length)
+        }
+        let closed = try body("private func systemPrivacyClosed() {")
+        for part in ["systemPrivacyEpoch.advance()", "systemPacks.privacyClosed()", "fileTranscriber.cancel()", "hud.privacyClosed()"] {
+            XCTAssertTrue(closed.contains(part), part)
+        }
+        // The vault, the screen and another user's session end an edit watch, and this with it.
+        XCTAssertTrue(try body("private func dropPendingEdit() {", 120).contains("systemPrivacyClosed()"))
+        for start in ["private func forgetLearned(id: String) {", "private func forgetAllLearned() {"] {
+            XCTAssertTrue(try body(start, 60).contains("systemPrivacyClosed()"), start)
+        }
+        XCTAssertTrue(app.contains("ambientController.onPrivacyClosing = { [weak self] in self?.systemPrivacyClosed() }"))
+    }
+
+    private func ambient() -> AmbientRecordingController {
+        AmbientRecordingController(hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: .init(
+            meetingsRoot: tmp.appendingPathComponent("Meetings"), cuesURL: tmp.appendingPathComponent("cues.json"),
+            loopsURL: tmp.appendingPathComponent("loops.json"), mediaRoot: tmp.appendingPathComponent("media"),
+            homeCoversDir: tmp.appendingPathComponent("covers"), agentContextURL: tmp.appendingPathComponent("recent.md"),
+            attachmentsRoot: tmp.appendingPathComponent("attachments")))
+    }
+
+    func testAmbientTellsOfAMuteAndAForgetAtTheClick() {
+        let controller = ambient()
+        defer { controller.stop() }
+        let told = MacPrivacyEpoch()
+        controller.onPrivacyClosing = { told.advance() }
+        controller.setPrivacyMuted(true)
+        XCTAssertEqual(told.count, 1)
+        controller.setPrivacyMuted(false)
+        XCTAssertEqual(told.count, 1, "opening is not closing")
+        controller.forget(.last15Minutes)
+        XCTAssertEqual(told.count, 2)
+        controller.forgetSession(id: "none")
+        XCTAssertEqual(told.count, 3)
     }
 
     func testRewriteKeepsItsDeadlineAndTheMainThreadAlive() {
@@ -455,6 +678,21 @@ final class SystemCraftTests: XCTestCase {
 
     // MARK: - #13 Drag-out
 
+    /// What a meeting's own recorder leaves in the manifest. Without a host time, what a combined one has.
+    private func recorded(in folder: URL, hostTime: UInt64 = 7) throws {
+        try MeetingStore.appendManifestEvent(.chunkClosed(MeetingChunkRecord(
+            channel: .mic, index: 0, filename: "000000.wav", startSampleIndex: 0, frameCount: 960_000, sampleRate: 16_000,
+            anchors: [MeetingTimeAnchor(sampleIndex: 0, hostTime: hostTime, sessionSeconds: 0)])), in: folder)
+    }
+
+    private func save(_ doc: MeetingTranscriptDocument, in folder: URL) throws {
+        try JSONEncoder().encode(doc).write(to: folder.appendingPathComponent("transcript.json"))
+    }
+
+    private func word(_ text: String, _ start: Double, _ end: Double) -> MeetingWord {
+        MeetingWord(text: text, start: start, end: end, confidence: 1, speakerId: "S1", channel: .mic, isOverlap: false)
+    }
+
     /// One minute: a voice at 440 Hz throughout, and somebody who muted themselves from 20 to 22 s.
     private func session(isAmbient: Bool = false) throws -> (URL, MeetingTranscriptDocument) {
         let folder = tmp.appendingPathComponent("session-\(UUID().uuidString)", isDirectory: true)
@@ -470,6 +708,8 @@ final class SystemCraftTests: XCTestCase {
             ])
         doc.isAmbient = isAmbient
         doc.ambientClockVersion = isAmbient ? 2 : nil
+        doc.excludedAudioSpans = isAmbient ? [] : nil
+        if !isAmbient { try recorded(in: folder) }
         try JSONEncoder().encode(doc).write(to: folder.appendingPathComponent("transcript.json"))
         let tone = (0..<60 * 16_000).map { Float(sin(Double($0) * 2 * .pi * 440 / 16_000)) * 0.5 }
         try DictationAudioStore.wavData(tone).write(to: folder.appendingPathComponent("audio.wav"))
@@ -600,18 +840,217 @@ final class SystemCraftTests: XCTestCase {
         }
     }
 
-    func testWhatIsKeptOfARange() {
-        XCTAssertEqual(TranscriptClip.kept(of: 0...10, without: []), [0...10])
-        XCTAssertEqual(TranscriptClip.kept(of: 0...10, without: [4...6, 2...5, 9...20, -3...1]), [1...2, 6...9])
-        XCTAssertEqual(TranscriptClip.kept(of: 0...10, without: [-1...11]), [])
-        XCTAssertEqual(TranscriptClip.kept(of: 0...10, without: [20...30]), [0...10])
-        // Ambient: a stretch without a word is one that was left out.
-        func word(_ start: Double, _ end: Double) -> MeetingWord {
-            MeetingWord(text: "w", start: start, end: end, confidence: 1, speakerId: "S", channel: .mic, isOverlap: false)
+    /// Which words of it were not for the meeting cannot be told, so none of it goes.
+    func testATurnWithoutTimesIsNotDraggedOutAtAllWhenPartOfItIsExcluded() throws {
+        let (folder, original) = try session()
+        let gate = TranscriptGate(privacy: { .open })
+        try MeetingStore.appendManifestEvent(
+            .dictationSpan(MeetingDictationSpan(startSessionSeconds: 11, endSessionSeconds: 11.5)), in: folder)
+        // No times, times of nothing, times of another clock, and one word without any.
+        for words in [[], [word("The", 0, 0), word("budget", 0, 0)], [word("The", 70, 71)], [word("The", 10, 10.4), word("budget", .infinity, .infinity)]] {
+            var doc = original
+            doc.segments[0].words = words
+            let encoder = JSONEncoder()
+            encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+            try encoder.encode(doc).write(to: folder.appendingPathComponent("transcript.json"))
+            let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(original, 0, in: folder, hasAudio: false), gate: gate))
+            XCTAssertNil(promise.pasteboardPropertyList(forType: .string))
+            XCTAssertNil(promise.pasteboardPropertyList(forType: TranscriptClipPromise.markdownType))
+            let file = tmp.appendingPathComponent("turn.md")
+            XCTAssertThrowsError(try promise.fulfil(at: file))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         }
-        let turn = MeetingSegment(speakerId: "S", start: 0, end: 10, text: "w w w", words: [word(0.1, 1), word(1.5, 2), word(8, 9.8)])
-        XCTAssertEqual(TranscriptClip.unheard(in: turn), [2.25...7.75])
-        XCTAssertEqual(TranscriptClip.unheard(in: MeetingSegment(speakerId: "S", start: 0, end: 10, text: "w")), [])
+        // A word half inside goes as well. One that ends where it begins stays.
+        var doc = original
+        doc.segments[0].words = [word("The", 10, 11), word("secret", 11.4, 11.9), word("budget", 11.9, 12.5)]
+        try save(doc, in: folder)
+        let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(original, 0, in: folder, hasAudio: false), gate: gate))
+        XCTAssertEqual(promise.pasteboardPropertyList(forType: .string) as? String, "[00:10] Ada: The budget")
+    }
+
+    func testWhatIsKeptOfARange() {
+        XCTAssertEqual(RecordingExclusions.kept(of: 0...10, without: []), [0...10])
+        XCTAssertEqual(RecordingExclusions.kept(of: 0...10, without: [4...6, 2...5, 9...20, -3...1]), [1...2, 6...9])
+        XCTAssertEqual(RecordingExclusions.kept(of: 0...10, without: [-1...11]), [])
+        XCTAssertEqual(RecordingExclusions.kept(of: 0...10, without: [20...30]), [0...10])
+    }
+
+    /// Whether anything of it was said to Yap has to be written down. A pause between two words says
+    /// nothing, and neither does its absence.
+    func testSoundGoesOnlyWhereTheExcludedStretchesAreKnown() throws {
+        let gate = TranscriptGate(privacy: { .open })
+        func dragged(_ folder: URL, _ doc: MeetingTranscriptDocument) throws -> URL {
+            let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(doc, 0, in: folder), gate: gate))
+            let file = tmp.appendingPathComponent("\(UUID().uuidString)-\(promise.filePromiseProvider(promise, fileNameForType: promise.fileType))")
+            try promise.fulfil(at: file)
+            return file
+        }
+        // Written down: exactly those, a tenth of a second too, and nothing of a gap without words.
+        var (folder, doc) = try session(isAmbient: true)
+        doc.segments[0].words = [word("The", 10, 10.2), word("budget", 13.5, 14)]
+        doc.excludedAudioSpans = [[11, 11.1], [13, 13.25]]
+        try save(doc, in: folder)
+        XCTAssertEqual(try seconds(try dragged(folder, doc)), 4 - 0.35, accuracy: 0.001)
+
+        // Not written down, or not legibly: the words alone.
+        for spans in [nil, [[11]], [[12, 11]]] as [[[Double]]?] {
+            doc.excludedAudioSpans = spans
+            try save(doc, in: folder)
+            XCTAssertEqual(try dragged(folder, doc).pathExtension, "md")
+        }
+        // Nor is it known of one that was made a meeting since.
+        doc.excludedAudioSpans = nil
+        doc.isAmbient = false
+        try save(doc, in: folder)
+        XCTAssertEqual(try dragged(folder, doc).pathExtension, "md")
+
+        // A meeting has them in its manifest, if it is the one that was recorded.
+        (folder, doc) = try session()
+        XCTAssertEqual(try dragged(folder, doc).pathExtension, "wav")
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("manifest.jsonl"))
+        XCTAssertEqual(try dragged(folder, doc).pathExtension, "md")
+        try recorded(in: folder, hostTime: 0)
+        XCTAssertEqual(try dragged(folder, doc).pathExtension, "md", "put together from others")
+        // Known when the drag began, and not any more.
+        try recorded(in: folder)
+        let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(doc, 0, in: folder), gate: gate))
+        let log = folder.appendingPathComponent("manifest.jsonl")
+        try Data((try String(contentsOf: log, encoding: .utf8) + "{\"dictationSpan\":").utf8).write(to: log)
+        XCTAssertThrowsError(try promise.fulfil(at: tmp.appendingPathComponent("late.wav"))) {
+            XCTAssertEqual($0 as? TranscriptClip.Failure, .unreadable)
+        }
+    }
+
+    /// The very samples: silence where it was excluded, and none of the silence in the clip.
+    func testNotOneExcludedSampleIsInTheClip() throws {
+        let (folder, original) = try session()
+        let marked = (0..<60 * 16_000).map { (11 * 16_000..<12 * 16_000).contains($0) ? Float(0.9) : Float(0.1) }
+        try DictationAudioStore.wavData(marked).write(to: folder.appendingPathComponent("audio.wav"))
+        // Not on a sample, so that rounding the wrong way would show.
+        try MeetingStore.appendManifestEvent(
+            .dictationSpan(MeetingDictationSpan(startSessionSeconds: 11 - 0.4 / 16_000, endSessionSeconds: 12 - 0.6 / 16_000)), in: folder)
+        try MeetingStore.appendManifestEvent(
+            .dictationSpan(MeetingDictationSpan(startSessionSeconds: 11.5, endSessionSeconds: 12 + 0.4 / 16_000)), in: folder)
+        let data = try clip(original, 0, in: folder).export().dropFirst(44)
+        let samples = data.withUnsafeBytes { raw in stride(from: 0, to: raw.count, by: 2).map { raw.loadUnaligned(fromByteOffset: $0, as: Int16.self) } }
+        XCTAssertEqual(samples.count, 3 * 16_000, accuracy: 3)
+        XCTAssertLessThan(try XCTUnwrap(samples.max()), Int16(0.2 * 32_767))
+    }
+
+    /// Ambient's own recorder, from a dictation in the middle of a conversation to the transcript.
+    func testAmbientWritesDownWhatWasNotForIt() throws {
+        func spans(_ takes: [(count: Int, isDictation: Bool)]) throws -> [[Double]]? {
+            let controller = ambient()
+            defer { controller.stop() }
+            controller.sliceTranscriberOverride = { _, _ in
+                MeetingTranscriptDocument(
+                    id: "slice", title: "", createdAt: "", captureMode: .singleMic, speakers: [MeetingSpeaker(id: "A", displayName: "A")],
+                    segments: [MeetingSegment(speakerId: "A", speakerLabel: "A", start: 0.5, end: 2.5, text: "this slice has been committed", channel: .mic)])
+            }
+            var config = Config()
+            config.ambientEnabled = true
+            config.ambientDeferOnBatteryThermal = false
+            config.ambientEncryptWithSecureEnclave = false
+            controller.applyConfig(config)
+            let chunk = (0..<4_096).map { Float(sin(Double($0) * 0.2)) * 0.3 }
+            for take in takes {
+                controller.ingestLiveChunksForTesting(Array(repeating: (chunk, true), count: take.count), dictationActive: take.isDictation)
+            }
+            controller.setPrivacyMuted(true)
+            XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+            let root = tmp.appendingPathComponent("Meetings")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let entries = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            return try XCTUnwrap(entries.compactMap(MeetingStore.loadTranscript).first, "\(entries.map(\.lastPathComponent))").excludedAudioSpans
+        }
+        XCTAssertEqual(try spans([(40, false)]), [], "none, and it says so")
+        // To the end of what was still in the capture buffer.
+        let second = 4_096.0 / 16_000, hold = CollabSourceZeroGate.readBackHoldSeconds
+        let inside = try XCTUnwrap(try spans([(20, false), (8, true), (20, false)]))
+        XCTAssertEqual(inside.count, 1)
+        XCTAssertEqual(inside[0][0], 20 * second, accuracy: 0.01)
+        XCTAssertEqual(inside[0][1], 28 * second + hold, accuracy: 0.01)
+        // One that ended just before the episode began can still be at its start, and no further.
+        let before = try XCTUnwrap(try spans([(8, true), (40, false)]))
+        XCTAssertEqual(before.count, 1)
+        XCTAssertEqual(before[0][0], 0)
+        XCTAssertEqual(before[0][1], hold, accuracy: 0.01)
+    }
+
+    /// The parts bring what was excluded along, moved to where they are now.
+    func testACombinedMeetingKeepsWhatWasExcluded() throws {
+        let root = tmp.appendingPathComponent("Meetings", isDirectory: true)
+        func part(_ id: String, _ createdAt: String, known: Bool) throws {
+            let (made, original) = try session()
+            let folder = MeetingStore.sessionDirectory(id: id, root: root)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: made, to: folder)
+            var doc = original
+            doc.id = id
+            doc.createdAt = createdAt
+            try save(doc, in: folder)
+            if !known { try FileManager.default.removeItem(at: folder.appendingPathComponent("manifest.jsonl")) }
+            else { try MeetingStore.appendManifestEvent(.dictationSpan(MeetingDictationSpan(startSessionSeconds: 5, endSessionSeconds: 6)), in: folder) }
+        }
+        try part("a", "2026-12-23T10:00:00Z", known: true)
+        try part("b", "2026-12-23T11:00:00Z", known: true)
+        try part("c", "2026-12-23T12:00:00Z", known: false)
+        let both = try MeetingStore.combineSessions(ids: ["a", "b"], root: root)
+        XCTAssertEqual(both.document.excludedAudioSpans?.sorted { $0[0] < $1[0] }, [[5, 6], [20, 22], [65, 66], [80, 82]])
+        XCTAssertNotNil(RecordingExclusions.ofSound(in: both.document, manifest: MeetingStore.readManifest(in: both.directory)))
+        let unsure = try MeetingStore.combineSessions(ids: ["a", "c"], root: root)
+        XCTAssertNil(unsure.document.excludedAudioSpans)
+        XCTAssertNil(RecordingExclusions.ofSound(in: unsure.document, manifest: MeetingStore.readManifest(in: unsure.directory)))
+    }
+
+    /// A link in place of any file of the session, or of the folder, gives nothing of what it points at.
+    func testAClipIsNeverReadThroughALink() throws {
+        let files = FileManager.default, gate = TranscriptGate(privacy: { .open })
+        let (other, _) = try session()
+        for name in ["transcript.json", "manifest.jsonl", "audio.wav"] {
+            let (folder, doc) = try session()
+            let clip = try clip(doc, 0, in: folder)
+            let promise = try XCTUnwrap(TranscriptClipPromise.make(clip, gate: gate))
+            try files.removeItem(at: folder.appendingPathComponent(name))
+            try files.createSymbolicLink(at: folder.appendingPathComponent(name), withDestinationURL: other.appendingPathComponent(name))
+            XCTAssertThrowsError(try promise.fulfil(at: tmp.appendingPathComponent("drop.wav")), name)
+            if name != "audio.wav" {
+                XCTAssertNil(promise.pasteboardPropertyList(forType: .string), name)
+                XCTAssertThrowsError(try clip.export(), name)
+            }
+        }
+        let (folder, _) = try session()
+        let moment = MeetingMoment(id: "m", timestampSeconds: 12, windowStart: 10, windowEnd: 14, userNote: "Mine", sourceQuote: "quote")
+        MeetingStore.saveMoments([moment], in: other)
+        try files.createSymbolicLink(
+            at: folder.appendingPathComponent("moments.json"), withDestinationURL: other.appendingPathComponent("moments.json"))
+        let dragged = try XCTUnwrap(TranscriptClip(moment: moment, session: folder, isAmbient: false, hasAudio: true))
+        XCTAssertThrowsError(try dragged.export())
+        XCTAssertNil(dragged.refreshed())
+
+        // The folder itself, or one above it.
+        let alias = tmp.appendingPathComponent("alias"), above = tmp.appendingPathComponent("above")
+        try files.createSymbolicLink(at: alias, withDestinationURL: other)
+        try files.createSymbolicLink(at: above, withDestinationURL: tmp)
+        for link in [alias, above.appendingPathComponent(other.lastPathComponent)] {
+            XCTAssertThrowsError(try RecordingFolder(link)) { XCTAssertEqual($0 as? RecordingFolder.Failure, .refused) }
+        }
+    }
+
+    /// What was opened is what is read, though another file has the name by then.
+    func testAClipReadsWhatItOpened() throws {
+        let (folder, _) = try session()
+        let open = try RecordingFolder(folder)
+        let sound = try XCTUnwrap(open.audio())
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("audio.wav"))
+        try DictationAudioStore.wavData([Float](repeating: 0, count: 1_600)).write(to: folder.appendingPathComponent("audio.wav"))
+        XCTAssertEqual(sound.file.length, 60 * 16_000)
+        // The folder as well: moved away, and a sealed one put in its place.
+        try FileManager.default.moveItem(at: folder, to: tmp.appendingPathComponent("moved"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertNotNil(try open.transcript())
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("vault.json"))
+        XCTAssertThrowsError(try RecordingFolder(folder)) { XCTAssertEqual($0 as? RecordingFolder.Failure, .sealed) }
     }
 
     func testAnExportFollowsNoLinkAndOverwritesNothing() throws {
@@ -790,9 +1229,10 @@ final class SystemCraftTests: XCTestCase {
         }
     }
 
-    private func makeReader() -> (PersonalVoiceReader, StubVoice, CallState, () -> [PersonalVoiceReader.Refusal]) {
+    private func makeReader(at desk: Desk = Desk()) -> (PersonalVoiceReader, StubVoice, CallState, () -> [PersonalVoiceReader.Refusal]) {
         let voice = StubVoice(), call = CallState()
         let reader = PersonalVoiceReader(synthesizer: voice, call: { call.now })
+        reader.pass = desk.actions().privacyPass
         var refusals: [PersonalVoiceReader.Refusal] = []
         reader.onRefusal = { refusals.append($0) }
         reader.onActive = { voice.events.append($0 ? "on" : "off") }
@@ -862,6 +1302,77 @@ final class SystemCraftTests: XCTestCase {
         XCTAssertTrue(app.contains("let busy = !phase.isIdle || speaker.isSpeaking || readBackSpanStartUptime != nil"))
         // A meeting that ends in the middle of it still learns when it began.
         XCTAssertEqual(app.components(separatedBy: "ttsSpanStartUptime ?? readBackSpanStartUptime").count - 1, 2)
+    }
+
+    func testItNeverSpeaksWhileAnythingIsLocked() throws {
+        for lock in Self.locks {
+            let desk = Desk()
+            let (reader, voice, call, refusals) = makeReader(at: desk)
+            reader.isEnabled = true
+            desk.privacy[keyPath: lock] = true
+            XCTAssertTrue(reader.read("text"), "and nobody else reads it")
+            settle()
+            XCTAssertEqual(refusals(), [.locked])
+
+            // Between the key press and the first sound, on or over again.
+            for isOver in [false, true] {
+                desk.privacy = .open
+                _ = reader.read("text")
+                desk.lock(lock)
+                if isOver { desk.privacy = .open }
+                settle({ refusals().count == (isOver ? 3 : 2) }, for: 3)
+            }
+            XCTAssertEqual(refusals(), [.locked, .locked, .locked])
+            XCTAssertTrue(voice.events.isEmpty)
+
+            // While it speaks, also when nobody said so. The check for calls has nothing to do with it.
+            call.now = .none
+            _ = reader.read("text")
+            settle({ !voice.spoken.isEmpty }, for: 3)
+            desk.privacy[keyPath: lock] = true
+            settle({ voice.stops > 0 }, for: 5)
+            XCTAssertEqual(voice.events, ["on", "speak", "stop", "off"])
+        }
+        let closed = PersonalVoiceReader(synthesizer: StubVoice(), call: { .none })
+        var refused: [PersonalVoiceReader.Refusal] = []
+        closed.onRefusal = { refused.append($0) }
+        closed.isEnabled = true
+        _ = closed.read("text")
+        XCTAssertEqual(refused, [.locked], "closed until the app opens it")
+
+        // Told of a lock or a Forget, the pack stops it there and then.
+        let pack = try source("SystemCraft/SystemCraftPack.swift")
+        let told = try XCTUnwrap(pack.range(of: "func privacyClosed() {"))
+        XCTAssertTrue(pack[told.upperBound...].prefix(120).contains("reader.stop()"))
+        XCTAssertTrue(pack.contains("reader.pass = pass"))
+    }
+
+    /// One process that cannot be told is enough not to know. For a click it is not.
+    func testAMicrophoneUserThatCannotBeToldMayBeOnACall() {
+        typealias Reading = CallAudioGuard.ProcessReading
+        func users(_ readings: Reading...) -> [CallAudioGuard.MicrophoneUser]? {
+            CallAudioGuard.identifiedMicrophoneUsers(among: readings, ownPID: 1)
+        }
+        func call(_ readings: Reading...) -> PersonalVoiceReader.Call {
+            PersonalVoiceReader.call(
+                allowsSound: true, microphoneUsers: CallAudioGuard.identifiedMicrophoneUsers(among: readings, ownPID: 1), ownPID: 1)
+        }
+        let zoom = Reading(isRunningInput: true, pid: 9, bundleID: "us.zoom.xos")
+        let siri = Reading(isRunningInput: true, pid: 3, bundleID: "com.apple.corespeechd")
+        XCTAssertEqual(users(), [])
+        XCTAssertEqual(users(zoom, siri)?.map(\.pid), [9, 3])
+        XCTAssertEqual(call(siri), .none)
+        for unknown in [
+            Reading(isRunningInput: true, pid: 9, bundleID: nil), Reading(isRunningInput: true, pid: 9, bundleID: ""),
+            Reading(isRunningInput: true, pid: nil, bundleID: "com.apple.corespeechd"), Reading(isRunningInput: nil, pid: 9, bundleID: "us.zoom.xos"),
+            Reading(isRunningInput: nil, pid: nil, bundleID: nil),
+        ] {
+            XCTAssertNil(users(siri, unknown))
+            XCTAssertEqual(call(siri, unknown), .unknown)
+        }
+        // Without the microphone it does not matter who it is, and Yap knows itself.
+        XCTAssertEqual(users(Reading(isRunningInput: false, pid: nil, bundleID: nil)), [])
+        XCTAssertEqual(users(Reading(isRunningInput: true, pid: 1, bundleID: nil), Reading(isRunningInput: nil, pid: 1, bundleID: nil)), [])
     }
 
     func testItNeverSpeaksDuringACall() {

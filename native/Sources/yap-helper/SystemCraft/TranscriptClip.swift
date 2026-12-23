@@ -15,6 +15,8 @@ struct TranscriptClip: Equatable, Sendable {
         case noAudio
         /// All of it is redacted, or was never for the recording.
         case nothingLeft
+        /// The recording is not what it should be: a link, or damaged.
+        case unreadable
         case unsafeDestination
         case notWritten
     }
@@ -67,26 +69,43 @@ struct TranscriptClip: Equatable, Sendable {
     /// Says when, and neither who nor what.
     var fileName: String { "Yap \(clock.replacingOccurrences(of: ":", with: "-")).\(hasAudio ? "wav" : "md")" }
 
+    /// The same clip as it can be taken out: without its sound when nobody can say that all of what
+    /// must not be in it was written down. Nil when the recording cannot be read safely.
+    func settled() -> TranscriptClip? {
+        guard let folder = try? RecordingFolder(session), let manifest = try? folder.manifest() else { return nil }
+        guard hasAudio else { return self }
+        // One that is gone has no sound either; the drop says so.
+        guard let doc = try? folder.transcript(), RecordingExclusions.ofSound(in: doc, manifest: manifest) == nil else { return self }
+        return TranscriptClip(session: session, source: source, isAmbient: isAmbient, clock: clock, speaker: speaker, text: text, hasAudio: false)
+    }
+
     /// The same line with the words it has now, without the excluded ones. Nil when it was removed
     /// or redacted since the drag began, or when nothing is left of it.
     func refreshed() -> TranscriptClip? {
-        guard let doc = MeetingStore.loadTranscript(in: session) else { return nil }
-        return refreshed(from: doc, excluded: Self.excludedSpans(of: doc, manifest: MeetingStore.readManifest(in: session)))
+        guard let folder = try? RecordingFolder(session) else { return nil }
+        return try? refreshed(in: folder)
     }
 
-    private func refreshed(from doc: MeetingTranscriptDocument, excluded: [ClosedRange<Double>]) -> TranscriptClip? {
+    private func refreshed(in folder: RecordingFolder) throws -> TranscriptClip? {
+        guard let doc = try folder.transcript() else { return nil }
+        let excluded = RecordingExclusions.known(in: doc, manifest: try folder.manifest())
         switch source {
         case .turn(let id):
-            guard var turn = doc.segments.first(where: { $0.id == id }),
-                  !Self.kept(of: turn.start...turn.end, without: excluded).isEmpty else { return nil }
-            let said = turn.words.filter { word in !excluded.contains { $0.contains((word.start + word.end) / 2) } }
-            if said.count < turn.words.count { turn.text = said.map(\.text).joined(separator: " ") }
+            guard var turn = doc.segments.first(where: { $0.id == id }) else { return nil }
+            if RecordingExclusions.touch(excluded, turn.start, turn.end) {
+                // Which words to leave out is only known of a turn that says when each was said.
+                guard Self.isTimed(turn) else { return nil }
+                let said = turn.words.filter { !RecordingExclusions.touch(excluded, $0.start, $0.end) }
+                turn.text = said.map(\.text).joined(separator: " ")
+            }
             return TranscriptClip(turn: turn, speaker: speaker, clock: clock, session: session, isAmbient: isAmbient, hasAudio: hasAudio)
         case .moment(let id):
-            guard var moment = MeetingStore.loadMoments(in: session).first(where: { $0.id == id }) else { return nil }
-            // Its quote does not say which words were whose, so it goes whole.
-            let window = moment.windowStart...max(moment.windowStart, moment.windowEnd)
-            if excluded.contains(where: { $0.overlaps(window) }) {
+            guard var moment = try folder.moments().first(where: { $0.id == id }) else { return nil }
+            // Its quote does not say which words were whose, so it goes whole. It was made of whole
+            // turns, which can reach further than the moment does.
+            let around = doc.segments.filter { $0.end >= moment.windowStart && $0.start <= moment.windowEnd }
+            let from = around.map(\.start).reduce(moment.windowStart, min), to = around.map(\.end).reduce(moment.windowEnd, max)
+            if RecordingExclusions.touch(excluded, from, to) {
                 moment.sourceQuote = nil
                 // Made from the same words. What the user wrote is theirs.
                 moment.autoDraft = nil
@@ -96,100 +115,58 @@ struct TranscriptClip: Equatable, Sendable {
         }
     }
 
+    private static func isTimed(_ turn: MeetingSegment) -> Bool {
+        // A little outside is how recognizers count. Far outside is another clock.
+        !turn.words.isEmpty && turn.words.allSatisfy {
+            $0.start.isFinite && $0.end.isFinite && $0.start <= $0.end && $0.start > turn.start - 0.5 && $0.end < turn.end + 0.5
+        }
+    }
+
     // MARK: The file, made when it is dropped
 
     /// The clip as a file, read from the recording as it is now.
     func export() throws -> Data {
-        guard let doc = MeetingStore.loadTranscript(in: session) else { throw Failure.gone }
+        do { return try export(from: RecordingFolder(session)) } catch let error as Failure { throw error } catch
+            RecordingFolder.Failure.sealed { throw TranscriptGate.Refusal.sealed } catch {
+            // Not passed on: what a decoder says of a damaged file can quote it.
+            throw Failure.unreadable
+        }
+    }
+
+    private func export(from folder: RecordingFolder) throws -> Data {
+        guard hasAudio else {
+            guard let now = try refreshed(in: folder) else { throw Failure.nothingLeft }
+            return Data(now.markdown.utf8)
+        }
+        guard let doc = try folder.transcript() else { throw Failure.gone }
         let range: ClosedRange<Double>
-        var gaps: [ClosedRange<Double>] = []
         switch source {
         case .turn(let id):
             guard let turn = doc.segments.first(where: { $0.id == id }), !turn.isPeerMuted else { throw Failure.gone }
-            range = turn.start...turn.end
-            if isAmbient { gaps = Self.unheard(in: turn) }
+            range = turn.start...max(turn.start, turn.end)
         case .moment(let id):
-            guard let moment = MeetingStore.loadMoments(in: session).first(where: { $0.id == id }) else { throw Failure.gone }
+            guard let moment = try folder.moments().first(where: { $0.id == id }) else { throw Failure.gone }
             range = moment.windowStart...max(moment.windowStart, moment.windowEnd)
-            if isAmbient { gaps = Self.unheard(in: range, of: doc) }
         }
-        let excluded = Self.excludedSpans(of: doc, manifest: MeetingStore.readManifest(in: session)) + gaps
-        guard hasAudio else {
-            guard let now = refreshed(from: doc, excluded: excluded) else { throw Failure.nothingLeft }
-            return Data(now.markdown.utf8)
+        guard let excluded = RecordingExclusions.ofSound(in: doc, manifest: try folder.manifest()), let sound = folder.audio() else {
+            throw Failure.noAudio
         }
         let time = AmbientMomentClock(doc: doc, fallbackDuration: 0)
         // A meeting's page plays its file by the transcript's own clock.
         let shift = isAmbient ? time.base + time.audioOffset : 0
-        let samples = try Self.kept(of: range, without: excluded).flatMap { span -> [Float] in
-            try Self.samples(in: session, from: span.lowerBound - shift, to: span.upperBound - shift)
+        let samples = try RecordingExclusions.kept(of: range, without: excluded).flatMap { span -> [Float] in
+            try Self.samples(of: sound.file, from: span.lowerBound - shift, to: span.upperBound - shift)
         }
         guard samples.count >= Int(Recorder.targetSampleRate / 10) else { throw Failure.nothingLeft }
         return DictationAudioStore.wavData(samples)
     }
 
-    /// What must not be in a clip, on the transcript's clock: people who muted themselves, and what
-    /// was said to Yap or by it.
-    static func excludedSpans(of doc: MeetingTranscriptDocument, manifest: [MeetingManifestEvent]) -> [ClosedRange<Double>] {
-        func span(_ start: Double, _ end: Double) -> ClosedRange<Double>? { end > start ? start...end : nil }
-        return doc.segments.filter(\.isPeerMuted).compactMap { span($0.start, $0.end) }
-            + manifest.compactMap { event in
-                switch event {
-                case .dictationSpan(let said), .dictationMutedSpan(_, let said):
-                    return span(said.startSessionSeconds, said.endSessionSeconds)
-                case .peerMuteSpan(_, let start, let end): return span(start, end)
-                default: return nil
-                }
-            }
-    }
-
-    /// Ambient leaves a dictation out of the transcript and does not say where it was. So a stretch
-    /// in the middle of a turn without a word in it is left out too.
-    static func unheard(in turn: MeetingSegment) -> [ClosedRange<Double>] {
-        unheard(in: turn.start...turn.end, words: turn.words.map { ($0.start, $0.end) })
-    }
-
-    private static func unheard(in range: ClosedRange<Double>, of doc: MeetingTranscriptDocument) -> [ClosedRange<Double>] {
-        unheard(in: range, words: doc.segments.filter { !$0.isPeerMuted && $0.end > range.lowerBound && $0.start < range.upperBound }
-            .flatMap { $0.words.isEmpty ? [($0.start, $0.end)] : $0.words.map { ($0.start, $0.end) } })
-    }
-
-    private static let breath = 0.25
-
-    private static func unheard(in range: ClosedRange<Double>, words: [(Double, Double)]) -> [ClosedRange<Double>] {
-        guard !words.isEmpty else { return [] }
-        var gaps: [ClosedRange<Double>] = []
-        var heardUntil = range.lowerBound - breath
-        for (start, end) in words.sorted(by: { $0.0 < $1.0 }) + [(range.upperBound + breath, range.upperBound + breath)] {
-            if start - heardUntil > 1 { gaps.append((heardUntil + breath)...(start - breath)) }
-            heardUntil = max(heardUntil, end)
-        }
-        return gaps
-    }
-
-    /// What is left of `range`.
-    static func kept(of range: ClosedRange<Double>, without excluded: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
-        var left: [ClosedRange<Double>] = []
-        var from = range.lowerBound
-        for span in excluded.sorted(by: { $0.lowerBound < $1.lowerBound }) where span.upperBound > from {
-            guard span.lowerBound < range.upperBound else { break }
-            if span.lowerBound > from { left.append(from...span.lowerBound) }
-            from = span.upperBound
-        }
-        if from < range.upperBound { left.append(from...range.upperBound) }
-        return left
-    }
-
-    /// 16 kHz mono samples of the kept recording, reading no more of it than asked for.
-    private static func samples(in session: URL, from start: Double, to end: Double) throws -> [Float] {
-        let file = ["audio.m4a", "audio.wav"].map(session.appendingPathComponent).first { url in
-            var info = stat()
-            return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
-        }
-        guard let file, let audio = try? AVAudioFile(forReading: file) else { throw Failure.noAudio }
+    /// 16 kHz mono samples, reading no more of the file than asked for: a frame that is only partly
+    /// inside is left out.
+    private static func samples(of audio: AVAudioFile, from start: Double, to end: Double) throws -> [Float] {
         let rate = audio.processingFormat.sampleRate
-        let first = min(audio.length, max(0, AVAudioFramePosition(start * rate)))
-        let last = min(audio.length, max(first, AVAudioFramePosition(end * rate)))
+        let first = min(audio.length, max(0, AVAudioFramePosition((start * rate).rounded(.up))))
+        let last = min(audio.length, max(first, AVAudioFramePosition((end * rate).rounded(.down))))
         guard last > first else { return [] }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: AVAudioFrameCount(last - first)) else {
             throw Failure.noAudio

@@ -3690,6 +3690,7 @@ enum MeetingFinalizer {
             doc.ambientPresence = prior.ambientPresence
             doc.ambientClockVersion = prior.ambientClockVersion
             doc.audioStartOffsetSeconds = prior.audioStartOffsetSeconds
+            doc.excludedAudioSpans = prior.excludedAudioSpans
             if doc.collab == nil { doc.collab = prior.collab }
         }
         if doc.collab == nil {

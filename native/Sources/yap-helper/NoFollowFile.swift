@@ -119,6 +119,32 @@ enum NoFollowFile {
         return made >= 0 ? made : nil
     }
 
+    /// A descriptor on the plain file `name`, for the caller to close. Nil for anything else.
+    static func openRegular(_ name: String, in folder: Int32) -> Int32? {
+        regular(retrying { openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) })
+    }
+
+    /// The same for a file the user named, with no link anywhere on the way to it.
+    static func openRegular(at url: URL) -> Int32? {
+        guard let path = canonicalPath(url) else { return nil }
+        return regular(retrying { open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC) })
+    }
+
+    private static func regular(_ file: Int32) -> Int32? {
+        guard file >= 0 else { return nil }
+        var info = stat()
+        if fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG { return file }
+        close(file)
+        return nil
+    }
+
+    /// Where an open file or folder is, as the file system has it: one spelling, however it was named.
+    static func path(of descriptor: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(descriptor, F_GETPATH_NOFIRMLINK, &buffer) == 0 else { return nil }
+        return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
+
     static func read(_ name: String, in folder: Int32, maxBytes: Int) -> Contents {
         // Non-blocking, so a pipe left under the name cannot hang the caller.
         let file = retrying { openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }

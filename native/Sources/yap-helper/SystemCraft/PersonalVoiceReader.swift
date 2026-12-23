@@ -25,7 +25,7 @@ final class PersonalVoiceReader {
     enum Call: Equatable { case none, active, unknown }
 
     enum Refusal: Equatable {
-        case notAllowed, noVoice, onCall, callUnknown, nothingToRead
+        case notAllowed, noVoice, onCall, callUnknown, nothingToRead, locked
 
         var message: (title: String, detail: String?) {
             switch self {
@@ -34,15 +34,19 @@ final class PersonalVoiceReader {
             case .onCall: return ("Not during a call", "Personal Voice stays silent")
             case .callUnknown: return ("Personal Voice stays silent", "Yap can’t tell if you’re on a call")
             case .nothingToRead: return ("Nothing to read", nil)
+            case .locked: return ("Personal Voice stays silent", "Privacy Lock, the Ambient Vault or this Mac is locked")
             }
         }
     }
 
-    static let callCheckInterval: TimeInterval = 1
+    static let checkInterval: TimeInterval = 1
 
     var isEnabled = false {
         didSet { if !isEnabled { stop() } }
     }
+    /// Asked for with every text. Nil, as it is until the app says otherwise, keeps it silent, and
+    /// one that is taken back meanwhile ends the reading.
+    var pass: () -> MacPrivacyPass? = { nil }
     var onRefusal: (Refusal) -> Void = { _ in }
     /// True from before the first sound to after the last. See `MacSystemActions.setReadBackActive`.
     var onActive: (Bool) -> Void = { _ in }
@@ -69,6 +73,10 @@ final class PersonalVoiceReader {
     func read(_ text: String) -> Bool {
         guard isEnabled else { return false }
         stop()
+        guard let pass = pass() else {
+            onRefusal(.locked)
+            return true
+        }
         guard synthesizer.authorization == .authorized else {
             onRefusal(.notAllowed)
             return true
@@ -83,23 +91,32 @@ final class PersonalVoiceReader {
         queue.async { [weak self] in
             // Both ask other parts of macOS, and can take a while.
             let voice = synthesizer.voiceIdentifier(), now = call()
-            DispatchQueue.main.async { self?.start(clean, reading: reading, voice: voice, call: now) }
+            DispatchQueue.main.async { self?.start(clean, reading: reading, pass: pass, voice: voice, call: now) }
         }
         return true
     }
 
-    private func start(_ text: String, reading: Int, voice: String?, call: Call) {
+    private func start(_ text: String, reading: Int, pass: MacPrivacyPass, voice: String?, call: Call) {
         guard reading == self.reading, isStarting else { return }
         isStarting = false
         guard isEnabled, synthesizer.authorization == .authorized else { return onRefusal(.notAllowed) }
         guard let voice else { return onRefusal(.noVoice) }
         if let refusal = Self.refusal(for: call) { return onRefusal(refusal) }
+        // Last, and asked again: finding the voice took a moment.
+        guard pass.isValid else { return onRefusal(.locked) }
         isSpeaking = true
         synthesizer.speak(text, voice: voice) { [weak self] in
             guard let self, reading == self.reading else { return }
             self.finish()
         }
-        let watch = Timer(timeInterval: Self.callCheckInterval, repeats: true) { [weak self] _ in self?.checkCall() }
+        // A lock stops it at once (`MacSystemPack.privacyClosed`). This is for one nobody told of.
+        let watch = Timer(timeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
+            guard pass.isValid else {
+                self?.stop()
+                return
+            }
+            self?.checkCall()
+        }
         RunLoop.main.add(watch, forMode: .common)
         self.watch = watch
     }
@@ -145,6 +162,7 @@ final class PersonalVoiceReader {
 
     /// Stricter than `CallAudioGuard` is with a click: on headphones too, the user's own voice does
     /// not talk over their call, and when macOS cannot say who has the microphone it stays silent.
+    /// `microphoneUsers` is nil also when only one of them could not be told.
     static func call(allowsSound: Bool, microphoneUsers: [CallAudioGuard.MicrophoneUser]?, ownPID: pid_t = getpid()) -> Call {
         guard allowsSound else { return .active }
         guard let microphoneUsers else { return .unknown }
@@ -155,7 +173,7 @@ final class PersonalVoiceReader {
     }
 
     @Sendable static func currentCall() -> Call {
-        call(allowsSound: CallAudioGuard.allowsSoundNow(), microphoneUsers: CallAudioGuard.currentMicrophoneUsers())
+        call(allowsSound: CallAudioGuard.allowsSoundNow(), microphoneUsers: CallAudioGuard.identifiedMicrophoneUsers())
     }
 }
 

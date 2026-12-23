@@ -37,7 +37,12 @@ final class FirstAnswer<Value: Sendable>: @unchecked Sendable {
     /// `work`, or nil once `seconds` are over or the caller is cancelled. It returns then, also when
     /// `work` does not heed its cancellation.
     static func within(_ seconds: Double, _ work: @escaping @Sendable () async -> Value?) async -> Value? {
-        let first = FirstAnswer()
+        await FirstAnswer().within(seconds, work)
+    }
+
+    /// The same, for one that somebody else may answer first.
+    func within(_ seconds: Double, _ work: @escaping @Sendable () async -> Value?) async -> Value? {
+        let first = self
         let working = Task.detached(priority: .userInitiated) { first.give(await work()) }
         let clock = Task.detached(priority: .userInitiated) {
             try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))

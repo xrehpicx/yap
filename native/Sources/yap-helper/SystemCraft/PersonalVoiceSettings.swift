@@ -10,7 +10,7 @@ struct PersonalVoiceSettings: View {
     var body: some View {
         Toggle(isOn: $isOn) {
             Text("Read Aloud in my Personal Voice")
-            Text("Reads what you ask for by hand in the voice you made in System Settings → Accessibility. It is only ever played on this Mac, never saved, and stays silent during calls.")
+            Text("Reads what you ask for by hand in the voice you made in System Settings → Accessibility. It is only ever played on this Mac, never saved, and stays silent during calls and while Privacy Lock, the Ambient Vault or the screen lock is on.")
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             look()

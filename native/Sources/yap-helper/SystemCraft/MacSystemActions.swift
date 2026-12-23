@@ -64,6 +64,8 @@ struct MacSystemActions {
     // The app around them
     /// What is locked now. Any thread.
     var privacy: @Sendable () -> MacSystemPrivacy = { .closed }
+    /// How often anything was locked or forgotten so far (`MacPrivacyEpoch`). Any thread.
+    var privacyEpoch: @Sendable () -> UInt64 = { 0 }
     /// A short message in Yap's floating indicator. Never anything the user said, selected or named.
     var notify: (_ symbol: String, _ title: String, _ detail: String?) -> Void = { _, _, _ in }
     /// Yap itself starts or stops being heard, other than through `Speaker`: what its microphones
@@ -82,6 +84,9 @@ protocol MacSystemPack: AnyObject {
     func readAloud(_ text: String) -> Bool
     /// The user wants quiet (Esc, or the Read Aloud shortcut). True when this pack was speaking.
     func stopSpeaking() -> Bool
+    /// Something was locked or forgotten just now: what is under way with anything private ends,
+    /// and none of it is used.
+    func privacyClosed()
     func shutdown()
 }
 
@@ -91,6 +96,7 @@ extension MacSystemPack {
     func dictationWillBegin(config: Config) {}
     func readAloud(_ text: String) -> Bool { false }
     func stopSpeaking() -> Bool { false }
+    func privacyClosed() {}
     func shutdown() {}
 }
 
@@ -128,6 +134,11 @@ final class MacSystemPacks {
     func stopSpeaking() -> Bool {
         guard isInstalled else { return false }
         return all.reduce(false) { $1.stopSpeaking() || $0 }
+    }
+
+    func privacyClosed() {
+        guard isInstalled else { return }
+        all.forEach { $0.privacyClosed() }
     }
 
     func shutdown() {

@@ -583,6 +583,10 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var voiceOptOutSpeakers: [String]? {
         didSet { if voiceOptOutSpeakers?.isEmpty == true { voiceOptOutSpeakers = nil } }
     }
+    /// Stretches of the kept audio that were never for the recording (dictation, Yap's own voice,
+    /// people who muted themselves), as `[start, end]` on the transcript's clock. Empty when there
+    /// were none. nil when they were not kept here: see `RecordingExclusions`.
+    var excludedAudioSpans: [[Double]]?
 
     static let currentAmbientClockVersion = 2
     static let currentMoodScanVersion = 1
@@ -628,7 +632,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
         case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence, micSwitches
-        case ambientDiagnostics, agentSpeakerEdits, voiceOptOutSpeakers
+        case ambientDiagnostics, agentSpeakerEdits, voiceOptOutSpeakers, excludedAudioSpans
     }
 
     init(from decoder: Decoder) throws {
@@ -666,6 +670,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         agentSpeakerEdits = edits?.isEmpty == false ? edits : nil
         let optOuts = (try? c.decodeIfPresent([String].self, forKey: .voiceOptOutSpeakers)) ?? nil
         voiceOptOutSpeakers = optOuts?.isEmpty == false ? optOuts : nil
+        excludedAudioSpans = (try? c.decodeIfPresent([[Double]].self, forKey: .excludedAudioSpans)) ?? nil
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still

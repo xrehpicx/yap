@@ -10,11 +10,11 @@ final class SystemCraftPack: MacSystemPack {
 
     func install(_ actions: MacSystemActions, config: Config) {
         let privacy = actions.privacy
+        let pass = actions.privacyPass
         SystemLanguagePolisher.shared.open(SystemLanguagePolisher.systemClient()) { [bridgeIsOn] in
-            guard bridgeIsOn.isOn else { return true }
-            let now = privacy()
-            return now.privacyLocked || now.macLocked
+            bridgeIsOn.isOn ? pass() : nil
         }
+        reader.pass = pass
         TranscriptGate.shared.open(privacy)
         reader.onActive = { isActive in
             actions.setReadBackActive(isActive)
@@ -46,6 +46,11 @@ final class SystemCraftPack: MacSystemPack {
 
     func readAloud(_ text: String) -> Bool { reader.read(text) }
     func stopSpeaking() -> Bool { reader.stop() }
+
+    func privacyClosed() {
+        SystemLanguagePolisher.shared.invalidate()
+        reader.stop()
+    }
 
     func shutdown() {
         reader.stop()

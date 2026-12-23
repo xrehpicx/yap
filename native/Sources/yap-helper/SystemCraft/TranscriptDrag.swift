@@ -21,7 +21,7 @@ final class TranscriptClipPromise: NSFilePromiseProvider, NSFilePromiseProviderD
 
     /// Nil when the clip may not be dragged.
     static func make(_ clip: TranscriptClip, gate: TranscriptGate = .shared) -> TranscriptClipPromise? {
-        guard gate.refusal(for: clip.session, isAmbient: clip.isAmbient) == nil else { return nil }
+        guard gate.refusal(for: clip.session, isAmbient: clip.isAmbient) == nil, let clip = clip.settled() else { return nil }
         let promise = TranscriptClipPromise()
         promise.clip = clip
         promise.gate = gate
@@ -143,7 +143,7 @@ final class TranscriptDragView: ForceClickView, NSDraggingSource {
         pressedAt = nil
         guard let clip, let promise = TranscriptClipPromise.make(clip) else { return NSSound.beep() }
         let item = NSDraggingItem(pasteboardWriter: promise)
-        let icon = NSWorkspace.shared.icon(for: clip.hasAudio ? .wav : .plainText)
+        let icon = NSWorkspace.shared.icon(for: UTType(promise.fileType) ?? .plainText)
         let place = convert(event.locationInWindow, from: nil)
         item.setDraggingFrame(NSRect(x: place.x - 16, y: place.y - 16, width: 32, height: 32), contents: icon)
         beginDraggingSession(with: [item], event: event, source: self)

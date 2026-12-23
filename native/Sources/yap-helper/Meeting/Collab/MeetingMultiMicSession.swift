@@ -591,6 +591,8 @@ extension MeetingFinalizer {
                 allExclusions.append(.init(trackIds: nil, startSeconds: ev.pausedAtSessionSeconds, endSeconds: gridEnd))
             }
         }
+        // Kept here since the manifest's are on the session's clock, from before the dead gaps went.
+        doc.excludedAudioSpans = options.excludeDictationSpans ? allExclusions.map { [$0.startSeconds, $0.endSeconds] } : nil
         progress?("Analyzing room mics & call audio…")
         let analysis = MeetingMultiMicFusion.analyze(
             room: roomTracks, system: systemTracks, grid: grid,

@@ -266,6 +266,13 @@ final class HUD {
         return false
     }
 
+    private var promptEndsAtLock = false
+
+    func privacyClosed() {
+        if promptEndsAtLock, case .copyPrompt = model.content { hide() }
+        promptEndsAtLock = false
+    }
+
     var isShowingSpeakerReplay: Bool {
         if case .speaking(_, _, finished: true) = model.content { return true }
         return false
@@ -483,8 +490,10 @@ final class HUD {
     }
 
     /// Shows an interactive one-click Copy chip when no text input is focused and auto-copy is off.
-    func showCopyPrompt(text: String, for duration: TimeInterval = 6.5) {
+    /// With `untilLocked` it goes as soon as something is locked (`privacyClosed`).
+    func showCopyPrompt(text: String, for duration: TimeInterval = 6.5, untilLocked: Bool = false) {
         show(.copyPrompt(text: text))
+        promptEndsAtLock = untilLocked
         hide(after: duration)
     }
 
