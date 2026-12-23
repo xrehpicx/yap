@@ -37,6 +37,8 @@ struct YapApp: App {
                 }
         }
         .onChange(of: scenePhase) { _, phase in
+            // Before anything else: ten seconds of the user's voice are recorded in front or not at all.
+            model.people.sceneChanged(to: phase == .active ? .active : phase == .inactive ? .inactive : .background)
             if phase == .active {
                 model.sceneDidBecomeActive()
                 model.people.appOpened()

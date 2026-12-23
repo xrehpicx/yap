@@ -2825,13 +2825,17 @@ final class YapAppModel: ObservableObject {
             store.saveMeetings(meetings)
         }
         // What each of them sounded like is kept only for somebody who asked Yap to remember
-        // voices, and those it is sure of get their name.
-        let ended = Date()
-        let voices = await Task.detached(priority: .userInitiated) {
-            session.heardVoices(assignments, heardAt: ended)
-        }.value
-        guard meetings.contains(where: { $0.id == id }) else { return }
-        if people.remember(voices) { turns = store.loadTurns() }
+        // voices, and those it is sure of get their name. Not while Privacy Lock is on: then no
+        // voice is worked out, compared or written down.
+        if !settings.privacyLockEnabled {
+            let ended = Date()
+            let voices = await Task.detached(priority: .userInitiated) {
+                session.heardVoices(assignments, heardAt: ended)
+            }.value
+            guard meetings.contains(where: { $0.id == id }) else { return }
+            // It may have come on meanwhile.
+            if !settings.privacyLockEnabled, people.remember(voices) { turns = store.loadTurns() }
+        }
         // How many, and how they were told apart. Never who, and never what they said.
         yapLog(.app, "meeting.speakers", [
             "engine": session.engine?.rawValue,

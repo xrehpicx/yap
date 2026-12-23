@@ -825,9 +825,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    private var tracesTimer: Timer?
+
+    /// Receipts older than thirty days, and whatever of a sealed conversation could not be cleared
+    /// away when it was sealed. Yap runs for weeks, so not only when it starts.
+    private func forgetOldTraces() {
+        let isVaultOn = config.ambientEncryptWithSecureEnclave
+        DispatchQueue.global(qos: .utility).async {
+            SyncProvenanceLedger().removeExpiredContent()
+            AmbientVoiceTraces.sweep(includingDeleted: isVaultOn)
+        }
+    }
+
     private func setUpPeopleVoices(_ store: AppStore) {
         let people = store.peopleVoices
         people.gate.setVaultOn(config.ambientEncryptWithSecureEnclave)
+        // Before the page or a sheet has drawn itself again, nothing more is shared with another Mac.
+        let gate = people.gate
+        collab.voiceSharing.isShut = { gate.isShut }
+        collab.isMacLocked = { gate.isScreenLocked || gate.isUserAway }
+        gate.watch { [weak self] isShut in if isShut { self?.collab.cancelVoiceprintSync() } }
+        forgetOldTraces()
+        tracesTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.forgetOldTraces() }
         people.isBusyRecording = { [weak self] in
             guard let self else { return false }
             return self.meetingController.isRecording || !self.phase.isIdle

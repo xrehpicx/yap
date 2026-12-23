@@ -1031,7 +1031,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                     }
                     doc = persistMergedIO(plan, io: io).doc
                 }
-                if enrollVoiceprint, let doc, !doc.mixedVoiceIDs.contains(speakerId) {
+                // Nor is a voice learned from it: the Voice IDs are not in the vault.
+                if enrollVoiceprint, !plan.encryptWithVault, io.vaultDEK == nil, let doc, !doc.mixedVoiceIDs.contains(speakerId) {
                     MeetingStore.enrollRenamedSpeakerVoiceprint(
                         name: clean, embedding: embedding, markAsSelf: markAsSelf,
                         sourceLabel: doc.title, meetingId: sessionId, speakerId: speakerId, root: root)

@@ -95,6 +95,10 @@ public final class YapPeopleLibrary {
     public let voiceprints: YapVoiceprintStore
     public let memory: YapPeopleStore
     private let isLocked: () -> Bool
+    /// Voices of meetings that ended while the iPhone was locked, when no file of voices can be
+    /// opened. Kept in memory only, until it is unlocked.
+    private var waiting: [YapHeardVoice] = []
+    private static let waitingLimit = 60
 
     public init(
         store: YapSharedStore, voiceprints: YapVoiceprintStore, memory: YapPeopleStore, isLocked: @escaping () -> Bool
@@ -114,6 +118,7 @@ public final class YapPeopleLibrary {
 
     /// Forgets what was read into memory.
     public func releaseMemory() {
+        waiting = []
         voiceprints.releaseMemory()
         memory.releaseMemory()
     }
@@ -157,10 +162,13 @@ public final class YapPeopleLibrary {
     public func contents(recording: UUID? = nil, now: Date = Date()) -> YapPeopleContents {
         var contents = YapPeopleContents()
         guard !isLocked() else { return contents }
-        let kept = (try? memory.load()) ?? YapPeopleStore.Content()
-        let profiles = voiceprints.profiles(privacyLockEnabled: false)
+        deleteLeftoverVoices()
+        var kept = (try? memory.load()) ?? YapPeopleStore.Content()
         contents.reminder = kept.reminder
         contents.remembersVoices = voiceprints.isOptedIn
+        // Not remembered, not used, whatever may still be on disk.
+        if !contents.remembersVoices { kept.voices = [] }
+        let profiles = contents.remembersVoices ? voiceprints.profiles(privacyLockEnabled: false) : []
         let sessions = Dictionary(store.loadMeetings().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let speakers = Self.speakers(in: store.loadTurns()).filter { $0.meeting != recording && sessions[$0.meeting] != nil }
         let words = Dictionary(grouping: speakers, by: \.meeting).mapValues { $0.reduce(0) { $0 + $1.words } }
@@ -236,6 +244,12 @@ public final class YapPeopleLibrary {
         return contents
     }
 
+    /// Voices that outlasted Remember Voices, as when the iPhone was switched off halfway.
+    private func deleteLeftoverVoices() {
+        guard voiceprints.isKnownOptedOut, (try? memory.load().voices.isEmpty) == false else { return }
+        try? memory.forgetVoices()
+    }
+
     private static func candidates(_ vector: [Float], _ profiles: [YapVoiceprintProfile]) -> [YapVoiceCandidate] {
         profiles.compactMap { profile in
             guard let score = YapVoiceprintMath.cosine(vector, profile.centroid), score > 0 else { return nil }
@@ -259,17 +273,29 @@ public final class YapPeopleLibrary {
 
     /// Keeps what a saved meeting's speakers sounded like, for somebody who opted in, and names
     /// those Yap is sure of. Returns how many turns got a name.
+    ///
+    /// While Privacy Lock is on nothing is read, compared or kept: those voices are forgotten, and
+    /// the meeting can still be sorted by what was said in it.
     @discardableResult
     public func remember(_ voices: [YapHeardVoice], now: Date = Date()) throws -> Int {
-        guard voiceprints.isOptedIn, !voices.isEmpty else { return 0 }
+        guard !isLocked(), !voices.isEmpty else { return 0 }
+        do {
+            if let problem = voiceprints.storageProblem { throw problem }
+            guard voiceprints.isOptedIn else { return 0 }
+            _ = try memory.load()
+        } catch {
+            // A damaged file will not get better. One that is only shut is asked again by
+            // `rememberWaiting`, also whether the user wants any of this kept.
+            let isShut = error as? YapVoiceprintError == .storageUnavailable || error is YapPrivateFolder.Problem
+            if isShut { waiting = (waiting + voices).suffix(Self.waitingLimit) }
+            throw error
+        }
         var voices = voices
         var renames: [(voice: YapHeardVoice, name: String)] = []
-        if !isLocked() {
-            for index in voices.indices where voices[index].engine == .neural && voices[index].speechSeconds >= YapQuickSort.minimumSeconds {
-                guard let match = voiceprints.match(voices[index].vector, privacyLockEnabled: false).match else { continue }
-                voices[index].recognizedAs = match.profileID
-                renames.append((voices[index], YapSpeakerPalette.isYou(match.label) ? Self.selfName : match.label))
-            }
+        for index in voices.indices where voices[index].engine == .neural && voices[index].speechSeconds >= YapQuickSort.minimumSeconds {
+            guard let match = voiceprints.match(voices[index].vector, privacyLockEnabled: false).match else { continue }
+            voices[index].recognizedAs = match.profileID
+            renames.append((voices[index], YapSpeakerPalette.isYou(match.label) ? Self.selfName : match.label))
         }
         // Two speakers of one meeting are not both the same person: they were told apart. Better
         // neither than the wrong one.
@@ -304,9 +330,23 @@ public final class YapPeopleLibrary {
         return changed
     }
 
+    /// The iPhone is unlocked: what could not be kept before is kept now. Returns how many turns
+    /// got a name.
+    @discardableResult
+    public func rememberWaiting(now: Date = Date()) throws -> Int {
+        guard !isLocked(), !waiting.isEmpty else { return 0 }
+        let voices = waiting
+        waiting = []
+        return try remember(voices, now: now)
+    }
+
     /// The meeting was deleted: so is what its voices sounded like. What the user had it teach stays
     /// with that person, and no longer says where it is from.
+    ///
+    /// Also while Privacy Lock is on: deleting is not put off. Nothing is held on to then.
     public func forget(meeting: UUID) throws {
+        defer { if isLocked() { releaseMemory() } }
+        waiting.removeAll { $0.conversationID == meeting }
         try memory.change { content in
             content.voices.removeAll { $0.conversationID == meeting && $0.taughtTo == nil }
             for index in content.voices.indices where content.voices[index].conversationID == meeting {
@@ -322,6 +362,7 @@ public final class YapPeopleLibrary {
     /// Lets go of voices whose turns are all gone, as after Clear Timeline: there is nothing left to
     /// ask about them. What the user had them teach stays with that person.
     public func removeOrphans() throws {
+        defer { if isLocked() { releaseMemory() } }
         let turns = Set(store.loadTurns().map(\.id))
         try memory.change { content in
             content.voices.removeAll { $0.taughtTo == nil && turns.isDisjoint(with: $0.turnIDs) }
@@ -331,7 +372,7 @@ public final class YapPeopleLibrary {
     /// The user named a speaker on the meeting's own page: that teaches as much as a card does.
     /// Called after the turns have the name.
     public func noteNamed(meeting: UUID, from old: String, to name: String, now: Date = Date()) throws {
-        guard !isLocked() else { return }
+        guard !isLocked(), voiceprints.isOptedIn else { return }
         let turns = store.loadTurns().filter { $0.sessionId == meeting }
         let speaker = Speaker(meeting: meeting, label: name, turns: turns.filter {
             YapSpeakerPalette.normalized($0.speaker) == YapSpeakerPalette.normalized(name)
@@ -472,32 +513,54 @@ public final class YapPeopleLibrary {
             })
         }
         let forgotten = Set(receipt.taught)
-        let left = try memory.change { content -> [YapHeardVoice] in
+        let (left, holders) = try memory.change { content -> ([YapHeardVoice], Set<String>) in
+            var holders = Set<String>()
             for index in content.voices.indices where forgotten.contains(Set(content.voices[index].turnIDs)) {
+                if let holder = content.voices[index].taughtTo { holders.insert(holder) }
                 content.voices[index].taughtTo = nil
             }
             for (id, verdict) in receipt.verdicts { content.verdicts[id] = verdict }
             for (id, answer) in receipt.answers { content.answers[id] = answer }
-            return content.voices
+            return (content.voices, holders)
         }
         for lesson in receipt.lessons.reversed() where try !voiceprints.restore(lesson.before, insteadOf: lesson.after, now: now) {
-            // More was learned since: the voiceprint is made again from what is still theirs.
-            try voiceprints.relearn(id: lesson.after.id, from: left.filter { $0.taughtTo == lesson.after.id }.map(\.vector), now: now)
+            // More was learned since, or they were merged into somebody: the voiceprint that has
+            // the voice now is made again from what is still theirs.
+            for id in holders.union([lesson.after.id]).sorted() { try relearn(id, from: left, now: now) }
         }
+    }
+
+    /// Makes a person's voiceprint again from the voices of `voices` that taught it.
+    private func relearn(_ id: String, from voices: [YapHeardVoice], now: Date) throws {
+        let ids = voiceprints.identities(of: id)
+        try voiceprints.relearn(id: id, from: voices.filter { $0.taughtTo.map(ids.contains) == true }.map(\.vector), now: now)
     }
 
     // MARK: People
 
-    /// Ten seconds of the user's own voice.
+    /// Ten seconds of the user's own voice, recorded to be remembered. Keeping them is what turns
+    /// Remember Voices on: a recording that was called off, or is not kept, leaves it as it was.
     public func boost(_ vector: [Float], speechSeconds: Double, now: Date = Date()) throws -> YapVoiceprintConfirmation {
         guard !isLocked() else { throw YapPeopleError.locked }
-        let result = try voiceprints.confirm(name: Self.selfName, embedding: vector, now: now)
+        let wasOff = voiceprints.isKnownOptedOut
+        if wasOff { try memory.forgetVoices() }
+        let before = voiceprints.profiles(privacyLockEnabled: false).first { YapSpeakerPalette.isYou($0.displayName) }
+        let result = try voiceprints.confirm(name: Self.selfName, embedding: vector, optingIn: true, now: now)
         if case .keptOut = result { return result }
-        try memory.change { content in
-            content.voices.append(YapHeardVoice(
-                conversationID: nil, turnIDs: [], engine: .neural, vector: vector, speechSeconds: speechSeconds, heardAt: now,
-                taughtTo: result.profile.id
-            ))
+        do {
+            try memory.change { content in
+                content.voices.append(YapHeardVoice(
+                    conversationID: nil, turnIDs: [], engine: .neural, vector: vector, speechSeconds: speechSeconds, heardAt: now,
+                    taughtTo: result.profile.id
+                ))
+            }
+        } catch {
+            if wasOff {
+                try? voiceprints.optOut()
+            } else {
+                _ = try? voiceprints.restore(before, insteadOf: voiceprints.profile(id: result.profile.id) ?? result.profile, now: now)
+            }
+            throw error
         }
         return result
     }
@@ -524,6 +587,22 @@ public final class YapPeopleLibrary {
     /// are unsorted again.
     public func split(_ person: YapPersonSummary, conversations: Set<UUID>, now: Date = Date()) throws {
         guard !isLocked() else { throw YapPeopleError.locked }
+        // The voice first and the names last: when a file cannot be written, the conversations are
+        // still this person's, and can be split off again.
+        if let id = person.profileID {
+            let ids = voiceprints.identities(of: id)
+            func isTakenOut(_ voice: YapHeardVoice) -> Bool { voice.conversationID.map(conversations.contains) == true }
+            let voices = try memory.load().voices
+            if voices.contains(where: { isTakenOut($0) && $0.taughtTo.map(ids.contains) == true }) {
+                try relearn(id, from: voices.filter { !isTakenOut($0) }, now: now)
+            }
+            try memory.change { content in
+                for index in content.voices.indices where isTakenOut(content.voices[index]) {
+                    if content.voices[index].taughtTo.map(ids.contains) == true { content.voices[index].taughtTo = nil }
+                    if content.voices[index].recognizedAs.map(ids.contains) == true { content.voices[index].recognizedAs = nil }
+                }
+            }
+        }
         var turns = store.loadTurns()
         for meeting in conversations {
             let taken = Set(turns.filter { $0.sessionId == meeting }.map { YapSpeakerPalette.normalized($0.speaker) })
@@ -533,42 +612,35 @@ public final class YapPeopleLibrary {
             }
         }
         store.saveTurns(turns)
-        guard let id = person.profileID else { return }
-        let left = try memory.change { content -> (changed: Bool, voices: [YapHeardVoice]) in
-            var changed = false
-            for index in content.voices.indices {
-                guard let meeting = content.voices[index].conversationID, conversations.contains(meeting) else { continue }
-                if content.voices[index].taughtTo == id {
-                    content.voices[index].taughtTo = nil
-                    changed = true
-                }
-                if content.voices[index].recognizedAs == id { content.voices[index].recognizedAs = nil }
-            }
-            return (changed, content.voices.filter { $0.taughtTo == id })
-        }
-        if left.changed { try voiceprints.relearn(id: id, from: left.voices.map(\.vector), now: now) }
     }
 
     /// Deletes what Yap knows of a voice. The names in the transcripts stay.
     public func forget(_ person: YapPersonSummary) throws {
         guard let id = person.profileID else { return }
-        try voiceprints.delete(id: id)
+        let ids = voiceprints.identities(of: id)
+        // The clips it was made from first: from those it could be made again.
         try memory.change { content in
-            // Also the clips it was made from: from those it could be made again.
-            content.voices.removeAll { $0.taughtTo == id }
-            for index in content.voices.indices where content.voices[index].recognizedAs == id { content.voices[index].recognizedAs = nil }
-            content.answers = content.answers.filter { $0.value.personID != id }
+            content.voices.removeAll { $0.taughtTo.map(ids.contains) == true }
+            for index in content.voices.indices where content.voices[index].recognizedAs.map(ids.contains) == true {
+                content.voices[index].recognizedAs = nil
+            }
+            content.answers = content.answers.filter { !ids.contains($0.value.personID) }
         }
+        try voiceprints.delete(id: id)
     }
 
     /// Turns remembering voices on, or off: then every voice is deleted.
+    ///
+    /// Off, the voices heard in meetings go before the switch does. When that fails the switch is
+    /// still on, which is the truth, and turning it off can be tried again.
     public func setRemembersVoices(_ on: Bool) throws {
-        if on { return try voiceprints.optIn() }
-        try voiceprints.optOut()
-        try memory.change { content in
-            content.voices = []
-            content.answers = [:]
+        if on {
+            // Not what may be left of the last time.
+            if voiceprints.isKnownOptedOut { try memory.forgetVoices() }
+            return try voiceprints.optIn()
         }
+        try memory.forgetVoices()
+        try voiceprints.optOut()
     }
 
     private func isNamed(_ turn: YapTranscriptTurn, _ person: YapPersonSummary) -> Bool {
@@ -590,6 +662,8 @@ public final class YapPeopleLibrary {
     // MARK: Reminders
 
     public func changeReminder(_ change: (YapSortReminderState) -> YapSortReminderState) throws {
+        // The same file has the voices in it.
+        guard !isLocked() else { throw YapPeopleError.locked }
         try memory.change { $0.reminder = change($0.reminder) }
     }
 }

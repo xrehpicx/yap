@@ -277,13 +277,20 @@ enum VoiceprintSyncEngine {
         peerId: String? = nil,
         root: URL = MeetingStore.rootDirectory,
         idleTimeout: TimeInterval = 300,
+        isVaultOn: @escaping @Sendable () async -> Bool = { false },
+        isLocked: @escaping @Sendable () async -> Bool = { false },
         onApplied: (@Sendable (VoiceprintSyncApplyResult) async -> Void)? = nil
     ) async throws {
         while true {
             let message = try await channel.receiveMessage(timeout: idleTimeout)
+            // Nobody is at this Mac to see what it gives away.
+            if await isLocked() {
+                await channel.close()
+                throw CollabError.denied("This Mac is locked.")
+            }
             switch message {
             case .voiceprintRequest(.listCards):
-                let cards = cards(from: SpeakerVoiceprintStore.load(root: root))
+                let cards = cards(from: AmbientVoiceTraces.shareable(root: root, isVaultOn: await isVaultOn()))
                 try await channel.send(.voiceprintResponse(.cards(cards)))
             case .voiceprintRequest(.push(let cards)):
                 // Nobody on this Mac asked for them.

@@ -299,7 +299,6 @@ final class CollabService: @unchecked Sendable {
     private var guestCheck: (context: GuestContext, sas: CollabPairingSAS, check: CollabGuestRoomCheck)?
     private var guestFallbackWork: DispatchWorkItem?
     private var guestSpeakingSince: TimeInterval?
-    private var applyContinuation: CheckedContinuation<(pull: [VoiceprintSyncCard], push: [VoiceprintSyncCard])?, Never>?
 
     init(directory: URL = CollabStorage.defaultDirectory) {
         self.directory = directory
@@ -1277,14 +1276,18 @@ final class CollabService: @unchecked Sendable {
                     return
                 }
                 let listening = await MainActor.run { self.roomSnapshot.isRecording && self.pairingAudioTapAttached }
+                // While People & Voices is locked not even a trusted Mac sees who is in it unasked.
+                let mayAutoAccept = await MainActor.run { autoAccept && !self.voiceSharing.isShut() }
                 let outcome = try await CollabPairing.host(
                     channel: channel, peer: peer, requestId: requestId, trustedPeers: trustedPeers, pairings: self.pairings,
-                    autoAcceptTrusted: autoAccept, requireSameRoom: requireSameRoom, hostListening: listening,
+                    autoAcceptTrusted: mayAutoAccept, requireSameRoom: requireSameRoom, hostListening: listening,
                     approve: { _ in await self.requestApproval(id: requestId) })
                 await MainActor.run { self.publishTrustedPeers() }
                 Log.info("collab: \(outcome.trusted ? "trusted" : "approved") Mac connected for Voice ID sync (\(outcome.verification.rawValue))")
                 try await VoiceprintSyncEngine.serve(
-                    channel: channel, peerName: peer.displayName, peerId: peer.deviceId
+                    channel: channel, peerName: peer.displayName, peerId: peer.deviceId,
+                    isVaultOn: { [weak self] in await MainActor.run { self?.config.ambientEncryptWithSecureEnclave ?? true } },
+                    isLocked: { [weak self] in await MainActor.run { self?.isMacLocked() ?? true } }
                 ) { result in
                     await MainActor.run {
                         self.store?.reloadMeetings()
@@ -1459,9 +1462,15 @@ final class CollabService: @unchecked Sendable {
 
     // MARK: Joiner side
 
+    /// Whether voices may be shared from here, and what the user picks. Main thread.
+    let voiceSharing = VoiceprintSyncSelection()
+    /// The screen is locked, or another user is in front. Then this Mac gives no voices to one that
+    /// asks, not even to one it trusts.
+    var isMacLocked: () -> Bool = { true }
+
     func startVoiceprintSync(peerId: String) {
         cancelVoiceprintSync()
-        guard let store else { return }
+        guard let store, !voiceSharing.isShut() else { return }
         guard discoveryRunning, let identity, let trustedPeers else {
             store.voiceprintSyncPhase = .failed("Turn on Nearby in Settings ▸ iPhone & Nearby first.")
             return
@@ -1501,20 +1510,25 @@ final class CollabService: @unchecked Sendable {
                 }
 
                 let remote = try await VoiceprintSyncEngine.fetchRemoteCards(channel: channel)
+                try await self.checkSharingIsOpen()
+                let isVaultOn = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
                 let local = SpeakerVoiceprintStore.load()
                 let review = VoiceprintSyncReview(
                     peerName: peer.displayName,
                     peerTrusted: outcome.trusted,
                     incoming: VoiceprintSyncEngine.diff(remote: remote, local: local),
-                    outgoing: VoiceprintSyncEngine.cards(from: local),
+                    outgoing: VoiceprintSyncEngine.cards(from: AmbientVoiceTraces.shareable(isVaultOn: isVaultOn)),
                     selfProfileId: SpeakerVoiceprintStore.selfEntry(in: local)?.id)
                 guard let selection = await self.awaitSelection(review) else {
                     await VoiceprintSyncEngine.finish(channel: channel)
                     return
                 }
                 await MainActor.run { self.setSyncPhase(.applying) }
+                // Right before each: it may have been shut since "Sync" was clicked.
+                try await self.checkSharingIsOpen()
                 let received = VoiceprintSyncEngine.receive(
                     selection.pull, from: SyncPeer(id: peer.deviceId, name: peer.displayName, kind: .mac), accepted: true)
+                try await self.checkSharingIsOpen()
                 let sent = selection.push.isEmpty
                     ? VoiceprintSyncApplyResult()
                     : try await VoiceprintSyncEngine.push(selection.push, channel: channel)
@@ -1631,6 +1645,10 @@ final class CollabService: @unchecked Sendable {
         guestCheck = nil
     }
 
+    private func checkSharingIsOpen() async throws {
+        guard await MainActor.run(body: { !self.voiceSharing.isShut() }) else { throw CollabError.cancelled }
+    }
+
     private func awaitSelection(_ review: VoiceprintSyncReview) async -> (pull: [VoiceprintSyncCard], push: [VoiceprintSyncCard])? {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { [weak self] in
@@ -1638,28 +1656,22 @@ final class CollabService: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                self.applyContinuation?.resume(returning: nil)
-                self.applyContinuation = continuation
-                self.setSyncPhase(.review(review))
+                self.voiceSharing.ask(review) { continuation.resume(returning: $0) }
+                if self.voiceSharing.isWaiting { self.setSyncPhase(.review(review)) }
             }
         }
     }
 
     /// From the review checklist: which incoming profiles to keep and which of ours to send.
     func applyVoiceprintSync(pullIds: Set<String>, pushIds: Set<String>) {
-        guard let continuation = applyContinuation,
-              case .review(let review) = store?.voiceprintSyncPhase
-        else { return }
-        applyContinuation = nil
-        let pull = review.incoming.filter { $0.isSelectable && pullIds.contains($0.id) }.map(\.card)
-        let push = review.outgoing.filter { pushIds.contains($0.id) }
-        continuation.resume(returning: (pull, push))
+        guard case .review = store?.voiceprintSyncPhase else { return }
+        // Shut meanwhile: nothing is taken or sent, and the names leave the screen.
+        if !voiceSharing.choose(pullIds: pullIds, pushIds: pushIds) { cancelVoiceprintSync() }
     }
 
     func cancelVoiceprintSync() {
         if case .sync? = guestCheck?.context { endGuestRoomCheck() }
-        applyContinuation?.resume(returning: nil)
-        applyContinuation = nil
+        voiceSharing.cancel()
         if let channel = syncChannel {
             Task { await channel.close() }
         }

@@ -764,7 +764,7 @@ struct HomeNotetakerView: View {
 
     private var canvasWithMeetingAlerts: some View {
         canvasWithCoverLifecycle
-            .sheet(isPresented: $showVoiceprintSync) {
+            .sheet(isPresented: $showVoiceprintSync, onDismiss: { store.peopleVoices.gate.leave() }) {
                 VoiceprintSyncSheet(store: store) { showVoiceprintSync = false }
             }
             .onChange(of: store.selectedMeetingDocument?.id) { _, id in

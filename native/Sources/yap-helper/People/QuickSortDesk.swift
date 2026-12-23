@@ -119,9 +119,17 @@ struct QuickSortDesk {
     // MARK: Reading
 
     /// - Parameter includingAmbient: false while the Ambient Vault is on. What it has sealed is
-    ///   never read here, and what it has not sealed yet is left alone too.
+    ///   never read here, and what it has not sealed yet is left alone too: also what was learned
+    ///   from it, and who is known from there alone.
     func load(includingAmbient: Bool) -> Contents {
-        let entries = SpeakerVoiceprintStore.load(root: root)
+        // By the summaries, before any conversation is read. One without a summary could be either.
+        let closed = Set(sort.sessionFolders().filter { dir in
+            AmbientVault.isSessionEncrypted(in: dir) || (!includingAmbient && MeetingStore.loadSummary(in: dir)?.isAmbient != false)
+        }.map(\.lastPathComponent))
+        let stored = SpeakerVoiceprintStore.load(root: root)
+        let (entries, ambientOnly) = includingAmbient
+            ? (stored.map { $0.withoutSamples(from: closed, stamp: $0.updatedAt) }, [])
+            : SpeakerVoiceprintStore.Entry.withoutAmbient(stored, ambient: closed)
         let remembered = memory.load()
         var contents = Contents(reminder: remembered.reminder)
         var unsorted: [YapUnsortedVoice] = []
@@ -174,10 +182,18 @@ struct QuickSortDesk {
         contents.recentUnnamedTurns = contents.cards.flatMap(\.voices).filter { $0.heardAt >= since }.reduce(0) { $0 + $1.turnCount }
 
         let habits = Dictionary(
-            SpeakerAdaptationStore(root: root).load().map { ($0.id, PersonHabits($0)) }, uniquingKeysWith: { a, _ in a })
+            SpeakerAdaptationStore(root: root).load().map { profile in
+                var profile = profile
+                if profile.observations.contains(where: { closed.contains($0.sessionId) }) {
+                    profile.observations.removeAll { closed.contains($0.sessionId) }
+                    profile.rebuild()
+                }
+                return (profile.id, PersonHabits(profile))
+            }, uniquingKeysWith: { a, _ in a })
         for entry in entries {
             let conversations = (entry.isSelfProfile ? mine : heard[entry.name.lowercased()] ?? [])
                 .sorted { ($0.at ?? .distantPast, $0.id) > ($1.at ?? .distantPast, $1.id) }
+            if conversations.isEmpty, ambientOnly.contains(entry.id) { continue }
             let person = Person(
                 entry: entry, strength: entry.hasVoiceprint ? YapVoiceStrength(samples: entry.samples.count) : .none,
                 conversations: conversations, record: PeopleVoicesStore.record(of: entry.id, in: remembered),

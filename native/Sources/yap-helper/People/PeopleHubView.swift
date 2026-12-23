@@ -52,7 +52,15 @@ struct PeopleHubView: View {
         .onChange(of: store.meetingsRevision) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
         .onChange(of: store.speakerProfiles) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
         .onChange(of: store.wantsQuickSort) { _, wanted in if wanted, visibility.isActive { startWantedSort() } }
-        .onChange(of: gate.isShut) { _, shut in if shut { openPersonId = nil; search = "" } }
+        .onChange(of: gate.isShut) { _, shut in
+            guard shut else { return }
+            openPersonId = nil
+            search = ""
+            // It lists everybody by name.
+            showsNearbySync = false
+            isNaming = false
+            newName = ""
+        }
         .sheet(isPresented: $showsSyncHistory) { SyncHistorySheet(model: store.syncHistory) }
         .sheet(isPresented: $showsNearbySync) { VoiceprintSyncSheet(store: store) { showsNearbySync = false } }
     }

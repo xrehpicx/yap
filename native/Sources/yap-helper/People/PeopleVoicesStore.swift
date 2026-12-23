@@ -66,6 +66,13 @@ struct PeopleVoicesStore {
         change { content in content.answers = content.answers.filter { $0.value.profileId != profileId } }
     }
 
+    /// Answers about voices of these conversations.
+    func forget(sessionIds: Set<String>) {
+        func isTheirs(_ voice: String) -> Bool { sessionIds.contains(String(voice.prefix { $0 != ":" })) }
+        guard load().answers.keys.contains(where: isTheirs) else { return }
+        change { content in content.answers = content.answers.filter { !isTheirs($0.key) } }
+    }
+
     func merge(_ dropped: String, into kept: String) {
         change { content in
             for (key, answer) in content.answers where answer.profileId == dropped { content.answers[key]?.profileId = kept }

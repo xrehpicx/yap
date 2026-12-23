@@ -813,7 +813,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertEqual(fstat(file, &info), 0)
         XCTAssertEqual(info.st_mode & 0o777, 0o600)
         let protection = fcntl(file, F_GETPROTECTIONCLASS)
-        XCTAssertTrue(protection == 3 || protection == -1, "\(protection)")
+        XCTAssertTrue(protection == 2 || protection == -1, "a voice is shut while the iPhone is locked: \(protection)")
 
         // A write that was cut short left a voice behind.
         let draft = place.appendingPathComponent("voiceprints.json.\(UUID().uuidString).tmp")

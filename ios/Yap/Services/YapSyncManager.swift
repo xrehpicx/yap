@@ -936,6 +936,12 @@ final class YapSyncManager: ObservableObject {
                 )
             } catch {
                 yapLog(.sync, "journal.failed", ["code": YapDiagnosticLog.code(for: error)])
+                // The journal cannot be opened while the iPhone is locked. That is no failure: what
+                // the Mac sent is offered again by the sync that runs when Yap is opened.
+                guard UIApplication.shared.isProtectedDataAvailable else {
+                    activity = .idle
+                    return
+                }
                 activity = .failed("Yap couldn’t write down what this sync would change, so nothing was changed. Try again.")
                 return
             }

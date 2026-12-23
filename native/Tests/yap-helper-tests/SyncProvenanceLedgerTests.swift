@@ -105,13 +105,74 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         clock.now += 31 * 24 * 3600
         XCTAssertThrowsError(try run("revert", receipt.syncId)) { XCTAssertTrue($0.localizedDescription.contains("30 days")) }
         XCTAssertEqual(targets.readConfig().vocabulary, ["Yap"])
-        // The next receipt clears the words of the old one away. That it happened stays on record.
-        _ = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Lyla"] }
-        let old = try ledger.show(receipt.syncId)
-        XCTAssertNil(old.items[0].key)
-        XCTAssertNotEqual(old.items[0].sourceHash, "none")
+        // The old one is gone, and not only its words.
+        let next = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Lyla"] }
+        XCTAssertEqual(try ledger.history().map(\.syncId), [next.syncId])
+        XCTAssertThrowsError(try ledger.show(receipt.syncId))
         let lines = try String(contentsOf: ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName), encoding: .utf8)
+        XCTAssertFalse(lines.contains(receipt.syncId))
         XCTAssertFalse(lines.contains("Yap\""), "the ledger itself never holds the words")
+    }
+
+    /// Everything the ledger keeps, by file name.
+    private func onDisk() throws -> [String: String] {
+        try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(atPath: ledger.directory.path).map {
+            ($0, (try? String(contentsOf: ledger.directory.appendingPathComponent($0), encoding: .utf8)) ?? "")
+        })
+    }
+
+    func testAfterThirtyDaysNothingIsLeftOnDiskAppliedRevertedOrHeld() throws {
+        let applied = try syncConfig(from: phone) { $0.vocabulary = ["Yap"] }
+        let reverted = try syncConfig(from: phone) { $0.snippets = ["sig": "Raj"] }
+        try ledger.revert(reverted.syncId, items: nil, targets: targets)
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
+        let held = try XCTUnwrap(try ledger.history().first)
+        XCTAssertEqual(held.status, .needsReview)
+        clock.now += 86_400
+        let recent = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Lyla"] }
+        try ledger.revert(recent.syncId, items: nil, targets: targets)
+
+        // To the second: all four are still there, and then the three of the first day are not.
+        clock.now += 29 * 86_400
+        XCTAssertEqual(try ledger.history().count, 4)
+        clock.now += 1
+        ledger.removeExpiredContent()
+        let files = try onDisk()
+        for gone in [applied, reverted, held] {
+            XCTAssertNil(files["\(gone.syncId).json"])
+            XCTAssertFalse(files.values.contains { $0.contains(gone.syncId) })
+        }
+        XCTAssertFalse(files.values.contains { $0.contains("Priya") || $0.contains("Ana’s Mac") })
+        // What is younger is whole, its decision included.
+        XCTAssertEqual(try ledger.history().map(\.syncId), [recent.syncId])
+        XCTAssertEqual(try ledger.show(recent.syncId).status, .reverted)
+        XCTAssertEqual(try ledger.show(recent.syncId).items.map(\.key), ["Lyla"])
+        XCTAssertEqual(try ledger.show(recent.syncId).operationIds.count, 1)
+    }
+
+    func testAHeldPersonOfMoreThanThirtyDaysIsNotKept() throws {
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
+        let held = try XCTUnwrap(try ledger.history().first)
+        clock.now += 30 * 86_400 + 1
+        XCTAssertThrowsError(try ledger.keep(held.syncId, items: nil, targets: targets)) {
+            XCTAssertEqual($0 as? SyncLedgerError, .expired(held.syncId))
+        }
+        XCTAssertTrue(people.isEmpty)
+        XCTAssertFalse(try onDisk().values.contains { $0.contains("Priya") })
+        // Offered again, it is asked about again.
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
+        XCTAssertEqual(try ledger.history().map(\.status), [.needsReview])
+    }
+
+    func testReceiptsThatCannotBeDeletedYetAreNotShownAndGoLater() throws {
+        let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Yap"] }
+        clock.now += 31 * 86_400
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ledger.directory.path)
+        XCTAssertEqual(try ledger.history(), [])
+        XCTAssertNotNil(try onDisk()["\(receipt.syncId).json"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ledger.directory.path)
+        XCTAssertEqual(try ledger.history(), [])
+        XCTAssertNil(try onDisk()["\(receipt.syncId).json"])
     }
 
     func testAnotherPersonsMacChangesNothingUntilItIsKept() throws {

@@ -279,7 +279,7 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
             }
             do {
                 // The picture first, so a record never points at one that is not there.
-                try folder.write(pngData, to: sticker.filename)
+                try folder.write(pngData, to: sticker.filename, protection: .untilFirstUnlock)
                 try write(sticker, in: folder)
             } catch {
                 removeFiles(sticker.id, in: folder)
@@ -334,7 +334,7 @@ public final class YapStickerCutoutVault: @unchecked Sendable {
     }
 
     private func write(_ sticker: YapStickerCutout, in folder: YapPrivateFolder) throws {
-        try folder.write(JSONEncoder().encode(sticker), to: Self.recordName(sticker.id))
+        try folder.write(JSONEncoder().encode(sticker), to: Self.recordName(sticker.id), protection: .untilFirstUnlock)
     }
 
     private func update(_ id: UUID, _ change: (inout YapStickerCutout) -> Void) throws {

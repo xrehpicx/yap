@@ -3,10 +3,11 @@ import Foundation
 
 // Where everything that came in from another device came from, and the way back.
 //
-// `ledger.jsonl` is only ever added to: a receipt for each sync that changed something, and a line
-// for each decision about it. The words, names and voices themselves are kept apart, one private
-// file per sync, for as long as they are needed: until a held change is decided, and thirty days
-// for taking an applied one back. After that the ledger still says what happened, by hash.
+// `ledger.jsonl` is added to: a receipt for each sync that changed something, and a line for each
+// decision about it. The words, names and voices themselves are kept apart, one private file per
+// sync. After thirty days all of it is gone, the receipt, its decisions and its file, whether it was
+// applied, reverted or still held. What was held had not taken effect; if it is offered again after
+// that, it is asked about anew.
 //
 // A paired iPhone is the user's own (`ownDevice`): what it changes is applied, and can be reverted.
 // Another person's Mac is not (`otherPeer`): a person or a word it sends waits for the user.
@@ -268,6 +269,17 @@ struct SyncLedgerTargets {
     /// Whether this is about the profile of the user of this Mac.
     func isOwnVoice(_ item: SyncLedgerItem) throws -> Bool { try item.kind.isPerson && person(item)?.isSelfProfile == true }
 
+    /// A profile as it was kept, without what these conversations taught. Nil when nothing but a name
+    /// is left of it, or it is not a profile.
+    static func person(_ text: String?, without sessions: Set<String>, stamp: String) -> String? {
+        guard let text, let entry = decode(SpeakerVoiceprintStore.Entry.self, text) else { return nil }
+        let isNamedThere = entry.ambientSessionId.map(sessions.contains) == true
+        guard entry.hasSamples(from: sessions) || isNamedThere else { return text }
+        var left = entry.withoutSamples(from: sessions, stamp: stamp)
+        if isNamedThere { left.ambientSessionId = nil }
+        return left.isBare ? nil : Self.text(of: left)
+    }
+
     /// The samples a sync brought for a person.
     private func brought(_ item: SyncLedgerItem) -> [SpeakerVoiceprintStore.VoiceSample] {
         let known = Set(item.before.flatMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0) }?.samples.map(\.id) ?? [])
@@ -449,7 +461,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     }
 
     /// The part of an item that is not for the ledger itself.
-    private struct Content: Codable {
+    private struct Content: Codable, Equatable {
         var key: String?
         var before: String?
         var proposed: String?
@@ -586,6 +598,55 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         now().timeIntervalSince(receipt.at) > Self.revertWindow
     }
 
+    /// The syncs of the last thirty days, oldest first. Older ones are taken out of the ledger on
+    /// the way, and are not returned even when that fails.
+    private func recent(in folder: Int32) throws -> [SyncReceipt] {
+        let all = try replay(in: folder), recent = all.filter { !isExpired($0) }
+        if recent.count != all.count { try? drop(Set(all.filter(isExpired).map(\.syncId)), in: folder) }
+        return recent
+    }
+
+    /// Writes the ledger again without these syncs, and deletes what was kept for them.
+    private func drop(_ syncIds: Set<String>, in folder: Int32) throws {
+        guard case .data(let data) = NoFollowFile.read(Self.fileName, in: folder, maxBytes: Self.maxFileBytes) else { throw SyncLedgerError.unsaved }
+        var kept = Data(), operations = Set<String>()
+        for raw in data.split(separator: 0x0A) {
+            // One that a crash cut short says nothing, and goes too.
+            guard let line = try? Self.decoder.decode(Line.self, from: Data(raw)) else { continue }
+            if let id = line.receipt?.syncId ?? line.decision?.syncId, syncIds.contains(id) {
+                if let operation = line.decision?.operationId { operations.insert(operation) }
+                continue
+            }
+            if let closing = line.closing, operations.contains(closing.operationId) { continue }
+            kept += Data(raw) + Data([0x0A])
+        }
+        // What was in them first: without its line, nothing would say that a file is too old.
+        for id in syncIds where !NoFollowFile.remove(Self.contentName(id), in: folder) { throw SyncLedgerError.unsaved }
+        guard NoFollowFile.replace(Self.fileName, in: folder, with: kept) else { throw SyncLedgerError.unsaved }
+    }
+
+    /// Takes what these conversations taught out of the voices kept for taking a change back: they
+    /// are sealed, and this is not. `stamp` is the date the profiles themselves were given for it.
+    func forgetVoices(of sessions: Set<String>, stamp: String) throws {
+        guard !sessions.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return }
+        try locked { folder in
+            for receipt in try recent(in: folder) where receipt.items.contains(where: \.kind.isPerson) {
+                let before = content(of: receipt.syncId, in: folder)
+                var after = before
+                for item in receipt.items where item.kind.isPerson {
+                    guard var part = after[item.id] else { continue }
+                    part.before = SyncLedgerTargets.person(part.before, without: sessions, stamp: stamp)
+                    part.proposed = SyncLedgerTargets.person(part.proposed, without: sessions, stamp: stamp)
+                    // Not even who it was about.
+                    after[item.id] = part.before == nil && part.proposed == nil ? nil : part
+                }
+                guard after != before else { continue }
+                guard NoFollowFile.replace(Self.contentName(receipt.syncId), in: folder, with: try Self.encoder.encode(after))
+                else { throw SyncLedgerError.unsaved }
+            }
+        }
+    }
+
     private func filled(_ receipt: SyncReceipt, in folder: Int32) -> SyncReceipt {
         let content = content(of: receipt.syncId, in: folder)
         var out = receipt
@@ -629,7 +690,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
             let held = peer.trust == .otherPeer && !accepted
             var fresh = items
             if held {
-                let known = try replay(in: folder)
+                let known = try recent(in: folder)
                 let offered = Set(known.filter { $0.peer.id == peer.id }.flatMap(\.items).map { "\($0.id)|\($0.sourceHash)" })
                 fresh.removeAll { offered.contains("\($0.id)|\($0.sourceHash)") }
                 for i in fresh.indices { fresh[i].status = .needsReview }
@@ -672,27 +733,33 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         }
     }
 
-    /// Clears the words, names and voices of syncs that can no longer be taken back.
+    /// Deletes everything about syncs older than thirty days. Also done whenever the ledger is
+    /// written or read.
     func removeExpiredContent() {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
         try? locked { try removeExpired(in: $0) }
     }
 
-    private func removeExpired(in folder: Int32) throws {
-        for old in try replay(in: folder) where isExpired(old) && old.status != .needsReview {
-            _ = NoFollowFile.remove(Self.contentName(old.syncId), in: folder)
-        }
-    }
+    private func removeExpired(in folder: Int32) throws { _ = try recent(in: folder) }
 
     // MARK: Reading
 
-    /// Every sync that changed something, newest first.
+    /// Every sync of the last thirty days that changed something, newest first.
     func history() throws -> [SyncReceipt] {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        return try locked { folder in try replay(in: folder).reversed().map { filled($0, in: folder) } }
+        return try locked { folder in try recent(in: folder).reversed().map { filled($0, in: folder) } }
     }
 
     func show(_ syncId: String) throws -> SyncReceipt {
-        let found = try history()
+        guard FileManager.default.fileExists(atPath: directory.path) else { throw SyncLedgerError.notFound("sync \"\(syncId)\"") }
+        let found = try locked { folder in
+            let all = try replay(in: folder)
+            // Said while there is still something to say it by.
+            let isGone = all.contains { $0.syncId == syncId && isExpired($0) }
+            let recent = try recent(in: folder)
+            if isGone { throw SyncLedgerError.expired(syncId) }
+            return recent.reversed().map { filled($0, in: folder) }
+        }
         if let exact = found.first(where: { $0.syncId == syncId }) { return exact }
         let matches = found.filter { !syncId.isEmpty && ($0.syncId.hasPrefix(syncId) || $0.syncId.hasPrefix("sync-" + syncId)) }
         guard matches.count == 1 else { throw SyncLedgerError.notFound("sync \"\(syncId)\"") }

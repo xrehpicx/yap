@@ -28,6 +28,10 @@ public struct YapSyncReceiptItem: Codable, Equatable, Identifiable, Sendable, Ya
         case snippet(YapSnippet)
         case correction(YapLearnedCorrection)
         case person(YapVoiceprintProfile)
+
+        var vocabulary: YapVocabularyEntry? { if case .vocabulary(let entry) = self { entry } else { nil } }
+        var snippet: YapSnippet? { if case .snippet(let snippet) = self { snippet } else { nil } }
+        var correction: YapLearnedCorrection? { if case .correction(let correction) = self { correction } else { nil } }
     }
 
     public var id: String
@@ -99,7 +103,7 @@ public enum YapSyncJournalError: Error, Equatable, Sendable {
     case notFound
     /// Older than thirty days.
     case expired
-    /// The settings could not be saved just now. Nothing was changed.
+    /// Something could not be saved just now. What was begun is put back, or finished later.
     case unsaved
 }
 
@@ -112,6 +116,8 @@ public final class YapSyncJournal: @unchecked Sendable {
 
     private struct Content: Codable, Equatable {
         var receipts: [YapSyncReceipt] = []
+        /// Written down and not known to be done.
+        var unfinished: Decision?
     }
 
     public struct Outcome: Equatable, Sendable {
@@ -232,7 +238,13 @@ public final class YapSyncJournal: @unchecked Sendable {
         guard !items.isEmpty else { return nil }
         var items = items
         for index in items.indices { items[index].status = Self.isHeld(items[index], from: trust) ? .needsReview : .added }
-        return try change(startingOver: true) { content in
+        return try lock.withLock {
+            var content: Content
+            do {
+                content = try settled(now: now)
+            } catch is DecodingError {
+                content = Content()
+            }
             // What was held is offered again by every sync. It is asked about once.
             let offered = content.receipts.filter { $0.deviceID == deviceID }.flatMap(\.items)
             items.removeAll { item in
@@ -246,6 +258,7 @@ public final class YapSyncJournal: @unchecked Sendable {
                (0..<Self.joinWindow).contains(now.timeIntervalSince(last.at)),
                Set(last.items.map(\.id)).isDisjoint(with: items.map(\.id)) {
                 content.receipts[0].items += items
+                try write(content)
                 return last.id
             }
             let receipt = YapSyncReceipt(
@@ -253,23 +266,30 @@ public final class YapSyncJournal: @unchecked Sendable {
             )
             content.receipts.insert(receipt, at: 0)
             Self.prune(&content.receipts, now: now)
+            try write(content)
             return receipt.id
         }
     }
 
-    /// After thirty days a receipt is gone, with what it kept of before. What still waits for the
-    /// user stays.
+    /// After thirty days a receipt is gone, with what it kept of before, whether or not it was ever
+    /// decided. What was held and never accepted has not taken effect; if it is still offered then,
+    /// it is asked about anew.
     private static func prune(_ receipts: inout [YapSyncReceipt], now: Date) {
-        receipts.removeAll { now.timeIntervalSince($0.at) > retention && $0.status != .needsReview }
+        receipts.removeAll { now.timeIntervalSince($0.at) > retention }
         if receipts.count > receiptLimit { receipts.removeLast(receipts.count - receiptLimit) }
+    }
+
+    /// Takes receipts older than thirty days out of the file. Also done whenever it is read or
+    /// written; this is for when it is not.
+    public func removeExpired(now: Date = Date()) throws {
+        _ = try lock.withLock { try settled(now: now) }
     }
 
     // MARK: Reading
 
     /// Newest first. While Privacy Lock is on: how much and when, and nothing else.
     public func receipts(now: Date = Date()) throws -> [YapSyncReceipt] {
-        var receipts = try lock.withLock { try read().receipts }
-        Self.prune(&receipts, now: now)
+        let receipts = try lock.withLock { try settled(now: now).receipts }
         return isLocked() ? receipts.map(\.redacted) : receipts
     }
 
@@ -307,61 +327,172 @@ public final class YapSyncJournal: @unchecked Sendable {
 
     private typealias Step = (from: YapSyncReceiptItem.Value?, to: YapSyncReceiptItem.Value?, status: YapSyncReceiptItem.Status)
 
+    /// A decision is written down before it is carried out, and struck off when it is done. When
+    /// this stops halfway, the next look at the journal carries it out to the end. When it fails
+    /// halfway, what was done of it is put back.
     private func decide(
         _ id: UUID, items: Set<String>, overwritingEdits: Bool = false, now: Date, _ step: (YapSyncReceiptItem) -> Step?
     ) throws -> Outcome {
         guard !isLocked() else { throw YapSyncJournalError.locked }
-        return try change { content in
-            guard let at = content.receipts.firstIndex(where: { $0.id == id }) else { throw YapSyncJournalError.notFound }
+        return try lock.withLock {
+            let wasThere = try read().receipts.contains { $0.id == id }
+            var content = try settled(now: now)
+            guard let at = content.receipts.firstIndex(where: { $0.id == id }) else {
+                throw wasThere ? YapSyncJournalError.expired : .notFound
+            }
+            // An earlier decision could not be finished, and still cannot be.
+            guard content.unfinished == nil else { throw YapSyncJournalError.unsaved }
+
             var outcome = Outcome()
-            var settings = store.loadSettings(), learned = store.loadLearnedCorrections()
-            let settingsBefore = settings, learnedBefore = learned
-            var goneDictations: [UUID] = [], goneTurns: [UUID] = [], people: [Step] = []
-            let isExpired = !canRevert(content.receipts[at], now: now)
-            for index in content.receipts[at].items.indices where items.contains(content.receipts[at].items[index].id) {
-                let item = content.receipts[at].items[index]
+            var decision = Decision(receipt: id, at: now)
+            let settingsBefore = store.loadSettings(), learnedBefore = store.loadLearnedCorrections()
+            var settings = settingsBefore, learned = learnedBefore
+            for item in content.receipts[at].items where items.contains(item.id) {
                 guard let step = step(item) else { continue }
-                if isExpired, item.status != .needsReview { throw YapSyncJournalError.expired }
                 let isFine: Bool
                 switch item.after ?? item.before {
                 case _ where step.from == nil && step.to == nil: isFine = true
                 case .dictation(let id)?:
-                    goneDictations.append(id)
+                    decision.dictations.append(id)
                     isFine = true
                 case .turns(let ids)?:
-                    goneTurns += ids
+                    decision.turns += ids
                     isFine = true
                 case .vocabulary?, .snippet?, .correction?:
                     isFine = Self.put(step, in: &settings, &learned, force: overwritingEdits, now: now)
                 case .person(let person)?:
                     let current = voiceprints?.profile(id: person.id)
                     isFine = voiceprints != nil && (current.map { .person($0) } == step.from || (current == nil && item.status == .needsReview))
-                    if isFine { people.append(step) }
+                    if isFine {
+                        var next: YapVoiceprintProfile?
+                        if case .person(let value)? = step.to { next = value }
+                        decision.people.append(.init(was: current, next: next))
+                    }
                 case nil: isFine = true
                 }
                 if isFine {
-                    content.receipts[at].items[index].status = step.status
+                    decision.statuses[item.id] = step.status
                     outcome.done.insert(item.id)
                 } else {
                     outcome.edited.insert(item.id)
                 }
             }
-            if settings.vocabulary != settingsBefore.vocabulary || settings.snippets != settingsBefore.snippets {
-                guard store.saveSettings(settings) else { throw YapSyncJournalError.unsaved }
-            }
-            if learned != learnedBefore { store.saveLearnedCorrections(learned) }
-            for id in goneDictations { store.deleteDictation(id: id) }
-            store.deleteTurns(ids: goneTurns)
-            for step in people {
-                if case .person(let next)? = step.to, step.from == nil {
-                    try voiceprints?.merge(remote: [next], restoringDeleted: true)
-                } else if case .person(let was)? = step.from {
-                    let before: YapVoiceprintProfile?
-                    if case .person(let value)? = step.to { before = value } else { before = nil }
-                    try voiceprints?.restore(before, insteadOf: was, now: now)
-                }
-            }
+            guard !decision.statuses.isEmpty else { return outcome }
+            decision.words = Self.words(from: settingsBefore, learnedBefore, to: settings, learned)
+
+            content.unfinished = decision
+            try write(content)
+            try onStage?(.written)
+            try carryOut(decision, in: &content, isFirstTry: true)
             return outcome
+        }
+    }
+
+    /// Does what `decision` says, and strikes it off. Doing it again changes nothing: a word or a
+    /// person that is no longer as it was then is left alone.
+    ///
+    /// - Parameter isFirstTry: nothing of it has been done yet, so when it fails all of it can be put
+    ///   back. A decision that was cut short is only ever carried on with.
+    private func carryOut(_ decision: Decision, in content: inout Content, isFirstTry: Bool) throws {
+        var arePeopleDone = true
+        do {
+            try change(decision.words.map { ($0.was, $0.next) })
+            try onStage?(.wordsChanged)
+            do {
+                try voiceprints?.exchange(decision.people.map { ($0.was, $0.next) }, now: decision.at)
+            } catch let error as YapVoiceprintError where !isFirstTry && error != .storageUnavailable {
+                // The user has stopped remembering voices since, say. Waiting would not help.
+                arePeopleDone = false
+            }
+        } catch let stop as Interruption {
+            throw stop
+        } catch {
+            guard isFirstTry else { throw error }
+            // The people are changed in one write, which has not happened.
+            try change(decision.words.map { ($0.next, $0.was) })
+            content.unfinished = nil
+            try write(content)
+            throw error
+        }
+        try onStage?(.peopleChanged)
+        // Last, since these cannot be put back.
+        for id in decision.dictations { store.deleteDictation(id: id) }
+        store.takeBackSyncedTurns(ids: decision.turns)
+        guard Set(store.loadHistory().map(\.id)).isDisjoint(with: decision.dictations),
+              Set(store.loadTurns().map(\.id)).isDisjoint(with: decision.turns) else { throw YapSyncJournalError.unsaved }
+        try onStage?(.transcriptsRemoved)
+
+        // A word that was edited before a decision that was cut short could be finished is what the
+        // user made of it, and is not said to be reverted.
+        let settings = store.loadSettings(), learned = store.loadLearnedCorrections()
+        let edited = Set(decision.words.filter { word in
+            switch word.next {
+            case .vocabulary(let entry): return !settings.vocabulary.contains(entry)
+            case .snippet(let snippet): return !settings.snippets.contains(snippet)
+            case .correction(let correction): return !learned.contains(correction)
+            case .dictation, .turns, .person: return false
+            }
+        }.map(\.item))
+        if let at = content.receipts.firstIndex(where: { $0.id == decision.receipt }) {
+            for index in content.receipts[at].items.indices {
+                let item = content.receipts[at].items[index]
+                guard !edited.contains(item.id), item.kind != .person || arePeopleDone, let status = decision.statuses[item.id] else { continue }
+                content.receipts[at].items[index].status = status
+            }
+        }
+        content.unfinished = nil
+        // It is done, whether or not that can be written: the file still says what to do, and doing
+        // it once more only strikes it off.
+        try? write(content)
+    }
+
+    /// The words that are different in the second pair of lists.
+    private static func words(
+        from settings: YapSettings, _ learned: [YapLearnedCorrection], to newSettings: YapSettings, _ newLearned: [YapLearnedCorrection]
+    ) -> [Decision.Word] {
+        func changed<Entry: Identifiable & Equatable>(
+            _ old: [Entry], _ new: [Entry], item: (Entry) -> String, _ value: (Entry) -> YapSyncReceiptItem.Value
+        ) -> [Decision.Word] {
+            new.compactMap { entry in
+                let was = old.first { $0.id == entry.id }
+                return was == entry ? nil : .init(item: item(entry), was: was.map(value), next: value(entry))
+            }
+        }
+        // The items are named as in `changes(from:to:)`.
+        return changed(settings.vocabulary, newSettings.vocabulary, item: { "word-\($0.id.uuidString)" }) { .vocabulary($0) }
+            + changed(settings.snippets, newSettings.snippets, item: { "snippet-\($0.id.uuidString)" }) { .snippet($0) }
+            + changed(learned, newLearned, item: { "correction-\($0.id)" }) { .correction($0) }
+    }
+
+    /// Puts each `to` where exactly its `from` is, and leaves what is something else by now.
+    private func change(_ words: [(from: YapSyncReceiptItem.Value?, to: YapSyncReceiptItem.Value?)]) throws {
+        guard !words.isEmpty else { return }
+        func put<Entry: Identifiable & Equatable>(_ from: Entry?, _ to: Entry?, in entries: inout [Entry]) {
+            guard let id = (to ?? from)?.id else { return }
+            let at = entries.firstIndex { $0.id == id }
+            guard at.map({ entries[$0] }) == from else { return }
+            if let at {
+                if let to { entries[at] = to } else { entries.remove(at: at) }
+            } else if let to {
+                entries.append(to)
+            }
+        }
+        var settings = store.loadSettings(), learned = store.loadLearnedCorrections()
+        let settingsBefore = settings, learnedBefore = learned
+        for word in words {
+            switch word.to ?? word.from {
+            case .vocabulary?: put(word.from?.vocabulary, word.to?.vocabulary, in: &settings.vocabulary)
+            case .snippet?: put(word.from?.snippet, word.to?.snippet, in: &settings.snippets)
+            case .correction?: put(word.from?.correction, word.to?.correction, in: &learned)
+            case .dictation?, .turns?, .person?, nil: break
+            }
+        }
+        if settings.vocabulary != settingsBefore.vocabulary || settings.snippets != settingsBefore.snippets {
+            guard store.saveSettings(settings) else { throw YapSyncJournalError.unsaved }
+        }
+        if learned != learnedBefore {
+            store.saveLearnedCorrections(learned)
+            guard store.loadLearnedCorrections() != learnedBefore else { throw YapSyncJournalError.unsaved }
         }
     }
 
@@ -436,26 +567,68 @@ public final class YapSyncJournal: @unchecked Sendable {
 
     // MARK: File
 
+    /// A decision on its way: all that is needed to finish it. The words of a transcript are not
+    /// in it either.
+    private struct Decision: Codable, Equatable {
+        struct Word: Codable, Equatable {
+            var item: String
+            var was: YapSyncReceiptItem.Value?
+            var next: YapSyncReceiptItem.Value
+        }
+        struct Person: Codable, Equatable {
+            var was: YapVoiceprintProfile?
+            var next: YapVoiceprintProfile?
+        }
+
+        var receipt: UUID
+        var at: Date
+        /// By item.
+        var statuses: [String: YapSyncReceiptItem.Status] = [:]
+        var words: [Word] = []
+        var people: [Person] = []
+        var dictations: [UUID] = []
+        var turns: [UUID] = []
+    }
+
+    enum Stage: CaseIterable { case written, wordsChanged, peopleChanged, transcriptsRemoved }
+    /// Thrown from `onStage`: Yap ends here, as when the battery does.
+    struct Interruption: Error {}
+    /// For tests.
+    var onStage: ((Stage) throws -> Void)?
+
     /// Read every time and kept nowhere: it has words and names in it.
     private func read() throws -> Content {
         guard let data = try YapPrivateFolder.open(directory)?.read(Self.fileName) else { return Content() }
         return try JSONDecoder().decode(Content.self, from: data)
     }
 
-    private func change<T>(startingOver: Bool = false, _ body: (inout Content) throws -> T) throws -> T {
-        try lock.withLock {
-            var content: Content
+    /// The journal as it should be: a decision that was cut short is carried out, and what is older
+    /// than thirty days is gone, from the file as well. While Privacy Lock is on nothing is carried
+    /// out; that waits.
+    private func settled(now: Date) throws -> Content {
+        var content = try read()
+        if let decision = content.unfinished, !isLocked() {
             do {
-                content = try read()
-            } catch is DecodingError where startingOver {
-                content = Content()
+                try carryOut(decision, in: &content, isFirstTry: false)
+            } catch let stop as Interruption {
+                throw stop
+            } catch {
+                // Tried again the next time.
             }
-            let value = try body(&content)
-            guard let folder = try YapPrivateFolder.open(directory, creating: true) else { throw YapPrivateFolder.Problem.unusable }
-            try folder.removeDrafts(of: Self.fileName)
-            try? folder.excludeFromBackup()
-            try folder.write(JSONEncoder().encode(content), to: Self.fileName)
-            return value
         }
+        let before = content
+        Self.prune(&content.receipts, now: now)
+        // It has words and voices in it, like the receipt it is about.
+        if let decision = content.unfinished, !content.receipts.contains(where: { $0.id == decision.receipt }) { content.unfinished = nil }
+        // What is too old is not shown either way, and is tried again the next time.
+        if content != before { try? write(content) }
+        return content
+    }
+
+    private func write(_ content: Content) throws {
+        guard let folder = try YapPrivateFolder.open(directory, creating: true) else { throw YapPrivateFolder.Problem.unusable }
+        try folder.removeDrafts(of: Self.fileName)
+        try? folder.excludeFromBackup()
+        try folder.write(JSONEncoder().encode(content), to: Self.fileName, protection: .unlessOpen)
     }
 }

@@ -45,6 +45,9 @@ final class YapPeopleModel: ObservableObject {
     private let player = YapVoiceClipPlayer()
     private var recorder: YapVoiceBoostRecorder?
     private var boostTask: Task<Void, Never>?
+    /// `nil` while no recording is on its way.
+    private var boostStep: YapVoiceBoostStep?
+    private var scene = YapVoiceBoostStep.Scene.active
     /// What the cards of the batch were made from.
     private var deck = YapPeopleContents()
     private var taps = 0
@@ -143,8 +146,9 @@ final class YapPeopleModel: ObservableObject {
     // MARK: Meetings
 
     /// A meeting was saved: what its speakers sounded like is kept, for somebody who asked for that.
-    /// Returns whether any of them was recognised.
+    /// Returns whether any of them was recognised. With Privacy Lock on they are not even looked at.
     func remember(_ voices: [YapHeardVoice]) -> Bool {
+        guard !isLocked else { return false }
         do {
             return try library.remember(voices) > 0
         } catch {
@@ -291,6 +295,8 @@ final class YapPeopleModel: ObservableObject {
     // MARK: People
 
     func setRemembersVoices(_ on: Bool) {
+        // Or saving what is being recorded would turn it on again.
+        if !on { cancelBoost() }
         _ = attempt { try library.setRemembersVoices(on) }
         reload()
     }
@@ -322,14 +328,26 @@ final class YapPeopleModel: ObservableObject {
             return
         }
         player.stop()
-        if !contents.remembersVoices { setRemembersVoices(true) }
+        // Remember Voices is turned on by a voice that is kept (`YapPeopleLibrary.boost`), not here:
+        // whoever says no to the microphone, or stops, has agreed to nothing.
         boost = .working
+        boostStep = .asking
         boostTask = Task { [weak self] in
-            guard await AVAudioApplication.requestRecordPermission() else {
-                self?.boost = .failed("Allow the microphone for Yap in iOS Settings.")
+            let isAllowed = await AVAudioApplication.requestRecordPermission()
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.boostStep = nil } }
+            guard isAllowed else {
+                self.boost = .failed("Allow the microphone for Yap in iOS Settings.")
                 return
             }
-            guard let self, !Task.isCancelled, !self.isLocked, !self.isMicrophoneInUse() else { return }
+            // Yap is not active again the moment the question is gone.
+            for _ in 0..<20 where self.scene != .active && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)) }
+            guard !Task.isCancelled else { return }
+            guard YapVoiceBoostStep.mayRecord(scene: self.scene, isPrivacyLocked: self.isLocked), !self.isMicrophoneInUse() else {
+                self.boost = .failed("The microphone couldn’t be started. Try again.")
+                return
+            }
+            self.boostStep = .recording
             let recorder = YapVoiceBoostRecorder(speech: speech)
             self.recorder = recorder
             guard await recorder.start(), !Task.isCancelled else {
@@ -352,15 +370,26 @@ final class YapPeopleModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             self.boost = .working
+            self.boostStep = .learning
             let samples = recorder.finish()
             self.recorder = nil
             await self.learn(samples)
         }
     }
 
+    /// Yap goes to the back, or comes to the front again. A recording of the user's voice ends here
+    /// and is thrown away: Yap may listen in the background, and this must not.
+    func sceneChanged(to scene: YapVoiceBoostStep.Scene) {
+        self.scene = scene
+        guard boostStep?.mustStop(scene: scene, isPrivacyLocked: isLocked) == true else { return }
+        cancelBoost()
+        boost = .failed("Stopped, because Yap was no longer in front. Nothing was kept.")
+    }
+
     func cancelBoost() {
         boostTask?.cancel()
         boostTask = nil
+        boostStep = nil
         recorder?.cancel()
         recorder = nil
         if boost.isBusy { boost = .idle }
@@ -402,7 +431,12 @@ final class YapPeopleModel: ObservableObject {
 
     /// Yap was opened: brings up unnamed voices on the Meetings page when it is time to.
     func appOpened(now: Date = Date()) {
-        guard !isLocked, batch == nil else { return }
+        // Also with Privacy Lock on: what is too old goes.
+        try? journal.removeExpired(now: now)
+        guard !isLocked else { return }
+        // Meetings that ended while the iPhone was locked.
+        if let named = try? library.rememberWaiting(now: now), named > 0 { onTurnsChanged() }
+        guard batch == nil else { return }
         reload()
         guard YapSortReminder.shouldShow(
             contents.reminder, sortable: contents.cards.count, unnamedTurns: contents.recentUnnamedTurns,

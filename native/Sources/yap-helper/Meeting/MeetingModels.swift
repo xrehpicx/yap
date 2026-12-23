@@ -2117,7 +2117,8 @@ enum MeetingStore {
     ) {
         let lower = clean.lowercased()
         let isGeneric = lower == "you" || MeetingSpeaker.isUnnamedLabel(clean)
-        guard !isGeneric else { return }
+        // Not a name either, of whoever is in a sealed conversation.
+        guard !isGeneric, !AmbientVoiceTraces.isSealed(meetingId, root: root) else { return }
         if markAsSelf {
             if let emb, !emb.isEmpty {
                 SpeakerVoiceprintStore.upsertSelfSample(
@@ -2134,7 +2135,8 @@ enum MeetingStore {
                 speakerId: speakerId,
                 root: root)
         } else {
-            SpeakerVoiceprintStore.ensureProfile(name: clean, root: root)
+            SpeakerVoiceprintStore.ensureProfile(
+                name: clean, ambientSessionId: AmbientVoiceTraces.mark(meetingId, root: root) == true ? meetingId : nil, root: root)
         }
     }
 
@@ -3162,6 +3164,9 @@ enum SpeakerVoiceprintStore {
         var source: String?
         /// The shared room a `"collab-room"` sample came from.
         var roomId: String?
+        /// True when `meetingId` is an Ambient conversation. It goes when that is sealed
+        /// (`AmbientVoiceTraces`). Nil otherwise, and in samples from before this was noted.
+        var fromAmbient: Bool?
 
         init(
             id: String = UUID().uuidString,
@@ -3173,7 +3178,8 @@ enum SpeakerVoiceprintStore {
             modelVersion: String? = SpeakerVoiceprintStore.currentModelVersion,
             syncedFrom: String? = nil,
             source: String? = nil,
-            roomId: String? = nil
+            roomId: String? = nil,
+            fromAmbient: Bool? = nil
         ) {
             self.id = id
             self.label = label
@@ -3185,6 +3191,7 @@ enum SpeakerVoiceprintStore {
             self.syncedFrom = syncedFrom
             self.source = source
             self.roomId = roomId
+            self.fromAmbient = fromAmbient
         }
 
         /// True for samples that came from another Mac (Voice ID sync or a shared room).
@@ -3209,6 +3216,9 @@ enum SpeakerVoiceprintStore {
         var linkedDeviceId: String?
         /// That Mac's display name when it was linked, for display only.
         var linkedDeviceName: String?
+        /// The Ambient conversation this person was named in, without their voice being kept. When it
+        /// is sealed the name goes with it, unless there is more to them by then.
+        var ambientSessionId: String?
 
         var hasVoiceprint: Bool { (!samples.isEmpty || !centroid.isEmpty) && sampleCount > 0 }
         var isSelfProfile: Bool { isSelf == true }
@@ -3225,7 +3235,8 @@ enum SpeakerVoiceprintStore {
             updatedAt: String = ISO8601DateFormatter().string(from: Date()),
             isSelf: Bool? = nil,
             linkedDeviceId: String? = nil,
-            linkedDeviceName: String? = nil
+            linkedDeviceName: String? = nil,
+            ambientSessionId: String? = nil
         ) {
             self.id = id
             self.name = name
@@ -3245,11 +3256,12 @@ enum SpeakerVoiceprintStore {
             self.isSelf = isSelf == true ? true : nil
             self.linkedDeviceId = linkedDeviceId?.lowercased().nilIfEmpty
             self.linkedDeviceName = linkedDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.ambientSessionId = ambientSessionId
         }
 
         private enum CodingKeys: String, CodingKey {
             case id, name, role, notes, colorHex, centroid, samples, sampleCount, updatedAt, isSelf
-            case linkedDeviceId, linkedDeviceName
+            case linkedDeviceId, linkedDeviceName, ambientSessionId
         }
 
         func encode(to encoder: Encoder) throws {
@@ -3267,6 +3279,7 @@ enum SpeakerVoiceprintStore {
             if isSelf == true { try c.encode(true, forKey: .isSelf) }
             try c.encodeIfPresent(linkedDeviceId, forKey: .linkedDeviceId)
             try c.encodeIfPresent(linkedDeviceName, forKey: .linkedDeviceName)
+            try c.encodeIfPresent(ambientSessionId, forKey: .ambientSessionId)
         }
 
         init(from decoder: Decoder) throws {
@@ -3299,6 +3312,7 @@ enum SpeakerVoiceprintStore {
             self.isSelf = (try? c.decodeIfPresent(Bool.self, forKey: .isSelf)) == true ? true : nil
             self.linkedDeviceId = (try? c.decodeIfPresent(String.self, forKey: .linkedDeviceId))??.lowercased().nilIfEmpty
             self.linkedDeviceName = (try? c.decodeIfPresent(String.self, forKey: .linkedDeviceName))??.nilIfEmpty
+            self.ambientSessionId = (try? c.decodeIfPresent(String.self, forKey: .ambientSessionId)) ?? nil
         }
     }
 
@@ -3576,6 +3590,7 @@ enum SpeakerVoiceprintStore {
         role: String? = nil,
         notes: String? = nil,
         colorHex: String? = nil,
+        ambientSessionId: String? = nil,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
         MeetingStore.reviewLock.lock()
@@ -3594,7 +3609,7 @@ enum SpeakerVoiceprintStore {
         } else {
             entries.append(Entry(
                 name: normalizedNameCasing(clean), role: role, notes: notes, colorHex: cleanColor,
-                centroid: [], sampleCount: 0, updatedAt: now))
+                centroid: [], sampleCount: 0, updatedAt: now, ambientSessionId: ambientSessionId))
         }
         save(entries, root: root)
         return load(root: root)
@@ -3613,9 +3628,11 @@ enum SpeakerVoiceprintStore {
     ) -> [Entry] {
         MeetingStore.reviewLock.lock()
         defer { MeetingStore.reviewLock.unlock() }
-        guard let entries = enrolling(
+        // Asked while nobody else can change the profiles: sealing forgets what is in them after it
+        // has sealed, so a sample is either refused here or forgotten there.
+        guard !AmbientVoiceTraces.isSealed(meetingId, root: root), let entries = enrolling(
             name: name, embedding: embedding, sourceLabel: sourceLabel, meetingId: meetingId, speakerId: speakerId,
-            in: load(root: root))
+            fromAmbient: AmbientVoiceTraces.mark(meetingId, root: root), in: load(root: root))
         else { return load(root: root) }
         save(entries, root: root)
         return load(root: root)
@@ -3623,7 +3640,8 @@ enum SpeakerVoiceprintStore {
 
     /// `known` with the sample in it, not saved. Nil when it does not belong there.
     static func enrolling(
-        name: String, embedding: [Float], sourceLabel: String?, meetingId: String?, speakerId: String?, in known: [Entry]
+        name: String, embedding: [Float], sourceLabel: String?, meetingId: String?, speakerId: String?,
+        fromAmbient: Bool?, in known: [Entry]
     ) -> [Entry]? {
         let unit = normalize(embedding)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3635,7 +3653,8 @@ enum SpeakerVoiceprintStore {
             meetingId: meetingId,
             speakerId: speakerId,
             embedding: unit,
-            createdAt: now
+            createdAt: now,
+            fromAmbient: fromAmbient
         )
 
         var entries = known
@@ -3660,6 +3679,7 @@ enum SpeakerVoiceprintStore {
             if let dupIdx {
                 samples[dupIdx].embedding = unit
                 samples[dupIdx].label = label
+                samples[dupIdx].fromAmbient = fromAmbient
                 samples[dupIdx].createdAt = now
             } else {
                 // Keep up to 24 distinct voice samples per speaker so matching stays instant.
@@ -3698,7 +3718,8 @@ enum SpeakerVoiceprintStore {
         guard !clean.isEmpty, clean.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(clean) else { return 0 }
         let units = embeddings.map { normalize($0) }
         if let segmentIDs, segmentIDs.count != units.count { return 0 }
-        guard !units.isEmpty else { return 0 }
+        guard !units.isEmpty, !AmbientVoiceTraces.isSealed(meetingId, root: root) else { return 0 }
+        let fromAmbient = AmbientVoiceTraces.mark(meetingId, root: root)
 
         var entries = load(root: root)
         let now = ISO8601DateFormatter().string(from: Date())
@@ -3733,7 +3754,8 @@ enum SpeakerVoiceprintStore {
                 meetingId: meetingId,
                 speakerId: "\(speakerId)#t\(i)",
                 embedding: unit,
-                createdAt: now
+                createdAt: now,
+                fromAmbient: fromAmbient
             )
             sample.segmentID = segmentIDs?[i]
             if samples.count >= 24 {
@@ -3910,9 +3932,11 @@ enum SpeakerVoiceprintStore {
         defer { MeetingStore.reviewLock.unlock() }
         let unit = normalize(embedding)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !unit.isEmpty, !clean.isEmpty else { return load(root: root) }
+        guard !unit.isEmpty, !clean.isEmpty, !AmbientVoiceTraces.isSealed(meetingId, root: root) else { return load(root: root) }
         let now = ISO8601DateFormatter().string(from: Date())
-        let sample = VoiceSample(label: label, meetingId: meetingId, speakerId: speakerId, embedding: unit, createdAt: now)
+        let sample = VoiceSample(
+            label: label, meetingId: meetingId, speakerId: speakerId, embedding: unit, createdAt: now,
+            fromAmbient: AmbientVoiceTraces.mark(meetingId, root: root))
         var entries = load(root: root)
         let index = entries.firstIndex(where: { $0.isSelfProfile })
             ?? entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame })

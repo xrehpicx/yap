@@ -330,6 +330,224 @@ final class YapPeopleVoicesTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "not json")
     }
 
+    /// `completeUnlessOpen`, or none on a disk without classes.
+    private func assertShutWhileLocked(_ path: String, line: UInt = #line) {
+        let file = open(folder.appendingPathComponent(path).path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(file, 0, path, line: line)
+        defer { close(file) }
+        let protection = fcntl(file, F_GETPROTECTIONCLASS)
+        XCTAssertTrue(protection == 2 || protection == -1, "\(path): \(protection)", line: line)
+    }
+
+    func testVoicesAndSyncHistoryCannotBeOpenedWhileTheIPhoneIsLocked() throws {
+        let library = try library()
+        try meeting("Budget", day: 1, [("Speaker 1", 60, axis(1))], into: library)
+        _ = try library.boost(axis(4), speechSeconds: 10, now: now)
+        try sync(YapSyncSnapshot(vocabulary: [entry("Yap")]), journal())
+        assertShutWhileLocked("voices/\(YapVoiceprintStore.fileName)")
+        assertShutWhileLocked("people/\(YapPeopleStore.fileName)")
+        assertShutWhileLocked("sync/\(YapSyncJournal.fileName)")
+        // Whoever writes a file says which it is, so no voice gets the weaker one by default.
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/YapCore")
+        for path in ["OnDeviceModels/YapVoiceprintStore.swift", "People/YapPeopleStore.swift", "People/YapSyncJournal.swift"] {
+            let source = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertTrue(source.contains("protection: .unlessOpen"), path)
+            XCTAssertFalse(source.contains(".untilFirstUnlock"), path)
+        }
+    }
+
+    // MARK: Remember Voices
+
+    func testOnlyARecordingThatIsKeptTurnsRememberVoicesOn() throws {
+        let library = try library(optedIn: false)
+        // Not a voice: nothing is kept, so nothing was agreed to.
+        XCTAssertThrowsError(try library.boost([Float](repeating: 0, count: 256), speechSeconds: 10, now: now))
+        XCTAssertFalse(library.voiceprints.isOptedIn)
+        // Learned, and then not all of it could be written: as before.
+        let people = folder.appendingPathComponent("people")
+        try FileManager.default.createDirectory(at: people.appendingPathComponent(YapPeopleStore.fileName), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try library.boost(axis(1), speechSeconds: 10, now: now))
+        XCTAssertFalse(library.voiceprints.isOptedIn)
+        XCTAssertTrue(library.voiceprints.profiles(privacyLockEnabled: false).isEmpty)
+        try FileManager.default.removeItem(at: people)
+        try meeting("Budget", day: 1, [("Speaker 1", 60, axis(2))], into: library)
+        XCTAssertTrue(try library.memory.load().voices.isEmpty, "still off for the next meeting")
+
+        _ = try library.boost(axis(1), speechSeconds: 10, now: now)
+        XCTAssertTrue(library.voiceprints.isOptedIn)
+        XCTAssertEqual(library.contents(now: now).you?.strength, .learning)
+        // One that does not sound like the user leaves all of it alone.
+        _ = try library.boost(axis(1), speechSeconds: 10, now: now)
+        let before = library.voiceprints.profiles(privacyLockEnabled: false)
+        guard case .keptOut = try library.boost(axis(9), speechSeconds: 10, now: now) else { return XCTFail("it is another voice") }
+        XCTAssertEqual(library.voiceprints.profiles(privacyLockEnabled: false), before)
+    }
+
+    func testARecordingEndsWhenYapIsNotInFrontOrLocks() {
+        for step in YapVoiceBoostStep.allCases {
+            XCTAssertFalse(step.mustStop(scene: .active, isPrivacyLocked: false))
+            XCTAssertTrue(step.mustStop(scene: .background, isPrivacyLocked: false))
+            for scene in YapVoiceBoostStep.Scene.allCases { XCTAssertTrue(step.mustStop(scene: scene, isPrivacyLocked: true)) }
+        }
+        XCTAssertTrue(YapVoiceBoostStep.recording.mustStop(scene: .inactive, isPrivacyLocked: false))
+        XCTAssertTrue(YapVoiceBoostStep.learning.mustStop(scene: .inactive, isPrivacyLocked: false))
+        XCTAssertFalse(YapVoiceBoostStep.asking.mustStop(scene: .inactive, isPrivacyLocked: false), "iOS's own question makes Yap inactive")
+        XCTAssertTrue(YapVoiceBoostStep.mayRecord(scene: .active, isPrivacyLocked: false))
+        for scene in [YapVoiceBoostStep.Scene.inactive, .background] { XCTAssertFalse(YapVoiceBoostStep.mayRecord(scene: scene, isPrivacyLocked: false)) }
+        XCTAssertFalse(YapVoiceBoostStep.mayRecord(scene: .active, isPrivacyLocked: true))
+    }
+
+    func testTheVoicesGoBeforeTheSwitchAndLeftoversAreNeverUsed() throws {
+        let library = try library()
+        try meeting("One", day: 2, [("Speaker 1", 60, axis(1))], into: library)
+        try meeting("Two", day: 1, [("Speaker 1", 60, axis(1))], into: library)
+        XCTAssertEqual(library.contents(now: now).cards.count, 1)
+        let file = folder.appendingPathComponent("people/\(YapPeopleStore.fileName)"), kept = try Data(contentsOf: file)
+
+        // The voices cannot be deleted: the switch does not say that they were.
+        let people = file.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: people.path)
+        XCTAssertThrowsError(try library.setRemembersVoices(false))
+        XCTAssertTrue(library.voiceprints.isOptedIn)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: people.path)
+        try library.setRemembersVoices(false)
+        XCTAssertFalse(library.voiceprints.isOptedIn)
+        XCTAssertTrue(try library.memory.load().voices.isEmpty)
+
+        // Voices are there although the switch is off, and cannot be deleted just now: not one is
+        // held against another.
+        try kept.write(to: file)
+        library.releaseMemory()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: people.path)
+        let off = library.contents(now: now)
+        XCTAssertEqual(off.cards.count, 2)
+        XCTAssertTrue(off.cards.flatMap(\.voices).allSatisfy { $0.vector == nil })
+        XCTAssertFalse(try YapPeopleStore(directory: people).load().voices.isEmpty)
+        // The next look deletes them.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: people.path)
+        _ = library.contents(now: now)
+        XCTAssertTrue(try YapPeopleStore(directory: people).load().voices.isEmpty)
+
+        // Nor do they come back when it is turned on again, and a damaged file does not keep it on.
+        try kept.write(to: file)
+        library.releaseMemory()
+        try library.setRemembersVoices(true)
+        XCTAssertTrue(try library.memory.load().voices.isEmpty)
+        try Data("not json".utf8).write(to: file)
+        library.releaseMemory()
+        try library.setRemembersVoices(false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(library.voiceprints.isOptedIn)
+    }
+
+    func testAMeetingThatEndsUnderPrivacyLockLeavesNoVoice() throws {
+        let library = try library()
+        try meeting("First", day: 3, [("Speaker 1", 60, axis(1))], into: library)
+        let first = library.contents(now: now).cards[0]
+        _ = try library.name(first, "Maya", heard: [first.id], now: now)
+        let file = folder.appendingPathComponent("people/\(YapPeopleStore.fileName)"), before = try Data(contentsOf: file)
+        library.releaseMemory()
+        isLocked = true
+        // Not even opened: this would throw.
+        try Data("not json".utf8).write(to: file)
+        let two = try meeting("Second", day: 1, [("Speaker 1", 60, axis(1)), ("Speaker 2", 60, axis(3))], into: library)
+        XCTAssertEqual(try Data(contentsOf: file), Data("not json".utf8))
+        XCTAssertEqual(Set(names(two)), ["Speaker 1", "Speaker 2"])
+        try before.write(to: file)
+        isLocked = false
+        XCTAssertEqual(try library.rememberWaiting(now: now), 0, "and it is not kept in memory until the lock is off")
+        XCTAssertEqual(try library.memory.load().voices.count, 1)
+    }
+
+    func testAMeetingThatEndsWhileTheIPhoneIsLockedIsRememberedOnceItIsNot() throws {
+        let first = try library()
+        try meeting("First", day: 3, [("Speaker 1", 60, axis(1))], into: first)
+        let card = first.contents(now: now).cards[0]
+        _ = try first.name(card, "Maya", heard: [card.id], now: now)
+        let voices = folder.appendingPathComponent("voices/\(YapVoiceprintStore.fileName)")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: voices.path)
+        let library = YapPeopleLibrary(
+            store: store, voiceprints: YapVoiceprintStore(directory: folder.appendingPathComponent("voices")),
+            memory: YapPeopleStore(directory: folder.appendingPathComponent("people")), isLocked: { self.isLocked }
+        )
+        let two = try meeting("Second", day: 1, [("Speaker 1", 60, axis(1))])
+        let heard = YapHeardVoice(
+            conversationID: two, turnIDs: store.loadTurns().filter { $0.sessionId == two }.map(\.id), engine: .neural, vector: axis(1),
+            speechSeconds: 24, heardAt: now
+        )
+        XCTAssertThrowsError(try library.remember([heard], now: now))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: voices.path)
+        XCTAssertEqual(try library.rememberWaiting(now: now), 2)
+        XCTAssertEqual(names(two), ["Maya", "Maya"])
+    }
+
+    func testAMergedPersonCanBeSplitAgainAndTheFileStaysWhole() throws {
+        func reread() -> [YapVoiceprintProfile] {
+            let store = YapVoiceprintStore(directory: folder.appendingPathComponent("voices"))
+            XCTAssertNil(store.storageProblem)
+            return store.profiles(privacyLockEnabled: false)
+        }
+        // Which of the two is kept, and which of the two is split off, makes no difference.
+        for (n, (kept, dropped)) in [("Maya", "M."), ("M.", "Maya")].enumerated() {
+            for splitsBoth in [false, true] {
+                for splitsKept in [false, true] {
+                    try? FileManager.default.removeItem(at: folder.appendingPathComponent("voices"))
+                    try? FileManager.default.removeItem(at: folder.appendingPathComponent("people"))
+                    store.saveTurns([])
+                    let library = try library()
+                    let other = try meeting("Ben", day: 5, [("Speaker 1", 60, axis(20))], into: library)
+                    let one = try meeting("One", day: 3, [("Speaker 1", 60, axis(1))], into: library)
+                    let two = try meeting("Two", day: 2, [("Speaker 1", 60, axis(2))], into: library)
+                    let called = [other: "Ben", one: "Maya", two: "M."]
+                    for card in library.contents(now: now).cards {
+                        let id = try XCTUnwrap(UUID(uuidString: card.voices[0].conversationID))
+                        _ = try library.name(card, XCTUnwrap(called[id]), heard: [card.id], now: now)
+                    }
+                    let people = library.contents(now: now).people
+                    try library.merge(XCTUnwrap(people.first { $0.name == dropped }), into: XCTUnwrap(people.first { $0.name == kept }))
+                    XCTAssertEqual(reread().first { $0.displayName == kept }?.sampleCount, 2)
+
+                    let merged = try XCTUnwrap(library.contents(now: now).people.first { $0.name == kept })
+                    let keptMeeting = kept == "Maya" ? one : two, droppedMeeting = kept == "Maya" ? two : one
+                    let gone: Set<UUID> = splitsBoth ? [one, two] : [splitsKept ? keptMeeting : droppedMeeting]
+                    try library.split(merged, conversations: gone, now: now)
+                    let after = reread(), label = "\(n) \(splitsBoth) \(splitsKept)"
+                    XCTAssertEqual(Set(after.map(\.displayName)), splitsBoth ? ["Ben"] : ["Ben", kept], label)
+                    if !splitsBoth {
+                        // Nothing of the voice that was split off is left in it.
+                        let left = splitsKept ? droppedMeeting : keptMeeting
+                        XCTAssertEqual(after.first { $0.displayName == kept }?.centroid, axis(left == one ? 1 : 2), label)
+                        XCTAssertEqual(after.first { $0.displayName == kept }?.sampleCount, 1, label)
+                    }
+                    XCTAssertEqual(after.first { $0.displayName == "Ben" }?.centroid, axis(20), label)
+                }
+            }
+        }
+    }
+
+    func testAPersonLeftWithOnlyAMacsVoiceIsStillReadable() throws {
+        let directory = folder.appendingPathComponent("voices")
+        let voices = YapVoiceprintStore(directory: directory)
+        try voices.optIn()
+        let here = try voices.confirm(name: "Maya", embedding: axis(1), now: now).profile
+        // As a Mac sends one: without a version.
+        let mac = try XCTUnwrap(YapVoiceprintProfile(displayName: "M.", centroid: axis(2), updatedAt: now, syncVersion: 0))
+        try voices.merge(remote: [mac])
+        try voices.merge(mac.id, into: here.id, now: now)
+        try voices.relearn(id: here.id, from: [], now: now)
+        let reread = YapVoiceprintStore(directory: directory)
+        XCTAssertNil(reread.storageProblem)
+        XCTAssertEqual(reread.profiles(privacyLockEnabled: false).map(\.centroid), [axis(2)])
+        // Whoever was made part of somebody is not somebody else at the next sync.
+        let again = try XCTUnwrap(YapVoiceprintProfile(displayName: "Cy", centroid: axis(5), updatedAt: now))
+        try reread.merge(remote: [again])
+        try reread.merge(again.id, into: here.id, now: now)
+        try reread.merge(remote: [again])
+        XCTAssertEqual(reread.profiles(privacyLockEnabled: false).count, 1)
+        XCTAssertEqual(reread.profiles(privacyLockEnabled: false).first?.sampleCount, 2)
+    }
+
     // MARK: Privacy Lock
 
     func testPrivacyLockLeavesNothingToSeeOrDo() throws {
@@ -440,6 +658,148 @@ final class YapPeopleVoicesTests: XCTestCase {
         XCTAssertEqual(Set(store.loadSettings().vocabulary.filter { !$0.isDeleted }.map(\.replacement)), ["Kubernetes", "Super base", "Yap"])
     }
 
+    func testRevertingAMomentLeavesWhatTheIPhoneHeardItself() throws {
+        let mine = YapTranscriptTurn(speaker: "Speaker", text: "We ship the new build on Friday morning", timestamp: now, source: .ambient)
+        store.saveTurns([mine])
+        let theirs = YapTranscriptTurn(
+            speaker: "Maya", text: "We ship the new build on Friday morning then", timestamp: now.addingTimeInterval(0.4), source: .ambient, origin: .mac
+        )
+        var next = snapshot
+        next.turns = YapOneRoomDeduplicator.linking([mine, theirs])
+        XCTAssertEqual(next.turns.first { $0.id == mine.id }?.duplicateOfTurnID, theirs.id, "the Mac's is the clearer one")
+        let journal = journal()
+        let id = try XCTUnwrap(sync(next, journal))
+        XCTAssertEqual(store.loadTurns().withoutOneRoomDuplicates.map(\.id), [theirs.id])
+        let receipt = try XCTUnwrap(journal.receipts(now: now).first)
+        try journal.revert(id, items: Set(receipt.items.map(\.id)), now: now)
+        XCTAssertEqual(store.loadTurns(), [mine])
+        XCTAssertEqual(store.loadTurns().withoutOneRoomDuplicates.map(\.id), [mine.id], "and it is shown again")
+        XCTAssertEqual(store.loadSyncState().deletedTurnIds, [theirs.id])
+        // Deleting a sentence is another matter: then both versions of it go.
+        store.saveTurns(next.turns)
+        store.deleteTurns(ids: [theirs.id])
+        XCTAssertTrue(store.loadTurns().isEmpty)
+    }
+
+    /// A sync that touches one of each, to be taken back whole.
+    private func mixedSync(_ journal: YapSyncJournal) throws -> (id: UUID, items: Set<String>, before: YapSyncSnapshot, person: YapVoiceprintProfile) {
+        let word = entry("Supabase")
+        save(YapSyncSnapshot(vocabulary: [word]))
+        let before = snapshot
+        var next = before
+        next.vocabulary = [entry("Super base", id: word.id, at: now)]
+        next.learned = [YapLearnedCorrection(heard: "cloud", intended: "Claude", updatedAt: now)]
+        next.history = [YapDictationItem(rawText: "hi", formattedText: "Hi.", createdAt: now)]
+        next.turns = [YapTranscriptTurn(speaker: "Maya", text: "hello there", timestamp: now, origin: .mac)]
+        let voices = YapVoiceprintStore(directory: folder.appendingPathComponent("voices"))
+        try voices.optIn()
+        try voices.merge(remote: [XCTUnwrap(YapVoiceprintProfile(displayName: "Maya", centroid: axis(1), updatedAt: now))])
+        let person = try XCTUnwrap(voices.profiles(privacyLockEnabled: false).first)
+        let items = YapSyncJournal.changes(from: before, to: next) + YapSyncJournal.changes(from: [], to: [person])
+        let id = try XCTUnwrap(journal.record(items, deviceID: "mac", deviceName: "Mac", deviceSymbol: "", trust: .ownDevice, now: now))
+        save(next)
+        return (id, Set(items.map(\.id)), before, person)
+    }
+
+    private func assertTakenBack(_ before: YapSyncSnapshot, _ stage: String) {
+        XCTAssertEqual(store.loadSettings().vocabulary.map(\.replacement), before.vocabulary.map(\.replacement), stage)
+        XCTAssertTrue(store.loadActiveLearnedCorrections().isEmpty, stage)
+        XCTAssertTrue(store.loadHistory().isEmpty, stage)
+        XCTAssertTrue(store.loadTurns().isEmpty, stage)
+        XCTAssertTrue(YapVoiceprintStore(directory: folder.appendingPathComponent("voices")).profiles(privacyLockEnabled: false).isEmpty, stage)
+    }
+
+    func testARevertThatIsCutShortIsFinishedTheNextTime() throws {
+        for stage in YapSyncJournal.Stage.allCases {
+            for part in ["sync", "voices", "shared"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(part)) }
+            defaults.removePersistentDomain(forName: suite)
+            store = YapSharedStore(
+                customContainerURL: folder.appendingPathComponent("shared", isDirectory: true), customDefaults: defaults, enableDarwinNotifications: false
+            )
+            let first = journal()
+            let (id, items, before, _) = try mixedSync(first)
+            first.onStage = { if $0 == stage { throw YapSyncJournal.Interruption() } }
+            XCTAssertThrowsError(try first.revert(id, items: items, now: now))
+
+            // Privacy Lock is on when Yap is opened again: that waits.
+            let second = journal()
+            isLocked = true
+            XCTAssertEqual(try second.receipts(now: now).first?.status, .added, "\(stage)")
+            isLocked = false
+            XCTAssertEqual(try second.receipts(now: now).first?.status, .reverted, "\(stage)")
+            assertTakenBack(before, "\(stage)")
+            // It is done once.
+            let settled = store.loadSettings()
+            XCTAssertEqual(try second.revert(id, items: items, now: now).done, [])
+            XCTAssertEqual(store.loadSettings(), settled)
+        }
+    }
+
+    func testAnEditMadeAfterARevertWasCutShortStays() throws {
+        let first = journal()
+        let (id, items, before, _) = try mixedSync(first)
+        first.onStage = { if $0 == .written { throw YapSyncJournal.Interruption() } }
+        XCTAssertThrowsError(try first.revert(id, items: items, now: now))
+        var mine = snapshot
+        mine.vocabulary = [entry("Superbase", id: before.vocabulary[0].id, at: now.addingTimeInterval(9))]
+        save(mine)
+        let receipt = try XCTUnwrap(journal().receipts(now: now).first)
+        XCTAssertEqual(store.loadSettings().vocabulary.map(\.replacement), ["Superbase"])
+        XCTAssertEqual(receipt.items.filter { $0.status == .added }.map(\.title), ["Super base"], "and is not said to be reverted")
+    }
+
+    func testARevertThatFailsHalfwayIsPutBack() throws {
+        let journal = journal()
+        let (id, items, _, _) = try mixedSync(journal)
+        let before = snapshot
+        // The words can be saved and the voices cannot.
+        let voices = folder.appendingPathComponent("voices")
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: voices.path)
+        XCTAssertThrowsError(try journal.revert(id, items: items, now: now))
+        XCTAssertEqual(snapshot, before)
+        XCTAssertEqual(try journal.receipts(now: now).first?.status, .added)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: voices.path)
+        XCTAssertEqual(try journal.revert(id, items: items, now: now).done, items)
+        XCTAssertEqual(try journal.receipts(now: now).first?.status, .reverted)
+
+        // The journal itself cannot be written: then nothing is begun.
+        let word = try XCTUnwrap(items.first { $0.hasPrefix("word-") }), settings = store.loadSettings()
+        let sync = folder.appendingPathComponent("sync")
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: sync.path)
+        XCTAssertThrowsError(try journal.keep(id, items: [word], now: now))
+        XCTAssertEqual(store.loadSettings(), settings)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sync.path)
+    }
+
+    func testAfterThirtyDaysAReceiptIsGoneFromTheFileWhateverItsState() throws {
+        let word = entry("Supabase")
+        save(YapSyncSnapshot(vocabulary: [word]))
+        let journal = journal()
+        let held = try XCTUnwrap(sync(YapSyncSnapshot(vocabulary: [entry("Super base", id: word.id, at: now)]), journal, trust: .otherPerson))
+        XCTAssertEqual(try journal.receipts(now: now.addingTimeInterval(30 * 86_400)).map(\.status), [.needsReview])
+        let file = folder.appendingPathComponent("sync/\(YapSyncJournal.fileName)"), full = try Data(contentsOf: file)
+        XCTAssertTrue(String(decoding: full, as: UTF8.self).contains("Super base"))
+        let late = now.addingTimeInterval(30 * 86_400 + 1)
+        func assertGone(_ line: UInt = #line) throws {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertFalse(text.contains("Super base") || text.contains("Supabase") || text.contains("Raj’s Mac"), line: line)
+        }
+        // Looked at, with Privacy Lock on or off; asked to; or decided about.
+        isLocked = true
+        XCTAssertTrue(try journal.receipts(now: late).isEmpty)
+        try assertGone()
+        isLocked = false
+        try full.write(to: file)
+        try journal.removeExpired(now: late)
+        try assertGone()
+        try full.write(to: file)
+        XCTAssertThrowsError(try journal.keep(held, items: ["word-\(word.id.uuidString)"], now: late)) {
+            XCTAssertEqual($0 as? YapSyncJournalError, .expired)
+        }
+        try assertGone()
+        XCTAssertEqual(store.loadSettings().vocabulary.map(\.replacement), ["Supabase"])
+    }
+
     func testAnEditMadeSinceIsAskedAboutFirst() throws {
         let word = entry("Supabase")
         save(YapSyncSnapshot(vocabulary: [word]))
@@ -490,8 +850,6 @@ final class YapPeopleVoicesTests: XCTestCase {
             YapSyncJournal.changes(from: snapshot, to: theirs).filter { YapSyncJournal.isHeld($0, from: .otherPerson) }, deviceID: "mac",
             deviceName: "", deviceSymbol: "", trust: .otherPerson, now: now
         ))
-        // A held change waits for longer than thirty days.
-        XCTAssertEqual(try journal.receipts(now: now.addingTimeInterval(90 * 86_400)).count, 1)
         try journal.keep(id, items: ["word-\(word.id.uuidString)"], now: now)
         try journal.revert(id, items: ["word-\(gone.id.uuidString)"], now: now)
         XCTAssertEqual(store.loadSettings().vocabulary.filter { !$0.isDeleted }.map(\.replacement), ["Super base", "Kubernetes", "Yap"])
@@ -563,6 +921,19 @@ final class YapPeopleVoicesTests: XCTestCase {
         let sync = try source("Yap/Services/YapSyncManager.swift")
         let receipt = try XCTUnwrap(sync.range(of: "try journal.record("))
         XCTAssertLessThan(receipt.lowerBound, try XCTUnwrap(sync.range(of: "store.saveHistory(merged.history)")).lowerBound)
+        // Nor is a voice worked out for a meeting that ends under Privacy Lock.
+        let settle = try XCTUnwrap(app.range(of: "private func settleSpeakers(ofMeeting"))
+        let ending = app[settle.upperBound...].prefix(4_000)
+        let gate = try XCTUnwrap(ending.range(of: "if !settings.privacyLockEnabled {"))
+        XCTAssertLessThan(gate.lowerBound, try XCTUnwrap(ending.range(of: "session.heardVoices(")).lowerBound)
+        XCTAssertTrue(ending.contains("if !settings.privacyLockEnabled, people.remember(voices)"))
+        // The app hears of every change of scene, and nobody but a kept voice opts in.
+        XCTAssertTrue(try source("Yap/YapApp.swift").contains("model.people.sceneChanged(to:"))
+        let people = try source("Yap/Services/YapPeopleModel.swift")
+        XCTAssertEqual(people.components(separatedBy: "setRemembersVoices(").count, 3, "the switch, and what it calls")
+        XCTAssertTrue(people.contains("if !on { cancelBoost() }"))
+        let recording = try XCTUnwrap(people.range(of: "func startBoost()")), rest = people[recording.upperBound...]
+        XCTAssertFalse(rest.prefix(upTo: try XCTUnwrap(rest.range(of: "private func learn(")).lowerBound).contains("RemembersVoices"))
         // The voices are in the app's own container, and nowhere the keyboard can reach.
         let model = try source("Yap/Services/YapPeopleModel.swift")
         XCTAssertTrue(model.contains(".applicationSupportDirectory"))

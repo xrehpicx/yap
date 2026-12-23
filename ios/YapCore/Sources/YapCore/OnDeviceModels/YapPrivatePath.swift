@@ -39,9 +39,17 @@ final class YapPrivateFolder {
         var modified: Date
     }
 
+    /// When a file can be opened. The numbers are the kernel's.
+    enum Protection: Int32, Sendable {
+        /// `FileProtectionType.completeUnlessOpen`: not while the iPhone is locked, though a new one
+        /// can be made then. For voices, and for what a sync changed.
+        case unlessOpen = 2
+        /// `FileProtectionType.completeUntilFirstUserAuthentication`: also in the background, once
+        /// the iPhone has been unlocked since it was started.
+        case untilFirstUnlock = 3
+    }
+
     private static let draftSuffix = ".tmp"
-    /// The kernel's number for `FileProtectionType.completeUntilFirstUserAuthentication`.
-    private static let protectionClass: Int32 = 3
 
     private let descriptor: Int32
 
@@ -142,7 +150,7 @@ final class YapPrivateFolder {
 
     /// Writes a file in one piece: the new one takes the old one's place when it is complete.
     /// Throws when something that is not a plain file has the name.
-    func write(_ data: Data, to name: String) throws {
+    func write(_ data: Data, to name: String, protection: Protection) throws {
         _ = try file(name)
         // A name of its own: the app and the keyboard may write at the same time.
         let draft = "\(name).\(UUID().uuidString)\(Self.draftSuffix)"
@@ -151,10 +159,8 @@ final class YapPrivateFolder {
         }
         defer { close(opened) }
         do {
-            // Before there is anything in it. A disk without protection classes is not an iPhone's.
-            guard fcntl(opened, F_SETPROTECTIONCLASS, Self.protectionClass) == 0 || errno == ENOTSUP || errno == ENOTTY else {
-                throw Problem.unusable
-            }
+            // Before there is anything in it.
+            try Self.protect(opened, protection)
             try FileHandle(fileDescriptor: opened, closeOnDealloc: false).write(contentsOf: data)
             try Self.call { fsync(opened) }
             _ = try file(name)
@@ -163,6 +169,15 @@ final class YapPrivateFolder {
             try? remove(draft)
             throw error
         }
+    }
+
+    private static func protect(_ file: Int32, _ protection: Protection) throws {
+        if fcntl(file, F_GETPROTECTIONCLASS) == protection.rawValue { return }
+        guard fcntl(file, F_SETPROTECTIONCLASS, protection.rawValue) != 0 else { return }
+        #if os(iOS) && !targetEnvironment(simulator)
+        throw Problem.unusable
+        #endif
+        // A Mac's disk, and so the Simulator's, may have no protection classes or refuse one.
     }
 
     /// Removes a file, or a link and not what it leads to. Never a folder.

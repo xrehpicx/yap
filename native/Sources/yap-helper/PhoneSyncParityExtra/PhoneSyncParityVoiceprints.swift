@@ -243,6 +243,13 @@ struct PhoneSyncVoiceprintLedger {
         return applied.map(\.record)
     }
 
+    /// Takes over what the profiles are now: a voice that has changed or gone here is not kept as it
+    /// was until an iPhone next asks.
+    func refresh() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        _ = try update(from: "") { $0 }
+    }
+
     private func readLedger() throws -> [Item] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         return try JSONDecoder().decode([Item].self, from: Data(contentsOf: url))

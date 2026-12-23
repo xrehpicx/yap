@@ -154,10 +154,28 @@ public final class YapPeopleStore: @unchecked Sendable {
             guard let folder = try YapPrivateFolder.open(directory, creating: true) else { throw YapPrivateFolder.Problem.unusable }
             try folder.removeDrafts(of: Self.fileName)
             try? folder.excludeFromBackup()
-            try folder.write(JSONEncoder().encode(after), to: Self.fileName)
+            try folder.write(JSONEncoder().encode(after), to: Self.fileName, protection: .unlessOpen)
             loaded = after
             return value
         }
+    }
+
+    /// Deletes every voice, and whether guesses about them were right. Once this returns there is
+    /// none left on disk, half written ones included. A damaged file, which may have voices in it
+    /// all the same, goes whole.
+    public func forgetVoices() throws {
+        do {
+            try change { content in
+                content.voices = []
+                content.answers = [:]
+            }
+        } catch is DecodingError {
+            try lock.withLock {
+                try YapPrivateFolder.open(directory)?.remove(Self.fileName)
+                loaded = nil
+            }
+        }
+        try lock.withLock { try YapPrivateFolder.open(directory)?.removeDrafts(of: Self.fileName) }
     }
 
     /// Lets go of what was read.

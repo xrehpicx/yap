@@ -133,6 +133,36 @@ enum SpeakerOperationJournal {
         }
     }
 
+    private static func isDisplaced(_ voice: SpeakerOperation.DisplacedVoice, from sessions: Set<String>) -> Bool {
+        [voice.sample.meetingId, voice.replacedBy?.meetingId].contains { $0.map(sessions.contains) == true }
+    }
+
+    static func hasDisplacedVoices(of sessions: Set<String>, in dir: URL) -> Bool {
+        // Few journals have any, and each line has a whole transcript in it.
+        guard let folder = try? SessionFolder(dir), let data = try? folder.read(fileName), data.range(of: Data("displacedVoices".utf8)) != nil
+        else { return false }
+        return load(in: dir).contains { $0.inverse?.displacedVoices?.contains { isDisplaced($0, from: sessions) } == true }
+    }
+
+    /// Takes voices of these conversations out of what `undo` would put back. Every line stays, and
+    /// one that cannot be read as it is. The caller holds the session's lock.
+    static func forgetDisplacedVoices(of sessions: Set<String>, in dir: URL) throws {
+        let folder = try SessionFolder(dir)
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var out = Data()
+        for raw in try folder.read(fileName).split(separator: 0x0A) {
+            var line = Data(raw)
+            if var operation = try? decoder.decode(SpeakerOperation.self, from: line),
+               operation.inverse?.displacedVoices?.contains(where: { isDisplaced($0, from: sessions) }) == true {
+                operation.inverse?.displacedVoices?.removeAll { isDisplaced($0, from: sessions) }
+                line = try encoder.encode(operation)
+            }
+            out += line + Data([0x0A])
+        }
+        try folder.write(out, to: fileName)
+    }
+
     /// Operations nobody has taken back.
     static func standing(_ operations: [SpeakerOperation]) -> [SpeakerOperation] {
         let undone = Set(operations.compactMap(\.undoes))
@@ -596,7 +626,8 @@ struct SpeakerSort {
                 if enrollingVoice {
                     voices = try voicesAfterEnrolling(speaker, as: person, in: found, entries: known, operation: &operation)
                 } else if creatingProfile, !known.contains(where: { $0.name.caseInsensitiveCompare(person) == .orderedSame }) {
-                    let made = SpeakerVoiceprintStore.Entry(name: person, updatedAt: stamp())
+                    let made = SpeakerVoiceprintStore.Entry(
+                        name: person, updatedAt: stamp(), ambientSessionId: found.doc.isAmbient ? found.doc.id : nil)
                     operation.inverse?.createdProfileId = made.id
                     voices = known + [made]
                 }
@@ -641,11 +672,16 @@ struct SpeakerSort {
         }
         let after = SpeakerVoiceprintStore.enrolling(
             name: person, embedding: voice, sourceLabel: session.doc.title, meetingId: session.doc.id,
-            speakerId: speaker.id, in: entries).map(SpeakerVoiceprintStore.asSaved) ?? entries
+            speakerId: speaker.id, fromAmbient: session.doc.isAmbient ? true : nil, in: entries)
+            .map(SpeakerVoiceprintStore.asSaved) ?? entries
         let samplesBefore = Set(entries.flatMap(\.samples).map(\.id))
         let displaced = entries.flatMap { entry -> [SpeakerOperation.DisplacedVoice] in
             let kept = after.first { $0.id == entry.id }?.samples ?? []
             return entry.samples.enumerated().compactMap { index, sample in
+                // This journal is sealed with its own conversation and no other: a sample from
+                // another Ambient one is not written into it, and does not come back with `undo`.
+                guard sample.meetingId == session.doc.id
+                        || (sample.fromAmbient ?? AmbientVoiceTraces.mark(sample.meetingId, root: root)) != true else { return nil }
                 let now = kept.first { $0.id == sample.id }
                 return now == sample ? nil : .init(index: index, sample: sample, replacedBy: now)
             }
@@ -1031,7 +1067,8 @@ struct SpeakerSort {
             for voice in overwritten {
                 if let at = samples.firstIndex(where: { $0.id == voice.sample.id }) { samples[at] = voice.sample }
             }
-            for voice in displaced where voice.replacedBy == nil && samples.count < SpeakerVoiceprintStore.maxSamplesPerProfile
+            for voice in displaced where voice.replacedBy == nil && !AmbientVoiceTraces.isSealed(voice.sample.meetingId, root: root)
+                && samples.count < SpeakerVoiceprintStore.maxSamplesPerProfile
                 && !samples.contains(where: { $0.id == voice.sample.id }) {
                 samples.insert(voice.sample, at: min(voice.index, samples.count))
             }

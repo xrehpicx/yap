@@ -234,6 +234,12 @@ private struct YapYouCard: View {
                 }
             }
             status
+            if !people.contents.remembersVoices, people.canBoost, !people.boost.isBusy {
+                Text("Keeping your voice turns on Remember Voices. Until it is saved, nothing changes.")
+                    .font(.yap(12, relativeTo: .caption1))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 // The Mac listens for commands and searches by voice. The iPhone names you.
                 ForEach([

@@ -284,6 +284,21 @@ public final class YapSharedStore: @unchecked Sendable {
         rememberDeletedTurns(ids + copies)
     }
 
+    /// Takes back turns a sync brought, and nothing else: they are gone, and no later sync brings
+    /// them back. What this iPhone heard of the same sentence was hidden behind them. It is the
+    /// user's own, so it stays, is not taken for deleted, and is shown again.
+    func takeBackSyncedTurns(ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let gone = Set(ids)
+        saveTurns(loadTurns().compactMap { turn in
+            guard !gone.contains(turn.id) else { return nil }
+            var kept = turn
+            if let original = kept.duplicateOfTurnID, gone.contains(original) { kept.duplicateOfTurnID = nil }
+            return kept
+        })
+        rememberDeletedTurns(ids)
+    }
+
     private func rememberDeletedTurns(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
         var sync = loadSyncState()
