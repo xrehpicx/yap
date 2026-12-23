@@ -894,9 +894,9 @@ final class YapBuild7IntegrationTests: XCTestCase {
         let firstGuard = try XCTUnwrap(offering.range(of: "guard "))
         XCTAssertTrue(offering[firstGuard.upperBound...].hasPrefix("active?.usesPairedMac != false,"))
         XCTAssertTrue(speech.contains("if usesPairedMac {\n            pairedMacCompute?.prewarm()\n        }"))
-        // The app's own dictations do not ask for it to be switched off, but for those into a note.
+        // The app's own dictations do not ask for it to be switched off, but for those into a note and Murmurs.
         let bridge = try appSource("Yap/Services/YapDictationBridge.swift")
         XCTAssertEqual(bridge.components(separatedBy: "usesPairedMac").count - 1, 1)
-        XCTAssertTrue(bridge.contains("usesPairedMac: note == nil,"))
+        XCTAssertTrue(bridge.contains("usesPairedMac: note == nil && onMurmur == nil,"))
     }
 }

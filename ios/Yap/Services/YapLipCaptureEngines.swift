@@ -25,6 +25,8 @@ struct YapLipObservation: Sendable {
     var contours: [[YapLipPoint]] = []
     /// Width over height of the picture as it is shown.
     var aspect: Double = 0.75
+    /// Where the face looks, for Glance Repair. Only when that is on, and only ARKit can tell.
+    var gaze: YapGlanceRay?
 }
 
 /// Where a source hands over what it has. Called on the source's own queues.
@@ -384,6 +386,7 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
     private let events: YapLipSourceEvents
     private let session = ARSession()
     private let reader: YapLipVisionReader?
+    private let followsGaze: Bool
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.lip-arkit", qos: .userInteractive)
     // On `queue`.
     private var mouthLoop: [Int]?
@@ -401,8 +404,9 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
         (.mouthShrugLower, .mouthShrugLower), (.mouthShrugUpper, .mouthShrugUpper), (.tongueOut, .tongueOut)
     ]
 
-    init(comparesWithVision: Bool, events: YapLipSourceEvents) {
+    init(comparesWithVision: Bool, followsGaze: Bool, events: YapLipSourceEvents) {
         self.events = events
+        self.followsGaze = followsGaze
         reader = comparesWithVision ? YapLipVisionReader() : nil
         super.init()
         session.delegate = self
@@ -459,6 +463,7 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
                 latencyMilliseconds: max(uptime() - timestamp, 0) * 1_000
             )
             observation.contours = [mouth(of: face, in: frame.camera, orientation)]
+            if followsGaze, orientation == .portrait { observation.gaze = gaze(of: face, seenBy: frame.camera) }
         }
         events.observed(observation)
 
@@ -472,6 +477,17 @@ final class YapLipTrueDepthSource: NSObject, YapLipSource, ARSessionDelegate, @u
 
     func session(_ session: ARSession, didFailWithError error: Error) {
         events.failed("Face tracking stopped. Close and open lip-reading again.")
+    }
+
+    /// In the camera's own axes, which `YapGlanceProjection` knows.
+    private func gaze(of face: ARFaceAnchor, seenBy camera: ARCamera) -> YapGlanceRay {
+        let place = camera.transform.inverse * face.transform
+        func seen(_ point: simd_float4) -> SIMD3<Double> {
+            let point = place * point
+            return SIMD3(Double(point.x), Double(point.y), Double(point.z))
+        }
+        let eyes = (face.leftEyeTransform.columns.3 + face.rightEyeTransform.columns.3) / 2
+        return YapGlanceRay(eyes: seen(eyes), target: seen(simd_float4(face.lookAtPoint, 1)))
     }
 
     private func mouth(of face: ARFaceAnchor, in camera: ARCamera, _ orientation: YapLipPictureOrientation) -> [YapLipPoint] {

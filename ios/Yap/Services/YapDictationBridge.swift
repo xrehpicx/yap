@@ -333,6 +333,8 @@ final class YapAppModel: ObservableObject {
         var isIsland: Bool = false
         /// The note it is spoken into. Its words go there and nowhere else.
         var note: YapNoteDictation?
+        /// It is a Murmur: its words go here and nowhere else. `nil` when there will be none.
+        var onMurmur: (@MainActor (String?) -> Void)?
         /// When the microphone closed; `nil` while it is recording.
         var endedAt: Date?
 
@@ -613,6 +615,7 @@ final class YapAppModel: ObservableObject {
         vibes.attach(to: self)
         YapVisualCaptureService.shared.attach(to: self)
         YapDeckMeter.shared.attach(to: self)
+        YapMurmurService.shared.attach(to: self)
         // Audio kept for a meeting that is no longer here goes, and the oldest when
         // there is too much of it.
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
@@ -1277,7 +1280,8 @@ final class YapAppModel: ObservableObject {
         autoStops: Bool = true,
         startedAt: Date? = nil,
         touchDownUptime: TimeInterval? = nil,
-        note: YapNoteDictation? = nil
+        note: YapNoteDictation? = nil,
+        onMurmur: (@MainActor (String?) -> Void)? = nil
     ) {
         if isDictating {
             // The same keyboard request arriving twice (URL plus Darwin command) is one dictation.
@@ -1289,7 +1293,10 @@ final class YapAppModel: ObservableObject {
             if let previous = context?.requestId {
                 publishSession(status: .idle, requestId: previous)
             }
-            if let context { raisedDictations.settle(context.id) }
+            if let context {
+                raisedDictations.settle(context.id)
+                context.onMurmur?(nil)
+            }
         }
 
         context = DictationContext(
@@ -1300,7 +1307,8 @@ final class YapAppModel: ObservableObject {
             isSandbox: isSandbox,
             onSandboxResult: onSandboxResult,
             isIsland: isIsland,
-            note: note
+            note: note,
+            onMurmur: onMurmur
         )
         finishCountdown = nil
         dictationStartWasHeard = false
@@ -1321,7 +1329,7 @@ final class YapAppModel: ObservableObject {
         // none of that is waited for when they stop. Not while a paired Mac is taking the
         // dictation as a stream and "Skip Eager iPhone Model Load" is on: the Mac cleans
         // it up, and these are loaded only if it lets go.
-        if note != nil {
+        if note != nil || onMurmur != nil {
             // Never on a Mac: this iPhone will be the one to clean it up.
             YapNeuralPipeline.prewarmForDictation(settings: settings)
         } else if sync.skipsEagerLocalModelLoad {
@@ -1334,8 +1342,8 @@ final class YapAppModel: ObservableObject {
 
         if requestId != nil {
             publishSession(status: .listening, requestId: requestId)
-            extendVoiceBridge()
         }
+        if requestId != nil || onMurmur != nil { extendVoiceBridge() }
 
         // The Action Button is press to start, press again to stop; a long quiet after speech
         // is only its safety net. An auto-listen that hears nothing gives up quietly; a
@@ -1372,7 +1380,8 @@ final class YapAppModel: ObservableObject {
             livePartials: !isIsland,
             // What is said into a note stays on this iPhone, whatever Settings → Compute says.
             // Audio that was on its way to a Mac would still get there after Privacy Lock came on.
-            usesPairedMac: note == nil,
+            // Nor does a Murmur leave it.
+            usesPairedMac: note == nil && onMurmur == nil,
             touchDownUptime: touchDownUptime,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
@@ -1383,7 +1392,8 @@ final class YapAppModel: ObservableObject {
                 if source == .actionButton {
                     YapHaptics.medium()
                 }
-                self.dictationStartWasHeard = self.playSound(.start(source: source, trigger: trigger))
+                // A Murmur is for where nothing is to be heard.
+                self.dictationStartWasHeard = onMurmur == nil && self.playSound(.start(source: source, trigger: trigger))
             },
             onFinishing: { [weak self] in
                 self?.dictationMoments.send(.recordingEnded)
@@ -1473,6 +1483,7 @@ final class YapAppModel: ObservableObject {
         if let note = context?.note {
             notes.endDictation(note)
         }
+        let onMurmur = context?.onMurmur
         context = nil
         showsReturnToAppHint = false
         isDictating = false
@@ -1482,6 +1493,17 @@ final class YapAppModel: ObservableObject {
         if let requestId {
             publishSession(status: .idle, requestId: requestId)
         }
+        onMurmur?(nil)
+    }
+
+    /// Murmur: a dictation that lifting the iPhone to the ear started over a text field. Privacy Lock
+    /// throws it away as it does any that was raised.
+    ///
+    /// Its words are handed to `onWords` and are in no history, on no clipboard and on no Mac: they
+    /// may be thrown away on the keyboard yet.
+    func startMurmur(onWords: @escaping @MainActor (String?) -> Void) {
+        startDictation(source: .keyboard, trigger: .hold, onMurmur: onWords)
+        dictationWasRaised()
     }
 
     /// The recognizer has handed over what it heard. The text now goes through the pipeline
@@ -1614,6 +1636,7 @@ final class YapAppModel: ObservableObject {
         if let requestId = finishing.context.requestId {
             publishSession(status: .idle, requestId: requestId)
         }
+        finishing.context.onMurmur?(nil)
     }
 
     private func deliverDictation(
@@ -1651,6 +1674,11 @@ final class YapAppModel: ObservableObject {
             if isHeard, !formatted.isEmpty {
                 YapHaptics.success()
             }
+            return
+        }
+
+        if let onMurmur = context.onMurmur {
+            onMurmur(context.textForDelivery(formatted))
             return
         }
 
@@ -1751,6 +1779,7 @@ final class YapAppModel: ObservableObject {
         } else {
             dictationStatusBanner = message
         }
+        failed?.onMurmur?(nil)
         yapLog(.app, "dictation.fail", ["source": failed?.source.rawValue, "request": failed?.requestId])
         if let requestId = failed?.requestId {
             publishSession(status: .error, requestId: requestId, error: message)

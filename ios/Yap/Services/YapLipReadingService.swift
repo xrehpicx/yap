@@ -34,6 +34,7 @@ final class YapLipPipeline: @unchecked Sendable {
         var energy = 0.0
         var hasFace = false
         var isInLine = false
+        var gaze: YapGlanceRay?
     }
 
     enum Event: Sendable {
@@ -79,6 +80,7 @@ final class YapLipPipeline: @unchecked Sendable {
             if engine == lead {
                 state.snapshot.hasFace = observation.frame != nil
                 state.snapshot.energy = observation.frame?.energy ?? 0
+                state.snapshot.gaze = observation.gaze
             }
             if let taken = observation.frame, var endpointer = state.endpointers[engine] {
                 let (frame, event) = endpointer.ingest(taken)
@@ -193,8 +195,22 @@ final class YapLipReadingService: ObservableObject {
     @Published private(set) var plan = YapLipEnginePlan(engines: [], isDemo: false, notice: nil)
     @Published private(set) var status: Status = .idle
     @Published private(set) var candidates: [YapLipCandidate] = [] {
-        didSet { candidatesChangedAt = Date() }
+        didSet {
+            candidatesChangedAt = Date()
+            guard candidates.isEmpty else { return }
+            sentence = nil
+            readings = []
+        }
     }
+    /// Lip Sync Taps: the letters tapped for this line.
+    @Published private(set) var taps = YapLipSyncTaps()
+    /// Glance Repair: the likeliest sentence, word by word. `nil` while that is off.
+    @Published private(set) var sentence: YapGlanceSentence?
+    let glance = YapGlanceTracker()
+    /// All that the line may have been, for as many letters as are tapped.
+    private var readings: [YapLipCandidate] = []
+    private var homophenes: YapLipHomophenes?
+    private var isLoadingHomophenes = false
     private var candidatesChangedAt = Date.distantPast
     @Published private(set) var verdict: YapLipBenchmarkVerdict?
     /// What came of the last line, when it was no sentence.
@@ -267,6 +283,7 @@ final class YapLipReadingService: ObservableObject {
         stop()
         calibration = nil
         candidates = []
+        taps.clear()
         verdict = nil
         note = nil
         toast = nil
@@ -285,6 +302,7 @@ final class YapLipReadingService: ObservableObject {
         lineNumber += 1
         if app?.settings.privacyLockEnabled == true, calibration != nil { endCalibration() }
         candidates = []
+        taps.clear()
         refreshCalibration()
     }
 
@@ -344,10 +362,12 @@ final class YapLipReadingService: ObservableObject {
         demoPhrase = nil
         status = .idle
         live.snapshot = YapLipPipeline.Snapshot()
+        glance.forget()
     }
 
     private func restart() {
         candidates = []
+        taps.clear()
         verdict = nil
         note = nil
         guard status != .idle else { return }
@@ -397,7 +417,9 @@ final class YapLipReadingService: ObservableObject {
             }
             source = YapLipDemoSource(engines: plan.engines, events: events) { [demoScript] in demoScript.next() }
         } else if plan.engines.contains(.arkitTrueDepth) {
-            source = YapLipTrueDepthSource(comparesWithVision: plan.engines.contains(.visionVisual), events: events)
+            source = YapLipTrueDepthSource(
+                comparesWithVision: plan.engines.contains(.visionVisual), followsGaze: repairsByGlance, events: events
+            )
         } else {
             source = YapLipCameraSource(events: events)
         }
@@ -406,6 +428,7 @@ final class YapLipReadingService: ObservableObject {
         preview = source.preview
         source.start()
         status = .running
+        if repairsByGlance { loadHomophenes() }
         yapLog(.app, "lip.start", ["engines": plan.engines.map(\.rawValue).joined(separator: "+"), "demo": plan.isDemo])
     }
 
@@ -425,7 +448,9 @@ final class YapLipReadingService: ObservableObject {
     private func receive(_ event: YapLipPipeline.Event) {
         switch event {
         case .snapshot(let snapshot):
+            if snapshot.isInLine, !live.snapshot.isInLine { taps.lineBegan(at: ProcessInfo.processInfo.systemUptime) }
             live.snapshot = snapshot
+            if let sentence { glance.look(snapshot.gaze, words: sentence.words.count) }
         case .nothingSaid:
             // By itself, a twitch is nothing to talk about. With the button held it is.
             if !isAutomatic { say(nothing: "No movement seen. Hold the button while you mouth the line.") }
@@ -445,6 +470,8 @@ final class YapLipReadingService: ObservableObject {
     private func decode(_ lines: [YapLipEngineKind: YapLipUtterance]) {
         lineNumber += 1
         let number = lineNumber, engines = plan.engines
+        // Letters leave out what the lips alone thought likeliest.
+        let limit = takesTaps ? Int.max : 3
         guard let decoders, let pipeline else { return }
         Task { @MainActor in
             let ready = await decoders.value
@@ -453,19 +480,19 @@ final class YapLipReadingService: ObservableObject {
                 for engine in engines {
                     guard let frames = lines[engine]?.frames, let decoder = ready[engine] else { continue }
                     let visemes = engine == .visionVisual ? YapLipVisualModel.shared.visemes(of: frames) : nil
-                    found[engine] = decoder.decode(frames, visemes: visemes)
+                    found[engine] = decoder.decode(frames, visemes: visemes, limit: limit)
                 }
                 return found
             }.value
             guard self.lineNumber == number else { return }
             let metrics = pipeline.recordDecoding(found)
             if engines.count == 2 {
-                self.candidates = YapLipDecoder.merge(found[engines[0]] ?? [], found[engines[1]] ?? [])
+                self.show(YapLipDecoder.merge(found[engines[0]] ?? [], found[engines[1]] ?? [], limit: limit))
                 self.verdict = metrics[.arkitTrueDepth].flatMap { arkit in
                     metrics[.visionVisual].flatMap { YapLipBenchmarkVerdict.compare(arkit, $0) }
                 }
             } else {
-                self.candidates = engines.first.flatMap { found[$0] } ?? []
+                self.show(engines.first.flatMap { found[$0] } ?? [])
                 self.verdict = nil
             }
             self.note = self.candidates.isEmpty ? "Couldn’t read that. Face the camera and mouth it a little larger." : nil
@@ -475,6 +502,53 @@ final class YapLipReadingService: ObservableObject {
                 "found": self.candidates.count, "personal": self.candidates.first?.matchedPersonalTemplate,
                 "confidence": self.candidates.first.map { Int($0.confidence * 100) }, "demo": self.plan.isDemo
             ])
+        }
+    }
+
+    private func show(_ readings: [YapLipCandidate]) {
+        candidates = takesTaps ? YapLipSyncTaps.constrain(readings, to: taps.initials) : Array(readings.prefix(3))
+        self.readings = readings
+        glance.forget()
+        sentence = repairsByGlance
+            ? candidates.first.map { YapGlanceSentence($0, others: Array(candidates.dropFirst()), homophenes: homophenes) } : nil
+    }
+
+    // MARK: Lip Sync Taps and Glance Repair
+
+    private var silent: YapSilentTypingConfig { app?.keyboardPreferences.customization.silent ?? .default }
+    /// The strip of letters is shown. Not while calibrating, where the line is known.
+    var takesTaps: Bool { silent.isOn(.lipTaps) && calibration == nil }
+    var repairsByGlance: Bool { silent.isOn(.glance) && calibration == nil }
+
+    func tap(_ letter: Character) { changeTaps { $0.tap(letter, at: ProcessInfo.processInfo.systemUptime) } }
+    func deleteTap() { changeTaps { $0.delete() } }
+
+    private func changeTaps(_ change: (inout YapLipSyncTaps) -> Void) {
+        guard takesTaps else { return }
+        change(&taps)
+        // A line that was read already is gone over again. One still being mouthed is read with them.
+        if !readings.isEmpty, !live.snapshot.isInLine { show(readings) }
+    }
+
+    /// Changes the word that is looked at, or the one a finger is put on.
+    func changeWord(_ index: Int? = nil) {
+        guard let index = index ?? glance.word, sentence?.cycle(index) == true else { return }
+        YapHaptics.light()
+    }
+
+    func insertSentence() {
+        guard var candidate = candidates.first, let sentence else { return }
+        candidate.text = sentence.text
+        insert(candidate)
+    }
+
+    /// What looks the same on the lips takes a moment to find out.
+    private func loadHomophenes() {
+        guard homophenes == nil, !isLoadingHomophenes else { return }
+        isLoadingHomophenes = true
+        Task { @MainActor in
+            homophenes = await Task.detached(priority: .utility) { YapLipHomophenes.english() }.value
+            isLoadingHomophenes = false
         }
     }
 

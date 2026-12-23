@@ -118,7 +118,10 @@ struct YapLipReadingSheet: View {
                 .accessibilityIdentifier("lip_hint")
         } else {
             VStack(spacing: 8) {
-                ForEach(Array(service.candidates.enumerated()), id: \.element.text) { index, candidate in
+                if let sentence = service.sentence {
+                    YapGlanceSentenceCard(service: service, glance: service.glance, sentence: sentence)
+                }
+                ForEach(Array(service.candidates.enumerated()).dropFirst(service.sentence == nil ? 0 : 1), id: \.element.text) { index, candidate in
                     YapLipCandidateCard(candidate: candidate, isFirst: index == 0) { service.insert(candidate) }
                         .accessibilityIdentifier("lip_candidate_\(index)")
                 }
@@ -130,6 +133,10 @@ struct YapLipReadingSheet: View {
 
     private var controls: some View {
         VStack(spacing: 10) {
+            if let sentence = service.sentence {
+                YapGlanceChangeBar(service: service, glance: service.glance, sentence: sentence)
+            }
+            if model.keyboardPreferences.customization.silent.isOn(.lipTaps) { YapLipSyncStripView(service: service) }
             HStack(spacing: 10) {
                 YapLipTalkControl(service: service, live: service.live)
                 Button {

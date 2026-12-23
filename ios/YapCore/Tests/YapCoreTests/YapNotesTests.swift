@@ -1535,7 +1535,7 @@ final class YapNotesTests: XCTestCase {
         let bridge = try source("Yap/Services/YapDictationBridge.swift")
         let start = try XCTUnwrap(bridge.range(of: "        speechService.startDictation(\n"))
         let end = try XCTUnwrap(bridge[start.upperBound...].range(of: "onCaptureStarted:"))
-        XCTAssertTrue(bridge[start.upperBound..<end.lowerBound].contains("            usesPairedMac: note == nil,\n"))
+        XCTAssertTrue(bridge[start.upperBound..<end.lowerBound].contains("            usesPairedMac: note == nil && onMurmur == nil,\n"))
         XCTAssertEqual(bridge.components(separatedBy: "speechService.startDictation(").count - 1, 1, "there is no other way in")
 
         // And with that off, the speech service opens no stream to one, and sends it nothing.
