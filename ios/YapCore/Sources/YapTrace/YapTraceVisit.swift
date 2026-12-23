@@ -17,6 +17,8 @@ public struct YapTraceVisit: Codable, Equatable, Sendable {
     public var arrived: Date?
     /// Nil while it goes on.
     public var left: Date?
+    /// How often Privacy Lock had been on when this was put by to wait.
+    var lockGeneration: UInt64?
 
     public init(name: Name, tokens: [String], arrived: Date? = nil, left: Date? = nil) {
         self.name = name

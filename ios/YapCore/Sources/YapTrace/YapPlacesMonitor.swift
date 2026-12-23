@@ -98,15 +98,16 @@ public final class YapPlacesMonitor {
             known = nil
         }
         store.fileHeldVisits { held in
-            if held.isFromBeforeLock { known = held.at } else { endAtTheLock() }
+            if held.isFirstAfterLock || !held.isFromBeforeLock { endAtTheLock() }
+            if held.isFromBeforeLock { known = held.at }
             var visit = held.visit
             if let id = YapPlaceAnchor.match(visit.tokens, in: source.anchors()) { visit.name = .named(id) }
-            visited(visit, since: held.since)
+            visited(visit, since: held.since, isOverAt: held.isFromBeforeLock ? held.at : nil)
         }
         endAtTheLock()
     }
 
-    private func visited(_ visit: YapTraceVisit, since: Date? = nil) {
+    private func visited(_ visit: YapTraceVisit, since: Date? = nil, isOverAt: Date? = nil) {
         guard isRunning else { return }
         // However it came on, and also when this is the first to hear of it.
         guard !store.isPrivacyLocked else { return apply() }
@@ -173,9 +174,11 @@ public final class YapPlacesMonitor {
         // Left without having been told of the arrival, or when that was.
         if visit.left != nil, visit.arrived == nil { return }
         if let left = visit.left, left <= start { return }
+        // Nothing is left of it: a lock came before it was told of, and one after.
+        if let isOverAt, isOverAt <= start, let arrived = visit.arrived, arrived < start { return }
         let stay = event(place, from: start, to: visit.left, me: me, lifetime: settings.lifetime)
         // First, or Privacy Lock coming on in between would leave a stay that nobody ends.
-        store.setCurrentStay(visit.left == nil ? stay : nil)
+        store.setCurrentStay(visit.left == nil ? stay : nil, isOverAt: visit.left == nil ? isOverAt : nil)
         note(stay)
     }
 

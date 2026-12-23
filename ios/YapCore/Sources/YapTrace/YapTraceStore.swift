@@ -8,6 +8,10 @@ public struct YapTraceSettings: Codable, Equatable, Sendable {
     public var since: Double = 0
     /// What `since` was before Privacy Lock last went off, for the visits that came in before it.
     var sinceBefore: Double?
+    /// How often Privacy Lock had been on by `since`, and by `sinceBefore`. One that was on and off again
+    /// with nobody here to see it is told by this.
+    var lockGeneration: UInt64?
+    var lockGenerationBefore: UInt64?
     public var places = false
     public var neighborhoodNames = false
     public var deviceEvents = true
@@ -24,6 +28,8 @@ public struct YapTraceSettings: Codable, Equatable, Sendable {
         isOn = try c.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
         since = try c.decodeIfPresent(Double.self, forKey: .since) ?? 0
         sinceBefore = try c.decodeIfPresent(Double.self, forKey: .sinceBefore)
+        lockGeneration = try c.decodeIfPresent(UInt64.self, forKey: .lockGeneration)
+        lockGenerationBefore = try c.decodeIfPresent(UInt64.self, forKey: .lockGenerationBefore)
         places = try c.decodeIfPresent(Bool.self, forKey: .places) ?? false
         neighborhoodNames = try c.decodeIfPresent(Bool.self, forKey: .neighborhoodNames) ?? false
         deviceEvents = try c.decodeIfPresent(Bool.self, forKey: .deviceEvents) ?? true
@@ -36,6 +42,12 @@ public struct YapTraceSettings: Codable, Equatable, Sendable {
     public var isSession: Bool { retentionDays == 0 }
     /// How long a new event is kept. In `session` it only has to outlast the day.
     public var lifetime: Double { Double(max(1, retentionDays)) * 86_400 }
+
+    /// Privacy Lock was on: nothing from before now is noted any more, but for the visits that wait.
+    mutating func beginAnew(at time: Double, lockGeneration generation: UInt64) {
+        (sinceBefore, lockGenerationBefore) = (since, lockGeneration)
+        (since, lockGeneration) = (time.rounded(.down), generation)
+    }
 }
 
 /// The trace on this iPhone, in the app's own container: never the App Group, and in no backup.
@@ -55,6 +67,11 @@ public struct YapTraceSettings: Codable, Equatable, Sendable {
 /// memory. Its coming on writes nothing, not even that a stay is over. What was asked to be forgotten
 /// still goes, out of the files it is in and with nothing else put into them, and what waits goes on
 /// waiting. Nothing goes by itself then, however old it is.
+///
+/// It may also come on and go off again with Trace not there to see it, or not told. How often it has
+/// been on is noted with the settings, the stay and each visit that waits, always while it is off. When
+/// that is no longer the same, it is as if Trace had seen it: the stay is over and nothing goes on
+/// across it.
 ///
 /// A file that is damaged is not taken for an empty one. It is left as it is and nothing is written
 /// over it, and Trace does without, or stands still, until somebody has it deleted. Nor is anything
@@ -78,6 +95,15 @@ public final class YapTraceStore: @unchecked Sendable {
         var places: [SavedPlace] = []
         /// The stay that goes on, to be ended by a launch that cannot open its day.
         var current: YapTraceEvent?
+        /// How often Privacy Lock had been on when that was noted. Any other number, or none: it was on since.
+        var currentLockGeneration: UInt64?
+        /// It is from a visit that waited since before a lock, and is over then unless another visit says
+        /// when. For whoever finds it because Yap ended, or the lock came on, before that was noted.
+        var currentIsOverAt: Double?
+
+        mutating func setCurrent(_ stay: YapTraceEvent?, lockGeneration: UInt64? = nil, isOverAt: Double? = nil) {
+            (current, currentLockGeneration, currentIsOverAt) = (stay, lockGeneration, isOverAt)
+        }
         /// Times spent where nothing may be noted. What was made then is not noted afterwards either.
         var quiet: [YapTraceRange] = []
         var quietSince: Double?
@@ -101,9 +127,10 @@ public final class YapTraceStore: @unchecked Sendable {
 
     public let root: URL
     private let folder: YapTraceFolder
-    /// What the saved settings say of Privacy Lock. Asked before anything is noted, shown or sent, so
-    /// that it holds however and wherever it was switched on.
-    private let savedPrivacyLock: @Sendable () -> Bool
+    /// What the saved settings say of Privacy Lock: how often it was on so far, and nil while it is.
+    /// Asked before anything is noted, shown or sent, so that it holds however and wherever it was
+    /// switched on.
+    private let unlockedGeneration: @Sendable () -> UInt64?
     private let now: @Sendable () -> Date
     private let calendar: Calendar
     private let lock = NSRecursiveLock()
@@ -142,14 +169,14 @@ public final class YapTraceStore: @unchecked Sendable {
 
     public init(
         root: URL = YapTraceStore.defaultRoot, calendar: Calendar = .current,
-        savedPrivacyLock: @escaping @Sendable () -> Bool, now: @escaping @Sendable () -> Date = { Date() }
+        unlockedGeneration: @escaping @Sendable () -> UInt64?, now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.root = root
         folder = YapTraceFolder(root: root)
         self.calendar = calendar
-        self.savedPrivacyLock = savedPrivacyLock
+        self.unlockedGeneration = unlockedGeneration
         self.now = now
-        isLocked = savedPrivacyLock()
+        isLocked = unlockedGeneration() == nil
         loadSettings()
         if isLocked { lockedAt = 0 } else { loadPlaces() }
     }
@@ -162,7 +189,10 @@ public final class YapTraceStore: @unchecked Sendable {
 
     @discardableResult
     private func loadPlaces() -> Bool {
-        if !hasPlaces, let found = load(PlacesFile(), "places.json") { (placesFile, hasPlaces) = (found, true) }
+        if !hasPlaces, let found = load(PlacesFile(), "places.json") {
+            (placesFile, hasPlaces) = (found, true)
+            if found.currentIsOverAt != nil { lockedAt = lockedAt ?? 0 }
+        }
         return hasPlaces
     }
 
@@ -186,7 +216,7 @@ public final class YapTraceStore: @unchecked Sendable {
         locked {
             guard next != isLocked else { return }
             if next { return lockNow() }
-            guard !savedPrivacyLock() else { return }
+            guard let generation = unlockedGeneration() else { return }
             isLocked = false
             loadPlaces()
             guard loadSettings() else { return }
@@ -196,26 +226,36 @@ public final class YapTraceStore: @unchecked Sendable {
                 savePlaces()
             }
             // Also when Trace was switched off meanwhile.
-            endStayOfTheLock()
+            _ = endStayOfTheLock(generation)
             guard settingsValue.isOn, !isLockOn else { return }
-            settingsValue.sinceBefore = settingsValue.since
-            settingsValue.since = time.rounded(.down)
+            settingsValue.beginAnew(at: time, lockGeneration: generation)
             write(settingsValue, "settings.json")
         }
         onChange?()
     }
 
     private func mayWork() -> Bool {
-        if !isLocked, savedPrivacyLock() {
+        guard !isLocked else { return false }
+        guard let generation = unlockedGeneration() else {
             lockNow()
             onChange?()
+            return false
         }
-        return !isLocked
+        // On and off again, and this is the first to hear of it.
+        let isAnew = hasSettings && settingsValue.isOn && settingsValue.lockGeneration != generation
+        if isAnew {
+            settingsValue.beginAnew(at: time, lockGeneration: generation)
+            if isLockOn { unsaved.insert("settings.json") } else { write(settingsValue, "settings.json") }
+        }
+        guard endStayOfTheLock(generation) || isAnew else { return true }
+        onChange?()
+        // It may have come on while that was written.
+        return mayWork()
     }
 
     /// Asked right before anything is written or goes by itself. Unlike `mayWork` it leaves what is in
     /// memory alone, so it can be asked in the middle of something.
-    private var isLockOn: Bool { isLocked || savedPrivacyLock() }
+    private var isLockOn: Bool { isLocked || unlockedGeneration() == nil }
 
     /// Writes nothing.
     private func lockNow() {
@@ -246,17 +286,23 @@ public final class YapTraceStore: @unchecked Sendable {
             stay.rev = max(stay.rev, time)
             guard record([stay]) else { return false }
         }
-        placesFile.current = nil
+        placesFile.setCurrent(nil)
         savePlaces()
         return true
     }
 
-    /// The lock went off. If Yap was not there when it came on, all that is known is when the stay was
-    /// noted. Tried again at `open` when the places could not be read, or the lock was on again.
-    private func endStayOfTheLock() {
-        guard let since = lockedAt, hasPlaces, mayWork() else { return }
-        if let stay = placesFile.current, !endStay(stay, at: max(stay.rev, since)) { return }
-        lockedAt = nil
+    /// The lock is off, and was on since the stay was noted. If Yap was not there when it came on, all that
+    /// is known is when that was. Says whether there was one to end. Tried again whenever something is to
+    /// be done, when the places could not be read or the lock was on again.
+    private func endStayOfTheLock(_ generation: UInt64) -> Bool {
+        guard hasPlaces else { return false }
+        guard let stay = placesFile.current else {
+            lockedAt = nil
+            return false
+        }
+        guard lockedAt != nil || placesFile.currentLockGeneration != generation else { return false }
+        if endStay(stay, at: placesFile.currentIsOverAt ?? max(stay.rev, lockedAt ?? 0)) { lockedAt = nil }
+        return true
     }
 
     /// Runs what deletes, which goes on under Privacy Lock: what there is is read for it and let go
@@ -281,7 +327,10 @@ public final class YapTraceStore: @unchecked Sendable {
             var next = settingsValue
             change(&next)
             guard next != settingsValue else { return }
-            if next.isOn, !settingsValue.isOn { (next.since, next.sinceBefore) = (time.rounded(.down), nil) }
+            if next.isOn, !settingsValue.isOn {
+                (next.since, next.sinceBefore) = (time.rounded(.down), nil)
+                (next.lockGeneration, next.lockGenerationBefore) = (unlockedGeneration(), nil)
+            }
             let wasSession = settingsValue.isSession
             // Switched off while somewhere: that is when the stay ended, as far as is known.
             if settingsValue.isOn, settingsValue.places, !(next.isOn && next.places) {
@@ -317,13 +366,13 @@ public final class YapTraceStore: @unchecked Sendable {
     public func open() {
         let changed: Bool = locked {
             guard loadSettings() else { return false }
-            if unsaved.contains("settings.json") { write(settingsValue, "settings.json") }
             guard mayWork() else { return false }
+            // Only what somebody changes just now is written under Privacy Lock.
+            if unsaved.contains("settings.json") { write(settingsValue, "settings.json") }
             // What could not go when the settings changed.
             clearForSession()
             if !keepsVisits { listensToVisits = false }
-            guard loadPlaces(), load() else { return false }
-            endStayOfTheLock()
+            guard loadPlaces(), load(), mayWork() else { return false }
             saveAgain()
             return true
         }
@@ -442,8 +491,9 @@ public final class YapTraceStore: @unchecked Sendable {
     /// Keeps a visit until it can be told which place it was to.
     func hold(_ visit: YapTraceVisit) {
         locked {
-            guard mayWork() else { return }
+            guard mayWork(), let generation = unlockedGeneration() else { return }
             var visit = visit
+            visit.lockGeneration = generation
             if visit.arrived == nil, visit.left == nil { visit.arrived = now() }
             // In the order they came in, also two at once.
             write(visit, "visits/\(String(format: "%014.0f-%04d", time * 1_000, names(in: "visits").count)).json")
@@ -457,6 +507,8 @@ public final class YapTraceStore: @unchecked Sendable {
         var since: Date
         /// Privacy Lock was on since: all that is known of it is from before.
         var isFromBeforeLock: Bool
+        /// It was on between this one and the one before.
+        var isFirstAfterLock: Bool
     }
 
     /// Hands over the visits that waited, the first one first, and lets go of each once it was filed.
@@ -465,16 +517,25 @@ public final class YapTraceStore: @unchecked Sendable {
     func fileHeldVisits(_ file: (HeldVisit) -> Void) {
         locked {
             guard mayWork(), hasSettings, hasPlaces, !isClosed else { return }
+            var last: (lockGeneration: UInt64?, since: Double)?
             for name in names(in: "visits") {
                 guard mayWork() else { return }
                 guard case .value(let visit) = look(YapTraceVisit.self, "visits/\(name)") else { continue }
                 guard mayWork() else { return }
-                let at = (Double(name.prefix(14)) ?? 0) / 1_000, before = settingsValue.sinceBefore
-                let isFromBeforeLock = before != nil && at <= settingsValue.since
+                let at = (Double(name.prefix(14)) ?? 0) / 1_000, generation = visit.lockGeneration
+                var since = settingsValue.since, isFromBeforeLock = false
+                if let before = settingsValue.sinceBefore, at <= since {
+                    let isBefore = generation != nil && generation == settingsValue.lockGenerationBefore
+                    isFromBeforeLock = isBefore || generation != settingsValue.lockGeneration
+                    // From between two locks, or after one that nobody saw. When that went off is not known,
+                    // but it was off by the first visit after it.
+                    since = isBefore ? before : last.flatMap { $0.lockGeneration == generation ? $0.since : nil } ?? at
+                }
+                let isFirst = last.map { $0.lockGeneration != generation } ?? false
+                last = (generation, since)
                 file(HeldVisit(
-                    visit: visit, at: Date(timeIntervalSince1970: at),
-                    since: Date(timeIntervalSince1970: isFromBeforeLock ? before ?? 0 : settingsValue.since),
-                    isFromBeforeLock: isFromBeforeLock))
+                    visit: visit, at: Date(timeIntervalSince1970: at), since: Date(timeIntervalSince1970: since),
+                    isFromBeforeLock: isFromBeforeLock, isFirstAfterLock: isFirst))
                 // Maybe not all of it was noted.
                 guard mayWork() else { return }
                 remove("visits/\(name)")
@@ -602,7 +663,7 @@ public final class YapTraceStore: @unchecked Sendable {
         let forgotten = forgottenFile.forgotten
         events = events.filter { !forgotten.covers($0.value) }
         if let current = placesFile.current, forgotten.covers(current) {
-            placesFile.current = nil
+            placesFile.setCurrent(nil)
             savePlaces(isAsked: isAsked)
         }
         guard isOnDisk else { return }
@@ -743,13 +804,14 @@ public final class YapTraceStore: @unchecked Sendable {
     public var places: [SavedPlace] { locked { mayWork() ? placesFile.places.filter { !$0.name.deleted } : [] } }
 
     /// The stay that goes on, if there is one.
-    public var currentStay: YapTraceEvent? { locked { placesFile.current } }
+    public var currentStay: YapTraceEvent? { locked { mayWork() ? placesFile.current : nil } }
 
-    func setCurrentStay(_ event: YapTraceEvent?) {
+    func setCurrentStay(_ event: YapTraceEvent?, isOverAt: Date? = nil) {
         locked {
             guard mayWork(), placesFile.current != event else { return }
             lockedAt = nil
-            placesFile.current = event
+            placesFile.setCurrent(
+                event, lockGeneration: event == nil ? nil : settingsValue.lockGeneration, isOverAt: isOverAt?.timeIntervalSince1970)
             savePlaces()
         }
     }
@@ -809,7 +871,7 @@ public final class YapTraceStore: @unchecked Sendable {
         }
         var file = placesFile
         // `session` keeps the names, which are settings, and no visit.
-        if settingsValue.isSession { file.current = nil }
+        if settingsValue.isSession { file.setCurrent(nil) }
         write(file, "places.json")
     }
 

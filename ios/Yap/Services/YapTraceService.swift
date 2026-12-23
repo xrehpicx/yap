@@ -41,7 +41,10 @@ final class YapTraceService: ObservableObject {
 
     private init() {
         // One that cannot be read counts as on.
-        store = YapTraceStore(savedPrivacyLock: { YapSharedStore.shared.loadSettings().privacyLockEnabled })
+        store = YapTraceStore(unlockedGeneration: {
+            let saved = YapSharedStore.shared.loadSettings()
+            return saved.privacyLockEnabled ? nil : saved.privacyLockGeneration
+        })
         settings = store.settings
         places = store.places.map(\.name)
         isDamaged = store.isDamaged
