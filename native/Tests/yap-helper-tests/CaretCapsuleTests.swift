@@ -59,7 +59,11 @@ final class CaretCapsuleTests: XCTestCase {
         }
 
         func caret(window: CGRect? = nil, secureInput: Bool = false) -> CGRect? {
-            CaretBounds.caret(reader, windowFrame: window, secureInput: { secureInput })
+            answer(window: window, secureInput: { secureInput }).rect
+        }
+
+        func answer(window: CGRect? = nil, secureInput: () -> Bool = { false }) -> CaretBounds.Answer {
+            CaretBounds.caret(reader, windowFrame: window, secureInput: secureInput)
         }
     }
 
@@ -151,6 +155,14 @@ final class CaretCapsuleTests: XCTestCase {
         XCTAssertNil(typing.caret(secureInput: true))
         XCTAssertEqual(typing.asked, [], "nothing is asked during secure keyboard entry")
         XCTAssertNotNil(typing.caret())
+        // It is a password field, which is more than having no caret.
+        XCTAssertEqual(secret.answer(), .secure)
+        XCTAssertEqual(secretRole.answer(), .secure)
+        XCTAssertEqual(typing.answer(secureInput: { true }), .secure)
+        XCTAssertEqual(unsure.answer(), .none)
+        XCTAssertEqual(nameless.answer(), .none)
+        var asked = 0
+        XCTAssertEqual(typing.answer(secureInput: { asked += 1; return asked > 1 }), .secure, "it began while the field answered")
     }
 
     func testAButtonHasNoCaret() {
@@ -247,13 +259,20 @@ final class CaretCapsuleTests: XCTestCase {
         _ hud: HUD, trusted: Bool = true, secure: @escaping () -> Bool = { false }, delay: TimeInterval = 0,
         caret: @escaping () -> CGRect?
     ) -> CaretCapsule {
+        capsule(hud, trusted: trusted, secure: secure, delay: delay) { caret().map { .at($0) } ?? CaretBounds.Answer.none }
+    }
+
+    private func capsule(
+        _ hud: HUD, trusted: Bool = true, secure: @escaping () -> Bool = { false }, delay: TimeInterval = 0,
+        answer: @escaping () -> CaretBounds.Answer
+    ) -> CaretCapsule {
         CaretCapsule(hud: hud, system: .init(
             trusted: { trusted }, secureInput: secure,
             caret: { _, _ in
                 if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-                return caret()
+                return answer()
             },
-            ownCaret: { nil }))
+            ownCaret: { .none }))
     }
 
     private func middle() throws -> CGRect {
@@ -330,6 +349,105 @@ final class CaretCapsuleTests: XCTestCase {
         XCTAssertFalse(hud.isAtCaret)
         XCTAssertTrue(isAtBottom(hud))
         capsule.end()
+        hud.panel.orderOut(nil)
+    }
+
+    /// Waits for the words to be on screen beside the caret.
+    private func waitForWords(_ hud: HUD, _ words: String) {
+        for _ in 0..<60 where hud.model.words != words { settle(0.05) }
+        XCTAssertEqual(hud.model.words, words)
+        XCTAssertTrue(hud.isAtCaret)
+    }
+
+    func testAPasswordFieldTakesTheWordsAwayAtOnce() throws {
+        let hud = HUD(), caret = try middle()
+        hud.panel.alphaValue = 0.01
+        let lock = NSLock()
+        var answer = CaretBounds.Answer.at(caret), asked = 0, askedSecure = 0
+        let capsule = capsule(hud, answer: {
+            lock.withLock {
+                asked += 1
+                if answer == .secure { askedSecure += 1 }
+                return answer
+            }
+        })
+        capsule.begin(pid: 1, bundleID: nil, words: { "my secret plan" })
+        hud.show(.listening(handsFree: true))
+        waitForWords(hud, "my secret plan")
+        lock.withLock { answer = .secure }
+        for _ in 0..<60 where hud.isAtCaret { settle(0.02) }
+        XCTAssertFalse(hud.isAtCaret)
+        XCTAssertEqual(hud.model.words, "")
+        settle(0.5)
+        XCTAssertEqual(lock.withLock { askedSecure }, 1, "one such answer is enough")
+        XCTAssertTrue(isAtBottom(hud))
+        XCTAssertEqual(hud.model.words, "")
+        hud.panel.orderOut(nil)
+    }
+
+    func testSecureEntryTakesTheWordsAwayWhileTheAppOrTheModelIsSlow() throws {
+        let hud = HUD(), caret = try middle()
+        hud.panel.alphaValue = 0.01
+        var secure = false
+        let lock = NSLock()
+        var slow = false
+        let capsule = capsule(hud, secure: { secure }, answer: {
+            if lock.withLock({ slow }) { Thread.sleep(forTimeInterval: 1.5) }
+            return .at(caret)
+        })
+        capsule.begin(pid: 1, bundleID: nil, words: { "my secret plan" })
+        hud.show(.listening(handsFree: true))
+        waitForWords(hud, "my secret plan")
+        lock.withLock { slow = true }
+        settle(0.45)
+        XCTAssertTrue(hud.isAtCaret, "the field has not answered yet")
+        secure = true
+        settle(0.2)
+        XCTAssertFalse(hud.isAtCaret)
+        XCTAssertEqual(hud.model.words, "")
+        settle(1.6)
+        XCTAssertFalse(hud.isAtCaret, "a late answer brings nothing back")
+        XCTAssertEqual(hud.model.words, "")
+        hud.panel.orderOut(nil)
+    }
+
+    func testSecureEntryAfterTheTakeStillTakesTheWordsAway() throws {
+        let hud = HUD(), caret = try middle()
+        hud.panel.alphaValue = 0.01
+        var secure = false
+        let capsule = capsule(hud, secure: { secure }, caret: { caret })
+        capsule.begin(pid: 1, bundleID: nil, words: { "my secret plan" })
+        hud.show(.listening(handsFree: false))
+        waitForWords(hud, "my secret plan")
+        capsule.end()
+        hud.show(.transcribing)
+        settle(0.1)
+        XCTAssertEqual(hud.model.words, "my secret plan", "they stay until the text lands")
+        secure = true
+        settle(0.2)
+        XCTAssertFalse(hud.isAtCaret)
+        XCTAssertEqual(hud.model.words, "")
+        hud.panel.orderOut(nil)
+    }
+
+    func testNoWordsAreShownForAFieldThatCannotBeLookedAt() throws {
+        let hud = HUD(), caret = try middle()
+        hud.panel.alphaValue = 0.01
+        let lock = NSLock()
+        var asked = 0
+        let capsule = capsule(hud, answer: {
+            lock.withLock {
+                asked += 1
+                return asked == 1 ? .at(caret) : .none
+            }
+        })
+        capsule.begin(pid: 1, bundleID: nil, words: { "my secret plan" })
+        hud.show(.listening(handsFree: true))
+        for _ in 0..<60 {
+            settle(0.02)
+            XCTAssertEqual(hud.model.words, "")
+        }
+        XCTAssertFalse(hud.isAtCaret)
         hud.panel.orderOut(nil)
     }
 

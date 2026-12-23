@@ -132,6 +132,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     func start() {
         generation += 1
         isActive = true
+        frames?.renew()
         guard system.isSupported() else {
             availability = .unsupported
             return
@@ -160,12 +161,14 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
         watchDevices()
         refreshDevices()
         let wanted = preferred(remembered: UserDefaults.standard.string(forKey: rememberedKey))?.id
+        let reading = frames?.renew()
         queue.async { [weak self] in
             guard let self else { return }
             self.configureIfNeeded()
             let opened = self.open(deviceID: wanted)
             if opened, !self.session.isRunning { self.session.startRunning() }
             let running = self.session.isRunning
+            if opened, let reading { self.frames?.begin(reading) }
             DispatchQueue.main.async {
                 self.selectedDeviceID = opened ? wanted : nil
                 self.availability = opened && running ? .live : (self.devices.isEmpty ? .noCamera : .failed)
@@ -177,6 +180,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     func stop() {
         generation += 1
         isActive = false
+        frames?.renew()
         let stopped = generation
         if availability == .needsPermission { availability = .idle }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -214,6 +218,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
             if let next = preferred(remembered: nil) {
                 select(next.id)
             } else {
+                frames?.renew()
                 self.selectedDeviceID = nil
                 availability = .noCamera
             }
@@ -226,11 +231,13 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     func select(_ deviceID: String) {
         guard isActive, deviceID != selectedDeviceID, !isRecording else { return }
         UserDefaults.standard.set(deviceID, forKey: rememberedKey)
+        let reading = frames?.renew()
         queue.async { [weak self] in
             guard let self else { return }
             self.configureIfNeeded()
             let opened = self.open(deviceID: deviceID)
             if opened, !self.session.isRunning { self.session.startRunning() }
+            if opened, let reading { self.frames?.begin(reading) }
             DispatchQueue.main.async {
                 if opened {
                     self.selectedDeviceID = deviceID
@@ -437,30 +444,66 @@ enum QuickCaptureScratch {
     }
 }
 
-/// Hands on a frame from the camera now and then, on a queue of its own. Frames that arrive while
-/// one is being looked at are dropped, and none is kept.
+/// Reads the text in a frame from the camera now and then, on a queue of its own. Frames that arrive
+/// while one is being read are dropped, and none is kept. What was read is delivered on the main
+/// thread, and only while the camera is still open as it was when the frame was taken.
 final class CameraFrameTap: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     let output = AVCaptureVideoDataOutput()
-    private let queue = DispatchQueue(label: "yap.camera.frames", qos: .userInitiated)
+    let queue = DispatchQueue(label: "yap.camera.frames", qos: .userInitiated)
     private let interval: CFTimeInterval
-    private let handle: (CVPixelBuffer) -> Void
+    private let read: (CVPixelBuffer) -> [String]?
+    private let deliver: ([String]) -> Void
+    /// The camera was opened, closed, changed or lost: nothing read so far counts any more.
+    private let onRenew: () -> Void
+    /// Counts up at every opening, closing and change of the camera, and never back. Main thread only.
+    private var generation: UInt64 = 0
+    /// The opening whose frames are being read, or nil while there is none. On `queue`.
+    private var reading: UInt64?
     private var last: CFTimeInterval = 0
 
-    init(every interval: CFTimeInterval, handle: @escaping (CVPixelBuffer) -> Void) {
+    init(
+        every interval: CFTimeInterval, read: @escaping (CVPixelBuffer) -> [String]?,
+        deliver: @escaping ([String]) -> Void, onRenew: @escaping () -> Void
+    ) {
         self.interval = interval
-        self.handle = handle
+        self.read = read
+        self.deliver = deliver
+        self.onRenew = onRenew
         super.init()
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: queue)
     }
 
+    /// Main thread. Drops everything read or being read. No frame is read again until `begin` is
+    /// told the number this returns, once the camera is open.
+    @discardableResult
+    func renew() -> UInt64 {
+        generation += 1
+        onRenew()
+        return generation
+    }
+
+    /// Any thread, once the earlier camera was closed: its last frames are ahead of this in the queue.
+    func begin(_ generation: UInt64) {
+        queue.async {
+            self.reading = generation
+            self.last = 0
+        }
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
     ) {
-        let now = CACurrentMediaTime()
-        guard now - last >= interval, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        handle(frame)
+        if let frame = CMSampleBufferGetImageBuffer(sampleBuffer) { receive(frame) }
+    }
+
+    /// On `queue`.
+    func receive(_ frame: CVPixelBuffer) {
+        guard let reading, CACurrentMediaTime() - last >= interval else { return }
+        let texts = read(frame)
         last = CACurrentMediaTime()
+        guard let texts else { return }
+        DispatchQueue.main.async { if reading == self.generation { self.deliver(texts) } }
     }
 }
 

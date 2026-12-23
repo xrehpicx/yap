@@ -12,6 +12,8 @@ final class CaretCapsule {
     /// How long the pill waits for the caret before it appears at the bottom of the screen.
     static let patience: TimeInterval = 0.08
     private static let interval: UInt64 = 350_000_000
+    /// How often secure keyboard entry is looked for while the pill is beside a caret.
+    private static let watchInterval: UInt64 = 50_000_000
 
     struct System {
         var trusted: () -> Bool = { AXIsProcessTrusted() }
@@ -19,8 +21,8 @@ final class CaretCapsule {
         var primaryHeight: () -> CGFloat = { TypingCoordinateMapper.primaryScreenHeight() }
         var displays: () -> [CaretPlacement.Display] = { CaretPlacement.displays() }
         /// The caret of another app, off the main thread.
-        var caret: (pid_t, CGFloat) -> CGRect? = { CaretBounds.caret(ofApp: $0, primaryHeight: $1) }
-        var ownCaret: () -> CGRect? = { CaretBounds.ownCaret() }
+        var caret: (pid_t, CGFloat) -> CaretBounds.Answer = { CaretBounds.caret(ofApp: $0, primaryHeight: $1) }
+        var ownCaret: () -> CaretBounds.Answer = { CaretBounds.ownCaret() }
     }
 
     private let hud: HUD
@@ -28,6 +30,11 @@ final class CaretCapsule {
     private let queue = DispatchQueue(label: "yap.caret-capsule", qos: .userInteractive)
     private var pid: pid_t?
     private var follow: Task<Void, Never>?
+    private var hearing: Task<Void, Never>?
+    /// Outlives the take: its words are on screen until the text lands.
+    private var watch: Task<Void, Never>?
+    /// The last words heard, shown once the field was looked at again.
+    private var heard: String?
     /// Counts takes, so an answer about an earlier one is dropped.
     private var round: UInt64 = 0
 
@@ -51,13 +58,13 @@ final class CaretCapsule {
         let token = hud.findCaret(), round = round
         if pid == getpid() {
             // The pill is not shown yet, so it is not held back: `show` finds the answer there.
-            let placement = place(system.ownCaret())
+            let placement = place(system.ownCaret().rect)
             DispatchQueue.main.async { [weak self] in self?.found(placement, token: token, round: round, words: words) }
             return
         }
         let height = system.primaryHeight(), caret = system.caret
         queue.async { [weak self] in
-            let rect = caret(pid, height)
+            let rect = caret(pid, height).rect
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.found(self.place(rect), token: token, round: round, words: words)
@@ -73,6 +80,9 @@ final class CaretCapsule {
         round &+= 1
         follow?.cancel()
         follow = nil
+        hearing?.cancel()
+        hearing = nil
+        heard = nil
         pid = nil
     }
 
@@ -91,26 +101,42 @@ final class CaretCapsule {
     private func found(
         _ placement: CaretPlacement?, token: UInt64, round: UInt64, words: (@Sendable () async -> String?)?
     ) {
+        guard hud.resolveCaret(token, placement: placement) else { return }
+        watchSecureInput()
         // A take that ended meanwhile still shows its pill, at the caret it was spoken at.
-        guard hud.resolveCaret(token, placement: placement), round == self.round, let pid else { return }
+        guard round == self.round, let pid else { return }
+        if let words {
+            // On its own: recognizing words can take longer than the caret may go unwatched.
+            hearing = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: Self.interval)
+                    guard !Task.isCancelled else { return }
+                    let latest = await words()
+                    guard !Task.isCancelled, let self, self.hud.isAtCaret else { return }
+                    if let latest { self.heard = CapsuleWords.tail(latest) }
+                }
+            }
+        }
         follow = Task { @MainActor [weak self] in
             var misses = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.interval)
                 guard !Task.isCancelled, let self, self.hud.isAtCaret else { return }
-                if self.system.secureInput() {
-                    self.hud.releaseCaret()
+                let answer = await self.look(pid)
+                guard !Task.isCancelled else { return }
+                if answer == .secure || self.system.secureInput() {
+                    self.withdraw()
                     return
                 }
-                if let heard = await words?(), !Task.isCancelled { self.hud.showWords(CapsuleWords.tail(heard)) }
-                let next = await self.look(pid)
-                guard !Task.isCancelled else { return }
-                if let next {
+                if let next = self.place(answer.rect) {
                     misses = 0
                     self.hud.moveCaret(to: next)
+                    self.showWords()
                 } else {
+                    // Scrolled out of sight, or the field is gone. One slow answer does not move the
+                    // pill, but what cannot be looked at gets no words.
                     misses += 1
-                    // Scrolled out of sight, or the field is gone. One slow answer is not enough.
+                    self.hud.showWords("")
                     if misses >= 2 {
                         self.hud.releaseCaret()
                         return
@@ -120,14 +146,37 @@ final class CaretCapsule {
         }
     }
 
+    /// Only right after the field was found to be an ordinary one.
+    private func showWords() {
+        guard !system.secureInput() else { return withdraw() }
+        if let heard { hud.showWords(heard) }
+    }
+
+    /// A password is being typed: the words go at once, and the pill leaves the field.
+    private func withdraw() {
+        end()
+        hud.releaseCaret()
+    }
+
+    private func watchSecureInput() {
+        watch?.cancel()
+        guard hud.isAtCaret else { return }
+        watch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.hud.isAtCaret else { return }
+                if self.system.secureInput() { return self.withdraw() }
+                try? await Task.sleep(nanoseconds: Self.watchInterval)
+            }
+        }
+    }
+
     @MainActor
-    private func look(_ pid: pid_t) async -> CaretPlacement? {
-        if pid == getpid() { return place(system.ownCaret()) }
+    private func look(_ pid: pid_t) async -> CaretBounds.Answer {
+        if pid == getpid() { return system.ownCaret() }
         let height = system.primaryHeight(), caret = system.caret, queue = queue
-        let rect = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             queue.async { continuation.resume(returning: caret(pid, height)) }
         }
-        return place(rect)
     }
 }
 

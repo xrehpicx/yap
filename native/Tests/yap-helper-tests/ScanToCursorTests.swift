@@ -20,6 +20,8 @@ final class ScanToCursorTests: XCTestCase {
         var hasFocus = true
         var selection: NSRange? = NSRange(location: 12, length: 0)
         var selectedText: String?
+        /// Called as each question is asked, on whichever thread asks it.
+        var onQuestion: ((String) -> Void)?
 
         /// Elements that differ, without any app to ask.
         static func field(_ number: pid_t) -> AXUIElement { AXUIElementCreateApplication(60_000 + number) }
@@ -28,8 +30,19 @@ final class ScanToCursorTests: XCTestCase {
             CaretTargetEnvironment(
                 sessionUnlocked: { self.unlocked }, accessibilityTrusted: { self.trusted },
                 secureInput: { self.secureInput }, frontmostApp: { self.front },
-                focus: { _ in self.hasFocus ? (self.element, self.description) : nil },
-                selection: { _ in self.selection }, selectedText: { _ in self.selectedText })
+                focusedElement: { _, _ in
+                    self.onQuestion?("focus")
+                    return self.hasFocus ? self.element : nil
+                },
+                describe: { _, _ in self.description },
+                selection: { _ in
+                    self.onQuestion?("selection")
+                    return self.selection
+                },
+                selectedText: { _ in
+                    self.onQuestion?("text")
+                    return self.selectedText
+                })
         }
     }
 
@@ -50,9 +63,10 @@ final class ScanToCursorTests: XCTestCase {
         XCTAssertEqual(target.label, "Notes · at cursor")
         XCTAssertNil(target.refusal(mac.environment))
         mac.selection = NSRange(location: 3, length: 9)
+        mac.selectedText = "nine char"
         XCTAssertEqual(try remember(mac).label, "Notes · replaces selection")
         mac.front?.name = " "
-        mac.selection = nil
+        mac.selection = NSRange(location: 3, length: 0)
         XCTAssertEqual(try remember(mac).label, "Text field · at cursor")
     }
 
@@ -63,6 +77,9 @@ final class ScanToCursorTests: XCTestCase {
             ("its app's secure entry", { $0.description.secureInput = true }),
             ("secure entry anywhere", { $0.secureInput = true }),
             ("a password manager", { $0.front?.bundleID = "com.1password.1password" }),
+            ("a password manager's floating panel", {
+                $0.description.owner = PhoneSyncPasteApp(name: "1Password", bundleID: "com.1password.1password", pid: 50_009)
+            }),
         ]
         for (name, change) in changes {
             let mac = Mac()
@@ -78,6 +95,12 @@ final class ScanToCursorTests: XCTestCase {
             ("no focus", .notEditable, { $0.hasFocus = false }),
             ("no app", .notEditable, { $0.front = nil }),
             ("Yap itself", .notEditable, { $0.front?.pid = getpid() }),
+            ("Yap's own panel", .notEditable, {
+                $0.description.owner = PhoneSyncPasteApp(name: "Yap", bundleID: nil, pid: getpid())
+            }),
+            ("a field that will not say where its caret is", .selectionUnknown, { $0.selection = nil }),
+            ("a selection that cannot be read", .selectionUnknown, { $0.selection = NSRange(location: 0, length: 5) }),
+            ("a very long selection", .selectionTooLong, { $0.selection = NSRange(location: 0, length: 90_000) }),
             ("a locked Mac", .unavailable, { $0.unlocked = false }),
             ("no access", .unavailable, { $0.trusted = false }),
         ]
@@ -95,6 +118,9 @@ final class ScanToCursorTests: XCTestCase {
             ("another field", .fieldChanged, { $0.element = Mac.field(2) }),
             ("no field", .fieldChanged, { $0.hasFocus = false }),
             ("another app", .appChanged, { $0.front?.pid = 50_002 }),
+            ("a panel floating over the same app", .appChanged, {
+                $0.description.owner = PhoneSyncPasteApp(name: "Spotlight", bundleID: "com.apple.Spotlight", pid: 50_003)
+            }),
             ("it became a password field", .secure, { $0.description.subrole = "AXSecureTextField" }),
             ("secure entry began", .secure, { $0.secureInput = true }),
             ("it was disabled", .notEditable, { $0.description.enabled = false }),
@@ -113,6 +139,7 @@ final class ScanToCursorTests: XCTestCase {
     func testTheSameFieldIsStillGood() throws {
         let mac = Mac()
         mac.selection = NSRange(location: 4, length: 6)
+        mac.selectedText = "Friday"
         let target = try remember(mac)
         XCTAssertNil(target.refusal(mac.environment), "the selection to be replaced")
         XCTAssertNil(target.refusal(mac.environment, exactSelection: true))
@@ -122,49 +149,250 @@ final class ScanToCursorTests: XCTestCase {
         XCTAssertEqual(target.refusal(mac.environment, exactSelection: true), .selectionChanged)
     }
 
-    // MARK: Picking a line
-
-    private final class Hands {
-        var typed: [String] = []
-        var copied: [String] = []
-        var attached: [String] = []
-        var canType = true
+    func testOtherWordsInTheSamePlaceAreNotOverwritten() throws {
+        let mac = Mac()
+        mac.selection = NSRange(location: 4, length: 6)
+        mac.selectedText = "Friday"
+        let target = try remember(mac)
+        for text in ["Monday", nil] {
+            mac.selectedText = text
+            XCTAssertEqual(target.refusal(mac.environment), .selectionChanged)
+            XCTAssertEqual(target.refusal(mac.environment, exactSelection: true), .selectionChanged)
+        }
+        mac.selectedText = "Friday"
+        XCTAssertNil(target.refusal(mac.environment))
     }
 
-    private func scan(_ mac: Mac, _ hands: Hands) -> ScanToCursorController {
+    func testAnUnknownSelectionNeverMatchesAnUnknownSelection() {
+        let place = NSRange(location: 4, length: 6)
+        func refusal(_ text: String?, now: NSRange?, _ current: String?) -> CaretTargetRefusal? {
+            CaretTargetRules.refusal(remembered: place, rememberedText: text, now: now, exact: false, text: { current })
+        }
+        XCTAssertEqual(refusal(nil, now: nil, nil), .selectionChanged)
+        XCTAssertEqual(refusal("Friday", now: nil, "Friday"), .selectionChanged)
+        XCTAssertEqual(refusal(nil, now: place, nil), .selectionChanged)
+        XCTAssertNil(refusal("Friday", now: place, "Friday"))
+        XCTAssertNil(refusal("Friday", now: NSRange(location: 10, length: 0), nil), "nothing would be overwritten")
+    }
+
+    func testTheKeyboardMovingDuringTheChecksIsNoticed() throws {
+        let changes: [(CaretTargetRefusal, (Mac) -> Void)] = [
+            (.fieldChanged, { $0.element = Mac.field(2) }),
+            (.fieldChanged, { $0.hasFocus = false }),
+            (.secure, { $0.secureInput = true }),
+        ]
+        for (expected, change) in changes {
+            let mac = Mac()
+            mac.selection = NSRange(location: 4, length: 6)
+            mac.selectedText = "Friday"
+            let target = try remember(mac)
+            // The last thing asked before the field is looked at once more.
+            mac.onQuestion = { if $0 == "text" { change(mac) } }
+            XCTAssertEqual(target.refusal(mac.environment), expected)
+        }
+    }
+
+    // MARK: Pasting
+
+    /// A clipboard, and the keys that would have been pressed.
+    private final class Hands {
+        /// What is on the clipboard. Text loaded for a paste goes again when nothing is sent.
+        var clipboard = "the user's own"
+        var takesText = true
+        private(set) var finished = 0
+        /// What was on the clipboard, and which app was told to paste it.
+        var pasted: [(text: String, pid: pid_t)] = []
+        var copied: [String] = []
+        var attached: [String] = []
+        var typed: [String] { pasted.map(\.text) }
+
+        func paster(_ mac: Mac) -> CaretPaster {
+            CaretPaster(
+                environment: mac.environment,
+                load: { [self] text in
+                    XCTAssertTrue(Thread.isMainThread)
+                    guard takesText else { return nil }
+                    let before = clipboard
+                    clipboard = text
+                    return Inserter.LoadedClipboard(
+                        isCurrent: { self.clipboard == text }, finish: { self.finished += 1 },
+                        putBack: { if self.clipboard == text { self.clipboard = before } })
+                },
+                press: { [self] _, pid in pasted.append((clipboard, pid)) })
+        }
+    }
+
+    private func wait(_ what: String = "", until done: () -> Bool) {
+        for _ in 0..<150 where !done() { settle(0.02) }
+        XCTAssertTrue(done(), "never happened: \(what)")
+    }
+
+    private func paste(_ text: String, _ mac: Mac, _ hands: Hands, into target: RetainedCaretTarget) -> CaretTargetRefusal? {
+        var answer: CaretTargetRefusal??
+        hands.paster(mac).paste(text, into: target, exactSelection: false) { answer = .some($0) }
+        wait { answer != nil }
+        return answer ?? nil
+    }
+
+    func testAPasteGoesOnlyToTheAppOfTheField() throws {
+        let mac = Mac(), hands = Hands()
+        // A floating panel has the keyboard while another app is in front.
+        mac.description.owner = PhoneSyncPasteApp(name: "Spotlight", bundleID: "com.apple.Spotlight", pid: 50_003)
+        let target = try remember(mac)
+        XCTAssertEqual(target.label, "Spotlight · at cursor")
+        XCTAssertNil(paste("words", mac, hands, into: target))
+        XCTAssertEqual(hands.pasted.map(\.pid), [50_003])
+        XCTAssertEqual(hands.typed, ["words"])
+        XCTAssertEqual(hands.finished, 1, "the earlier clipboard comes back once the app has read this one")
+        // A helper process of the app in front: the keys go to the app.
+        mac.description.owner = PhoneSyncPasteApp(name: nil, bundleID: "com.apple.WebKit.WebContent", pid: 50_004)
+        XCTAssertEqual(try remember(mac).app.pid, 50_001)
+    }
+
+    func testNothingIsPressedWhenFocusMovesAfterTheClipboardIsReady() throws {
+        let changes: [(CaretTargetRefusal, (Mac) -> Void)] = [
+            (.fieldChanged, { $0.element = Mac.field(2) }),
+            (.secure, { $0.secureInput = true }),
+            (.secure, { $0.description.subrole = "AXSecureTextField" }),
+            (.appChanged, { $0.front?.pid = 50_002 }),
+        ]
+        for (expected, change) in changes {
+            let mac = Mac(), hands = Hands()
+            let target = try remember(mac)
+            var answer: CaretTargetRefusal??
+            // The check waits until the clipboard is ready, and then finds things changed.
+            let ready = DispatchSemaphore(value: 0)
+            var held = false
+            mac.onQuestion = { _ in
+                guard !held else { return }
+                held = true
+                ready.wait()
+            }
+            hands.paster(mac).paste("words", into: target, exactSelection: false) { answer = .some($0) }
+            XCTAssertEqual(hands.clipboard, "words")
+            change(mac)
+            ready.signal()
+            wait { answer != nil }
+            XCTAssertEqual(answer, .some(expected))
+            XCTAssertTrue(hands.pasted.isEmpty)
+            XCTAssertEqual(hands.clipboard, "the user's own")
+        }
+    }
+
+    func testAClipboardChangedMeanwhileIsNotPasted() throws {
+        let mac = Mac(), hands = Hands(), target = try remember(mac)
+        mac.onQuestion = { question in
+            guard question == "selection" else { return }
+            hands.clipboard = "copied just now"
+        }
+        XCTAssertEqual(paste("words", mac, hands, into: target), .unavailable)
+        XCTAssertTrue(hands.pasted.isEmpty)
+        XCTAssertEqual(hands.clipboard, "copied just now")
+    }
+
+    func testAClipboardThatTakesNoTextIsNotPasted() throws {
+        let mac = Mac(), hands = Hands(), target = try remember(mac)
+        hands.takesText = false
+        XCTAssertEqual(paste("words", mac, hands, into: target), .unavailable)
+        XCTAssertTrue(hands.pasted.isEmpty)
+    }
+
+    func testTheClipboardIsPutBackWhenNothingWasSent() throws {
+        let board = NSPasteboard(name: .init("yap-tests-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("the user's own", forType: .string)
+        guard board.string(forType: .string) == "the user's own" else {
+            XCTAssertNil(Inserter.loadClipboard("words", board: board), "a clipboard that keeps nothing is never pasted")
+            throw XCTSkip("There is no pasteboard server here")
+        }
+        let loaded = try XCTUnwrap(Inserter.loadClipboard("words", board: board))
+        XCTAssertEqual(board.string(forType: .string), "words")
+        XCTAssertTrue(loaded.isCurrent())
+        loaded.putBack()
+        XCTAssertEqual(board.string(forType: .string), "the user's own")
+        XCTAssertFalse(loaded.isCurrent())
+    }
+
+    // MARK: Not holding up the keyboard
+
+    func testAnAppThatHangsHoldsUpNothing() throws {
+        let mac = Mac(), hands = Hands(), target = try remember(mac), hang = DispatchSemaphore(value: 0)
+        let onMain = NSLock()
+        var askedOnMain = false
+        mac.onQuestion = { _ in
+            if Thread.isMainThread { onMain.withLock { askedOnMain = true } }
+            hang.wait()
+        }
+        var answers: [CaretTargetRefusal?] = [], captured: [Result<RetainedCaretTarget, CaretTargetRefusal>] = []
+        let started = CACurrentMediaTime()
+        hands.paster(mac).paste("words", into: target, exactSelection: false) { answers.append($0) }
+        hands.paster(mac).capture { captured.append($0) }
+        XCTAssertLessThan(CACurrentMediaTime() - started, 0.2, "the main thread waited")
+        var turns = 0
+        while answers.isEmpty || captured.isEmpty, CACurrentMediaTime() - started < 3 {
+            settle(0.01)
+            turns += 1
+        }
+        XCTAssertGreaterThan(turns, 5, "the main thread kept running")
+        XCTAssertEqual(answers, [.unavailable])
+        if case .failure(.unavailable) = try XCTUnwrap(captured.first) {} else { XCTFail("\(captured)") }
+        // The app comes back to life: the user was told it did not work, so nothing is typed.
+        for _ in 0..<20 { hang.signal() }
+        settle(0.3)
+        XCTAssertTrue(hands.pasted.isEmpty)
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertFalse(onMain.withLock { askedOnMain })
+    }
+
+    // MARK: Picking a line
+
+    private func scan(_ mac: Mac, _ hands: Hands, trailing: String = "") -> ScanToCursorController {
         ScanToCursorController(
-            environment: mac.environment,
-            insert: { if hands.canType { hands.typed.append($0) }; return hands.canType },
-            copy: { hands.copied.append($0) })
+            paster: hands.paster(mac), trailing: { trailing }, copy: { hands.copied.append($0) })
+    }
+
+    private func target(_ scan: ScanToCursorController) -> RetainedCaretTarget? {
+        var answer: RetainedCaretTarget??
+        scan.currentTarget { answer = .some($0) }
+        wait { answer != nil }
+        return answer ?? nil
     }
 
     func testALineGoesInAtTheCursor() throws {
-        let mac = Mac(), hands = Hands(), scan = scan(mac, hands)
-        scan.aim(at: scan.currentTarget(), live: ("Ambient", { hands.attached.append($0) }))
+        let mac = Mac(), hands = Hands(), scan = scan(mac, hands, trailing: " ")
+        scan.aim(at: target(scan), live: ("Ambient", { hands.attached.append($0) }))
         XCTAssertEqual(scan.model.destination, .field("Notes · at cursor"))
         scan.model.read(["Invoice 4411", "Total 92.10"])
         let line = try XCTUnwrap(scan.model.lines.last)
         scan.pick(line)
-        XCTAssertEqual(hands.typed, ["Total 92.10"])
-        XCTAssertEqual(scan.model.marks[line.id], .inserted)
+        scan.pick(line)
+        wait { scan.model.marks[line.id] == .inserted }
+        XCTAssertEqual(hands.typed, ["Total 92.10 "], "a double-click is one line")
         XCTAssertNil(scan.model.notice)
         XCTAssertTrue(hands.copied.isEmpty && hands.attached.isEmpty)
     }
 
     func testALineIsCopiedWhenTheFieldIsNoLongerTheOne() throws {
-        let changes: [(CaretTargetRefusal, (Mac, Hands) -> Void)] = [
-            (.fieldChanged, { mac, _ in mac.element = Mac.field(2) }),
-            (.appChanged, { mac, _ in mac.front?.pid = 50_002 }),
-            (.secure, { mac, _ in mac.description.subrole = "AXSecureTextField" }),
-            (.secure, { mac, _ in mac.secureInput = true }),
-            (.unavailable, { _, hands in hands.canType = false }),
+        let changes: [(CaretTargetRefusal, (Mac) -> Void)] = [
+            (.fieldChanged, { $0.element = Mac.field(2) }),
+            (.appChanged, { $0.front?.pid = 50_002 }),
+            (.secure, { $0.description.subrole = "AXSecureTextField" }),
+            (.secure, { $0.secureInput = true }),
+            (.selectionChanged, { $0.selectedText = "Monday" }),
+            (.selectionChanged, { $0.selection = nil }),
         ]
         for (refusal, change) in changes {
-            let mac = Mac(), hands = Hands(), scan = scan(mac, hands)
-            scan.aim(at: scan.currentTarget(), live: nil)
+            let mac = Mac(), hands = Hands(), scan = scan(mac, hands, trailing: " ")
+            mac.selection = NSRange(location: 4, length: 6)
+            mac.selectedText = "Friday"
+            scan.aim(at: target(scan), live: nil)
+            XCTAssertEqual(scan.model.destination, .field("Notes · replaces selection"))
             scan.model.read(["A line"])
-            change(mac, hands)
+            change(mac)
             scan.pick(try XCTUnwrap(scan.model.lines.first))
+            wait(refusal.reason) { scan.model.notice != nil }
             XCTAssertEqual(hands.typed, [], refusal.reason)
             XCTAssertEqual(hands.copied, ["A line"], refusal.reason)
             XCTAssertEqual(scan.model.marks.values.first, .copied)
@@ -172,15 +400,27 @@ final class ScanToCursorTests: XCTestCase {
         }
     }
 
+    func testClosingWhileTheFieldIsBeingRememberedOpensNothing() {
+        let mac = Mac(), hands = Hands(), scan = scan(mac, hands)
+        scan.open(fallback: nil, live: nil)
+        XCTAssertTrue(scan.isActive)
+        XCTAssertFalse(scan.isVisible)
+        scan.hide()
+        XCTAssertFalse(scan.isActive)
+        settle(0.3)
+        XCTAssertFalse(scan.isVisible)
+        XCTAssertEqual(scan.model.destination, .clipboard)
+    }
+
     func testWithoutAFieldALineGoesToAmbientOrTheClipboard() throws {
         let mac = Mac(), hands = Hands(), scan = scan(mac, hands)
         mac.hasFocus = false
-        scan.aim(at: scan.currentTarget(), live: ("Ambient", { hands.attached.append($0) }))
+        scan.aim(at: target(scan), live: ("Ambient", { hands.attached.append($0) }))
         XCTAssertEqual(scan.model.destination.label, "Ambient")
         scan.model.read(["A line"])
         scan.pick(try XCTUnwrap(scan.model.lines.first))
         XCTAssertEqual(hands.attached, ["A line"])
-        scan.aim(at: scan.currentTarget(), live: nil)
+        scan.aim(at: target(scan), live: nil)
         XCTAssertEqual(scan.model.destination, .clipboard)
         scan.model.read(["A line"])
         scan.pick(try XCTUnwrap(scan.model.lines.first))
@@ -251,14 +491,117 @@ final class ScanToCursorTests: XCTestCase {
         XCTAssertEqual(QuickCaptureCamera.preferred([mac, phone], remembered: nil), mac)
     }
 
+    private func frame() throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer)
+        return try XCTUnwrap(buffer)
+    }
+
+    /// A tap that reads into `model`, as the scan panel's does. `read` stands in for Vision.
+    private func tap(_ model: ScanToCursorModel, read: @escaping () -> [String]?) -> CameraFrameTap {
+        CameraFrameTap(
+            every: 0, read: { _ in read() }, deliver: { model.read($0) }, onRenew: { model.clearLines() })
+    }
+
+    func testTextReadBeforeTheCameraClosedIsDropped() throws {
+        let model = ScanToCursorModel(), frame = try frame()
+        let reading = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+        let tap = tap(model) {
+            reading.signal()
+            finish.wait()
+            return ["From the last scan"]
+        }
+        // Closed; closed and opened again; lost and another opened.
+        for reopens in [false, true] {
+            tap.begin(tap.renew())
+            tap.queue.async { tap.receive(frame) }
+            XCTAssertEqual(reading.wait(timeout: .now() + 5), .success)
+            let next = tap.renew()
+            if reopens { tap.begin(next) }
+            finish.signal()
+            tap.queue.sync {}
+            settle(0.1)
+            XCTAssertTrue(model.lines.isEmpty, "reopens: \(reopens)")
+        }
+        // The one now open is read.
+        tap.queue.async { tap.receive(frame) }
+        finish.signal()
+        wait { model.lines.map(\.text) == ["From the last scan"] }
+    }
+
+    func testAnAnswerAlreadyOnItsWayIsDropped() throws {
+        let model = ScanToCursorModel(), frame = try frame()
+        let tap = tap(model) { ["From the last scan"] }
+        tap.begin(tap.renew())
+        // Read, and handed to the main thread, which has not come to it.
+        tap.queue.sync { tap.receive(frame) }
+        tap.renew()
+        settle(0.1)
+        XCTAssertTrue(model.lines.isEmpty)
+    }
+
+    func testAFrameLeftFromTheLastCameraIsNotRead() throws {
+        let model = ScanToCursorModel(), frame = try frame()
+        var reads = 0
+        let tap = tap(model) { reads += 1; return ["Old"] }
+        tap.queue.sync { tap.receive(frame) }
+        let first = tap.renew()
+        tap.begin(first)
+        // The next is asked for but not open yet, and a late answer about the first changes nothing.
+        let second = tap.renew()
+        XCTAssertGreaterThan(second, first)
+        tap.begin(first)
+        tap.queue.sync { tap.receive(frame) }
+        settle(0.05)
+        XCTAssertTrue(model.lines.isEmpty)
+        XCTAssertEqual(reads, 1, "nothing is read before a camera was open")
+        tap.begin(second)
+        tap.queue.sync { tap.receive(frame) }
+        settle(0.05)
+        XCTAssertEqual(model.lines.map(\.text), ["Old"])
+    }
+
+    func testLosingTheCameraClearsItsLinesEvenUnderThePointer() {
+        let model = ScanToCursorModel()
+        let tap = tap(model) { nil }
+        model.read(["A line"])
+        model.isPointing = true
+        tap.renew()
+        XCTAssertTrue(model.lines.isEmpty)
+        model.read(["Another"])
+        XCTAssertEqual(model.lines.map(\.text), ["Another"])
+    }
+
+    func testClosingTheCameraRenewsTheReading() {
+        var renewed = 0
+        let tap = CameraFrameTap(every: 0, read: { _ in nil }, deliver: { _ in }, onRenew: { renewed += 1 })
+        var system = QuickCaptureCameraSystem()
+        system.isSupported = { true }
+        system.authorization = { .authorized }
+        system.discover = { [] }
+        let camera = QuickCaptureCamera(system: system, frames: tap)
+        camera.start()
+        XCTAssertGreaterThan(renewed, 0)
+        let opened = renewed
+        camera.stop()
+        XCTAssertGreaterThan(renewed, opened)
+        let closed = renewed
+        camera.start()
+        XCTAssertGreaterThan(renewed, closed)
+        camera.stop()
+    }
+
     // MARK: Rewrite
 
     private func rewrite(
         _ mac: Mac, _ hands: Hands, answer: String?, outcome: @escaping (SelectionRewriteCapsule.Outcome) -> Void
     ) -> SelectionRewriteCapsule {
         let capsule = SelectionRewriteCapsule(
-            environment: mac.environment, rewrite: { _, _ in answer }, caret: { _ in nil },
-            insert: { if hands.canType { hands.typed.append($0) }; return hands.canType },
+            paster: hands.paster(mac), rewrite: { _, _ in answer },
+            caret: { _, _ in
+                XCTAssertFalse(Thread.isMainThread)
+                return nil
+            },
             copy: { hands.copied.append($0) })
         capsule.panel.alphaValue = 0.01
         capsule.onOutcome = outcome
@@ -281,20 +624,29 @@ final class ScanToCursorTests: XCTestCase {
         capsule.begin(atCaret: true)
         XCTAssertTrue(capsule.isActive)
         XCTAssertFalse(capsule.isReady, "Return still belongs to the app")
-        settle()
+        wait { capsule.isReady }
         XCTAssertEqual(capsule.model.phase, .ready(" The meeting.\n"))
         XCTAssertTrue(capsule.isReady)
         XCTAssertEqual(hands.typed, [])
         XCTAssertFalse(capsule.panel.isKeyWindow)
         capsule.accept()
+        capsule.accept()
+        capsule.dismiss()
+        XCTAssertTrue(capsule.isActive, "it was accepted, and is on its way")
+        wait { !capsule.isActive }
         XCTAssertEqual(hands.typed, [" The meeting.\n"])
         XCTAssertEqual(outcomes, [.replaced])
-        XCTAssertFalse(capsule.isActive)
 
         capsule.begin(atCaret: true)
-        settle()
+        wait { capsule.isReady }
         capsule.dismiss()
         capsule.accept()
+        // Dismissed before the selection was even read.
+        capsule.begin(atCaret: true)
+        capsule.dismiss()
+        XCTAssertFalse(capsule.isActive)
+        settle()
+        XCTAssertNil(capsule.model.phase)
         XCTAssertEqual(hands.typed.count, 1)
         XCTAssertEqual(outcomes, [.replaced], "dismissing says nothing")
         settle(0.5)
@@ -313,9 +665,10 @@ final class ScanToCursorTests: XCTestCase {
             var outcomes: [SelectionRewriteCapsule.Outcome] = []
             let capsule = rewrite(mac, hands, answer: "The meeting.") { outcomes.append($0) }
             capsule.begin(atCaret: false)
-            settle()
+            wait { capsule.isReady }
             change(mac)
             capsule.accept()
+            wait { !capsule.isActive }
             XCTAssertEqual(outcomes, [.copied(refusal)])
             XCTAssertEqual(hands.typed, [])
             XCTAssertEqual(hands.copied, [" The meeting.\n"])
@@ -329,7 +682,7 @@ final class ScanToCursorTests: XCTestCase {
             var last: SelectionRewriteCapsule.Outcome?
             let capsule = rewrite(mac, hands, answer: answer) { last = $0 }
             capsule.begin(atCaret: true)
-            settle()
+            wait { last != nil }
             XCTAssertFalse(capsule.isActive)
             capsule.panel.orderOut(nil)
             return last

@@ -1005,6 +1005,41 @@ enum Inserter {
         return true
     }
 
+    /// Text put on the clipboard for one paste, with what was there before kept aside.
+    struct LoadedClipboard {
+        /// Whether the text is still what a paste would paste. Any thread.
+        var isCurrent: () -> Bool
+        /// The paste was sent: the earlier clipboard comes back once the app has read this one.
+        var finish: () -> Void
+        /// Nothing was sent: the earlier clipboard comes back now.
+        var putBack: () -> Void
+    }
+
+    /// Nil when the clipboard did not take the text: a paste would paste something else.
+    @MainActor
+    static func loadClipboard(_ text: String, board: NSPasteboard = .general) -> LoadedClipboard? {
+        let snapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: board) ?? PasteboardSnapshot(board)
+        write(text, to: board, transient: snapshot != nil)
+        let count = board.changeCount
+        let loaded = LoadedClipboard(
+            isCurrent: { board.changeCount == count },
+            finish: {
+                guard let snapshot else { return }
+                PromisedPasteCoordinator.trackEagerRestore(
+                    pasteboard: board, changeCount: count, snapshot: snapshot, postPasteAction: nil, expectedFocus: nil)
+            },
+            putBack: { if board.changeCount == count { snapshot?.restore(to: board) } })
+        guard board.string(forType: .string) == text else {
+            loaded.putBack()
+            return nil
+        }
+        return loaded
+    }
+
+    static func pressCommand(_ keyCode: CGKeyCode, in pid: pid_t) {
+        postKey(keyCode, flags: .maskCommand, target: pid)
+    }
+
     private static func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags, target: pid_t? = nil) {
         let source = CGEventSource(stateID: .hidSystemState)
         for keyDown in [true, false] {

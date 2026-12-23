@@ -37,7 +37,7 @@ final class FloatingPanelSpacesTests: XCTestCase {
         let speakImage = SpeakImageOverlay(), recap = QuickRecapController(), capture = QuickCaptureController()
         let approval = CollabApprovalPanel(), nearby = NearbyAmbientToastController()
         let store = AppStore(config: Config(), state: DaemonState())
-        let rewrite = SelectionRewriteCapsule(insert: { _ in false }), scan = ScanToCursorController(insert: { _ in false })
+        let rewrite = SelectionRewriteCapsule(), scan = ScanToCursorController()
         let panels: [(String, NSPanel, FloatingOverlaySpaces.Role)] = [
             ("dictation pill", hud.panel, .chip),
             ("meeting chip", meeting.panel, .chip),

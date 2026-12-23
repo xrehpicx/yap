@@ -42,33 +42,31 @@ final class SelectionRewriteCapsule {
     let model = SelectionRewriteModel()
     let panel: NSPanel
     var onOutcome: ((Outcome) -> Void)?
-    private let environment: CaretTargetEnvironment
+    private let paster: CaretPaster
     private let rewrite: Rewriter
-    private let caret: (AXUIElement) -> CGRect?
-    /// Puts the text in place of the selection. False when it could not.
-    private let insert: (String) -> Bool
+    /// The caret in a field, given the height of the primary display. Not on the main thread.
+    private let caret: (AXUIElement, CGFloat) -> CGRect?
     private let copy: (String) -> Void
     private var target: RetainedCaretTarget?
-    private var original = ""
+    /// Counts rewrites, so an answer about an earlier one is dropped.
+    private var round: UInt64 = 0
+    private var isStarting = false
+    private var isAccepting = false
     private var anchor: CGRect?
     private var work: Task<Void, Never>?
 
     init(
-        environment: CaretTargetEnvironment = .live(),
+        paster: CaretPaster = CaretPaster(),
         rewrite: @escaping Rewriter = SelectionRewriteCapsule.localRewrite,
-        caret: @escaping (AXUIElement) -> CGRect? = {
-            CaretBounds.caret(of: $0, primaryHeight: TypingCoordinateMapper.primaryScreenHeight())
-        },
-        insert: @escaping (String) -> Bool,
+        caret: @escaping (AXUIElement, CGFloat) -> CGRect? = { CaretBounds.caret(of: $0, primaryHeight: $1).rect },
         copy: @escaping (String) -> Void = { text in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
     ) {
-        self.environment = environment
+        self.paster = paster
         self.rewrite = rewrite
         self.caret = caret
-        self.insert = insert
         self.copy = copy
         panel = SelectionRewritePanel(
             contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 60),
@@ -86,7 +84,7 @@ final class SelectionRewriteCapsule {
         model.onDismiss = { [weak self] in self?.dismiss() }
     }
 
-    var isActive: Bool { target != nil }
+    var isActive: Bool { isStarting || target != nil }
 
     /// A rewrite is on show, so Return is an answer to it.
     var isReady: Bool {
@@ -97,34 +95,47 @@ final class SelectionRewriteCapsule {
     /// Starts on the text selected now. `atCaret` off keeps the capsule at the bottom of the screen.
     func begin(atCaret: Bool) {
         dismiss()
-        let found: RetainedCaretTarget
-        switch RetainedCaretTarget.capture(environment) {
-        case .failure(let refusal):
-            onOutcome?(.failed(refusal == .notEditable ? "Select some text to rewrite" : refusal.reason))
-            return
-        case .success(let target): found = target
+        guard !isActive else { return }
+        round &+= 1
+        isStarting = true
+        paster.capture { [weak self, round] result in
+            guard let self, round == self.round else { return }
+            switch result {
+            case .failure(.notEditable): self.finish(.failed("Select some text to rewrite"))
+            case .failure(.selectionTooLong): self.finish(.failed(Self.tooLong))
+            case .failure(let refusal): self.finish(.failed(refusal.reason))
+            case .success(let found): self.locate(found, atCaret: atCaret)
+            }
         }
-        guard let selection = found.selection, selection.length > 0 else {
-            onOutcome?(.failed("Select some text to rewrite"))
-            return
-        }
-        guard selection.length <= CaretTargetEnvironment.longestSelection else {
-            onOutcome?(.failed("That’s too much text to rewrite"))
-            return
-        }
-        guard let text = environment.selectedText(found.element),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            onOutcome?(.failed("Yap can’t read that selection"))
+    }
+
+    private static let tooLong = "That’s too much text to rewrite"
+
+    /// Finds the caret of the field, and then starts.
+    private func locate(_ found: RetainedCaretTarget, atCaret: Bool) {
+        guard let text = found.selectedText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            finish(.failed("Select some text to rewrite"))
             return
         }
         guard text.split(whereSeparator: \.isWhitespace).count <= DictationRewriter.maximumPolishWords else {
-            onOutcome?(.failed("That’s too much text to rewrite"))
+            finish(.failed(Self.tooLong))
             return
         }
+        guard atCaret, !CaretBounds.isKnownUnreliable(bundleID: found.app.bundleID) else {
+            start(text, in: found, anchor: nil)
+            return
+        }
+        let height = TypingCoordinateMapper.primaryScreenHeight(), caret = caret
+        CaretTargetQueue.ask(late: nil, { _ in caret(found.element, height) }) { [weak self, round] anchor in
+            guard let self, round == self.round else { return }
+            self.start(text, in: found, anchor: anchor)
+        }
+    }
+
+    private func start(_ text: String, in found: RetainedCaretTarget, anchor: CGRect?) {
+        isStarting = false
         target = found
-        original = text
-        anchor = atCaret && !CaretBounds.isKnownUnreliable(bundleID: found.app.bundleID) ? caret(found.element) : nil
+        self.anchor = anchor
         show(.working)
         let rewrite = rewrite, bundleID = found.app.bundleID
         work = Task { @MainActor [weak self] in
@@ -143,30 +154,30 @@ final class SelectionRewriteCapsule {
         }
     }
 
+    /// Puts the rewrite in place of the selection, if that is still the same text in the same place.
     func accept() {
-        guard case .ready(let text) = model.phase, let target else { return }
-        var refusal = target.refusal(environment, exactSelection: true)
-        // The same place, but is it still the same text?
-        if refusal == nil, environment.selectedText(target.element) != original { refusal = .selectionChanged }
-        if refusal == nil, !insert(text) { refusal = .unavailable }
-        guard let refusal else {
-            finish(.replaced)
-            return
+        guard case .ready(let text) = model.phase, let target, !isAccepting else { return }
+        isAccepting = true
+        paster.paste(text, into: target, exactSelection: true) { [weak self, copy] refusal in
+            if refusal != nil { copy(text) }
+            guard let self else { return }
+            self.isAccepting = false
+            self.finish(refusal.map { .copied($0) } ?? .replaced)
         }
-        copy(text)
-        finish(.copied(refusal))
     }
 
+    /// An accepted rewrite is on its way, and finishes by itself.
     func dismiss() {
-        guard isActive else { return }
+        guard isActive, !isAccepting else { return }
         finish(nil)
     }
 
     private func finish(_ outcome: Outcome?) {
+        round &+= 1
+        isStarting = false
         work?.cancel()
         work = nil
         target = nil
-        original = ""
         model.phase = nil
         panel.ignoresMouseEvents = true
         // The capsule shrinks into the caret before its window goes.

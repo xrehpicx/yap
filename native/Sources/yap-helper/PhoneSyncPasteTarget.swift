@@ -159,7 +159,7 @@ extension PhoneSyncPasteEnvironment {
     }
 }
 
-/// Reads the focused element through the accessibility API. Main thread only.
+/// Reads the focused element through the accessibility API. Each one is used from one thread only.
 final class PhoneSyncPasteProbe: @unchecked Sendable {
     /// How long a Chromium or Electron app gets to build its accessibility tree after first
     /// being asked for it.

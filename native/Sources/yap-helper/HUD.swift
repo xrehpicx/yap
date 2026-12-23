@@ -276,7 +276,7 @@ final class HUD {
         case readAloudStartup(startedAt: TimeInterval)
     }
 
-    private let model = HUDModel()
+    let model = HUDModel()
     let panel: NSPanel
     static let bottomSize = CGSize(width: 360, height: 76)
     static let caretSize = CGSize(width: 420, height: 64)

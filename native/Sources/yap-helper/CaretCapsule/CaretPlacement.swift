@@ -8,6 +8,19 @@ import ApplicationServices
 /// at the bottom of the screen. All rectangles here are Quartz ones, from the top left of the
 /// primary display.
 enum CaretBounds {
+    enum Answer: Equatable {
+        case at(CGRect)
+        /// No caret, or none that is believed.
+        case none
+        /// A password field has the keyboard, or secure keyboard entry is on.
+        case secure
+
+        var rect: CGRect? {
+            if case .at(let rect) = self { return rect }
+            return nil
+        }
+    }
+
     /// Apps that draw their own text and report a caret that stays on a hidden field, if any.
     static func isKnownUnreliable(bundleID: String?) -> Bool {
         bundleID.map(TypingCaretLocator.proactiveTier3BundleIDs.contains) ?? false
@@ -17,26 +30,29 @@ enum CaretBounds {
     /// role, and asks nothing at all while secure keyboard entry is on.
     static func caret(
         _ reader: ScreenContext.SelectionReader, windowFrame: CGRect?, secureInput: () -> Bool
-    ) -> CGRect? {
-        guard !secureInput() else { return nil }
+    ) -> Answer {
+        guard !secureInput() else { return .secure }
         let subrole = reader.attribute(kAXSubroleAttribute)
+        let role = reader.attribute(kAXRoleAttribute).value as? String
+        guard !CaretTargetRules.isSecure(role: role, subrole: subrole.value as? String) else { return .secure }
         // A field that will not say what it is could be a password field.
-        guard let role = reader.attribute(kAXRoleAttribute).value as? String, !role.isEmpty,
-              ScreenContext.isAnswered(subrole),
-              !CaretTargetRules.isSecure(role: role, subrole: subrole.value as? String),
+        guard let role, !role.isEmpty, ScreenContext.isAnswered(subrole),
               !PhoneSyncPasteTarget.neverInputRoles.contains(role),
               let selection = range(reader.attribute(kAXSelectedTextRangeAttribute))
-        else { return nil }
+        else { return .none }
         let areas = [windowFrame, frame(reader)].compactMap { $0 }.filter { !$0.isEmpty }
-        guard !areas.isEmpty else { return nil }
+        guard !areas.isEmpty else { return .none }
 
         let end = selection.location + selection.length
         let visible = range(reader.attribute(kAXVisibleCharacterRangeAttribute)).flatMap { $0.length > 0 ? $0 : nil }
         for location in selection.length > 0 ? [end, selection.location] : [end] {
             if let visible, location < visible.location || location > visible.location + visible.length { continue }
-            if let found = caret(at: location, reader, inside: areas) { return found }
+            if let found = caret(at: location, reader, inside: areas) {
+                // Entry may have become secure while the field was answering.
+                return secureInput() ? .secure : .at(found)
+            }
         }
-        return nil
+        return .none
     }
 
     /// The caret before character `location`. Several apps have no rectangle for an empty range, so
@@ -104,35 +120,36 @@ enum CaretBounds {
     // MARK: This Mac
 
     /// The caret of the app `pid`, in AppKit coordinates. Asks another process, so off the main thread.
-    static func caret(ofApp pid: pid_t, primaryHeight: CGFloat) -> CGRect? {
-        guard AXIsProcessTrusted(), !SecureInput.isOn else { return nil }
+    static func caret(ofApp pid: pid_t, primaryHeight: CGFloat) -> Answer {
+        guard !SecureInput.isOn else { return .secure }
+        guard AXIsProcessTrusted() else { return .none }
         ScreenContext.enableElectronAccessibility(pid: pid)
-        guard let element = Inserter.captureFocusedElement(for: pid, timeout: 0.1) else { return nil }
+        guard let element = Inserter.captureFocusedElement(for: pid, timeout: 0.1) else { return .none }
         return caret(of: element, primaryHeight: primaryHeight)
     }
 
-    static func caret(of element: AXUIElement, primaryHeight: CGFloat) -> CGRect? {
-        guard primaryHeight > 0 else { return nil }
+    static func caret(of element: AXUIElement, primaryHeight: CGFloat) -> Answer {
+        guard primaryHeight > 0 else { return .none }
         let reader = ScreenContext.SelectionReader.live(element, timeout: 0.1, budget: 0.25)
         let window = reader.attribute(kAXWindowAttribute).value.flatMap { value -> CGRect? in
             guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
             return frame(.live(value as! AXUIElement, timeout: 0.1, budget: 0.1))
         }
-        return caret(reader, windowFrame: window, secureInput: { SecureInput.isOn })
-            .map { TypingCoordinateMapper.quartzToAppKit($0, primaryScreenHeight: primaryHeight) }
+        let answer = caret(reader, windowFrame: window, secureInput: { SecureInput.isOn })
+        return answer.rect.map { .at(TypingCoordinateMapper.quartzToAppKit($0, primaryScreenHeight: primaryHeight)) } ?? answer
     }
 
     /// The caret in Yap's own window, which is asked directly: accessibility would wait for the
     /// main thread this runs on.
-    static func ownCaret() -> CGRect? {
-        guard !SecureInput.isOn, let view = NSApp?.keyWindow?.firstResponder as? NSTextView, view.isEditable,
-              !((view.delegate as? NSView) is NSSecureTextField), let window = view.window
-        else { return nil }
+    static func ownCaret() -> Answer {
+        let focused = NSApp?.keyWindow?.firstResponder as? NSTextView
+        guard !SecureInput.isOn, !((focused?.delegate as? NSView) is NSSecureTextField) else { return .secure }
+        guard let view = focused, view.isEditable, let window = view.window else { return .none }
         let selection = view.selectedRange()
-        guard selection.location != NSNotFound else { return nil }
+        guard selection.location != NSNotFound else { return .none }
         let rect = view.firstRect(
             forCharacterRange: NSRange(location: NSMaxRange(selection), length: 0), actualRange: nil)
-        return TypingCoordinateMapper.isValidCaretRect(rect, windowFrameQuartz: window.frame) ? rect : nil
+        return TypingCoordinateMapper.isValidCaretRect(rect, windowFrameQuartz: window.frame) ? .at(rect) : .none
     }
 }
 

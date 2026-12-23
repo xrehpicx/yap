@@ -159,8 +159,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let quickCaptureController = QuickCaptureController()
     /// Puts the dictation pill beside the text caret while a take is recorded.
     private lazy var caretCapsule = CaretCapsule(hud: hud)
-    private lazy var rewriteCapsule = SelectionRewriteCapsule(insert: { [weak self] in self?.typeAtCaret($0, spaced: false) ?? false })
-    private lazy var scanToCursor = ScanToCursorController(insert: { [weak self] in self?.typeAtCaret($0, spaced: true) ?? false })
+    private lazy var rewriteCapsule = SelectionRewriteCapsule()
+    private lazy var scanToCursor = ScanToCursorController(trailing: { [weak self] in self?.config.trailingSpace == true ? " " : "" })
     /// The field that had the keyboard when Quick Capture opened and took it.
     private var fieldBeforeQuickCapture: RetainedCaretTarget?
     /// On-demand ASR of audio Ambient has not committed yet; idle until Quick Catch-Up opens.
@@ -2757,7 +2757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return true
         }
         // Last: the scan panel stays open while its lines are inserted, also through a dictation.
-        if scanToCursor.isVisible {
+        if scanToCursor.isActive {
             DispatchQueue.main.async { [weak self] in self?.scanToCursor.hide() }
             return true
         }
@@ -5726,21 +5726,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         quickCaptureController.onWillShow = { [weak self] in
             guard let self else { return }
             self.scanToCursor.hide()
-            self.fieldBeforeQuickCapture = self.scanToCursor.currentTarget()
+            self.fieldBeforeQuickCapture = nil
+            self.scanToCursor.currentTarget { [weak self] in self?.fieldBeforeQuickCapture = $0 }
         }
         quickCaptureController.onScanText = { [weak self] in
             // A beat for the keyboard to go back to the app in front.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self?.openScanToCursor() }
         }
-    }
-
-    /// Pastes at the cursor as dictation does, putting the clipboard back afterwards. Its callers
-    /// have just checked the field.
-    private func typeAtCaret(_ text: String, spaced: Bool) -> Bool {
-        var delivery = config
-        delivery.trailingSpace = spaced && config.trailingSpace
-        delivery.restoreClipboard = true
-        return MainActor.assumeIsolated { PhoneSyncPasteTarget.insert(text, config: delivery) }
     }
 
     @objc private func rewriteSelection() {
@@ -5754,7 +5746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     @objc private func toggleScanToCursor() {
         guard !config.paused else { return }
-        if scanToCursor.isVisible {
+        if scanToCursor.isActive {
             scanToCursor.hide()
             return
         }
@@ -5763,7 +5755,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func openScanToCursor() {
-        let target = scanToCursor.currentTarget() ?? fieldBeforeQuickCapture
+        guard !config.paused else { return }
+        let fallback = fieldBeforeQuickCapture
         fieldBeforeQuickCapture = nil
         // One camera at a time.
         if quickCaptureController.isVisible { quickCaptureController.hide() }
@@ -5776,7 +5769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     displayName: Self.truncated(text, to: 40))
             })
         }
-        scanToCursor.show(target: target, live: live)
+        scanToCursor.open(fallback: fallback, live: live)
     }
 
     @objc private func stopMeetingFromMenu() {

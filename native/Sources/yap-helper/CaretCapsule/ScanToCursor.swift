@@ -80,12 +80,18 @@ final class ScanToCursorModel: ObservableObject {
         if next != lines { lines = next }
     }
 
-    func reset() {
+    /// The camera that read the lines is closed or gone.
+    func clearLines() {
         lines = []
-        marks = [:]
-        notice = nil
+        // The lines the pointer was over are not there to say that it left.
         isPointing = false
         emptyFrames = 0
+    }
+
+    func reset() {
+        clearLines()
+        marks = [:]
+        notice = nil
     }
 }
 
@@ -103,43 +109,61 @@ final class ScanToCursorController {
     /// Made when the panel is first opened.
     private(set) lazy var camera: QuickCaptureCamera = QuickCaptureCamera(
         system: cameraSystem,
-        frames: CameraFrameTap(every: 0.5) { [weak model] frame in
-            guard let texts = try? ScanText.recognize(frame) else { return }
-            DispatchQueue.main.async { model?.read(texts) }
-        })
+        frames: CameraFrameTap(
+            every: 0.5, read: { try? ScanText.recognize($0) },
+            deliver: { [weak model] in model?.read($0) }, onRenew: { [weak model] in model?.clearLines() }))
     private let cameraSystem: QuickCaptureCameraSystem
-    private let environment: CaretTargetEnvironment
-    /// Types text at the cursor. False when it could not.
-    private let insert: (String) -> Bool
+    private let paster: CaretPaster
+    /// What follows an inserted line: a space, for those who have one after dictation.
+    private let trailing: () -> String
     private let copy: (String) -> Void
     private var target: RetainedCaretTarget?
     private var attach: ((String) -> Void)?
     private var panel: ScanToCursorPanel?
+    /// Counts openings and closings, so an answer about an earlier one is dropped.
+    private var turn: UInt64 = 0
+    /// The field is being remembered, and the panel opens next.
+    private var isOpening = false
+    private var isPasting = false
 
     init(
-        environment: CaretTargetEnvironment = .live(),
+        paster: CaretPaster = CaretPaster(),
         cameraSystem: QuickCaptureCameraSystem = QuickCaptureCameraSystem(),
-        insert: @escaping (String) -> Bool,
+        trailing: @escaping () -> String = { "" },
         copy: @escaping (String) -> Void = { text in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
     ) {
-        self.environment = environment
-        self.insert = insert
+        self.paster = paster
+        self.trailing = trailing
         self.copy = copy
         self.cameraSystem = cameraSystem
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
-    /// The field that has the keyboard now, to be passed to `show`. Asked before anything opens.
-    func currentTarget() -> RetainedCaretTarget? {
-        try? RetainedCaretTarget.capture(environment).get()
+    /// Open, or about to be.
+    var isActive: Bool { isVisible || isOpening }
+
+    /// The field that has the keyboard now.
+    func currentTarget(done: @escaping (RetainedCaretTarget?) -> Void) {
+        paster.capture { done(try? $0.get()) }
     }
 
-    /// `live` is where a line goes when there is no field: its name, and what attaches it.
-    func show(target: RetainedCaretTarget?, live: (label: String, attach: (String) -> Void)?) {
+    /// Remembers the field that has the keyboard, or `fallback` when none has, and then opens the
+    /// panel. `live` is where a line goes when there is no field: its name, and what attaches it.
+    func open(fallback: RetainedCaretTarget?, live: (label: String, attach: (String) -> Void)?) {
+        turn &+= 1
+        isOpening = true
+        currentTarget { [weak self, turn] target in
+            guard let self, turn == self.turn else { return }
+            self.isOpening = false
+            self.show(target: target ?? fallback, live: live)
+        }
+    }
+
+    private func show(target: RetainedCaretTarget?, live: (label: String, attach: (String) -> Void)?) {
         aim(at: target, live: live)
         let panel = ensurePanel()
         position(panel)
@@ -155,6 +179,8 @@ final class ScanToCursorController {
     }
 
     func hide() {
+        turn &+= 1
+        isOpening = false
         if let panel {
             panel.orderOut(nil)
             camera.stop()
@@ -167,24 +193,34 @@ final class ScanToCursorController {
     /// A line was clicked. The field is looked at again first; if it is not the one that was
     /// remembered, nothing is typed and the line is copied.
     func pick(_ line: ScanToCursorModel.Line) {
-        let mark: ScanToCursorModel.Mark
-        var notice: String?
-        if let target {
-            let refusal = target.refusal(environment) ?? (insert(line.text) ? nil : .unavailable)
-            if let refusal {
-                copy(line.text)
-                mark = .copied
-                notice = "\(refusal.reason). Copied instead."
+        guard let target else {
+            if let attach {
+                attach(line.text)
+                say(.attached, of: line)
             } else {
-                mark = .inserted
+                copy(line.text)
+                say(.copied, of: line)
             }
-        } else if let attach {
-            attach(line.text)
-            mark = .attached
-        } else {
-            copy(line.text)
-            mark = .copied
+            return
         }
+        // One at a time: a second click of a double-click is not another line.
+        guard !isPasting else { return }
+        isPasting = true
+        paster.paste(line.text + trailing(), into: target, exactSelection: false) { [weak self, copy, turn] refusal in
+            // What was asked for is not lost, also when the panel was closed meanwhile.
+            if refusal != nil { copy(line.text) }
+            guard let self else { return }
+            self.isPasting = false
+            guard turn == self.turn else { return }
+            if let refusal {
+                self.say(.copied, of: line, notice: "\(refusal.reason). Copied instead.")
+            } else {
+                self.say(.inserted, of: line)
+            }
+        }
+    }
+
+    private func say(_ mark: ScanToCursorModel.Mark, of line: ScanToCursorModel.Line, notice: String? = nil) {
         model.marks[line.id] = mark
         model.notice = notice
         HUD.announceAccessibility(notice ?? mark.label)
