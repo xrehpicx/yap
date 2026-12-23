@@ -827,6 +827,46 @@ final class YapNoteCardTests: XCTestCase {
         )
     }
 
+    /// A changed line is the one that is closest, and not the first that is like it.
+    func testATickGoesToTheClosestLineAndNotToOneThatIsAnothers() {
+        func tick(_ line: Int) -> (YapNote) -> YapNote? { { $0.ticking(YapNoteLine.lines(of: $0.text.noteUnits)[line]) } }
+        let shop = "Shop\n☐ milk\n☐ milk\n☐ oat milk", mine = "Shop\n☐ skim milk\n☐ whole milk\n☐ oat milk (large)"
+        XCTAssertEqual(merged(shop, mine: mine, theirs: tick(3)), "Shop\n☐ skim milk\n☐ whole milk\n☑ oat milk (large)")
+        for line in 1...2 { XCTAssertEqual(merged(shop, mine: mine, theirs: tick(line)), mine, "either of the two") }
+        let turned = "Shop\n☐ oat milk (large)\n☐ whole milk\n☐ skim milk"
+        XCTAssertEqual(merged(shop, mine: turned, theirs: tick(3)), "Shop\n☑ oat milk (large)\n☐ whole milk\n☐ skim milk")
+
+        // Oat milk was deleted, and what is like it was made of milk.
+        for (base, line) in [
+            ("Shop\n☐ milk\n☐ oat milk", 2), ("Shop\n☐ oat milk\n☐ milk", 1), ("Shop\n☐ milk\n☐ milk\n☐ oat milk", 3),
+            ("Shop\n☐ milk \n☐ oat milk", 2), ("Shop\n• milk\n☐ oat milk", 2)
+        ] {
+            for mine in ["Shop\n☐ skim milk", "Shop\n☐ semi-skimmed milk", "Shop\n☐ skim milk\n☐ whole milk"] {
+                XCTAssertEqual(merged(base, mine: mine, theirs: tick(line)), mine, base)
+            }
+        }
+        let two = "Shop\n☐ milk\n☐ oat milk"
+        XCTAssertEqual(merged(two, mine: "Shop\n☐ skim milk", theirs: tick(1)), "Shop\n☑ skim milk")
+        // Or it has no box any more, and another one was added.
+        let plain = "Shop\n☐ skim milk\n• oat milk (large)"
+        XCTAssertEqual(merged("Shop\n☐ oat milk", mine: plain, theirs: tick(1)), plain)
+        // Two that are as close: none on a guess.
+        let both = "Shop\n☐ oat milk\n☐ almond milk"
+        XCTAssertEqual(merged("Shop\n☐ milk", mine: both, theirs: tick(1)), both)
+
+        // Each finds its own, in whatever order they are now.
+        for mine in ["T\n☐ call Anne\n☐ call Rob", "T\n☐ call Rob\n☐ call Anne"] {
+            for (line, name) in [(1, "Anne"), (2, "Rob")] {
+                XCTAssertEqual(
+                    merged("T\n☐ call Anna\n☐ call Bob", mine: mine, theirs: tick(line)),
+                    mine.replacingOccurrences(of: "☐ call \(name)", with: "☑ call \(name)")
+                )
+            }
+        }
+        // The title is not one of them, though it is like them and was changed too.
+        XCTAssertEqual(merged("milk\n☐ milk", mine: "milk run\n☐ oat milk", theirs: tick(1)), "milk run\n☑ oat milk")
+    }
+
     func testWhatIsWrittenHereKeepsItsLooksAndIsNoOlder() throws {
         let old = YapNote(text: "T\nbold", marks: [YapNoteMark(.title, 0, 1), YapNoteMark(.bold, 2, 6)], isTitled: true, createdAtMillis: 1)
         let stored = try XCTUnwrap(old.adding("theirs", now: 40))

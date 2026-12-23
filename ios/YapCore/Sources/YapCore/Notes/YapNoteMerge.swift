@@ -117,12 +117,40 @@ private struct YapNoteMergeLine {
         return Saying(isBox: isDone != nil, words: Array(words[words.startIndex..<end]))
     }
 
-    /// Whether this is `other` with some of its words changed, and not another thing altogether.
-    func isLike(_ other: YapNoteMergeLine) -> Bool {
-        let shorter = min(words.count, other.words.count)
-        let head = zip(words, other.words).prefix { $0 == $1 }.count
-        let tail = min(zip(words.reversed(), other.words.reversed()).prefix { $0 == $1 }.count, shorter - head)
-        return head + tail > 0 && (head + tail) * 2 >= shorter
+    /// How much two lines have in common. More of the shorter one counts first, then more words.
+    /// How long the longer one is says nothing.
+    struct Closeness: Comparable {
+        let part: Double
+        let shared: Int
+
+        static func < (one: Closeness, other: Closeness) -> Bool {
+            (one.part, one.shared) < (other.part, other.shared)
+        }
+    }
+
+    /// How close what two lines say is, where one can be the other with some of its words changed.
+    /// `nil` for another thing altogether.
+    static func closeness(_ one: [UInt16], _ other: [UInt16]) -> Closeness? {
+        let shorter = min(one.count, other.count)
+        let head = zip(one, other).prefix { $0 == $1 }.count
+        let tail = min(zip(one.reversed(), other.reversed()).prefix { $0 == $1 }.count, shorter - head)
+        guard head + tail > 0, (head + tail) * 2 >= shorter else { return nil }
+        return Closeness(part: Double(head + tail) / Double(shorter), shared: head + tail)
+    }
+
+    /// The one of `places` that is closest. `nil` when none is close, or no single one is closest.
+    static func closest(of places: [Int], by closeness: (Int) -> Closeness?) -> Int? {
+        var best: (place: Int, closeness: Closeness)?, isOnlyOne = false
+        for place in places {
+            guard let new = closeness(place) else { continue }
+            if let old = best?.closeness, new <= old {
+                if new == old { isOnlyOne = false }
+            } else {
+                best = (place, new)
+                isOnlyOne = true
+            }
+        }
+        return isOnlyOne ? best?.place : nil
     }
 }
 
@@ -202,22 +230,31 @@ extension YapNoteEditing {
         // those like it. Nor is a line that says what another one said a changed one.
         let said = Dictionary(old.map { ($0.saying, 1) }, uniquingKeysWith: +)
         let oldWords = Set(said.keys.map(\.words)), newWords = Set(new.keys.map(\.words))
-        var next = 0
-        for index in old.indices {
+        let was = old.map(\.saying.words), now = here.map(\.saying.words)
+        var index = 0, next = 0
+        while index < old.count {
             if let place = inOrder[index] {
                 next = place + 1
-            } else if places[index] == nil, old[index].isDone != nil {
-                let saying = old[index].saying
-                guard said[saying] == 1, !newWords.contains(saying.words) else { continue }
-                let end = inOrder[(index + 1)...].lazy.compactMap { $0 }.first ?? here.count
-                guard next < end, let place = (next..<end).first(where: {
-                    !taken.contains($0) && here[$0].isDone != nil && here[$0].isLike(old[index])
-                        && !oldWords.contains(here[$0].saying.words)
-                }) else { continue }
-                places[index] = place
-                taken.insert(place)
-                next = place + 1
+                index += 1
+                continue
             }
+            let after = inOrder[index...].firstIndex { $0 != nil } ?? old.count
+            let end = after < old.count ? inOrder[after] ?? here.count : here.count
+            // All that is not accounted for between the two, but for the title, which stays one.
+            // Those that are not looked for, or have no box, are here too: a line may be theirs.
+            let gap = (index..<after).filter { $0 > 0 && places[$0] == nil && !old[$0].isFree }
+            let open = (next..<max(next, end)).filter {
+                $0 > 0 && !taken.contains($0) && !here[$0].isFree && !oldWords.contains(now[$0])
+            }
+            for line in gap where old[line].isDone != nil && said[old[line].saying] == 1 && !newWords.contains(was[line]) {
+                // Each has to be the closest to the other, and the only one that close.
+                guard let place = YapNoteMergeLine.closest(of: open, by: { YapNoteMergeLine.closeness(was[line], now[$0]) }),
+                      here[place].isDone != nil,
+                      YapNoteMergeLine.closest(of: gap, by: { YapNoteMergeLine.closeness(was[$0], now[place]) }) == line
+                else { continue }
+                places[line] = place
+            }
+            index = after
         }
         return places
     }
