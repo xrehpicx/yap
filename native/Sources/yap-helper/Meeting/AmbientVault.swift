@@ -776,14 +776,22 @@ enum AmbientVault {
         )
     }
 
-    /// Zero-prompt bulk encryption of all completed, unencrypted Ambient moments on disk.
+    /// The trace that goes with the moments in `root`: Yap's own with Yap's own, else none.
+    private static func trace(for root: URL) -> AmbientTraceStore? {
+        root.standardizedFileURL == MeetingStore.rootDirectory.standardizedFileURL && !TestDataGuard.isRunningUnderXCTest
+            ? .shared : nil
+    }
+
+    /// Zero-prompt bulk encryption of all completed, unencrypted Ambient moments on disk, and of
+    /// the Ambient Trace beside them. The count is of moments.
     @discardableResult
     static func encryptAllPlaintextAmbientSessions(
         root: URL = MeetingStore.rootDirectory,
-        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
+        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared, trace: AmbientTraceStore? = nil
     ) throws -> Int {
         // Ensure key exists once up front (propagates secureEnclaveUnavailable cleanly).
         _ = try backend.ensurePublicKey()
+        try (trace ?? self.trace(for: root))?.encryptAll()
         let fm = FileManager.default
         guard let children = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
@@ -858,8 +866,9 @@ enum AmbientVault {
     static func decryptAllEncryptedAmbientSessions(
         root: URL = MeetingStore.rootDirectory,
         reason: String = "Decrypt all locked Ambient moments",
-        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
+        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared, trace: AmbientTraceStore? = nil
     ) throws -> Int {
+        try (trace ?? self.trace(for: root))?.decryptAll(reason: reason)
         let fm = FileManager.default
         guard let children = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]

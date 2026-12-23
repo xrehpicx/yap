@@ -1,0 +1,534 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import yap_helper
+
+final class AmbientTraceStoreTests: XCTestCase {
+    private var root: URL!
+    private var calendar = Calendar(identifier: .gregorian)
+    private let clock = TraceClock(1_798_016_400) // 2026-12-23 09:00 UTC
+    private var noon: Double { 1_798_016_400 }
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("trace-\(UUID().uuidString)", isDirectory: true)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+    }
+
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    private func makeStore(
+        vault: Bool = false, days: Int = 7, backend: AmbientVaultKeyBackend = SoftwareVaultBackend(keyId: "test")
+    ) -> AmbientTraceStore {
+        let clock = clock
+        let store = AmbientTraceStore(root: root, backend: backend, calendar: calendar, now: { clock.date })
+        store.configure(vaultOn: vault, retentionDays: days)
+        store.flush()
+        return store
+    }
+
+    private func work(
+        _ app: String, at start: Double, for seconds: Double = 600, title: String? = nil, device: String = "mac", days: Double = 7
+    ) -> AmbientTraceEvent {
+        AmbientTraceEvent(
+            kind: .work, start: start, end: start + seconds, rev: start + seconds, expires: start + days * 86_400,
+            deviceId: device, deviceName: "Mac Studio", deviceClass: .mac,
+            work: .init(appId: "app.\(app.lowercased())", app: app, title: title))
+    }
+
+    private func place(_ label: String, at start: Double, end: Double? = nil, device: String = "phone") -> AmbientTraceEvent {
+        AmbientTraceEvent(
+            kind: .place, start: start, end: end, rev: end ?? start, expires: start + 7 * 86_400, deviceId: device,
+            deviceName: "iPhone", deviceClass: .iphone, place: .init(label: label, precision: .city, devices: [device]))
+    }
+
+    private func write(_ events: [AmbientTraceEvent], to store: AmbientTraceStore) {
+        store.write(events)
+        store.flush()
+    }
+
+    private func files() -> [String: Data] {
+        var out: [String: Data] = [:]
+        let enumerator = FileManager.default.enumerator(atPath: root.path)
+        while let name = enumerator?.nextObject() as? String {
+            let url = root.appendingPathComponent(name)
+            if let data = try? Data(contentsOf: url) { out[name] = data }
+        }
+        return out
+    }
+
+    private func onDisk() -> String { files().values.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "\n") }
+
+    // MARK: Files
+
+    func testEventsAreInTheirHourAndOnlyThisUserCanReadThem() throws {
+        let store = makeStore()
+        write([work("Xcode", at: noon - 3_600), work("Safari", at: noon)], to: store)
+        let names = files().keys.sorted()
+        XCTAssertEqual(names.count, 2)
+        XCTAssertTrue(names[0].hasPrefix("2026-12-23/seg-08-"), names[0])
+        XCTAssertTrue(names[1].hasPrefix("2026-12-23/seg-09-"), names[1])
+        for name in names + ["2026-12-23", ""] {
+            let mode = try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(name).path)[.posixPermissions]
+            XCTAssertEqual(mode as? Int, name.contains("seg-") ? 0o600 : 0o700, name)
+        }
+        // Read again by another launch, which writes files of its own.
+        let again = makeStore()
+        XCTAssertEqual(again.snapshot().events.compactMap { $0.work?.app }, ["Xcode", "Safari"])
+        write([work("Mail", at: noon + 60)], to: again)
+        XCTAssertEqual(files().count, 3)
+    }
+
+    func testTheNewestLineOfASpanIsTheSpan() {
+        let store = makeStore()
+        var span = work("Xcode", at: noon, for: 60)
+        write([span], to: store)
+        span.end = noon + 300
+        write([span], to: store)
+        XCTAssertEqual(store.snapshot().events.map(\.end), [noon + 300])
+        XCTAssertEqual(makeStore().snapshot().events.map(\.end), [noon + 300])
+        XCTAssertGreaterThan(store.snapshot().events[0].rev, span.rev, "each write is later than the one before")
+    }
+
+    func testNothingIsWrittenBeforeTheSettingsAreKnown() {
+        let clock = clock
+        let store = AmbientTraceStore(root: root, backend: SoftwareVaultBackend(), calendar: calendar, now: { clock.date })
+        write([work("Xcode", at: noon)], to: store)
+        XCTAssertEqual(files(), [:])
+        XCTAssertEqual(store.snapshot().events, [])
+    }
+
+    func testADayHoldsOnlySoMany() {
+        let store = makeStore()
+        write((0..<(AmbientTraceStore.maxEventsPerDay + 20)).map { work("Xcode", at: noon + Double($0), for: 1) }, to: store)
+        XCTAssertEqual(store.snapshot().events.count, AmbientTraceStore.maxEventsPerDay)
+        // One that is there already may still grow.
+        var first = store.snapshot().events[0]
+        first.end = first.start + 50
+        write([first], to: store)
+        XCTAssertEqual(store.snapshot().events[0].end, first.end)
+    }
+
+    // MARK: The vault
+
+    func testWithTheVaultOnNothingReadableIsWrittenOrShown() throws {
+        let store = makeStore(vault: true)
+        let event = work("Xcode", at: noon, title: "Plan.swift")
+        write([event], to: store)
+        XCTAssertEqual(store.snapshot().events, [])
+        XCTAssertEqual(store.snapshot().locked, ["2026-12-23": 1])
+        XCTAssertFalse(onDisk().contains("Xcode"))
+        XCTAssertFalse(onDisk().contains("Plan"))
+        XCTAssertFalse(onDisk().contains("work"))
+        XCTAssertTrue(onDisk().contains(event.id), "the id is in the clear, to forget it by")
+
+        // A finger opens it, and letting go closes it again.
+        try store.unlock(day: "2026-12-23", reason: "test")
+        XCTAssertEqual(store.snapshot().events.compactMap { $0.work?.title }, ["Plan.swift"])
+        XCTAssertEqual(store.snapshot().locked, [:])
+        store.relock()
+        store.flush()
+        XCTAssertEqual(store.snapshot().events, [])
+        XCTAssertFalse(onDisk().contains("Plan"))
+    }
+
+    func testWritingAsksForNoFingerAndOpeningDoes() throws {
+        let asked = TraceCounter()
+        let backend = SoftwareVaultBackend(keyId: "test") { _, _ in asked.add() }
+        let store = makeStore(vault: true, backend: backend)
+        write([work("Xcode", at: noon), work("Safari", at: noon - 3_600)], to: store)
+        store.forget(ids: ["nothing"])
+        _ = store.snapshot()
+        XCTAssertEqual(asked.count, 0)
+        try store.unlock(day: "2026-12-23", reason: "test")
+        XCTAssertEqual(asked.count, 2)
+    }
+
+    func testAnEnclaveThatIsNotThereWritesNothing() {
+        struct Missing: AmbientVaultKeyBackend {
+            var isHardwareBacked: Bool { true }
+            var isAvailable: Bool { false }
+            func ensurePublicKey() throws -> (keyId: String, publicKey: P256.KeyAgreement.PublicKey) {
+                throw AmbientVaultError.secureEnclaveUnavailable
+            }
+            func unwrapDEK(envelope: AmbientVaultEnvelope, reason: String, allowAuthReuseSeconds: TimeInterval) throws -> SymmetricKey {
+                throw AmbientVaultError.secureEnclaveUnavailable
+            }
+        }
+        let store = makeStore(vault: true, backend: Missing())
+        write([work("Xcode", at: noon)], to: store)
+        XCTAssertEqual(files().values.reduce(0) { $0 + $1.count }, 0)
+        XCTAssertEqual(store.snapshot().events, [])
+    }
+
+    func testSwitchingTheVaultOnSealsWhatWasThere() throws {
+        let store = makeStore()
+        write([work("Xcode", at: noon, title: "Plan.swift")], to: store)
+        XCTAssertTrue(onDisk().contains("Plan"))
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+        XCTAssertFalse(onDisk().contains("Plan"))
+        XCTAssertEqual(store.snapshot().events, [])
+        // Off again: what is sealed stays sealed until it is opened for good.
+        store.configure(vaultOn: false, retentionDays: 7)
+        store.flush()
+        XCTAssertEqual(store.snapshot().events, [])
+        XCTAssertEqual(store.snapshot().locked, ["2026-12-23": 1])
+        XCTAssertEqual(try store.decryptAll(reason: "test"), 1)
+        XCTAssertEqual(store.snapshot().events.compactMap { $0.work?.title }, ["Plan.swift"])
+    }
+
+    func testTheMomentsConvertersTakeTheTraceWithThem() throws {
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let store = makeStore(backend: backend)
+        write([work("Xcode", at: noon, title: "Plan.swift")], to: store)
+        let sessions = root.appendingPathComponent("sessions", isDirectory: true)
+        XCTAssertEqual(try AmbientVault.encryptAllPlaintextAmbientSessions(root: sessions, backend: backend, trace: store), 0)
+        XCTAssertFalse(onDisk().contains("Plan"))
+        XCTAssertEqual(try AmbientVault.decryptAllEncryptedAmbientSessions(root: sessions, backend: backend, trace: store), 0)
+        XCTAssertTrue(onDisk().contains("Plan"))
+        XCTAssertEqual(store.snapshot().events.count, 1)
+        // A segment whose key was let go of is not written to again.
+        write([work("Safari", at: noon + 700)], to: store)
+        XCTAssertEqual(store.snapshot().events.count, 2)
+    }
+
+    func testASealedLineCannotBeMovedToAnotherEvent() throws {
+        let store = makeStore(vault: true)
+        let one = work("Xcode", at: noon), two = work("Safari", at: noon + 700)
+        write([one, two], to: store)
+        let (name, data) = try XCTUnwrap(files().first)
+        let swapped = String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: one.id, with: "x").replacingOccurrences(of: two.id, with: one.id)
+            .replacingOccurrences(of: "\nx", with: "\n\(two.id)")
+        try Data(swapped.utf8).write(to: root.appendingPathComponent(name))
+        try store.unlock(day: "2026-12-23", reason: "test")
+        XCTAssertEqual(store.snapshot().events, [])
+    }
+
+    // MARK: Forgetting
+
+    func testOneEventIsForgottenWhileLockedAndStaysForgotten() throws {
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let store = makeStore(vault: true, backend: backend)
+        let one = work("Xcode", at: noon), two = work("Safari", at: noon + 700)
+        write([one, two], to: store)
+        store.forget(ids: [one.id])
+        XCTAssertFalse(files().filter { $0.key.contains("seg-") }.values.contains { String(decoding: $0, as: UTF8.self).contains(one.id) })
+        XCTAssertEqual(store.snapshot().locked, ["2026-12-23": 1])
+        // Not even its next line brings it back, in this launch or another.
+        write([one], to: store)
+        let again = makeStore(vault: true, backend: backend)
+        write([one], to: again)
+        try again.unlock(day: "2026-12-23", reason: "test")
+        XCTAssertEqual(again.snapshot().events.map(\.id), [two.id])
+    }
+
+    func testAnHourIsForgottenWhileLocked() throws {
+        let store = makeStore(vault: true)
+        let before = work("Mail", at: noon - 7_200, for: 60), across = work("Xcode", at: noon - 600, for: 1_200)
+        let inside = work("Safari", at: noon + 900), after = work("Notes", at: noon + 3_700, for: 60)
+        clock.set(noon + 7_200)
+        write([before, across, inside, after], to: store)
+        store.forget(AmbientTraceRange(from: noon, to: noon + 3_600))
+        let left = onDisk()
+        XCTAssertFalse(files().keys.contains { $0.contains("seg-09-") })
+        XCTAssertFalse(left.contains(across.id), "what reaches into the hour goes with it")
+        try store.unlock(day: "2026-12-23", reason: "test")
+        XCTAssertEqual(store.snapshot().events.map(\.id), [before.id, after.id])
+    }
+
+    func testForgettingUpToNowLeavesRoomForWhatComesNext() {
+        let store = makeStore()
+        clock.set(noon + 600)
+        write([work("Xcode", at: noon)], to: store)
+        store.forget(AmbientTraceRange(from: noon, to: noon + 3_600))
+        XCTAssertEqual(store.snapshot().events, [])
+        clock.set(noon + 700)
+        write([work("Safari", at: noon + 601, for: 60)], to: store)
+        XCTAssertEqual(store.snapshot().events.compactMap { $0.work?.app }, ["Safari"])
+        store.forgetAll()
+        XCTAssertEqual(store.snapshot().events, [])
+        XCTAssertFalse(files().keys.contains { $0.contains("seg-") })
+    }
+
+    // MARK: Retention
+
+    func testDaysAndEventsGoWhenTheirTimeIsUp() {
+        let store = makeStore(days: 30)
+        write([work("Xcode", at: noon, days: 30), work("Safari", at: noon, days: 7)], to: store)
+        clock.set(noon + 8 * 86_400)
+        store.prune()
+        XCTAssertEqual(store.snapshot().events.compactMap { $0.work?.app }, ["Xcode"])
+        XCTAssertFalse(onDisk().contains("Safari"))
+        store.configure(vaultOn: false, retentionDays: 7)
+        store.flush()
+        XCTAssertEqual(store.snapshot().events, [])
+        XCTAssertEqual(files(), [:])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("2026-12-23").path))
+    }
+
+    func testLockedEventsHaveTheirTimeToo() {
+        let store = makeStore(vault: true, days: 30)
+        write([work("Xcode", at: noon, days: 30), work("Safari", at: noon, days: 7)], to: store)
+        clock.set(noon + 8 * 86_400)
+        store.prune()
+        XCTAssertEqual(store.snapshot().locked, ["2026-12-23": 1])
+    }
+
+    func testSessionWritesNotOneByte() {
+        let store = makeStore(days: 0)
+        write([work("Xcode", at: noon), place("Mitte", at: noon)], to: store)
+        store.forget(ids: ["x"])
+        XCTAssertEqual(store.snapshot().events.count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        XCTAssertEqual(makeStore(days: 0).snapshot().events, [], "and nothing is there after a relaunch")
+    }
+
+    func testGoingToSessionRemovesWhatWasWritten() {
+        let store = makeStore()
+        write([work("Xcode", at: noon)], to: store)
+        store.configure(vaultOn: false, retentionDays: 0)
+        store.flush()
+        XCTAssertFalse(files().keys.contains { $0.contains("seg-") })
+        XCTAssertEqual(store.snapshot().events.count, 1, "it is there until Yap quits")
+    }
+
+    // MARK: Places
+
+    func testAPlacesTokensStayInItsOwnFile() throws {
+        let store = makeStore()
+        let office = AmbientTracePlaceName(label: "Office", rev: 1)
+        let token = String(repeating: "ab", count: 16)
+        store.savePlace(office, tokens: [token])
+        var renamed = office
+        renamed.label = "Studio"
+        store.savePlace(renamed)
+        XCTAssertEqual(store.places.map(\.tokens), [[token]])
+        let request = AmbientTraceSyncRequest(deviceId: "phone", deviceName: "iPhone", deviceClass: .iphone)
+        let response = store.exchange(
+            request, deviceId: "phone", macId: "mac", macName: "Mac", keeps: true, keepsDeviceEvents: true)
+        XCTAssertEqual(response.places.map(\.label), ["Studio"])
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(response), as: UTF8.self).contains(token))
+        var gone = renamed
+        gone.deleted = true
+        store.savePlace(gone)
+        XCTAssertFalse(onDisk().contains(token))
+        XCTAssertFalse(onDisk().contains("Studio"))
+        XCTAssertEqual(store.snapshot().places, [])
+    }
+
+    // MARK: Sync
+
+    private func exchange(
+        _ store: AmbientTraceStore, _ events: [AmbientTraceEvent] = [], cursor: Double = 0, forgotten: [String] = [],
+        ranges: [AmbientTraceRange] = [], keeps: Bool = true, keepsDeviceEvents: Bool = true
+    ) -> AmbientTraceSyncResponse {
+        store.exchange(
+            AmbientTraceSyncRequest(
+                deviceId: "phone", deviceName: "iPhone", deviceClass: .iphone, cursor: cursor, events: events,
+                forgotten: forgotten, forgottenRanges: ranges),
+            deviceId: "phone", macId: "mac", macName: "Mac Studio", keeps: keeps, keepsDeviceEvents: keepsDeviceEvents)
+    }
+
+    func testOnlyWhatChangedSinceTheCursorIsSentAndOnlyWhatIsThisMacs() {
+        let store = makeStore()
+        write([work("Xcode", at: noon), work("Safari", at: noon + 700)], to: store)
+        let first = exchange(store, [place("Mitte", at: noon)])
+        XCTAssertEqual(first.events.compactMap { $0.work?.app }, ["Xcode", "Safari"])
+        XCTAssertFalse(first.more)
+        XCTAssertEqual(store.snapshot().events.count, 3)
+        XCTAssertEqual(exchange(store, cursor: first.cursor).events, [])
+        write([work("Mail", at: noon + 1_400)], to: store)
+        XCTAssertEqual(exchange(store, cursor: first.cursor).events.compactMap { $0.work?.app }, ["Mail"])
+    }
+
+    func testALongListComesInPagesThatFit() throws {
+        let store = makeStore()
+        let title = String(repeating: "Quarterly planning ", count: 6)
+        write((0..<700).map { work("Xcode", at: noon + Double($0) * 20, for: 10, title: "\(title)\($0 % 100)") }, to: store)
+        var seen: Set<String> = [], cursor = 0.0, pages = 0
+        while true {
+            let page = exchange(store, cursor: cursor)
+            XCTAssertLessThanOrEqual(try JSONEncoder().encode(page).count, AmbientTraceSyncRequest.maxBodyBytes)
+            XCTAssertTrue(seen.isDisjoint(with: page.events.map(\.id)))
+            seen.formUnion(page.events.map(\.id))
+            XCTAssertGreaterThan(page.cursor, cursor)
+            cursor = page.cursor
+            pages += 1
+            guard page.more, pages < 20 else { break }
+        }
+        XCTAssertEqual(seen.count, 700)
+        XCTAssertGreaterThan(pages, 1)
+    }
+
+    func testAnIPhoneSpeaksOnlyForItself() {
+        let store = makeStore()
+        _ = exchange(store, [work("Xcode", at: noon, device: "phone"), place("Mitte", at: noon, device: "another")])
+        XCTAssertEqual(store.snapshot().events, [])
+        let snap = AmbientTraceEvent(
+            kind: .device, start: noon, end: noon, rev: noon, expires: noon + 86_400, deviceId: "phone", deviceName: "iPhone",
+            deviceClass: .iphone, device: .init(type: .snap))
+        _ = exchange(store, [snap], keepsDeviceEvents: false)
+        _ = exchange(store, [snap], keeps: false)
+        XCTAssertEqual(store.snapshot().events, [])
+        _ = exchange(store, [snap])
+        XCTAssertEqual(store.snapshot().events.count, 1)
+    }
+
+    func testForgettingReachesAcrossAlsoWhileOffOrLocked() {
+        for (vault, keeps) in [(false, true), (false, false), (true, true)] {
+            let store = makeStore(vault: vault)
+            let one = work("Xcode", at: noon), two = work("Safari", at: noon + 700)
+            write([one, two], to: store)
+            let response = exchange(store, forgotten: [one.id], ranges: [.init(from: noon + 650, to: noon + 800)], keeps: keeps)
+            XCTAssertEqual(response.forgotten, [one.id])
+            XCTAssertEqual(response.forgottenRanges.count, 1)
+            XCTAssertFalse(files().keys.contains { $0.contains("seg-") }, "vault \(vault), keeps \(keeps)")
+            store.forgetAll()
+            tearDownFiles()
+        }
+    }
+
+    private func tearDownFiles() { try? FileManager.default.removeItem(at: root) }
+
+    func testLockedAndSessionSendNoEvents() {
+        let locked = makeStore(vault: true)
+        write([work("Xcode", at: noon)], to: locked)
+        let response = exchange(locked, [place("Mitte", at: noon)], cursor: 5)
+        XCTAssertTrue(response.locked)
+        XCTAssertEqual(response.events, [])
+        XCTAssertEqual(response.cursor, 5)
+        XCTAssertEqual(locked.snapshot().locked, ["2026-12-23": 2], "what the iPhone sent is sealed as well")
+        XCTAssertFalse(onDisk().contains("Mitte"))
+        tearDownFiles()
+        let session = makeStore(days: 0)
+        write([work("Xcode", at: noon)], to: session)
+        XCTAssertEqual(exchange(session).events, [])
+    }
+}
+
+/// `POST /v1/trace` as the server answers it.
+final class PhoneSyncTraceTests: XCTestCase {
+    private var root: URL!
+    private let now = 1_798_016_400.0
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("trace-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    private func rig(vault: Bool, enabled: Bool = true, hasTrace: Bool = true) throws
+        -> (engine: PhoneSyncEngine, store: AmbientTraceStore, headers: [String: String])
+    {
+        let now = now
+        let store = AmbientTraceStore(
+            root: root.appendingPathComponent("trace"), backend: SoftwareVaultBackend(), now: { Date(timeIntervalSince1970: now) })
+        store.configure(vaultOn: vault, retentionDays: 7)
+        var host = PhoneSyncEngine.Host(readConfig: { Config() }, applyConfig: { _ in })
+        host.historyURL = root.appendingPathComponent("history.jsonl")
+        host.macName = { "Mac Studio" }
+        host.macId = { "mac" }
+        host.now = { Date(timeIntervalSince1970: now) }
+        if hasTrace {
+            host.trace = PhoneSyncTraceHost(
+                store: store, state: { .init(enabled: enabled, keepsDeviceEvents: true, vaultLocked: vault) })
+        }
+        let devices = PhoneSyncDeviceStore(url: root.appendingPathComponent("devices.json"))
+        let token = try devices.pair(deviceId: "phone", deviceName: "iPhone", now: Date(timeIntervalSince1970: now))
+        let engine = PhoneSyncEngine(
+            host: host, devices: devices, stateURL: root.appendingPathComponent("state.json"),
+            diagnosticLog: PhoneSyncDiagnosticLog(url: root.appendingPathComponent("iphone.log")))
+        store.write([AmbientTraceEvent(
+            kind: .work, start: now - 600, end: now, rev: now, expires: now + 86_400, deviceId: "mac", deviceName: "Mac Studio",
+            deviceClass: .mac, work: .init(appId: "com.apple.dt.Xcode", app: "Xcode", title: "Plan.swift"))])
+        store.flush()
+        return (engine, store, ["authorization": "Bearer \(token)"])
+    }
+
+    private func body() throws -> Data {
+        try JSONEncoder().encode(AmbientTraceSyncRequest(deviceId: "phone", deviceName: "iPhone", deviceClass: .iphone))
+    }
+
+    private func post(_ engine: PhoneSyncEngine, _ headers: [String: String], _ body: Data) async -> PhoneSyncHTTPResponse {
+        await engine.respond(
+            to: PhoneSyncHTTPRequest(method: "POST", path: "/v1/trace", headers: headers, body: body),
+            connection: PhoneSyncConnectionInfo(localHost: nil, port: 1, tailscaleHost: nil))
+    }
+
+    func testAPairedIPhoneGetsTheSpansAndNobodyElseDoes() async throws {
+        let rig = try rig(vault: false)
+        let response = await post(rig.engine, rig.headers, try body())
+        XCTAssertEqual(response.status, 200)
+        let answer = try JSONDecoder().decode(AmbientTraceSyncResponse.self, from: response.body)
+        XCTAssertEqual(answer.events.compactMap { $0.work?.title }, ["Plan.swift"])
+        XCTAssertFalse(answer.locked)
+
+        let stranger = await post(rig.engine, [:], try body())
+        XCTAssertEqual(stranger.status, 401)
+        XCTAssertTrue(PhoneSyncEngine.needsPairedDevice("/v1/trace"))
+        XCTAssertEqual(
+            rig.engine.refusalBeforeBody(for: PhoneSyncHTTPRequest(method: "POST", path: "/v1/trace"))?.status, 401)
+        let page = await post(rig.engine, rig.headers.merging(["origin": "https://example.com"]) { $1 }, try body())
+        XCTAssertEqual(page.status, 403)
+    }
+
+    func testWithTheVaultOnTheReplyHasNoSpans() async throws {
+        let rig = try rig(vault: true)
+        let response = await post(rig.engine, rig.headers, try body())
+        XCTAssertEqual(response.status, 200)
+        let text = String(decoding: response.body, as: UTF8.self)
+        XCTAssertFalse(text.contains("Xcode"))
+        XCTAssertFalse(text.contains("Plan"))
+        let answer = try JSONDecoder().decode(AmbientTraceSyncResponse.self, from: response.body)
+        XCTAssertTrue(answer.locked)
+        XCTAssertEqual(answer.events, [])
+    }
+
+    func testTooLargeOffOrAbsent() async throws {
+        let on = try rig(vault: false)
+        XCTAssertEqual(
+            on.engine.contentsLimit(for: PhoneSyncHTTPRequest(method: "POST", path: "/v1/trace", headers: on.headers)), 256 * 1024)
+        let large = await post(on.engine, on.headers, Data(repeating: 0x20, count: 256 * 1024 + 1))
+        XCTAssertEqual(large.status, 413)
+        let nonsense = await post(on.engine, on.headers, Data("nope".utf8))
+        XCTAssertEqual(nonsense.status, 400)
+
+        try FileManager.default.removeItem(at: root.appendingPathComponent("trace"))
+        let off = try rig(vault: false, enabled: false)
+        let quiet = await post(off.engine, off.headers, try body())
+        XCTAssertEqual(try JSONDecoder().decode(AmbientTraceSyncResponse.self, from: quiet.body).events, [])
+        let absent = try rig(vault: false, hasTrace: false)
+        let missing = await post(absent.engine, absent.headers, try body())
+        XCTAssertEqual(missing.status, 404)
+    }
+
+    func testCapabilitiesSayWhetherThereIsATrace() throws {
+        var inventory = PhoneSyncParityInventory()
+        XCTAssertFalse(PhoneSyncParityCapabilities(inventory: inventory, state: PhoneSyncParityState()).ambientTrace.available)
+        inventory.traceEnabled = true
+        let feature = PhoneSyncParityCapabilities(inventory: inventory, state: PhoneSyncParityState()).ambientTrace
+        XCTAssertTrue(feature.available)
+        XCTAssertEqual(feature.endpoint, "/v1/trace")
+    }
+}
+
+final class TraceClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds: Double
+
+    init(_ seconds: Double) { self.seconds = seconds }
+
+    var date: Date { lock.withLock { Date(timeIntervalSince1970: seconds) } }
+    func set(_ next: Double) { lock.withLock { seconds = next } }
+    func advance(_ by: Double) { lock.withLock { seconds += by } }
+}
+
+final class TraceCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int { lock.withLock { value } }
+    func add() { lock.withLock { value += 1 } }
+}

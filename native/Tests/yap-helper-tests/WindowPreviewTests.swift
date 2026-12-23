@@ -696,6 +696,18 @@ final class WindowPreviewTests: XCTestCase {
                 $0.config.ambientEnabled = true
                 $0.config.ambientAgentContext = true
             }),
+            ("settings-ambient-trace", CGSize(width: 680, height: 1180), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .ambient
+                $0.config.traceEnabled = true
+                $0.config.tracePlaces = true
+                $0.config.traceExcludedApps = ["com.apple.Notes"]
+                $0.focusSettingsAnchor = "trace"
+                $0.trace.showPreview(
+                    .init(places: [
+                        .init(label: "Office", symbol: "building.2", rev: 1), .init(label: "Home", symbol: "house", policy: .pause, rev: 1),
+                    ]), currentApp: "Xcode", identity: .init(id: "mac", name: "MacBook Pro", deviceClass: .macPortable))
+            }),
             ("settings-voice-ambient-off", CGSize(width: 680, height: 820), {
                 $0.selectedTab = .settings
                 $0.selectedSettingsCategory = .voice

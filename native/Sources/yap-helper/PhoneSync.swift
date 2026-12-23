@@ -2094,6 +2094,8 @@ struct PhoneSyncConnectionInfo: Equatable, Sendable {
     var isLinkLocal = false
     /// Over peer-to-peer Wi-Fi, or a link that cannot be told from it: on no network they share.
     var isPeerToPeer = false
+    /// Both ends have an address on the same small local network, so they are in the same place.
+    var isSameNetwork = false
 }
 
 /// Answers every endpoint. Knows nothing about sockets, so tests can drive it directly.
@@ -2134,6 +2136,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// What is selected on this Mac, for Reach. Until the app supplies the real thing there
         /// is nothing to read.
         var selectionEnvironment: PhoneSyncSelectionEnvironment = .nowhere
+        /// Ambient Trace. Nil answers as a Mac from before there was one.
+        var trace: PhoneSyncTraceHost? = nil
         /// A paired iPhone's resource samples were just kept, so Settings → Models can
         /// show them.
         var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
@@ -2270,6 +2274,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(400, "Invalid JSON body")
             }
             return await keepTelemetry(body, device: device)
+        case AmbientTraceSyncRequest.path:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard let device = authenticate(request) else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await trace(request, device: device, connection: connection)
         case let path where PhoneSyncParityExtraRoute.isServed(path):
             return await parity.respond(to: request, device: authenticate(request))
         case PhoneSyncMedia.path:
@@ -2717,6 +2727,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         // Resource samples are small. Nobody gets more than half a megabyte for them.
         case PhoneSyncTelemetry.path:
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
+        case AmbientTraceSyncRequest.path: return AmbientTraceSyncRequest.maxBodyBytes
         default: return PhoneSyncProtocol.maxBodyBytes
         }
         guard head.method == "POST", head.headers["origin"] == nil, authenticateHead(head) != nil
@@ -2750,6 +2761,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     static func needsPairedDevice(_ path: String) -> Bool {
         switch path {
         case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncTelemetry.path,
+             AmbientTraceSyncRequest.path,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
              PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection:

@@ -31,6 +31,7 @@ struct AmbientTimelineView: View {
     @ObservedObject private var attachmentsModel: LocalAttachmentsModel
     /// How long Ambient has been listening, for the deck's clock.
     @ObservedObject private var deckSession: AmbientDeckSessionClock
+    @ObservedObject private var trace: AmbientTraceModel
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -129,6 +130,7 @@ struct AmbientTimelineView: View {
         _navigation = ObservedObject(wrappedValue: store.ambientNavigation)
         _attachmentsModel = ObservedObject(wrappedValue: store.attachments)
         _deckSession = ObservedObject(wrappedValue: store.ambientDeckSession)
+        _trace = ObservedObject(wrappedValue: store.trace)
         self.isActiveTab = isActiveTab
         let state = TabActivityState()
         state.isActive = isActiveTab
@@ -239,7 +241,10 @@ struct AmbientTimelineView: View {
         return page.attachments.byMoment[m.id] ?? []
     }
 
-    private var days: [Date] { page.days }
+    private var days: [Date] {
+        guard showsActivity else { return page.days }
+        return Set(page.days).union(trace.days(calendar: calendar)).sorted(by: >)
+    }
     private var dayItems: [AmbientTimelineItem] { selectedDay == page.day ? page.items : [] }
 
     /// Saved entries across all days: each Saved moment and each saved quote counts once.
@@ -256,14 +261,27 @@ struct AmbientTimelineView: View {
     /// cues and transcript preview are never searched while sealed.
     nonisolated static func search(_ q: String, moments: [AmbientTimelineMoment],
                                    cues: [AmbientTimelineCue], photos: AmbientPhotoIndex = AmbientPhotoIndex(),
-                                   calendar: Calendar, unlockedSessionId: String? = nil) -> [DayGroup] {
+                                   calendar: Calendar, unlockedSessionId: String? = nil,
+                                   trace: [AmbientTraceEvent] = []) -> [DayGroup] {
         guard !q.isEmpty else { return [] }
+        // `redaction at the office`: what was said about it while there. The words as they are
+        // are looked for as well.
+        let during = AmbientTraceCoalescer.search(q, in: trace)
         let lower = q.lowercased()
         let visibleCues = AmbientTimelineStore.visibleCues(cues, moments: moments, unlockedSessionId: unlockedSessionId)
         var items: [AmbientTimelineItem] = []
         for m in moments {
             if Task.isCancelled { return [] }
             if m.record.isEncrypted && m.id != unlockedSessionId { continue }
+            let span = m.start.timeIntervalSince1970...max(m.start, m.end).timeIntervalSince1970
+            if let during, during.spans.contains(where: { $0.overlaps(span) }),
+               during.rest.isEmpty || during.rest.split(separator: " ").allSatisfy({
+                   MeetingStore.searchMatch(query: String($0), in: m.record) != nil
+               })
+            {
+                items.append(.moment(m))
+                continue
+            }
             if MeetingStore.searchMatch(query: q, in: m.record) != nil
                 || m.openLoops.contains(where: { $0.text.lowercased().contains(lower) })
                 || (photos.byMoment[m.id]?.contains(where: { $0.matches(lower) }) ?? false) {
@@ -314,7 +332,7 @@ struct AmbientTimelineView: View {
     }
 
     private var docsLoadKey: String {
-        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? "\(store.relatedGate.generation) \(trimmedQuery)" : "")|\(filter == .saved)|\(docsReloadNonce)|\(attachmentsModel.revision)"
+        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? "\(store.relatedGate.generation) \(trimmedQuery)" : "")|\(filter == .saved)|\(docsReloadNonce)|\(attachmentsModel.revision)|\(isSearching ? trace.snapshot.events.count : 0)"
     }
 
     private func lookup(_ id: String) -> AmbientTimelineMoment? {
@@ -389,6 +407,7 @@ struct AmbientTimelineView: View {
                         unlockRequest = nil
                         AttachmentQuickLook.shared.close()
                         player.stop()
+                        trace.relock()
                         if unlockedSession != nil {
                             expandedId = nil
                             focus = nil
@@ -472,6 +491,7 @@ struct AmbientTimelineView: View {
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
             unlockRequest = nil
+            trace.relock()
             if unlockedSession != nil {
                 expandedId = nil
                 focus = nil
@@ -489,6 +509,7 @@ struct AmbientTimelineView: View {
                 missingDocs = []
             }
             player.stop()
+            trace.relock()
             if unlockedSession != nil {
                 expandedId = nil
                 focus = nil
@@ -795,10 +816,10 @@ struct AmbientTimelineView: View {
                 selectedDay: selectedDay, days: days, counts: page.dayCounts, kind: shownKind,
                 kindCounts: [
                     .all: AmbientLedgerDays.total(stats), .visuals: stats.photos + stats.attachments,
-                    .meetings: stats.meetings, .saved: savedCount,
+                    .meetings: stats.meetings, .activity: traceCount, .saved: savedCount,
                 ],
                 deck: deck, phoneLastSeen: seen, listeners: store.nearbyAmbientListeners,
-                mutedPeers: effectiveMutedPeerSummaries),
+                mutedPeers: effectiveMutedPeerSummaries, showsActivity: showsActivity),
             feed: levelFeed,
             onSelectDay: { day in
                 railShown = false
@@ -942,7 +963,7 @@ struct AmbientTimelineView: View {
         }
         let kind = kind ?? ledgerKind
         return AmbientLedgerSections.sections(
-            AmbientLedgerSections.cards(items: items, kind: kind, foldedCues: folded) { visuals(in: $0) },
+            AmbientLedgerSections.cards(items: items, kind: kind, foldedCues: folded, trace: traceHours) { visuals(in: $0) },
             quiet: kind == .all ? quiet : [], calendar: calendar)
     }
 
@@ -952,7 +973,9 @@ struct AmbientTimelineView: View {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let sections = isSearching ? searchSections : filter == .saved ? savedSections : ledgerSections(items)
-            if sections.isEmpty {
+            if shownKind == .activity, !isSearching {
+                traceSheet(metrics: metrics)
+            } else if sections.isEmpty {
                 emptyNote(ledgerEmptyText)
             } else {
                 ScrollView {
@@ -999,6 +1022,9 @@ struct AmbientTimelineView: View {
                 : "Nothing saved yet.\nSave a moment, or bookmark a line inside one, and it stays here with its audio."
         case .visuals: return "No pictures or files this day.\nSnap one, grab a region, or drop a file here."
         case .meetings: return "No meetings this day."
+        case .activity:
+            return store.config.traceEnabled
+                ? "No activity this day." : "Trace is off.\nTurn it on in Settings → Ambient to see what you were working on."
         case .all:
             guard calendar.isDateInToday(selectedDay) else { return "Nothing heard this day." }
             return snap.isEnabled
@@ -1020,7 +1046,8 @@ struct AmbientTimelineView: View {
             openVisual: ledgerPick, unlockingId: unlockingId,
             unlockError: unlockErrorId.map { ($0, unlockErrorMessage ?? "Touch ID unlock failed") },
             face: { face(of: $0) }, visuals: { visuals(in: $0) },
-            opensCue: { AmbientCueClip.matchingMoment(for: $0, in: page.moments) != nil }, open: { openLedger($0) },
+            opensCue: { AmbientCueClip.matchingMoment(for: $0, in: page.moments) != nil }, trace: { traceContext($0) },
+            open: { openLedger($0) },
             delete: { attachmentsModel.remove($0) })
     }
 
@@ -1079,7 +1106,80 @@ struct AmbientTimelineView: View {
             expandedId = m.id
         case .cue(let cue):
             if let m = AmbientCueClip.matchingMoment(for: cue, in: page.moments) { openCueConversation(cue, in: m) }
+        case .trace: showLedger(.activity)
         }
+    }
+
+    // MARK: Ambient Trace
+
+    /// The pill is there while Trace is on, and after that for as long as there is something in it.
+    private var showsActivity: Bool {
+        store.config.traceEnabled || !trace.snapshot.events.isEmpty || !trace.snapshot.locked.isEmpty
+    }
+
+    private var traceCount: Int {
+        trace.events(on: selectedDay).lazy.filter { $0.kind != .place }.count + trace.lockedCount(on: selectedDay)
+    }
+
+    private var traceHours: [AmbientTraceHour] {
+        guard store.config.traceShowInAll, store.config.traceEnabled else { return [] }
+        return AmbientTraceLedger.hours(trace.events(on: selectedDay), calendar: calendar)
+    }
+
+    @ViewBuilder
+    private func traceSheet(metrics: AmbientLedgerMetrics) -> some View {
+        let sections = AmbientTraceCoalescer.sections(trace.events(on: selectedDay))
+        let locked = trace.lockedCount(on: selectedDay)
+        if sections.isEmpty, locked == 0 {
+            emptyNote(ledgerEmptyText)
+        } else {
+            ScrollView {
+                AmbientTraceList(
+                    sections: sections, lockedCount: locked, isUnlocking: trace.isUnlocking, message: trace.message,
+                    openID: pickedTrace?.id,
+                    onOpen: { event in
+                        expandedId = nil
+                        ledgerPick = ledgerPick == "t-\(event.id)" ? nil : "t-\(event.id)"
+                    },
+                    onUnlock: { trace.unlock(selectedDay) })
+                    .padding(.horizontal, metrics.margin)
+                    .padding(.top, 12)
+            }
+        }
+    }
+
+    private var pickedTrace: AmbientTraceEvent? {
+        guard shownKind == .activity, let ledgerPick, ledgerPick.hasPrefix("t-") else { return nil }
+        return trace.snapshot.events.first { "t-\($0.id)" == ledgerPick }
+    }
+
+    /// Nothing for a moment that is locked: where it was is part of it.
+    private func traceContext(_ card: AmbientLedgerCard) -> String? {
+        guard !trace.snapshot.events.isEmpty else { return nil }
+        switch card {
+        case .moment(let m): return isLocked(m) ? nil : trace.context(from: m.start, to: m.end)
+        case .meeting(let record):
+            let span = AmbientTimelineStore.meetingSpan(of: record)
+            return trace.context(from: span.lowerBound, to: span.upperBound)
+        case .visual(let visual, _): return trace.context(from: visual.capturedAt, to: visual.capturedAt)
+        case .cue, .quote, .trace: return nil
+        }
+    }
+
+    private func traceDetail(_ event: AmbientTraceEvent) -> some View {
+        let start = Date(timeIntervalSince1970: event.start), end = Date(timeIntervalSince1970: event.end ?? event.start)
+        let place = AmbientTraceCoalescer.stays(trace.events(on: selectedDay)).last {
+            $0.start <= event.start && ($0.end ?? .infinity) >= event.start && $0.precision != .desk
+        }
+        let said = page.moments.filter { $0.start <= end && $0.end >= start && !isLocked($0) }.prefix(4)
+        return AmbientTraceDetail(
+            event: event, place: place?.label,
+            moments: said.map { ($0.id, momentTitle($0), AmbientFormat.time.string(from: $0.start)) },
+            onOpenMoment: { id in
+                showLedger(.all)
+                expandedId = id
+            },
+            model: trace, onClose: { closeLedgerDetail() })
     }
 
     private func closeLedgerDetail() {
@@ -1136,7 +1236,8 @@ struct AmbientTimelineView: View {
     private func ledgerDetail(content: AmbientDeckContent, proxy: ScrollViewProxy) -> some View {
         if let m = expandedMoment, !isLocked(m) {
             AmbientLedgerMomentDetail(
-                moment: m, title: momentTitle(m), people: momentPeople(m), visuals: visuals(in: m), picked: ledgerPick,
+                moment: m, title: momentTitle(m), people: momentPeople(m), trace: traceContext(.moment(m)),
+                visuals: visuals(in: m), picked: ledgerPick,
                 pictures: ledgerPictures, onPick: { ledgerPick = $0.id }, onQuickLook: { quickLook($0) },
                 onOpenLoop: { openFocus(m, at: $0.timestampSeconds) }, onClose: { closeLedgerDetail() }
             ) {
@@ -1146,15 +1247,20 @@ struct AmbientTimelineView: View {
             }
         } else if let visual = pickedVisual {
             AmbientLedgerVisualDetail(
-                visual: visual, pictures: ledgerPictures, onQuickLook: { quickLook(visual) },
+                visual: visual, trace: traceContext(.visual(visual, owner: nil)), pictures: ledgerPictures,
+                onQuickLook: { quickLook(visual) },
                 onDelete: { attachmentsModel.remove($0) }, onClose: { closeLedgerDetail() })
         } else if let record = pickedMeeting {
             AmbientLedgerMeetingDetail(
-                record: record, onOpen: { store.openMeetingDetail(id: record.id) }, onClose: { closeLedgerDetail() })
+                record: record, trace: traceContext(.meeting(record)), onOpen: { store.openMeetingDetail(id: record.id) },
+                onClose: { closeLedgerDetail() })
+        } else if let event = pickedTrace {
+            traceDetail(event)
         } else {
             AmbientLedgerIdlePane(
                 content: content, recent: Array(page.visuals.suffix(6).reversed()), withheld: attachmentsModel.withheld,
                 pictures: ledgerPictures, dropTargeted: ledgerDropTargeted,
+                trace: store.config.traceEnabled ? trace : nil,
                 onOpen: { visual in
                     openLedger(.visual(visual, owner: owner(of: visual)?.id))
                 },
@@ -3237,6 +3343,7 @@ struct AmbientTimelineView: View {
         // Taken with the sessions: one that is sealed or forgotten after this is not found.
         let generation = store.relatedGate.generation
         let relatedSearch = query.isEmpty ? nil : store.relatedSearch()
+        let traced = query.isEmpty ? [] : trace.snapshot.events
         let next = await PageLoading.run {
             let moments = previous?.moments ?? AmbientTimelineStore.moments(from: sessions, loops: loops)
             // A sealed moment that is not unlocked shows none of its photos, attachments, or cues.
@@ -3266,7 +3373,7 @@ struct AmbientTimelineView: View {
             }
             return TimelinePage(day: day, moments: moments, days: days.sorted(by: >), items: items,
                                 search: Self.search(query, moments: moments, cues: visibleCues, photos: photoIndex,
-                                                    calendar: calendar, unlockedSessionId: unlockedId),
+                                                    calendar: calendar, unlockedSessionId: unlockedId, trace: traced),
                                 query: query,
                                 stats: AmbientTimelineStore.stats(
                                     for: items, photosByMoment: photoIndex.byMoment,

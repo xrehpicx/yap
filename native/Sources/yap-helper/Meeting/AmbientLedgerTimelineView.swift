@@ -176,6 +176,8 @@ struct AmbientLedgerRailContent {
     var phoneLastSeen: Date?
     var listeners: [NearbyAmbientListener] = []
     var mutedPeers: [AmbientMutedPeerSummary] = []
+    /// Trace is on, or there is something from when it was.
+    var showsActivity = false
 }
 
 struct AmbientLedgerRail: View {
@@ -343,7 +345,7 @@ struct AmbientLedgerRail: View {
 
     private var filters: some View {
         VStack(spacing: 1) {
-            ForEach(AmbientLedgerKind.allCases) { kind in
+            ForEach(AmbientLedgerKind.allCases.filter { $0 != .activity || content.showsActivity }) { kind in
                 AmbientLedgerRailRow(
                     title: kind.title, symbol: kind.symbol, count: content.kindCounts[kind], selected: content.kind == kind
                 ) { onSelectKind(kind) }
@@ -767,6 +769,8 @@ struct AmbientLedgerSheetContext {
     var visuals: (AmbientTimelineMoment) -> [DeckVisual]
     /// Whether a cue was heard in a conversation it can open.
     var opensCue: (AmbientTimelineCue) -> Bool
+    /// What was going on around a card, when Trace knows: `While at Office · Xcode`.
+    var trace: (AmbientLedgerCard) -> String? = { _ in nil }
     var open: (AmbientLedgerCard) -> Void
     var delete: (AmbientLocalAttachment) -> Void
 }
@@ -822,14 +826,16 @@ struct AmbientLedgerSheet: View {
         switch card {
         case .moment(let m):
             AmbientLedgerMomentCard(
-                face: context.face(m), visuals: context.visuals(m), pictures: context.pictures,
+                face: context.face(m), trace: context.trace(card), visuals: context.visuals(m), pictures: context.pictures,
                 selected: context.openCard == card.id, openVisual: context.openVisual,
                 isUnlocking: context.unlockingId == m.id,
                 unlockError: context.unlockError?.id == m.id ? context.unlockError?.message : nil,
                 onOpen: { context.open(card) },
                 onOpenVisual: { context.open(.visual($0, owner: m.id)) })
         case .meeting(let record):
-            AmbientLedgerMeetingCard(record: record, selected: context.openCard == card.id) { context.open(card) }
+            AmbientLedgerMeetingCard(record: record, trace: context.trace(card), selected: context.openCard == card.id) {
+                context.open(card)
+            }
         case .visual(let visual, _):
             AmbientLedgerVisualTile(
                 visual: visual, pictures: context.pictures, selected: context.openVisual == visual.id,
@@ -838,6 +844,8 @@ struct AmbientLedgerSheet: View {
             AmbientLedgerCueCard(cue: cue, onOpen: context.opensCue(cue) ? { context.open(card) } : nil)
         case .quote(let quote, let m):
             AmbientLedgerQuoteCard(quote: quote, selected: context.openCard == "m-\(m.id)") { context.open(card) }
+        case .trace(let hour):
+            AmbientTraceHourCard(hour: hour) { context.open(card) }
         }
     }
 }
@@ -858,6 +866,7 @@ private struct AmbientLedgerTime: View {
 /// locked one is a lock, its time and nothing else.
 struct AmbientLedgerMomentCard: View {
     let face: AmbientLedgerMomentFace
+    var trace: String? = nil
     let visuals: [DeckVisual]
     let pictures: AmbientLedgerPictures
     var selected = false
@@ -935,9 +944,10 @@ struct AmbientLedgerMomentCard: View {
             Text(face.snippet)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(trace == nil ? 2 : 1)
                 .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
+            if let trace { AmbientLedgerTraceCaption(text: trace) }
             footer(hiddenPictures: shown == 0 ? visuals.count : 0)
         }
     }
@@ -1026,9 +1036,24 @@ struct AmbientLedgerMomentCard: View {
     }
 }
 
+/// What was going on around a card, on its last line but one.
+private struct AmbientLedgerTraceCaption: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(text)
+    }
+}
+
 /// A formal meeting recorded that day. Its transcript stays in Meetings; this points at it.
 struct AmbientLedgerMeetingCard: View {
     let record: MeetingSessionRecord
+    var trace: String? = nil
     var selected = false
     let onOpen: () -> Void
 
@@ -1065,9 +1090,10 @@ struct AmbientLedgerMeetingCard: View {
                 Text(record.previewText)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(trace == nil ? 2 : 1)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
+                if let trace { AmbientLedgerTraceCaption(text: trace) }
                 HStack(spacing: 8) {
                     Text(Self.people(record))
                         .font(.system(size: 10.5, weight: .medium))
@@ -1377,6 +1403,8 @@ struct AmbientLedgerIdlePane: View {
     let withheld: Int
     let pictures: AmbientLedgerPictures
     let dropTargeted: Bool
+    /// Nil while Trace is off.
+    var trace: AmbientTraceModel? = nil
     let onOpen: (DeckVisual) -> Void
     let onChooseFiles: () -> Void
 
@@ -1384,6 +1412,7 @@ struct AmbientLedgerIdlePane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let trace { AmbientTraceStatusLine(model: trace) }
             if content.vaultLocked || !content.lines.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     AmbientLedgerCaption("Just now")
@@ -1507,6 +1536,8 @@ struct AmbientLedgerDetailHeading: View {
     let title: String
     let when: String
     var people = ""
+    /// `While at Office · Xcode · MediaViewer.swift`.
+    var trace: String? = nil
     let onClose: () -> Void
 
     /// `10:10 – 10:52 AM · Tue, Dec 22`
@@ -1537,6 +1568,7 @@ struct AmbientLedgerDetailHeading: View {
             if !people.isEmpty {
                 Text(people).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
+            if let trace { AmbientTraceContextLine(text: trace) }
         }
     }
 }
@@ -1544,6 +1576,7 @@ struct AmbientLedgerDetailHeading: View {
 /// A picture or file no moment holds, on its own.
 struct AmbientLedgerVisualDetail: View {
     let visual: DeckVisual
+    var trace: String? = nil
     let pictures: AmbientLedgerPictures
     let onQuickLook: () -> Void
     let onDelete: (AmbientLocalAttachment) -> Void
@@ -1557,7 +1590,7 @@ struct AmbientLedgerVisualDetail: View {
             AmbientLedgerDetailHeading(
                 symbol: visual.kindSymbol, kind: "\(visual.kindLabel) · \(visual.sourceLabel)", title: visual.title,
                 when: "\(AmbientFormat.time.string(from: visual.capturedAt)) · \(AmbientFormat.shortDay.string(from: visual.capturedAt))",
-                onClose: onClose)
+                trace: trace, onClose: onClose)
             switch visual {
             case .photo(let photo):
                 let read = photo.ocrLines.joined(separator: "\n")
@@ -1601,6 +1634,7 @@ struct AmbientLedgerVisualDetail: View {
 /// A meeting recorded that day, with the way to it.
 struct AmbientLedgerMeetingDetail: View {
     let record: MeetingSessionRecord
+    var trace: String? = nil
     let onOpen: () -> Void
     let onClose: () -> Void
 
@@ -1610,7 +1644,7 @@ struct AmbientLedgerMeetingDetail: View {
             AmbientLedgerDetailHeading(
                 symbol: "person.2", kind: "Meeting", title: AmbientLedgerMeetingCard.title(record),
                 when: AmbientLedgerDetailHeading.when(from: span.lowerBound, to: span.upperBound),
-                people: AmbientLedgerMeetingCard.people(record), onClose: onClose)
+                people: AmbientLedgerMeetingCard.people(record), trace: trace, onClose: onClose)
             if !record.previewText.isEmpty {
                 Text(record.previewText)
                     .font(.system(size: 12))
@@ -1631,6 +1665,7 @@ struct AmbientLedgerMomentDetail<Drawer: View>: View {
     let moment: AmbientTimelineMoment
     let title: String
     let people: String
+    var trace: String? = nil
     let visuals: [DeckVisual]
     /// The picture picked in it. Nil shows its first.
     let picked: String?
@@ -1651,7 +1686,7 @@ struct AmbientLedgerMomentDetail<Drawer: View>: View {
             }
             AmbientLedgerDetailHeading(
                 symbol: "waveform", kind: "Moment", title: title, when: AmbientLedgerDetailHeading.when(from: moment.start, to: moment.end),
-                people: people, onClose: onClose)
+                people: people, trace: trace, onClose: onClose)
             ForEach(moment.openLoops.prefix(3)) { loop in
                 Button { onOpenLoop(loop) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {

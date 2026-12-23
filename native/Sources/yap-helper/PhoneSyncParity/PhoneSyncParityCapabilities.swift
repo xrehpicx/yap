@@ -45,6 +45,8 @@ struct PhoneSyncParityCapabilities: Codable, Equatable, Sendable {
     var emotionMoodRibbon: PhoneSyncParityFeature
     var voiceprintSync: PhoneSyncParityFeature
     var hooksTrigger: PhoneSyncParityFeature
+    /// `POST /v1/trace`. Locked or not, an iPhone may say what it forgot.
+    var ambientTrace: PhoneSyncParityFeature
 
     init(inventory: PhoneSyncParityInventory, state: PhoneSyncParityState) {
         // What is missing is said before what is locked: unlocking would not help.
@@ -87,6 +89,9 @@ struct PhoneSyncParityCapabilities: Codable, Equatable, Sendable {
         emotionMoodRibbon = feature(.ownContent, missing: installed(inventory.emotionInstalled))
         voiceprintSync = feature(.ownContent, missing: inventory.hasVoiceprints ? nil : "not_set_up")
         hooksTrigger = feature(.ownContent, missing: inventory.hooksEnabled ? nil : "off")
+        ambientTrace = PhoneSyncParityFeature(
+            available: inventory.traceEnabled, reason: inventory.traceEnabled ? nil : "off",
+            endpoint: AmbientTraceSyncRequest.path)
     }
 }
 
@@ -104,6 +109,7 @@ struct PhoneSyncParityInventory: Equatable, Sendable {
     var emotionInstalled = false
     var hasVoiceprints = false
     var hooksEnabled = false
+    var traceEnabled = false
 
     /// Looks at the disk, so not for the main thread.
     static func live(config: Config) -> PhoneSyncParityInventory {
@@ -113,7 +119,8 @@ struct PhoneSyncParityInventory: Equatable, Sendable {
             llm: SpeechRewriter.selectedModel, llmInstalled: SpeechRewriter.isModelCachedOnDisk,
             llmEnabled: config.localPolish, voiceIsolationInstalled: MeetingVoiceIsolator.isModelCached,
             emotionInstalled: MeetingEmotionAnalyzer.isModelCached,
-            hasVoiceprints: !SpeakerVoiceprintStore.load().isEmpty, hooksEnabled: config.hooksEnabled)
+            hasVoiceprints: !SpeakerVoiceprintStore.load().isEmpty, hooksEnabled: config.hooksEnabled,
+            traceEnabled: config.traceEnabled)
     }
 
     /// The engines loading would fetch are left out: an iPhone asking to hear a sentence is no
