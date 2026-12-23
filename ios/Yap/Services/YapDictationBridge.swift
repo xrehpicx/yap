@@ -447,6 +447,7 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
         privacyShutter.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
+        YapOfflineTranslationService.shared.setPrivacyLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -1229,6 +1230,8 @@ final class YapAppModel: ObservableObject {
             YapNeuralPipeline.prewarmForDictation(settings: settings)
         }
 
+        YapOfflineTranslationService.shared.warmUp()
+
         if requestId != nil {
             publishSession(status: .listening, requestId: requestId)
             extendVoiceBridge()
@@ -1396,8 +1399,10 @@ final class YapAppModel: ObservableObject {
             return
         }
 
-        // The Mac ran the whole pipeline: nothing is left for this iPhone's models to do.
-        if let remote {
+        // The Mac ran the whole pipeline: nothing is left for this iPhone's models to do,
+        // unless the dictation is to be translated, which only happens here.
+        let translation = YapOfflineTranslationService.shared
+        if let remote, !translation.dictation.isEnabled {
             deliverRemoteDictation(
                 remote,
                 usedEngine: usedEngine,
@@ -1417,7 +1422,16 @@ final class YapAppModel: ObservableObject {
         let options = YapDictationOptions(settings: settings, learned: store.loadLearnedCorrections())
         let id = UUID()
         let task = Task { @MainActor [weak self] in
-            let result = await YapNeuralPipeline.finish(rawText, options: options, source: context.source.rawValue)
+            var result: YapDictationResult
+            if let remote {
+                result = Self.result(of: remote)
+            } else {
+                result = await YapNeuralPipeline.finish(rawText, options: options, source: context.source.rawValue)
+            }
+            // Here, in the app, before the text goes anywhere: the keyboard is handed words
+            // that are ready to type. As they were said when there is no pack for them.
+            let translated = await translation.translateDictation(result.text)
+            result.text = translated.text
             guard let self else { return }
             if self.finishing?.id == id {
                 self.finishing = nil
@@ -1427,11 +1441,15 @@ final class YapAppModel: ObservableObject {
             guard !Task.isCancelled else { return }
             self.deliverDictation(
                 result,
-                rawText: rawText,
+                rawText: remote?.rawText ?? rawText,
                 usedEngine: usedEngine,
                 context: context,
-                recordedSeconds: recordedSeconds
+                recordedSeconds: recordedSeconds,
+                processedBy: remote?.processedBy
             )
+            if let notice = translated.notice {
+                self.dictationStatusBanner = notice
+            }
         }
         finishing = FinishingDictation(
             id: id,
@@ -3604,6 +3622,7 @@ final class YapAppModel: ObservableObject {
         store.clearTurns()
         store.clearBookmarks()
         forgetTimelineGaps()
+        YapOfflineTranslationService.shared.forgetSubtitles()
         // What was said goes, and so does the sound of it, from any player that has it open
         // as well.
         YapMeetingPlaybackGate.shared.unloadAll()
@@ -3620,6 +3639,7 @@ final class YapAppModel: ObservableObject {
 
     func deleteTurn(_ turn: YapTranscriptTurn) {
         store.deleteTurn(id: turn.id)
+        YapOfflineTranslationService.shared.forget(turns: [turn.id])
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()
@@ -3629,6 +3649,7 @@ final class YapAppModel: ObservableObject {
     /// Removes several turns at once: a whole Ambient moment.
     func deleteTurns(_ removing: [YapTranscriptTurn]) {
         store.deleteTurns(ids: removing.map(\.id))
+        YapOfflineTranslationService.shared.forget(turns: removing.map(\.id))
         turns = store.loadTurns()
         // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
         // is no meeting's here, goes with it all the same.
@@ -4587,6 +4608,8 @@ final class YapAppModel: ObservableObject {
         privacyShutter.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
+        // And every translation and subtitle, which are what was said in other words.
+        YapOfflineTranslationService.shared.setPrivacyLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
         if settings.privacyLockEnabled {
             macTitleRequests.values.forEach { $0.cancel() }
@@ -4898,14 +4921,18 @@ extension YapAppModel {
         context: DictationContext,
         recordedSeconds: TimeInterval
     ) {
-        let formatted = remote.formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
         deliverDictation(
-            YapDictationResult(text: formatted.isEmpty ? remote.rawText : formatted),
+            Self.result(of: remote),
             rawText: remote.rawText,
             usedEngine: usedEngine,
             context: context,
             recordedSeconds: recordedSeconds,
             processedBy: remote.processedBy
         )
+    }
+
+    private static func result(of remote: YapRemoteComputeResult) -> YapDictationResult {
+        let formatted = remote.formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return YapDictationResult(text: formatted.isEmpty ? remote.rawText : formatted)
     }
 }

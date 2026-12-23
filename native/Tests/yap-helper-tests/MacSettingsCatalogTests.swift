@@ -74,7 +74,7 @@ final class MacSettingsCatalogTests: XCTestCase {
         }
     }
 
-    /// Where each of the 72 rows is. A row that moves has to be moved here too.
+    /// Where each of the 74 rows is. A row that moves has to be moved here too.
     func testEveryRowIsOnItsPage() {
         let expected: [(MacSettingsSection, AppStore.SettingsCategory, [String])] = [
             (.hotkey, .shortcuts, ["hotkey-key"]),
@@ -82,6 +82,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.actionShortcuts, .shortcuts, ["hotkey-read", "hotkey-speak-image", "hotkey-catchup", "hotkey-rewrite", "hotkey-scan"]),
             (.text, .dictation, ["dictation-deliver", "dictation-live-typing", "dictation-caret-pill", "dictation-space", "dictation-clipboard"]),
             (.cleanup, .dictation, ["dictation-format", "dictation-digits", "dictation-polish"]),
+            (.translation, .dictation, ["dictation-translate"]),
             (.accuracy, .dictation, ["dictation-screen", "dictation-learn"]),
             (.voicecommands, .dictation, ["dictation-voice-commands"]),
             (.autosend, .dictation, ["dictation-autosend"]),
@@ -96,6 +97,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.meetingStorage, .meetings, ["meetings-storage", "meetings-retention"]),
             (.meetingAdvanced, .meetings, ["meetings-embedder", "meetings-denoise", "meetings-music"]),
             (.ambient, .ambient, ["ambient-recording"]),
+            (.subtitles, .ambient, ["ambient-subtitles"]),
             (.ambientPrivacy, .ambient, ["ambient-privacy", "ambient-vault", "ambient-presence"]),
             (.ambientNotices, .ambient, ["ambient-alerts", "ambient-names", "ambient-loops", "ambient-search"]),
             (.ambientPower, .ambient, ["ambient-defer"]),
@@ -119,7 +121,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.history, .general, ["general-history"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 72)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 74)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {

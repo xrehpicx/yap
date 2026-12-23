@@ -1156,6 +1156,9 @@ struct MeetingDetailView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     searchField
+                    if YapAppleOfflineTranslator.isSupported {
+                        YapSubtitleToggle()
+                    }
                     speakerMenu(entry)
                 }
                 if let speakerFilter, let name = entry.speakers.first(where: { YapSpeakerPalette.normalized($0) == speakerFilter }) {
@@ -2084,6 +2087,13 @@ struct MeetingTurnRow: View {
     var onRenameSpeaker: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var translation = YapOfflineTranslationService.shared
+
+    /// The row is read as one, by its own label, so the subtitle has to be in it.
+    private var spokenSubtitle: String {
+        guard case .subtitle(let subtitle)? = translation.line(for: turn) else { return "" }
+        return ". Translation: \(subtitle.translatedText)"
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -2121,6 +2131,7 @@ struct MeetingTurnRow: View {
                 Text(turn.text)
                     .font(.body)
                     .fixedSize(horizontal: false, vertical: true)
+                    .yapSubtitle(for: turn)
             }
             .padding(.vertical, 10)
         }
@@ -2140,7 +2151,7 @@ struct MeetingTurnRow: View {
             ShareLink(item: "\(turn.speaker): \(turn.text)")
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(turn.speaker), \(stamp). \(turn.text)")
+        .accessibilityLabel("\(turn.speaker), \(stamp). \(turn.text)\(spokenSubtitle)")
         .accessibilityActions {
             if let onRenameSpeaker {
                 Button("Rename Speaker", action: onRenameSpeaker)

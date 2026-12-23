@@ -355,6 +355,9 @@ actor Transcriber {
     private var tdt: AsrManager?
     /// Experimental Canary-1B-v2 engine, plus its CTC keyword booster once vocabulary support loads.
     private var canary: CanaryManager?
+    /// Its weights, which every language pair shares: a take that is translated only needs
+    /// another prompt.
+    private var canaryModels: CanaryModels?
     private var canaryBooster: CanaryKeywordBooster?
     /// Experimental LFM3-Audio-2B engine (`LFM3AudioManager`, macOS 15+), held as AnyObject for macOS 14 builds.
     private var lfm3: AnyObject?
@@ -416,9 +419,10 @@ actor Transcriber {
             tdt = manager
         } else if model == .canary {
             let pair = try options.canaryLanguages()
-            canary = try await CanaryManager.load(
-                precision: ModelID.canaryPrecision, source: pair.source, target: pair.target,
-                progressHandler: handler)
+            let models = try await CanaryModels.downloadAndLoad(
+                precision: ModelID.canaryPrecision, progressHandler: handler)
+            canary = try CanaryManager(models: models, source: pair.source, target: pair.target)
+            canaryModels = models
         } else if model == .lfm3 {
             #if arch(arm64)
                 guard #available(macOS 15.0, *) else { throw ASROptionsError.requiresMacOS15(model) }
@@ -803,7 +807,13 @@ actor Transcriber {
 
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
-    func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false) async throws -> Transcript {
+    ///
+    /// `takeOptions` are this take's languages, in the place of the model's own `options`.
+    func transcribe(
+        _ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false,
+        takeOptions: ASROptions? = nil
+    ) async throws -> Transcript {
+        let options = takeOptions ?? self.options
         try Task.checkCancellation()
         let originalCount = samples.count
         var samples = samples
@@ -881,7 +891,24 @@ actor Transcriber {
                 }
             }
         } else if let canary {
-            let raw = try await canary.transcribe(audio: samples)
+            let raw: String
+            if options != self.options, let canaryModels {
+                let pair = try options.canaryLanguages()
+                let manager = try CanaryManager(models: canaryModels, source: pair.source, target: pair.target)
+                if options.isTranslating {
+                    var parts: [String] = []
+                    for window in TranslationAudioWindows.split(samples) {
+                        try Task.checkCancellation()
+                        parts.append(try await manager.transcribe(audio: Array(samples[window]))
+                            .trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    raw = parts.filter { !$0.isEmpty }.joined(separator: " ")
+                } else {
+                    raw = try await manager.transcribe(audio: samples)
+                }
+            } else {
+                raw = try await canary.transcribe(audio: samples)
+            }
             lastInferenceAt = Date()
             transcript.text = raw
             // Boosting source-language terms into a translation would corrupt it, so only when transcribing.

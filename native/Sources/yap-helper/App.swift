@@ -68,6 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             vaultShutter.setVaultLocked(config.ambientEncryptWithSecureEnclave)
             VoiceLearningPolicy.shared.setVaultOn(config.ambientEncryptWithSecureEnclave)
             tellAgentContextOfAmbientVault()
+            BilingualSubtitles.engine.setLocked(.vault, config.ambientEncryptWithSecureEnclave)
+            BilingualSubtitles.configure(config)
             if config.ambientEncryptWithSecureEnclave, !oldValue.ambientEncryptWithSecureEnclave { dropPendingEdit() }
         }
     }
@@ -632,10 +634,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // A locked screen, or another user's session in front, ends an edit watch without learning.
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { [weak self] _ in self?.dropPendingEdit() }
+        ) { [weak self] _ in
+            BilingualSubtitles.engine.setLocked(.screen, true)
+            self?.dropPendingEdit()
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { _ in BilingualSubtitles.engine.setLocked(.screen, false) }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.dropPendingEdit() }
+        ) { [weak self] _ in
+            BilingualSubtitles.engine.setLocked(.userSession, true)
+            self?.dropPendingEdit()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in BilingualSubtitles.engine.setLocked(.userSession, false) }
         // System sleep: rooms hand off & finalize a local snapshot; solo meetings flush/seal chunks
         // cleanly and log `.systemSleep` without preventing macOS from sleeping.
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -700,6 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         ResourceUsageMonitor.shared.stop()
+        BilingualSubtitles.engine.setTarget(nil)
         liveTyper.cancel()
         flushPendingNotesSave()
         hookEngine.flushNotes()
@@ -2829,7 +2844,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         prepareVocabulary()
         lastLiveTypingState = .idle
         liveTypingFocusSnapshot = nil
-        if config.liveTypeAsYouSpeak && config.paste != .clipboard {
+        // Words typed as they are spoken are in the language spoken, so not in a take that is
+        // to be translated.
+        if config.liveTypeAsYouSpeak && config.paste != .clipboard && dictationTranslationPlan() == nil {
             startLiveTypingSessionIfEligible()
             if liveTyper.isSessionActive {
                 Inserter.disarm(preparedDelivery)
@@ -2844,6 +2861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             preparedDelivery = Inserter.prepare(config: config)
         }
         captureInsertionContextForCurrentTake()
+        if let plan = dictationTranslationPlan() { DictationTranslator.warmUp(plan) }
     }
 
     /// The last words heard, for the pill at the caret. Nothing here is ever pasted. The recognizer
@@ -3207,7 +3225,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard FirstWordGate.containsWord(text) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard !self.liveTyper.isSessionActive else { return }
+            // What is ready before key-up is what was said, not yet its translation.
+            guard !self.liveTyper.isSessionActive, self.dictationTranslationPlan() == nil else { return }
             guard case .recording(_, handsFree: false) = self.phase,
                 self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
             else { return }
@@ -3339,6 +3358,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let capturedStreamTakeID = activeStreamingTakeID
         let activeModelID = (usedStreaming ? capturedStreamTranscriber?.model : fallbackTranscriber.model)?.rawValue ?? state.model
         let liveSessionActive = liveTyper.isSessionActive
+        // Switched on in the middle of a take that is typed as it is spoken, it waits for the next.
+        let translationPlan = liveSessionActive ? nil : dictationTranslationPlan(model: fallbackTranscriber.model)
         if liveTyper.isListeningOrActive {
             // Immediately stop incremental ASR polling & cold focus re-probes so final key-up ASR gets instant actor access.
             MainActor.assumeIsolated { liveTyper.stopPolling() }
@@ -3371,7 +3392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // - sample-indexed invariant proves ASR saw every loud sample + full stop silence,
         // - screen vocabulary & frontmost app match what the polish was computed against,
         // - live "Type as you speak" is not active (which reconciles against already-typed text).
-        if !liveSessionActive, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
+        if !liveSessionActive, translationPlan == nil, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
             // A recorder that is behind falls through to the join below, which waits for it.
             if let spec = speculation.result(take: takeID),
@@ -3426,7 +3447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 else { return nil }
                 return transcript
             }
-            if let id = capturedStreamTakeID, liveSessionActive { speculation.seal(take: id) }
+            if let id = capturedStreamTakeID, liveSessionActive || translationPlan != nil { speculation.seal(take: id) }
             waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline, liveTranscript: liveTranscript) { [self] reusable in
                 if self.config.paused || self.take != thisTake {
                     self.liveTyper.cancel()
@@ -3504,7 +3525,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             try await loadTask?.value
                             started = Date()
                             transcript = try await fallbackTranscriber.transcribe(
-                                SpeechOnset.trimmingLead(samples), plan: screen?.plan, names: self.dictationNames)
+                                SpeechOnset.trimmingLead(samples), plan: screen?.plan, names: self.dictationNames,
+                                takeOptions: translationPlan?.recognition)
                             asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
                         }
                         // Abort delivery if the user paused Yap or started a newer take while transcribing.
@@ -3561,7 +3583,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             Log.info("polish: missed \(polishDeadlineMs) ms deadline → delivering formatted text once")
                         }
                         let output = entry.output
-                        let text = output.text
+                        var translation: DictationTranslation?
+                        if let translationPlan {
+                            translation = await DictationTranslator.finish(
+                                output.text, plan: translationPlan, voiceCommands: activeVoiceCommands)
+                        }
+                        let text = translation?.text ?? output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
                             self.liveTyper.cancel()
@@ -3577,7 +3604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         if transcript.checkedVocabulary {
                             Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
                         }
-                        let telemetry = HistoryTelemetry(
+                        var telemetry = HistoryTelemetry(
                             model: activeModelID,
                             path: reusable != nil ? "live_speculative" :
                                 (liveSessionActive ? "live_typing" : (usedStreaming ? "streaming" : "offline")),
@@ -3588,6 +3615,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             captureLagMs: captureLagMs,
                             handsFree: wasHandsFree,
                             lowLatencyAudio: lowLatencyAudio)
+                        telemetry.translation = translation?.historyTag
 
                         var preDeliveredLive: PreDeliveredLive? = nil
                         if liveSessionActive && self.liveTyper.isSessionActive {
@@ -3669,7 +3697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             rawSegmentsForMood: moodAudioSamples == nil && audioSeconds >= 0.8 &&
                                 MeetingEmotionAnalyzer.isModelCached ? rawSegments : nil,
                             clipAudio: { [clipAudio] in clipAudio },
-                            preDelivered: preDeliveredLive)
+                            preDelivered: preDeliveredLive, translation: translation)
                     } catch is CancellationError {
                         self.liveTyper.cancel()
                         self.liveTypingFocusSnapshot = nil
@@ -3687,7 +3715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
-        if !liveSessionActive, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
+        if !liveSessionActive, translationPlan == nil, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
             // Fast Path 2: Fine-grained join / evidence wait.
             // If an ASR+polish pass is already in flight OR already finished waiting only for the
@@ -3870,7 +3898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
         lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
         clipAudio: (() -> DictationAudioStore.Audio?)? = nil,
-        preDelivered: PreDeliveredLive? = nil
+        preDelivered: PreDeliveredLive? = nil, translation: DictationTranslation? = nil
     ) {
         // Return commits whatever was on screen. Never target a fresh composer, even
         // if its PID, AX element, and caret all still match the old one.
@@ -3965,8 +3993,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         self.hud.showCopyPrompt(text: text)
                     }
                 case .pasted, .pastedAndCopied, .probing, .liveTyped, .parked:
-                    self.hud.hide()
-                    if postAction == nil {
+                    self.hideHUD(noting: translation)
+                    if postAction == nil, translation?.isTranslated != true {
                         self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
                     }
                 }
@@ -3996,7 +4024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         enriched.appBundleID = sendBundleID
         enriched.sent = sent
         // Without the edit watch nobody would notice a word that came out wrong.
-        if config.learnFromEdits { benchVocabulary.noteDelivered(text) }
+        if config.learnFromEdits, translation?.isTranslated != true { benchVocabulary.noteDelivered(text) }
         // The text is already pasted; the clip is only named here and encoded in the background.
         // Under Ambient's Privacy Mute, or with Ambient encrypted, no plain audio is kept.
         let historyTimestamp = History.record(
@@ -4093,8 +4121,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if !sent { startEditWatch(text: text, trace: trace, targetFocus: targetFocus) }
         case .pasted, .pastedAndCopied:
             pendingDeliveryProbeTake = nil
-            hud.hide()
-            if !sent { startEditWatch(text: text, trace: trace, targetFocus: targetFocus) }
+            hideHUD(noting: translation)
+            // A word changed in a translation is a better translation, not one that was misheard.
+            if !sent, translation?.isTranslated != true { startEditWatch(text: text, trace: trace, targetFocus: targetFocus) }
         }
         noteLearnedRulesApplied(trace.learned.appliedRuleIDs)
         if let matchedRule, matchedRule.action == .hook {
@@ -4113,6 +4142,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         sent: sent))
             }
         }
+    }
+
+    /// The take is in. The pill goes, or says for a moment what was done to the words.
+    private func hideHUD(noting translation: DictationTranslation?) {
+        guard config.hud, let notice = translation?.notice else {
+            hud.hide()
+            return
+        }
+        hud.flash(symbol: notice.symbol, notice.title, detail: notice.detail, for: notice.detail == nil ? 1.2 : 2.6)
+    }
+
+    /// How a take is to be translated, as the settings are now. Nil when it is not.
+    private func dictationTranslationPlan(model: ModelID? = nil) -> DictationTranslationPlan? {
+        DictationTranslationPlan.make(
+            enabled: config.dictationTranslateEnabled, source: config.dictationTranslateSource,
+            target: config.dictationTranslateTarget, model: model ?? transcriber?.model ?? .fluidPro)
     }
 
     /// `voice.command`: built and emitted off the main thread, after the paste.
@@ -5410,6 +5455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
         ambientSearch?.reset()
         quickRecapLiveTail?.clearCache()
+        BilingualSubtitles.engine.wipe()
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
             self.store?.reloadMeetings()

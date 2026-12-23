@@ -92,7 +92,8 @@ public enum YapTranslationFailure: Error, Equatable, Sendable {
 }
 
 /// Apple's `TranslationSession`, or a stand-in in a test. Only called for languages that are
-/// installed, and must never go online.
+/// installed, and must never go online. It may find that a pair is not there after all, and
+/// throws `YapTranslationFailure.packsMissing` then.
 public protocol YapOfflineTranslating: Sendable {
     func translate(_ request: YapTranslationRequest) async throws -> String
 }
@@ -196,6 +197,8 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
         }
     }
 
+    public var isLocked: Bool { lock.withLock { state.isLocked } }
+
     /// Forgets everything translated so far: Ambient was cleared, or memory is short.
     public func clear() {
         lock.withLock { state.forgetText() }
@@ -237,6 +240,14 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
         await translate(Self.request(text, from: source, to: target), for: nil)
     }
 
+    /// The same, and nothing of it is remembered: a dictation is gone from here once it has been
+    /// pasted, so deleting it from the history leaves no copy.
+    public func translateOnce(
+        _ text: String, from source: YapTranslationLanguage, to target: YapTranslationLanguage
+    ) async -> Result<YapTranslation, YapTranslationFailure> {
+        await translate(Self.request(text, from: source, to: target), for: nil, remembers: false)
+    }
+
     private static func request(
         _ text: String, from source: YapTranslationLanguage, to target: YapTranslationLanguage
     ) -> YapTranslationRequest {
@@ -244,15 +255,22 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     }
 
     private func translate(
-        _ request: YapTranslationRequest, for ticket: Ticket?
+        _ request: YapTranslationRequest, for ticket: Ticket?, remembers: Bool = true
     ) async -> Result<YapTranslation, YapTranslationFailure> {
         let generation: Int
         switch start(request) {
         case .answered(let result): return result
         case .ask(let current): generation = current
         }
-        let answer = try? await translator.translate(request)
-        return finish(request, answer: answer, generation: generation, ticket: ticket)
+        do {
+            let answer = try await translator.translate(request)
+            return finish(request, answer: answer, generation: generation, ticket: ticket, remembers: remembers)
+        } catch {
+            // Locked or superseded meanwhile comes before what the translator says went wrong.
+            let result = finish(request, answer: nil, generation: generation, ticket: ticket, remembers: false)
+            guard case .failure(.failed) = result, let failure = error as? YapTranslationFailure else { return result }
+            return .failure(failure)
+        }
     }
 
     private func start(_ request: YapTranslationRequest) -> Start {
@@ -269,7 +287,7 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     }
 
     private func finish(
-        _ request: YapTranslationRequest, answer: String?, generation: Int, ticket: Ticket?
+        _ request: YapTranslationRequest, answer: String?, generation: Int, ticket: Ticket?, remembers: Bool
     ) -> Result<YapTranslation, YapTranslationFailure> {
         lock.withLock {
             guard !state.isLocked else { return .failure(.privacyLocked) }
@@ -280,6 +298,7 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
                 originalText: request.text, translatedText: translated,
                 sourceLanguage: request.source, targetLanguage: request.target
             )
+            guard remembers else { return .success(translation) }
             state.cache[request] = translation
             touch(request)
             while state.cacheOrder.count > cacheLimit { state.cache[state.cacheOrder.removeFirst()] = nil }

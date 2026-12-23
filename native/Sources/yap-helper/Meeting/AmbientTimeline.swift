@@ -591,6 +591,7 @@ enum AmbientTimelineStore {
         attachmentsRoot: URL = AmbientLocalAttachmentStore.rootDirectory
     ) -> (loops: [AmbientOpenLoop], cues: [AmbientTimelineCue], media: PhoneSyncMediaFiles.Pruned) {
         MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
+        BilingualSubtitles.engine.forget(sessionID: id)
         let loops = AmbientOpenLoopStore.prune(sessionIds: [id], in: loopsURL)
         let cues = pruneCues(sessionIds: [id], within: span, in: cuesURL)
         var environment = PhoneSyncMediaEnvironment()

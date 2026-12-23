@@ -233,7 +233,10 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var config = Config()
     private var isEnabled = false
     private var privacyMuted = false {
-        didSet { VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted) }
+        didSet {
+            VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted)
+            BilingualSubtitles.engine.setLocked(.privacyMute, privacyMuted)
+        }
     }
     /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
     private var liftedPrivacyMute: LiftedPrivacyMute?

@@ -7,10 +7,12 @@ import YapCore
 struct AmbientSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
+    @ObservedObject private var translation = YapOfflineTranslationService.shared
 
     var body: some View {
         Form {
             captureSection
+            subtitlesSection
             privacySection
             alertsSection
             meetingAudioSection
@@ -41,6 +43,23 @@ struct AmbientSettingsView: View {
             Text("Capture & Catch-Up")
         } footer: {
             Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done.")
+        }
+    }
+
+    // MARK: - Subtitles
+
+    private var subtitlesSection: some View {
+        Section {
+            Toggle("Offline Subtitles", isOn: $translation.subtitles.isEnabled)
+                .disabled(!YapAppleOfflineTranslator.isSupported)
+                .yapSettingRow("ambient_settings_subtitles")
+            YapSubtitleRows()
+        } header: {
+            Text("Subtitles")
+        } footer: {
+            Text(YapAppleOfflineTranslator.isSupported
+                ? "Shows a translation under what was said in another language, in Ambient and in meetings. It’s made on this iPhone with language packs you have installed, is never saved, and is gone when Privacy Lock is on."
+                : "Translating on this iPhone needs iOS 18 or later.")
         }
     }
 

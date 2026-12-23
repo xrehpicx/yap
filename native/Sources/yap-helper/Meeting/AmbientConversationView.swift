@@ -501,6 +501,8 @@ struct AmbientConversationView: View {
             Spacer(minLength: 10)
 
             HStack(spacing: 14) {
+                if AppleOfflineTranslator.isSupported { BilingualSubtitleToggle(store: store) }
+
                 Button {
                     store.onToggleAmbientSaved?(moment.id, !saved)
                 } label: {

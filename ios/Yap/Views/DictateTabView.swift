@@ -222,8 +222,13 @@ struct DictateContentView: View {
                             .padding(.top, 6)
                     }
 
+                    if YapAppleOfflineTranslator.isSupported {
+                        YapDictationTranslationPill()
+                            .padding(.top, sync.isPaired ? 2 : 6)
+                    }
+
                     lipReadPill
-                        .padding(.top, sync.isPaired ? 2 : 6)
+                        .padding(.top, sync.isPaired || YapAppleOfflineTranslator.isSupported ? 2 : 6)
                 }
             }
             .frame(maxWidth: .infinity)

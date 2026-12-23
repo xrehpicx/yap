@@ -1,0 +1,190 @@
+import Foundation
+
+// "Speak Spanish, paste English." Canary translates while it listens, for the pairs it knows.
+// Everything else is recognized as it was said and translated afterwards by the packs macOS has.
+// Without either, what was said is pasted as it was said.
+
+/// How one take gets into the language it is to be pasted in, decided before it is recognized.
+struct DictationTranslationPlan: Equatable, Sendable {
+    /// What to tell a speech model that has to be told the language. Nil leaves it as it is.
+    var recognition: ASROptions?
+    /// The speech model's own output is the translation.
+    var translatesInModel = false
+    /// Nil: whatever the words turn out to be in.
+    var source: TranslationLanguage?
+    var target: TranslationLanguage
+
+    static let automatic = "auto"
+
+    /// Nil when nothing is to be translated.
+    static func make(enabled: Bool, source sourceTag: String, target targetTag: String, model: ModelID) -> DictationTranslationPlan? {
+        guard enabled, let target = TranslationLanguage(targetTag) else { return nil }
+        let source = TranslationLanguage(sourceTag)
+        guard source != target else { return nil }
+        var plan = DictationTranslationPlan(source: source, target: target)
+        switch model {
+        case .canary:
+            // Canary is told the language and cannot find it out. Not told, it hears English.
+            let heard = source ?? .english
+            let direct = ASROptions(language: heard.code, translateTo: target.code)
+            if heard != target, (try? direct.validate(for: model)) != nil {
+                plan.recognition = direct
+                plan.translatesInModel = true
+                plan.source = heard
+            } else if source != nil {
+                // Between two languages neither of which is English: heard first, translated after.
+                let transcribing = ASROptions(language: heard.code)
+                if (try? transcribing.validate(for: model)) != nil { plan.recognition = transcribing }
+            }
+        case .lfm3:
+            let hint = ASROptions(language: source?.code ?? automatic)
+            if (try? hint.validate(for: model)) != nil { plan.recognition = hint }
+        default:
+            break
+        }
+        return plan
+    }
+
+    /// "ES → EN · Offline".
+    static func badge(from source: TranslationLanguage?, to target: TranslationLanguage) -> String {
+        "\(source?.badge ?? "Auto") → \(target.badge) · Offline"
+    }
+}
+
+/// A take as it is to be pasted: translated, or as it was said and why.
+struct DictationTranslation: Equatable, Sendable {
+    enum Outcome: Equatable, Sendable {
+        case translated(from: TranslationLanguage, inModel: Bool)
+        /// Already in the language wanted, or too short to say which language it is.
+        case notNeeded
+        case packMissing(TranslationLanguage)
+        case failed
+    }
+
+    let text: String
+    let target: TranslationLanguage
+    let outcome: Outcome
+
+    var isTranslated: Bool {
+        if case .translated = outcome { return true }
+        return false
+    }
+
+    /// "es>en", "es>en canary": for the history, which has what was said beside it.
+    var historyTag: String? {
+        guard case .translated(let source, let inModel) = outcome else { return nil }
+        return "\(source.tag)>\(target.tag)\(inModel ? " \(ModelID.canary.rawValue)" : "")"
+    }
+
+    /// The word or two shown once the text is in.
+    var notice: (symbol: String, title: String, detail: String?)? {
+        switch outcome {
+        case .translated(let source, _):
+            return ("translate", DictationTranslationPlan.badge(from: source, to: target), nil)
+        case .packMissing(let language):
+            return ("translate", "Not translated", "Get the \(language.displayName()) pack in Settings")
+        case .failed:
+            return ("translate", "Not translated", "Pasted as you said it")
+        case .notNeeded:
+            return nil
+        }
+    }
+}
+
+enum DictationTranslator {
+    /// How long a take waits for its translation before it is pasted as it was said. Most take
+    /// well under a second; the first after a while waits for macOS to load its models.
+    static let limit: TimeInterval = 10
+
+    private static let warmth = Warmth()
+
+    private final class Warmth: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastHeard: TranslationLanguage?
+        private var warmed: (pair: [TranslationLanguage], at: Date)?
+
+        func heard(_ language: TranslationLanguage) { lock.withLock { lastHeard = language } }
+
+        /// The pair to load for `plan`, unless it was loaded a moment ago.
+        func pair(for plan: DictationTranslationPlan, now: Date) -> [TranslationLanguage]? {
+            lock.withLock {
+                guard !plan.translatesInModel, let source = plan.source ?? lastHeard, source != plan.target else { return nil }
+                let pair = [source, plan.target]
+                if let warmed, warmed.pair == pair, now.timeIntervalSince(warmed.at) < 60 { return nil }
+                warmed = (pair, now)
+                return pair
+            }
+        }
+    }
+
+    /// Has macOS load what the take will need while the user is still talking.
+    static func warmUp(_ plan: DictationTranslationPlan, translator: any OfflineTranslating = AppleOfflineTranslator()) {
+        guard let pair = warmth.pair(for: plan, now: Date()) else { return }
+        Task.detached(priority: .userInitiated) { _ = try? await translator.translateIfInstalled("1, 2, 3.", from: pair[0], to: pair[1]) }
+    }
+
+    /// The take in the language it is to be pasted in. A voice command at its end ("send
+    /// message") is Yap's to follow, so it goes through as it was said.
+    static func finish(
+        _ text: String, plan: DictationTranslationPlan, voiceCommands: [VoiceCommandRule],
+        translator: any OfflineTranslating = AppleOfflineTranslator(), limit: TimeInterval = limit,
+        detect: (String) -> TranslationLanguage? = SpokenLanguageDetector.language(of:)
+    ) async -> DictationTranslation {
+        func result(_ text: String, _ outcome: DictationTranslation.Outcome) -> DictationTranslation {
+            DictationTranslation(text: text, target: plan.target, outcome: outcome)
+        }
+        if plan.translatesInModel {
+            let source = plan.source ?? .english
+            return result(text, text.isEmpty ? .notNeeded : .translated(from: source, inModel: true))
+        }
+        let command = VoiceCommandMatcher.match(in: text, rules: voiceCommands)
+        let body = command?.remainingText ?? text
+        guard !body.isEmpty, let source = plan.source ?? detect(body), source != plan.target else {
+            return result(text, .notNeeded)
+        }
+        let target = plan.target
+        let answer = await TranslationDeadline.value(within: limit) { () -> Result<String, TranslationFailure> in
+            do {
+                return .success(try await translator.translateIfInstalled(body, from: source, to: target))
+            } catch {
+                return .failure(error as? TranslationFailure ?? .failed)
+            }
+        }
+        switch answer {
+        case .success(let translated)?:
+            warmth.heard(source)
+            let whole = command.map { "\(translated) \($0.rule.phrase)" } ?? translated
+            return result(whole, .translated(from: source, inModel: false))
+        case .failure(.packMissing(let language))?:
+            return result(text, .packMissing(language))
+        case .failure(.failed)?, nil:
+            return result(text, .failed)
+        }
+    }
+}
+
+/// Canary reads 15 seconds at a time. Longer speech is cut there with an overlap, and the
+/// pieces matched up by the words they share, which two translations of the same words need not.
+/// So speech that is translated is cut where it is quietest, and nothing overlaps.
+enum TranslationAudioWindows {
+    static func split(
+        _ samples: [Float], longest: Int = 15 * 16_000, earliest: Int = 8 * 16_000, frame: Int = 1_600
+    ) -> [Range<Int>] {
+        var windows: [Range<Int>] = []
+        var start = 0
+        while samples.count - start > longest {
+            var quietest = (energy: Float.infinity, at: start + longest)
+            var at = start + earliest
+            while at + frame <= start + longest {
+                let energy = samples[at..<(at + frame)].reduce(Float(0)) { $0 + $1 * $1 }
+                // The last of equals: the longer a piece, the more of a sentence it has.
+                if energy <= quietest.energy { quietest = (energy, at + frame / 2) }
+                at += frame
+            }
+            windows.append(start..<quietest.at)
+            start = quietest.at
+        }
+        if start < samples.count { windows.append(start..<samples.count) }
+        return windows
+    }
+}

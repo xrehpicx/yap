@@ -11,13 +11,13 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Shortcuts
     case hotkey, meetingShortcuts, actionShortcuts
     // Dictation
-    case text, cleanup, accuracy, voicecommands, autosend
+    case text, cleanup, translation, accuracy, voicecommands, autosend
     // Vocabulary
     case learned, vocabulary, replacements, snippets
     // Meetings
     case meetings, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingAdvanced
     // Ambient
-    case ambient, ambientPrivacy, ambientNotices, ambientPower
+    case ambient, subtitles, ambientPrivacy, ambientNotices, ambientPower
     // Read Aloud & LYLA
     case tts, lyla
     // iPhone & Nearby
@@ -36,10 +36,10 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     var category: AppStore.SettingsCategory {
         switch self {
         case .hotkey, .meetingShortcuts, .actionShortcuts: return .shortcuts
-        case .text, .cleanup, .accuracy, .voicecommands, .autosend: return .dictation
+        case .text, .cleanup, .translation, .accuracy, .voicecommands, .autosend: return .dictation
         case .learned, .vocabulary, .replacements, .snippets: return .vocabulary
         case .meetings, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingAdvanced: return .meetings
-        case .ambient, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
+        case .ambient, .subtitles, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
         case .tts, .lyla: return .voice
         case .iphone, .nearby: return .devices
         case .ai, .agentContext: return .agents
@@ -148,6 +148,7 @@ enum MacSettingsCatalog {
         Entry("dictation-format", .cleanup, "Tidy up what I say", "format formatting filler words scratch that new line lists"),
         Entry("dictation-digits", .cleanup, "Write amounts and dates as digits", "numbers digits dates currency dollars percent itn inverse text normalization"),
         Entry("dictation-polish", .cleanup, "Polish & format with local AI", "local ai polish llm lfm2.5 rewrite format"),
+        Entry("dictation-translate", .translation, "Translate my dictations", "translation translate language offline pack hindi spanish french english canary bilingual speak paste"),
         Entry("dictation-screen", .accuracy, "Use what’s on screen", "screen context names terms spelling"),
         Entry("dictation-learn", .accuracy, "Learn from my corrections", "learn edits corrections fixes"),
         Entry("dictation-voice-commands", .voicecommands, "Voice commands", "enable voice command trigger phrase send message submit return shortcut undo clear"),
@@ -176,6 +177,7 @@ enum MacSettingsCatalog {
         Entry("meetings-music", .meetingAdvanced, "Leave music out of transcripts", "music singing suppression"),
         // Ambient
         Entry("ambient-recording", .ambient, "Always-On Ambient Recording", "ambient always on listening background capture conversations timeline airpods"),
+        Entry("ambient-subtitles", .subtitles, "Offline subtitles", "bilingual subtitles translation translate language captions foreign meetings pack"),
         Entry("ambient-privacy", .ambientPrivacy, "Ambient privacy controls", "privacy lock mute snooze forget erase delete pause last 15 minutes hour episode"),
         Entry("ambient-vault", .ambientPrivacy, "Encrypt Ambient moments with Touch ID", "vault privacy lock encryption encrypted secure enclave touchid locked decrypt security"),
         Entry("ambient-presence", .ambientPrivacy, "Let nearby Yappers know when Ambient is listening", "presence broadcast nearby privacy wifi"),

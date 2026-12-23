@@ -6091,6 +6091,7 @@ private struct SettingsView: View {
         case .actionShortcuts: actionShortcutsSection
         case .text: textSection
         case .cleanup: cleanupSection
+        case .translation: DictationTranslationSection(store: store)
         case .accuracy: accuracySection
         case .voicecommands: voiceCommandsSection
         case .autosend: autoSendSection
@@ -6106,6 +6107,7 @@ private struct SettingsView: View {
         case .meetingAdvanced: meetingAdvancedSection
         case .ambient: ambientSection
         case .ambientPrivacy: ambientPrivacySection
+        case .subtitles: BilingualSubtitleSection(store: store)
         case .ambientNotices: ambientNoticesSection
         case .ambientPower: ambientPowerSection
         case .tts: readAloudVoiceSection

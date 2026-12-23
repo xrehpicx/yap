@@ -453,6 +453,11 @@ struct AmbientTabView: View {
             .accessibilityIdentifier("ambient_filter_visuals")
             Spacer(minLength: 0)
             if hasTimeline, !isPrivacyLocked, !isSearching {
+                if YapAppleOfflineTranslator.isSupported {
+                    YapSubtitleToggle()
+                        // Beside the magnifying glass, as close as two glyphs go.
+                        .padding(.trailing, -20)
+                }
                 Button {
                     YapHaptics.light()
                     beginSearch(scroller: scroller)
