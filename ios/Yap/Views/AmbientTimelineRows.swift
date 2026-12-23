@@ -764,6 +764,7 @@ struct AmbientMomentDrawer: View {
                 .lineSpacing(2.5)
                 .foregroundStyle(YapEditorialPalette.ink)
                 .fixedSize(horizontal: false, vertical: true)
+                .yapSubtitle(for: turn)
             if turn.moodTag != nil || !turn.soundTags.isEmpty {
                 YapTurnPills(turn: turn)
                     .padding(.top, 1)

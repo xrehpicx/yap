@@ -148,6 +148,9 @@ struct LiveMeetingView: View {
                     }
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("live_meeting_tabs")
+                    if tab == .transcript, !isPrivacyLocked, YapAppleOfflineTranslator.isSupported {
+                        YapSubtitleToggle()
+                    }
                     stampButton(deck: deck)
                 }
                 .padding(.horizontal, 16)
@@ -412,6 +415,7 @@ struct LiveMeetingView: View {
                                 // The newest is the brightest; what came before recedes.
                                 dim: turn.id != turns.last?.id
                             )
+                            .yapSubtitle(for: turn, size: 13.5, ink: deck.ink2)
                             .contextMenu {
                                 Button {
                                     model.copyToClipboard(turn.text)

@@ -755,6 +755,7 @@ struct AmbientTurnRow: View, Equatable {
             .foregroundStyle(.primary.opacity(isActive ? 1 : 0.85))
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+            .bilingualSubtitle(for: segment, sessionID: sessionId, isAmbient: true, size: 11)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 

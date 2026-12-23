@@ -76,7 +76,7 @@ final class YapOnDeviceModelsTests: XCTestCase {
         var during: (@Sendable (String) async -> Void)?
         var calls: [String] { lock.withLock { asked } }
 
-        func translate(_ request: YapTranslationRequest) async throws -> String {
+        func translate(_ request: YapTranslationRequest, while isWanted: @escaping @Sendable () -> Bool) async throws -> String {
             lock.withLock { asked.append(request.text) }
             await during?(request.text)
             return "[\(request.target.tag)] \(request.text)"

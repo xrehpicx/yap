@@ -1668,11 +1668,15 @@ enum MeetingStore {
                 userInfo: [NSLocalizedDescriptionKey: "Cannot delete a meeting while it is actively recording."]
             )
         }
+        BilingualSubtitles.engine.forget(sessionID: id)
         if FileManager.default.fileExists(atPath: dir.path) {
             do {
                 try FileManager.default.trashItem(at: dir, resultingItemURL: nil)
             } catch {
-                try FileManager.default.removeItem(at: dir)
+                do { try FileManager.default.removeItem(at: dir) } catch {
+                    BilingualSubtitles.engine.restore(sessionID: id)
+                    throw error
+                }
             }
         }
         SpeakerAdaptationStore(root: root).forget(sessionIds: [id])

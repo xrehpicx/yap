@@ -6,6 +6,7 @@ import YapCore
 /// is in reach. Nothing else on screen.
 struct QuickDictateView: View {
     @EnvironmentObject private var model: YapAppModel
+    @ObservedObject private var translation = YapOfflineTranslationService.shared
     @EnvironmentObject private var sync: YapSyncManager
 
     var body: some View {
@@ -47,6 +48,10 @@ struct QuickDictateView: View {
                     Text("Listening")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
+                }
+                // Only while they are: what is pasted will not be the words just heard.
+                if translation.dictation.isEnabled {
+                    YapDictationTranslationPill()
                 }
                 Text(model.livePartialText.isEmpty ? listeningPrompt : model.livePartialText)
                     .font(.title3)

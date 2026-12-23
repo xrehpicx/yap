@@ -2378,6 +2378,7 @@ struct AmbientTimelineView: View {
     /// Wipes the single unlocked session's decrypted transcript, audio buffer, and DEK from memory.
     private func lockActiveUnlockedSession() {
         guard let unlocked = unlockedSession else { return }
+        BilingualSubtitles.engine.setSession(unlocked.sessionId, locked: true)
         if player.sessionId == unlocked.sessionId { player.reset() }
         docs[unlocked.sessionId] = nil
         rowInfo[unlocked.sessionId] = nil
@@ -2428,6 +2429,7 @@ struct AmbientTimelineView: View {
                     guard unlockRequest?.accepts(request.id, tab: store.selectedTab) == true else { return }
                     unlockRequest = nil
                     unlockedSession = session
+                    BilingualSubtitles.engine.setSession(session.sessionId, locked: false)
                     docs[m.id] = session.doc
                     rowInfo[m.id] = info
                     docsGeneration &+= 1

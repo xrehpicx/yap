@@ -256,6 +256,15 @@ struct Config: Codable, Equatable {
     /// Show the dictation pill beside the text caret when the focused app says where that is, and
     /// at the bottom of the screen otherwise.
     var anchorPillAtCaret = true
+    /// "Speak Spanish, paste English", all on this Mac: in the speech model where it can translate
+    /// (Canary), otherwise with the language packs macOS has. Off until asked for.
+    var dictationTranslateEnabled = false
+    /// The language dictated in, or "auto" to tell from the words.
+    var dictationTranslateSource = DictationTranslationPlan.automatic
+    var dictationTranslateTarget = "en"
+    /// A translated line under Ambient and meeting turns in another language. Never saved.
+    var ambientBilingualSubtitlesEnabled = false
+    var ambientBilingualSubtitleTarget = "en"
     var sounds = true
     /// Which sounds Yap plays: a `SoundPack` id. One this build does not know plays as Classic.
     var soundPack = SoundPack.classic.rawValue
@@ -489,6 +498,15 @@ struct Config: Codable, Equatable {
         liveTypeAsYouSpeak = decode(Bool.self, forKey: .liveTypeAsYouSpeak, default: liveTypeAsYouSpeak)
         typingShimmerAnimation = decode(Bool.self, forKey: .typingShimmerAnimation, default: typingShimmerAnimation)
         anchorPillAtCaret = decode(Bool.self, forKey: .anchorPillAtCaret, default: anchorPillAtCaret)
+        dictationTranslateEnabled = decode(Bool.self, forKey: .dictationTranslateEnabled, default: false)
+        dictationTranslateSource = TranslationLanguage(
+            decode(String.self, forKey: .dictationTranslateSource, default: dictationTranslateSource))?.tag
+            ?? DictationTranslationPlan.automatic
+        dictationTranslateTarget = TranslationLanguage(
+            decode(String.self, forKey: .dictationTranslateTarget, default: "en"))?.tag ?? "en"
+        ambientBilingualSubtitlesEnabled = decode(Bool.self, forKey: .ambientBilingualSubtitlesEnabled, default: false)
+        ambientBilingualSubtitleTarget = TranslationLanguage(
+            decode(String.self, forKey: .ambientBilingualSubtitleTarget, default: "en"))?.tag ?? "en"
         sounds = decode(Bool.self, forKey: .sounds, default: sounds)
         soundPack = decode(String.self, forKey: .soundPack, default: soundPack)
         hud = decode(Bool.self, forKey: .hud, default: hud)
@@ -868,6 +886,9 @@ struct HistoryTelemetry: Equatable, Sendable {
     var handsFree: Bool?
     var lowLatencyAudio: Bool?
     var sent: Bool?
+    /// "es>en" when the text was translated on its way out. What was said is in `raw`, unless
+    /// the speech model translated it while listening.
+    var translation: String?
 }
 
 struct HistoryEntry: Codable, Identifiable, Equatable {
@@ -1277,6 +1298,7 @@ enum History {
             if let v = t.handsFree { entry["handsFree"] = v }
             if let v = t.lowLatencyAudio { entry["lowLatencyAudio"] = v }
             if let v = t.sent { entry["sent"] = v }
+            if let v = t.translation { entry["translation"] = v }
         }
         guard var data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return at }
         data.append(0x0A)

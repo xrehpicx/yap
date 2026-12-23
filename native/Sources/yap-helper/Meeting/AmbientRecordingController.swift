@@ -244,7 +244,10 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var config = Config()
     private var isEnabled = false
     private var privacyMuted = false {
-        didSet { VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted) }
+        didSet {
+            VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted)
+            BilingualSubtitles.engine.setLocked(.privacyMute, privacyMuted)
+        }
     }
     /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
     private var liftedPrivacyMute: LiftedPrivacyMute?
@@ -1366,6 +1369,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// permanently unlinks affected ambient episodes (never `trashItem`), and cleans FTS5 index.
     /// Time windows match any episode whose span **overlaps** the window (`end >= cutoff`).
     func forget(_ window: ForgetWindow, completion: ((Int) -> Void)? = nil) {
+        BilingualSubtitles.engine.beginForgetting()
         workQueue.async { [self] in
             let storage = self.storage
             onAssistantReset?()
@@ -1458,6 +1462,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 for id in idsToScrub {
                     MeetingRetentionManager.permanentlyDeleteSession(id: id, root: storage.meetingsRoot)
                 }
+                // Only now may the turns that are left be asked about again.
+                BilingualSubtitles.engine.endForgetting(idsToScrub)
                 let loopsBefore = Set(AmbientOpenLoopStore.load(from: storage.loopsURL).map(\.id))
                 let updatedLoops = AmbientOpenLoopStore.prune(sessionIds: idsToScrub, since: cutoff, in: storage.loopsURL)
                 let receipt = ForgetReceipt(

@@ -126,6 +126,27 @@ struct PostPasteAction: Equatable, Sendable {
     var sendsKeys: Bool { action != .hook }
 }
 
+/// Where the voice command of a take is to be found.
+enum TakeVoiceCommand: Equatable, Sendable {
+    /// At the end of the text, which is what the user said.
+    case inText
+    /// It was looked for in what the user said, before that was translated. The text is not what
+    /// they said, so whatever it ends in is only text: it presses no keys and runs no hook.
+    case decided(VoiceCommandRule?)
+
+    /// What to paste, and the command to follow. Nothing is followed while `isSuppressed`.
+    func split(_ text: String, rules: [VoiceCommandRule], isSuppressed: Bool) -> (body: String, rule: VoiceCommandRule?) {
+        guard !isSuppressed else { return (text, nil) }
+        switch self {
+        case .inText:
+            let match = VoiceCommandMatcher.match(in: text, rules: rules)
+            return (match?.remainingText ?? text, match?.rule)
+        case .decided(let rule):
+            return (text, rule)
+        }
+    }
+}
+
 /// Matches enabled trailing `VoiceCommandRule` phrases at the end of a dictation take, stripping
 /// the trigger phrase cleanly while preserving punctuation on the preceding sentence.
 enum VoiceCommandMatcher {

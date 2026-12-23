@@ -43,6 +43,8 @@ struct YapRootView: View {
         }
         // What the Meetings and Ambient tabs list, built once for both.
         .environmentObject(model.library)
+        // iOS 18 translates only for a view that is on screen.
+        .background { YapTranslationHostView() }
         // The tab bar is the one place the brand orange shows as a tint: it marks the
         // selected tab. Each tab's content is tinted neutral above.
         .tint(YapTheme.accent)

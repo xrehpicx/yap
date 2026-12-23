@@ -545,6 +545,10 @@ final class AppStore: ObservableObject {
     func ambientMomentsWillSeal(_ ids: Set<String>?) {
         if let ids { sealingAmbientSessions.formUnion(ids) } else { sealingEveryAmbientSession += 1 }
         withholdRelated(ids)
+        // Their subtitles are what was said in them, and go before the seal is written as well.
+        for id in ids ?? Set(meetingSessions.lazy.filter { $0.isAmbient && !$0.isEncrypted }.map(\.id)) {
+            BilingualSubtitles.engine.setSession(id, locked: true)
+        }
         homeCoverTask?.cancel()
         withholdHomeCoverNow()
         homeCoverRevision &+= 1
@@ -555,6 +559,11 @@ final class AppStore: ObservableObject {
     func ambientMomentsDidSeal(_ ids: Set<String>?) {
         if let ids { sealingAmbientSessions.subtract(ids) } else { sealingEveryAmbientSession = max(0, sealingEveryAmbientSession - 1) }
         releaseRelated(ids)
+        // Those that could not be sealed are as readable as before.
+        for id in ids ?? Set(meetingSessions.lazy.filter(\.isAmbient).map(\.id))
+        where !AmbientVault.isSessionEncrypted(in: MeetingStore.sessionDirectory(id: id)) {
+            BilingualSubtitles.engine.setSession(id, locked: false)
+        }
         recheckHomeCoverAgainstVault()
     }
 
@@ -6129,6 +6138,7 @@ private struct SettingsView: View {
         case .actionShortcuts: actionShortcutsSection
         case .text: textSection
         case .cleanup: cleanupSection
+        case .translation: DictationTranslationSection(store: store)
         case .accuracy: accuracySection
         case .voicecommands: voiceCommandsSection
         case .autosend: autoSendSection
@@ -6144,6 +6154,7 @@ private struct SettingsView: View {
         case .meetingAdvanced: meetingAdvancedSection
         case .ambient: ambientSection
         case .ambientPrivacy: ambientPrivacySection
+        case .subtitles: BilingualSubtitleSection(store: store)
         case .ambientNotices: ambientNoticesSection
         case .ambientPower: ambientPowerSection
         case .tts: readAloudVoiceSection

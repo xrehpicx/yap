@@ -772,6 +772,7 @@ enum MeetingRetentionManager {
     /// Permanently scrubs a session directory via `unlink` / `removeItem` (never `trashItem`) for
     /// instant privacy "Forget" operations.
     static func permanentlyDeleteSession(id: String, root: URL = MeetingStore.rootDirectory) {
+        BilingualSubtitles.engine.forget(sessionID: id)
         let dir = MeetingStore.sessionDirectory(id: id, root: root)
         if FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.removeItem(at: dir)

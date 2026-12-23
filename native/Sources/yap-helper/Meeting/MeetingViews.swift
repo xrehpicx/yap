@@ -2048,6 +2048,7 @@ struct HomeNotetakerView: View {
                         .buttonStyle(ChipButtonStyle(selected: livePane == pane))
                     }
                     Spacer()
+                    if livePane == .transcript, AppleOfflineTranslator.isSupported { BilingualSubtitleToggle(store: store) }
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
@@ -2112,6 +2113,7 @@ struct HomeNotetakerView: View {
                                         .foregroundStyle(seg.isProvisional ? .secondary : .primary)
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
+                                        .bilingualSubtitle(for: seg, sessionID: store.activeMeetingId ?? "", isAmbient: false, size: 12)
                                 }
                                 .id(seg.id)
                             }
@@ -2979,6 +2981,7 @@ struct HomeNotetakerView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if AppleOfflineTranslator.isSupported { BilingualSubtitleToggle(store: store) }
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
@@ -5126,6 +5129,8 @@ struct HomeNotetakerView: View {
             scheme: scheme,
             turnText: highlightedTurnText(seg, isActive: isPlayingTurn, activeTime: activeWordTime),
             doc: doc,
+            isAmbient: store.config.ambientBilingualSubtitlesEnabled
+                && store.meetingSessions.first { $0.id == doc.id }?.isAmbient == true,
             onReview: { review in
                 store.onReviewSpeakerTurns?(doc.id, seg.speakerId, review)
             },
@@ -5635,6 +5640,7 @@ private struct TranscriptTurnRowContainer: View {
     let scheme: ColorScheme
     let turnText: Text
     var doc: MeetingTranscriptDocument? = nil
+    var isAmbient = false
     let onReview: (SpeakerTurnReview) -> Void
     let onGuessConfirm: (_ name: String, _ addSampleToVoiceID: Bool) -> Void
     let onGuessUnknown: () -> Void
@@ -5856,6 +5862,7 @@ private struct TranscriptTurnRowContainer: View {
                     .font(.system(size: 12.5))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                    .bilingualSubtitle(for: seg, sessionID: doc?.id ?? "", isAmbient: isAmbient, size: 12)
             }
         }
         .padding(.leading, 4)

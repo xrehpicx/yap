@@ -2449,6 +2449,7 @@ struct MeetingLiveTranscriptRail: View {
                                     .foregroundStyle(seg.isProvisional ? Color.secondary : Color.primary.opacity(0.86))
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
+                                    .bilingualSubtitle(for: seg, sessionID: store.activeMeetingId ?? "", isAmbient: false, size: 11)
                             }
                             .id(seg.id)
                         }

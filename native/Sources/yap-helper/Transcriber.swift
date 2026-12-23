@@ -355,6 +355,9 @@ actor Transcriber {
     private var tdt: AsrManager?
     /// Experimental Canary-1B-v2 engine, plus its CTC keyword booster once vocabulary support loads.
     private var canary: CanaryManager?
+    /// Its weights, which every language pair shares: a take that is translated only needs
+    /// another prompt.
+    private var canaryModels: CanaryModels?
     private var canaryBooster: CanaryKeywordBooster?
     /// Experimental LFM3-Audio-2B engine (`LFM3AudioManager`, macOS 15+), held as AnyObject for macOS 14 builds.
     private var lfm3: AnyObject?
@@ -416,9 +419,10 @@ actor Transcriber {
             tdt = manager
         } else if model == .canary {
             let pair = try options.canaryLanguages()
-            canary = try await CanaryManager.load(
-                precision: ModelID.canaryPrecision, source: pair.source, target: pair.target,
-                progressHandler: handler)
+            let models = try await CanaryModels.downloadAndLoad(
+                precision: ModelID.canaryPrecision, progressHandler: handler)
+            canary = try CanaryManager(models: models, source: pair.source, target: pair.target)
+            canaryModels = models
         } else if model == .lfm3 {
             #if arch(arm64)
                 guard #available(macOS 15.0, *) else { throw ASROptionsError.requiresMacOS15(model) }
@@ -753,6 +757,8 @@ actor Transcriber {
         /// Raw CTC margin (vocabulary score − original score, before any context-biasing boost) for learned
         /// Class B candidates, keyed by `LearnedRules.acousticKey(heard:intended:)`.
         var acoustic: [String: Float] = [:]
+        /// The model translated what it heard: `text` is not what was said.
+        var isTranslated = false
         /// Terms `CanaryKeywordBooster` injected into a Canary transcript.
         var boostedTerms: [String] = []
     }
@@ -803,7 +809,13 @@ actor Transcriber {
 
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
-    func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false) async throws -> Transcript {
+    ///
+    /// `takeOptions` are this take's languages, in the place of the model's own `options`.
+    func transcribe(
+        _ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false,
+        takeOptions: ASROptions? = nil
+    ) async throws -> Transcript {
+        let options = takeOptions ?? self.options
         try Task.checkCancellation()
         let originalCount = samples.count
         var samples = samples
@@ -881,11 +893,38 @@ actor Transcriber {
                 }
             }
         } else if let canary {
-            let raw = try await canary.transcribe(audio: samples)
+            let raw: String
+            if options.isTranslating, let canaryModels {
+                let pair = try options.canaryLanguages()
+                let manager = options == self.options
+                    ? canary
+                    : try CanaryManager(models: canaryModels, source: pair.source, target: pair.target)
+                let listener = try CanaryManager(models: canaryModels, source: pair.source, target: pair.source)
+                let audio = samples
+                let output = try await DirectSpeechTranslation.run(
+                    TranslationAudioWindows.split(audio),
+                    while: DictationTranslator.isMacOpen,
+                    translate: { try await manager.transcribe(audio: Array(audio[$0])) },
+                    transcribe: { try await listener.transcribe(audio: Array(audio[$0])) })
+                raw = output.text
+                transcript.isTranslated = output.isTranslated
+            } else if options != self.options, let canaryModels {
+                let pair = try options.canaryLanguages()
+                let manager = try CanaryManager(models: canaryModels, source: pair.source, target: pair.target)
+                raw = try await manager.transcribe(audio: samples)
+            } else if self.options.isTranslating {
+                guard DictationTranslator.isMacOpen() else { throw CancellationError() }
+                let translated = try await canary.transcribe(audio: samples)
+                guard DictationTranslator.isMacOpen() else { throw CancellationError() }
+                raw = translated
+                transcript.isTranslated = true
+            } else {
+                raw = try await canary.transcribe(audio: samples)
+            }
             lastInferenceAt = Date()
             transcript.text = raw
             // Boosting source-language terms into a translation would corrupt it, so only when transcribing.
-            if let plan, let canaryBooster, !options.isTranslating {
+            if let plan, let canaryBooster, !transcript.isTranslated {
                 let context = Self.canaryBoostContext(plan.context, excluding: plan.classBOnly)
                 if !context.terms.isEmpty {
                     transcript.checkedVocabulary = true

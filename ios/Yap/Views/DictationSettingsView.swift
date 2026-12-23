@@ -6,10 +6,12 @@ import YapCore
 struct DictationSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
+    @ObservedObject private var translation = YapOfflineTranslationService.shared
 
     var body: some View {
         Form {
             deliverySection
+            translationSection
             formattingSection
             fineTuneSection
             personalizationSection
@@ -57,6 +59,25 @@ struct DictationSettingsView: View {
         guard sync.isPaired else { return stayReady }
         let mac = sync.state.macName ?? "your Mac"
         return "Auto-Paste puts what you dictate from the Action Button into whatever you’re typing in on \(mac). It’s always copied on this iPhone too. \(stayReady)"
+    }
+
+    // MARK: - Translation
+
+    /// Speak one language, paste another. The packs are Apple's, and only the button here
+    /// downloads one.
+    private var translationSection: some View {
+        Section {
+            Toggle("Translate My Dictations", isOn: $translation.dictation.isEnabled)
+                .disabled(!YapAppleOfflineTranslator.isSupported)
+                .yapSettingRow("settings_dictation_translation")
+            YapDictationTranslationRows()
+        } header: {
+            Text("Translation")
+        } footer: {
+            Text(YapAppleOfflineTranslator.isSupported
+                ? "Speak one language and paste another. It works offline, on this iPhone, with language packs you have installed. Without the pack, or with Privacy Lock on, your words are pasted as you said them."
+                : "Translating on this iPhone needs iOS 18 or later.")
+        }
     }
 
     // MARK: - Formatting & Repair
