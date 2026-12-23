@@ -87,20 +87,33 @@ struct YapTraceFolder: Sendable {
         try? inFolder(of: name, creating: false) { folder, name in _ = unlinkat(folder, name, AT_REMOVEDIR) }
     }
 
+    // MARK: Marks
+
+    /// Whether there is an empty file by this name, just as `write` makes one. Can be told also while
+    /// the iPhone is locked, when no file can be opened. Anything else there, or a doubt, is a no.
+    func isMarked(_ path: String) -> Bool {
+        (try? inFolder(of: path, creating: false) { folder, name in
+            var info = stat()
+            _ = try Self.call { fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) }
+            return info.st_mode == S_IFREG | 0o600 && info.st_uid == geteuid() && info.st_nlink == 1 && info.st_size == 0
+        }) ?? false
+    }
+
+    /// Takes the mark away. One that cannot be removed is made to be none.
+    func unmark(_ path: String) {
+        try? inFolder(of: path, creating: false) { folder, name in
+            unlinkat(folder, Self.draft(of: name), 0)
+            if unlinkat(folder, name, 0) != 0, errno != ENOENT { fchmodat(folder, name, 0, AT_SYMLINK_NOFOLLOW) }
+        }
+    }
+
     /// One name for each file: only one process has this folder, and one thread at a time.
     private static func draft(of name: String) -> String { ".\(name).tmp" }
 
     // MARK: Folders
 
-    /// Makes the folder itself, or one in it.
-    func make(_ name: String? = nil) throws { close(try open(name, creating: true)) }
-
-    /// Can be told also while the iPhone is locked.
-    func hasFolder(_ name: String) -> Bool {
-        guard let folder = try? open(name, creating: false) else { return false }
-        close(folder)
-        return true
-    }
+    /// Makes the folder itself.
+    func make() throws { close(try open(nil, creating: true)) }
 
     func names(in name: String) -> [String] {
         // `fdopendir` takes the descriptor over.

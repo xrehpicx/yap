@@ -60,13 +60,13 @@ public struct YapTraceSyncClient: Sendable {
                 if status == 404 || status == 405 { return .notSupported }
                 // It could not keep the events. They stay unsent, and what else it has to say does not
                 // wait for them: that it is locked, and what was forgotten there. It is asked with
-                // nothing of the trace in the question, and not at all once Privacy Lock is on: the store
-                // looks at the saved settings again.
+                // nothing of the trace in the question, and not at all once Privacy Lock is on: the saved
+                // settings are looked at again, the last time right before it goes.
                 if status == 503, !body.events.isEmpty, !Task.isCancelled,
                     let cursor = store.request(for: mac, identity: identity)?.body.cursor {
                     let question = YapTraceSyncRequest(
                         deviceId: identity.id, deviceName: identity.name, deviceClass: identity.deviceClass, cursor: cursor)
-                    if let response = try? await send(question, to: endpoint, token: token) {
+                    if !store.isPrivacyLocked, let response = try? await send(question, to: endpoint, token: token) {
                         store.apply(response, to: question, mac: mac)
                     }
                 }
