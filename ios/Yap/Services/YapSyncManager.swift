@@ -627,6 +627,7 @@ final class YapSyncManager: ObservableObject {
         defer { background.end() }
 
         let builtAt = Date()
+        finishInterruptedRevert()
         let cursor = store.loadSyncState()
         let changedAfter: Date? = full
             ? nil
@@ -911,7 +912,20 @@ final class YapSyncManager: ObservableObject {
         )
     }
 
+    /// A revert in Sync History that was cut short is carried out before anything here is read for a
+    /// sync, or the sync would save what it takes back over it.
+    @discardableResult
+    private func finishInterruptedRevert() -> Bool {
+        guard let journal, (try? journal.finishInterrupted()) == true else { return false }
+        yapLog(.sync, "journal.finished")
+        onDataMerged?()
+        return true
+    }
+
     private func apply(_ response: YapSyncResponse, builtAt: Date, reached: YapSyncEndpoint) {
+        let hasFinishedRevert = finishInterruptedRevert()
+        // What it put back was not in what the Mac has just been sent.
+        if hasFinishedRevert { syncAgainWhenDone = true }
         // Read local data again: a dictation may have landed while the request was in flight.
         let local = localSnapshot()
         var next = store.loadSyncState()
@@ -976,7 +990,7 @@ final class YapSyncManager: ObservableObject {
         if response.serverTime > 0, isAllSaved {
             next.lastServerTime = response.serverTime
         }
-        next.lastPushedAt = builtAt.timeIntervalSince1970
+        if !hasFinishedRevert { next.lastPushedAt = builtAt.timeIntervalSince1970 }
         next.lastSyncedAt = Date().timeIntervalSince1970
         next.lastErrorMessage = nil
         next.lastWorkingEndpoint = reached

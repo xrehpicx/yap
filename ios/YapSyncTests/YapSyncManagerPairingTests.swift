@@ -35,6 +35,15 @@ final class YapSyncManagerPairingTests: XCTestCase {
         private let keys: E2EE.Keys
         private let window = E2EE.ReplayWindow()
         private var _mood = Mood.sealed(200)
+        private var _syncs: [YapSyncPayload] = []
+        private var _answer = YapSyncResponse(serverTime: 0, macName: "Mac Studio")
+        /// What it answers a sync with, and what it has been sent. `onSync` runs while it answers.
+        var answer: YapSyncResponse {
+            get { lock.withLock { _answer } }
+            set { lock.withLock { _answer = newValue } }
+        }
+        var syncs: [YapSyncPayload] { lock.withLock { _syncs } }
+        var onSync: @Sendable () -> Void = {}
         private var _requests: [YapHTTPRequest] = []
         /// For pairing: the token it hands out, its own key, and the tries under way.
         private let token: String
@@ -91,8 +100,12 @@ final class YapSyncManagerPairingTests: XCTestCase {
             if request.path != E2EE.helloPath {
                 frame.status = request.path == "/v1/sync" ? status : 404
                 if frame.status == 200 {
-                    frame.body = try JSONEncoder().encode(
-                        YapSyncResponse(serverTime: Date().timeIntervalSince1970, macName: "Mac Studio"))
+                    let payload = try JSONDecoder().decode(YapSyncPayload.self, from: opened.frame.body)
+                    onSync()
+                    var response = answer
+                    response.serverTime = Date().timeIntervalSince1970
+                    lock.withLock { _syncs.append(payload) }
+                    frame.body = try JSONEncoder().encode(response)
                 }
             }
             let header = E2EE.Header(
@@ -169,6 +182,66 @@ final class YapSyncManagerPairingTests: XCTestCase {
         XCTAssertEqual(pins.count, 1)
         assertPaired(manager, true)
         return manager
+    }
+
+    /// Yap ended while a revert was under way: before the next sync, or during one.
+    func testASyncDoesNotBringBackWhatAnInterruptedRevertTakesOut() async throws {
+        for isDuringSync in [false, true] {
+            let manager = try await launchPinned()
+            func journal() -> YapSyncJournal {
+                YapSyncJournal(directory: folder.appendingPathComponent("sync"), store: store, voiceprints: nil, isLocked: { false })
+            }
+            let first = journal(), date = Date()
+            let turn = YapTranscriptTurn(speaker: "Maya", text: "hello there", timestamp: date, origin: .mac)
+            let dictation = YapDictationItem(rawText: "hi", formattedText: "Hi.", createdAt: date)
+            let was = YapVocabularyEntry(spokenForm: "", replacement: "Supabase", updatedAt: date.addingTimeInterval(-5_000))
+            var now = was
+            (now.replacement, now.updatedAt) = ("Super base", date.addingTimeInterval(-1_000))
+            func save(_ word: YapVocabularyEntry) {
+                var settings = store.loadSettings()
+                settings.vocabulary = [word]
+                XCTAssertTrue(store.saveSettings(settings))
+            }
+            save(now)
+            store.saveTurns([turn])
+            store.saveHistory([dictation])
+            let old = YapSyncSnapshot(vocabulary: [was]), new = YapSyncSnapshot(history: [dictation], vocabulary: [now], turns: [turn])
+            let items = YapSyncJournal.changes(from: old, to: new)
+            let id = try XCTUnwrap(first.record(items, deviceID: "x", deviceName: "Mac", deviceSymbol: "", trust: .ownDevice, now: date))
+            // The Mac still has all of it, and one thing that is new.
+            let news = YapDictationItem(rawText: "new", formattedText: "New.", createdAt: date)
+            mac.answer = YapSyncResponse(
+                dictations: [dictation, news].map(YapSyncDictation.init), vocabulary: [now].map(YapSyncVocabularyEntry.init), snippets: [],
+                ambientTurns: [turn].map(YapSyncAmbientTurn.init), serverTime: 0, macName: "Mac Studio")
+            first.onStage = { if $0 == .written { throw YapSyncJournal.Interruption() } }
+            let all = Set(items.map(\.id))
+            let revert: @Sendable () -> Void = {
+                do {
+                    _ = try first.revert(id, items: all, now: Date())
+                    XCTFail("it was not cut short")
+                } catch {}
+            }
+            if isDuringSync { mac.onSync = revert } else { revert() }
+            manager.journal = journal()
+            let sent = mac.syncs.count
+            await manager.syncNow(full: false)
+            mac.onSync = {}
+            XCTAssertEqual(manager.activity, .idle)
+
+            for _ in 0..<2 {
+                XCTAssertEqual(store.loadTurns(), [], "\(isDuringSync)")
+                XCTAssertEqual(store.loadHistory().map(\.id), [news.id], "\(isDuringSync)")
+                XCTAssertEqual(store.loadSettings().vocabulary.map(\.replacement), ["Supabase"], "\(isDuringSync)")
+                XCTAssertEqual(store.loadSyncState().deletedTurnIds, [turn.id], "\(isDuringSync)")
+                XCTAssertEqual(store.loadSyncState().deletedDictationIds, [dictation.id], "\(isDuringSync)")
+                await manager.syncNow(full: false)
+            }
+            // The Mac hears of the word: with that sync, or the one right after.
+            XCTAssertTrue(mac.syncs[(sent + (isDuringSync ? 1 : 0))...].first?.vocabulary.contains { $0.replacement == "Supabase" } == true)
+            XCTAssertEqual(try journal().receipts().last?.status, .reverted)
+            try await tearDown()
+            try await setUp()
+        }
     }
 
     func testARefusalInTheClearDoesNotUnpairAnEncryptedMac() async throws {

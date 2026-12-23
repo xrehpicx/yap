@@ -227,9 +227,25 @@ public final class YapSyncJournal: @unchecked Sendable {
 
     // MARK: Recording
 
+    /// Carries out a decision that was cut short. Call it before looking at what is here to work out
+    /// what a sync changes: what was read before would be saved over it, and what it had taken out
+    /// would be back.
+    ///
+    /// - Returns: whether something here may have changed.
+    @discardableResult
+    public func finishInterrupted(now: Date = Date()) throws -> Bool {
+        try lock.withLock {
+            guard try read().unfinished != nil else { return false }
+            return try settled(now: now).unfinished == nil
+        }
+    }
+
     /// Writes the receipt. Call it before the change is made, and do not make the change when it
     /// throws: the next sync offers it again. A journal that is damaged is begun anew, or it would
     /// keep this iPhone from ever syncing.
+    ///
+    /// Nothing but the journal is changed: `items` are about what the caller has read. A decision
+    /// that `finishInterrupted` could not finish goes on waiting.
     @discardableResult
     public func record(
         _ items: [YapSyncReceiptItem], deviceID: String, deviceName: String, deviceSymbol: String, trust: YapSyncTrust,
@@ -241,7 +257,7 @@ public final class YapSyncJournal: @unchecked Sendable {
         return try lock.withLock {
             var content: Content
             do {
-                content = try settled(now: now)
+                content = try settled(now: now, finishing: false)
             } catch is DecodingError {
                 content = Content()
             }
@@ -598,18 +614,23 @@ public final class YapSyncJournal: @unchecked Sendable {
 
     /// Read every time and kept nowhere: it has words and names in it.
     private func read() throws -> Content {
-        guard let data = try YapPrivateFolder.open(directory)?.read(Self.fileName) else { return Content() }
+        guard let data = try YapPrivateFolder.open(directory)?.read(Self.fileName, protection: .unlessOpen) else { return Content() }
         return try JSONDecoder().decode(Content.self, from: data)
     }
 
     /// The journal as it should be: a decision that was cut short is carried out, and what is older
     /// than thirty days is gone, from the file as well. While Privacy Lock is on nothing is carried
     /// out; that waits.
-    private func settled(now: Date) throws -> Content {
+    private func settled(now: Date, finishing: Bool = true) throws -> Content {
         var content = try read()
-        if let decision = content.unfinished, !isLocked() {
+        if finishing, let decision = content.unfinished, !isLocked() {
             do {
                 try carryOut(decision, in: &content, isFirstTry: false)
+                // Its edits have the date of the decision, and a sync since then was told of all that
+                // was newer. The next one is told of everything.
+                var state = store.loadSyncState()
+                state.lastPushedAt = nil
+                store.saveSyncState(state)
             } catch let stop as Interruption {
                 throw stop
             } catch {

@@ -211,6 +211,29 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         settle()
     }
 
+    /// An earlier Yap left what was learned here of somebody under their own id when they were made
+    /// part of this one, where taking a voice out of this one did not reach it. That Yap took in no
+    /// iPhone's profiles, so whatever is under another id and not from a Mac was learned here. It
+    /// becomes one contribution, as in `absorb`.
+    mutating func gatherMerged() {
+        let merged = contributions.filter { $0.key != id && !$0.key.hasPrefix(Self.macPrefix) }
+        guard !merged.isEmpty else { return }
+        let parts = contributions.filter { !$0.key.hasPrefix(Self.macPrefix) }.sorted { $0.key < $1.key }.map(\.value)
+        let own = Contribution(
+            sampleCount: min(Self.sampleCountLimit, parts.reduce(0) { $0 + $1.sampleCount }),
+            centroid: YapVoiceprintMath.average(parts.map {
+                (unit: $0.centroid, weight: Double(min($0.sampleCount, YapVoiceprintStore.maxCentroidWeight)))
+            }) ?? (contributions[id] ?? parts[0]).centroid,
+            // Never 0: that is a Mac's.
+            updatedAt: updatedAt, syncVersion: max(1, syncVersion),
+            heardTopics: Self.topics(parts.sorted { $1.isOlder(than: $0) }.flatMap(\.heardTopics))
+        )
+        contributions = contributions.filter { $0.key.hasPrefix(Self.macPrefix) }
+        contributions[id] = own
+        absorbed.formUnion(merged.keys)
+        settle()
+    }
+
     /// Works out everything that comes from the contributions again. In the order of their
     /// keys, so that the same ones give the same bits on every device.
     mutating func settle() {
@@ -525,6 +548,15 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         var profiles: [YapVoiceprintProfile] = []
         /// Ids of people who were deleted, oldest first. Ids only: not who they were.
         var deleted: [String] = []
+        /// `nil` in a file from before what was merged here became one contribution.
+        var format: Int? = 2
+
+        /// Brings what an earlier Yap wrote to what is written now.
+        mutating func settleFormat() {
+            guard format == nil else { return }
+            for index in profiles.indices { profiles[index].gatherMerged() }
+            format = 2
+        }
     }
 
     public let fileURL: URL
@@ -570,6 +602,11 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             }
             loaded = State()
         }
+    }
+
+    /// Gives a file from an earlier Yap the protection it has now, without reading it.
+    func protectFile() throws {
+        try lock.withLock { try YapPrivateFolder.open(directory)?.protect(Self.fileName, .unlessOpen) }
     }
 
     // MARK: Opting in
@@ -758,7 +795,11 @@ public final class YapVoiceprintStore: @unchecked Sendable {
 
     /// Makes what this iPhone has learned of a person the average of these voices and no others.
     /// What a Mac or another iPhone contributed stays. With nothing left they are forgotten.
-    func relearn(id: String, from vectors: [[Float]], now: Date = Date()) throws {
+    ///
+    /// - Parameter splitting: a voice was taken out because it is somebody else's. Then what a Mac
+    ///   knew of the people who were made part of this one stays only if it sounds like what is left:
+    ///   it may be that very voice. A Mac that still has it sends it again.
+    func relearn(id: String, from vectors: [[Float]], splitting: Bool = false, now: Date = Date()) throws {
         let units = vectors.compactMap { try? YapVoiceprintMath.validated($0).get() }
         try change { state in
             guard let index = state.profiles.firstIndex(where: { $0.id == id }) else { return }
@@ -771,6 +812,13 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                 )
             } else {
                 profile.contributions[id] = nil
+            }
+            if splitting {
+                let own = profile.contributions[id]
+                profile.contributions = profile.contributions.filter { key, part in
+                    guard profile.absorbed.contains(YapVoiceprintProfile.origin(of: key)) else { return true }
+                    return own.map { YapVoiceprintMath.similarity($0.centroid, part.centroid) >= Self.outlierSimilarity } ?? false
+                }
             }
             guard !profile.contributions.isEmpty else {
                 state.profiles.remove(at: index)
@@ -1029,8 +1077,9 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             _ = try folder?.file(Self.fileName)
             if let loaded { return loaded }
             var state = State()
-            if let data = try folder?.read(Self.fileName) {
-                guard let read = try? JSONDecoder().decode(State.self, from: data) else { throw YapVoiceprintError.storageCorrupt }
+            if let data = try folder?.read(Self.fileName, protection: .unlessOpen) {
+                guard var read = try? JSONDecoder().decode(State.self, from: data) else { throw YapVoiceprintError.storageCorrupt }
+                read.settleFormat()
                 state = read
             }
             loaded = state

@@ -843,7 +843,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Before the page or a sheet has drawn itself again, nothing more is shared with another Mac.
         let gate = people.gate
         collab.voiceSharing.isShut = { gate.isShut }
-        collab.isMacLocked = { gate.isScreenLocked || gate.isUserAway }
         gate.watch { [weak self] isShut in if isShut { self?.collab.cancelVoiceprintSync() } }
         forgetOldTraces()
         tracesTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.forgetOldTraces() }

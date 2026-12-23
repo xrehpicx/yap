@@ -271,6 +271,9 @@ enum VoiceprintSyncEngine {
     // MARK: Conversation
 
     /// Host side: answers list/push requests until the joiner finishes or disconnects.
+    ///
+    /// - Parameter isShut: whether People & Voices is locked here. Asked about every request, and
+    ///   once more before voices leave: a connection made while it was open stays only that long.
     static func serve(
         channel: CollabSecureChannel,
         peerName: String,
@@ -278,19 +281,21 @@ enum VoiceprintSyncEngine {
         root: URL = MeetingStore.rootDirectory,
         idleTimeout: TimeInterval = 300,
         isVaultOn: @escaping @Sendable () async -> Bool = { false },
-        isLocked: @escaping @Sendable () async -> Bool = { false },
+        isShut: @escaping @Sendable () async -> Bool = { false },
         onApplied: (@Sendable (VoiceprintSyncApplyResult) async -> Void)? = nil
     ) async throws {
+        func checkIsOpen() async throws {
+            guard await isShut() else { return }
+            await channel.close()
+            throw CollabError.denied("People & Voices is locked.")
+        }
         while true {
             let message = try await channel.receiveMessage(timeout: idleTimeout)
-            // Nobody is at this Mac to see what it gives away.
-            if await isLocked() {
-                await channel.close()
-                throw CollabError.denied("This Mac is locked.")
-            }
+            try await checkIsOpen()
             switch message {
             case .voiceprintRequest(.listCards):
                 let cards = cards(from: AmbientVoiceTraces.shareable(root: root, isVaultOn: await isVaultOn()))
+                try await checkIsOpen()
                 try await channel.send(.voiceprintResponse(.cards(cards)))
             case .voiceprintRequest(.push(let cards)):
                 // Nobody on this Mac asked for them.

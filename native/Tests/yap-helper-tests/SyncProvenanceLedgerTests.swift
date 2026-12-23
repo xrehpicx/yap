@@ -164,6 +164,42 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         XCTAssertEqual(try ledger.history().map(\.status), [.needsReview])
     }
 
+    func testWhatIsKeptForNoReceiptGoesWheneverTheLedgerIsOpened() throws {
+        let receipt = try syncConfig(from: phone) { $0.vocabulary.append("Yap") }
+        let live = ledger.directory.appendingPathComponent("\(receipt.syncId).json"), kept = try Data(contentsOf: live)
+        let id = "sync-\(UUID().uuidString.lowercased())"
+        let orphans = ["\(id).json", ".\(id).json.tmp", ".\(receipt.syncId).json.tmp"].map(ledger.directory.appendingPathComponent)
+        let other = ledger.directory.appendingPathComponent("notes.txt")
+        try Data("mine".utf8).write(to: other)
+        let ways: [(String, () throws -> Void)] = [
+            ("read", { _ = try self.ledger.history() }), ("cleaned", { self.ledger.removeExpiredContent() }),
+            ("sealed", { try self.ledger.forgetVoices(of: ["amb-1"], stamp: "") }),
+            ("written", { _ = try self.syncConfig(from: self.phone) { $0.vocabulary.append("Word\($0.vocabulary.count)") } }),
+        ]
+        for (name, open) in ways {
+            for orphan in orphans { try Data("Supabase".utf8).write(to: orphan) }
+            try open()
+            for orphan in orphans { XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path), "\(name) \(orphan.lastPathComponent)") }
+            XCTAssertEqual(try Data(contentsOf: live), kept, name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: other.path), name)
+        }
+        // The line is gone too, as when the ledger was lost.
+        try FileManager.default.removeItem(at: ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName))
+        XCTAssertEqual(try ledger.history().count, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: live.path))
+    }
+
+    func testAReceiptThatCannotBeWrittenLeavesNoCopyBehind() throws {
+        try FileManager.default.createDirectory(at: ledger.directory, withIntermediateDirectories: true)
+        // A folder where the ledger should be: the copy can be written, and its line cannot.
+        try FileManager.default.createDirectory(at: ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName), withIntermediateDirectories: true)
+        let before = targets.readConfig()
+        var after = before
+        after.vocabulary.append("Yap")
+        XCTAssertThrowsError(try ledger.record(peer: phone, items: SyncLedgerDiff.config(from: before, to: after), protocolVersion: "1"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ledger.directory.path).filter { $0.contains("sync-") }, [])
+    }
+
     func testReceiptsThatCannotBeDeletedYetAreNotShownAndGoLater() throws {
         let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Yap"] }
         clock.now += 31 * 86_400

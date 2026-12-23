@@ -109,6 +109,50 @@ final class AmbientVoiceTracesTests: XCTestCase {
         XCTAssertFalse(try outside(dir)[SpeakerOperationJournal.fileName]?.contains("amb-1") == true)
     }
 
+    /// The profile was learned, synced and sealed within one second, and dates count seconds.
+    func testTheIPhonesCopyChangesThoughTheDateDoesNot() throws {
+        let stamp = "2026-12-22T10:00:00Z"
+        let ambient = Store.VoiceSample(label: "Doctor’s visit", meetingId: "amb-1", speakerId: "S1", embedding: axis(1), fromAmbient: true)
+        let call = Store.VoiceSample(label: "Budget", meetingId: "call-1", speakerId: "S1", embedding: axis(1, leaning: 5))
+        let entry = Store.Entry(id: "p", name: "Priya", samples: [call], updatedAt: stamp).keeping([call, ambient], stamp: stamp)
+        try Store.saveThrowing([entry], root: root)
+        let ledger = PhoneSyncVoiceprintLedger(root: root)
+        let file = root.appendingPathComponent(PhoneSyncVoiceprintLedger.fileName)
+        for isFromAnEarlierYap in [false, true] {
+            try Store.saveThrowing([entry], root: root)
+            try? FileManager.default.removeItem(at: file)
+            let before = try XCTUnwrap(ledger.update(from: "iPhone") { $0 }.first)
+            XCTAssertEqual(try ledger.update(from: "iPhone") { $0 }.first, before, "nothing changed")
+            if isFromAnEarlierYap {
+                var items = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+                items[0]["profileDigest"] = nil
+                try JSONSerialization.data(withJSONObject: items).write(to: file)
+                XCTAssertEqual(try ledger.update(from: "iPhone") { $0 }.first, before)
+            }
+            try Store.saveThrowing([entry.withoutSamples(from: ["amb-1"], stamp: stamp)], root: root)
+            try ledger.refresh()
+            let item = try XCTUnwrap(JSONDecoder().decode([PhoneSyncVoiceprintLedger.Item].self, from: Data(contentsOf: file)).first)
+            XCTAssertEqual(item.profileUpdatedAt, stamp)
+            XCTAssertEqual(item.record.embedding, call.embedding)
+            XCTAssertNotEqual(item.record.embedding, before.embedding)
+            // So it wins over what the iPhone has, whichever way round they meet.
+            XCTAssertEqual(item.record.syncVersion, before.syncVersion + 1)
+            XCTAssertEqual(YapVoiceprintMerge.merge(before, item.record), item.record)
+        }
+    }
+
+    /// An iPhone's voice joins samples that are here: the profile is then not what was agreed, and
+    /// that is no change made on this Mac.
+    func testAVoiceMixedWithAnIPhonesIsNotNewsAtEverySync() throws {
+        try Store.saveThrowing([Store.Entry(id: "p", name: "Priya", samples: [.init(label: "Budget", embedding: axis(1))], updatedAt: "2026-12-22T10:00:00Z")], root: root)
+        let ledger = PhoneSyncVoiceprintLedger(root: root)
+        var theirs = try XCTUnwrap(ledger.update(from: "iPhone") { $0 }.first)
+        (theirs.embedding, theirs.syncVersion) = (axis(1, leaning: 5), 7)
+        let agreed = try ledger.update(from: "iPhone") { YapVoiceprintMerge.merge($0, [theirs]) }
+        XCTAssertEqual(person("Priya")?.samples.count, 2)
+        for _ in 0..<2 { XCTAssertEqual(try ledger.update(from: "iPhone") { $0 }, agreed) }
+    }
+
     func testASampleFromBeforeItWasNotedGoesToo() throws {
         let dir = try session("amb-1", ["S1": axis(1)], isAmbient: true)
         // As an older Yap wrote it.
@@ -223,6 +267,24 @@ final class AmbientVoiceTracesTests: XCTestCase {
         XCTAssertEqual(person("Priya")?.samples.map(\.meetingId), ["call-1"])
     }
 
+    func testSealingDeletesCopiesNoReceiptSpeaksOf() throws {
+        let dir = try session("amb-1", ["S1": axis(1)], isAmbient: true)
+        _ = try sort.assign("amb-1:S1", to: "Zoe", by: .user, enrollingVoice: true)
+        let folder = SyncProvenanceLedger.forMeetings(root).directory
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Yap ended after the copy was written and before its receipt was.
+        let copy = folder.appendingPathComponent("sync-\(UUID().uuidString.lowercased()).json")
+        try Data(contentsOf: Store.fileURL(root: root)).write(to: copy)
+        XCTAssertTrue(try String(contentsOf: copy, encoding: .utf8).contains("Zoe"))
+        // While it cannot be deleted that is said, and it is tried again.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        try AmbientVault.sealSession(in: dir, backend: backend)
+        XCTAssertFalse(AmbientVoiceTraces.sweep(root: root))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertTrue(AmbientVoiceTraces.sweep(root: root))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+    }
+
     // MARK: People & Voices, and Sharing
 
     func testWithTheVaultOnNothingFromAmbientIsShownOrShared() async throws {
@@ -296,7 +358,6 @@ final class AmbientVoiceTracesTests: XCTestCase {
         store.voiceprintSyncPhase = .review(review())
         service.applyVoiceprintSync(pullIds: ["c"], pushIds: ["c"])
         XCTAssertEqual(store.voiceprintSyncPhase, .idle)
-        XCTAssertTrue(service.isMacLocked())
     }
 
     @MainActor
@@ -332,19 +393,102 @@ final class AmbientVoiceTracesTests: XCTestCase {
         XCTAssertEqual(store.voiceprintSyncPhase, .idle)
     }
 
-    func testALockedMacGivesNoVoicesToOneThatAsks() async throws {
-        Store.enroll(name: "Priya", embedding: axis(1), root: root)
+    private func connected() async throws -> (host: CollabSecureChannel, joiner: CollabSecureChannel) {
         let (hostTransport, joinerTransport) = InMemoryCollabTransport.makePair()
         async let hosting = CollabSecureChannel.establish(role: .responder, transport: hostTransport, staticKey: CollabIdentity.generate().staticKey)
         let joiner = try await CollabSecureChannel.establish(role: .initiator, transport: joinerTransport, staticKey: CollabIdentity.generate().staticKey)
-        let host = try await hosting, root = root
-        let serving = Task { try await VoiceprintSyncEngine.serve(channel: host, peerName: "Ana’s Mac", root: root, isLocked: { true }) }
+        return (try await hosting, joiner)
+    }
+
+    /// The vault shuts while another Mac is connected: neither what it asks for nor what it sends
+    /// gets through any more, though nobody has locked the screen.
+    @MainActor
+    func testEveryRequestOnAnOpenConnectionIsAskedOfTheVaultAnew() async throws {
+        Store.enroll(name: "Priya", embedding: axis(1), root: root)
+        let root = root, card = review().outgoing[0]
+        for sends in [false, true] {
+            let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
+            gate.authenticate = { $0(true) }
+            gate.setVaultOn(true)
+            gate.unlock()
+            let (host, joiner) = try await connected()
+            let serving = Task {
+                try await VoiceprintSyncEngine.serve(channel: host, peerName: "Ana’s Mac", root: root, isShut: { await MainActor.run { gate.isShut } })
+            }
+            let cards = try await VoiceprintSyncEngine.fetchRemoteCards(channel: joiner)
+            XCTAssertEqual(cards.map(\.name), ["Priya"])
+            gate.leave()
+            XCTAssertFalse(gate.isScreenLocked || gate.isUserAway)
+            do {
+                if sends { _ = try await VoiceprintSyncEngine.push([card], channel: joiner) } else { _ = try await VoiceprintSyncEngine.fetchRemoteCards(channel: joiner) }
+                XCTFail("a locked Mac answered")
+            } catch {}
+            let result = await serving.result
+            XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? CollabError, .denied("People & Voices is locked.")) }
+        }
+        XCTAssertEqual(try SyncProvenanceLedger.forMeetings(root).history().count, 0, "not even held")
+    }
+
+    func testVoicesReadWhileTheVaultShutsDoNotLeave() async throws {
+        Store.enroll(name: "Priya", embedding: axis(1), root: root)
+        final class Answers: @unchecked Sendable {
+            private let lock = NSLock()
+            private var asked = 0
+            func next() -> Bool { lock.withLock { asked += 1; return asked > 1 } }
+        }
+        let (host, joiner) = try await connected(), root = root, answers = Answers()
+        let serving = Task { try await VoiceprintSyncEngine.serve(channel: host, peerName: "Ana’s Mac", root: root, isShut: { answers.next() }) }
         do {
             _ = try await VoiceprintSyncEngine.fetchRemoteCards(channel: joiner)
-            XCTFail("a locked Mac answered")
+            XCTFail("voices left")
         } catch {}
         let result = await serving.result
-        XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? CollabError, .denied("This Mac is locked.")) }
+        XCTAssertThrowsError(try result.get())
+    }
+
+    @MainActor
+    func testRelockingClosesBothSidesAtOnceAndLeavesOtherConnectionsAlone() async throws {
+        final class Line: CollabTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var closed = false
+            var isClosed: Bool { lock.withLock { closed } }
+            let inner: CollabTransport
+            init(_ inner: CollabTransport) { self.inner = inner }
+            func send(_ data: Data) async throws { try await inner.send(data) }
+            func receive() async throws -> Data { try await inner.receive() }
+            func close() {
+                lock.withLock { closed = true }
+                inner.close()
+            }
+        }
+        func inbound() async throws -> (Line, CollabSecureChannel) {
+            let (a, b) = InMemoryCollabTransport.makePair()
+            let line = Line(a)
+            async let hosting = CollabSecureChannel.establish(role: .responder, transport: line, staticKey: CollabIdentity.generate().staticKey)
+            _ = try await CollabSecureChannel.establish(role: .initiator, transport: b, staticKey: CollabIdentity.generate().staticKey)
+            return (line, try await hosting)
+        }
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
+        gate.authenticate = { $0(true) }
+        gate.setVaultOn(true)
+        gate.unlock()
+        let service = CollabService(directory: tmp.appendingPathComponent("collab"))
+        service.voiceSharing.isShut = { gate.isShut }
+        gate.watch { if $0 { service.cancelVoiceprintSync() } }
+        let (voices, voiceChannel) = try await inbound(), (room, roomChannel) = try await inbound()
+        let joining = Line(InMemoryCollabTransport.makePair().0)
+        service.hostChannels = ["voices": voiceChannel, "room": roomChannel]
+        XCTAssertTrue(service.admitVoiceHost("voices"))
+        service.syncTransport = joining
+        gate.leave()
+        // Right away, without waiting for a task to run.
+        XCTAssertTrue(voices.isClosed)
+        XCTAssertTrue(joining.isClosed)
+        XCTAssertFalse(room.isClosed)
+        XCTAssertTrue(service.voiceHosts.isEmpty)
+        XCTAssertNil(service.syncTransport)
+        XCTAssertFalse(service.admitVoiceHost("late"), "nor is another one let in")
+        XCTAssertTrue(service.voiceHosts.isEmpty)
     }
 
     /// The parts of the app that hold it together.
@@ -363,5 +507,9 @@ final class AmbientVoiceTracesTests: XCTestCase {
         // Taking and sending each ask right before they do it.
         let service = try source("Meeting/Collab/CollabService.swift")
         XCTAssertEqual(service.components(separatedBy: "try await self.checkSharingIsOpen()").count, 4)
+        XCTAssertTrue(service.contains("isShut: { [weak self] in await MainActor.run { self?.voiceSharing.isShut() ?? true } }"))
+        let admitted = try XCTUnwrap(service.range(of: "self.admitVoiceHost(requestId)"))
+        let pairing = try XCTUnwrap(service.range(of: "self.requestApproval(id: requestId)", options: .backwards))
+        XCTAssertLessThan(admitted.lowerBound, pairing.lowerBound, "nobody is asked while it is locked")
     }
 }

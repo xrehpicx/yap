@@ -357,6 +357,65 @@ final class YapPeopleVoicesTests: XCTestCase {
         }
     }
 
+    private func protection(of url: URL) -> Int32 {
+        let file = open(url.path, O_RDONLY | O_NOFOLLOW)
+        defer { close(file) }
+        return fcntl(file, F_GETPROTECTIONCLASS)
+    }
+
+    private func setProtection(_ level: Int32, of url: URL) throws {
+        let file = open(url.path, O_RDONLY | O_NOFOLLOW)
+        defer { close(file) }
+        try XCTSkipUnless(
+            fcntl(file, F_SETPROTECTIONCLASS, level) == 0 && fcntl(file, F_GETPROTECTIONCLASS) == level, "this disk has no protection classes"
+        )
+    }
+
+    func testFilesAnEarlierYapWroteGetTheProtectionOfNewOnes() throws {
+        let first = try library()
+        try meeting("Budget", day: 1, [("Speaker 1", 60, axis(1))], into: first)
+        _ = try first.boost(axis(4), speechSeconds: 10, now: now)
+        try sync(YapSyncSnapshot(vocabulary: [entry("Yap")]), journal())
+        let files = ["voices/\(YapVoiceprintStore.fileName)", "people/\(YapPeopleStore.fileName)", "sync/\(YapSyncJournal.fileName)"]
+            .map { folder.appendingPathComponent($0) }
+        let voices = YapVoiceprintStore(directory: folder.appendingPathComponent("voices"))
+        let people = YapPeopleStore(directory: folder.appendingPathComponent("people"))
+        // Only looking at them is enough, and what is in them is still there.
+        let contents = try files.map { try Data(contentsOf: $0) }
+        for file in files { try setProtection(3, of: file) }
+        XCTAssertEqual(voices.profiles(privacyLockEnabled: false).count, 1)
+        XCTAssertEqual(try people.load().voices.count, 2)
+        XCTAssertEqual(try journal().receipts(now: now).count, 1)
+        XCTAssertEqual(files.map(protection), [2, 2, 2])
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, contents)
+
+        // With Privacy Lock on nobody looks, and it is done when Yap is opened.
+        for file in files { try setProtection(3, of: file) }
+        isLocked = true
+        let library = YapPeopleLibrary(store: store, voiceprints: voices, memory: people, isLocked: { self.isLocked })
+        library.protectFiles()
+        try journal().removeExpired(now: now)
+        XCTAssertEqual(files.map(protection), [2, 2, 2])
+
+        // One with more is left alone.
+        try setProtection(1, of: files[0])
+        library.protectFiles()
+        voices.releaseMemory()
+        XCTAssertTrue(voices.isOptedIn)
+        XCTAssertEqual(protection(of: files[0]), 1)
+
+        // What a link leads to is not Yap's to change, or to read.
+        let outside = folder.appendingPathComponent("outside.json")
+        try contents[0].write(to: outside)
+        try setProtection(3, of: outside)
+        try FileManager.default.removeItem(at: files[0])
+        try FileManager.default.createSymbolicLink(at: files[0], withDestinationURL: outside)
+        library.protectFiles()
+        voices.releaseMemory()
+        XCTAssertEqual(voices.storageProblem, .storageCorrupt)
+        XCTAssertEqual(protection(of: outside), 3)
+    }
+
     // MARK: Remember Voices
 
     func testOnlyARecordingThatIsKeptTurnsRememberVoicesOn() throws {
@@ -524,6 +583,89 @@ final class YapPeopleVoicesTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Two people as an earlier Yap merged them: what was learned of each under their own id.
+    private func writeMergedByAnEarlierYap(_ library: YapPeopleLibrary, _ dropped: String, into kept: String) throws -> URL {
+        let file = folder.appendingPathComponent("voices/\(YapVoiceprintStore.fileName)")
+        var state = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var profiles = try XCTUnwrap(state["profiles"] as? [[String: Any]])
+        let from = try XCTUnwrap(profiles.firstIndex { $0["name"] as? String == dropped })
+        let into = try XCTUnwrap(profiles.firstIndex { $0["name"] as? String == kept })
+        let known = library.voiceprints.profiles(privacyLockEnabled: false)
+        let parts = [dropped, kept].compactMap { name in known.first { $0.displayName == name } }
+        profiles[into]["contributions"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            Dictionary(uniqueKeysWithValues: parts.map { ($0.id, $0.contributions[$0.id]) })
+        ))
+        profiles[into]["absorbed"] = nil
+        profiles.remove(at: from)
+        state["profiles"] = profiles
+        state["format"] = nil
+        try JSONSerialization.data(withJSONObject: state).write(to: file)
+        library.voiceprints.releaseMemory()
+        return file
+    }
+
+    func testAPersonAnEarlierYapMergedCanBeSplitWithoutKeepingTheVoice() throws {
+        for splitsKept in [false, true] {
+            for part in ["voices", "people"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(part)) }
+            store.saveTurns([])
+            let library = try library()
+            let one = try meeting("One", day: 3, [("Speaker 1", 60, axis(1))], into: library)
+            let two = try meeting("Two", day: 2, [("Speaker 1", 60, axis(2))], into: library)
+            let three = try meeting("Three", day: 1, [("Speaker 1", 60, axis(3))], into: library)
+            for card in library.contents(now: now).cards {
+                let id = card.voices[0].conversationID
+                _ = try library.name(card, id == one.uuidString ? "Maya" : id == two.uuidString ? "M." : "Em", heard: [card.id], now: now)
+            }
+            let known = library.voiceprints.profiles(privacyLockEnabled: false)
+            func id(_ name: String) throws -> String { try XCTUnwrap(known.first { $0.displayName == name }).id }
+            let (maya, m, em) = try (id("Maya"), id("M."), id("Em"))
+            _ = try writeMergedByAnEarlierYap(library, "M.", into: "Maya")
+            // Yap ended before it noted whose the clip is now.
+            XCTAssertTrue(library.voiceprints.identities(of: maya).contains(m))
+            let person = try XCTUnwrap(library.contents(now: now).people.first { $0.name == "Maya" })
+            XCTAssertEqual(library.voiceprints.profile(id: maya)?.sampleCount, 2, "nothing is lost by reading it")
+            // And one more, as it is done now.
+            try library.merge(XCTUnwrap(library.contents(now: now).people.first { $0.name == "Em" }), into: person)
+            XCTAssertEqual(library.voiceprints.profile(id: maya)?.sampleCount, 3)
+
+            let merged = try XCTUnwrap(library.contents(now: now).people.first { $0.name == "Maya" })
+            try library.split(merged, conversations: splitsKept ? [one, three] : [two, three], now: now)
+            let reread = YapVoiceprintStore(directory: folder.appendingPathComponent("voices"))
+            XCTAssertNil(reread.storageProblem)
+            let left = try XCTUnwrap(reread.profile(id: maya))
+            XCTAssertEqual(Array(left.contributions.keys), [maya])
+            XCTAssertEqual(left.centroid, axis(splitsKept ? 2 : 1), "\(splitsKept)")
+            XCTAssertEqual(left.sampleCount, 1)
+            XCTAssertEqual(left.absorbed, [m, em])
+            // The last of them takes the person along.
+            try library.split(merged, conversations: [one, two, three], now: now)
+            XCTAssertTrue(YapVoiceprintStore(directory: folder.appendingPathComponent("voices")).profiles(privacyLockEnabled: false).isEmpty)
+        }
+    }
+
+    func testASplitAlsoTakesOutWhatAMacKnewOfTheOtherPerson() throws {
+        let voices = YapVoiceprintStore(directory: folder.appendingPathComponent("voices"))
+        try voices.optIn()
+        let maya = try voices.confirm(name: "Maya", embedding: axis(1), now: now).profile
+        func mac(_ name: String, _ voice: [Float]) throws -> YapVoiceprintProfile {
+            let sent = try XCTUnwrap(YapVoiceprintProfile(displayName: name, centroid: voice, updatedAt: now, syncVersion: 0))
+            try voices.merge(remote: [sent])
+            return sent
+        }
+        let other = try mac("M.", axis(2)), same = try mac("Maya R", axis(1, leaning: 5, by: 0.3))
+        try voices.merge(other.id, into: maya.id, now: now)
+        try voices.merge(same.id, into: maya.id, now: now)
+        // Taking an answer back is no split.
+        try voices.relearn(id: maya.id, from: [axis(1)], now: now)
+        XCTAssertEqual(voices.profile(id: maya.id)?.contributions.count, 3)
+        try voices.relearn(id: maya.id, from: [axis(1)], splitting: true, now: now)
+        let left = try XCTUnwrap(YapVoiceprintStore(directory: folder.appendingPathComponent("voices")).profile(id: maya.id))
+        XCTAssertEqual(left.contributions.count, 2)
+        XCTAssertFalse(left.contributions.values.contains { $0.centroid == axis(2) })
+        try voices.relearn(id: maya.id, from: [], splitting: true, now: now)
+        XCTAssertNil(voices.profile(id: maya.id))
     }
 
     func testAPersonLeftWithOnlyAMacsVoiceIsStillReadable() throws {
@@ -748,6 +890,44 @@ final class YapPeopleVoicesTests: XCTestCase {
         XCTAssertEqual(receipt.items.filter { $0.status == .added }.map(\.title), ["Super base"], "and is not said to be reverted")
     }
 
+    /// A sync takes back nothing itself: what it saves was read before.
+    func testASyncIsWrittenDownWithoutFinishingARevertAndFinishingComesFirst() throws {
+        for stage in YapSyncJournal.Stage.allCases {
+            for part in ["sync", "voices", "shared"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(part)) }
+            defaults.removePersistentDomain(forName: suite)
+            store = YapSharedStore(
+                customContainerURL: folder.appendingPathComponent("shared", isDirectory: true), customDefaults: defaults, enableDarwinNotifications: false
+            )
+            let first = journal()
+            let (id, items, before, _) = try mixedSync(first)
+            let (turn, dictation) = (try XCTUnwrap(store.loadTurns().first), try XCTUnwrap(store.loadHistory().first))
+            first.onStage = { if $0 == stage { throw YapSyncJournal.Interruption() } }
+            XCTAssertThrowsError(try first.revert(id, items: items, now: now))
+            var state = store.loadSyncState()
+            state.lastPushedAt = now.timeIntervalSince1970 + 100
+            store.saveSyncState(state)
+
+            let second = journal(), there = snapshot
+            let word = YapSyncReceiptItem(id: "word-x", kind: .word, change: .add, status: .added, after: .vocabulary(entry("Yap")))
+            try second.record([word], deviceID: "mac", deviceName: "Mac", deviceSymbol: "", trust: .ownDevice, now: now)
+            XCTAssertEqual(snapshot, there, "\(stage)")
+            XCTAssertEqual(store.loadSyncState(), state, "\(stage)")
+
+            isLocked = true
+            XCTAssertFalse(try second.finishInterrupted(now: now))
+            XCTAssertEqual(snapshot, there, "\(stage)")
+            isLocked = false
+            XCTAssertTrue(try second.finishInterrupted(now: now), "\(stage)")
+            assertTakenBack(before, "\(stage)")
+            state = store.loadSyncState()
+            XCTAssertEqual(state.deletedTurnIds, [turn.id])
+            XCTAssertEqual(state.deletedDictationIds, [dictation.id])
+            XCTAssertNil(state.lastPushedAt, "what was put back is older than the last sync, and goes out all the same")
+            XCTAssertFalse(try second.finishInterrupted(now: now), "once")
+            XCTAssertEqual(try second.receipts(now: now).flatMap(\.items).filter { $0.status == .added }.map(\.id), ["word-x"])
+        }
+    }
+
     func testARevertThatFailsHalfwayIsPutBack() throws {
         let journal = journal()
         let (id, items, _, _) = try mixedSync(journal)
@@ -921,6 +1101,12 @@ final class YapPeopleVoicesTests: XCTestCase {
         let sync = try source("Yap/Services/YapSyncManager.swift")
         let receipt = try XCTUnwrap(sync.range(of: "try journal.record("))
         XCTAssertLessThan(receipt.lowerBound, try XCTUnwrap(sync.range(of: "store.saveHistory(merged.history)")).lowerBound)
+        // A revert that was cut short comes before anything is read, to be sent or to be merged.
+        for (start, reads) in [("func syncNow(full: Bool)", "let cursor = store.loadSyncState()"), ("private func apply(_ response", "let local = localSnapshot()")] {
+            let body = sync[try XCTUnwrap(sync.range(of: start)).upperBound...]
+            let finish = try XCTUnwrap(body.range(of: "finishInterruptedRevert()"))
+            XCTAssertLessThan(finish.lowerBound, try XCTUnwrap(body.range(of: reads)).lowerBound, start)
+        }
         // Nor is a voice worked out for a meeting that ends under Privacy Lock.
         let settle = try XCTUnwrap(app.range(of: "private func settleSpeakers(ofMeeting"))
         let ending = app[settle.upperBound...].prefix(4_000)

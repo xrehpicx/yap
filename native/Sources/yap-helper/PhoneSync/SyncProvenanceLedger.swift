@@ -522,6 +522,25 @@ final class SyncProvenanceLedger: @unchecked Sendable {
 
     private static func contentName(_ syncId: String) -> String { "\(syncId).json" }
 
+    /// Deletes what is kept for no sync of `receipts`: Yap ended between writing it and its line, or
+    /// the line is gone or cannot be read. Nothing would ever say that it is too old, or whose voice
+    /// is in it. So does what a crash left half written.
+    private func removeOrphans(keeping receipts: [SyncReceipt], in folder: Int32) throws {
+        guard let names = NoFollowFile.names(in: folder) else { throw SyncLedgerError.unsaved }
+        let kept = Set(receipts.map { Self.contentName($0.syncId) })
+        var isDone = true
+        for name in names where !kept.contains(name) && Self.isContent(name) {
+            if !NoFollowFile.remove(name, in: folder) { isDone = false }
+        }
+        guard isDone else { throw SyncLedgerError.unsaved }
+    }
+
+    /// Named by `contentName`, or by `NoFollowFile` while it is written. The caller has the lock, so
+    /// nobody is writing one now.
+    private static func isContent(_ name: String) -> Bool {
+        (name.hasPrefix("sync-") && name.hasSuffix(".json")) || (name.hasPrefix(".sync-") && name.hasSuffix(".json.tmp"))
+    }
+
     private func content(of syncId: String, in folder: Int32) -> [String: Content] {
         guard case .data(let data) = NoFollowFile.read(Self.contentName(syncId), in: folder, maxBytes: Self.maxFileBytes)
         else { return [:] }
@@ -599,10 +618,11 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     }
 
     /// The syncs of the last thirty days, oldest first. Older ones are taken out of the ledger on
-    /// the way, and are not returned even when that fails.
+    /// the way, with what is kept for no sync at all, and are not returned even when that fails.
     private func recent(in folder: Int32) throws -> [SyncReceipt] {
         let all = try replay(in: folder), recent = all.filter { !isExpired($0) }
         if recent.count != all.count { try? drop(Set(all.filter(isExpired).map(\.syncId)), in: folder) }
+        try? removeOrphans(keeping: recent, in: folder)
         return recent
     }
 
@@ -630,7 +650,10 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     func forgetVoices(of sessions: Set<String>, stamp: String) throws {
         guard !sessions.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return }
         try locked { folder in
-            for receipt in try recent(in: folder) where receipt.items.contains(where: \.kind.isPerson) {
+            let recent = try recent(in: folder)
+            // Told of here, unlike there: voices would be left in them.
+            try removeOrphans(keeping: recent, in: folder)
+            for receipt in recent where receipt.items.contains(where: \.kind.isPerson) {
                 let before = content(of: receipt.syncId, in: folder)
                 var after = before
                 for item in receipt.items where item.kind.isPerson {

@@ -168,6 +168,27 @@ enum NoFollowFile {
         return true
     }
 
+    /// The names of everything in the open folder, or nil when they cannot all be read.
+    static func names(in folder: Int32) -> [String]? {
+        // Opened again: how far the list has been read belongs to the open folder.
+        let copy = retrying { openat(folder, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        guard copy >= 0 else { return nil }
+        guard let list = fdopendir(copy) else {
+            close(copy)
+            return nil
+        }
+        defer { closedir(list) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(list) else { return errno == 0 ? names : nil }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name != ".", name != ".." { names.append(name) }
+        }
+    }
+
     /// Takes `name` away, with anything a crash left half written beside it. The caller holds the
     /// lock for `name`, or a write under way elsewhere could put it straight back.
     static func remove(_ name: String, in folder: Int32) -> Bool {

@@ -269,6 +269,13 @@ public final class YapPeopleLibrary {
         contents.cards.flatMap(\.voices).filter { $0.conversationID == meeting.uuidString && $0.skips == 0 }.count
     }
 
+    /// Files an earlier Yap wrote could be opened while the iPhone is locked. This closes them, also
+    /// when nobody asks for what is in them. With Privacy Lock on too: nothing is read.
+    public func protectFiles() {
+        try? voiceprints.protectFile()
+        try? memory.protectFile()
+    }
+
     // MARK: After a meeting
 
     /// Keeps what a saved meeting's speakers sounded like, for somebody who opted in, and names
@@ -531,9 +538,9 @@ public final class YapPeopleLibrary {
     }
 
     /// Makes a person's voiceprint again from the voices of `voices` that taught it.
-    private func relearn(_ id: String, from voices: [YapHeardVoice], now: Date) throws {
+    private func relearn(_ id: String, from voices: [YapHeardVoice], splitting: Bool = false, now: Date) throws {
         let ids = voiceprints.identities(of: id)
-        try voiceprints.relearn(id: id, from: voices.filter { $0.taughtTo.map(ids.contains) == true }.map(\.vector), now: now)
+        try voiceprints.relearn(id: id, from: voices.filter { $0.taughtTo.map(ids.contains) == true }.map(\.vector), splitting: splitting, now: now)
     }
 
     // MARK: People
@@ -594,7 +601,7 @@ public final class YapPeopleLibrary {
             func isTakenOut(_ voice: YapHeardVoice) -> Bool { voice.conversationID.map(conversations.contains) == true }
             let voices = try memory.load().voices
             if voices.contains(where: { isTakenOut($0) && $0.taughtTo.map(ids.contains) == true }) {
-                try relearn(id, from: voices.filter { !isTakenOut($0) }, now: now)
+                try relearn(id, from: voices.filter { !isTakenOut($0) }, splitting: true, now: now)
             }
             try memory.change { content in
                 for index in content.voices.indices where isTakenOut(content.voices[index]) {

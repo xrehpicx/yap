@@ -260,7 +260,9 @@ final class CollabService: @unchecked Sendable {
 
     // Host side (main thread)
     private var inboundCount = 0
-    private var hostChannels: [String: CollabSecureChannel] = [:]
+    var hostChannels: [String: CollabSecureChannel] = [:]
+    /// Those of `hostChannels` that are about voices, by request.
+    private(set) var voiceHosts: Set<String> = []
     private var pendingApprovals: [String: CheckedContinuation<CollabApproval, Never>] = [:]
     /// Excludes pairing audio (chime, spoken words) from the meeting transcript and Voice ID, in
     /// session seconds of the local recording. Called from any thread.
@@ -291,7 +293,8 @@ final class CollabService: @unchecked Sendable {
 
     // Joiner side (main thread)
     private var syncTask: Task<Void, Never>?
-    private var syncChannel: CollabSecureChannel?
+    /// The connection of `syncTask`, from before there is anything to say on it.
+    var syncTransport: CollabTransport?
     private enum GuestContext: Equatable {
         case room(peerId: String)
         case sync
@@ -1275,19 +1278,24 @@ final class CollabService: @unchecked Sendable {
                         autoAcceptTrusted: autoAccept)
                     return
                 }
+                // While People & Voices is locked nobody is asked, and not even a trusted Mac is let in.
+                guard await MainActor.run(body: { self.admitVoiceHost(requestId) }) else {
+                    try? await channel.send(.hostDecision(CollabHostDecision(
+                        allowed: false, trusted: false, reason: "People & Voices is locked on the other Mac. Open it there first.")))
+                    await channel.close()
+                    throw CollabError.denied("People & Voices is locked.")
+                }
                 let listening = await MainActor.run { self.roomSnapshot.isRecording && self.pairingAudioTapAttached }
-                // While People & Voices is locked not even a trusted Mac sees who is in it unasked.
-                let mayAutoAccept = await MainActor.run { autoAccept && !self.voiceSharing.isShut() }
                 let outcome = try await CollabPairing.host(
                     channel: channel, peer: peer, requestId: requestId, trustedPeers: trustedPeers, pairings: self.pairings,
-                    autoAcceptTrusted: mayAutoAccept, requireSameRoom: requireSameRoom, hostListening: listening,
+                    autoAcceptTrusted: autoAccept, requireSameRoom: requireSameRoom, hostListening: listening,
                     approve: { _ in await self.requestApproval(id: requestId) })
                 await MainActor.run { self.publishTrustedPeers() }
                 Log.info("collab: \(outcome.trusted ? "trusted" : "approved") Mac connected for Voice ID sync (\(outcome.verification.rawValue))")
                 try await VoiceprintSyncEngine.serve(
                     channel: channel, peerName: peer.displayName, peerId: peer.deviceId,
                     isVaultOn: { [weak self] in await MainActor.run { self?.config.ambientEncryptWithSecureEnclave ?? true } },
-                    isLocked: { [weak self] in await MainActor.run { self?.isMacLocked() ?? true } }
+                    isShut: { [weak self] in await MainActor.run { self?.voiceSharing.isShut() ?? true } }
                 ) { result in
                     await MainActor.run {
                         self.store?.reloadMeetings()
@@ -1307,9 +1315,18 @@ final class CollabService: @unchecked Sendable {
         }
     }
 
+    /// Lets a Mac that asks for voices go on, unless People & Voices is locked. In one step with
+    /// noting it, so that `cancelVoiceprintSync` misses none. Main thread.
+    func admitVoiceHost(_ id: String) -> Bool {
+        guard !voiceSharing.isShut() else { return false }
+        voiceHosts.insert(id)
+        return true
+    }
+
     private func inboundFinished(_ id: String) {
         inboundCount = max(0, inboundCount - 1)
         hostChannels[id] = nil
+        voiceHosts.remove(id)
         pairings.remove(id: id)
         resolveApproval(id: id, with: .deny)
     }
@@ -1464,12 +1481,9 @@ final class CollabService: @unchecked Sendable {
 
     /// Whether voices may be shared from here, and what the user picks. Main thread.
     let voiceSharing = VoiceprintSyncSelection()
-    /// The screen is locked, or another user is in front. Then this Mac gives no voices to one that
-    /// asks, not even to one it trusts.
-    var isMacLocked: () -> Bool = { true }
 
     func startVoiceprintSync(peerId: String) {
-        cancelVoiceprintSync()
+        endJoining()
         guard let store, !voiceSharing.isShut() else { return }
         guard discoveryRunning, let identity, let trustedPeers else {
             store.voiceprintSyncPhase = .failed("Turn on Nearby in Settings ▸ iPhone & Nearby first.")
@@ -1484,12 +1498,12 @@ final class CollabService: @unchecked Sendable {
         let transport = NWCollabConnection(connection: connection)
         let displayName = config.resolvedCollabDisplayName
         let appVersion = appVersion
+        syncTransport = transport
         syncTask = Task { [self] in
             do {
                 try await transport.start()
                 let channel = try await CollabSecureChannel.establish(
                     role: .initiator, transport: transport, staticKey: identity.staticKey)
-                await MainActor.run { self.syncChannel = channel }
                 let peer = try await channel.exchangeHello(
                     identity: identity, displayName: displayName, intent: .voiceprintSync, appVersion: appVersion)
                 let outcome = try await CollabPairing.join(
@@ -1547,12 +1561,15 @@ final class CollabService: @unchecked Sendable {
                     message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 }
                 await MainActor.run {
+                    // Called off, and perhaps begun anew: what became of this one is no news.
+                    guard self.syncTransport === transport else { return }
                     if case .sync? = self.guestCheck?.context { self.endGuestRoomCheck() }
                     if let message { self.setSyncPhase(.failed(message)) }
                 }
             }
             await MainActor.run {
-                self.syncChannel = nil
+                guard self.syncTransport === transport else { return }
+                self.syncTransport = nil
                 self.syncTask = nil
                 self.reconcileStatus()
             }
@@ -1669,15 +1686,28 @@ final class CollabService: @unchecked Sendable {
         if !voiceSharing.choose(pullIds: pullIds, pushIds: pushIds) { cancelVoiceprintSync() }
     }
 
+    /// People & Voices was locked, or the user called sharing off: nothing more is taken or sent,
+    /// neither where this Mac asked nor where it was asked. The connections are closed before this
+    /// returns. Main thread.
     func cancelVoiceprintSync() {
+        endJoining()
+        let ids = voiceHosts
+        voiceHosts = []
+        for id in ids {
+            hostChannels[id]?.transport.close()
+            pairings.remove(id: id)
+            resolveApproval(id: id, with: .deny)
+        }
+    }
+
+    /// Ends what this Mac asked another one for.
+    private func endJoining() {
         if case .sync? = guestCheck?.context { endGuestRoomCheck() }
         voiceSharing.cancel()
-        if let channel = syncChannel {
-            Task { await channel.close() }
-        }
+        syncTransport?.close()
+        syncTransport = nil
         syncTask?.cancel()
         syncTask = nil
-        syncChannel = nil
         if store?.voiceprintSyncPhase != .idle { store?.voiceprintSyncPhase = .idle }
         reconcileStatus()
     }

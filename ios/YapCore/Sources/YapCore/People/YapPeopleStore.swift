@@ -135,11 +135,16 @@ public final class YapPeopleStore: @unchecked Sendable {
     private func read() throws -> Content {
         if let loaded { return loaded }
         var content = Content()
-        if let data = try YapPrivateFolder.open(directory)?.read(Self.fileName) {
+        if let data = try YapPrivateFolder.open(directory)?.read(Self.fileName, protection: .unlessOpen) {
             content = try JSONDecoder().decode(Content.self, from: data)
         }
         loaded = content
         return content
+    }
+
+    /// Gives a file from an earlier Yap the protection it has now, without reading it.
+    func protectFile() throws {
+        try lock.withLock { try YapPrivateFolder.open(directory)?.protect(Self.fileName, .unlessOpen) }
     }
 
     /// Changes the file and what is known of it together, or neither.

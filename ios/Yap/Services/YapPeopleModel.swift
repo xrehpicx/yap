@@ -433,6 +433,7 @@ final class YapPeopleModel: ObservableObject {
     func appOpened(now: Date = Date()) {
         // Also with Privacy Lock on: what is too old goes.
         try? journal.removeExpired(now: now)
+        library.protectFiles()
         guard !isLocked else { return }
         // Meetings that ended while the iPhone was locked.
         if let named = try? library.rememberWaiting(now: now), named > 0 { onTurnsChanged() }
