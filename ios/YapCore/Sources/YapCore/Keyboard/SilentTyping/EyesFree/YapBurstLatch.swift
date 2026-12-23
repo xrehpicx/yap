@@ -160,6 +160,10 @@ public struct YapBurstStripRecognizer: Equatable, Sendable {
         for place in fingers.indices { fingers[place].isSpent = true }
     }
 
+    /// Nothing more will be heard of the fingers that are down, not even that they lift. Any that was
+    /// kept here would be in the way of the next two for good.
+    public mutating func reset() { self = Self() }
+
     /// Not a hold. While Burst is on they are two taps, and otherwise Reed's.
     private mutating func breakPair(isLatched: Bool) -> [Effect] {
         guard let touches = pair else { return [] }

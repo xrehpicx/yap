@@ -525,6 +525,40 @@ final class SilentEyesFreeBurstTests: XCTestCase {
         }
     }
 
+    /// Privacy Lock closes the Pocket and ends Burst while fingers are down, and nobody hears of them
+    /// lifting. The two that would have ended Burst are still found, and type nothing.
+    func testTheClosingGestureOnReedAfterFingersThatNeverLift() throws {
+        let store = try makeStore(locked: false)
+        for down in 1...3 {
+            lock(store, false)
+            let run = YapBurstRun(store: store)
+            XCTAssertTrue(run.begin(at: 1))
+            var strip = YapBurstStripRecognizer()
+            for id in 1...UInt64(down) {
+                _ = strip.touched(touch(id, .began, 50 * CGFloat(id), 1 + 0.02 * Double(id)), isLatched: true) { true }
+            }
+            lock(store, true)
+            run.leave(isSameField: true, isPrivacyLocked: true)
+            // What the lane does as it is told to forget.
+            strip.forget()
+            strip.reset()
+            XCTAssertNil(strip.holdDeadline)
+
+            let first = strip.touched(touch(11, .began, 50, 5), isLatched: run.isOn) { run.holdsGesture }
+            XCTAssertFalse(first.keeps, "it may be a tap of Reed's")
+            let second = strip.touched(touch(12, .began, 200, 5.04), isLatched: run.isOn) { run.holdsGesture }
+            XCTAssertTrue(second.keeps, "\(down) down")
+            XCTAssertEqual(second.effects, [.withdraw(touch(11, .cancelled, 50, 5.04))], "\(down) down")
+            XCTAssertEqual(strip.tick(at: 5.45), [.held], "\(down) down")
+            for id in [UInt64(11), 12] {
+                let lifted = strip.touched(touch(id, .ended, 50, 6), isLatched: run.isOn) { run.holdsGesture }
+                XCTAssertTrue(lifted.keeps, "\(down) down")
+                XCTAssertEqual(lifted.effects, [], "neither finger types")
+            }
+            XCTAssertTrue(run.holdsGesture, "no key was pressed")
+        }
+    }
+
     func testTwoQuickTapsAreReedsInTheOrderTheyLanded() {
         var strip = YapBurstStripRecognizer()
         let one = touch(1, .began, 50, 1), two = touch(2, .began, 200, 1.04), up = touch(2, .ended, 200, 1.1)

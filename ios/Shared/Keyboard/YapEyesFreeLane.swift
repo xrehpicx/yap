@@ -135,6 +135,8 @@ final class YapEyesFreeLane: YapSilentLane {
             isSameField: burstField == session?.bridge.documentIdentifier, isPrivacyLocked: session?.isPrivacyLocked ?? true
         )
         dropBurst()
+        // The coordinator forgets the fingers on Reed too, and tells of none of them again.
+        strip.reset()
     }
 
     // MARK: - Pocket Drafts
