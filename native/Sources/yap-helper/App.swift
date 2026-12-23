@@ -1114,7 +1114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onForgetAmbientMoment = { [weak self] id in
             self?.ambientSearch?.reset()
             self?.quickRecapLiveTail?.clearCache()
+            self?.store?.withholdRelated([id])
             self?.ambientController.forgetSession(id: id) { [weak self] _ in
+                self?.store?.releaseRelated([id])
                 self?.store?.reloadMeetings()
                 self?.store?.reloadSyncedMedia()
             }
@@ -5453,8 +5455,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
         ambientSearch?.reset()
         quickRecapLiveTail?.clearCache()
+        // Which moments it reaches is only known once it is done.
+        store?.withholdRelated(nil)
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
+            self.store?.releaseRelated(nil)
             self.store?.reloadMeetings()
             self.store?.reloadSyncedMedia()
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {

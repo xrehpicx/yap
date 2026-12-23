@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapSemantics
 
 /// What a link asked of the Ambient tab: a photo to open, and how many times the tab was
 /// asked for from its top (`YapTabNavigation.rootResetToken`).
@@ -234,7 +235,7 @@ struct AmbientTabView: View {
                     .padding(.top, isSearching ? 4 : 10)
 
                 if isSearching, let found = library.ambient.found {
-                    searchResults(found)
+                    searchResults(found, scroller: scroller)
                 } else {
                     let isLive = dayKey == todayKey && model.isAmbientListening
                     // One or two things are a glance down the rail. It takes a few for the
@@ -425,6 +426,7 @@ struct AmbientTabView: View {
             scroller.scrollTo(Self.timelineAnchor, anchor: .top)
         }
         searchFocused = true
+        library.prepareAmbientSearch()
     }
 
     private func endSearch() {
@@ -561,8 +563,11 @@ struct AmbientTabView: View {
 
     /// Every day's moments, meetings and photos that have the words searched for.
     @ViewBuilder
-    private func searchResults(_ found: [YapAmbientTimelineSnapshot.FoundDay]) -> some View {
-        if found.isEmpty {
+    private func searchResults(
+        _ found: [YapAmbientTimelineSnapshot.FoundDay], scroller: ScrollViewProxy
+    ) -> some View {
+        let related = isPrivacyLocked ? [] : library.relatedMoments
+        if found.isEmpty, related.isEmpty {
             VStack(spacing: 6) {
                 Text("No Matches")
                     .font(.yap(16, .semibold, relativeTo: .headline))
@@ -585,6 +590,24 @@ struct AmbientTabView: View {
                     .accessibilityAddTraits(.isHeader)
                 rail(day.rows, palette: nil)
             }
+            if !related.isEmpty {
+                YapRelatedHeader()
+                ForEach(related) { moment in
+                    YapRelatedMomentRow(moment: moment) { show(moment, scroller: scroller) }
+                }
+            }
+        }
+    }
+
+    /// A related moment is shown open, in its own day.
+    private func show(_ moment: YapRelatedMoment, scroller: ScrollViewProxy) {
+        endSearch()
+        filter = .all
+        select(day: moment.day)
+        expanded.insert(moment.itemID)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            withAnimation { scroller.scrollTo(moment.itemID, anchor: .top) }
         }
     }
 

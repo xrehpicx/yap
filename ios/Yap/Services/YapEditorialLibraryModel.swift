@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import UIKit
 import YapCore
+import YapSemantics
 
 /// What the Meetings and Ambient tabs list: every meeting, recorded here or sent by a paired
 /// Mac, and the days of the Ambient timeline. Rebuilt when one of its sources changes, and
@@ -13,7 +14,12 @@ final class YapEditorialLibraryModel: ObservableObject {
     @Published private(set) var entries: [YapMeetingLibraryEntry] = []
     /// The Ambient timeline, its rows ready to draw. It has no gaps under Privacy Lock.
     @Published private(set) var ambient = YapAmbientTimelineSnapshot()
+    /// What the Ambient search found by its meaning, under what it found by its words. Worked
+    /// out when either is different, like the rows, and only read while the tab is drawn.
+    @Published private(set) var relatedMoments: [YapRelatedMoment] = []
 
+    /// Search by meaning, for both tabs. It has what they list, and nothing under Privacy Lock.
+    private let semantics = YapSemanticSearchModel.shared
     private var subscriptions = Set<AnyCancellable>()
     private let covers = YapMeetingArtworkGenerator.shared
     /// The entries as their sources give them, before their covers are worked out.
@@ -36,6 +42,15 @@ final class YapEditorialLibraryModel: ObservableObject {
     func attach(to app: YapAppModel) {
         subscriptions.removeAll()
         let privacyLock = app.$settings.map(\.privacyLockEnabled).removeDuplicates()
+        // First of all, so that every vector is gone before anything else hears of the lock.
+        privacyLock.sink { [semantics] in semantics.setLocked($0) }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification))
+            .sink { [semantics] _ in semantics.forgetVectors() }
+            .store(in: &subscriptions)
+        semantics.$found.map { $0[.ambient] }.removeDuplicates()
+            .sink { [weak self] in self?.relate($0) }
+            .store(in: &subscriptions)
         let recording = app.$activeMeeting.map { $0?.id }.removeDuplicates()
         // Only the photos taken in a meeting can be its cover.
         let meetingPhotos = YapVisualCaptureService.shared.$moments
@@ -56,6 +71,7 @@ final class YapEditorialLibraryModel: ObservableObject {
                     recordingMeeting: recording,
                     privacyLockEnabled: local.3
                 )
+                self.semantics.update(.meetings, local.3 ? [] : self.uncovered.compactMap(YapSemanticDocument.init(meeting:)))
                 self.coverChoices = local.2.covers
                 self.isPrivacyLocked = local.3
                 self.photosByMeeting = Dictionary(grouping: photos) { $0.meetingId ?? UUID() }
@@ -73,6 +89,10 @@ final class YapEditorialLibraryModel: ObservableObject {
                     sessions: sources.3.hidingGeneratedTitles(isLocked),
                     recordingMeeting: recording
                 )
+                self?.semantics.update(.ambient, isLocked ? [] : next.flatMap(\.items).compactMap {
+                    guard case .episode(let episode) = $0 else { return nil }
+                    return YapSemanticDocument(episode: episode)
+                })
                 self?.updateAmbient { $0.update(days: next) }
             }
             .store(in: &subscriptions)
@@ -89,7 +109,20 @@ final class YapEditorialLibraryModel: ObservableObject {
         var next = ambient
         if !change(&next).isEmpty {
             ambient = next
+            relate(semantics.found[.ambient])
         }
+    }
+
+    private func relate(_ found: YapSemanticSearchModel.Found?) {
+        let next = found.map { YapRelatedMoment.moments(for: $0.hits, in: ambient) } ?? []
+        if next != relatedMoments {
+            relatedMoments = next
+        }
+    }
+
+    /// The search was opened: what it needs is made ready while the first word is typed.
+    func prepareAmbientSearch() {
+        semantics.warmUp(.ambient)
     }
 
     /// Picks the day the Ambient tab shows. `nil` is today.
@@ -102,6 +135,7 @@ final class YapEditorialLibraryModel: ObservableObject {
     func searchAmbient(for query: String) {
         guard query != ambient.query else { return }
         ambient.search(for: query)
+        semantics.search(.ambient, for: query)
     }
 
     // MARK: - Covers

@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapSemantics
 
 /// The Meetings tab. One navigation stack, and at its top a switch between its two halves:
 ///
@@ -64,6 +65,7 @@ private struct MeetingsLibraryView: View {
 
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var library: YapEditorialLibraryModel
+    @ObservedObject private var semantics = YapSemanticSearchModel.shared
 
     @State private var query = ""
     @State private var isSearching = false
@@ -85,6 +87,7 @@ private struct MeetingsLibraryView: View {
     var body: some View {
         let all = meetings
         let shown = YapMeetingLibrary.filtered(all, filter: filter, query: query)
+        let related = related(in: all, besides: shown)
         let deck = model.deck
         ScrollView {
             VStack(spacing: 0) {
@@ -119,7 +122,7 @@ private struct MeetingsLibraryView: View {
 
                     if all.isEmpty {
                         emptyLibrary
-                    } else if shown.isEmpty {
+                    } else if shown.isEmpty, related.isEmpty {
                         noMatches
                     } else {
                         ForEach(YapMeetingLibrary.days(shown)) { day in
@@ -133,6 +136,16 @@ private struct MeetingsLibraryView: View {
                                 row(entry)
                             }
                         }
+                        if !related.isEmpty {
+                            YapRelatedHeader()
+                            ForEach(Array(related.enumerated()), id: \.element.entry.id) { index, match in
+                                if index > 0 {
+                                    YapHairline(faint: true)
+                                        .padding(.leading, 68)
+                                }
+                                row(match.entry, relatedLine: match.line)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, YapEditorialPalette.margin)
@@ -141,6 +154,10 @@ private struct MeetingsLibraryView: View {
         }
         .coordinateSpace(.named(Self.page))
         .task { await model.nameRecentMeetings() }
+        .onChange(of: query) { _, words in semantics.search(.meetings, for: words) }
+        .onChange(of: isSearching) { _, isOpen in
+            if isOpen { semantics.warmUp(.meetings) }
+        }
         .scrollDismissesKeyboard(.interactively)
         .yapEditorialCanvas()
         .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
@@ -179,6 +196,22 @@ private struct MeetingsLibraryView: View {
             }
         } message: { entry in
             Text("“\(entry.title)”, its transcript and its marked moments are removed from this iPhone. This can't be undone.")
+        }
+    }
+
+    /// The meetings about what is searched for that do not have the words, the closest first,
+    /// each with the line that is. Only ones that are in the list as it is now.
+    private func related(
+        in all: [YapMeetingLibraryEntry], besides shown: [YapMeetingLibraryEntry]
+    ) -> [(entry: YapMeetingLibraryEntry, line: String)] {
+        let hits = semantics.hits(.meetings, for: query)
+        guard !hits.isEmpty else { return [] }
+        let open = Dictionary(
+            YapMeetingLibrary.filtered(all, filter: filter).filter { !$0.isLocked }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return YapHybridSearch.related(to: shown.map(\.id), semantic: hits).compactMap { hit in
+            open[hit.documentID].map { ($0, hit.text) }
         }
     }
 
@@ -265,7 +298,7 @@ private struct MeetingsLibraryView: View {
     // MARK: Rows
 
     @ViewBuilder
-    private func row(_ entry: YapMeetingLibraryEntry) -> some View {
+    private func row(_ entry: YapMeetingLibraryEntry, relatedLine: String? = nil) -> some View {
         if entry.isLocked {
             MeetingLibraryRow(entry: entry, snippet: nil, isPrivacyLocked: true)
                 .accessibilityIdentifier("meetings_row_locked")
@@ -273,8 +306,9 @@ private struct MeetingsLibraryView: View {
             NavigationLink(value: YapMeetingsRoute.meeting(entry.id)) {
                 MeetingLibraryRow(
                     entry: entry,
-                    snippet: YapMeetingLibrary.snippet(entry, for: query),
-                    isPrivacyLocked: model.settings.privacyLockEnabled
+                    snippet: relatedLine ?? YapMeetingLibrary.snippet(entry, for: query),
+                    isPrivacyLocked: model.settings.privacyLockEnabled,
+                    isRelated: relatedLine != nil
                 )
             }
             .buttonStyle(MeetingRowButtonStyle())
@@ -404,6 +438,8 @@ struct MeetingLibraryRow: View {
     var snippet: String?
     /// Privacy Lock is on: the row says so where it says where the meeting came from.
     var isPrivacyLocked = false
+    /// Found by what it means: `snippet` is the line that is close, not one with the words.
+    var isRelated = false
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -504,6 +540,7 @@ struct MeetingLibraryRow: View {
             if let badge = entry.briefBadge { parts.append(badge) }
             parts.append(entry.source == .mac ? "From your Mac" : "Recorded on this iPhone")
             if isPrivacyLocked { parts.append("What was said is hidden by Privacy Lock") }
+            if isRelated, let snippet { parts.append("Related: \(snippet)") }
         }
         return parts.joined(separator: ", ")
     }

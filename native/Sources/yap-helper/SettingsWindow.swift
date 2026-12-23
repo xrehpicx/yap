@@ -328,7 +328,12 @@ final class AppStore: ObservableObject {
     /// Tier currently selected in Onboarding ("Local AI Pack & Storage") before clicking Next.
     @Published var onboardingSelectedTier: ModelStorageTier? = nil
     @Published var historyRevision: Int = 0
-    @Published var meetingsRevision: Int = 0
+    @Published var meetingsRevision: Int = 0 {
+        didSet { relatedGate.withdraw() }
+    }
+    /// What the Meetings and Ambient pages may show as "Related".
+    @Published private(set) var relatedGate = MeetingRelatedGate()
+    private var relatedWatch: MeetingRelatedWatch?
     @Published var vibeScanInProgress: Bool = false
     @Published var vibeScanStatus: String? = nil
     /// Active full-bleed Apple Music cover backdrops for top-bar surfaces (Home Horizon, Ambient & Voice Vibes).
@@ -539,6 +544,7 @@ final class AppStore: ObservableObject {
     /// seal is being written. `ambientMomentsDidSeal` follows, whether sealing worked or not.
     func ambientMomentsWillSeal(_ ids: Set<String>?) {
         if let ids { sealingAmbientSessions.formUnion(ids) } else { sealingEveryAmbientSession += 1 }
+        withholdRelated(ids)
         homeCoverTask?.cancel()
         withholdHomeCoverNow()
         homeCoverRevision &+= 1
@@ -548,6 +554,7 @@ final class AppStore: ObservableObject {
     /// The sealing `ambientMomentsWillSeal` announced is over: covers are read from disk as it is.
     func ambientMomentsDidSeal(_ ids: Set<String>?) {
         if let ids { sealingAmbientSessions.subtract(ids) } else { sealingEveryAmbientSession = max(0, sealingEveryAmbientSession - 1) }
+        releaseRelated(ids)
         recheckHomeCoverAgainstVault()
     }
 
@@ -591,7 +598,33 @@ final class AppStore: ObservableObject {
         didSet {
             timelineRevision &+= 1
             refreshAttachmentPrivacy()
+            relatedGate.withdraw()
         }
+    }
+
+    /// Takes the sessions as they are now. What is sealed, forgotten, deleted or edited, here or
+    /// by the recorder, leaves the search by meaning before any page sees the new list.
+    private func takeMeetingSessions(_ sessions: [MeetingSessionRecord], readable: [String: Int]) {
+        MeetingSearchIndex.shared.semantics?.retain(only: readable)
+        meetingSessions = sessions
+    }
+
+    // MARK: Related sessions
+
+    /// A search of what the pages have now. Read the sessions for it at the same moment.
+    func relatedSearch() -> MeetingRelatedSearch? {
+        MeetingRelatedSearch(gate: relatedGate, library: .shared)
+    }
+
+    /// `ids`, or every Ambient moment when nil, are being sealed or forgotten: nothing related is
+    /// shown from before this, and none of them until `releaseRelated` says it is over.
+    func withholdRelated(_ ids: Set<String>?) {
+        relatedGate.withhold(ids)
+        MeetingSearchIndex.shared.semantics?.evict(ids ?? Set(meetingSessions.lazy.filter(\.isAmbient).map(\.id)))
+    }
+
+    func releaseRelated(_ ids: Set<String>?) {
+        relatedGate.release(ids)
     }
 
     /// A moment was sealed, unsealed or forgotten: what was attached while it was heard follows
@@ -1437,6 +1470,7 @@ final class AppStore: ObservableObject {
         self.config = config
         self.state = state
         self.showOnboarding = !UserDefaults.standard.bool(forKey: "yap.completedOnboarding")
+        relatedWatch = MeetingRelatedWatch(.shared) { [weak self] in self?.relatedGate.withdraw() }
         reloadHistory()
     }
 
@@ -1596,6 +1630,7 @@ final class AppStore: ObservableObject {
                 activeFinalizingIds: finalizingIds
             )
             let sessionsChanged = previousSessions != sessions
+            let readable = sessionsChanged ? MeetingSemanticSearch.readable(sessions) : [:]
             let library = HomeLibrarySnapshot(sessions, excluding: activeId)
             let profiles = SpeakerVoiceprintStore.load(root: root)
             var counts: [String: Int] = [:]
@@ -1633,7 +1668,7 @@ final class AppStore: ObservableObject {
                 guard let self, self.libraryLoadGeneration == libraryGen else { return }
                 self.homeLibrary = library
                 if sessionsChanged {
-                    self.meetingSessions = sessions
+                    self.takeMeetingSessions(sessions, readable: readable)
                     self.meetingsRevision &+= 1
                 }
                 if storageStats != self.meetingStorageStats {
@@ -1887,7 +1922,7 @@ final class AppStore: ObservableObject {
         selectionGeneration &+= 1
         loadingMeetingDetail = false
         homeLibrary = HomeLibrarySnapshot(sessions, excluding: activeMeetingId)
-        meetingSessions = sessions
+        takeMeetingSessions(sessions, readable: MeetingSemanticSearch.readable(sessions))
         ambientCues = cues
         openLoops = loops
         ambientSnapshot = snapshot
@@ -1915,7 +1950,7 @@ final class AppStore: ObservableObject {
         loadingMeetingDetail = false
         if !sessions.isEmpty {
             homeLibrary = HomeLibrarySnapshot(sessions, excluding: activeMeetingId)
-            meetingSessions = sessions
+            takeMeetingSessions(sessions, readable: MeetingSemanticSearch.readable(sessions))
         }
         selectedMeetingId = doc.id
         selectedMeetingDocument = doc

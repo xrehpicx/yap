@@ -8,17 +8,24 @@ import SQLite3
 /// keeping search and listing `< 10 ms` across thousands of meetings and ambient episodes.
 final class MeetingSearchIndex: @unchecked Sendable {
     static let shared = MeetingSearchIndex(
-        databaseURL: MeetingStore.rootDirectory.appendingPathComponent("meetings.sqlite")
+        databaseURL: MeetingStore.rootDirectory.appendingPathComponent("meetings.sqlite"),
+        semantics: YapSemanticSearchIndex(provider: YapAppleEmbeddings.shared)
     )
 
     let databaseURL: URL
+    /// The same sessions by what they mean. In memory only, and it forgets a session the moment
+    /// its words change or leave this index: sealed, forgotten or deleted.
+    let semantics: YapSemanticSearchIndex?
+    /// Posted by the index, on whatever thread it is on, when it forgot a session or its words.
+    static let didForget = Notification.Name("yap.meetingSearchIndex.didForget")
     private let lock = NSLock()
     private var db: OpaquePointer?
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(databaseURL: URL) {
+    init(databaseURL: URL, semantics: YapSemanticSearchIndex? = nil) {
         self.databaseURL = databaseURL
+        self.semantics = semantics
     }
 
     deinit {
@@ -85,7 +92,30 @@ final class MeetingSearchIndex: @unchecked Sendable {
         return self.db
     }
 
+    /// The words each session was last saved with here, as a hash. A page has them only once the
+    /// library has been read again.
+    private var saved: [String: Int] = [:]
+
+    /// Whether `record` still has the words from before the last time its session was saved.
+    func isBehind(_ record: MeetingSessionRecord) -> Bool {
+        lock.lock()
+        let version = saved[record.id]
+        lock.unlock()
+        return version != nil && version != MeetingSemanticSearch.text(of: record).hashValue
+    }
+
+    /// The words of a session changed to `record`'s, or it went.
+    private func forget(_ id: String, now record: MeetingSessionRecord? = nil) {
+        let version = record.map { MeetingSemanticSearch.text(of: $0).hashValue }
+        lock.lock()
+        saved[id] = version
+        lock.unlock()
+        semantics?.evict([id])
+        NotificationCenter.default.post(name: Self.didForget, object: self)
+    }
+
     func upsert(_ record: MeetingSessionRecord, mtime: Double = Date().timeIntervalSince1970) {
+        forget(record.id, now: record)
         lock.lock()
         defer { lock.unlock() }
         guard let db = openLocked() else { return }
@@ -136,6 +166,7 @@ final class MeetingSearchIndex: @unchecked Sendable {
     }
 
     func remove(id: String) {
+        forget(id)
         lock.lock()
         defer { lock.unlock() }
         guard let db = openLocked() else { return }
