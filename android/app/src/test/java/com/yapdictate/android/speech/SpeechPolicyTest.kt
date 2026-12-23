@@ -74,7 +74,7 @@ class SpeechPolicyTest {
 
         assertEquals(listOf("YapSpeechEngine.kt"), found(Regex("""SpeechRecognizer\.createSpeechRecognizer\(""")).map { it.first })
         assertTrue(
-            Regex("""if \(route == SpeechRoute\.Cloud\) \{\s*recognizer = defaultRec \?: runCatching \{ SpeechRecognizer\.createSpeechRecognizer""")
+            Regex("""if \(route == SpeechRoute\.Cloud\) \{\s*recognizers\.open\(SpeechRoute\.Cloud\) \{[^}]*?runCatching \{ SpeechRecognizer\.createSpeechRecognizer""")
                 .containsMatchIn(sources.getValue("YapSpeechEngine.kt"))
         )
         val engines = found(Regex("""(?<!class )YapSpeechEngine\([^)]*?policy = \{ SpeechPolicy\.of\(""")).map { it.first }.sorted()

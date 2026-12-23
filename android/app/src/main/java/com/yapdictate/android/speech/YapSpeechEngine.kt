@@ -67,7 +67,8 @@ object YapMic {
 /**
  * Tap-to-start / tap-to-stop dictation on top of Android's SpeechRecognizer.
  *
- *  - Holds a recognizer only while listening, and releases it the moment it stops.
+ *  - Holds a recognizer only while listening, and releases it the moment it stops. What one reports
+ *    after that is dropped: see [RecognizerSessions].
  *  - Uses one continuous ("segmented") session on Android 13+, else chains sessions across pauses.
  *  - Survives a busy or wedged recognizer: bounded retries, a fresh instance, then a clear error —
  *    never a silent loop.
@@ -128,13 +129,14 @@ class YapSpeechEngine(
     private var rereadSpeed = YapAudioFeed.CATCH_UP
     /** The recognizer has said it's listening, this session. */
     @Volatile private var recognizerReady = false
-    /** The recognizer has given any sign of listening in this dictation, so it may have words to report. */
-    private var recognizerHeard = false
 
     private var route = SpeechRoute.OnDevice
-    private var recognizer: SpeechRecognizer? = null
-    private var onDeviceRec: SpeechRecognizer? = null
-    private var defaultRec: SpeechRecognizer? = null
+    private val recognizers: RecognizerSessions<SpeechRecognizer> = RecognizerSessions(
+        attach = { r, generationId -> r.setRecognitionListener(listenerFor(generationId)) },
+        rest = { runCatching { it.cancel() } },
+        destroy = { runCatching { it.destroy() } },
+    )
+    private val recognizer: SpeechRecognizer? get() = recognizers.current
     private val segments = mutableListOf<String>()
     private var partial = ""
     private var active = false
@@ -159,12 +161,7 @@ class YapSpeechEngine(
     var wasPreempted = false
         private set
 
-    private val finishTimeout = Runnable {
-        // It never said it was done, so it may yet.
-        val late = recognizerHeard
-        finish()
-        if (late && !isActive) retireRecognizer()
-    }
+    private val finishTimeout = Runnable { finish() }
     private val readyWatchdog = Runnable { onReadyTimeout() }
 
     val isActive: Boolean get() = active || stopping
@@ -184,7 +181,6 @@ class YapSpeechEngine(
         rereading = null
         heardHere = false
         recognizerReady = false
-        recognizerHeard = false
         wasPreempted = false
         useDefaultRecognizer = false
         busyRetries = 0
@@ -308,33 +304,18 @@ class YapSpeechEngine(
 
     /** Abort without delivering a result. What was said is forgotten, down to the recording. */
     fun cancel() {
-        val midSentence = isActive && recognizerHeard
         active = false
         stopping = false
         clearCallbacks()
         _level.value = 0f
         segments.clear()
         partial = ""
+        recognizers.retireAll()
         releaseRecognizer()
         if (lazyMacFeed.isInitialized()) macFeed.discard()
         audioFeed?.discard()
         rereading = null
-        if (midSentence) retireRecognizer()
         _state.value = DictationState.Idle
-    }
-
-    /**
-     * Its last words may still be on their way, and a recognizer reports to whoever is listening by
-     * then. So the next dictation, which may be in another field, gets a new one. One that never
-     * got as far as listening has no words to report, and is better kept: see [createRecognizer].
-     */
-    private fun retireRecognizer() {
-        val old = recognizer ?: return
-        recognizer = null
-        if (old === onDeviceRec) onDeviceRec = null
-        if (old === defaultRec) defaultRec = null
-        runCatching { old.setRecognitionListener(Deaf) }
-        runCatching { old.destroy() }
     }
 
     /** Another surface took the mic: keep what we heard (as Done), otherwise go idle. */
@@ -358,14 +339,8 @@ class YapSpeechEngine(
         if (!active && !stopping) _state.value = DictationState.Idle
     }
 
-    /** Only here are recognizers destroyed: churning create/destroy leaks system session slots. */
-    fun destroy() {
-        cancel()
-        listOfNotNull(onDeviceRec, defaultRec).forEach { runCatching { it.destroy() } }
-        onDeviceRec = null
-        defaultRec = null
-        recognizer = null
-    }
+    /** The surface that dictated is going away, and its recognizers with it. */
+    fun destroy() = cancel()
 
     private fun clearCallbacks() {
         main.removeCallbacks(finishTimeout)
@@ -377,27 +352,29 @@ class YapSpeechEngine(
         (segments + partial).filter { it.isNotBlank() }.joinToString(" ").trim()
 
     /**
-     * Pick (and lazily create, once) the recognizer to use. Instances are reused for the engine's
-     * whole life: on this platform, destroying a recognizer whose start was refused leaks a session
-     * slot in the system speech service, and enough leaks make it report "busy" for everyone.
+     * Pick the recognizer to use, and create it if there isn't one to reuse. Either way it's a new
+     * generation: nothing the one before it still reports gets in.
      */
     private fun createRecognizer() {
-        runCatching { recognizer?.cancel() }
-        recognizer = null
+        recognizers.close()
         val allowed = policy()
         val gaveUp = useDefaultRecognizer || android.os.SystemClock.uptimeMillis() <= YapMic.onDeviceBusyUntil
         if (Build.VERSION.SDK_INT >= 31) {
             route = allowed.route(onDeviceUsable = SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext), onDeviceGaveUp = gaveUp)
             if (route == SpeechRoute.OnDevice) {
-                recognizer = onDeviceRec ?: runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }.getOrNull()
-                    ?.also { it.setRecognitionListener(listener); onDeviceRec = it; Log.d(TAG, "[$tag] on-device recognizer created") }
+                recognizers.open(SpeechRoute.OnDevice) {
+                    Log.d(TAG, "[$tag] creating an on-device recognizer")
+                    runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }.getOrNull()
+                }
             }
         }
         if (recognizer == null) route = allowed.route(onDeviceUsable = false)
         // The only place a recognizer that may use the network is made.
         if (route == SpeechRoute.Cloud) {
-            recognizer = defaultRec ?: runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
-                ?.also { it.setRecognitionListener(listener); defaultRec = it; Log.d(TAG, "[$tag] default recognizer created") }
+            recognizers.open(SpeechRoute.Cloud) {
+                Log.d(TAG, "[$tag] creating a default recognizer")
+                runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
+            }
         }
         _onDevice.value = route == SpeechRoute.OnDevice
     }
@@ -415,7 +392,7 @@ class YapSpeechEngine(
         if (stopping) finish() else restartSoon(250)
     }
 
-    /** End the current session (the recognizer instance is kept for reuse). */
+    /** End the current session. The recognizer is only kept for the next one if it's done with this one. */
     private fun releaseRecognizer(releaseMic: Boolean = true, stopFeed: Boolean = releaseMic) {
         if (stopFeed) audioFeed?.let { f ->
             f.onLevel = null
@@ -431,7 +408,7 @@ class YapSpeechEngine(
             macFeed.onLevel = null
             macFeed.stop()
         }
-        runCatching { recognizer?.cancel() }
+        recognizers.close()
         if (releaseMic) YapMic.release(this)
     }
 
@@ -479,6 +456,7 @@ class YapSpeechEngine(
         Log.d(TAG, "[$tag] listen segmented=$segmentedSession onDevice=${_onDevice.value} feed=$usingFeed retry=$busyRetries")
         main.removeCallbacks(readyWatchdog)
         if (!ready) main.postDelayed(readyWatchdog, 3_000)
+        recognizers.started()
         runCatching { r.startListening(intent) }
             .onFailure {
                 Log.w(TAG, "[$tag] startListening threw", it)
@@ -520,9 +498,7 @@ class YapSpeechEngine(
                 // It seems wedged: replace that one instance, once.
                 recreated = true
                 Log.d(TAG, "[$tag] recovering: recreating the $route recognizer")
-                recognizer?.let { old -> runCatching { old.destroy() } }
-                if (route == SpeechRoute.OnDevice) onDeviceRec = null else defaultRec = null
-                recognizer = null
+                recognizers.retire()
                 createRecognizer()
                 restartSoon(250)
             }
@@ -593,21 +569,19 @@ class YapSpeechEngine(
         _state.value = error
     }
 
+    private fun listenerFor(generationId: Long): RecognitionListener = SessionListener(generationId, recognizers, listener)
+
+    /** Only ever hears from the current generation. */
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             recognizerReady = true
-            recognizerHeard = true
             markReady()
         }
-        override fun onBeginningOfSpeech() {
-            recognizerHeard = true
-            markReady()
-        }
+        override fun onBeginningOfSpeech() = markReady()
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onRmsChanged(rmsdB: Float) {
-            recognizerHeard = true
             if (!ready) markReady()
             YapMic.onRawRms(this@YapSpeechEngine, rmsdB)
             val target = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
@@ -624,7 +598,6 @@ class YapSpeechEngine(
             if (!active && !stopping) return
             val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
             if (text.isNotBlank()) {
-                recognizerHeard = true
                 markReady()
                 partial = text
                 publish()
@@ -815,19 +788,6 @@ class YapSpeechEngine(
         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
         SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Language pack not installed"
         else -> "Speech recognition failed ($error)"
-    }
-
-    /** Hears nothing: for a recognizer that's done with. */
-    private object Deaf : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
-        override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() = Unit
-        override fun onError(error: Int) = Unit
-        override fun onResults(results: Bundle?) = Unit
-        override fun onPartialResults(partialResults: Bundle?) = Unit
-        override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
     private companion object {

@@ -269,7 +269,7 @@ class YapMeetingLink(
     private val payloads = object : PayloadCallback() {
         override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) {}
         override fun onPayloadReceived(id: String, payload: Payload) {
-            if (id != peerId || payload.type != Payload.Type.BYTES) return
+            if (id != peerId || isLocked || payload.type != Payload.Type.BYTES) return
             when (val m = payload.asBytes()?.let(MeetingMessage::decode) ?: return) {
                 is MeetingMessage.Hello -> {
                     peerName = m.name.ifBlank { peerName }

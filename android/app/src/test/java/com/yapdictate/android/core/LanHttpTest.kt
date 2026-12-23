@@ -57,8 +57,10 @@ class LanHttpTest {
         override fun getInputStream() = ByteArrayInputStream(ByteArray(0))
         override fun getHeaderFields() = emptyMap<String, List<String>>()
     }
-    private fun noting(opened: MutableList<Noted>, tunnel: Boolean = false, resolve: (String) -> List<InetAddress>) =
-        LanHttp(resolve, isTunnelUp = { tunnel }, open = { url -> Noted(url).also { opened += it } })
+    private val wifi = PhoneNetwork(isVpn = false, listOf(at("192.168.1.40"), at("fe80::40")))
+    private val tailscale = PhoneNetwork(isVpn = true, listOf(at("100.90.1.2"), at("fd7a:115c:a1e0::1")))
+    private fun noting(opened: MutableList<Noted>, over: PhoneNetwork? = wifi, resolve: (String) -> List<InetAddress>) =
+        LanHttp(resolve, network = { over }, open = { url -> Noted(url).also { opened += it } })
 
     private val systemProxy = ProxySelector.getDefault()
     @After fun tidy() {
@@ -93,7 +95,7 @@ class LanHttpTest {
         val opened = mutableListOf<Noted>()
         // Every address this machine really has counts as on-link; none makes a public one all right.
         for (address in listOf("18.9.22.7", "203.0.113.9", "2001:db8::1", "0.0.0.0")) {
-            val e = assertThrows(IllegalStateException::class.java) { noting(opened, tunnel = true) { listOf(at(address)) }.send(ping, "mac.example", 48391) }
+            val e = assertThrows(IllegalStateException::class.java) { noting(opened, over = tailscale) { listOf(at(address)) }.send(ping, "mac.example", 48391) }
             assertTrue(e.message, "isn't on your own network" in e.message!!)
         }
         assertEquals(0, opened.size)
@@ -107,13 +109,43 @@ class LanHttpTest {
         assertEquals("192.168.1.17", opened.single().url.host)
     }
 
-    @Test fun tailscaleNeedsItsTunnel() {
+    @Test fun tailscaleNeedsItsVpn() {
         val opened = mutableListOf<Noted>()
-        val e = assertThrows(IllegalStateException::class.java) { noting(opened, tunnel = false) { listOf(at("100.101.102.103")) }.send(ping, "100.101.102.103", 48391) }
-        assertTrue(e.message, "Turn Tailscale on" in e.message!!)
-        assertEquals(0, opened.size)
-        noting(opened, tunnel = true) { listOf(at("100.101.102.103")) }.send(ping, "100.101.102.103", 48391)
+        noting(opened, over = tailscale) { listOf(at("100.101.102.103")) }.send(ping, "100.101.102.103", 48391)
         assertEquals("100.101.102.103", opened.single().url.host)
+
+        val others = mapOf(
+            "Wi-Fi" to wifi,
+            "a carrier that uses the same range" to PhoneNetwork(isVpn = false, listOf(at("100.72.3.4"))),
+            "some other VPN" to PhoneNetwork(isVpn = true, listOf(at("10.8.0.2"))),
+            "a VPN just outside the range" to PhoneNetwork(isVpn = true, listOf(at("100.63.255.255"), at("100.128.0.1"))),
+            "a VPN with no address yet" to PhoneNetwork(isVpn = true, emptyList()),
+            "no network" to null,
+        )
+        for ((what, network) in others) {
+            val e = assertThrows(what, IllegalStateException::class.java) { noting(opened, over = network) { listOf(at("100.101.102.103")) }.send(ping, "100.101.102.103", 48391) }
+            assertTrue(what, "Turn Tailscale on" in e.message!!)
+        }
+        assertThrows("nobody said", IllegalStateException::class.java) { LanHttp(resolve = { listOf(at("100.101.102.103")) }).locate("mac.tail1234.ts.net") }
+        assertEquals(1, opened.size)
+    }
+
+    /** Switched off between two requests: the second one isn't let through on the first one's account. */
+    @Test fun theVpnIsLookedAtEveryTime() {
+        var over: PhoneNetwork? = tailscale
+        val lan = LanHttp(resolve = { listOf(at("100.101.102.103")) }, network = { over })
+        lan.locate("my-mac")
+        over = wifi
+        assertThrows(IllegalStateException::class.java) { lan.locate("my-mac") }
+    }
+
+    /** Only a phone has a ConnectivityManager, so this holds the question it's asked to the source. */
+    @Test fun androidSaysWhatIsAVpnNotTheInterfacesName() {
+        val source = File("src/main/java/com/yapdictate/android/core/LanHttp.kt").readText()
+        val asked = source.substringAfter("fun activeNetwork(")
+        for (part in listOf("manager.activeNetwork", "hasTransport(NetworkCapabilities.TRANSPORT_VPN)", "getLinkProperties(active)?.linkAddresses")) assertTrue(part, part in asked)
+        assertFalse("NetworkInterface" in source || "\"tun" in source)
+        assertTrue("network = { activeNetwork(context) }" in File("src/main/java/com/yapdictate/android/core/YapMacSyncClient.kt").readText())
     }
 
     @Test fun aProxySetOnThePhoneIsPassedBy() {

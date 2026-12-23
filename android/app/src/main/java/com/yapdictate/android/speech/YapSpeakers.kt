@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import com.yapdictate.android.core.CapturePass
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,22 +35,12 @@ data class SpeakerResult(val match: SpeakerMatch, val merged: List<String> = emp
  * recognized utterance, clustered online by cosine similarity, and matched against voices you've
  * named before so "Alex" is recognised again next time.
  */
-object YapSpeakers {
-    private const val TAG = "YapSpeakers"
-    private const val MODEL = "models/campplus_en_voxceleb_16k.onnx"
-    /** Same voice within a session, for a clip with ≥ 2 s of speech (shorter clips get a lower bar). */
-    private const val SESSION_MATCH = 0.45f
-    /** Clusters this close are the same person heard through different clips — merge them. */
-    private const val MERGE = 0.42f
-    /** Below this much speech a clip may join a voice but never starts a new one. */
-    private const val MIN_NEW_SPEAKER_SAMPLES = (YapAudioFeed.SAMPLE_RATE * 1.6).toInt()
-    /** Cap unnamed clusters per session so TV/crowd noise doesn't spawn Speaker 9..22. */
-    private const val MAX_UNNAMED_CLUSTERS = 8
-    /** Stricter bar for claiming a saved name. */
-    private const val PROFILE_MATCH = 0.55f
-    /** Less voiced audio than this can't be attributed reliably — it continues the last speaker. */
-    private const val MIN_VOICED_SAMPLES = (YapAudioFeed.SAMPLE_RATE * 0.8).toInt()
+object YapSpeakers : Speakers(log = { Log.d("YapSpeakers", it) }) {
+    const val OWNER = "You"
+}
 
+/** What [YapSpeakers] does, apart from there being one of it. */
+open class Speakers internal constructor(private val log: (String) -> Unit) {
     private val json = Json { ignoreUnknownKeys = true }
     private var extractor: SpeakerEmbeddingExtractor? = null
     private lateinit var storeFile: File
@@ -78,11 +69,9 @@ object YapSpeakers {
 
     /** The other person in a shared meeting. In memory only, for that meeting only. */
     private var guest: VoiceProfile? = null
-    private const val GUEST_ID = "guest"
-    const val OWNER = "You"
 
     /** Your own voiceprint, once you've tapped "That's me". */
-    fun ownerVoice(): List<Float>? = _profiles.value.firstOrNull { it.name == OWNER }?.embedding
+    fun ownerVoice(): List<Float>? = _profiles.value.firstOrNull { it.name == YapSpeakers.OWNER }?.embedding
 
     /** Recognise [name] by [voice]. Returns (key, old label) if they were already heard unnamed. */
     @Synchronized
@@ -130,13 +119,18 @@ object YapSpeakers {
 
     private var appContext: Context? = null
     private var modelFailed = false
+    private val modelLock = Any()
 
     /** Cheap: loads saved voices. The 30 MB model loads lazily on first use, off the main thread. */
     @Synchronized
     fun init(context: Context) {
         if (::storeFile.isInitialized) return
         appContext = context.applicationContext
-        storeFile = File(context.filesDir, "yap_store/voices.json")
+        open(File(context.filesDir, "yap_store/voices.json"))
+    }
+
+    internal fun open(store: File) {
+        storeFile = store
         _profiles.value = runCatching { json.decodeFromString<VoiceStore>(storeFile.readText()).voices }.getOrDefault(emptyList())
     }
 
@@ -149,10 +143,10 @@ object YapSpeakers {
             SpeakerEmbeddingExtractor(
                 ctx.assets,
                 SpeakerEmbeddingExtractorConfig(model = MODEL, numThreads = 2, debug = false, provider = "cpu")
-            ).also { Log.d(TAG, "speaker model loaded in ${System.currentTimeMillis() - started}ms, dim=${it.dim()}") }
+            ).also { log("speaker model loaded in ${System.currentTimeMillis() - started}ms, dim=${it.dim()}") }
         }.onFailure {
             modelFailed = true
-            Log.w(TAG, "speaker model failed to load", it)
+            Log.w("YapSpeakers", "speaker model failed to load", it)
         }.getOrNull().also { extractor = it }
     }
 
@@ -165,17 +159,47 @@ object YapSpeakers {
         publishSession()
     }
 
+    /** The model is there to tell voices apart with. */
+    internal open fun isReady(): Boolean = model() != null
+
+    /** What a voice sounds like, as numbers. The slow part, and all it does is look. */
+    internal open fun voiceprint(voiced: ShortArray): FloatArray? = runCatching {
+        val ex = model() ?: return null
+        val stream = ex.createStream()
+        try {
+            stream.acceptWaveform(FloatArray(voiced.size) { voiced[it] / 32768f }, YapAudioFeed.SAMPLE_RATE)
+            stream.inputFinished()
+            if (!ex.isReady(stream)) null else normalize(ex.compute(stream))
+        } finally {
+            stream.release()
+        }
+    }.getOrNull()
+
     /**
      * Who said this? Call off the main thread with the audio captured since the previous
-     * utterance. Returns null only when the model isn't available, or once it's no longer [wanted].
-     * That's asked again after the slow part, before anything is learned from the voice.
+     * utterance. Returns null only when the model isn't available, or once [pass] is over.
+     *
+     * Listening to the voice changes nothing. Everything that's learned from it, in this session and
+     * in the saved voices, is learned in one step that [pass] allows: Privacy Lock comes on either
+     * before it, and then nothing is, or after it.
+     *
+     * Locks are always taken in this order: the pass's, then this object's. The model has its own.
      */
-    @Synchronized
-    fun identify(pcm: ShortArray, bearing: Bearing? = null, wanted: () -> Boolean = { true }): SpeakerResult? {
-        val ex = model() ?: return null
-        val voiced = voicedOnly(pcm)
+    fun identify(pcm: ShortArray, bearing: Bearing? = null, pass: CapturePass): SpeakerResult? {
+        if (!pass.isOpen) return null
         val lag = bearing?.takeIf { it.confidence >= MicDirection.MIN_CONFIDENCE }?.lag
-        if (voiced.size < MIN_VOICED_SAMPLES) {
+        val voiced = voicedOnly(pcm)
+        val embedding = synchronized(modelLock) {
+            if (!isReady()) return null
+            if (voiced.size < MIN_VOICED_SAMPLES) null else voiceprint(voiced)
+        }
+        return pass.keep { attribute(voiced.size, embedding, lag) }
+    }
+
+    /** Settles whose voice it was, and learns from it. Only ever called with the pass's permission. */
+    @Synchronized
+    private fun attribute(voicedSamples: Int, embedding: FloatArray?, lag: Float?): SpeakerResult? {
+        if (voicedSamples < MIN_VOICED_SAMPLES) {
             // Too short to know the voice (a "yeah", "ok"). Direction can still say who it was;
             // otherwise treat it as the same person still talking.
             val byDirection = lag?.let { l -> clusters[nearestDirection(clusters.map { it.lag }, l) ?: return@let null] }
@@ -183,20 +207,8 @@ object YapSpeakers {
             if (byDirection != null) lastKey = who.key
             return SpeakerResult(SpeakerMatch(who.key, who.label))
         }
-        val seconds = voiced.size / YapAudioFeed.SAMPLE_RATE.toFloat()
-        val embedding = runCatching {
-            val stream = ex.createStream()
-            try {
-                val f = FloatArray(voiced.size) { voiced[it] / 32768f }
-                stream.acceptWaveform(f, YapAudioFeed.SAMPLE_RATE)
-                stream.inputFinished()
-                if (!ex.isReady(stream)) null else normalize(ex.compute(stream))
-            } finally {
-                stream.release()
-            }
-        }.getOrNull() ?: return clusters.firstOrNull { it.key == lastKey }?.let { SpeakerResult(SpeakerMatch(it.key, it.label)) }
-
-        if (!wanted()) return null
+        val seconds = voicedSamples / YapAudioFeed.SAMPLE_RATE.toFloat()
+        if (embedding == null) return clusters.firstOrNull { it.key == lastKey }?.let { SpeakerResult(SpeakerMatch(it.key, it.label)) }
 
         // 1) Someone already heard this session?
         fun score(c: Cluster) = cosine(c.centroid, embedding) + directionBonus(c.lag, lag)
@@ -205,7 +217,7 @@ object YapSpeakers {
         // 2) A voice you've named before, or the other phone's owner?
         val bestProfile = (_profiles.value + listOfNotNull(guest)).maxByOrNull { cosine(it.embedding.toFloatArray(), embedding) }
         val profileScore = bestProfile?.let { cosine(it.embedding.toFloatArray(), embedding) } ?: -1f
-        Log.d(TAG, "voiced=${voiced.size / 16}ms session=${bestSession?.label}:${"%.2f".format(sessionScore)} profile=${bestProfile?.name}:${"%.2f".format(profileScore)}")
+        log("voiced=${voicedSamples / 16}ms session=${bestSession?.label}:${"%.2f".format(sessionScore)} profile=${bestProfile?.name}:${"%.2f".format(profileScore)}")
 
         // Short clips carry less voice evidence, so they match more leniently and can't found a voice.
         val sessionBar = when {
@@ -213,7 +225,7 @@ object YapSpeakers {
             seconds >= 1.2f -> SESSION_MATCH - 0.1f
             else -> SESSION_MATCH - 0.15f
         }
-        val canStartNew = voiced.size >= MIN_NEW_SPEAKER_SAMPLES
+        val canStartNew = voicedSamples >= MIN_NEW_SPEAKER_SAMPLES
         val unnamedCount = clusters.count { it.profileId == null && it.label.startsWith("Speaker ") }
         val cluster = when {
             bestSession != null && sessionScore >= sessionBar -> bestSession.also { absorb(it, embedding, seconds) }
@@ -248,7 +260,7 @@ object YapSpeakers {
                 }
                 clusters.remove(other)
                 gone += other.key
-                Log.d(TAG, "merged ${other.label} into ${target.label}")
+                log("merged ${other.label} into ${target.label}")
             }
         }
         return gone
@@ -260,7 +272,7 @@ object YapSpeakers {
         for (i in clusters.indices) for (j in i + 1 until clusters.size) {
             parts += "${clusters[i].label}~${clusters[j].label}=${"%.2f".format(cosine(clusters[i].centroid, clusters[j].centroid))}"
         }
-        Log.d(TAG, "pairs ${parts.joinToString(" ")}")
+        log("pairs ${parts.joinToString(" ")}")
     }
 
     private fun newCluster(embedding: FloatArray?): SpeakerMatch {
@@ -386,5 +398,22 @@ object YapSpeakers {
         var s = 0f
         for (i in a.indices) s += a[i] * b[i]
         return s
+    }
+
+    private companion object {
+        const val MODEL = "models/campplus_en_voxceleb_16k.onnx"
+        /** Same voice within a session, for a clip with ≥ 2 s of speech (shorter clips get a lower bar). */
+        const val SESSION_MATCH = 0.45f
+        /** Clusters this close are the same person heard through different clips — merge them. */
+        const val MERGE = 0.42f
+        /** Below this much speech a clip may join a voice but never starts a new one. */
+        const val MIN_NEW_SPEAKER_SAMPLES = (YapAudioFeed.SAMPLE_RATE * 1.6).toInt()
+        /** Cap unnamed clusters per session so TV/crowd noise doesn't spawn Speaker 9..22. */
+        const val MAX_UNNAMED_CLUSTERS = 8
+        /** Stricter bar for claiming a saved name. */
+        const val PROFILE_MATCH = 0.55f
+        /** Less voiced audio than this can't be attributed reliably — it continues the last speaker. */
+        const val MIN_VOICED_SAMPLES = (YapAudioFeed.SAMPLE_RATE * 0.8).toInt()
+        const val GUEST_ID = "guest"
     }
 }

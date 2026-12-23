@@ -1,11 +1,13 @@
 package com.yapdictate.android.core
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
-import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -15,7 +17,7 @@ import java.net.UnknownHostException
 internal enum class SyncPlace {
     /** This phone, or a private, unique-local or link-local range: no router passes these on to the internet. */
     Lan,
-    /** 100.64.0.0/10. Tailscale's, but only while its tunnel is up; otherwise it's the mobile carrier's. */
+    /** 100.64.0.0/10. Tailscale's, but only while its VPN is on; otherwise it's the mobile carrier's. */
     Tailnet,
     /** Anywhere else, even when it happens to be on the network the phone is on. */
     Public,
@@ -48,7 +50,8 @@ internal fun placeOf(address: InetAddress): SyncPlace {
  */
 internal class LanHttp(
     private val resolve: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
-    private val isTunnelUp: () -> Boolean = ::hasTailnetAddress,
+    /** What Yap's traffic goes over right now, if that's known. Without it, Tailscale's addresses are refused. */
+    private val network: () -> PhoneNetwork? = { null },
     /** Whether this phone lets Yap reach an address on the Wi-Fi network. */
     private val mayReach: (InetAddress) -> Boolean = { true },
     private val open: (URL) -> HttpURLConnection = { it.openConnection(Proxy.NO_PROXY) as HttpURLConnection },
@@ -66,7 +69,7 @@ internal class LanHttp(
         val places = found.map { it to placeOf(it) }
         val lan = places.filter { it.second == SyncPlace.Lan }.map { it.first }
         val tailnet = places.filter { it.second == SyncPlace.Tailnet }.map { it.first }
-        val usable = lan + if (tailnet.isNotEmpty() && isTunnelUp()) tailnet else emptyList()
+        val usable = lan + if (tailnet.isNotEmpty() && network()?.isTailnet == true) tailnet else emptyList()
         return usable.minByOrNull { if (it is Inet4Address) 0 else if (it.isLinkLocalAddress) 2 else 1 }
             ?: error(
                 if (tailnet.isNotEmpty()) "\"$name\" is a Tailscale address. Turn Tailscale on on this phone, then try again."
@@ -116,10 +119,21 @@ internal class LanHttp(
     }
 }
 
-/** Tailscale is on: one of this phone's VPN tunnels has an address of its own in that range. */
-private fun hasTailnetAddress(): Boolean = runCatching {
-    NetworkInterface.getNetworkInterfaces().toList().any { net ->
-        // A mobile network may hand out the same range, on an interface of its own kind.
-        net.isUp && net.name.startsWith("tun") && net.inetAddresses.toList().any { placeOf(it) == SyncPlace.Tailnet }
-    }
-}.getOrDefault(false)
+/** The network an app's traffic goes over. */
+internal data class PhoneNetwork(val isVpn: Boolean, val addresses: List<InetAddress>) {
+    /** A VPN that gave this phone an address in Tailscale's range. A carrier may hand those out too, but not as a VPN. */
+    val isTailnet get() = isVpn && addresses.any { placeOf(it) == SyncPlace.Tailnet }
+}
+
+/**
+ * The network Android uses for Yap at this moment. That's the VPN whenever one is on for Yap; when
+ * Yap is left out of it, it's the Wi-Fi or mobile network that Yap's connections would really take.
+ */
+internal fun activeNetwork(context: Context): PhoneNetwork? = runCatching {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+    val active = manager.activeNetwork ?: return null
+    PhoneNetwork(
+        isVpn = manager.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+        addresses = manager.getLinkProperties(active)?.linkAddresses.orEmpty().map { it.address },
+    )
+}.getOrNull()

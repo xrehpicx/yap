@@ -571,7 +571,10 @@ class YapMacSyncClient(
         }
     )
 
-    private val lan = LanHttp(mayReach = { hasLocalNetworkAccess || !isLocalNetworkHost(it.hostAddress.orEmpty()) })
+    private val lan = LanHttp(
+        network = { activeNetwork(context) },
+        mayReach = { hasLocalNetworkAccess || !isLocalNetworkHost(it.hostAddress.orEmpty()) },
+    )
 
     private fun http(request: MacRequest, host: String, port: Int): MacAnswer {
         // Without it, looking up a .local name fails before the address is known.

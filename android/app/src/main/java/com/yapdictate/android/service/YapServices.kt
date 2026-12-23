@@ -176,11 +176,10 @@ class YapAmbientService : Service() {
                     val endMs = at - (now - to) * 1000 / YapAudioFeed.SAMPLE_RATE
                     val startMs = endMs - (to - from) * 1000 / YapAudioFeed.SAMPLE_RATE
                     scope.launch(speakerThread) {
-                        // Learning a voice is keeping something too.
                         if (!pass.isOpen) return@launch
                         val bearing = second?.let { MicDirection.estimate(pcm, it) }
                         Log.d("YapDirection", "lag=${bearing?.lag} confidence=${bearing?.confidence} second=${second != null}")
-                        val result = YapSpeakers.identify(pcm, bearing, wanted = { pass.isOpen })
+                        val result = YapSpeakers.identify(pcm, bearing, pass)
                         val loudness = YapSpeakers.loudness(pcm)
                         launch(Dispatchers.Main) {
                             val who = result?.match

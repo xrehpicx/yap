@@ -63,6 +63,37 @@ class CapturePassTest {
         assertTrue(pass.isOpen)
     }
 
+    /** [CapturePass.end] and a save take turns too, whoever calls it. */
+    @Test fun endingWaitsForWhatsBeingSaved() {
+        val pass = repo.openCapture()!!
+        val saving = CountDownLatch(1)
+        val carryOn = CountDownLatch(1)
+        val saver = thread { pass.keep { saving.countDown(); carryOn.await(); repo.addTurn("halfway") } }
+        saving.await()
+        var savedByTheEnd: List<String>? = null
+        val ender = thread { pass.end(); savedByTheEnd = heard() }
+        ender.join(200)
+        assertTrue("it ended in the middle of a save", ender.isAlive)
+        carryOn.countDown()
+        listOf(saver, ender).forEach { it.join() }
+        assertEquals(listOf("halfway"), savedByTheEnd)
+        assertNull(pass.keep { repo.addTurn("late") })
+    }
+
+    @Test fun nothingIsSavedOnceEndHasReturned() {
+        repeat(50) { round ->
+            val pass = repo.openCapture()!!
+            val going = CountDownLatch(1)
+            val speaking = thread { repeat(40) { i -> pass.keep { repo.addTurn("$round-$i") }; if (i == 3) going.countDown() } }
+            going.await()
+            pass.end()
+            val atTheEnd = repo.turns.value.size
+            speaking.join()
+            assertEquals(atTheEnd, repo.turns.value.size)
+            repo.clearTimeline()
+        }
+    }
+
     /** The lock waits for a turn that's being written, and no turn gets in behind it. */
     @Test fun theLockAndATurnCantCross() {
         repeat(50) { round ->
