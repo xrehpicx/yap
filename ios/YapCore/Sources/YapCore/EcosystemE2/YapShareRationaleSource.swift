@@ -93,22 +93,24 @@ public enum YapShareRationaleSource {
 public enum YapShareRationaleSettler {
     /// Returns whether anything was decided.
     ///
-    /// While Privacy Lock is on, or there is no telling, nothing is: an item saved before the lock
-    /// went on waits until it is off again. One that was saved under it has been refused already,
-    /// by the share sheet.
+    /// While Privacy Lock is on, or there is no telling, nothing is. Once it is off again, an item
+    /// saved before it went on is refused: what was said under the lock is among the turns by then,
+    /// and only the item itself still tells that there was one (`privacyLockGeneration`). One that
+    /// was saved under it has been refused already, by the share sheet.
     ///
     /// - Parameters:
-    ///   - isUnlocked: whether Privacy Lock is known to be off, now. Asked again for each item, and
-    ///     once more before its words are written down.
+    ///   - unlockedGeneration: `YapSharedStore.confirmedUnlockedGeneration`, now. Asked again for
+    ///     each item, and once more before its words are written down.
     ///   - isStillThere: whether the item is still in the inbox. Asked after its words are written
     ///     down: of one that was deleted meanwhile they go again.
     ///   - turns: only asked for when there is an item to decide about.
+    ///   - lockedSpans: when Privacy Lock was on, for the words from before the save.
     @discardableResult
     public static func settle(
         _ items: [YapShareInboxItem],
         in rationales: YapShareRationaleStore,
         now: Date = Date(),
-        isUnlocked: () -> Bool,
+        unlockedGeneration: () -> UInt64?,
         isStillThere: (UUID) -> Bool = { _ in true },
         turns: () -> [YapTranscriptTurn],
         meetings: () -> [YapMeetingSession] = { [] },
@@ -118,12 +120,17 @@ public enum YapShareRationaleSettler {
         let due = items.filter {
             YapShareRationaleSource.isDue(savedAt: $0.createdAt, now: now) && rationales.load(id: $0.id) == nil
         }
-        guard !due.isEmpty, isUnlocked() else { return false }
+        guard !due.isEmpty, unlockedGeneration() != nil else { return false }
         let spoken = turns(), recorded = meetings()
         var decided = false
         for item in due {
-            let isOpen = isUnlocked()
-            guard isOpen else { break }
+            guard let generation = unlockedGeneration() else { break }
+            guard item.privacyLockGeneration == generation else {
+                guard (try? rationales.refuse(id: item.id)) != nil else { continue }
+                decided = true
+                if !isStillThere(item.id) { try? rationales.remove(id: item.id) }
+                continue
+            }
             let heard = YapShareRationaleSource.heard(
                 around: item.createdAt, turns: spoken, meetings: recorded, lockedSpans: lockedSpans, calendar: calendar
             )
@@ -133,10 +140,10 @@ public enum YapShareRationaleSettler {
                 urls: item.canonicalURL.map { [$0] } ?? [],
                 nearby: heard.map(\.moment),
                 // There is no vault on this iPhone.
-                locks: YapTapeLocks(privacyLocked: !isOpen, vaultLocked: false),
+                locks: YapTapeLocks(privacyLocked: false, vaultLocked: false),
                 isSensitiveMoment: false
             )
-            guard isUnlocked() else { break }
+            guard unlockedGeneration() == generation else { break }
             let reach = YapSavedItemRationaleAttacher.windowSeconds
             let quotable = heard.filter { entry in
                 let start = entry.moment.startedAt.timeIntervalSince(item.createdAt)

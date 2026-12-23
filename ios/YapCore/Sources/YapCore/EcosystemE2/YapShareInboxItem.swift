@@ -194,6 +194,10 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
     public var heardTerms: [String] { didSet { heardTerms = Self.terms(heardTerms) } }
     /// Tells two shared files apart, or one shared twice (`YapShareInboxStore.fingerprint`).
     public var contentFingerprint: String?
+    /// `YapSharedStore.confirmedUnlockedGeneration` as it was saved. Once that is another one,
+    /// Privacy Lock has been on since. `nil` when it was on, or that was not written down: nothing
+    /// that was said is quoted for it then.
+    public internal(set) var privacyLockGeneration: UInt64?
 
     /// Where its files go, and how they are protected.
     public var storage: YapShareFileStorage { .standard }
@@ -228,7 +232,8 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
         ambientWasRunning: Bool? = nil,
         enrichmentState: YapShareEnrichmentState = .pending,
         heardTerms: [String] = [],
-        contentFingerprint: String? = nil
+        contentFingerprint: String? = nil,
+        privacyLockGeneration: UInt64? = nil
     ) throws {
         self.id = id
         self.createdAt = createdAt
@@ -265,6 +270,7 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
         self.enrichmentState = enrichmentState
         self.heardTerms = Self.terms(heardTerms)
         self.contentFingerprint = contentFingerprint
+        self.privacyLockGeneration = privacyLockGeneration
     }
 
     /// Says where the item's files are, once they are written.
@@ -340,6 +346,8 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
         }
         heardTerms += newer.heardTerms
         contentFingerprint = contentFingerprint ?? newer.contentFingerprint
+        // The lock was on between the two.
+        if newer.privacyLockGeneration != privacyLockGeneration { privacyLockGeneration = nil }
     }
 
     // MARK: Coding
@@ -348,7 +356,7 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
         case id, createdAt, mediaKind, platform, canonicalURL, title, optionalNote
         case localRelativeMediaPath, localRelativeThumbnailPath, ocrText, transcriptText
         case ambientSessionID, ambientWasRunning, savedToPhotos, enrichmentState, heardTerms
-        case contentFingerprint, storage
+        case contentFingerprint, privacyLockGeneration, storage
         case audioTranscriptText, highlightQuote, voiceNoteTurns, needsOnDeviceAudioTranscription, needsOnDeviceOCR
         case voiceCaptionRelativeAudioPath, voiceCaptionTranscript, voiceCaptionDurationSeconds
     }
@@ -386,7 +394,8 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
             ambientWasRunning: try? c.decodeIfPresent(Bool.self, forKey: .ambientWasRunning),
             enrichmentState: string(.enrichmentState).flatMap(YapShareEnrichmentState.init) ?? .pending,
             heardTerms: (try? c.decodeIfPresent([String].self, forKey: .heardTerms)) ?? [],
-            contentFingerprint: string(.contentFingerprint)
+            contentFingerprint: string(.contentFingerprint),
+            privacyLockGeneration: (try? c.decodeIfPresent(UInt64.self, forKey: .privacyLockGeneration)) ?? nil
         )
     }
 
@@ -417,6 +426,7 @@ public struct YapShareInboxItem: Identifiable, Codable, Equatable, Sendable {
         try c.encode(enrichmentState, forKey: .enrichmentState)
         try c.encode(heardTerms, forKey: .heardTerms)
         try c.encodeIfPresent(contentFingerprint, forKey: .contentFingerprint)
+        try c.encodeIfPresent(privacyLockGeneration, forKey: .privacyLockGeneration)
         try c.encode(storage, forKey: .storage)
     }
 

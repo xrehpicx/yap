@@ -66,11 +66,17 @@ final class YapShareIntake: @unchecked Sendable {
     /// Saves it, with what the user wrote about it. Returns the ones that could not be, to try
     /// again.
     func save(_ staged: YapStagedShare, note: String) async -> [YapShareInboxItem] {
+        // First of all: if Privacy Lock comes on from here on, Yap can tell by this, also after it
+        // was started again.
+        let generation = store.confirmedUnlockedGeneration
         let now = Date()
         var left: [YapShareInboxItem] = []
         for (index, item) in staged.items.enumerated() {
             do {
-                let result = try inbox.save(YapShareIntakePlan.item(item, savedAt: now, index: index, note: note)) { id in
+                let saved = YapShareIntakePlan.item(
+                    item, savedAt: now, index: index, note: note, privacyLockGeneration: generation
+                )
+                let result = try inbox.save(saved) { id in
                     // Before the item itself is written: one that is there without this would be
                     // given the words that were being said around it.
                     if !store.isPrivacyLockConfirmedOff() { try rationales.refuse(id: id) }

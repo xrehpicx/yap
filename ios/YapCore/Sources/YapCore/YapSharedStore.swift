@@ -267,7 +267,9 @@ public final class YapSharedStore: @unchecked Sendable {
         rememberDeletedTurns(removed)
     }
 
-    public func deleteTurn(id: UUID) {
+    /// Returns what `deleteTurns(ids:)` does.
+    @discardableResult
+    public func deleteTurn(id: UUID) -> [UUID] {
         deleteTurns(ids: [id])
     }
 
@@ -276,8 +278,12 @@ public final class YapSharedStore: @unchecked Sendable {
     /// The other device's version of a deleted sentence goes with it, or what the user just
     /// deleted would come back in other words. One that is part of a meeting recorded here
     /// stays, as a turn of its own: it is in that meeting's transcript, which was not deleted.
-    public func deleteTurns(ids: [UUID]) {
-        guard !ids.isEmpty else { return }
+    ///
+    /// Returns every turn that is gone, `ids` and those other versions: whatever was made out of
+    /// any of them has to go too.
+    @discardableResult
+    public func deleteTurns(ids: [UUID]) -> [UUID] {
+        guard !ids.isEmpty else { return [] }
         var removing = Set(ids)
         let turns = loadTurns()
         let copies = turns.filter { turn in
@@ -292,6 +298,7 @@ public final class YapSharedStore: @unchecked Sendable {
             return kept
         })
         rememberDeletedTurns(ids + copies)
+        return ids + copies
     }
 
     /// Takes back turns a sync brought, and nothing else: they are gone, and no later sync brings
@@ -382,6 +389,16 @@ public final class YapSharedStore: @unchecked Sendable {
     public func isPrivacyLockConfirmedOff() -> Bool {
         if case .off = savedPrivacyLock() { return true }
         return false
+    }
+
+    /// `YapSettings.privacyLockGeneration` as it is saved, while Privacy Lock is confirmed to be off.
+    /// `nil` when it is on or there is no telling.
+    ///
+    /// The same number later on means that the lock has not been on in between, whichever process
+    /// asks and however often Yap was started since. One that cannot go up any more says nothing.
+    public var confirmedUnlockedGeneration: UInt64? {
+        guard case .off(let generation) = savedPrivacyLock(), generation < .max else { return nil }
+        return generation
     }
 
     /// What the saved settings say of Privacy Lock.

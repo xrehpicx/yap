@@ -3959,9 +3959,9 @@ final class YapAppModel: ObservableObject {
     }
 
     func deleteTurn(_ turn: YapTranscriptTurn) {
-        store.deleteTurn(id: turn.id)
-        YapOfflineTranslationService.shared.forget(turns: [turn.id])
-        YapShareInboxCoordinator.shared.forget(turns: [turn.id])
+        let gone = store.deleteTurn(id: turn.id)
+        YapOfflineTranslationService.shared.forget(turns: gone)
+        YapShareInboxCoordinator.shared.forget(turns: gone)
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()
@@ -3970,9 +3970,9 @@ final class YapAppModel: ObservableObject {
 
     /// Removes several turns at once: a whole Ambient moment.
     func deleteTurns(_ removing: [YapTranscriptTurn]) {
-        store.deleteTurns(ids: removing.map(\.id))
-        YapOfflineTranslationService.shared.forget(turns: removing.map(\.id))
-        YapShareInboxCoordinator.shared.forget(turns: removing.map(\.id))
+        let gone = store.deleteTurns(ids: removing.map(\.id))
+        YapOfflineTranslationService.shared.forget(turns: gone)
+        YapShareInboxCoordinator.shared.forget(turns: gone)
         turns = store.loadTurns()
         // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
         // is no meeting's here, goes with it all the same.
@@ -4908,7 +4908,15 @@ final class YapAppModel: ObservableObject {
     func setPrivacyLockEnabled(_ enabled: Bool) {
         adoptStoredSettingsIfWaiting()
         let effects = YapPrivacyLock.effects(wasEnabled: settings.privacyLockEnabled, isEnabled: enabled)
-        guard effects.changed else { return }
+        guard effects.changed else {
+            // Off here, and on in what is hidden all the same: the saved copies do not agree. Being
+            // told that it is off is what settles it, and both are written again.
+            if !enabled, YapVisualCaptureService.shared.isPrivacyLocked {
+                retrySettingsSave(unless: store.saveSettings(settings))
+                YapVisualCaptureService.shared.refreshPrivacyLock()
+            }
+            return
+        }
         var next = settings
         next.privacyLockEnabled = enabled
         var isSaved = false

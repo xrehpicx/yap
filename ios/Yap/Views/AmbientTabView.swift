@@ -65,8 +65,11 @@ struct AmbientTabView: View {
         !model.turns.isEmpty || !model.bookmarks.isEmpty || !visual.moments.isEmpty || !library.savedCards.isEmpty
     }
 
+    /// Either says that it is on: the app's settings, or the saved ones, which count as locked when
+    /// they cannot be read or do not agree. The photos and their text go by it, as what was shared
+    /// does.
     private var isPrivacyLocked: Bool {
-        model.settings.privacyLockEnabled
+        model.settings.privacyLockEnabled || visual.isPrivacyLocked
     }
 
     private var todayKey: String {

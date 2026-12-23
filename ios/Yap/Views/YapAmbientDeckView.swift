@@ -122,7 +122,8 @@ struct YapAmbientDeckData {
 
     @MainActor
     init(model: YapAppModel, visual: YapVisualCaptureService, now: Date = Date()) {
-        let isLocked = model.settings.privacyLockEnabled
+        // As the timeline under it has it (`AmbientTabView`).
+        let isLocked = model.settings.privacyLockEnabled || visual.isPrivacyLocked
         self.isLocked = isLocked
         if model.activeMeeting != nil {
             phase = .meeting(isPaused: model.isMeetingPaused)

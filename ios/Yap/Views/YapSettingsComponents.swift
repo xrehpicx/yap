@@ -176,7 +176,10 @@ extension YapAppModel {
             YapSettingsTuningCache.save(next.tuning, in: store)
         }
         setHardwareDeckStyle(next.settings.hardwareDeckStyle)
-        setPrivacyLockEnabled(next.settings.privacyLockEnabled)
+        // Only when it was switched: told that it is off, it goes off in every saved copy.
+        if next.settings.privacyLockEnabled != before.settings.privacyLockEnabled {
+            setPrivacyLockEnabled(next.settings.privacyLockEnabled)
+        }
         setAmbientAlerts(next.settings.ambientAlerts)
         if settings != next.settings {
             settings = next.settings

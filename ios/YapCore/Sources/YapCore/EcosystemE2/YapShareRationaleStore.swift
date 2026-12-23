@@ -8,8 +8,8 @@ public struct YapShareRationaleRecord: Identifiable, Codable, Equatable, Sendabl
         case quoted
         /// Nothing was said around it, or nothing that may be quoted.
         case silent
-        /// Privacy Lock was on, or could not be ruled out, as it was saved. It stays that way when
-        /// the lock goes off.
+        /// Privacy Lock was on, or could not be ruled out, as it was saved or at any time from then
+        /// until it was decided about. It stays that way when the lock goes off.
         case refused
     }
 

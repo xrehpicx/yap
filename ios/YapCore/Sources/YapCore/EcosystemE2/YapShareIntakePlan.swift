@@ -210,10 +210,16 @@ public enum YapShareIntakePlan {
     /// An item as it is saved, once the user says so: from then on it is that old. What they wrote
     /// goes before what Yap has to say of it.
     ///
-    /// - Parameter index: items saved together are a millisecond apart, and stay in their order.
-    public static func item(_ item: YapShareInboxItem, savedAt: Date, index: Int, note: String) -> YapShareInboxItem {
+    /// - Parameters:
+    ///   - index: items saved together are a millisecond apart, and stay in their order.
+    ///   - privacyLockGeneration: `YapSharedStore.confirmedUnlockedGeneration`, asked before it is
+    ///     saved and not after: a lock that comes on meanwhile is then one that came on since.
+    public static func item(
+        _ item: YapShareInboxItem, savedAt: Date, index: Int, note: String, privacyLockGeneration: UInt64?
+    ) -> YapShareInboxItem {
         var item = item
         item.createdAt = savedAt.addingTimeInterval(Double(index) / 1_000)
+        item.privacyLockGeneration = privacyLockGeneration
         item.optionalNote = [line(note).map { String($0.prefix(YapShareInboxItem.noteLimit - 60)) }, item.optionalNote]
             .compactMap { $0 }.joined(separator: " · ")
         return item

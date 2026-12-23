@@ -48,17 +48,39 @@ final class YapShareExtensionWiringTests: XCTestCase {
         )
     }
 
-    private func link(_ string: String = "https://example.com/a", at offset: TimeInterval = 0) throws -> YapShareInboxItem {
-        try YapShareInboxItem(createdAt: noon.addingTimeInterval(offset), mediaKind: .link, canonicalURL: XCTUnwrap(URL(string: string)))
+    private func link(
+        _ string: String = "https://example.com/a", at offset: TimeInterval = 0, generation: UInt64? = 0
+    ) throws -> YapShareInboxItem {
+        try YapShareInboxItem(
+            createdAt: noon.addingTimeInterval(offset), mediaKind: .link, canonicalURL: XCTUnwrap(URL(string: string)),
+            privacyLockGeneration: generation
+        )
+    }
+
+    /// Yap's settings and turns as a process that was just started finds them.
+    private func startedStore() throws -> YapSharedStore {
+        let suite = "yap.share-lock.\(root.lastPathComponent)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return YapSharedStore(
+            customContainerURL: root.appendingPathComponent("container"), customDefaults: defaults, enableDarwinNotifications: false
+        )
+    }
+
+    private func setLock(_ isOn: Bool, in store: YapSharedStore) {
+        var settings = store.loadSettings()
+        settings.privacyLockEnabled = isOn
+        XCTAssertTrue(store.saveSettings(settings))
     }
 
     @discardableResult
     private func settle(
-        _ item: YapShareInboxItem, after seconds: TimeInterval, turns: [YapTranscriptTurn], isUnlocked: () -> Bool = { true },
+        _ item: YapShareInboxItem, after seconds: TimeInterval, turns: [YapTranscriptTurn],
+        unlockedGeneration: () -> UInt64? = { 0 },
         lockedSpans: [ClosedRange<Date>] = []
     ) -> Bool {
         YapShareRationaleSettler.settle(
-            [item], in: rationales, now: noon.addingTimeInterval(seconds), isUnlocked: isUnlocked,
+            [item], in: rationales, now: noon.addingTimeInterval(seconds), unlockedGeneration: unlockedGeneration,
             turns: { turns }, lockedSpans: lockedSpans, calendar: utc
         )
     }
@@ -113,10 +135,11 @@ final class YapShareExtensionWiringTests: XCTestCase {
         XCTAssertEqual(items.map(\.optionalNote), ["Photo over 25 MB, not kept in Yap", "PDF over 50 MB, not kept in Yap"])
         XCTAssertTrue(items.allSatisfy(YapShareIntakePlan.isMissingItsFile))
         XCTAssertEqual(items[1].title, "Lease")
-        let saved = YapShareIntakePlan.item(items[0], savedAt: noon, index: 2, note: " the \n roof ")
+        let saved = YapShareIntakePlan.item(items[0], savedAt: noon, index: 2, note: " the \n roof ", privacyLockGeneration: 7)
+        XCTAssertEqual(saved.privacyLockGeneration, 7)
         XCTAssertEqual(saved.optionalNote, "the roof · Photo over 25 MB, not kept in Yap")
         XCTAssertEqual(saved.createdAt.timeIntervalSince(noon), 0.002, accuracy: 1e-6)
-        let long = YapShareIntakePlan.item(items[0], savedAt: noon, index: 0, note: String(repeating: "a", count: 900))
+        let long = YapShareIntakePlan.item(items[0], savedAt: noon, index: 0, note: String(repeating: "a", count: 900), privacyLockGeneration: nil)
         XCTAssertTrue(try XCTUnwrap(long.optionalNote).hasSuffix("not kept in Yap"))
     }
 
@@ -257,11 +280,17 @@ final class YapShareExtensionWiringTests: XCTestCase {
 
     func testWhatWasSaidWhilePrivacyLockWasOnIsNotQuoted() throws {
         let item = try link()
-        let turns = [turn("Before the lock we liked this one", at: -8), turn("SECRET under the lock", at: 6)]
-        let locked = noon.addingTimeInterval(5)...noon.addingTimeInterval(25)
-        XCTAssertEqual(YapShareRationaleSource.moments(around: noon, turns: turns, lockedSpans: [locked]).map(\.isSuppressed), [false, true])
+        let turns = [turn("SECRET under the lock", at: -12), turn("After the lock we liked this one", at: -4)]
+        let locked = noon.addingTimeInterval(-15)...noon.addingTimeInterval(-6)
+        XCTAssertEqual(YapShareRationaleSource.moments(around: noon, turns: turns, lockedSpans: [locked]).map(\.isSuppressed), [true, false])
         XCTAssertTrue(settle(item, after: 40, turns: turns, lockedSpans: [locked]))
-        XCTAssertEqual(rationales.load(id: item.id)?.rationale?.text, "Before the lock we liked this one")
+        XCTAssertEqual(rationales.load(id: item.id)?.rationale?.text, "After the lock we liked this one")
+
+        // The lock came off just before the save, and Yap was started again since: nobody can say
+        // any more when it was on, so nothing from before that is quoted.
+        let other = try link("https://example.com/b")
+        XCTAssertTrue(settle(other, after: 40, turns: turns, lockedSpans: [.distantPast...noon.addingTimeInterval(20)]))
+        XCTAssertEqual(rationales.load(id: other.id)?.outcome, .silent)
     }
 
     /// Two turns whose estimated lengths overlap are still quoted one after the other.
@@ -295,17 +324,88 @@ final class YapShareExtensionWiringTests: XCTestCase {
         let words = [turn("This is the sofa I meant", at: -4)]
         var asked = false
         XCTAssertFalse(YapShareRationaleSettler.settle(
-            [item], in: rationales, now: noon.addingTimeInterval(40), isUnlocked: { false }, turns: { asked = true; return words }
+            [item], in: rationales, now: noon.addingTimeInterval(40), unlockedGeneration: { nil }, turns: { asked = true; return words }
         ))
         XCTAssertFalse(asked, "under the lock the turns are not read")
         XCTAssertNil(rationales.load(id: item.id))
-        // Nor when it comes on while the words are being picked.
-        var answers = [true, true, false]
-        XCTAssertFalse(settle(item, after: 40, turns: words, isUnlocked: { answers.removeFirst() }))
+        // Nor when it comes on while the words are being picked, and also if it is off again by then.
+        for last in [nil, 1] as [UInt64?] {
+            var answers: [UInt64?] = [0, 0, last]
+            XCTAssertFalse(settle(item, after: 40, turns: words, unlockedGeneration: { answers.removeFirst() }))
+            XCTAssertNil(rationales.load(id: item.id))
+        }
+        // Off again, it never gets them.
+        XCTAssertTrue(settle(item, after: 400, turns: words, unlockedGeneration: { 1 }))
+        XCTAssertEqual(rationales.load(id: item.id), .refused(id: item.id))
+        XCTAssertFalse(settle(item, after: 500, turns: words))
+    }
+
+    /// Saved with the lock off, which then goes on, is talked under, and goes off again. Yap is
+    /// started anew in between, and has nothing in memory of when that was.
+    func testALockThatWasOnSinceTheSaveIsKnownAfterYapWasStartedAgain() throws {
+        let before = try startedStore()
+        setLock(false, in: before)
+        let generation = try XCTUnwrap(before.confirmedUnlockedGeneration)
+        let item = YapShareIntakePlan.item(
+            try link(), savedAt: noon, index: 0, note: "", privacyLockGeneration: before.confirmedUnlockedGeneration
+        )
+        let kept = YapShareIntakePlan.item(
+            try link("https://example.com/kept"), savedAt: noon, index: 1, note: "", privacyLockGeneration: generation
+        )
+        try inbox.save(item)
+        try inbox.save(kept)
+        let words = [turn("This is the sofa I meant", at: -4), turn("SECRET under the lock", at: 8)]
+
+        func settleAsStarted(_ item: YapShareInboxItem) throws -> Bool {
+            let store = try startedStore()
+            return YapShareRationaleSettler.settle(
+                [try XCTUnwrap(inbox.item(id: item.id))], in: rationales, now: noon.addingTimeInterval(600),
+                unlockedGeneration: { store.confirmedUnlockedGeneration }, turns: { words }, calendar: utc
+            )
+        }
+        // Other settings that are saved meanwhile change nothing.
+        var settings = before.loadSettings()
+        settings.autoSyncEnabled.toggle()
+        XCTAssertTrue(before.saveSettings(settings))
+        XCTAssertTrue(try settleAsStarted(kept))
+        XCTAssertNotNil(rationales.load(id: kept.id)?.rationale)
+
+        setLock(true, in: before)
+        XCTAssertNil(before.confirmedUnlockedGeneration)
+        XCTAssertFalse(try settleAsStarted(item))
         XCTAssertNil(rationales.load(id: item.id))
-        // Off again, it gets them.
-        XCTAssertTrue(settle(item, after: 400, turns: words))
-        XCTAssertNotNil(rationales.load(id: item.id)?.rationale)
+
+        setLock(false, in: try startedStore())
+        XCTAssertGreaterThan(try XCTUnwrap(try startedStore().confirmedUnlockedGeneration), generation)
+        XCTAssertTrue(try settleAsStarted(item))
+        XCTAssertEqual(rationales.load(id: item.id), .refused(id: item.id))
+    }
+
+    /// One from before this was written down, or that says something else than a number.
+    func testAnItemThatDoesNotSayHowTheLockWasIsRefused() throws {
+        let words = [turn("This is the sofa I meant", at: -4)]
+        let item = try link(generation: nil)
+        XCTAssertTrue(settle(item, after: 40, turns: words))
+        XCTAssertEqual(rationales.load(id: item.id)?.outcome, .refused)
+
+        let saved = try link("https://example.com/b", generation: 3)
+        let data = try JSONEncoder().encode(saved)
+        XCTAssertEqual(try JSONDecoder().decode(YapShareInboxItem.self, from: data).privacyLockGeneration, 3)
+        let odd = String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: #""privacyLockGeneration":3"#, with: #""privacyLockGeneration":"x""#)
+        XCTAssertNotEqual(Data(odd.utf8), data)
+        XCTAssertNil(try JSONDecoder().decode(YapShareInboxItem.self, from: Data(odd.utf8)).privacyLockGeneration)
+    }
+
+    /// The lock went on and off between the two, and what was said then is near the second one.
+    func testSharedAgainAfterALockItIsNotQuotedFor() throws {
+        try inbox.save(link(generation: 4))
+        let same = try inbox.save(link(at: 5, generation: 4)).item
+        XCTAssertEqual(same.privacyLockGeneration, 4)
+        let merged = try inbox.save(link(at: 30, generation: 5)).item
+        XCTAssertNil(merged.privacyLockGeneration)
+        XCTAssertTrue(settle(merged, after: 90, turns: [turn("SECRET", at: 20)], unlockedGeneration: { 5 }))
+        XCTAssertEqual(rationales.load(id: merged.id)?.outcome, .refused)
     }
 
     func testAnItemSavedUnderPrivacyLockNeverGetsAny() throws {
@@ -349,6 +449,28 @@ final class YapShareExtensionWiringTests: XCTestCase {
         XCTAssertTrue(try rationales.forget(turns: [said.id]))
         XCTAssertEqual(rationales.load(id: item.id)?.outcome, .silent)
         XCTAssertFalse(settle(item, after: 90, turns: [said]))
+    }
+
+    /// Of a sentence both devices heard, only the Mac's version is on the timeline. The quote is
+    /// from the iPhone's, which is hidden behind it and goes with it.
+    func testDeletingTheMacsVersionTakesWhatWasQuotedFromTheOneBehindIt() throws {
+        let store = try startedStore()
+        let heard = turn("we should buy the green sofa on friday", at: -4)
+        let mac = turn("We should buy the green sofa on Friday.", at: -4, origin: .mac)
+        let other = turn("send the draft to the design team tonight", at: 45)
+        store.saveTurns(YapOneRoomDeduplicator.linking([heard, mac, other]))
+        XCTAssertEqual(store.loadTurns().first { $0.id == heard.id }?.duplicateOfTurnID, mac.id)
+        let item = try link()
+        XCTAssertTrue(settle(item, after: 31, turns: store.loadTurns()))
+        XCTAssertEqual(rationales.load(id: item.id)?.turnIDs, [heard.id])
+
+        let gone = store.deleteTurn(id: mac.id)
+        XCTAssertEqual(Set(gone), [mac.id, heard.id])
+        XCTAssertEqual(store.loadTurns().map(\.id), [other.id])
+        XCTAssertTrue(try rationales.forget(turns: gone))
+        XCTAssertEqual(rationales.load(id: item.id)?.outcome, .silent)
+        XCTAssertNil(rationales.load(id: item.id)?.rationale)
+        XCTAssertEqual(store.deleteTurns(ids: []), [])
     }
 
     // MARK: - On the Timeline
@@ -515,14 +637,47 @@ final class YapShareExtensionWiringTests: XCTestCase {
         let coordinator = try source("Yap/Services/YapShareInboxCoordinator.swift")
         XCTAssertTrue(coordinator.contains("observe(.shareInboxChanged)"))
         XCTAssertTrue(coordinator.contains("static let tickSeconds: TimeInterval = 10"))
-        XCTAssertTrue(coordinator.contains("isUnlocked: { store.isPrivacyLockConfirmedOff() }"))
+        XCTAssertTrue(coordinator.contains("unlockedGeneration: { mayDecide ? store.confirmedUnlockedGeneration : nil }"))
+        XCTAssertTrue(coordinator.contains("private var lockedSince: Date? = .distantPast"))
+        // The quotes go with every turn that is gone, and not only with the ones that were asked for.
+        for delete in ["store.deleteTurn(id: turn.id)", "store.deleteTurns(ids: removing.map(\\.id))"] {
+            let after = try XCTUnwrap(model.range(of: "let gone = " + delete), delete)
+            XCTAssertTrue(model[after.upperBound...].prefix(200).contains("YapShareInboxCoordinator.shared.forget(turns: gone)"), delete)
+        }
         XCTAssertTrue(try source("Yap/YapApp.swift").contains("YapShareInboxCoordinator.shared.refresh()"))
         let library = try source("Yap/Services/YapEditorialLibraryModel.swift")
         XCTAssertTrue(library.contains("isPrivacyLocked: locks.app || locks.saved"))
         // The refusal is asked for as the item is written, and written before it.
         let intake = try source("YapShareExtension/YapShareIntake.swift")
         XCTAssertTrue(intake.contains("if !store.isPrivacyLockConfirmedOff() { try rationales.refuse(id: id) }"))
+        let asked = try XCTUnwrap(intake.range(of: "let generation = store.confirmedUnlockedGeneration"))
+        XCTAssertLessThan(asked.lowerBound, try XCTUnwrap(intake.range(of: "try inbox.save(")).lowerBound)
+        XCTAssertTrue(intake.contains("privacyLockGeneration: generation"))
         XCTAssertTrue(intake.contains("YapDarwinNotifier.shared.post(.shareInboxChanged)"))
         XCTAssertTrue(YapDarwinNotification.allCases.contains(.shareInboxChanged))
+    }
+
+    /// Saved copies of the settings that do not agree are a lock, whatever the app has in memory:
+    /// for a photo and its text as for what was shared, everywhere they are shown.
+    func testPhotosGoByTheSavedLockAsWellWhereverTheyAreShown() throws {
+        let both = "model.settings.privacyLockEnabled || visual.isPrivacyLocked"
+        let tab = try source("Yap/Views/AmbientTabView.swift")
+        XCTAssertTrue(tab.contains("private var isPrivacyLocked: Bool {\n        \(both)\n    }"))
+        XCTAssertEqual(tab.components(separatedBy: "settings.privacyLockEnabled").count - 1, 1, "asked in one place")
+        XCTAssertTrue(tab.contains("            isPrivacyLocked: isPrivacyLocked,\n            wash:"), "what a row is given")
+        let rows = try source("Yap/Views/AmbientTimelineRows.swift")
+        let photo = try XCTUnwrap(rows.range(of: "case .visual(let moment):\n            if isPrivacyLocked {"))
+        XCTAssertTrue(rows[photo.upperBound...].prefix(400).contains("visualRow(moment)"))
+        XCTAssertFalse(rows.contains("settings.privacyLockEnabled"))
+        XCTAssertTrue(try source("Yap/Views/YapAmbientDeckView.swift").contains("let isLocked = \(both)"))
+        XCTAssertTrue(try source("Yap/Views/YapVisualMomentViews.swift").contains("let photos = \(both) ? [] :"))
+        XCTAssertTrue(try source("Yap/Views/LiveMeetingView.swift").contains("let photos = isPrivacyLocked || visual.isPrivacyLocked ? [] :"))
+        // The way out of it: turning it off counts although the app has it off, and only when it was
+        // the lock that was switched.
+        let model = try source("Yap/Services/YapDictationBridge.swift")
+        let toggle = try XCTUnwrap(model.range(of: "func setPrivacyLockEnabled(_ enabled: Bool) {"))
+        XCTAssertTrue(model[toggle.upperBound...].prefix(700).contains("if !enabled, YapVisualCaptureService.shared.isPrivacyLocked {"))
+        XCTAssertTrue(try source("Yap/Views/YapSettingsComponents.swift")
+            .contains("if next.settings.privacyLockEnabled != before.settings.privacyLockEnabled {"))
     }
 }

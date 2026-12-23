@@ -45,9 +45,12 @@ final class YapShareInboxCoordinator: ObservableObject {
     private var hasUndecided = false
     private var lastChange: Date?
 
+    /// Until it is told otherwise. Nothing is decided about before that.
     private var isLocked = true
-    /// When Privacy Lock was on since Yap was started. What was said then is never quoted.
-    private var lockedSince: Date?
+    /// When Privacy Lock was on. What was said then is never quoted. Nobody can say any more when it
+    /// was before Yap was started, so all of that time counts as well. That it came on after an
+    /// item was saved is told by the item (`YapShareInboxItem.privacyLockGeneration`).
+    private var lockedSince: Date? = .distantPast
     private var lockedSpans: [ClosedRange<Date>] = []
 
     static let tickSeconds: TimeInterval = 10
@@ -135,25 +138,26 @@ final class YapShareInboxCoordinator: ObservableObject {
         isReading = true
         let generation = generation
         let spans = lockedSpans
+        let mayDecide = !isLocked
         let tidying = tidiesNext
         tidiesNext = false
         let (inbox, rationales, store) = (inbox, rationales, store)
         files.async { [weak self] in
-            let reading = Self.read(inbox, rationales, store, lockedSpans: spans, tidying: tidying)
+            let reading = Self.read(inbox, rationales, store, mayDecide: mayDecide, lockedSpans: spans, tidying: tidying)
             Task { @MainActor in self?.show(reading, generation: generation) }
         }
     }
 
     private nonisolated static func read(
         _ inbox: YapShareInboxStore, _ rationales: YapShareRationaleStore, _ store: YapSharedStore,
-        lockedSpans: [ClosedRange<Date>], tidying: Bool
+        mayDecide: Bool, lockedSpans: [ClosedRange<Date>], tidying: Bool
     ) -> Reading {
         if tidying { try? inbox.tidy(rationales: rationales) }
         let lastChange = inbox.lastChange
         let items = inbox.items()
         YapShareRationaleSettler.settle(
             items, in: rationales,
-            isUnlocked: { store.isPrivacyLockConfirmedOff() },
+            unlockedGeneration: { mayDecide ? store.confirmedUnlockedGeneration : nil },
             isStillThere: { inbox.item(id: $0) != nil },
             turns: { store.loadTurns() },
             meetings: { store.loadMeetings() },
@@ -220,9 +224,12 @@ final class YapShareInboxCoordinator: ObservableObject {
         return true
     }
 
-    /// These turns were deleted, and with them whatever was quoted from them.
+    /// These turns were deleted, and with them whatever was quoted from them. All that are gone, as
+    /// `YapSharedStore.deleteTurns(ids:)` returns them: the quote may be from the version of a
+    /// sentence that was hidden behind the one that was deleted.
     func forget(turns ids: [UUID]) {
-        guard !shelf.items.isEmpty else { return }
+        // Also while the shelf is still empty: the first reading may be quoting from them just now.
+        guard !ids.isEmpty else { return }
         generation += 1
         let rationales = rationales
         files.async { [weak self] in

@@ -452,7 +452,7 @@ struct MeetingDetailView: View {
     }
 
     private func photos(of entry: YapMeetingLibraryEntry) -> [YapVisualMoment] {
-        guard !isPrivacyLocked, let uuid = entry.uuid else { return [] }
+        guard !isPrivacyLocked, !visual.isPrivacyLocked, let uuid = entry.uuid else { return [] }
         return visual.moments.filter { $0.meetingId == uuid }.sorted { $0.capturedAt < $1.capturedAt }
     }
 

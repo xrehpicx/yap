@@ -1862,7 +1862,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         let actions = block(in: detail, from: "private func actions(_ entry: YapMeetingLibraryEntry) -> some View {")
         XCTAssertTrue(actions.contains("if !isPrivacyLocked {\n                Button {\n                    if entry.brief.isEmpty {"))
         XCTAssertTrue(block(in: detail, from: "private func photos(of entry: YapMeetingLibraryEntry) -> [YapVisualMoment] {")
-            .contains("guard !isPrivacyLocked, let uuid = entry.uuid else { return [] }"))
+            .contains("guard !isPrivacyLocked, !visual.isPrivacyLocked, let uuid = entry.uuid else { return [] }"))
 
         // The library shows no cover while the lock is on, a photo chosen as one included.
         let library = code(try source("Yap/Services/YapEditorialLibraryModel.swift"))
