@@ -285,9 +285,58 @@ final class ScanToCursorTests: XCTestCase {
             guard question == "selection" else { return }
             hands.clipboard = "copied just now"
         }
-        XCTAssertEqual(paste("words", mac, hands, into: target), .unavailable)
+        XCTAssertEqual(paste("words", mac, hands, into: target), .clipboardChanged)
         XCTAssertTrue(hands.pasted.isEmpty)
         XCTAssertEqual(hands.clipboard, "copied just now")
+    }
+
+    /// Copied by the user while a line or a rewrite was on its way: the text is not copied over it,
+    /// also when the field changed as well or never answered.
+    func testWhatTheUserJustCopiedIsNeverOverwritten() throws {
+        let meanwhile: [(String, (Mac) -> Void)] = [
+            ("only the clipboard", { _ in }),
+            ("the field too", { $0.element = Mac.field(2) }),
+            ("a password field too", { $0.secureInput = true }),
+            ("no answer in time", { _ in Thread.sleep(forTimeInterval: CaretTargetQueue.limit + 0.2) }),
+        ]
+        let message = "Clipboard changed — insertion cancelled"
+        for (name, change) in meanwhile {
+            func copyMeanwhile(_ mac: Mac, _ hands: Hands) {
+                var copied = false
+                mac.onQuestion = { question in
+                    guard question == "selection", !copied else { return }
+                    copied = true
+                    hands.clipboard = "copied just now"
+                    change(mac)
+                }
+            }
+            let mac = Mac(), hands = Hands(), scan = scan(mac, hands)
+            scan.aim(at: target(scan), live: nil)
+            scan.model.read(["A line"])
+            copyMeanwhile(mac, hands)
+            scan.pick(try XCTUnwrap(scan.model.lines.first))
+            wait(name) { scan.model.notice != nil }
+            XCTAssertEqual(scan.model.notice, message, name)
+            XCTAssertTrue(scan.model.marks.isEmpty, "\(name): it is neither inserted nor copied")
+
+            let other = selected(), more = Hands()
+            var outcomes: [SelectionRewriteCapsule.Outcome] = []
+            let capsule = rewrite(other, more, answer: "The meeting.") { outcomes.append($0) }
+            capsule.begin(atCaret: false)
+            wait(name) { capsule.isReady }
+            copyMeanwhile(other, more)
+            capsule.accept()
+            wait(name) { !capsule.isActive }
+            XCTAssertEqual(outcomes, [.failed(message)], name)
+            capsule.panel.orderOut(nil)
+
+            // Long enough for a late answer to do harm.
+            settle(0.3)
+            for hands in [hands, more] {
+                XCTAssertEqual(hands.clipboard, "copied just now", name)
+                XCTAssertTrue(hands.copied.isEmpty && hands.pasted.isEmpty, name)
+            }
+        }
     }
 
     func testAClipboardThatTakesNoTextIsNotPasted() throws {

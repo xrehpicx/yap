@@ -20,6 +20,12 @@ enum CaretTargetRefusal: Error, Equatable {
     case selectionUnknown
     case selectionTooLong
     case notEditable
+    /// Something was copied while the text was on its way. The text is dropped, as copying it would
+    /// overwrite what the user has just copied.
+    case clipboardChanged
+
+    /// Whether the text may go on the clipboard, since it did not go into the field.
+    var allowsCopy: Bool { self != .clipboardChanged }
 
     /// Said to the user, before what happened to the text instead.
     var reason: String {
@@ -32,6 +38,7 @@ enum CaretTargetRefusal: Error, Equatable {
         case .selectionUnknown: return "Yap can’t read that selection"
         case .selectionTooLong: return "That’s too much text"
         case .notEditable: return "No text field is focused"
+        case .clipboardChanged: return "Clipboard changed — insertion cancelled"
         }
     }
 }
@@ -298,13 +305,21 @@ struct CaretPaster {
         }
         CaretTargetQueue.ask(late: CaretTargetRefusal?.some(.unavailable), { [environment, press] ticket in
             if let refusal = target.refusal(environment, exactSelection: exactSelection) { return refusal }
-            // Something else was copied meanwhile, or the user was already told it did not work.
-            guard clipboard.isCurrent(), ticket.claim() else { return .unavailable }
+            guard clipboard.isCurrent() else { return .clipboardChanged }
+            // The user was already told it did not work.
+            guard ticket.claim() else { return .unavailable }
             press(key, target.app.pid)
             return nil
         }, done: { refusal in
-            if refusal == nil { clipboard.finish() } else { clipboard.putBack() }
-            done(refusal)
+            guard let refusal else {
+                clipboard.finish()
+                done(nil)
+                return
+            }
+            // Whatever else went wrong, a newer clipboard is the user's and stays.
+            let isOurs = clipboard.isCurrent()
+            clipboard.putBack()
+            done(isOurs ? refusal : .clipboardChanged)
         })
     }
 }

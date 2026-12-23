@@ -57,7 +57,7 @@ final class ScanToCursorModel: ObservableObject {
     @Published private(set) var lines: [Line] = []
     /// What happened to a line just now, by its id.
     @Published var marks: [String: Mark] = [:]
-    /// Why the last line was copied rather than inserted.
+    /// Why the last line was not inserted.
     @Published var notice: String?
     /// The pointer is over the lines: they hold still, so a click lands on the one it was meant for.
     var isPointing = false
@@ -191,7 +191,7 @@ final class ScanToCursorController {
     }
 
     /// A line was clicked. The field is looked at again first; if it is not the one that was
-    /// remembered, nothing is typed and the line is copied.
+    /// remembered, nothing is typed and the line is copied, unless the user has just copied something.
     func pick(_ line: ScanToCursorModel.Line) {
         guard let target else {
             if let attach {
@@ -208,22 +208,24 @@ final class ScanToCursorController {
         isPasting = true
         paster.paste(line.text + trailing(), into: target, exactSelection: false) { [weak self, copy, turn] refusal in
             // What was asked for is not lost, also when the panel was closed meanwhile.
-            if refusal != nil { copy(line.text) }
+            if let refusal, refusal.allowsCopy { copy(line.text) }
             guard let self else { return }
             self.isPasting = false
             guard turn == self.turn else { return }
-            if let refusal {
+            switch refusal {
+            case nil: self.say(.inserted, of: line)
+            case let refusal? where refusal.allowsCopy:
                 self.say(.copied, of: line, notice: "\(refusal.reason). Copied instead.")
-            } else {
-                self.say(.inserted, of: line)
+            case let refusal?: self.say(nil, of: line, notice: refusal.reason)
             }
         }
     }
 
-    private func say(_ mark: ScanToCursorModel.Mark, of line: ScanToCursorModel.Line, notice: String? = nil) {
+    private func say(_ mark: ScanToCursorModel.Mark?, of line: ScanToCursorModel.Line, notice: String? = nil) {
         model.marks[line.id] = mark
         model.notice = notice
-        HUD.announceAccessibility(notice ?? mark.label)
+        if let said = notice ?? mark?.label { HUD.announceAccessibility(said) }
+        guard let mark else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak model] in
             if model?.marks[line.id] == mark { model?.marks[line.id] = nil }
         }

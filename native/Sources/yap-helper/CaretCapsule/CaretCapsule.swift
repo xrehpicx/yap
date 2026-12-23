@@ -31,7 +31,7 @@ final class CaretCapsule {
     private var pid: pid_t?
     private var follow: Task<Void, Never>?
     private var hearing: Task<Void, Never>?
-    /// Outlives the take: its words are on screen until the text lands.
+    /// Outlives the take: the pill is beside the field until the text lands.
     private var watch: Task<Void, Never>?
     /// The last words heard, shown once the field was looked at again.
     private var heard: String?
@@ -76,6 +76,7 @@ final class CaretCapsule {
     }
 
     /// The take is over, or its audio is all there is. The pill stays where it is until it is hidden.
+    /// Its words go now: the field is not looked at any more, and may become a password field.
     func end() {
         round &+= 1
         follow?.cancel()
@@ -83,6 +84,7 @@ final class CaretCapsule {
         hearing?.cancel()
         hearing = nil
         heard = nil
+        hud.showWords("")
         pid = nil
     }
 

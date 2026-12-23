@@ -1015,7 +1015,8 @@ enum Inserter {
         var putBack: () -> Void
     }
 
-    /// Nil when the clipboard did not take the text: a paste would paste something else.
+    /// Nil when the clipboard did not take the text: a paste would paste something else. When another
+    /// app has written to it since, the answer is one that is not current.
     @MainActor
     static func loadClipboard(_ text: String, board: NSPasteboard = .general) -> LoadedClipboard? {
         let snapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: board) ?? PasteboardSnapshot(board)
@@ -1029,7 +1030,7 @@ enum Inserter {
                     pasteboard: board, changeCount: count, snapshot: snapshot, postPasteAction: nil, expectedFocus: nil)
             },
             putBack: { if board.changeCount == count { snapshot?.restore(to: board) } })
-        guard board.string(forType: .string) == text else {
+        if board.string(forType: .string) != text, loaded.isCurrent() {
             loaded.putBack()
             return nil
         }

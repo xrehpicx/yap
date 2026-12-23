@@ -411,7 +411,36 @@ final class CaretCapsuleTests: XCTestCase {
         hud.panel.orderOut(nil)
     }
 
-    func testSecureEntryAfterTheTakeStillTakesTheWordsAway() throws {
+    /// The field is not looked at once the take is over, so nothing would notice a password field.
+    func testTheWordsGoWhenTheTakeEnds() throws {
+        let hud = HUD(), caret = try middle()
+        hud.panel.alphaValue = 0.01
+        let lock = NSLock()
+        var answer = CaretBounds.Answer.at(caret), slow = false
+        let capsule = capsule(hud, answer: {
+            // An answer about the field as it was is on its way when the take ends.
+            if lock.withLock({ slow }) { Thread.sleep(forTimeInterval: 0.4) }
+            return lock.withLock { answer }
+        })
+        capsule.begin(pid: 1, bundleID: nil, words: { "my secret plan" })
+        hud.show(.listening(handsFree: false))
+        waitForWords(hud, "my secret plan")
+        lock.withLock { slow = true }
+        settle(0.45)
+        XCTAssertEqual(hud.model.words, "my secret plan")
+        capsule.end()
+        XCTAssertEqual(hud.model.words, "", "at once")
+        hud.show(.transcribing)
+        XCTAssertTrue(hud.isAtCaret, "the pill itself stays until the text lands")
+        lock.withLock { answer = .secure }
+        for _ in 0..<50 {
+            settle(0.02)
+            XCTAssertEqual(hud.model.words, "")
+        }
+        hud.panel.orderOut(nil)
+    }
+
+    func testSecureEntryAfterTheTakeStillSendsThePillAway() throws {
         let hud = HUD(), caret = try middle()
         hud.panel.alphaValue = 0.01
         var secure = false
@@ -422,7 +451,7 @@ final class CaretCapsuleTests: XCTestCase {
         capsule.end()
         hud.show(.transcribing)
         settle(0.1)
-        XCTAssertEqual(hud.model.words, "my secret plan", "they stay until the text lands")
+        XCTAssertTrue(hud.isAtCaret)
         secure = true
         settle(0.2)
         XCTAssertFalse(hud.isAtCaret)
@@ -523,7 +552,8 @@ final class CaretCapsuleTests: XCTestCase {
         let states: [(String, HUD.Content, CaretPlacement, String)] = [
             ("recording", .listening(handsFree: false), below, "…move the review to Thursday and"),
             ("hands-free", .listening(handsFree: true, canSwitchToMeeting: true), below, "…WWWWWWWWWWW MMMMMMMMMMM WWWWWWWWWWW"),
-            ("above", .transcribing, above, "…move the review to Thursday and"),
+            ("above", .listening(handsFree: false), above, "…move the review to Thursday and"),
+            ("transcribing", .transcribing, below, ""),
             ("no-words", .listening(handsFree: false), below, ""),
         ]
         for scheme in [ColorScheme.light, .dark] {

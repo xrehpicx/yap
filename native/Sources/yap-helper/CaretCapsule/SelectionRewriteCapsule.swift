@@ -159,10 +159,10 @@ final class SelectionRewriteCapsule {
         guard case .ready(let text) = model.phase, let target, !isAccepting else { return }
         isAccepting = true
         paster.paste(text, into: target, exactSelection: true) { [weak self, copy] refusal in
-            if refusal != nil { copy(text) }
+            if let refusal, refusal.allowsCopy { copy(text) }
             guard let self else { return }
             self.isAccepting = false
-            self.finish(refusal.map { .copied($0) } ?? .replaced)
+            self.finish(refusal.map { $0.allowsCopy ? .copied($0) : .failed($0.reason) } ?? .replaced)
         }
     }
 
