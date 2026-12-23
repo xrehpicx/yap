@@ -1029,9 +1029,9 @@ final class YapTraceTests: XCTestCase {
             saved.isOn = false
             next.setPrivacyLocked(false)
             next.open()
-            // When the lock came on is written nowhere. Yap having ended, all that is known is when the
-            // stay was noted.
-            let end = isEnded ? nine : nine + 600
+            // When the lock came on is written nowhere, and whether it was the first one since cannot be
+            // told: all that is known is when the stay was noted.
+            let end = nine
             XCTAssertEqual(next.allEvents.map(\.end), [end])
             XCTAssertNil(next.currentStay)
             XCTAssertEqual(next.request(for: "m", identity: phone)?.body.events.map(\.end), [end], "a Mac is told as well")
@@ -1100,6 +1100,91 @@ final class YapTraceTests: XCTestCase {
             XCTAssertEqual(third.allEvents.last?.place?.label, "Mitte", way)
             XCTAssertEqual(third.allEvents.last?.end, clock.date.timeIntervalSince1970, way)
             withExtendedLifetime(another) {}
+        }
+    }
+
+    /// One lock came and went with nobody there, and the next one was seen: the stay is not told as going
+    /// on until that one.
+    func testAStayFromBeforeALockThatNobodySawIsNotOverOnlyWithTheNextOne() throws {
+        for way in ["told", "looked", "no number", "cannot be read", "only cannot be read"] {
+            try? FileManager.default.removeItem(at: root)
+            clock = Clock(nine)
+            saved = Switch()
+            let isUnreadable = Switch(), saved = saved!
+            var store = store(generation: { isUnreadable.isOn ? nil : saved.unlockedGeneration })
+            store.update { ($0.isOn, $0.places) = (true, true) }
+            store.open()
+            let stay = place("Mitte", 0)
+            store.write([stay])
+            store.setCurrentStay(stay)
+            if way == "no number" {
+                let url = root.appendingPathComponent("places.json")
+                let text = try String(contentsOf: url, encoding: .utf8)
+                XCTAssertTrue(text.contains(#""currentLockGeneration":0,"#))
+                try Data(text.replacingOccurrences(of: #""currentLockGeneration":0,"#, with: "").utf8).write(to: url)
+                store = again()
+            } else if way != "only cannot be read" {
+                clock.advance(600)
+                saved.isOn = true
+                clock.advance(600)
+                saved.isOn = false
+            }
+            clock.advance(1_200)
+            // Nothing has looked since, and now one is seen.
+            let before = disk(), seen = clock.date.timeIntervalSince1970
+            let next = way.contains("cannot be read") ? isUnreadable : saved
+            next.isOn = true
+            if way == "told" { store.setPrivacyLocked(true) } else { XCTAssertTrue(store.isPrivacyLocked) }
+            XCTAssertEqual(disk(), before, way)
+            clock.advance(600)
+            next.isOn = false
+            store.setPrivacyLocked(false)
+            store.open()
+            XCTAssertNil(store.currentStay, way)
+            // Settings that could not be read for a moment are no lock: until then it did go on.
+            XCTAssertEqual(store.allEvents.map(\.end), [way == "only cannot be read" ? seen : nine], way)
+        }
+    }
+
+    /// As an earlier Yap left them: whether a lock was on between them cannot be told.
+    func testVisitsThatSayNothingOfTheLockAreNotJoined() throws {
+        // The second is of the same stay, and says when it began or does not.
+        for (arrived, again) in [(nil, 0.0), (nil, nil), (-540.0, -540.0)] as [(Double?, Double?)] {
+            for hasLock in [true, false] {
+                let what = "\(String(describing: arrived)) \(String(describing: again)) \(hasLock)"
+                try? FileManager.default.removeItem(at: root)
+                clock = Clock(nine)
+                saved = Switch()
+                let store = makeStore()
+                store.open()
+                func at(_ seconds: Double?) -> Date? { seconds.map { Date(timeIntervalSince1970: nine + 600 + $0) } }
+                clock.advance(600)
+                store.hold(.init(name: .area("Mitte", isCity: false), tokens: ["a"], arrived: at(arrived)))
+                clock.advance(600)
+                if hasLock { saved.isOn = true }
+                clock.advance(600)
+                saved.isOn = false
+                clock.advance(1_200)
+                store.hold(.init(name: .area("Mitte", isCity: false), tokens: ["a"], arrived: at(again), left: clock.date - 10))
+                let folder = root.appendingPathComponent("visits")
+                let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".json") }
+                XCTAssertEqual(names.count, 2)
+                for name in names + ["../settings.json"] {
+                    let url = folder.appendingPathComponent(name).standardizedFileURL
+                    var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+                    XCTAssertNotNil(object.removeValue(forKey: "lockGeneration"), name)
+                    object["lockGenerationBefore"] = nil
+                    try JSONSerialization.data(withJSONObject: object).write(to: url)
+                }
+                clock.advance(600)
+                let next = self.again(), monitor = monitor(next, Visits())
+                next.open()
+                monitor.catchUp()
+                XCTAssertNil(next.currentStay, what)
+                XCTAssertFalse(next.allEvents.contains { $0.end != nine + 600 }, "\(what): \(next.allEvents.map(\.end))")
+                XCTAssertEqual(next.allEvents.count, arrived == nil ? 1 : 0, what)
+                XCTAssertFalse(files().keys.contains { $0.hasPrefix("visits/") }, what)
+            }
         }
     }
 
@@ -1359,7 +1444,7 @@ final class YapTraceTests: XCTestCase {
             saved.isOn = false
             store.setPrivacyLocked(false)
             store.open()
-            XCTAssertEqual(store.allEvents.map(\.end), [nine + 600], name)
+            XCTAssertEqual(store.allEvents.map(\.end), [nine], name)
         }
     }
 
@@ -2096,7 +2181,7 @@ final class YapTraceTests: XCTestCase {
         XCTAssertTrue(visits.isRunning)
         store.reconcile([snap], identity: phone)
         XCTAssertEqual(store.allEvents.map { $0.place?.label }, ["Office"])
-        XCTAssertEqual(store.allEvents.map(\.end), [nine + 600], "the stay ended when the lock came on")
+        XCTAssertEqual(store.allEvents.map(\.end), [nine], "over when it was last noted")
         XCTAssertEqual(store.places.map(\.name.label), ["Office"])
         store.reconcile([snap, .init(type: .snap, ref: "after", start: nine + 1_001, end: nine + 1_001)], identity: phone)
         XCTAssertEqual(store.allEvents.compactMap { $0.device?.ref }, ["after"])

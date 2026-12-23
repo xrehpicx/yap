@@ -154,8 +154,9 @@ public final class YapTraceStore: @unchecked Sendable {
     /// Days that had their time and could not be looked into, so they are still there and not in
     /// memory. Nothing waits for them, nothing is written over them, and `pruneNow` tries again.
     private var overdue: Set<String> = []
-    /// When Privacy Lock came on, for as long as the stay it ended is not noted as over. 0 when Yap was
-    /// not there to see it. In memory only: a time, and not of what.
+    /// When Privacy Lock came on, or the settings could not say, for as long as the stay it ended is not
+    /// noted as over. 0 when Yap was not there to see it. A stay is over then only if the count is still
+    /// the same. In memory only: a time, and not of what.
     private var lockedAt: Double?
     private var isOutOfBackups = false
     private var lastRev: Double = 0
@@ -210,7 +211,7 @@ public final class YapTraceStore: @unchecked Sendable {
     public var isPrivacyLocked: Bool { locked { !mayWork() } }
 
     /// Coming on, everything goes out of memory, also in `session`, where there is no other copy, and
-    /// nothing is written. Going off, the stay is noted as over since then and Trace begins anew:
+    /// nothing is written. Going off, the stay is over since it was last noted and Trace begins anew:
     /// nothing is ever noted about the time between.
     public func setPrivacyLocked(_ next: Bool) {
         locked {
@@ -291,8 +292,8 @@ public final class YapTraceStore: @unchecked Sendable {
         return true
     }
 
-    /// The lock is off, and was on since the stay was noted. If Yap was not there when it came on, all that
-    /// is known is when that was. Says whether there was one to end. Tried again whenever something is to
+    /// The lock is off, and was on since the stay was noted. All that is known for certain is when that was,
+    /// so the stay is over then. Says whether there was one to end. Tried again whenever something is to
     /// be done, when the places could not be read or the lock was on again.
     private func endStayOfTheLock(_ generation: UInt64) -> Bool {
         guard hasPlaces else { return false }
@@ -300,8 +301,11 @@ public final class YapTraceStore: @unchecked Sendable {
             lockedAt = nil
             return false
         }
-        guard lockedAt != nil || placesFile.currentLockGeneration != generation else { return false }
-        if endStay(stay, at: placesFile.currentIsOverAt ?? max(stay.rev, lockedAt ?? 0)) { lockedAt = nil }
+        let isSameCount = placesFile.currentLockGeneration == generation
+        guard lockedAt != nil || !isSameCount else { return false }
+        // With another count the lock that was seen may not have been the first one since.
+        let last = isSameCount ? max(stay.rev, lockedAt ?? 0) : stay.rev
+        if endStay(stay, at: placesFile.currentIsOverAt ?? last) { lockedAt = nil }
         return true
     }
 
@@ -517,6 +521,8 @@ public final class YapTraceStore: @unchecked Sendable {
     func fileHeldVisits(_ file: (HeldVisit) -> Void) {
         locked {
             guard mayWork(), hasSettings, hasPlaces, !isClosed else { return }
+            // Two that do not say may have had a lock between them.
+            func isSameCount(_ a: UInt64?, _ b: UInt64?) -> Bool { a != nil && a == b }
             var last: (lockGeneration: UInt64?, since: Double)?
             for name in names(in: "visits") {
                 guard mayWork() else { return }
@@ -529,9 +535,9 @@ public final class YapTraceStore: @unchecked Sendable {
                     isFromBeforeLock = isBefore || generation != settingsValue.lockGeneration
                     // From between two locks, or after one that nobody saw. When that went off is not known,
                     // but it was off by the first visit after it.
-                    since = isBefore ? before : last.flatMap { $0.lockGeneration == generation ? $0.since : nil } ?? at
+                    since = isBefore ? before : last.flatMap { isSameCount($0.lockGeneration, generation) ? $0.since : nil } ?? at
                 }
-                let isFirst = last.map { $0.lockGeneration != generation } ?? false
+                let isFirst = last.map { !isSameCount($0.lockGeneration, generation) } ?? false
                 last = (generation, since)
                 file(HeldVisit(
                     visit: visit, at: Date(timeIntervalSince1970: at), since: Date(timeIntervalSince1970: since),
