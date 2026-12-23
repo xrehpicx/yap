@@ -473,9 +473,76 @@ final class YapDayLookTests: XCTestCase {
         try FileManager.default.removeItem(at: settingsFile)
         defaults.removeObject(forKey: Self.settingsKey)
         XCTAssertNil(store.lookPermit(), "gone")
+        defaults.set(off, forKey: Self.settingsKey)
+        XCTAssertNil(store.lookPermit(), "only the copy is left")
         try off.write(to: settingsFile)
         defaults.set(off, forKey: Self.settingsKey)
         XCTAssertNotNil(store.lookPermit())
+    }
+
+    /// What is left in the defaults may be older than a lock that was in the file.
+    func testALostSettingsFileIsALockAlsoWhenTheCopySaysUnlocked() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        let shutter = YapCaptureLook(try look(), permit: store.lookPermit())
+        XCTAssertNotNil(shutter.look(under: store.lookPermit()))
+
+        try FileManager.default.removeItem(at: settingsFile)
+        let defaults = UserDefaults(suiteName: suite)!
+        XCTAssertNotNil(defaults.data(forKey: Self.settingsKey), "the copy is still there")
+        XCTAssertFalse(store.loadSettings().privacyLockEnabled, "and says unlocked")
+        XCTAssertNil(store.lookPermit())
+        XCTAssertFalse(store.isPrivacyLockConfirmedOff())
+        XCTAssertNil(shutter.look(under: store.lookPermit()), "lost since the shutter was pressed")
+        XCTAssertNil(try store.mediaUploadRequest(for: moment(), jpegData: Data("photo".utf8)).look)
+        XCTAssertFalse(store.saveSettingsOnNewInstall(), "no new install: that would unlock it")
+        XCTAssertNil(store.lookPermit())
+
+        // Saving any setting writes the file again.
+        XCTAssertTrue(store.saveSettings(store.loadSettings()))
+        XCTAssertNotNil(store.lookPermit())
+    }
+
+    /// Through the same intake as in the app: taken while the lock was on, and brought in once it is off.
+    @MainActor
+    func testWhatTheLockedCameraTookHasNoLookAlsoWhenItIsBroughtInUnlocked() async throws {
+        store.saveSettings(YapSettings(privacyLockEnabled: true))
+        let files = [false, true].map { YapLockedCaptureFile(kind: .ambientPhoto, capturedAt: now, isClip: $0) }
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        let store = try XCTUnwrap(self.store), calendar = utc
+        XCTAssertNotNil(YapCaptureLook(try look(), permit: store.lookPermit()).look(under: store.lookPermit()), "Yap's own camera has one")
+
+        var taken: [YapVisualMoment] = []
+        let take: @MainActor (URL, YapLockedCaptureFile) async -> Bool = { _, file in
+            let moment = YapVisualMoment(
+                capturedAt: file.capturedAt, kind: file.kind, look: file.shutterLook.look(under: store.lookPermit()), calendar: calendar)
+            taken.append(moment)
+            return store.addVisualMoment(moment, jpegData: Data("photo".utf8))
+        }
+        let before = YapLockedCaptureIntake.takeClip
+        defer { YapLockedCaptureIntake.takeClip = before }
+        YapLockedCaptureIntake.takeClip = take
+        var names = files.map(\.fileName)
+        let intake = YapLockedCaptureIntake(
+            listing: { _ in names }, take: take,
+            remove: { url in names.removeAll { $0 == url.lastPathComponent } }, handBack: { _ in })
+        await intake.importSession(at: folder)
+
+        XCTAssertEqual(taken.count, 2)
+        let kept = store.loadVisualMoments()
+        XCTAssertEqual(Set(kept.map(\.id)), Set(taken.map(\.id)))
+        XCTAssertTrue(kept.allSatisfy { $0.look == nil })
+    }
+
+    /// The app's side: the photo and the clip are both handed over with the look of their file.
+    func testTheAppTakesInWhatTheLockedCameraTookWithoutALook() throws {
+        func source(_ name: String) throws -> String {
+            try String(contentsOf: repository.appendingPathComponent("ios/Yap/Services/\(name).swift"), encoding: .utf8)
+        }
+        XCTAssertTrue(try source("YapLockedCaptureImporter").contains("look: file.shutterLook"))
+        let service = try source("YapVisualCaptureService")
+        let clip = try XCTUnwrap(service.components(separatedBy: "private func takeIn(lockedClip url: URL").last)
+        XCTAssertTrue(clip.prefix(900).contains("look: file.shutterLook"))
+        XCTAssertFalse(service.contains("lookAtShutter(takenAt"), "a look for another day than today")
     }
 
     func testALockThatCameOnSinceTheShutterTakesTheLookFromWhatIsStored() throws {
@@ -557,7 +624,7 @@ final class YapDayLookTests: XCTestCase {
         let service = try source("Services/YapVisualCaptureService.swift")
         let photo = try XCTUnwrap(service.range(of: "        photoData: Data,"))
         ordered([
-            "let look = shutterLook ?? lookAtShutter(takenAt: capturedAt)", "await Task.detached",
+            "let look = shutterLook ?? (capturedAt == nil ? lookAtShutter() : .unattested)", "await Task.detached",
             "look: look.look(under: lookPermit()),", "store.addVisualMoment(moment, jpegData:"
         ], in: service[photo.upperBound...])
         let clip = try XCTUnwrap(service.range(of: "        clip: YapRecordedClip,"))

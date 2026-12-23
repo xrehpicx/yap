@@ -351,7 +351,9 @@ public final class YapSharedStore: @unchecked Sendable {
     /// `loadSettings()` has the lock off on a new install, and goes by the file when the copy in
     /// the defaults says something else. For what must not be written down while the lock is on,
     /// that is not good enough: here every copy there is has to be readable and has to say so,
-    /// and one has to exist. One that has the same key twice does not count as saying anything.
+    /// and the file has to be one of them. A copy in the defaults with no file is what is left of
+    /// settings that were lost, and may be older than the lock. One that has the same key twice
+    /// does not count as saying anything.
     public func isPrivacyLockConfirmedOff() -> Bool {
         if case .off = savedPrivacyLock() { return true }
         return false
@@ -361,7 +363,8 @@ public final class YapSharedStore: @unchecked Sendable {
     enum SavedPrivacyLockState: Equatable {
         /// There are none yet.
         case neverSaved
-        /// Every copy says that it is off. The generation is the highest one saved.
+        /// The file says that it is off, and so does the copy in the defaults if there is one. The
+        /// generation is the highest one saved.
         case off(generation: UInt64)
         /// It is on, or there is no telling.
         case onOrUnknown
@@ -370,8 +373,12 @@ public final class YapSharedStore: @unchecked Sendable {
     func savedPrivacyLock() -> SavedPrivacyLockState {
         lock.lock()
         defer { lock.unlock() }
-        let copies = savedSettingsCopiesUnlocked()
+        let file = settingsFile()
+        let copies = savedSettingsCopiesUnlocked(file: file)
         guard !copies.isEmpty else { return .neverSaved }
+        // A copy in the defaults and no file: it was lost, or the disk would not take it. The next
+        // save that can be written puts it back.
+        if case .missing = file { return .onOrUnknown }
         var generation: UInt64 = 0
         for copy in copies {
             guard let data = copy, YapStrictJSON.hasOneReading(data),
@@ -385,10 +392,10 @@ public final class YapSharedStore: @unchecked Sendable {
 
     /// The settings file and its copy in the defaults, as they are: `nil` for one that is
     /// there and cannot be read.
-    private func savedSettingsCopiesUnlocked() -> Set<Data?> {
+    private func savedSettingsCopiesUnlocked(file: SettingsFile? = nil) -> Set<Data?> {
         // The two are the same bytes unless one of them could not be written: read once then.
         var copies: Set<Data?> = []
-        switch settingsFile() {
+        switch file ?? settingsFile() {
         case .data(let data): copies.insert(data)
         case .missing: break
         case .unreadable: copies.insert(nil)

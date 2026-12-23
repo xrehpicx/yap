@@ -82,6 +82,10 @@ public struct YapCaptureLook: Equatable, Sendable {
         self.permit = permit
     }
 
+    /// For what was taken with nobody asking about Privacy Lock. It never has a look, whatever the
+    /// lock says by the time it is stored.
+    public static let unattested = YapCaptureLook(nil, permit: nil)
+
     /// What is stored with it. `nil` when Privacy Lock is on by now, or was at any time since the
     /// shutter was pressed.
     ///
@@ -90,6 +94,12 @@ public struct YapCaptureLook: Equatable, Sendable {
         guard let permit, permit == self.permit else { return nil }
         return look
     }
+}
+
+public extension YapLockedCaptureFile {
+    /// None, for a photo and for a clip. The locked camera cannot tell whether Privacy Lock is on, so
+    /// that it is off as Yap takes the file in says nothing of when it was taken.
+    var shutterLook: YapCaptureLook { .unattested }
 }
 
 public extension YapSharedStore {

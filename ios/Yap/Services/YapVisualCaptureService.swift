@@ -430,23 +430,15 @@ final class YapVisualCaptureService: ObservableObject {
     }
 
     /// The look for a photo or a clip, asked for as the shutter is pressed.
-    ///
-    /// - Parameter date: when it was taken, for one that was not taken just now: one from the locked
-    ///   camera gets the look of its own day.
-    func lookAtShutter(takenAt date: Date? = nil) -> YapCaptureLook {
+    func lookAtShutter() -> YapCaptureLook {
         let permit = lookPermit()
-        return YapCaptureLook(permit == nil ? nil : look(takenAt: date), permit: permit)
+        return YapCaptureLook(permit == nil ? nil : chosenLook(), permit: permit)
     }
 
     /// With the lamp out it still has its day's, switched off, so that it can be turned on later.
-    private func look(takenAt date: Date?) -> YapLookRecipe? {
+    private func chosenLook() -> YapLookRecipe? {
         let looks = looks(isPrivacyLocked: false)
         let today = YapVibesDates.dayKey(for: Date(), calendar: .current)
-        if let date {
-            let key = YapVibesDates.dayKey(for: date, calendar: .current)
-            let ownDay = looks.first { $0.day == key }
-            return lookSelection == .original ? ownDay?.choosing(.off) : ownDay
-        }
         guard lookSelection == .original else { return lookSelection.look(in: looks, today: today) }
         return looks.first { $0.day == today }?.choosing(.off)
     }
@@ -474,7 +466,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// - Parameter flattensPage: look for a page in it, and lay it flat. The original is kept
     ///   beside it. `nil` looks for one in a whiteboard or a slide, and nowhere else.
     /// - Parameter subject: what it is of, when the caller knows.
-    /// - Parameter shutterLook: its look, from the moment the shutter was pressed. `nil` is now.
+    /// - Parameter shutterLook: its look, from the moment the shutter was pressed. `nil` is now, and
+    ///   none for a photo that was not taken just now.
     /// - Parameter undoFor: how long "Saved · Undo · Lock" will be up for it. The photo goes
     ///   nowhere until `releaseCapture`. `nil`, for a photo with no pill, holds nothing.
     @discardableResult
@@ -494,7 +487,7 @@ final class YapVisualCaptureService: ObservableObject {
         // What is kept on Scan was there to be read. As the lamp is while the shutter is pressed.
         let subject = knownSubject
             ?? (capturedAt == nil && isCameraPresented && requestedSurface == .scan ? .document : nil)
-        let look = shutterLook ?? lookAtShutter(takenAt: capturedAt)
+        let look = shutterLook ?? (capturedAt == nil ? lookAtShutter() : .unattested)
         let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
         // "Save Snaps to Photos" is settled now, as the shutter is pressed, and not once
         // the photo has been prepared: Privacy Lock coming on in between calls the copy
@@ -602,7 +595,7 @@ final class YapVisualCaptureService: ObservableObject {
         guard isCopied else { return false }
         return await capture(
             clip: YapRecordedClip(url: copy, startedAt: file.capturedAt, hasAudio: false),
-            kind: file.kind, meetingId: file.meetingId, look: lookAtShutter(takenAt: file.capturedAt)
+            kind: file.kind, meetingId: file.meetingId, look: file.shutterLook
         ) != nil
     }
 
