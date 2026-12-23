@@ -410,8 +410,11 @@ final class MeetingStemMute: @unchecked Sendable {
         var held: UInt64?
         /// When it came, if it is to be checked whether it was a squeeze that is to unmute.
         var doubtfulAt: TimeInterval?
-        /// If it was one, it was the second.
+        /// If it was one, it was the second of two squeezes while already muted.
         var isSecond = false
+        /// If it was one, it is the second squeeze of a pair whose first squeeze muted an open mic:
+        /// confirming it unmutes back to open and marks the moment.
+        var completesMutePair = false
 
         enum Effect {
             /// The mic is silenced, or heard again.
@@ -468,7 +471,10 @@ final class MeetingStemMute: @unchecked Sendable {
         call.effect = .check
         call.doubtfulAt = now
         // After a squeeze that muted, the mic was heard before the pair.
-        guard !pinches.awaitsSecond(at: now) else { return }
+        if pinches.awaitsSecond(at: now) {
+            call.completesMutePair = true
+            return
+        }
         call.isSecond = followsDoubtfulUnmute(at: now)
         doubtfulUnmute = now
     }
@@ -529,6 +535,12 @@ final class MeetingStemMute: @unchecked Sendable {
             guard let self, var call = self.callForCheck(after: call) else { return }
             let muted = self.system.isMuted()
             if !muted, call.mode.marksOnDoublePinch {
+                if call.completesMutePair {
+                    guard self.takesForMutePair(&call, claim: claim) else { return }
+                    self.report(false, at: call.stamp, to: claim.onChange)
+                    self.mark(by: call)
+                    return
+                }
                 // Never unmutes from here, whatever has come in between.
                 guard self.takesForUnmute(&call, claim: claim) else { return }
                 self.tellSystem(true, as: call)
@@ -539,6 +551,20 @@ final class MeetingStemMute: @unchecked Sendable {
                 self.report(muted, at: call.stamp, to: claim.onChange)
             }
         }
+    }
+
+    /// Confirms the second squeeze of a mute-then-unmute double-pinch whose unmute matched an old
+    /// unacknowledged `false` request: returns the mic to unmuted and marks the moment.
+    private func takesForMutePair(_ call: inout Call, claim: Claim) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isActive, call.modeChanges == modeChanges, sequence == call.sequence,
+              claim.gate.isMuted,
+              claim.gate.setMuted(false, owner: claim.owner, sequence: call.stamp.sequence) else { return false }
+        noteOwnMuteLocked(false, at: call.stamp.sequence)
+        endPair()
+        call.marks = true
+        return true
     }
 
     /// It was a squeeze that is to unmute, and it waits for a second one like any other, or it was
@@ -575,7 +601,8 @@ final class MeetingStemMute: @unchecked Sendable {
         return Call(
             stamp: MeetingMuteStamp(generation: generation, sequence: sequence),
             sequence: sequence, mode: mode, modeChanges: modeChanges,
-            doubtfulAt: other.doubtfulAt, isSecond: other.isSecond)
+            doubtfulAt: other.doubtfulAt, isSecond: other.isSecond,
+            completesMutePair: other.completesMutePair)
     }
 
     private func report(

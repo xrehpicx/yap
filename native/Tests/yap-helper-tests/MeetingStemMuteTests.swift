@@ -1104,4 +1104,36 @@ final class MeetingStemMuteTests: XCTestCase {
         XCTAssertEqual(marks, 0)
         XCTAssertFalse(fake.isMuted)
     }
+
+    /// Recording begins with an unacknowledged `false` request in flight (`.never` fake): a normal
+    /// quick double-pinch from unmuted mutes on the first squeeze, then the second unmute matches
+    /// the stale `false` request. After the delayed check confirms macOS is unmuted, it must mark
+    /// the moment and return the mic to unmuted instead of dropping the mark.
+    func testDoublePinchFromUnmutedMarksEvenWhenUnmuteMatchesUnacknowledgedRequest() throws {
+        let fake = FakeSystem(answers: .never)
+        let gate = CollabSourceZeroGate()
+        var now: TimeInterval = 100
+        let stem = MeetingStemMute(
+            system: fake.system, mode: .privacyMuteAndDoublePinchMark,
+            checkDelay: 0.05, heldUnmuteDelay: 0.4, uptime: { now })
+        var marks = 0
+        var shown: [Bool] = []
+        stem.onMark = { marks += 1 }
+        stem.begin(gate: gate, onChange: { muted, _ in shown.append(muted) })
+        stem.waitForSystem()
+        // First squeeze mutes the open mic and starts a double-pinch pair.
+        try fake.set(true)
+        XCTAssertTrue(isSilenced(gate))
+        // Second squeeze 200ms later unmutes macOS and pops `begin`'s unacknowledged `false`.
+        now += 0.2
+        try fake.set(false)
+        wait(0.15)
+        settleMain()
+        XCTAssertEqual(marks, 1, "second pinch must mark the moment")
+        XCTAssertFalse(isSilenced(gate), "mic returns to unmuted as before the double-pinch")
+        XCTAssertFalse(fake.isMuted)
+        XCTAssertEqual(shown.last, false)
+        stem.end()
+        stem.waitForSystem()
+    }
 }
