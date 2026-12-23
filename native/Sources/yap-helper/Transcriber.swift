@@ -1236,6 +1236,11 @@ enum Dictation {
             // 1) Deterministic restarts/stutters/commands/lists first so exact phrase repeats
             //    ("The web UI, the web UI", "what files the what files") collapse cleanly.
             text = Formatter.format(text, options: options)
+            if options.cleanRestarts {
+                // "meet at 3 wait no 4", from a recognizer that wrote no punctuation at all.
+                let repaired = Formatter.repairUnpunctuatedCorrections(text)
+                if repaired != text { text = Formatter.tidy(repaired, capitalize: options.capitalizeSentences) }
+            }
             // 2) Neural 65M joint tagger removes nuanced fillers & adds paragraphs, missing periods, and quotes.
             // Both neural passes delete words without rejoining what is left, so a deletion between two
             // articles ("The reaction, I mean, the re rendering") must not leave "The the".
@@ -1325,6 +1330,12 @@ enum Dictation {
             from: workingTranscript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode,
             learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic, itn: itn)
         var text = processed.text
+        if format {
+            // The closing mark, set by rule so polish has nothing left to do there. The iPhone does
+            // the same in `YapTextFormatter.finish`. A take that ends in a command is on its way out:
+            // it gets the "?" it needs, and no period it was not given.
+            text = Formatter.closingSentence(Formatter.capitalizingPronoun(text), period: peeledCommand == nil)
+        }
         var trace = DictationTrace(rawBeforePolish: nil, learned: processed.learned)
         if localPolish {
             trace.rawBeforePolish = text

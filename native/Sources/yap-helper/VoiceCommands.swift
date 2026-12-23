@@ -185,6 +185,7 @@ enum VoiceCommandMatcher {
         }
         guard endIdx > trimmed.startIndex else { return nil }
         let core = String(trimmed[..<endIdx])
+        let askedAtTheEnd = trimmed[endIdx...].contains("?")
 
         for candidate in compiledEntries(for: rules) {
             guard let found = candidate.regex.firstMatch(in: core, range: NSRange(core.startIndex..., in: core)),
@@ -202,6 +203,11 @@ enum VoiceCommandMatcher {
             while let last = remaining.last, ",;:-–—".contains(last) {
                 remaining.removeLast()
                 remaining = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            // Said in one breath, the recognizer hangs the mark on the command: "Can you check this,
+            // send message?" The "?" belongs to the question in front of it, when there is one.
+            if askedAtTheEnd, let last = remaining.last, !".!?…\"”)".contains(last), Formatter.isDirectQuestion(remaining) {
+                remaining.append("?")
             }
             return Match(remainingText: remaining, rule: candidate.rule)
         }

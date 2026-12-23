@@ -141,6 +141,37 @@ final class InsertionAndVoiceCommandTests: XCTestCase {
         XCTAssertEqual(m3?.rule.action, .pressCmdReturn)
     }
 
+    func testVoiceCommandKeepsSentenceMarksAndDropsSeparators() {
+        for (said, body) in [
+            ("Can you check this? Send message", "Can you check this?"),
+            ("Can you check this? Send message.", "Can you check this?"),
+            ("Can you check this?send message", "Can you check this?"),
+            ("Can you check this? , send message", "Can you check this?"),
+            ("Ship it now! Send message!", "Ship it now!"),
+            ("We are done. Send message", "We are done."),
+            ("Let me think... send message", "Let me think..."),
+            ("He asked \"is it done?\" Send message.", "He asked \"is it done?\""),
+            ("Review the page, send message", "Review the page"),
+            ("Review the page - send message.", "Review the page"),
+            ("Review the page send message", "Review the page"),
+            // Said in one breath: the recognizer puts the "?" after the command.
+            ("Can you check this, send message?", "Can you check this?"),
+            ("Can you check this send message?", "Can you check this?"),
+            // Nothing in front of the command asks anything.
+            ("Review the page, send message?", "Review the page"),
+            ("What I meant was Friday, send message?", "What I meant was Friday"),
+            ("Open package.json, send message?", "Open package.json"),
+            ("Can you check this, send message!", "Can you check this"),
+        ] {
+            XCTAssertEqual(VoiceCommandMatcher.match(in: said, rules: VoiceCommandRule.defaults)?.remainingText, body, said)
+        }
+        for prose in [
+            "I want to send message logs", "Can you send message logs to Raj?", "Open send_message.swift", "Did they send messages?",
+        ] {
+            XCTAssertNil(VoiceCommandMatcher.match(in: prose, rules: VoiceCommandRule.defaults), prose)
+        }
+    }
+
     func testVoiceCommandStandaloneReturnsEmptyRemainingText() {
         let m = VoiceCommandMatcher.match(in: "Send message.", rules: VoiceCommandRule.defaults)
         XCTAssertEqual(m?.remainingText, "")

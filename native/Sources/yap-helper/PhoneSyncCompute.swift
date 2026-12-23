@@ -855,7 +855,11 @@ enum PhoneSyncComputePipeline {
         let processed = Dictation.process(
             from: transcript.text, format: true, screen: profile.vocabulary, inlineCode: false,
             learned: profile.learned, acoustic: transcript.acoustic, itn: itn, options: options)
-        return (processed.text, processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) })
+        // The iPhone closes a take itself when it formats one (`YapTextFormatter.finish`), by its own switches.
+        var text = processed.text
+        if options.capitalizeSentences { text = Formatter.capitalizingPronoun(text) }
+        if options.spokenPunctuation { text = Formatter.closingSentence(text, anyThreeWords: true) }
+        return (text, processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) })
     }
 
     /// The local LLM this Mac would polish with, running or not.

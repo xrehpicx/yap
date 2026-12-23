@@ -56,8 +56,11 @@ public enum YapMacFormatter {
             text = prefixRepairs(text)
         }
         if options.removeFillers {
-            text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
-            text = commaStutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+            text = collapseGreetings(text)
+            // A repeat inside a quotation is what was said, not a stutter.
+            for repeated in [stutters, commaStutters] {
+                text = editing(repeated, in: text) { match, source in source.substring(with: match.range(at: 1)) }
+            }
         }
         if options.cleanRestarts {
             text = cleanDoubleTo(text)
@@ -70,6 +73,7 @@ public enum YapMacFormatter {
         text = slashPaths(text)
         text = repairTechHomophones(text)
         text = canonicalBrands(text)
+        text = canonicalNames(text)
         text = indefiniteArticles(text)
         text = consistentAcronyms(text)
         text = spokenNumbers(text)
@@ -77,6 +81,7 @@ public enum YapMacFormatter {
         text = quantities(text)
         text = list(text)
         text = spokenSeries(text)
+        text = announcedSeries(text)
         return tidy(text, capitalize: options.capitalizeSentences)
     }
 
@@ -373,7 +378,7 @@ public enum YapMacFormatter {
     /// `"Write the tests"`). Only when the clause continues after the repeat, and never for words
     /// people repeat on purpose (`"no, no"`, `"very, very"`, `"wait, wait"`, `"far, far away"`).
     private static let commaStutters = regex(
-        #"\b(?!(?:had|that|very|bye|ha|no|yes|so|really|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|wait|okay|ok|please|go|come|stop|hey|hi|well|right|sure|yeah|yep|nope|now|again|more|never|always|too|much|many|far|long|little|why|what|how|where|when|who|look|listen|hold|slowly|quickly|faster|harder|knock|day|bit|step|over|round|around|out|up|down|away|ever|on|off)\b)([a-z]{2,16}|i)\s*,\s+\1\b(?=\s+[a-z0-9'])"#)
+        #"\b(?!(?:had|that|very|bye|ha|no|yes|so|really|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|wait|okay|ok|please|go|come|stop|hello|hey|hi|well|right|sure|yeah|yep|nope|now|again|more|never|always|too|much|many|far|long|little|why|what|how|where|when|who|look|listen|hold|slowly|quickly|faster|harder|knock|day|bit|step|over|round|around|out|up|down|away|ever|on|off)\b)([a-z]{2,16}|i)\s*,\s+\1\b(?=\s+[a-z0-9'])"#)
 
     /// Collapse "to to" only when NOT preceded by a verb/particle that legitimately takes a
     /// prepositional "to" object followed by an infinitive ("talking to to rename", "going to to get").
@@ -812,7 +817,7 @@ public enum YapMacFormatter {
     /// "that okay, the user is away": "okay" introducing what someone should understand.
     private static let quotedOkay = regex(
         #"(?<!\b(?:is|was|isn't|wasn't|if|whether|hope|all)\s)\bthat,?\s+okay(?:,\s+(?=\w)|\s+(?=(?:the|it|it's|they|there|there's|we|you|i|i'm|he|she|a|an|this|these|those)\b))"#)
-    private static let trailingFiller = regex(#",?\s+(?:i mean|basically)(?=\s*(?:[.!?]|$))"#)
+    private static let trailingFiller = regex(#",?\s+basically(?=\s*(?:[.!?]|$))"#)
     /// "So" opening a sentence as a filler. Kept where it carries meaning: "So that…", "So far…",
     /// "So do I", "So what?".
     private static let openingSo = regex(
@@ -826,6 +831,7 @@ public enum YapMacFormatter {
     private static func fillerWords(_ input: String) -> String {
         var text = quotedOkay.stringByReplacingMatches(in: input, range: input.fullRange, withTemplate: "that ")
         text = trailingFiller.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        text = dropTrailingIMean(text)
         text = openingSo.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
         for (pattern, written) in casual {
             for match in pattern.matches(in: text, range: text.fullRange).reversed() {
@@ -1262,6 +1268,8 @@ public enum YapMacFormatter {
                 let repBody = String(text[repRange]).trimmingCharacters(in: .whitespaces)
                 let repToks = slotTokenMatches(in: repBody)
                 guard (1...4).contains(repToks.count) else { continue }
+                // "That's wrong. That's what I mean." corrects nothing.
+                if iMeanCompletes(repBody) { continue }
                 let s1Term = isCommaSep ? "" : String(sep.prefix(1))
                 let repTerm = String(text[termRange])
 
@@ -1360,9 +1368,12 @@ public enum YapMacFormatter {
                 if match.range(at: 2).location != NSNotFound, let stRange = Range(match.range(at: 2), in: text) {
                     let stumble = text[stRange].lowercased()
                     if !iMeanStumbleWords.contains(stumble) && !w1.contains(stumble) { continue }
+                    if iMeanCompletes(stumble) { continue }
                 }
 
                 let rawRep = String(text[repRange]).trimmingCharacters(in: .whitespaces)
+                // "We went to Paris. I mean to say hi." goes on; it takes nothing back.
+                if cueLower == "i mean" || cueLower == "i meant", iMeanTakesObject(rawRep) { continue }
                 let repTerm: String = rawRep.last.map({ ".!?".contains($0) ? String($0) : "" }) ?? ""
                 var repBody = repTerm.isEmpty ? rawRep : String(rawRep.dropLast()).trimmingCharacters(in: .whitespaces)
 
@@ -1376,7 +1387,16 @@ public enum YapMacFormatter {
                 guard (1...14).contains(tokR.count) else { continue }
 
                 // Never treat parenthetical ", I mean, <multi-word discourse>" as a full-sentence correction.
-                if isCommaSep && afterCue.contains(",") && cueLower == "i mean" && tokR.count > 2 { continue }
+                if isCommaSep && afterCue.contains(",") && cueLower == "i mean" && tokR.count > 2 {
+                    // Unless it says the same noun phrase again, more exactly, article and all:
+                    // "The reaction, I mean, the re rendering of the reaction."
+                    if let spliced = spliceRestatedNounPhrase(s1Body: s1Body, repBody: repBody, term: repTerm) {
+                        text.replaceSubrange(s1ContentStart..<fullRange.upperBound, with: spliced)
+                        applied = true
+                        break
+                    }
+                    continue
+                }
                 // For moderate cues with a comma before & after (", sorry, ..."), disallow full-sentence replacement
                 // when repBody itself contains commas ("It's fine, I mean, really, it's fine.").
                 let allowFullSentence = !isSlotOnly && !usedMakeItLead && !(isCommaSep && repBody.contains(","))
@@ -1412,6 +1432,79 @@ public enum YapMacFormatter {
 
     private static func slotTokenMatches(in s: String) -> [Range<String.Index>] {
         slotToken.matches(in: s, range: s.fullRange).compactMap { Range($0.range, in: s) }
+    }
+
+    /// Words that open a noun phrase. A correction that starts with the one its target started with
+    /// replaces that one, so the splice never leaves two ("The the re rendering").
+    private static let nounPhraseOpeners: Set<String> = [
+        "the", "a", "an", "this", "that", "these", "those", "my", "your", "our", "his", "her", "their", "its",
+    ]
+
+    private static let restatementLinks: Set<String> = [
+        "of", "for", "in", "on", "to", "from", "with", "about", "at", "by", "inside", "behind", "around", "under",
+    ]
+
+    /// "X, I mean, Y" where Y is X's noun phrase said again in full: the same opening article and the
+    /// same closing noun, with the missing words between them. "The reaction, I mean, the re rendering
+    /// of the reaction." becomes "The re rendering of the reaction." Discourse that merely starts with
+    /// the same article ("I like the dog, I mean, the dog is loud.") does not end on that noun, and is
+    /// left alone.
+    private static func spliceRestatedNounPhrase(s1Body: String, repBody: String, term: String) -> String? {
+        guard !repBody.contains(",") else { return nil }
+        let tok1 = slotTokenMatches(in: s1Body)
+        let tokR = slotTokenMatches(in: repBody)
+        let w1 = tok1.map { s1Body[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
+        let wR = tokR.map { repBody[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
+        guard (3...8).contains(wR.count), let opener = wR.first, nounPhraseOpeners.contains(opener),
+            let start = w1.lastIndex(of: opener)
+        else { return nil }
+        let phrase = Array(w1[start...])
+        guard (2...4).contains(phrase.count), wR.count > phrase.count, let noun = phrase.last, noun == wR.last,
+            noun.count >= 3, !iMeanStopWords.contains(noun),
+            // Nothing follows the phrase in what was said first: it is what the cue corrects.
+            s1Body[tok1[tok1.count - 1].upperBound...].allSatisfy({ $0.isWhitespace })
+        else { return nil }
+        // Where the whole phrase comes back at the end, it must hang off a preposition ("the re rendering
+        // of the reaction"). After a verb it is the object of a new sentence ("the neighbor fed the dog").
+        if wR.count > phrase.count + 1, Array(wR.suffix(phrase.count)) == phrase,
+            !restatementLinks.contains(wR[wR.count - phrase.count - 1])
+        {
+            return nil
+        }
+        let before = String(s1Body[..<tok1[start].lowerBound])
+        return before + (start == 0 ? capitalizedFirst(repBody) : repBody) + term
+    }
+
+    private static let duplicatedOpener = regex(
+        #"\b(the|a|an|this|these|those|my|your|our|his|their|its)[ \t]+\1\b"#)
+
+    /// Drops the second of two identical articles that a deletion pushed together. The neural cleanup
+    /// passes delete words without rejoining what is left: "The reaction, I mean, the re rendering"
+    /// loses "reaction, I mean," and comes back as "The the re rendering". Only a pair that was not
+    /// already in `original` is collapsed, so nothing the speaker doubled on purpose is touched.
+    public static func collapseSpliceDuplicates(_ text: String, original: String) -> String {
+        let matches = duplicatedOpener.matches(in: text, range: text.fullRange)
+        guard !matches.isEmpty else { return text }
+        var available: [String: Int] = [:]
+        for match in duplicatedOpener.matches(in: original, range: original.fullRange) {
+            guard let word = Range(match.range(at: 1), in: original) else { continue }
+            available[original[word].lowercased(), default: 0] += 1
+        }
+        var output = text
+        // Left to right decides which pairs were already there; the edits are then made right to left.
+        var doomed: [Range<String.Index>] = []
+        for match in matches {
+            guard let whole = Range(match.range, in: text), let word = Range(match.range(at: 1), in: text)
+            else { continue }
+            let key = text[word].lowercased()
+            if let left = available[key], left > 0 {
+                available[key] = left - 1
+                continue
+            }
+            doomed.append(word.upperBound..<whole.upperBound)
+        }
+        for range in doomed.reversed() { output.removeSubrange(range) }
+        return output
     }
 
     private static func isNumericSlot(_ raw: String) -> Bool {
@@ -1749,6 +1842,8 @@ public enum YapMacFormatter {
     /// ("Let's meet at five. So I can show you.", "We started at 9. In the morning...") can NEVER form an email!
     private static let spokenEmailRegex = regex(
         #"(?:^|(?<=[ \t(\["':,]))([A-Za-z0-9._+-]+(?:[ \t]+(?:(?:dot|underscore|dash|hyphen|plus)[ \t]+)?[A-Za-z0-9._+-]+){0,5})[ \t]+(at|@)[ \t]+([A-Za-z0-9-]+(?:(?:\.(?!\s)|[ \t]+\bdot\b[ \t]+)[A-Za-z0-9-]+)*(?:\.(?!\s)|[ \t]+\bdot\b[ \t]+)(?:"# + emailTLDs + #"))\b"#)
+    /// What every spoken address has in it, looked for first because the pattern above is slow to fail.
+    private static let emailAt = regex(#"[ \t](?:at|@)[ \t]"#)
     private static let emailBoundaryWords: Set<String> = [
         "my", "your", "his", "her", "their", "our", "the", "a", "an", "is", "was", "are", "be", "am", "i", "i'm", "we", "we're", "you", "you're", "they", "they're",
         "email", "address", "mail", "to", "from", "for", "of", "on", "in", "at", "with", "by",
@@ -1765,7 +1860,8 @@ public enum YapMacFormatter {
     /// Does NOT turn ordinary prose ("I am at apple.com", "shop at amazon.com", "team at Linear dot app") into an email.
     private static func spokenEmails(_ input: String) -> String {
         var text = input
-        for match in spokenEmailRegex.matches(in: text, range: text.fullRange).reversed() {
+        let mayHoldEmail = emailAt.firstMatch(in: input, range: input.fullRange) != nil
+        for match in mayHoldEmail ? spokenEmailRegex.matches(in: text, range: text.fullRange).reversed() : [] {
             guard let fullRange = Range(match.range, in: text),
                 let localRange = Range(match.range(at: 1), in: text),
                 let atRange = Range(match.range(at: 2), in: text),
@@ -1885,7 +1981,12 @@ public enum YapMacFormatter {
         (regex(#"\bnode[ \t]+js\b"#), "Node.js"),
     ]
 
+    /// The first word of every pattern above: without one there is nothing to look for.
+    private static let brandOpening = regex(
+        #"\b(?:open|git|chat|type|java|you|whats|linked|mac|fast|cloud|post|lang|tan|supa|next|node)[ \t]"#)
+
     private static func canonicalBrands(_ input: String) -> String {
+        guard brandOpening.firstMatch(in: input, range: input.fullRange) != nil else { return input }
         var text = input
         for (pattern, canonical) in brandPatterns {
             text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: canonical)
@@ -1908,6 +2009,7 @@ public enum YapMacFormatter {
     private static let slashWord = regex(#"\s+slash\s+"#)
 
     private static func slashPaths(_ input: String) -> String {
+        guard input.range(of: "slash", options: .caseInsensitive) != nil else { return input }
         var text = input
         let proseSlashBlockers: Set<String> = [
             "we", "to", "they", "you", "i", "will", "should", "can", "could", "must", "and", "or",
@@ -2408,17 +2510,22 @@ public enum YapMacFormatter {
         (regex(#"[ \t]+"#), " "),
         (regex(#" *\n *"#), "\n"),
         (regex(#"\n{3,}"#), "\n\n"),
-        (regex(#"(?m)^(?:[,;:]+|\.(?![A-Za-z_./])) *"#), ""),
-        (regex(#" +([,;:!?]|\.(?![A-Za-z_]))"#), "$1"),
+        (regex(#"(?m)^(?:[,;:]+|\.(?![A-Za-z0-9_./])) *"#), ""),
+    ]
+    /// Run after `closingUpPunctuation`, on the marks it brought together.
+    private static let tidyMarks: [(NSRegularExpression, String)] = [
         (regex(#",(?: *,)+"#), ","),
         (regex(#"[,;:]([.!?])"#), "$1"),
-        (regex(#"([.!?]),"#), "$1"),
-        (regex(#"\?{2,}"#), "?"),
+        // The period of "3 p.m., then" and "etc., and" belongs to the word.
+        (regex(#"([.!?]),(?<!\b(?:a\.m|p\.m|etc|e\.g|i\.e|vs|inc|ltd|corp|jr|sr|u\.s|u\.k)\.,)"#), "$1"),
+        (regex(#"(?<! )\?{2,}"#), "?"),
         (regex(#"!{2,}"#), "!"),
     ]
 
     /// Sentence starts that the edits above may have left lowercase (skips emails/filenames like `raj.fps2000@gmail.com` or `package.json`).
-    private static let sentenceStart = regex(#"(?:^|[.!?] +|\n)(\p{Ll}+)(?=[\s,;!?']|\.(?![A-Za-z0-9_])|$)"#, caseSensitive: true)
+    private static let sentenceStart = regex(
+        #"(?:^|[.!?](?<!\s[.?!][.?!])(?<!\b(?:e\.g|i\.e|vs|approx)\.) +|\n)(\p{Ll}+)(?=[\s,;!?'’]|:(?=\s|$)|\.(?![A-Za-z0-9_])|$)"#,
+        caseSensitive: true)
 
     private static let companyNouns: Set<String> = [
         "account", "app", "company", "dashboard", "domain", "email", "folder", "headquarters",
@@ -2432,6 +2539,10 @@ public enum YapMacFormatter {
         for (pattern, template) in tidyRules {
             text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: template)
         }
+        text = closingUpPunctuation(text)
+        for (pattern, template) in tidyMarks {
+            text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: template)
+        }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard capitalize else { return indefiniteArticles(text) }
         for match in sentenceStart.matches(in: text, range: text.fullRange).reversed() {
@@ -2441,6 +2552,8 @@ public enum YapMacFormatter {
                 let left = text[..<word.lowerBound].suffix(6)
                 if left.hasSuffix(" Inc. ") || left.hasSuffix(" Ltd. ") { continue }
             }
+            // "git push origin main" is typed as it is.
+            if opensCommand(text[word.lowerBound...]) { continue }
             text.replaceSubrange(word, with: capitalizedFirst(String(text[word])))
         }
         return indefiniteArticles(text)
@@ -2584,10 +2697,12 @@ public enum YapMacFormatter {
         // Rebuild preserving exact spacing.
         var result = ""
         var idx = text.startIndex
-        for rawPart in parts {
+        for (position, rawPart) in parts.enumerated() {
             let token = String(rawPart)
             if !token.isEmpty {
-                result += wrapTokenIfCode(token, screenCodeTokens: screenCodeTokens)
+                // "Raj.fps 2000 at gmail.com": the words before a spoken address are its local part.
+                result += isEmailLocalPart(parts, at: position)
+                    ? token : wrapTokenIfCode(token, screenCodeTokens: screenCodeTokens)
                 idx = text.index(idx, offsetBy: token.count)
             }
             if idx < text.endIndex {
@@ -2596,6 +2711,53 @@ public enum YapMacFormatter {
             }
         }
         return result
+    }
+
+    private static let emailDomainRegex = regex(#"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:"# + emailTLDs + #")$"#)
+
+    /// Whether the token at `index` is followed by the rest of an email address: "at gmail.com",
+    /// "at gmail dot com", "@gmail.com" or "@ gmail.com", optionally after digits that belong to the
+    /// same local part ("Raj.fps 2000 at gmail.com"). Such a token is a name, however code-like it looks
+    /// (`Raj.fps`, `user_name`), and is never wrapped in backticks. A real file name before "at" a site
+    /// that hosts no mailboxes ("config.json at docs.yap.dev") is still a file.
+    private static func isEmailLocalPart(_ parts: [Substring], at index: Int) -> Bool {
+        var following: [String] = []
+        var cursor = index + 1
+        while cursor < parts.count, following.count < 5 {
+            if !parts[cursor].isEmpty { following.append(parts[cursor].lowercased()) }
+            cursor += 1
+        }
+        // A sentence end after this token means the address, if any, belongs to the next sentence.
+        if let last = parts[index].last, "!?;".contains(last) { return false }
+        var next = 0
+        let hasDigits = next < following.count && following[next].allSatisfy(\.isNumber)
+        if hasDigits { next += 1 }
+        guard next < following.count else { return false }
+
+        let bare: (String) -> String = { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:()[]\"'")) }
+        func domain(from start: Int) -> String? {
+            guard start < following.count else { return nil }
+            let written = bare(following[start])
+            if emailDomainRegex.firstMatch(in: written, range: written.fullRange) != nil { return written }
+            // "gmail dot com"
+            guard start + 2 < following.count, following[start + 1] == "dot" else { return nil }
+            let spoken = written + "." + bare(following[start + 2])
+            return emailDomainRegex.firstMatch(in: spoken, range: spoken.fullRange) != nil ? spoken : nil
+        }
+
+        let word = following[next]
+        if word == "@" { return domain(from: next + 1) != nil }
+        if word.hasPrefix("@"), word.count > 1 {
+            following[next] = String(word.dropFirst())
+            return domain(from: next) != nil
+        }
+        guard word == "at", let host = domain(from: next + 1) else { return false }
+        if hasDigits || webmailDomains.contains(host) { return true }
+        let core = bare(String(parts[index]))
+        let isFileName = specialCodeFiles.contains(core)
+            || dotfileRegex.firstMatch(in: core, range: core.fullRange) != nil
+            || codeFileRegex.firstMatch(in: core, range: core.fullRange) != nil
+        return !isFileName
     }
 
     private static func wrapTokenIfCode(_ token: String, screenCodeTokens: Set<String>) -> String {
