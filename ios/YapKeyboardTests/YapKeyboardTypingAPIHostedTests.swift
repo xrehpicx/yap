@@ -1099,6 +1099,288 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertNotEqual(host.session.studio.receive("this is a plain field now"), .insert("this is a plain field now"))
     }
 
+    // MARK: - Delete by the Letter, Emoji, and the Main Guess
+
+    private func key(_ host: Host, _ id: YapKeyID) throws -> CGPoint {
+        let frame = try XCTUnwrap(host.surface.deck.snapshot.key(id)).visualFrame
+        return CGPoint(x: frame.midX, y: frame.midY)
+    }
+
+    private func press(_ host: Host, _ id: YapKeyID) throws {
+        clock = max(clock + 0.6, YapKeyboardTypingSession.now())
+        let finger = Finger()
+        finger.point = try key(host, id)
+        finger.time = clock
+        host.surface.deck.touchesBegan([finger], with: nil)
+        finger.time += 0.05
+        host.surface.deck.touchesEnded([finger], with: nil)
+    }
+
+    func testDeleteIsDraggedByTheLetterAndByTheWord() throws {
+        field.view.insertText("the quick brown fox")
+        let host = showKeyboard()
+        let finger = Finger(), deck = host.surface.deck
+        clock = max(clock + 1, YapKeyboardTypingSession.now())
+        finger.point = try key(host, .delete)
+        finger.time = clock
+        deck.touchesBegan([finger], with: nil)
+        XCTAssertEqual(field.text, "the quick brown fo")
+        func drag(_ points: CGFloat, over duration: TimeInterval) {
+            let pieces = max(Int(duration / 0.008), 1)
+            for _ in 0..<pieces {
+                finger.point.x += points / CGFloat(pieces)
+                finger.time += duration / Double(pieces)
+                deck.touchesMoved([finger], with: nil)
+            }
+        }
+        // Slowly: past the threshold, and a letter for every 9 points.
+        drag(-30, over: 0.35)
+        XCTAssertEqual(field.text, "the quick brown ")
+        drag(9, over: 0.1)
+        XCTAssertEqual(field.text, "the quick brown f")
+        // Fast it is words, and slowly again letters.
+        drag(-70, over: 0.07)
+        let swept = field.text
+        XCTAssertTrue(["the quick ", "the ", ""].contains(swept), swept)
+        finger.time += 0.3
+        deck.touchesMoved([finger], with: nil)
+        drag(10, over: 0.12)
+        XCTAssertEqual(field.text.count, swept.count + 1, "one letter back")
+        finger.time += 0.2
+        deck.touchesEnded([finger], with: nil)
+        host.controller.textDidChange(nil)
+        let undo = try XCTUnwrap(host.session.quickType.slots.firstIndex { $0?.kind == .restoreDeleted })
+        host.session.suggestionTapped(slot: undo)
+        XCTAssertEqual(field.text, "the quick brown fox")
+        // In a password it is Delete and nothing more.
+        field.view.text = "hunter two"
+        field.isSecureTextEntry = true
+        host.controller.textDidChange(nil)
+        finger.point = try key(host, .delete)
+        finger.time += 1
+        deck.touchesBegan([finger], with: nil)
+        drag(-120, over: 0.1)
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(field.text, "hunter tw")
+        XCTAssertEqual(host.session.coordinator.sweptText, [])
+    }
+
+    func testAnEmojiIsLookedForOnTheKeysAndTheFieldHearsNothingOfIt() throws {
+        field.view.insertText("Lunch ")
+        let host = showKeyboard()
+        host.session.beginEmojiSearch()
+        XCTAssertFalse(host.session.isSearchingEmoji, "from the emoji drawer, and from nowhere else")
+        host.session.drawers.show(.emoji)
+        XCTAssertTrue(host.surface.deck.isHidden)
+        pump()
+        try save(picture: host, "hands-drawer")
+        host.session.beginEmojiSearch()
+        pump()
+        host.layOut()
+        XCTAssertFalse(host.surface.deck.isHidden, "the letters are back")
+        XCTAssertTrue(host.session.coordinator.policy.isRestricted)
+        XCTAssertFalse(host.session.drawers.searchResults.isEmpty)
+
+        try tap(host, typing: "pizzq")
+        try press(host, .delete)
+        try tap(host, typing: "a")
+        XCTAssertEqual(field.text, "Lunch ")
+        XCTAssertEqual(host.session.drawers.searchQuery, "pizza")
+        XCTAssertEqual(host.session.drawers.searchResults.first?.character, "🍕")
+        // The app calls back about something else. The search goes on.
+        host.controller.textDidChange(nil)
+        XCTAssertEqual(host.session.drawers.searchQuery, "pizza")
+        XCTAssertEqual(host.session.coordinator.shadowEngine.shadow.tail, "", "nor is it remembered")
+        XCTAssertNil(host.session.quickType.primary, "nothing is predicted from it")
+        try save(picture: host, "hands-search")
+
+        // One that is tapped goes in, and the next is looked for.
+        host.session.typeEmoji(try XCTUnwrap(host.session.drawers.searchResults.first))
+        host.controller.textDidChange(nil)
+        XCTAssertEqual(field.text, "Lunch 🍕")
+        XCTAssertEqual(host.session.drawers.searchQuery, "pizza")
+        // The system may answer for its names only now, with none. They are the field's, and wait.
+        let names = [YapSupplementaryLexiconEntry(userInput: "priya", documentText: "Priya")]
+        host.session.updateSupplementaryLexicon(names)
+        XCTAssertFalse(host.session.coordinator.corrector.vocabularyTerms.contains("Priya"))
+        // Return takes the best, and it is straight back to typing.
+        try press(host, .return)
+        XCTAssertEqual(field.text, "Lunch 🍕🍕")
+        XCTAssertNil(host.session.drawers.searchQuery)
+        XCTAssertFalse(host.session.isSearchingEmoji)
+        XCTAssertTrue(host.session.coordinator.corrector.vocabularyTerms.contains("Priya"), "the names are there again")
+        host.controller.textDidChange(nil)
+        try tap(host, typing: " ok")
+        XCTAssertEqual(field.text, "Lunch 🍕🍕 ok")
+        XCTAssertFalse(host.session.recentWriting.frequentWords(limit: 200).contains("pizza"), "it was never learned")
+        XCTAssertFalse(host.session.coordinator.shadowEngine.shadow.tail.contains("pizza"))
+    }
+
+    func testDeleteEmptiesTheSearchAndAHeldOneStopsThere() throws {
+        field.view.insertText("keep")
+        let host = showKeyboard()
+        host.session.drawers.show(.emoji)
+        host.session.beginEmojiSearch()
+        pump()
+        host.layOut()
+        try tap(host, typing: "ab")
+        let session = host.session
+        session.backspaceDown(now: clock + 1)
+        for tick in 1...6 { session.backspaceRepeat(now: clock + 1 + 0.4 * Double(tick)) }
+        session.backspaceUp(now: clock + 5)
+        XCTAssertEqual(session.drawers.searchQuery, "")
+        XCTAssertEqual(field.text, "keep", "it did not run on into the text")
+        session.backspaceDown(now: clock + 6)
+        session.backspaceUp(now: clock + 6.1)
+        XCTAssertEqual(field.text, "kee", "a new one is for the text again")
+    }
+
+    func testTheSearchEndsWithTheFieldTheDrawerAndTheKeyboard() throws {
+        let host = showKeyboard()
+        func search() throws {
+            host.session.drawers.show(.emoji)
+            host.session.beginEmojiSearch()
+            pump()
+            host.layOut()
+            try tap(host, typing: "cat")
+            XCTAssertEqual(host.session.drawers.searchQuery, "cat")
+        }
+        try search()
+        host.session.drawers.show(.emoji)
+        XCTAssertFalse(host.session.isSearchingEmoji)
+        try search()
+        field = Field()
+        field.isSecureTextEntry = true
+        host.controller.textDidChange(nil)
+        XCTAssertFalse(host.session.isSearchingEmoji)
+        XCTAssertNil(host.session.drawers.searchQuery)
+        try tap(host, typing: "x")
+        XCTAssertEqual(field.text, "x")
+        field = Field()
+        host.controller.textDidChange(nil)
+        try search()
+        host.controller.viewWillDisappear(false)
+        XCTAssertFalse(host.session.isSearchingEmoji)
+        XCTAssertNil(host.session.drawers.searchQuery)
+        XCTAssertEqual(field.text, "")
+    }
+
+    func testTheRibbonTypesPinsAndShowsNothingOfTheUsersUnderPrivacyLock() throws {
+        try YapEmojiFavouritesStore(store: store).setPinned(true, "🎈")
+        let host = showKeyboard(), session = host.session
+        session.drawers.hasStorage = true
+        pump()
+        let ribbon = try XCTUnwrap(host.surface.ribbon), emojiKey = session.barEmojiFrame
+        XCTAssertFalse(emojiKey.isNull)
+        let start = CGPoint(x: emojiKey.midX, y: emojiKey.midY)
+        func roll(_ time: TimeInterval) throws -> YapEmojiRibbon {
+            ribbon.landed(at: time)
+            pump(0.1)
+            ribbon.began(at: start, time: time + 0.26)
+            return try XCTUnwrap(ribbon.view?.ribbon)
+        }
+        func place(_ row: YapEmojiRibbon, of emoji: String) throws -> CGPoint {
+            let slot = try XCTUnwrap(row.emoji.firstIndex { $0?.character == emoji })
+            return CGPoint(x: row.row.minX + row.row.width * (CGFloat(slot) + 0.5) / CGFloat(row.emoji.count), y: start.y)
+        }
+        let time = YapKeyboardTypingSession.now()
+        let mine = try roll(time)
+        XCTAssertEqual(mine.emoji[mine.anchor + 1]?.character, "🎈", "beside the finger")
+        ribbon.moved(to: try place(mine, of: "🎈"), time: time + 0.5)
+        pump(0.6)
+        try save(picture: host, "hands-ribbon")
+        ribbon.lifted(time: time + 0.6)
+        XCTAssertEqual(field.text, "🎈")
+        XCTAssertNil(session.drawers.open)
+        pump(0.4)
+
+        // Staying on one pins it and types nothing.
+        let again = try roll(time + 10)
+        let view = try XCTUnwrap(ribbon.view), fire = try place(again, of: "🔥")
+        ribbon.moved(to: fire, time: time + 10.5)
+        view.tick(at: time + 12)
+        ribbon.lifted(time: time + 12.1)
+        XCTAssertEqual(field.text, "🎈")
+        wait("it is kept") { YapEmojiFavouritesStore(store: self.store).load().pinned == ["🎈", "🔥"] }
+        pump(0.4)
+
+        // A short hold in one place opens the drawer, and a long one is about the field.
+        _ = try roll(time + 20)
+        ribbon.lifted(time: time + 20.3)
+        XCTAssertEqual(session.drawers.open, .emoji)
+        XCTAssertFalse(ribbon.takes(start), "with a drawer open the key is another")
+        session.drawers.close()
+        pump(0.4)
+        _ = try roll(time + 30)
+        ribbon.lifted(time: time + 31)
+        XCTAssertEqual(session.studio.panel, .fieldProfile)
+        session.studio.panel = nil
+        pump(0.4)
+
+        // Under Privacy Lock there is what everyone gets, and nothing is written.
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        let file = storeFolder.appendingPathComponent("KeyboardDrawers/emoji-favourites.json")
+        let written = try Data(contentsOf: file)
+        let locked = try roll(time + 40)
+        XCTAssertEqual(locked.emoji.compactMap { $0?.character }, Array(YapEmojiFavourites.starters.prefix(locked.emoji.count - 1)))
+        ribbon.moved(to: try place(locked, of: "👍"), time: time + 40.5)
+        ribbon.view?.tick(at: time + 44)
+        ribbon.lifted(time: time + 44.1)
+        XCTAssertEqual(field.text, "🎈👍")
+        pump(0.1)
+        XCTAssertEqual(try Data(contentsOf: file), written)
+    }
+
+    /// "Reset Keyboard Dictionary", on a keyboard that is up and on one that was not.
+    func testResettingTheDictionaryForgetsPinnedAndUsedEmoji() throws {
+        let kept = YapEmojiFavouritesStore(store: store)
+        func keepSome() throws {
+            try kept.record("🍕")
+            try kept.setPinned(true, "🎈")
+            XCTAssertEqual(kept.load().pinned, ["🎈"])
+        }
+        let session = showKeyboard().session
+        session.drawers.hasStorage = true
+        pump()
+        try keepSome()
+        session.drawers.show(.emoji)
+        wait("they are read") { session.drawers.favourites.pinned == ["🎈"] }
+        session.forgetLearning()
+        XCTAssertEqual(session.drawers.favourites, YapEmojiFavourites())
+        wait("they are off the disk") { kept.load() == YapEmojiFavourites() }
+
+        try keepSome()
+        let missed = store.loadKeyboardPreferences().dictionaryResetGeneration + 1_000
+        session.honorReset(generation: missed)
+        wait("and for a reset it had missed") { kept.load() == YapEmojiFavourites() }
+        // Which it acts on once.
+        try keepSome()
+        session.honorReset(generation: missed)
+        pump(0.2)
+        XCTAssertEqual(kept.load().pinned, ["🎈"])
+    }
+
+    func testTheMainGuessIsWrittenByItsOwnViewAndSaysWhatTheBarSays() throws {
+        let host = showKeyboard()
+        func words(in view: UIView) -> [YapMorphingWordView] {
+            (view as? YapMorphingWordView).map { [$0] } ?? view.subviews.flatMap(words)
+        }
+        try tap(host, typing: "tomor")
+        wait("there is a guess") { host.session.quickType.primary != nil }
+        pump(0.1)
+        let shown = try XCTUnwrap(words(in: host.container).first)
+        XCTAssertEqual(shown.text, host.session.quickType.primary?.displayText)
+        try save(picture: host, "hands-guess-moving")
+        pump(0.6)
+        XCTAssertFalse(shown.isMoving, "it is only drawn while its letters move")
+        try save(picture: host, "hands-guess")
+        // It shows no more than the bar does: in a password there is none.
+        field.isSecureTextEntry = true
+        host.controller.textDidChange(nil)
+        pump(0.1)
+        XCTAssertTrue(words(in: host.container).isEmpty)
+    }
+
     // MARK: - The Three Words
 
     func testNoHapticEngineIsKept() {

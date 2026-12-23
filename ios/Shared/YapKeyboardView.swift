@@ -494,6 +494,21 @@ private struct YapMomentaryKey<Label: View>: View {
     }
 }
 
+/// The main guess on the bar, letter by letter: `YapMorphingWordView`.
+private struct YapMorphingWord: UIViewRepresentable {
+    let text: String
+    let confidence: YapGuessConfidence
+    let color: Color
+    let pointSize: CGFloat
+    let reduceMotion: Bool
+
+    func makeUIView(context: Context) -> YapMorphingWordView { YapMorphingWordView() }
+
+    func updateUIView(_ view: YapMorphingWordView, context: Context) {
+        view.show(text, confidence: confidence, color: UIColor(color), pointSize: pointSize, reduceMotion: reduceMotion)
+    }
+}
+
 /// The dot that says the microphone is open: Yap's orange, breathing. Still, with Reduce
 /// Motion on.
 private struct YapLiveDot: View {
@@ -601,8 +616,6 @@ public struct YapKeyboardView: View {
     @State private var drawer: Drawer? = nil
     @State private var selectedWindow: YapCatchUpWindow
     @State private var isHolding = false
-    /// The drawers' key was held: what that opened is not to be followed by a drawer.
-    @State private var hasHeldDrawerKey = false
     /// The finger on the bar's microphone has slid well off it: lifting is no tap.
     @State private var hasLeftMic = false
     /// The finger holding the microphone was flicked to the left: lifting throws away what was
@@ -792,6 +805,7 @@ public struct YapKeyboardView: View {
                     palette: palette, feedback: typing.feedback, isCompact: isCompact,
                     coversLetters: isQwerty,
                     onInsert: { actions.onInsertText($0) },
+                    onSearch: typing.canSearchEmoji ? { typing.beginEmojiSearch() } : nil,
                     onDelete: actions.onDeleteBackward,
                     onDeleteWord: actions.onDeleteWord,
                     onLipRead: actions.onLipRead
@@ -926,7 +940,12 @@ public struct YapKeyboardView: View {
     /// touch that starts a dictation to the lift that ends it.
     @ViewBuilder
     private var accessoryBar: some View {
-        if isReed {
+        if isQwerty, drawers.searchQuery != nil {
+            YapEmojiSearchBar(model: drawers, palette: palette, feedback: typing.feedback) { typing.typeEmoji($0) }
+                .padding(.leading, typing.barInsets.left)
+                .padding(.trailing, typing.barInsets.right)
+                .frame(height: barHeight)
+        } else if isReed {
             reedBar
         } else if isQwerty, hasArrangedBar {
             arrangedBar
@@ -1422,16 +1441,9 @@ public struct YapKeyboardView: View {
            customization.commandBar.showsDrawerKey || drawers.open != nil {
             let isOpen = drawers.open != nil
             Button {
-                guard !hasHeldDrawerKey else {
-                    hasHeldDrawerKey = false
-                    return
-                }
+                guard !typing.isEmojiKeyHeld else { return }
                 typing.feedback.tap()
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                    drawers.toggle()
-                    // The one used last may have been put away in the Studio since.
-                    if let open = drawers.open, !drawerTabs.contains(open), let first = drawerTabs.first { drawers.show(first) }
-                }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { typing.toggleDrawer() }
             } label: {
                 Image(systemName: isOpen ? (isQwerty ? "keyboard" : "chevron.down") : "face.smiling")
                     .font(.system(size: 18))
@@ -1440,13 +1452,10 @@ public struct YapKeyboardView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            // Held, it is about this field and not about what to put in it.
-            .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-                guard isQwerty, !isOpen else { return }
-                hasHeldDrawerKey = true
-                typing.feedback.holdBegan()
-                studio.toggle(.fieldProfile)
-            })
+            // Held, it rolls out the favourites, and held in one place it is about this field:
+            // `YapEmojiRibbonHold`, which has to know where it is.
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { typing.barEmojiFrame = $0 }
+            .onDisappear { typing.barEmojiFrame = .null }
             .accessibilityAction(named: "Remember for Fields Like This") { studio.toggle(.fieldProfile) }
             .padding(.leading, 4)
             .accessibilityLabel(isOpen ? "Close Drawer" : "Emoji, Clipboard and Stickers")
@@ -1676,17 +1685,27 @@ public struct YapKeyboardView: View {
                 typing.suggestionTapped(slot: slot)
             } label: {
                 let dress = customization.craft.suggestionDress
-                Text(dress.display(candidate.displayText))
-                    .font(
-                        dress == .embossedLabelMaker
-                            ? .system(size: 13, weight: .bold, design: .monospaced) : .system(size: studio.isBarSlim ? 13 : 16)
-                    )
-                    .foregroundStyle(
-                        dress == .embossedLabelMaker ? Color.white
-                            : candidate.willAutoApply && dress == .pills ? palette.activeCandidateLabel : palette.candidateLabel
-                    )
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                let text = dress.display(candidate.displayText)
+                let color = dress == .embossedLabelMaker ? Color.white
+                    : candidate.willAutoApply && dress == .pills ? palette.activeCandidateLabel : palette.candidateLabel
+                Group {
+                    if slot == 1, dress != .embossedLabelMaker, YapWordMorph.canMorph(text) {
+                        // The main guess turns from one word into the next.
+                        YapMorphingWord(
+                            text: text, confidence: YapGuessConfidence(candidate), color: color,
+                            pointSize: studio.isBarSlim ? 13 : 16, reduceMotion: reduceMotion
+                        )
+                    } else {
+                        Text(text)
+                            .font(
+                                dress == .embossedLabelMaker
+                                    ? .system(size: 13, weight: .bold, design: .monospaced) : .system(size: studio.isBarSlim ? 13 : 16)
+                            )
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                }
                     .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity)
                     .frame(height: candidateCapsuleHeight)

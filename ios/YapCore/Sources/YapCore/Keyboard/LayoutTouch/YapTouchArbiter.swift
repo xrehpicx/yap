@@ -39,7 +39,8 @@ public enum YapTouchRole: Equatable, Sendable {
     case layerChord(origin: YapKeyboardLayer)
     case spacebar(isTrackpad: Bool)
     case backspace
-    /// Delete, slid to the left: it takes out a word for every step the finger goes on.
+    /// Delete, slid to the left: it takes out text for as far as the finger goes on, by the
+    /// character while it is slow and by the word while it is fast.
     case backspaceSweep
     /// A finger sliding from letter to letter to type a whole word.
     case glide
@@ -101,10 +102,12 @@ public struct YapActiveTouch: Equatable, Sendable {
     var micHoldActive = false
     /// Space, landed alone: sliding along it moves the cursor at once.
     var slideCandidate = false
-    /// Delete, landed alone: sliding left from it sweeps whole words.
+    /// Delete, landed alone: sliding left from it sweeps text.
     var sweepCandidate = false
-    /// How many words the sweep has taken that it has not put back.
-    var sweepLevel = 0
+    /// What the finger's travel from Delete comes to.
+    var scrub = YapDeleteScrubEngine()
+    var scrubLastX: CGFloat = 0
+    var scrubLastAt: TimeInterval = 0
     var sweepEnded = false
     /// A letter, landed alone on the letters layer: it may yet turn out to be a glide.
     var glideCandidate = false
@@ -156,10 +159,10 @@ public struct YapTouchGestureOptions: Equatable, Sendable {
     public var glide: Bool
     /// Sliding along Space moves the cursor at once, without the hold.
     public var spaceSlide: Bool
-    /// Sliding left from Delete takes out whole words, and back right restores them.
+    /// Sliding left from Delete takes out text, and back right restores it.
     public var backspaceSweep: Bool
-    /// How little of that slide each word takes: `YapKeyboardPreferences` has the number the
-    /// user set, from 0.4 to 2. At 1 the distances are the arbiter's own.
+    /// How little of that slide each character and word takes: `YapKeyboardPreferences` has the
+    /// number the user set, from 0.4 to 2. At 1 the distances are `YapDeleteScrubEngine`'s own.
     public var backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity {
         didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
     }
@@ -287,12 +290,14 @@ public enum YapTouchEffect: Equatable, Sendable {
     /// was said.
     case micHoldCancelled(touchID: UInt64)
     /// The finger on Delete slid left. Delete has stopped repeating (`backspaceUp` came
-    /// first) and takes out whole words from here.
+    /// first) and takes out as much as the finger says from here.
     case backspaceSweepBegan(touchID: UInt64)
-    /// One step further left: take out the word before the cursor.
-    case backspaceSweepDelete(touchID: UInt64)
-    /// One step back to the right: put back the word taken last.
-    case backspaceSweepRestore(touchID: UInt64)
+    /// One step further left: take out the character or the word before the cursor. Say so with
+    /// `sweepReachedEnd` when there was none.
+    case backspaceSweepDelete(touchID: UInt64, unit: YapDeleteScrubEngine.Unit = .word)
+    /// One step back to the right: put back that much of what was taken, the last of it first.
+    /// Say so with `sweepReachedEnd` when nothing was left.
+    case backspaceSweepRestore(touchID: UInt64, unit: YapDeleteScrubEngine.Unit = .word)
     /// The sweeping finger lifted, or was taken away. What it took out stays out.
     case backspaceSweepEnded(touchID: UInt64)
     /// A finger on a letter turned out to be sliding from key to key. `points` is where it
@@ -356,14 +361,9 @@ public struct YapTouchArbiter: Sendable {
     public static let cancelBelow: CGFloat = 36
     /// How far along Space a finger slides before it moves the cursor, with no hold.
     public static let spaceSlideThreshold: CGFloat = 10
-    /// How far left of where it landed a finger on Delete slides before it sweeps words, at a
-    /// `backspaceSwipeSensitivity` of 1. So are the two after it.
+    /// How far left of where it landed a finger on Delete slides before it sweeps, at a
+    /// `backspaceSwipeSensitivity` of 1. `YapDeleteScrubEngine` has the steps from there on.
     public static let sweepThreshold: CGFloat = 14
-    /// How much further left each next word is.
-    public static let sweepStep: CGFloat = 24
-    /// How far back past a step's edge the finger comes before that step's word returns,
-    /// so a finger resting on the edge does not flick a word in and out.
-    public static let sweepHysteresis: CGFloat = 8
     /// A finger has to travel further than this, over two letter keys or more, to glide.
     public static let glideMinimumTravel: CGFloat = 28
     /// Path points closer together than this are not kept.
@@ -391,15 +391,9 @@ public struct YapTouchArbiter: Sendable {
     /// A thumb rolls about this far in an ordinary tap. No sensitivity makes that a swipe.
     static let shortestSweepThreshold: CGFloat = 10
 
-    /// The three distances of a Delete swipe as the user has set them.
+    /// `sweepThreshold` as the user has set it.
     public var effectiveSweepThreshold: CGFloat {
         max(YapBackspaceSwipe.scaled(Self.sweepThreshold, by: gestures.backspaceSwipeSensitivity), Self.shortestSweepThreshold)
-    }
-    public var effectiveSweepStep: CGFloat {
-        YapBackspaceSwipe.scaled(Self.sweepStep, by: gestures.backspaceSwipeSensitivity)
-    }
-    public var effectiveSweepHysteresis: CGFloat {
-        YapBackspaceSwipe.scaled(Self.sweepHysteresis, by: gestures.backspaceSwipeSensitivity)
     }
     /// Fingers that are down, in the order they landed.
     public private(set) var touches: [YapActiveTouch] = []
@@ -477,7 +471,7 @@ public struct YapTouchArbiter: Sendable {
         return touch.role == .glide || (touch.role == .character && touch.glideCandidate)
     }
 
-    /// A finger is sweeping words left from Delete.
+    /// A finger is sweeping text left from Delete.
     public var isSweepActive: Bool {
         touches.contains { $0.role == .backspaceSweep && !$0.cancelled && !$0.sweepEnded }
     }
@@ -753,6 +747,9 @@ public struct YapTouchArbiter: Sendable {
             touch.role = .backspace
             touch.highlightedKey = key.id
             touch.sweepCandidate = gestures.backspaceSweep && isAlone
+            touch.scrub = YapDeleteScrubEngine(sensitivity: gestures.backspaceSwipeSensitivity)
+            touch.scrubLastX = event.point.x
+            touch.scrubLastAt = event.timestamp
             effects.append(.feedback(.keyDown(.delete)))
             effects.append(.highlight(touchID: touchID, key: key.id))
             effects.append(.backspaceDown(touchID: touchID))
@@ -934,20 +931,27 @@ public struct YapTouchArbiter: Sendable {
             guard touches[index].sweepCandidate, !touches[index].backspaceEnded else { return [] }
             let began = touches[index].beganPoint
             let left = began.x - event.point.x
-            guard left >= effectiveSweepThreshold, left >= abs(event.point.y - began.y) else { return [] }
-            // Slid left off the key: no more repeating, whole words from here.
+            let travel = scrubTravel(at: index, to: event), threshold = effectiveSweepThreshold
+            guard left >= threshold, left >= abs(event.point.y - began.y) else {
+                touches[index].scrub.approach(deltaX: travel.deltaX, elapsed: travel.elapsed)
+                return []
+            }
+            // Slid left off the key: no more repeating, as much as the finger says from here.
             let touchID = touches[index].id
             touches[index].sweepCandidate = false
             touches[index].backspaceEnded = true
             touches[index].role = .backspaceSweep
-            touches[index].sweepLevel = 0
-            var effects: [YapTouchEffect] = [.backspaceUp(touchID: touchID), .backspaceSweepBegan(touchID: touchID)]
-            effects += sweepSteps(at: index, left: left)
-            return effects
+            // The key took a character as it went down: that is what the way here comes to.
+            let steps = touches[index].scrub.move(
+                deltaX: travel.deltaX, elapsed: travel.elapsed, counted: max(travel.deltaX, threshold - left)
+            )
+            return [.backspaceUp(touchID: touchID), .backspaceSweepBegan(touchID: touchID)] + sweepEffects(steps, touchID)
 
         case .backspaceSweep:
             guard !touches[index].sweepEnded else { return [] }
-            return sweepSteps(at: index, left: touches[index].beganPoint.x - event.point.x)
+            let travel = scrubTravel(at: index, to: event)
+            let steps = touches[index].scrub.move(deltaX: travel.deltaX, elapsed: travel.elapsed)
+            return sweepEffects(steps, touches[index].id)
 
         case .action(let keyID):
             guard !touches[index].committed else { return [] }
@@ -963,24 +967,26 @@ public struct YapTouchArbiter: Sendable {
         }
     }
 
-    /// Moves a sweep to the step the finger is on: one word out for each step further left
-    /// than it was, one word back for each step it has come back.
-    private mutating func sweepSteps(at index: Int, left: CGFloat) -> [YapTouchEffect] {
-        let touchID = touches[index].id
-        var level = touches[index].sweepLevel
-        var effects: [YapTouchEffect] = []
-        let threshold = effectiveSweepThreshold, step = effectiveSweepStep
-        while left >= threshold + step * CGFloat(level) {
-            level += 1
-            effects.append(.backspaceSweepDelete(touchID: touchID))
+    /// How far the finger on Delete has come since it was last heard of, and in what time.
+    private mutating func scrubTravel(at index: Int, to event: YapTouchEvent) -> (deltaX: CGFloat, elapsed: TimeInterval) {
+        defer {
+            touches[index].scrubLastX = event.point.x
+            touches[index].scrubLastAt = event.timestamp
         }
-        let slack = effectiveSweepHysteresis
-        while level > 0, left < threshold + step * CGFloat(level - 1) - slack {
-            level -= 1
-            effects.append(.backspaceSweepRestore(touchID: touchID))
+        return (event.point.x - touches[index].scrubLastX, event.timestamp - touches[index].scrubLastAt)
+    }
+
+    private func sweepEffects(_ steps: [YapDeleteScrubEngine.Step], _ touchID: UInt64) -> [YapTouchEffect] {
+        steps.map {
+            $0.restores
+                ? .backspaceSweepRestore(touchID: touchID, unit: $0.unit) : .backspaceSweepDelete(touchID: touchID, unit: $0.unit)
         }
-        touches[index].sweepLevel = level
-        return effects
+    }
+
+    /// The last step of a sweep found nothing to take, or nothing to give back: only whoever has
+    /// the text can tell.
+    public mutating func sweepReachedEnd(touchID: UInt64) {
+        if let index = index(of: touchID) { touches[index].scrub.reachedEnd() }
     }
 
     /// Adds a point to a finger's path. Returns whether it was far enough from the last

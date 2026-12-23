@@ -114,59 +114,61 @@ final class YapTouchGestureTests: XCTestCase {
 
     // MARK: - Delete swipe
 
-    func testSlidingLeftFromDeleteSweepsAWordForEveryStep() {
+    func testAFastSlideLeftFromDeleteSweepsWords() {
         var s = script()
         XCTAssertEqual(s.down(1, key: .delete, time: 0), [
             .feedback(.keyDown(.delete)), .highlight(touchID: 1, key: .delete), .backspaceDown(touchID: 1)
         ])
-        // Thirteen points is still a press.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -13), time: 0.03), [])
-        // Fourteen stops the repeat and takes the first word.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -14), time: 0.05), [
-            .backspaceUp(touchID: 1),
-            .backspaceSweepBegan(touchID: 1),
-            .backspaceSweepDelete(touchID: 1)
+        // Thirteen points is still a press, however fast.
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -13), time: 0.01), [])
+        // Further on it stops the repeat, and fast as it is takes a word.
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -60), time: 0.03), [
+            .backspaceUp(touchID: 1), .backspaceSweepBegan(touchID: 1), .backspaceSweepDelete(touchID: 1, unit: .word)
         ])
         XCTAssertTrue(s.arbiter.isSweepActive)
         XCTAssertEqual(s.arbiter.touches[0].role, .backspaceSweep)
-        // Nothing more until the next step, 24 pt on.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -37), time: 0.07), [])
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -38), time: 0.08), [.backspaceSweepDelete(touchID: 1)])
-        // A fast finger crosses several steps between two events: one word for each.
+        // The next is a little over half a step on, 30 pt long, and a fast finger may cross
+        // several between two events.
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -79), time: 0.05), [])
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -80), time: 0.051), [.backspaceSweepDelete(touchID: 1, unit: .word)])
         XCTAssertEqual(
-            s.move(1, to: slid(s, .delete, x: -110), time: 0.10),
-            [.backspaceSweepDelete(touchID: 1), .backspaceSweepDelete(touchID: 1), .backspaceSweepDelete(touchID: 1)]
+            s.move(1, to: slid(s, .delete, x: -140), time: 0.09),
+            [.backspaceSweepDelete(touchID: 1, unit: .word), .backspaceSweepDelete(touchID: 1, unit: .word)]
         )
-        XCTAssertEqual(s.log.sweepDeletes, 5)
         XCTAssertEqual(s.up(1, time: 0.3), [.highlight(touchID: 1, key: nil), .backspaceSweepEnded(touchID: 1)])
         XCTAssertFalse(s.arbiter.isSweepActive)
         // The repeat ended once, when the sweep began.
         XCTAssertEqual(s.log.filter { $0 == .backspaceUp(touchID: 1) }.count, 1)
-        XCTAssertEqual(YapTouchArbiter.sweepThreshold, 14)
-        XCTAssertEqual(YapTouchArbiter.sweepStep, 24)
     }
 
-    func testSlidingBackRightRestoresWordsLastOutFirstIn() {
+    func testASlowSlideLeftFromDeleteSweepsCharactersAndGivesThemBack() {
         var s = script()
         s.down(1, key: .delete, time: 0)
-        s.move(1, to: slid(s, .delete, x: -70), time: 0.05)
-        XCTAssertEqual(s.log.sweepDeletes, 3, "steps at 14, 38 and 62")
-        // Resting just back over a step's edge puts nothing back: the edge has some give.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -58), time: 0.07), [])
-        // 8 pt back past it does.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -53), time: 0.08), [.backspaceSweepRestore(touchID: 1)])
-        // Forward again takes it again.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -62), time: 0.09), [.backspaceSweepDelete(touchID: 1)])
-        // All the way back: everything returns, the last word taken first.
-        XCTAssertEqual(
-            s.move(1, to: slid(s, .delete, x: 0), time: 0.12),
-            [.backspaceSweepRestore(touchID: 1), .backspaceSweepRestore(touchID: 1), .backspaceSweepRestore(touchID: 1)]
-        )
-        XCTAssertEqual(s.log.sweepDeletes - s.log.sweepRestores, 0)
-        // Past where it started nothing more happens, and the key does not start repeating.
-        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: 20), time: 0.14), [])
-        XCTAssertNil(s.arbiter.nextDeadline)
-        XCTAssertEqual(s.up(1, time: 0.3), [.highlight(touchID: 1, key: nil), .backspaceSweepEnded(touchID: 1)])
+        // The key took one as it went down, and that is what the way to the threshold comes to.
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -14), time: 0.2), [
+            .backspaceUp(touchID: 1), .backspaceSweepBegan(touchID: 1)
+        ])
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -19), time: 0.25), [])
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -20), time: 0.26), [.backspaceSweepDelete(touchID: 1, unit: .character)])
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -29), time: 0.35), [.backspaceSweepDelete(touchID: 1, unit: .character)])
+        // A finger that trembles changes nothing.
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -27), time: 0.4), [])
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -29), time: 0.42), [])
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -20), time: 0.52), [.backspaceSweepRestore(touchID: 1, unit: .character)])
+        XCTAssertEqual(s.up(1, time: 0.6), [.highlight(touchID: 1, key: nil), .backspaceSweepEnded(touchID: 1)])
+    }
+
+    func testPastTheEndOfTheTextTheWayBackAnswersAtOnce() {
+        var s = script()
+        s.down(1, key: .delete, time: 0)
+        s.move(1, to: slid(s, .delete, x: -20), time: 0.2)
+        s.arbiter.sweepReachedEnd(touchID: 1)
+        // A long way on, with nothing to take.
+        for step in 1...20 {
+            let effects = s.move(1, to: slid(s, .delete, x: -20 - 5 * CGFloat(step)), time: 0.2 + 0.05 * Double(step))
+            if !effects.isEmpty { s.arbiter.sweepReachedEnd(touchID: 1) }
+        }
+        XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -114), time: 1.3), [.backspaceSweepRestore(touchID: 1, unit: .character)])
     }
 
     func testATapAndAHoldOnDeleteAreAsTheyWere() {
@@ -189,7 +191,7 @@ final class YapTouchGestureTests: XCTestCase {
         s.down(1, key: .delete, time: 0)
         s.tick(1.2)
         XCTAssertEqual(s.move(1, to: slid(s, .delete, x: -20), time: 1.3), [
-            .backspaceUp(touchID: 1), .backspaceSweepBegan(touchID: 1), .backspaceSweepDelete(touchID: 1)
+            .backspaceUp(touchID: 1), .backspaceSweepBegan(touchID: 1), .backspaceSweepDelete(touchID: 1, unit: .character)
         ])
     }
 

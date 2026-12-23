@@ -80,11 +80,11 @@ final class YapGestureTypingTests: XCTestCase {
         let rig = YapGestureRig(text: "the quick brown fox")
         rig.down(1, key: .delete, time: 0)
         XCTAssertEqual(rig.text, "the quick brown fo", "the key deletes as it goes down, as ever")
-        rig.slide(1, key: .delete, byX: -14, time: 0.04)
+        rig.sweep(1, words: 1, time: 0.02)
         XCTAssertEqual(rig.text, "the quick brown ", "the rest of the word it started on")
-        rig.slide(1, key: .delete, byX: -38, time: 0.08)
+        rig.sweep(1, words: 1, time: 0.04)
         XCTAssertEqual(rig.text, "the quick ")
-        rig.slide(1, key: .delete, byX: -62, time: 0.12)
+        rig.sweep(1, words: 1, time: 0.06)
         XCTAssertEqual(rig.text, "the ")
         XCTAssertEqual(rig.sweepTicks, 3, "one tick for each word")
         rig.up(1, time: 0.3)
@@ -95,21 +95,21 @@ final class YapGestureTypingTests: XCTestCase {
     func testSlidingBackRightRestoresTheWordsLastOutFirstIn() {
         let rig = YapGestureRig(text: "the quick brown fox")
         rig.down(1, key: .delete, time: 0)
-        rig.slide(1, key: .delete, byX: -70, time: 0.05)
+        rig.sweep(1, words: 3, time: 0)
         XCTAssertEqual(rig.text, "the ")
         // One step back: the last word taken returns first.
-        rig.slide(1, key: .delete, byX: -50, time: 0.10)
+        rig.sweep(1, words: -1, time: 0.10)
         XCTAssertEqual(rig.text, "the quick ")
-        rig.slide(1, key: .delete, byX: -25, time: 0.15)
+        rig.sweep(1, words: -1, time: 0.12)
         XCTAssertEqual(rig.text, "the quick brown ")
         XCTAssertEqual(rig.restoreTaps, 2)
         // Forward again takes it again, and back again restores it again.
-        rig.slide(1, key: .delete, byX: -40, time: 0.20)
+        rig.sweep(1, words: 1, time: 0.14)
         XCTAssertEqual(rig.text, "the quick ")
-        rig.slide(1, key: .delete, byX: -25, time: 0.25)
+        rig.sweep(1, words: -1, time: 0.16)
         XCTAssertEqual(rig.text, "the quick brown ")
         // All the way back: the text is as the finger found it, the first letter too.
-        rig.slide(1, key: .delete, byX: 0, time: 0.30)
+        rig.sweep(1, words: -1, time: 0.18)
         XCTAssertEqual(rig.text, "the quick brown fox")
         rig.up(1, time: 0.4)
         XCTAssertEqual(rig.text, "the quick brown fox")
@@ -122,7 +122,7 @@ final class YapGestureTypingTests: XCTestCase {
         let rig = YapGestureRig(text: "see you at the meeting tomorrow")
         rig.coordinator.quickTypeMode = .deferred
         rig.down(1, key: .delete, time: 0)
-        rig.slide(1, key: .delete, byX: -62, time: 0.1)
+        rig.sweep(1, words: 3, time: 0.04)
         XCTAssertEqual(rig.text, "see you at ")
         // While the finger is down there is no pill: sliding back is the undo.
         XCTAssertNil(rig.coordinator.pinnedQuickType)
@@ -163,7 +163,7 @@ final class YapGestureTypingTests: XCTestCase {
         func swept() -> YapGestureRig {
             let rig = YapGestureRig(text: "one two three")
             rig.down(1, key: .delete, time: 0)
-            rig.slide(1, key: .delete, byX: -40, time: 0.1)
+            rig.sweep(1, words: 2, time: 0.06)
             rig.up(1, time: 0.2)
             XCTAssertEqual(rig.text, "one ")
             XCTAssertEqual(rig.bar.restoreCandidate?.text, "two three")
@@ -202,7 +202,7 @@ final class YapGestureTypingTests: XCTestCase {
         rig.down(1, key: .delete, time: 0)
         var steps: [String] = [rig.text]
         for step in 0..<8 {
-            rig.slide(1, key: .delete, byX: -14 - 24 * CGFloat(step), time: 0.05 + Double(step) * 0.05)
+            rig.sweep(1, words: 1, time: 0.02 * Double(step))
             steps.append(rig.text)
         }
         XCTAssertEqual(steps, [
@@ -217,7 +217,7 @@ final class YapGestureTypingTests: XCTestCase {
             ""
         ])
         // And every one of them comes back.
-        rig.slide(1, key: .delete, byX: 0, time: 1)
+        rig.sweep(1, words: -8, time: 0.2)
         XCTAssertEqual(rig.text, "wait... really?\nyes 👍 ok")
         rig.up(1, time: 1.1)
     }
@@ -226,19 +226,31 @@ final class YapGestureTypingTests: XCTestCase {
         let rig = YapGestureRig(text: "hi there")
         rig.down(1, key: .delete, time: 0)
         // Far more steps than there are words.
-        rig.slide(1, key: .delete, byX: -200, time: 0.1)
+        rig.sweep(1, words: 7, time: 0)
         XCTAssertEqual(rig.text, "")
         XCTAssertEqual(rig.sweepTicks, 2, "only the steps that found a word are felt")
-        // The empty steps are walked back first: the words only return where they left.
-        rig.slide(1, key: .delete, byX: -60, time: 0.2)
-        XCTAssertEqual(rig.text, "")
-        rig.slide(1, key: .delete, byX: -30, time: 0.3)
-        XCTAssertEqual(rig.text, "", "still on the second word's own step")
-        rig.slide(1, key: .delete, byX: -20, time: 0.4)
+        // The way back answers at once, however far the finger went.
+        rig.sweep(1, words: -1, time: 0.2)
         XCTAssertEqual(rig.text, "hi ")
-        rig.slide(1, key: .delete, byX: 0, time: 0.5)
+        rig.sweep(1, words: -3, time: 0.22)
         XCTAssertEqual(rig.text, "hi there")
+        XCTAssertEqual(rig.restoreTaps, 2)
+        // And so does the way on again.
+        rig.sweep(1, words: 1, time: 0.28)
+        XCTAssertEqual(rig.text, "hi ")
         rig.up(1, time: 0.6)
+    }
+
+    func testReedsStepsArePlacesAndTheEmptyOnesAreWalkedBackFirst() {
+        let bridge = YapInMemoryTextBridge(text: "hi there")
+        let coordinator = YapTypingSessionCoordinator(bridge: bridge, spellChecker: MockSpellChecker())
+        coordinator.handleBackspaceSweepBegan(now: 0)
+        for _ in 0..<4 { coordinator.handleBackspaceSweepDelete(now: 0.1) }
+        XCTAssertEqual(bridge.text, "")
+        for text in ["", "", "hi ", "hi there"] {
+            coordinator.handleBackspaceSweepRestore(now: 0.2)
+            XCTAssertEqual(bridge.text, text)
+        }
     }
 
     func testAHeldDeleteThatIsThenSweptGivesBackWhatItsRepeatTookToo() {
@@ -247,7 +259,7 @@ final class YapGestureTypingTests: XCTestCase {
         // Held: the repeat takes two more letters.
         rig.tick(0.50)
         XCTAssertEqual(rig.text, "alpha beta ga")
-        rig.slide(1, key: .delete, byX: -40, time: 0.55)
+        rig.sweep(1, words: 2, time: 0.51)
         XCTAssertEqual(rig.text, "alpha ")
         rig.up(1, time: 0.7)
         XCTAssertEqual(rig.bar.restoreCandidate?.text, "beta gamma")
@@ -686,7 +698,7 @@ final class YapGestureTypingTests: XCTestCase {
     func testAGlideAfterASweepAndASweepAfterAGlideLeaveOneBarStanding() {
         let rig = YapGestureRig(text: "one two three")
         rig.down(1, key: .delete, time: 0)
-        rig.slide(1, key: .delete, byX: -20, time: 0.1)
+        rig.sweep(1, words: 1, time: 0.08)
         rig.up(1, time: 0.2)
         XCTAssertNotNil(rig.bar.restoreCandidate)
         // A glide is an edit: the pill goes and the next words come.
@@ -700,7 +712,7 @@ final class YapGestureTypingTests: XCTestCase {
         rig.down(1, key: .delete, time: 2)
         XCTAssertEqual(rig.text, "one two ", "Delete took the glided word out whole")
         XCTAssertEqual(rig.bar.slots.compactMap { $0?.text }, ["three"])
-        rig.slide(1, key: .delete, byX: -20, time: 2.1)
+        rig.sweep(1, words: 1, time: 2)
         XCTAssertEqual(rig.text, "one ")
         rig.up(1, time: 2.2)
         // The pill gives back all that the press took: the swept word and the swiped one.
@@ -723,14 +735,14 @@ extension YapGestureTypingTests {
         // The Undo pill after a Delete swipe.
         let pill = YapGestureRig(text: "one two three")
         pill.down(1, key: .delete, time: 0)
-        pill.slide(1, key: .delete, byX: -40, time: 0.1)
+        pill.sweep(1, words: 2, time: 0.04)
         pill.up(1, time: 0.2)
         XCTAssertEqual(pill.bar.restoreCandidate?.text, "two three")
 
         // A Delete swipe with the finger still down.
         let sweeping = YapGestureRig(text: "one two three")
         sweeping.down(1, key: .delete, time: 0)
-        sweeping.slide(1, key: .delete, byX: -40, time: 0.1)
+        sweeping.sweep(1, words: 2, time: 0.04)
         XCTAssertEqual(sweeping.text, "one ")
 
         // One tap on Delete: the character it took, which a swipe would give back.
@@ -759,7 +771,7 @@ extension YapGestureTypingTests {
 
         return [
             ("the Undo pill", pill, "two three"),
-            ("a swipe in hand", sweeping, "two "),
+            ("a swipe in hand", sweeping, "two three"),
             ("a tap on Delete", deleted, "2"),
             ("a held Delete", held, String("correct horse".dropFirst(held.text.count))),
             ("a swiped word", glided, " there"),

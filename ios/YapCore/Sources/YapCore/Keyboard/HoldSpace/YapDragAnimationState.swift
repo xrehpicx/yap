@@ -82,26 +82,31 @@ public struct YapDragAnimationState: Equatable, Sendable, YapRedactedDebugOutput
 
     // MARK: Delete
 
+    /// More went out, or came back.
+    ///
+    /// - Parameters:
+    ///   - words: all that is out now, the one that went first in front.
+    ///   - unit: what the step was. A character is only felt as a word where one word stops and
+    ///     the next begins.
     @discardableResult
-    public mutating func wordDeleted(_ text: String) -> Detent {
-        guard mode == .deleteSweep, !text.isEmpty else { return .character }
-        let end = text.last { !$0.isWhitespace || $0.isNewline }
-        let endsSentence = end.map { $0.isNewline || YapTextClass.sentenceTerminators.contains($0) } ?? false
-        deleted.append(DeletedWord(text: style.drawsText ? text : nil, count: text.count, endsSentence: endsSentence))
-        travel += text.count
-        wordDetents += 1
-        isAtSentenceSeam = endsSentence
-        return endsSentence ? .sentence : .word
-    }
-
-    /// The word taken last went back in.
-    @discardableResult
-    public mutating func wordRestored() -> Detent {
-        guard mode == .deleteSweep, let word = deleted.popLast() else { return .character }
-        travel -= word.count
-        wordDetents += 1
+    public mutating func swept(to words: [String], by unit: YapDeleteScrubEngine.Unit) -> Detent {
+        guard mode == .deleteSweep else { return .character }
+        let before = (words: deleted, travel: travel)
+        deleted = words.map { text in
+            let end = text.last { !$0.isWhitespace || $0.isNewline }
+            return DeletedWord(
+                text: style.drawsText ? text : nil, count: text.count,
+                endsSentence: end.map { $0.isNewline || YapTextClass.sentenceTerminators.contains($0) } ?? false
+            )
+        }
+        travel = deleted.reduce(0) { $0 + $1.count }
         isAtSentenceSeam = false
-        return word.endsSentence ? .sentence : .word
+        guard travel != before.travel, unit == .word || deleted.count != before.words.count else { return .character }
+        wordDetents += 1
+        let isGoingOut = travel > before.travel
+        let endsSentence = (isGoingOut ? deleted : before.words).last?.endsSentence ?? false
+        isAtSentenceSeam = isGoingOut && endsSentence
+        return endsSentence ? .sentence : .word
     }
 
     // MARK: Space

@@ -301,7 +301,8 @@ public final class YapKeyboardStudio: ObservableObject {
     /// The typing engine is done with one key.
     func textDidChange(_ result: YapTypingResult, isLocalEdit: Bool, now: TimeInterval) {
         tapeBridge.settle()
-        guard watchesText, let session else { return }
+        // What is typed to find an emoji is not text.
+        guard watchesText, let session, !session.isSearchingEmoji else { return }
         if customization.commandBar.isOn(.mathResult) {
             let result = YapInlineMathEngine.result(forTextBeforeCursor: session.coordinator.typingContext.text)
             if mathResult != result { mathResult = result }
@@ -358,6 +359,7 @@ public final class YapKeyboardStudio: ObservableObject {
 
     /// The host moved the cursor, or changed the text.
     func hostDidChange() {
+        guard session?.isSearchingEmoji != true else { return }
         let bar = customization.commandBar
         // Asked of the app only for a bar the user arranged: it is a call into another process.
         let selected = bar != .default && !isRestricted ? session?.bridge.selectedText : nil
@@ -480,6 +482,8 @@ public final class YapKeyboardStudio: ObservableObject {
 
     func perform(_ action: YapGestureAction) {
         guard let session else { return }
+        // It is for the text in the field, and has to be worked out from that.
+        if action != .none { session.endEmojiSearch() }
         switch action {
         case .none: break
         case .undo: undo()
@@ -555,6 +559,7 @@ public final class YapKeyboardStudio: ObservableObject {
 
     func perform(_ action: YapKeyAction) {
         guard let session else { return }
+        session.endEmojiSearch()
         if isTerminal, let sequence = action.terminalSequence { return edit(inserting: sequence) }
         switch action {
         case .escape: onDismiss?()
@@ -676,6 +681,7 @@ public final class YapKeyboardStudio: ObservableObject {
             session?.feedback.refused()
             return
         }
+        session?.endEmojiSearch()
         edit(inserting: text)
     }
 

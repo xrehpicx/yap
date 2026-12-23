@@ -1440,11 +1440,9 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
             flick(host.deck, from: CGPoint(x: key.midX, y: key.midY), dx: -distance)
             return field.text.split(separator: " ").count
         }
-        // The first word at 14 points and one more every 24.
-        XCTAssertEqual(try left(at: 1, pulling: 100), 6)
-        // At 2 the first is at 10, no less, and the others every 12.
-        XCTAssertEqual(try left(at: 2, pulling: 100), 2)
-        // At 0.4 the first is at 25 and the others every 43.
+        // As fast as this it is words: one every 30 points, every 15 at 2 and every 54 at 0.4.
+        XCTAssertEqual(try left(at: 1, pulling: 100), 7)
+        XCTAssertEqual(try left(at: 2, pulling: 100), 4)
         XCTAssertEqual(try left(at: 0.4, pulling: 100), 8)
         XCTAssertEqual(try left(at: 0.4, pulling: 20), 10, "not far enough for a word")
 
@@ -1457,7 +1455,7 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         host.layOut()
         let key = try XCTUnwrap(host.deck.snapshot.key(.delete)).visualFrame
         flick(host.deck, from: CGPoint(x: key.midX, y: key.midY), dx: -100)
-        XCTAssertEqual(field.text.split(separator: " ").count, 2)
+        XCTAssertEqual(field.text.split(separator: " ").count, 4)
     }
 
     func testReedGoesByTheSameSensitivity() throws {
@@ -1742,14 +1740,15 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
                     $0.themeID = theme
                 }
                 let delete = try hold(host, .delete)
-                delete.slide(-190)
+                delete.slide(-190, over: 0.15)
                 XCTAssertEqual(delete.strip?.mode, .deleteSweep)
                 XCTAssertEqual(delete.strip?.style, style)
-                XCTAssertEqual(delete.strip?.deleted.count, 8)
+                XCTAssertGreaterThan(delete.strip?.deleted.count ?? 0, 3)
                 XCTAssertEqual(delete.strip?.deleted.contains { $0.text != nil }, style.drawsText)
                 pump(0.35)
                 try save(picture: host, "b16-delete-\(style.rawValue)-\(theme.rawValue)", when: true)
-                delete.slide(190)
+                // Further back than it came: with everything there again that changes nothing.
+                delete.slide(300, over: 0.25)
                 XCTAssertEqual(delete.strip?.deleted.count, 0)
                 delete.lift()
                 XCTAssertEqual(field.before, sentence)

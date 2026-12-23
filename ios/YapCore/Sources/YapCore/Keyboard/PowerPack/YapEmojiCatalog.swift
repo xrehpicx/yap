@@ -250,7 +250,10 @@ struct YapPhraseIndex: Sendable {
     /// are as good: the whole of one of its names, the whole of another phrase, a whole word, the start of a phrase, the
     /// start of a word, then anywhere. Every word of the query has to be found. A query of one letter
     /// only finds the start of a word.
-    func matches(_ query: String, limit: Int) -> [Int] {
+    ///
+    /// - Parameter first: entries that go before others as good as they are, by their place
+    ///   among themselves.
+    func matches(_ query: String, limit: Int, first: [Int: Int] = [:]) -> [Int] {
         guard limit > 0, count > 0 else { return [] }
         // Longer than any name: nothing can match, and nothing long is worth folding.
         let folded = YapSearchText.fold(String(query.prefix(64)))
@@ -284,6 +287,12 @@ struct YapPhraseIndex: Sendable {
             let rank = ranks[entry]
             if rank != Self.none { buckets[Int(rank)].append(entry) }
             entry += 1
+        }
+        if !first.isEmpty {
+            buckets = buckets.map { bucket in
+                let preferred = bucket.filter { first[$0] != nil }.sorted { first[$0, default: 0] < first[$1, default: 0] }
+                return preferred.isEmpty ? bucket : preferred + bucket.filter { first[$0] == nil }
+            }
         }
         return Array(buckets.joined().prefix(limit))
     }
@@ -404,11 +413,20 @@ public final class YapEmojiCatalog: Sendable {
 
     /// What `query` finds, best first: `YapPhraseIndex.matches`. Shortnames work with their
     /// colons and underscores, and an emoji finds itself. An empty query finds nothing.
-    public func search(_ query: String, limit: Int = YapEmojiCatalog.defaultSearchLimit) -> [YapEmoji] {
+    ///
+    /// - Parameter recents: what was picked last, the latest first: those go before others that
+    ///   are found as well as they are.
+    public func search(
+        _ query: String, recents: [String] = [], limit: Int = YapEmojiCatalog.defaultSearchLimit
+    ) -> [YapEmoji] {
         guard limit > 0 else { return [] }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let exact = emoji(for: trimmed) { return [exact] }
-        return index.matches(trimmed, limit: limit).map { all[$0] }
+        var first: [Int: Int] = [:]
+        for (place, text) in recents.enumerated() {
+            if let position = positions[Self.key(text)], first[position] == nil { first[position] = place }
+        }
+        return index.matches(trimmed, limit: limit, first: first).map { all[$0] }
     }
 
     /// An emoji without its skin tones and variation selectors.

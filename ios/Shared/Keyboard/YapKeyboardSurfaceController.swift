@@ -26,6 +26,9 @@ public final class YapKeyboardSurfaceController: UIViewController {
     private let tray = YapKeyboardTrayView()
     private let hosting: UIHostingController<AnyView>
     private var deckActivity: AnyCancellable?
+    /// A finger held on the bar's emoji key: the favourites roll out over the bar.
+    private(set) var ribbon: YapEmojiRibbonHold?
+    private var ribbonLock: AnyCancellable?
     /// A pull on the bar: down to Reed or away, and back up.
     private lazy var pull = UIPanGestureRecognizer(target: self, action: #selector(barPulled))
     private var pullOrigin = CGPoint.zero
@@ -84,6 +87,9 @@ public final class YapKeyboardSurfaceController: UIViewController {
         pull.delegate = self
         pull.maximumNumberOfTouches = 1
         hosting.view.addGestureRecognizer(pull)
+        ribbon = YapEmojiRibbonHold(session: session, bar: hosting.view, surface: view) { [deck] in deck.palette }
+        // What is on it may be the user's own: it goes with Privacy Lock.
+        ribbonLock = session.drawers.$isPrivacyLocked.filter { $0 }.sink { [weak self] _ in self?.ribbon?.cancel() }
         session.reed.onPreview = { [weak self] target, progress, from in self?.preview(target, progress, from: from) }
         session.reed.onPreviewEnded = { [weak self] in self?.endPreview() }
         deckActivity = session.$isDeckActive
@@ -213,6 +219,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
     /// The keyboard is leaving, or the host is about to change its size: no finger, callout
     /// or repeat survives it.
     public func cancelInteraction() {
+        ribbon?.cancel()
         deck.cancelInteraction()
     }
 
