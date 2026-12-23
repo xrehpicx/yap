@@ -4182,7 +4182,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         let merges = ep.stitcher.mergeLog.count - before
         ep.diarizationSeconds += result.processingSeconds
         ep.globalPassResult = .init(
-            windows: result.windows, clusters: result.clusters.count, merges: merges, seconds: result.processingSeconds)
+            windows: result.windows, clusters: result.clusters.count, merges: merges, seconds: result.processingSeconds,
+            denoise: result.denoise)
         Log.info("ambient: whole-episode diarization heard \(result.clusters.count) voice(s) and joined \(merges) speaker(s)")
     }
 

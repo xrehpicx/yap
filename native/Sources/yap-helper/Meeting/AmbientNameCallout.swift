@@ -217,8 +217,31 @@ enum AmbientNameCallout {
         "text", "texted", "email", "emailed", "message", "messaged", "ping", "pinged", "telling", "meet", "meeting",
         "know", "knows", "knew", "remind", "invite", "invited", "gave", "give", "show", "showed", "help", "helped",
         "say", "said", "says", "mean", "means", "named", "love", "loved", "hate", "miss", "my", "your", "our",
-        "his", "her", "their", "the", "a", "this", "both", "even", "only", "maybe", "poor", "since", "until",
-    ])
+        "his", "her", "their", "the", "a", "this", "both", "even", "only", "maybe", "poor", "since", "until", "at",
+    ]).union(objectVerbs)
+    /// Verbs that do something to somebody: "I need Raj", "can you call Raj". Every form counts.
+    private static let objectVerbs: Set<String> = [
+        "need", "needs", "needed", "needing", "want", "wants", "wanted", "wanting", "call", "calls", "called", "calling",
+        "ask", "asks", "asked", "asking", "tell", "tells", "told", "telling", "text", "texts", "texted", "texting",
+        "ping", "pings", "pinged", "pinging", "email", "emails", "emailed", "emailing", "message", "messages", "messaged",
+        "messaging", "dm", "slack", "slacked", "phone", "phoned", "see", "sees", "seeing", "find", "found", "finding",
+        "get", "gets", "getting", "got", "grab", "grabbed", "bring", "brought", "bringing", "fetch", "hire", "hired",
+        "hiring", "fire", "fired", "join", "joined", "pay", "paid", "thank", "thanked", "trust", "trusted", "blame",
+        "blamed", "remember", "remembers", "contact", "contacted", "reach", "reached", "visit", "visited", "married",
+        "marry", "introduce", "introduced", "include", "included", "cc", "add", "added", "assign", "assigned", "let",
+        "lets", "make", "makes", "made", "send", "sent", "believe", "believes", "watch", "watched", "beat", "met",
+        "reminded", "showing", "giving", "helping", "helps", "loves", "misses", "missed", "hates", "hated", "knowing",
+        "involve", "involved", "consult", "consulted", "notify", "notified", "interrupt", "interrupted", "bother",
+    ]
+    /// Verbs whose object is the "what" of "what do you need Raj?".
+    private static let whatVerbs: Set<String> = ["need", "want", "mean", "see", "find", "think", "say"]
+    /// What a sentence can close on before the name it is said to: "come here Raj", "we're done Raj".
+    private static let closers: Set<String> = [
+        "here", "now", "up", "it", "that", "too", "yet", "again", "later", "man", "bro", "buddy", "dude", "right", "well",
+        "yes", "yeah", "yep", "no", "nope", "sure", "done", "ready", "out", "over", "in", "back", "down", "soon", "today",
+        "tonight", "tomorrow", "first", "then", "there", "congrats", "congratulations", "job", "one", "work", "night",
+        "afternoon", "evening", "luck", "cheers", "much", "enough", "so", "coming", "me", "us", "true",
+    ]
     /// Right after a name, with nothing in between, these say something about them.
     private static let thirdPersonVerbs: Set<String> = [
         "said", "says", "told", "tells", "thinks", "thought", "wants", "wanted", "needs", "needed", "likes", "liked",
@@ -276,7 +299,14 @@ enum AmbientNameCallout {
             if previous.word == "there", range.lowerBound > 1, greetings.contains(tokens[range.lowerBound - 2].word) {
                 return .called
             }
-            if !previous.hasBreak, leadWords.contains(previous.word) { return .mentioned }
+            if !previous.hasBreak, leadWords.contains(previous.word) {
+                // "What do you need Raj?" already has its object, so the name is who is asked.
+                let asked = tokens[..<range.lowerBound].reversed().prefix { !$0.endsSentence }.map(\.word)
+                let isWhat = whatVerbs.contains(previous.word) && asked.contains(where: secondPerson.contains)
+                    && (asked.contains("what") || asked.contains("what's"))
+                let endsClause = name.hasBreak || range.upperBound == tokens.count - 1
+                return isWhat && endsClause ? .called : .mentioned
+            }
         }
 
         func addressed(within count: Int) -> Bool {
@@ -302,8 +332,15 @@ enum AmbientNameCallout {
                 if token.endsSentence { break }
                 sentence.append(token)
             }
+            // "Pick up Raj" is an errand, "come on Raj" is not.
+            let before = sentence.first?.word ?? "", earlier = sentence.dropFirst().first?.word ?? ""
+            if before == "up", ["pick", "picks", "picked", "picking"].contains(earlier) { return .mentioned }
+            if ["it", "that"].contains(before), ["is", "was", "isn't", "wasn't"].contains(earlier) { return .mentioned }
+            if before == "on", ["come", "hold", "hang", "go", "carry"].contains(earlier) { return .called }
             if sentence.contains(where: { secondPerson.contains($0.word) }) { return .called }
-            return .unclear
+            // With no pause before it, a name at the end is who the sentence is about unless the
+            // sentence was complete without it, or was a question to somebody.
+            return closers.contains(before) || name.after.contains("?") ? .unclear : .mentioned
         }
 
         if let next, thirdPersonVerbs.contains(next.word) {

@@ -410,11 +410,11 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         return decoder
     }
 
-    private func locked<T>(_ body: (Int32) throws -> T) throws -> T {
+    private func locked<T>(patience: TimeInterval = 10, _ body: (Int32) throws -> T) throws -> T {
         guard !TestDataGuard.refusesToTouch(directory), let folder = NoFollowFile.openFolder(directory.path, create: true)
         else { throw SyncLedgerError.unsaved }
         defer { close(folder) }
-        guard let result = NoFollowFile.withLock(Self.lockName, in: folder, { Result { try body(folder) } })
+        guard let result = NoFollowFile.withLock(Self.lockName, in: folder, patience: patience, { Result { try body(folder) } })
         else { throw SyncLedgerError.unsaved }
         return try result.get()
     }
@@ -494,20 +494,27 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     /// Writes a receipt for what a peer sent. Returns nil when there is nothing to write: a sync
     /// that changed nothing is not news, and neither is a held change that was offered before.
     ///
-    /// - Parameter accepted: the user picked these items by hand. Without it, people and words from
-    ///   another person's Mac are held.
+    /// Call it before the change is made, and do not make the change when it throws: what has no
+    /// receipt cannot be taken back.
+    ///
+    /// - Parameters:
+    ///   - accepted: the user picked these items by hand. Without it, people and words from another
+    ///     person's Mac are held.
+    ///   - patience: how long to wait for another process that is using the ledger.
+    ///   - removingExpired: false leaves `removeExpiredContent` to the caller, who is in a hurry.
     @discardableResult
     func record(
         peer: SyncPeer, items: [SyncLedgerItem], direction: SyncReceipt.Direction = .inbound,
         protocolVersion: String, accepted: Bool = false, receivedItemIds: [String]? = nil,
-        deviceId: String = PhoneSyncNetwork.macID, deviceName: String = PhoneSyncNetwork.macName
+        deviceId: String = PhoneSyncNetwork.macID, deviceName: String = PhoneSyncNetwork.macName,
+        patience: TimeInterval = 10, removingExpired: Bool = true
     ) throws -> SyncReceipt? {
         guard !items.isEmpty else { return nil }
-        return try locked { folder in
-            let known = try replay(in: folder)
+        return try locked(patience: patience) { folder in
             let held = peer.trust == .otherPeer && !accepted
             var fresh = items
             if held {
+                let known = try replay(in: folder)
                 let offered = Set(known.filter { $0.peer.id == peer.id }.flatMap(\.items).map { "\($0.id)|\($0.sourceHash)" })
                 fresh.removeAll { offered.contains("\($0.id)|\($0.sourceHash)") }
                 for i in fresh.indices { fresh[i].status = .needsReview }
@@ -530,11 +537,25 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 (bare.items[i].key, bare.items[i].before) = (nil, nil)
                 (bare.items[i].proposed, bare.items[i].position) = (nil, nil)
             }
-            try append(Line(at: receipt.at, receipt: bare), in: folder)
-            for old in known where isExpired(old) && old.status != .needsReview {
-                _ = NoFollowFile.remove(Self.contentName(old.syncId), in: folder)
+            do {
+                try append(Line(at: receipt.at, receipt: bare), in: folder)
+            } catch {
+                _ = NoFollowFile.remove(Self.contentName(receipt.syncId), in: folder)
+                throw error
             }
+            if removingExpired { try? removeExpired(in: folder) }
             return receipt
+        }
+    }
+
+    /// Clears the words, names and voices of syncs that can no longer be taken back.
+    func removeExpiredContent() {
+        try? locked { try removeExpired(in: $0) }
+    }
+
+    private func removeExpired(in folder: Int32) throws {
+        for old in try replay(in: folder) where isExpired(old) && old.status != .needsReview {
+            _ = NoFollowFile.remove(Self.contentName(old.syncId), in: folder)
         }
     }
 
@@ -569,12 +590,17 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     }
 
     /// Keeps held items, or brings back reverted ones.
+    ///
+    /// - Parameter applyingProfiles: false leaves people alone, and says so: their voices are taken
+    ///   only when the user asked for just that.
     @discardableResult
     func keep(
         _ syncId: String, items: [String]?, by agent: String? = nil, expectedBase: String? = nil, reason: String? = nil,
-        targets: SyncLedgerTargets
+        applyingProfiles: Bool = true, targets: SyncLedgerTargets
     ) throws -> Outcome {
-        try decide(syncId, items: items, keep: true, agent: agent, expectedBase: expectedBase, reason: reason, targets: targets)
+        try decide(
+            syncId, items: items, keep: true, agent: agent, expectedBase: expectedBase, reason: reason,
+            applyingProfiles: applyingProfiles, targets: targets)
     }
 
     /// Turns held items down, or takes applied ones back to what was there before.
@@ -583,12 +609,14 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         _ syncId: String, items: [String]?, by agent: String? = nil, expectedBase: String? = nil, reason: String? = nil,
         targets: SyncLedgerTargets
     ) throws -> Outcome {
-        try decide(syncId, items: items, keep: false, agent: agent, expectedBase: expectedBase, reason: reason, targets: targets)
+        try decide(
+            syncId, items: items, keep: false, agent: agent, expectedBase: expectedBase, reason: reason,
+            applyingProfiles: true, targets: targets)
     }
 
     private func decide(
         _ syncId: String, items: [String]?, keep: Bool, agent: String?, expectedBase: String?, reason: String?,
-        targets: SyncLedgerTargets
+        applyingProfiles: Bool, targets: SyncLedgerTargets
     ) throws -> Outcome {
         let id = try show(syncId).syncId
         return try locked { folder in
@@ -613,26 +641,37 @@ final class SyncProvenanceLedger: @unchecked Sendable {
 
             let operationId = "syncop-\(UUID().uuidString.prefix(12).lowercased())"
             var outcome = Outcome(operationId: operationId, syncId: id, receipt: receipt)
+            var before: [(item: SyncLedgerItem, value: String?)] = []
             for item in picked {
+                let value = targets.current(item)
                 if !item.kind.isRevertible {
                     outcome.skipped[item.id] = "a dictation is kept in history, and is deleted there"
                 } else if item.status == (keep ? .added : .reverted) {
                     outcome.skipped[item.id] = keep ? "already kept" : "already reverted"
                 } else if agent != nil, item.kind.isPerson {
                     outcome.awaitingUser.append(item.id)
+                } else if item.kind.isPerson, !applyingProfiles {
+                    outcome.skipped[item.id] = "a person's voice is taken only with --apply-profiles"
                 } else if let why = apply(item, keep: keep, isExpired: isExpired(receipt), targets: targets) {
                     outcome.skipped[item.id] = why.errorDescription
                 } else {
                     outcome.applied.append(item.id)
+                    before.append((item, value))
                 }
             }
             let actions: [([String], Line.Action)] = [
                 (outcome.applied, keep ? .keep : .revert), (outcome.awaitingUser, keep ? .recommendKeep : .recommendRevert),
             ]
-            for (ids, action) in actions where !ids.isEmpty {
-                try append(Line(at: now(), decision: .init(
-                    operationId: operationId, syncId: id, itemIds: ids, action: action, agent: agent, reason: reason,
-                    undoes: action == .revert ? receipt.operationIds.last ?? id : nil)), in: folder)
+            do {
+                for (ids, action) in actions where !ids.isEmpty {
+                    try append(Line(at: now(), decision: .init(
+                        operationId: operationId, syncId: id, itemIds: ids, action: action, agent: agent, reason: reason,
+                        undoes: action == .revert ? receipt.operationIds.last ?? id : nil)), in: folder)
+                }
+            } catch {
+                // A decision that is not in the ledger must not stand either.
+                for (item, value) in before.reversed() where targets.current(item) != value { targets.set(item, to: value) }
+                throw error
             }
             if let after = try replay(in: folder).first(where: { $0.syncId == id }) {
                 outcome.receipt = filled(after, in: folder)

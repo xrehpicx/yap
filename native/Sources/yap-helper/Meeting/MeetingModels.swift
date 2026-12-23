@@ -578,6 +578,11 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var agentSpeakerEdits: [String: AgentSpeakerEdit]? {
         didSet { if agentSpeakerEdits?.isEmpty == true { agentSpeakerEdits = nil } }
     }
+    /// Speakers the user named from the command line without `--enroll-voice`: the name stands, and
+    /// no Voice ID learns from it (`mixedVoiceIDs`) until they are named in Yap. nil when there are none.
+    var voiceOptOutSpeakers: [String]? {
+        didSet { if voiceOptOutSpeakers?.isEmpty == true { voiceOptOutSpeakers = nil } }
+    }
 
     static let currentAmbientClockVersion = 2
     static let currentMoodScanVersion = 1
@@ -623,7 +628,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
         case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence, micSwitches
-        case ambientDiagnostics, agentSpeakerEdits
+        case ambientDiagnostics, agentSpeakerEdits, voiceOptOutSpeakers
     }
 
     init(from decoder: Decoder) throws {
@@ -659,6 +664,8 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         ambientDiagnostics = (try? c.decodeIfPresent(AmbientEpisodeDiagnostics.self, forKey: .ambientDiagnostics)) ?? nil
         let edits = (try? c.decodeIfPresent([String: AgentSpeakerEdit].self, forKey: .agentSpeakerEdits)) ?? nil
         agentSpeakerEdits = edits?.isEmpty == false ? edits : nil
+        let optOuts = (try? c.decodeIfPresent([String].self, forKey: .voiceOptOutSpeakers)) ?? nil
+        voiceOptOutSpeakers = optOuts?.isEmpty == false ? optOuts : nil
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still
@@ -3048,6 +3055,7 @@ extension MeetingTranscriptDocument {
         speakerSuggestions?[speakerId] = nil
         speakerMatchDecisions?[speakerId] = nil
         agentSpeakerEdits?[speakerId] = nil
+        voiceOptOutSpeakers?.removeAll { $0 == speakerId }
     }
 
     /// Reverts a speaker to their `Speaker N` placeholder and records "don't guess again".
@@ -3056,6 +3064,7 @@ extension MeetingTranscriptDocument {
         speakerRenames.removeValue(forKey: speakerId)
         speakerSuggestions?[speakerId] = nil
         agentSpeakerEdits?[speakerId] = nil
+        voiceOptOutSpeakers?.removeAll { $0 == speakerId }
         var decisions = speakerMatchDecisions ?? [:]
         decisions[speakerId] = .unknown
         speakerMatchDecisions = decisions
@@ -3323,6 +3332,20 @@ enum SpeakerVoiceprintStore {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
+    }
+
+    /// What `change` would make of `entries`, worked out in a private folder and not saved. nil when
+    /// there is nowhere to do it.
+    static func proposing(_ entries: [Entry], _ change: (_ scratchRoot: URL) -> Void) -> [Entry]? {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-voice-proposal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        guard (try? FileManager.default.createDirectory(
+            at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil
+        else { return nil }
+        save(entries, root: scratch)
+        change(scratch)
+        return load(root: scratch)
     }
 
     static func save(_ entries: [Entry], root: URL = MeetingStore.rootDirectory) {

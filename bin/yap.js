@@ -122,6 +122,10 @@ Usage: yap <command>
                            (list | add | remove | enable | disable | on | off | test | logs)
   loops [list|complete|reopen|dismiss <id>]
                            List the open loops Yap heard you commit to, or check one off
+  speakers <subcommand>    Sort out who is who in saved transcripts (yap speakers help)
+                           (pending | queue | show | samples | assign | merge | skip | undo)
+  sync <subcommand>        See what other devices changed on this Mac, and keep or revert it (yap sync help)
+                           (history | show | keep | revert)
   skill <subcommand>       Install or inspect the Yap SKILL.md across detected coding agents
                            (status | install [--agent <id>] [--force] | uninstall [--agent <id>])
   download [model]         Download a model ahead of time
@@ -235,6 +239,23 @@ function helperJSON(args, { quiet = false, stdin = 'ignore' } = {}) {
     process.exit(result.status ?? 1)
   }
   return JSON.parse(result.stdout)
+}
+
+/**
+ * Hands a whole command to the helper: its arguments, its output and its exit code are the command's
+ * own. stdin stays the terminal's, which is how the helper tells a person from a script.
+ */
+function forward(command, args) {
+  requireHelper()
+  const result = spawnSync(helper, [command, ...args], {
+    encoding: 'utf8',
+    stdio: ['inherit', 'inherit', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (result.stderr) process.stderr.write(result.stderr.replace(/^yap-helper:/gm, 'yap:'))
+  if (result.error) die(result.error.message)
+  // Set rather than called, so that nothing still being written to a pipe is lost.
+  process.exitCode = result.status ?? 1
 }
 
 /** PIDs of the background daemon owned by the current user (no args, `daemon`, or `--background`). */
@@ -1181,6 +1202,11 @@ switch (command) {
     console.log(result.message ?? result.status ?? 'Done.')
     break
   }
+  case 'speakers':
+  case 'speaker':
+  case 'sync':
+    forward(command, args)
+    break
   case 'lyla': {
     requireHelper()
     const result = spawnSync(helper, ['lyla', ...args], { stdio: 'inherit' })

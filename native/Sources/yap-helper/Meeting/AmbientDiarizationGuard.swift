@@ -252,6 +252,7 @@ struct AmbientEpisodeDiagnostics: Codable, Equatable, Sendable {
         var clusters: Int
         var merges: Int
         var seconds: Double
+        var denoise: AmbientSliceDiagnostics.Denoise? = nil
     }
 
     var slices: [AmbientSliceDiagnostics] = []

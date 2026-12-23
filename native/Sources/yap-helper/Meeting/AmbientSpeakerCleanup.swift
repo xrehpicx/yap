@@ -168,6 +168,10 @@ enum AmbientSpeakerCleanup {
             if let r = doc.speakerRenames.removeValue(forKey: drop), doc.speakerRenames[keep] == nil {
                 doc.speakerRenames[keep] = r
             }
+            if var optOuts = doc.voiceOptOutSpeakers, optOuts.contains(drop) {
+                optOuts.removeAll { $0 == drop || $0 == keep }
+                doc.voiceOptOutSpeakers = optOuts + [keep]
+            }
             if var suggestions = doc.speakerSuggestions {
                 suggestions.removeValue(forKey: drop)
                 doc.speakerSuggestions = suggestions

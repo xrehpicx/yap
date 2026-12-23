@@ -3961,6 +3961,7 @@ enum MeetingFinalizer {
                     && matchingIds.contains(seg.speakerId)
                     // Named or merged by an agent, and not confirmed: no Voice ID learns from it.
                     && doc.agentSpeakerEdits?[seg.speakerId] == nil
+                    && doc.voiceOptOutSpeakers?.contains(seg.speakerId) != true
                     && (seg.end - seg.start) >= 1.8
             }
             .sorted { $0.start < $1.start }
@@ -4045,6 +4046,7 @@ enum MeetingFinalizer {
             let valid = Set(latest.segments.filter {
                 !$0.isPeerMuted && !$0.isOverlap && !$0.isProvisional && matchingIds.contains($0.speakerId)
                     && latest.agentSpeakerEdits?[$0.speakerId] == nil
+                    && latest.voiceOptOutSpeakers?.contains($0.speakerId) != true
                     && latest.resolvedLabel(for: $0.speakerId).caseInsensitiveCompare(clean) == .orderedSame
             }.map(\.id))
             guard Set(sourceIDs).isSubset(of: valid) else { return 0 }

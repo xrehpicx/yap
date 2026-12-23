@@ -53,15 +53,18 @@ final class SpeakerSortTests: XCTestCase {
         try MeetingStore.saveTranscript(doc, in: dir)
     }
 
+    /// Somebody at a terminal. That alone does not make them the user.
+    private let terminal = CLICaller(environment: [:], isInteractiveTTY: { true })
+
     @discardableResult
     private func run(_ arguments: String...) throws -> [String: Any] {
-        let output = try SpeakersCLI.execute(arguments, sort: SpeakerSort(root: root))
+        let output = try SpeakersCLI.execute(arguments, sort: SpeakerSort(root: root), caller: terminal)
         return try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(output.json.utf8)) as? [String: Any])
     }
 
     private func refusal(_ arguments: String..., file: StaticString = #filePath, line: UInt = #line) -> SpeakerSort.Failure? {
         do {
-            _ = try SpeakersCLI.execute(arguments, sort: SpeakerSort(root: root))
+            _ = try SpeakersCLI.execute(arguments, sort: SpeakerSort(root: root), caller: terminal)
             XCTFail("should have been refused", file: file, line: line)
             return nil
         } catch { return error as? SpeakerSort.Failure }
@@ -165,23 +168,128 @@ final class SpeakerSortTests: XCTestCase {
         // Somebody else called Raj is not the user.
         SpeakerVoiceprintStore.enroll(name: "Raj", embedding: axis(4), root: root)
         try run("assign", "session-one:S1", "--to", "Raj", "--by", "codex")
-        // The user may say it.
-        try run("assign", "session-one:S2", "--to", "me")
-        XCTAssertTrue(doc.speakers.contains { $0.isYou && doc.resolvedLabel(for: $0.id) == "Raj Sharma" })
+        XCTAssertEqual(SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root)), mine)
     }
 
     func testTheUsersOwnNameTrainsAndUndoTakesTheVoiceBack() throws {
         let (before, voices) = (doc, SpeakerVoiceprintStore.load(root: root))
-        let reply = try run("assign", "session-one:S2", "--to", "Sam")
+        let reply = try run("assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice")
         XCTAssertEqual(reply["approval"] as? String, "applied")
         XCTAssertNil(doc.activeSuggestion(for: "S2"))
         XCTAssertEqual(SpeakerVoiceprintStore.load(root: root).first { $0.name == "Sam" }?.samples.count, 1)
         let id = try XCTUnwrap(reply["operationId"] as? String)
         XCTAssertEqual(refusal("undo", id, "--by", "codex")?.code, .refused, "an agent does not undo the user")
-        try run("undo", id)
+        XCTAssertEqual(refusal("undo", id)?.code, .refused, "nor does somebody who does not say who they are")
+        try run("undo", id, "--by", "user")
         XCTAssertEqual(doc, before)
         XCTAssertEqual(SpeakerVoiceprintStore.load(root: root), voices)
-        XCTAssertEqual(refusal("undo", id)?.code, .refused, "only once")
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), [:])
+        XCTAssertEqual(refusal("undo", id, "--by", "user")?.code, .refused, "only once")
+    }
+
+    // MARK: A change that cannot be journaled
+
+    /// Makes every write to the journal fail, as a full disk would.
+    private func blockJournal() throws {
+        let file = dir.appendingPathComponent(SpeakerOperationJournal.fileName)
+        if FileManager.default.fileExists(atPath: file.path) {
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        } else {
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        }
+    }
+
+    func testAnAssignmentThatCannotBeJournaledLeavesNothingBehind() throws {
+        let (before, voices) = (transcript, voiceprints)
+        try blockJournal()
+        for arguments in [
+            ["assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice"],
+            ["assign", "session-one:S1", "--to", "Priya", "--by", "user", "--enroll-voice"],
+            ["assign", "session-one:S2", "--to", "Sam", "--by", "user"],
+            ["assign", "session-one:S2", "--to", "Sam", "--by", "codex"],
+            ["merge", "session-one", "--keep", "S1", "--drop", "S2", "--by", "user"],
+        ] {
+            XCTAssertThrowsError(
+                try SpeakersCLI.execute(arguments, sort: SpeakerSort(root: root), caller: terminal), arguments.joined(separator: " "))
+            XCTAssertEqual(transcript, before)
+            XCTAssertEqual(voiceprints, voices, "no Voice ID learned a voice nobody can take back")
+            XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), [:])
+        }
+    }
+
+    func testAnUndoThatCannotBeJournaledChangesNothing() throws {
+        let done = try run("assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice")
+        let (named, voices) = (transcript, voiceprints)
+        try blockJournal()
+        XCTAssertThrowsError(try run("undo", try XCTUnwrap(done["operationId"] as? String), "--by", "user"))
+        XCTAssertEqual(transcript, named)
+        XCTAssertEqual(voiceprints, voices)
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), ["S2": "Sam"])
+    }
+
+    // MARK: A name somebody else already has
+
+    func testUndoingANameThatJoinedTwoVoicesSplitsThemAgain() throws {
+        try save { doc in
+            // Sam talks over the end of one of S1's turns.
+            doc.segments[2].words[1].markOverlap(with: ["S2"])
+            doc.segments[2].isOverlap = true
+        }
+        try run("assign", "session-one:S1", "--to", "Sam", "--by", "user")
+        let one = doc
+        let joined = try run("assign", "session-one:S2", "--to", "Sam", "--by", "user", "--enroll-voice")
+        XCTAssertEqual(joined["clusterIds"] as? [String], ["S2", "S1"], "the one it went into as well")
+        XCTAssertEqual(doc.speakers.map(\.id), ["YOU", "S1", "UNKNOWN"])
+        XCTAssertEqual(doc.segments.filter { $0.speakerId == "S1" }.map(\.id), ["b", "c", "d"])
+        XCTAssertFalse(try XCTUnwrap(doc.segments.first { $0.id == "c" }).isOverlap)
+        let entry = try XCTUnwrap(SpeakerOperationJournal.load(in: dir).last)
+        XCTAssertEqual(entry.inverse?.movedTurns, [.init(id: "d", from: "S2", to: "S1")])
+        XCTAssertEqual(entry.before.map(\.id), ["S2", "S1"])
+
+        // Things that have nothing to do with it, some of them on the speakers it joined.
+        var changed = doc
+        changed.title = "Renamed since"
+        changed.segments[3].text = "turn d, corrected"
+        changed.segments[1].speakerId = "UNKNOWN"
+        changed.segments[1].speakerLabel = "Unknown"
+        changed.speakers[1].participantId = "guest-7"
+        try MeetingStore.saveTranscript(changed, in: dir)
+
+        try run("undo", try XCTUnwrap(joined["operationId"] as? String), "--by", "user")
+        XCTAssertEqual(doc.speakers.map(\.id), ["YOU", "S1", "S2", "UNKNOWN"])
+        let turns = Dictionary(uniqueKeysWithValues: doc.segments.map { ($0.id, $0) })
+        XCTAssertEqual(turns["d"]?.speakerId, "S2")
+        XCTAssertEqual(turns["d"]?.speakerLabel, one.segments[3].speakerLabel)
+        XCTAssertEqual(turns["d"]?.words.map(\.speakerId), ["S2", "S2"])
+        XCTAssertEqual(turns["c"]?.speakerId, "S1")
+        XCTAssertEqual(turns["c"]?.words, one.segments[2].words, "S2 talks over it again")
+        XCTAssertEqual(turns["c"]?.isOverlap, true)
+        XCTAssertEqual(doc.resolvedLabel(for: "S1"), "Sam", "named before, and not by this")
+        XCTAssertEqual(doc.resolvedLabel(for: "S2"), "Speaker 2")
+        XCTAssertEqual(doc.speakers.first { $0.id == "S2" }?.turnCount, 1)
+        XCTAssertEqual(doc.speakers.first { $0.id == "S2" }?.embedding, axis(1))
+        XCTAssertNil(SpeakerVoiceprintStore.load(root: root).first { $0.name == "Sam" })
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), ["S1": "Sam"])
+
+        XCTAssertEqual(doc.title, "Renamed since")
+        XCTAssertEqual(turns["d"]?.text, "turn d, corrected")
+        XCTAssertEqual(turns["b"]?.speakerId, "UNKNOWN", "moved by somebody since, so it stays there")
+        XCTAssertEqual(doc.speakers.first { $0.id == "S1" }?.turnCount, 1)
+        XCTAssertEqual(doc.speakers.first { $0.id == "S1" }?.participantId, "guest-7")
+    }
+
+    func testUndoingAJoinWithNothingElseChangedIsExact() throws {
+        try run("assign", "session-one:S1", "--to", "Sam", "--by", "user")
+        let before = transcript
+        let joined = try run("assign", "session-one:S2", "--to", "sam", "--by", "user")
+        try run("undo", try XCTUnwrap(joined["operationId"] as? String), "--by", "user")
+        XCTAssertEqual(transcript, before)
+    }
+
+    func testTheFirstNameCannotBeUndoneWhileAnotherVoiceIsJoinedToIt() throws {
+        let first = try run("assign", "session-one:S1", "--to", "Sam", "--by", "user")
+        try run("assign", "session-one:S2", "--to", "Sam", "--by", "user")
+        XCTAssertEqual(refusal("undo", try XCTUnwrap(first["operationId"] as? String), "--by", "user")?.code, .changed)
     }
 
     func testMergeSkipAndUndoAreJournaledAndExact() throws {

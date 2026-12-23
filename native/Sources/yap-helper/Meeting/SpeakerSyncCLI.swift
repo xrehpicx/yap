@@ -1,12 +1,24 @@
 import Foundation
 
+/// Where a command was typed. Only somebody sitting at a terminal can be taken for the user.
+struct CLICaller {
+    var environment: [String: String] = ProcessInfo.processInfo.environment
+    var isInteractiveTTY: () -> Bool = { isatty(STDIN_FILENO) == 1 }
+
+    /// `YAP_AGENT=1`, or no terminal to type at, means a program is asking, whatever it says of itself.
+    var mayBeUser: Bool {
+        let mark = (environment["YAP_AGENT"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        return ["", "0", "false", "no"].contains(mark) && isInteractiveTTY()
+    }
+}
+
 /// Reads `--flag value`, `--flag` and plain words.
 struct CLIArguments {
     let words: [String]
     private var values: [String: [String]] = [:]
 
     /// `lists`: flags that take every word up to the next flag, or a comma-separated one.
-    init(_ arguments: [String], switches: Set<String> = ["--json", "--all"], lists: Set<String> = []) throws {
+    init(_ arguments: [String], switches: Set<String> = ["--json", "--all", "--enroll-voice", "--apply-profiles"], lists: Set<String> = []) throws {
         var words: [String] = []
         var i = 0
         while i < arguments.count {
@@ -50,14 +62,23 @@ struct CLIArguments {
         return self
     }
 
-    /// Who is asking. `--by` marks an agent, and all that comes with being one.
-    var actor: SpeakerOperation.Actor {
-        get throws {
-            guard has("--by") else { return .user }
-            let name = (self["--by"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { throw SpeakerSort.Failure(.usage, "--by needs the agent's name") }
-            return .agent(String(name.prefix(80)))
+    /// Who is asking. An agent, with all that comes with being one, unless the user says
+    /// `--by user` at a terminal. Leaving `--by` out never gives more rights than using it.
+    func actor(_ caller: CLICaller) throws -> SpeakerOperation.Actor {
+        guard has("--by") else { return .cli }
+        let name = (self["--by"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw SpeakerSort.Failure(.usage, "--by needs a name") }
+        if name.lowercased() == "user" { return caller.mayBeUser ? .user : .cli }
+        return .agent(String(name.prefix(80)))
+    }
+
+    /// Whether a switch that only the user may use was given. Refused, not ignored, for anybody else.
+    func userSwitch(_ flag: String, _ actor: SpeakerOperation.Actor) throws -> Bool {
+        guard has(flag) else { return false }
+        guard !actor.isAgent else {
+            throw SpeakerSort.Failure(.refused, "refused: \(flag) is for the user, who has to run this with --by user at a terminal")
         }
+        return true
     }
 }
 
@@ -95,17 +116,19 @@ enum SpeakersCLI {
           queue [<session>] [--all] [--json]       the same, or for one session
           show <session>:<cluster> [--json]        one voice, its turns and what was done to it
           samples <session> --cluster <id> [--limit <n>] [--json]
-          assign <session>:<cluster> --to "<person>" [--by <agent>] [--reason <text>]
+          assign <session>:<cluster> --to "<person>" [--by <agent>|user] [--enroll-voice] [--reason <text>]
                  (or <cluster> --session <session>, or <session> --cluster <id>; --profile <profileId> for --to)
-          merge <session> --keep <id> --drop <id> [--by <agent>] [--reason <text>]
-          skip <session>:<cluster> [--by <agent>]
-          undo <operationId> [--by <agent>]
-        --by says that an agent is asking. What it does waits for the user's approval behind a "?", never
-        trains a Voice ID, and may not name anybody as the user.
+          merge <session> --keep <id> --drop <id> [--by <agent>|user] [--reason <text>]
+          skip <session>:<cluster> [--by <agent>|user]
+          undo <operationId> [--by <agent>|user]
+        Without --by, or without a terminal, an agent is assumed to be asking. What it does waits for the
+        user's approval behind a "?" and never trains a Voice ID. "--by user" at a terminal gives a name for
+        good, and only --enroll-voice adds the voice to that person's Voice ID. Nobody can say here that a
+        voice is the user's own; that is confirmed in Yap.
         """
 
     static func run(_ arguments: [String]) {
-        runCLI(arguments) { try execute(arguments, sort: SpeakerSort()) }
+        runCLI(arguments) { try execute(arguments, sort: SpeakerSort(), caller: CLICaller()) }
     }
 
     private struct QueueReply: Codable {
@@ -150,7 +173,7 @@ enum SpeakersCLI {
         }
     }
 
-    static func execute(_ arguments: [String], sort: SpeakerSort) throws -> CLIOutput {
+    static func execute(_ arguments: [String], sort: SpeakerSort, caller: CLICaller) throws -> CLIOutput {
         let sub = arguments.first ?? "queue"
         let rest = Array(arguments.dropFirst())
         switch sub {
@@ -187,27 +210,30 @@ enum SpeakersCLI {
             }.joined(separator: "\n"))
 
         case "assign":
-            let args = try CLIArguments(rest).allowing(["--to", "--profile", "--session", "--cluster", "--by", "--reason"])
+            let args = try CLIArguments(rest).allowing(["--to", "--profile", "--session", "--cluster", "--by", "--reason", "--enroll-voice"])
+            let actor = try args.actor(caller)
             return try reply(sort.assign(
                 args.words.first, to: args["--to"], profileId: args["--profile"], session: args["--session"],
-                cluster: args["--cluster"], by: args.actor, reason: args["--reason"]))
+                cluster: args["--cluster"], by: actor, enrollingVoice: args.userSwitch("--enroll-voice", actor),
+                reason: args["--reason"]))
 
         case "merge":
             let args = try CLIArguments(rest).allowing(["--keep", "--drop", "--session", "--by", "--reason"])
             guard let session = args.words.first ?? args["--session"], let keep = args["--keep"], let drop = args["--drop"] else {
                 throw SpeakerSort.Failure(.usage, "usage: speakers merge <session> --keep <id> --drop <id>")
             }
-            return try reply(sort.merge(session: session, keep: keep, drop: drop, by: args.actor, reason: args["--reason"]))
+            return try reply(sort.merge(session: session, keep: keep, drop: drop, by: args.actor(caller), reason: args["--reason"]))
 
         case "skip":
             let args = try CLIArguments(rest).allowing(["--session", "--cluster", "--by", "--reason"])
             return try reply(sort.skip(
-                args.words.first, session: args["--session"], cluster: args["--cluster"], by: args.actor, reason: args["--reason"]))
+                args.words.first, session: args["--session"], cluster: args["--cluster"], by: args.actor(caller),
+                reason: args["--reason"]))
 
         case "undo":
             let args = try CLIArguments(rest).allowing(["--by", "--reason"])
             guard let id = args.words.first else { throw SpeakerSort.Failure(.usage, "usage: speakers undo <operationId>") }
-            return try reply(sort.undo(id, by: args.actor, reason: args["--reason"]))
+            return try reply(sort.undo(id, by: args.actor(caller), reason: args["--reason"]))
 
         case "help", "--help", "-h":
             return try CLIOutput(["usage": usage], text: usage)
@@ -220,7 +246,8 @@ enum SpeakersCLI {
         let who = operation.after.map(\.label).joined(separator: ", ")
         let note = operation.approval == .pendingApproval ? " Waiting for the user's approval in Yap." : ""
         // An undo is not undone. The same thing is simply done again.
-        let back = operation.kind == .undo ? "" : "\nUndo with: yap speakers undo \(operation.operationId)"
+        let by = operation.actor.isAgent ? "" : " --by user"
+        let back = operation.kind == .undo ? "" : "\nUndo with: yap speakers undo \(operation.operationId)\(by)"
         return try CLIOutput(
             OperationReply(operation),
             text: "\(operation.kind.rawValue): \(operation.clusterIds.joined(separator: ", ")) → \(who).\(note)\(back)")
@@ -234,14 +261,18 @@ enum SyncCLI {
         usage: sync <subcommand>
           history [--json]                          what other devices changed on this Mac
           show <syncId> [--json]                    one sync, item by item (also: review)
-          keep <syncId> --items <ids...> [--base-hash <hash>] [--by <agent>]      (also: accept --item <id>)
-          revert <syncId> [--items <ids...>] [--reason <text>] [--by <agent>]     (also: reject --item <id>)
-        --items all takes every item. --by says that an agent is asking: what it thinks of a person is noted
-        for the user, who still decides.
+          keep <syncId> --items <ids...> [--base-hash <hash>] [--by <agent>|user] [--apply-profiles]
+                                                    (also: accept --item <id>)
+          revert <syncId> [--items <ids...>] [--reason <text>] [--by <agent>|user]     (also: reject --item <id>)
+        --items all takes every item. Without --by, or without a terminal, an agent is assumed to be asking:
+        what it thinks of a person is noted for the user, who still decides. The user takes a person's voice
+        with "--by user --apply-profiles" at a terminal.
         """
 
     static func run(_ arguments: [String]) {
-        runCLI(arguments) { try execute(arguments, ledger: SyncProvenanceLedger(), targets: .files()) }
+        runCLI(arguments) {
+            try execute(arguments, ledger: SyncProvenanceLedger(), targets: .files(), caller: CLICaller())
+        }
     }
 
     private struct ItemReply: Codable {
@@ -273,7 +304,9 @@ enum SyncCLI {
         var items: [ItemReply]
     }
 
-    static func execute(_ arguments: [String], ledger: SyncProvenanceLedger, targets: SyncLedgerTargets) throws -> CLIOutput {
+    static func execute(
+        _ arguments: [String], ledger: SyncProvenanceLedger, targets: SyncLedgerTargets, caller: CLICaller
+    ) throws -> CLIOutput {
         let sub = arguments.first ?? "history"
         let rest = Array(arguments.dropFirst())
         let lists: Set<String> = ["--items", "--item"]
@@ -307,21 +340,23 @@ enum SyncCLI {
                 text: (["\(sync.syncId)  \(sync.peer.name) [\(sync.trust.rawValue)]"] + lines).joined(separator: "\n"))
 
         case "keep", "accept":
-            let args = try CLIArguments(rest, lists: lists).allowing(["--items", "--item", "--base-hash", "--by", "--reason"])
+            let args = try CLIArguments(rest, lists: lists).allowing(
+                ["--items", "--item", "--base-hash", "--by", "--reason", "--apply-profiles"])
             guard let items = items(args) else {
                 throw SpeakerSort.Failure(.usage, "which items? Give --items <ids...>, or --items all")
             }
+            let actor = try args.actor(caller)
             return try reply(ledger.keep(
-                syncId(args, sub), items: items == ["all"] ? nil : items, by: args.actor.name, expectedBase: args["--base-hash"],
-                reason: args["--reason"], targets: targets))
+                syncId(args, sub), items: items == ["all"] ? nil : items, by: actor.name, expectedBase: args["--base-hash"],
+                reason: args["--reason"], applyingProfiles: args.userSwitch("--apply-profiles", actor), targets: targets))
 
         case "revert", "reject":
             let args = try CLIArguments(rest, lists: lists).allowing(["--items", "--item", "--base-hash", "--by", "--reason"])
             let items = items(args)
             if sub == "reject", items == nil { throw SpeakerSort.Failure(.usage, "which item? Give --item <id>") }
             return try reply(ledger.revert(
-                syncId(args, sub), items: items == ["all"] ? nil : items, by: args.actor.name, expectedBase: args["--base-hash"],
-                reason: args["--reason"], targets: targets))
+                syncId(args, sub), items: items == ["all"] ? nil : items, by: args.actor(caller).name,
+                expectedBase: args["--base-hash"], reason: args["--reason"], targets: targets))
 
         case "help", "--help", "-h":
             return try CLIOutput(["usage": usage], text: usage)

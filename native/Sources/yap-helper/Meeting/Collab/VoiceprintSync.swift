@@ -235,26 +235,21 @@ enum VoiceprintSyncEngine {
         let ledger = ledger ?? .forMeetings(root)
         return MeetingStore.withSpeakerReviewLock {
             let before = SpeakerVoiceprintStore.load(root: root)
-            var result: VoiceprintSyncApplyResult
-            let after: [SpeakerVoiceprintStore.Entry]
-            if accepted {
-                result = apply(cards, from: peer.name, root: root)
-                after = SpeakerVoiceprintStore.load(root: root)
-            } else {
-                (result, after) = proposing(cards, from: peer.name, to: before)
-                result.held = result.added + result.samplesAdded
+            var (result, after) = proposing(cards, from: peer.name, to: before)
+            let changed = result.added + result.samplesAdded
+            if !accepted {
+                result.held = changed
                 (result.added, result.samplesAdded) = ([], [])
             }
             do {
+                // The receipt first: what has none cannot be taken back.
                 try ledger.record(
                     peer: peer, items: SyncLedgerDiff.people(from: before, to: after),
                     protocolVersion: "collab-\(CollabProtocolConstants.version)", accepted: accepted)
+                if accepted, !changed.isEmpty { SpeakerVoiceprintStore.save(after, root: root) }
             } catch {
-                Log.info("collab: no receipt was kept for shared Voice IDs (\(error.localizedDescription))")
-                if !accepted {
-                    result.skipped += result.held ?? []
-                    result.held = nil
-                }
+                Log.info("collab: shared Voice IDs were not taken, as no receipt could be kept (\(error.localizedDescription))")
+                result = VoiceprintSyncApplyResult(skipped: result.skipped + changed)
             }
             return result
         }
@@ -264,18 +259,9 @@ enum VoiceprintSyncEngine {
     private static func proposing(
         _ cards: [VoiceprintSyncCard], from peerName: String, to entries: [SpeakerVoiceprintStore.Entry]
     ) -> (VoiceprintSyncApplyResult, [SpeakerVoiceprintStore.Entry]) {
-        let scratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yap-sync-proposal-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        do {
-            try FileManager.default.createDirectory(
-                at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        } catch {
-            return (VoiceprintSyncApplyResult(skipped: cards.map(\.name)), entries)
-        }
-        SpeakerVoiceprintStore.save(entries, root: scratch)
-        let result = apply(cards, from: peerName, root: scratch)
-        return (result, SpeakerVoiceprintStore.load(root: scratch))
+        var result = VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+        let after = SpeakerVoiceprintStore.proposing(entries) { result = apply(cards, from: peerName, root: $0) }
+        return (result, after ?? entries)
     }
 
     // MARK: Conversation

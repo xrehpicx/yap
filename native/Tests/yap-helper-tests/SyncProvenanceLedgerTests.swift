@@ -55,7 +55,8 @@ final class SyncProvenanceLedgerTests: XCTestCase {
 
     @discardableResult
     private func run(_ arguments: String...) throws -> [String: Any] {
-        let output = try SyncCLI.execute(arguments, ledger: ledger, targets: targets)
+        let output = try SyncCLI.execute(
+            arguments, ledger: ledger, targets: targets, caller: CLICaller(environment: [:], isInteractiveTTY: { true }))
         return try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(output.json.utf8)) as? [String: Any])
     }
 
@@ -155,7 +156,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         XCTAssertEqual(noted.recommendation?.agent, "codex")
         XCTAssertEqual(noted.recommendation?.reason, "met her")
         // The user agrees.
-        try run("keep", receipt.syncId, "--items", receipt.items[0].id)
+        try run("keep", receipt.syncId, "--items", receipt.items[0].id, "--by", "user", "--apply-profiles")
         XCTAssertEqual(people.map(\.name), ["Priya"])
         XCTAssertNil(try ledger.show(receipt.syncId).items[0].recommendation)
     }
@@ -186,6 +187,119 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         VoiceprintSyncEngine.receive([card("Raj", 5)], from: mac, accepted: false, root: root, ledger: ledger)
         for receipt in try ledger.history() { _ = try? ledger.keep(receipt.syncId, items: nil, targets: targets) }
         XCTAssertEqual(people, before)
+    }
+
+    // MARK: No receipt, no change
+
+    /// Something else sits where the ledger should be, so nothing can be written to it.
+    private func blockLedger(at folder: URL) throws {
+        try? FileManager.default.removeItem(at: folder)
+        try Data("not a folder".utf8).write(to: folder)
+    }
+
+    func testVoicesFromAMacAreNotTakenWithoutAReceipt() throws {
+        SpeakerVoiceprintStore.enroll(name: "Sam", embedding: axis(0), root: root)
+        let before = people
+        try blockLedger(at: ledger.directory)
+        let result = VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: true, root: root, ledger: ledger)
+        XCTAssertEqual(result, VoiceprintSyncApplyResult(skipped: ["Priya"]))
+        XCTAssertEqual(people, before)
+    }
+
+    func testVoicesFromAPhoneAreNotTakenWithoutAReceipt() async throws {
+        SpeakerVoiceprintStore.enroll(name: "Sam", embedding: axis(0), root: root)
+        let before = people
+        let hooks = HookEngine(
+            store: HookStore(url: tmp.appendingPathComponent("hooks.json"), keyProvider: InMemoryHookKeyProvider()),
+            history: HookRunHistory(url: tmp.appendingPathComponent("runs")), watchFilesystem: false)
+        let host = PhoneSyncParityHost.live(
+            gate: { PhoneSyncParityGate() }, compute: PhoneSyncComputeHost(), hookEngine: hooks,
+            allowedHookEvents: { [] }, meetingsRoot: root)
+        var voice = [Float](repeating: 0, count: 256)
+        voice[3] = 1
+        let record = YapVoiceprintSyncRecord(
+            id: "p1", displayName: "Priya", embedding: voice, sampleCount: 1, updatedAt: 1, syncVersion: 1, isDeleted: false)
+        let folder = SyncProvenanceLedger.forMeetings(root).directory
+        try blockLedger(at: folder)
+        do {
+            _ = try await host.updateVoiceprints("iPhone") { $0 + [record] }
+            XCTFail("should have failed")
+        } catch {}
+        XCTAssertEqual(people, before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(PhoneSyncVoiceprintLedger.fileName).path))
+
+        try FileManager.default.removeItem(at: folder)
+        _ = try await host.updateVoiceprints("iPhone") { $0 + [record] }
+        XCTAssertEqual(Set(people.map(\.name)), ["Sam", "Priya"])
+        XCTAssertEqual(try SyncProvenanceLedger.forMeetings(root).history().first?.items.map(\.kind), [.person])
+    }
+
+    func testADecisionThatCannotBeWrittenIsNotCarriedOut() throws {
+        let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Alpha"]; $0.replacements = ["btw": "by the way"] }
+        let before = targets.readConfig()
+        let file = ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try ledger.revert(receipt.syncId, items: nil, targets: targets))
+        XCTAssertEqual(targets.readConfig(), before)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        XCTAssertEqual(try ledger.revert(receipt.syncId, items: nil, targets: targets).applied.count, 2)
+    }
+
+    func testAPhoneSyncWithoutAReceiptChangesNothing() async throws {
+        final class App: @unchecked Sendable { var config = Config(); var learned = LearnedStore(); var writes = 0 }
+        let app = App()
+        app.config.vocabulary = ["Alpha"]
+        let clock = clock
+        let history = tmp.appendingPathComponent("history.jsonl"), state = tmp.appendingPathComponent("state.json")
+        let host = PhoneSyncEngine.Host(
+            readConfig: { app.config }, applyConfig: { app.config = $0; app.writes += 1 }, historyURL: history,
+            macName: { "Mac" }, macId: { "mac-id" }, fallbackHost: { nil }, now: { clock.now },
+            readLearned: { app.learned }, applyLearned: { app.learned = $0; app.writes += 1 })
+        let engine = PhoneSyncEngine(
+            host: host, devices: PhoneSyncDeviceStore(url: tmp.appendingPathComponent("devices.json")), stateURL: state,
+            diagnosticLog: PhoneSyncDiagnosticLog(url: tmp.appendingPathComponent("iphone.log")))
+        func post(_ path: String, _ body: [String: Any], token: String? = nil) async throws -> PhoneSyncHTTPResponse {
+            await engine.respond(to: PhoneSyncHTTPRequest(
+                method: "POST", path: path, headers: token.map { ["authorization": "Bearer \($0)"] } ?? [:],
+                body: try JSONSerialization.data(withJSONObject: body)),
+                connection: PhoneSyncConnectionInfo(localHost: "192.168.1.2", port: 1))
+        }
+        let paired = try await post("/v1/pair", [
+            "pin": engine.pairing.begin().pin, "deviceName": "iPhone", "deviceId": "IPHONE-1"])
+        let answer = try XCTUnwrap(try JSONSerialization.jsonObject(with: paired.body) as? [String: Any])
+        let token = try XCTUnwrap(answer["token"] as? String)
+        let stamp = clock.now.timeIntervalSince1970
+        let dictation: [String: Any] = [
+            "id": "d1", "text": "hello", "rawText": "hello", "createdAt": stamp, "source": "app", "wordCount": 1]
+        let full: [String: Any] = [
+            "deviceId": "IPHONE-1", "deviceName": "iPhone", "since": 0,
+            "vocabulary": [["id": "v1", "spoken": "Yap", "replacement": "Yap", "updatedAt": stamp, "deleted": false]],
+            "snippets": [["id": "s1", "trigger": "sig", "expansion": "Raj", "updatedAt": stamp, "deleted": false]],
+            "learnedCorrections": [["id": "c1", "heard": "Ania", "intended": "Anya", "count": 3, "updatedAt": stamp, "deleted": false]],
+            "dictations": [dictation],
+        ]
+        let onlyWords: [String: Any] = [
+            "deviceId": "IPHONE-1", "deviceName": "iPhone", "since": 0, "vocabulary": [], "snippets": [], "dictations": [dictation]]
+        let (config, learned) = (app.config, app.learned)
+        try blockLedger(at: engine.ledger.directory)
+        for payload in [full, onlyWords] {
+            let refused = try await post("/v1/sync", payload, token: token)
+            XCTAssertEqual(refused.status, 500)
+            XCTAssertEqual(app.config, config)
+            XCTAssertEqual(app.learned, learned)
+            XCTAssertEqual(app.writes, 0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: history.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: state.path))
+        }
+
+        // The iPhone sends the same again once the ledger is there, and nothing was lost.
+        try FileManager.default.removeItem(at: engine.ledger.directory)
+        let accepted = try await post("/v1/sync", full, token: token)
+        XCTAssertEqual(accepted.status, 200)
+        XCTAssertEqual(app.config.vocabulary, ["Alpha", "Yap"])
+        XCTAssertEqual(app.learned.entries.count, 1)
+        XCTAssertEqual(History.entries(limit: 10, from: history).map(\.text), ["hello"])
+        XCTAssertEqual(try engine.ledger.history().first?.items.count, 4)
     }
 
     func testAPhoneSyncLeavesAReceiptThatUndoesIt() async throws {

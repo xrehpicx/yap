@@ -2138,7 +2138,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
             guard let payload = try? JSONDecoder().decode(YapSyncPayload.self, from: request.body) else {
                 return .error(400, "Invalid JSON body")
             }
-            return .json(200, await sync(payload, device: device, connection: connection))
+            do {
+                return .json(200, try await sync(payload, device: device, connection: connection))
+            } catch {
+                Log.info("phone sync: nothing was synced, as no receipt could be kept (\(error.localizedDescription))")
+                return .error(500, "Could not keep a record of this sync, so nothing was changed")
+            }
         case "/v1/logs":
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard let device = authenticate(request) else {
@@ -2349,21 +2354,32 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return written
     }
 
+    /// Throws, with nothing changed, when no receipt could be written for what would change.
     private func sync(
         _ payload: YapSyncPayload, device: PhoneSyncDevice, connection: PhoneSyncConnectionInfo
-    ) async -> YapSyncResponse {
+    ) async throws -> YapSyncResponse {
         let now = host.now()
         let stamp = now.timeIntervalSince1970
 
+        // Dictations: file work, off the main thread. History off means nothing in and nothing out.
+        var history: [HistoryEntry] = [], incoming: [HistoryEntry] = [], newDictations: [SyncLedgerItem] = []
+        if await MainActor.run(body: { host.readConfig().history }) {
+            history = History.entries(limit: PhoneSyncDictations.historyScanLimit, from: host.historyURL)
+            let localIDs = Set(history.filter { $0.syncId == nil }.map { PhoneSyncDictations.localID(for: $0).lowercased() })
+            incoming = PhoneSyncDictations.inbound(payload.dictations, from: device, knownLocalIDs: localIDs, now: now)
+            let kept = Set(history.compactMap { $0.syncId?.lowercased() })
+            newDictations = SyncLedgerDiff.dictations(incoming.filter { !kept.contains($0.syncId?.lowercased() ?? "") })
+        }
+
         // Vocabulary and snippets: one uninterrupted pass on the main thread, where the config lives.
+        // First what would change, then its receipt, and only then the change itself.
         let shared: (
             config: Config, vocabulary: [YapSyncVocabularyEntry], snippets: [YapSyncSnippet],
-            learned: [PhoneSyncCorrectionHint]?, changes: [SyncLedgerItem]
+            learned: [PhoneSyncCorrectionHint]?, hasReceipt: Bool
         ) =
-            await MainActor.run {
+            try await MainActor.run {
                 var config = host.readConfig()
                 let configBefore = config
-                let learnedBefore = host.readLearned?()
                 var state = self.state ?? PhoneSyncState.load(from: stateURL)
                 let before = state
                 state.vocabulary.reconcile(with: PhoneSyncVocabulary.items(in: config), now: stamp)
@@ -2376,24 +2392,32 @@ final class PhoneSyncEngine: @unchecked Sendable {
                     now: stamp)
                 state.vocabulary.prune(now: stamp)
                 state.snippets.prune(now: stamp)
-                if !vocabularyEdits.isEmpty || !snippetEdits.isEmpty {
-                    let previous = config
-                    PhoneSyncVocabulary.apply(vocabularyEdits, to: &config)
-                    PhoneSyncSnippets.apply(snippetEdits, to: &config)
-                    if config != previous { host.applyConfig(config) }
-                }
-                let learned = host.readLearned.map { read in
-                    syncLearned(payload.learnedCorrections ?? [], store: read(), config: config, state: &state, now: now)
+                if !vocabularyEdits.isEmpty { PhoneSyncVocabulary.apply(vocabularyEdits, to: &config) }
+                if !snippetEdits.isEmpty { PhoneSyncSnippets.apply(snippetEdits, to: &config) }
+                let learnedBefore = host.readLearned?()
+                var learnedAfter = learnedBefore
+                let learned = learnedBefore.map { store in
+                    let (hints, after) = mergeLearned(
+                        payload.learnedCorrections ?? [], store: store, config: config, state: &state, now: now)
+                    learnedAfter = after
+                    return hints
                 }
                 var changes = SyncLedgerDiff.config(
                     from: configBefore, to: config,
                     vocabulary: Self.sources(payload.vocabulary, record: PhoneSyncVocabulary.record),
                     snippets: Self.sources(payload.snippets, record: PhoneSyncSnippets.record))
-                if let learnedBefore, let learnedAfter = host.readLearned?() {
+                if let learnedBefore, let learnedAfter {
                     changes += SyncLedgerDiff.learned(
                         from: learnedBefore, to: learnedAfter,
                         sources: Self.sources(payload.learnedCorrections ?? [], record: PhoneSyncCorrections.record))
                 }
+                if config.history { changes += newDictations }
+                let receipt = try ledger.record(
+                    peer: SyncPeer(id: device.deviceId, name: device.deviceName, kind: .iPhone), items: changes,
+                    direction: .bidirectional, protocolVersion: PhoneSyncProtocol.version, deviceId: macId,
+                    deviceName: macName, patience: 1, removingExpired: false)
+                if config != configBefore { host.applyConfig(config) }
+                if let learnedAfter, learnedAfter != learnedBefore { host.applyLearned(learnedAfter) }
                 self.state = state
                 if state != before {
                     let url = stateURL
@@ -2401,35 +2425,20 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 }
                 return (
                     config, state.vocabulary.records.map(PhoneSyncVocabulary.entry),
-                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned, changes
+                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned, receipt != nil
                 )
             }
-        var received = shared.changes
 
-        // Dictations: file work, off the main thread. History off means nothing in and nothing out.
         var outbound: [YapSyncDictation] = []
         if shared.config.history {
-            let history = History.entries(limit: PhoneSyncDictations.historyScanLimit, from: host.historyURL)
-            let localIDs = Set(history.filter { $0.syncId == nil }.map { PhoneSyncDictations.localID(for: $0).lowercased() })
-            let incoming = PhoneSyncDictations.inbound(
-                payload.dictations, from: device, knownLocalIDs: localIDs, now: now)
-            let kept = Set(history.compactMap { $0.syncId?.lowercased() })
             if History.importSynced(incoming, to: host.historyURL) > 0 {
-                received += SyncLedgerDiff.dictations(incoming.filter { !kept.contains($0.syncId?.lowercased() ?? "") })
                 await MainActor.run { host.historyChanged() }
             }
             outbound = PhoneSyncDictations.outbound(
                 from: history, since: payload.since, excludingDevice: device.deviceId)
         }
 
-        do {
-            try ledger.record(
-                peer: SyncPeer(id: device.deviceId, name: device.deviceName, kind: .iPhone), items: received,
-                direction: .bidirectional, protocolVersion: PhoneSyncProtocol.version, deviceId: macId, deviceName: macName)
-        } catch {
-            // What was synced stands. It only cannot be taken back from the ledger.
-            Log.info("phone sync: no receipt was kept (\(error.localizedDescription))")
-        }
+        if shared.hasReceipt { ledger.removeExpiredContent() }
 
         let turns = await host.recentTurns(now)
         let name = PhoneSyncText.clean(payload.deviceName, limit: PhoneSyncLimits.deviceName)
@@ -2461,12 +2470,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
     }
 
     /// Learned corrections, in the same turn of the main thread as vocabulary and snippets: what
-    /// this Mac trusts goes out, what the iPhone trusts comes in as sightings of its own.
+    /// this Mac trusts goes out, what the iPhone trusts comes in as sightings of its own. Nothing is
+    /// applied: the store as it should be is returned beside the answer.
     @MainActor
-    private func syncLearned(
+    private func mergeLearned(
         _ inbound: [PhoneSyncCorrectionHint], store current: LearnedStore, config: Config,
         state: inout PhoneSyncState, now: Date
-    ) -> [PhoneSyncCorrectionHint] {
+    ) -> (hints: [PhoneSyncCorrectionHint], store: LearnedStore) {
         let stamp = now.timeIntervalSince1970
         var store = current
         state.learned.reconcile(
@@ -2497,12 +2507,11 @@ final class PhoneSyncEngine: @unchecked Sendable {
         if !edits.isEmpty {
             let declined = PhoneSyncCorrections.apply(edits, sightings: sightings, to: &store, now: now)
             state.learned.retire(keys: declined, now: stamp)
-            if store != current { host.applyLearned(store) }
         }
         state.learned.prune(now: stamp)
         var entries: [String: LearnedEntry] = [:]
         for entry in store.entries where entry.status != .muted { entries[entry.id] = entry }
-        return state.learned.records.map { PhoneSyncCorrections.hint(from: $0, entry: entries[$0.key]) }
+        return (state.learned.records.map { PhoneSyncCorrections.hint(from: $0, entry: entries[$0.key]) }, store)
     }
 
     private enum PasteOutcome {

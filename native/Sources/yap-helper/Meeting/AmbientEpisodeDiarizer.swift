@@ -21,6 +21,8 @@ struct AmbientEpisodeDiarization: Codable, Equatable, Sendable {
     var clusters: [Cluster] = []
     var windows: Int = 0
     var processingSeconds: Double = 0
+    /// What became of the noise cleanup. The least that was done to any stretch of the episode.
+    var denoise: AmbientSliceDiagnostics.Denoise? = nil
 }
 
 enum AmbientEpisodeDiarizer {
@@ -59,8 +61,12 @@ enum AmbientEpisodeDiarizer {
     }
 
     /// Hears the spool of a closed episode: `mic/`, and `sys/` when the Mac was playing something.
+    /// Each window is prepared as a slice is (`MeetingFinalizer.prepareReporting`), with the user's
+    /// noise cleanup, so both passes compare voices that were heard the same way. What the slices
+    /// heard was never kept, so it is made again. `denoiser` stands in for LocalVQE in tests.
     static func run(
-        sessionDir: URL, options: MeetingFinalizer.Options, diarize: Diarize? = nil
+        sessionDir: URL, options: MeetingFinalizer.Options, denoiser: MeetingFinalizer.Denoiser? = nil,
+        diarize: Diarize? = nil
     ) async throws -> AmbientEpisodeDiarization {
         let diarize: Diarize = diarize ?? { audio in
             try await MeetingDiarizerRunner.run(
@@ -68,23 +74,42 @@ enum AmbientEpisodeDiarizer {
         }
         var out = AmbientEpisodeDiarization()
         let started = Date()
-        for (channel, folder) in [(AmbientEpisodeDiarization.Channel.room, "mic"), (.system, "sys")] {
-            guard let track = try MeetingAudioTrack(
-                wavFilesIn: sessionDir.appendingPathComponent(folder, isDirectory: true))
-            else { continue }
-            var heard: [WindowVoices] = []
-            for (index, window) in planWindows(totalSeconds: track.durationSeconds).enumerated() {
+        let mic = try MeetingAudioTrack(wavFilesIn: sessionDir.appendingPathComponent("mic", isDirectory: true))
+        let sys = try MeetingAudioTrack(wavFilesIn: sessionDir.appendingPathComponent("sys", isDirectory: true))
+        func samples(_ track: MeetingAudioTrack?, _ window: (start: Double, end: Double)) throws -> [Float] {
+            guard let track else { return [] }
+            let rate = Double(MeetingAudioTrack.sampleRate)
+            let range = SafeSampleIndex.at(window.start, sampleRate: rate, limit: track.count)
+                ..< SafeSampleIndex.at(window.end, sampleRate: rate, limit: track.count)
+            return range.isEmpty ? [] : try track.read(range)
+        }
+        var heard: [AmbientEpisodeDiarization.Channel: [WindowVoices]] = [:]
+        let total = max(mic?.durationSeconds ?? 0, sys?.durationSeconds ?? 0)
+        for (index, window) in planWindows(totalSeconds: total).enumerated() {
+            await AmbientFinalizeWorker.yieldCheckpoint()
+            let raw = (mic: try samples(mic, window), sys: try samples(sys, window))
+            // Cleaning silence would only take time.
+            let speaks = (
+                mic: MeetingASRRunner.hasSpeechEnergy(MeetingBleedGate.normalizeQuietMicIfNeeded(raw.mic).0),
+                sys: MeetingASRRunner.hasSpeechEnergy(MeetingBleedGate.normalizeQuietMicIfNeeded(raw.sys).0))
+            guard speaks.mic || speaks.sys else { continue }
+            let prepared = await MeetingFinalizer.prepareReporting(
+                mic: raw.mic, sys: raw.sys, dualChannel: !raw.sys.isEmpty, options: options, denoiser: denoiser)
+            if out.denoise == nil || prepared.denoise != .applied { out.denoise = prepared.denoise }
+            for (channel, audio, speaks) in [
+                (AmbientEpisodeDiarization.Channel.room, prepared.mic, speaks.mic), (.system, prepared.sys, speaks.sys),
+            ] where speaks {
                 await AmbientFinalizeWorker.yieldCheckpoint()
-                let rate = Double(MeetingAudioTrack.sampleRate)
-                let range = SafeSampleIndex.at(window.start, sampleRate: rate, limit: track.count)
-                    ..< SafeSampleIndex.at(window.end, sampleRate: rate, limit: track.count)
-                guard !range.isEmpty else { continue }
-                let audio = MeetingBleedGate.normalizeQuietMicIfNeeded(try track.read(range)).0
+                let audio = MeetingBleedGate.normalizeQuietMicIfNeeded(audio).0
                 guard MeetingASRRunner.hasSpeechEnergy(audio) else { continue }
-                heard.append(voices(of: try await diarize(audio), index: index, start: window.start, end: window.end))
+                heard[channel, default: []].append(
+                    voices(of: try await diarize(audio), index: index, start: window.start, end: window.end))
             }
-            out.windows += heard.count
-            out.clusters += cluster(heard, channel: channel)
+        }
+        for channel in [AmbientEpisodeDiarization.Channel.room, .system] {
+            guard let windows = heard[channel] else { continue }
+            out.windows += windows.count
+            out.clusters += cluster(windows, channel: channel)
         }
         out.processingSeconds = Date().timeIntervalSince(started)
         return out
