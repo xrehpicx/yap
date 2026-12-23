@@ -23,6 +23,8 @@ final class YapTraceService: ObservableObject {
     @Published private(set) var access: YapPlaceAccess = .notAsked
     /// The Mac's vault is on, so it does not say what was worked on there.
     @Published private(set) var isMacLocked = false
+    /// Some of what was kept makes no sense. It is left as it is until somebody has it deleted.
+    @Published private(set) var isDamaged = false
     @Published private(set) var isNaming = false
     @Published var message: String?
 
@@ -42,6 +44,7 @@ final class YapTraceService: ObservableObject {
         store = YapTraceStore(savedPrivacyLock: { YapSharedStore.shared.loadSettings().privacyLockEnabled })
         settings = store.settings
         places = store.places.map(\.name)
+        isDamaged = store.isDamaged
         store.onChange = { [weak self] in
             Task { @MainActor in self?.reload() }
         }
@@ -87,6 +90,7 @@ final class YapTraceService: ObservableObject {
         follow(isPrivacyLocked: app.settings.privacyLockEnabled)
         store.open()
         catchUpWithVisits()
+        if isDamaged != store.isDamaged { isDamaged = store.isDamaged }
         // iOS does not let an app in the background take the microphone, so leaving could not.
         if pause.opened(
             at: monitor?.policy ?? .record, isPrivacyLocked: store.isPrivacyLocked, isListening: app.isAmbientListening) {
@@ -140,6 +144,14 @@ final class YapTraceService: ObservableObject {
         if places != names { places = names }
         let all = store.allEvents
         if events != all { events = all }
+        if isDamaged != store.isDamaged { isDamaged = store.isDamaged }
+    }
+
+    func deleteDamaged() {
+        store.removeDamaged()
+        catchUpWithVisits()
+        monitor?.apply()
+        reload()
     }
 
     func update(_ change: (inout YapTraceSettings) -> Void) {

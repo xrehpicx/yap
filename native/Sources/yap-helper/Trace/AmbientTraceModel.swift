@@ -171,6 +171,7 @@ final class AmbientTraceModel: ObservableObject {
 
     /// `Activity on · Xcode`.
     var statusLine: String {
+        if snapshot.cannotLock { return "Activity stopped: it can’t be locked" }
         if isPaused {
             let until = config.tracePausedUntil
             guard until > Date().timeIntervalSince1970 else { return "Activity paused" }
@@ -189,6 +190,9 @@ final class AmbientTraceModel: ObservableObject {
 
     /// Opens the named places with Touch ID, until `relock`.
     func unlockPlaces() { unlock { try $0.unlockPlaces(reason: "Show your named places") } }
+
+    /// Seals what could not be sealed when the vault came on, and says why when it still cannot be.
+    func lockAgain() { unlock { try $0.encryptAll() } }
 
     private func unlock(_ body: @escaping (AmbientTraceStore) throws -> Void) {
         guard !isUnlocking else { return }

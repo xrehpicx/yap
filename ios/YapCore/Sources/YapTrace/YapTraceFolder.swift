@@ -4,15 +4,16 @@ import Foundation
 ///
 /// Everything is reached by descriptor, and no symbolic link is followed: not on the way to the
 /// folder, not in it, and not in the place of a file. Files and folders are for this user alone, and
-/// a file is replaced whole by a rename, protected before there is anything in it.
+/// a file is replaced whole by a rename, protected before there is anything in it. One that others
+/// may read, or that is protected less, is put right before a byte of it is read, or is not read.
 ///
 /// A file here cannot be read while the iPhone is locked, and can still be replaced or added then.
 struct YapTraceFolder: Sendable {
     enum Contents: Equatable {
         case data(Data)
         case missing
-        /// It is there and cannot be read: the iPhone is locked, or it is no file of ours. Never the
-        /// same as there being nothing.
+        /// It is there and cannot be read: the iPhone is locked, it is no file of ours, or it cannot be
+        /// kept from others. Never the same as there being nothing.
         case unreadable
     }
 
@@ -22,6 +23,9 @@ struct YapTraceFolder: Sendable {
     static let completeUnlessOpen: Int32 = 2
 
     let root: URL
+    /// Sees to it that an open file has its protection class, and throws when it has not. Tests put
+    /// one here that fails: a Mac's disk need not have classes at all.
+    var protect: @Sendable (Int32) throws -> Void = { try Self.protect($0) }
 
     // MARK: Files
 
@@ -31,8 +35,9 @@ struct YapTraceFolder: Sendable {
                 // Without O_NONBLOCK a pipe in the file's place would hold this up.
                 let file = try Self.call { openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
                 defer { close(file) }
-                var info = stat()
-                guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return .unreadable }
+                try Self.checkOwn(file)
+                try Self.keepOthersOut(file, 0o600)
+                try protect(file)
                 let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
                 return .data(try handle.readToEnd() ?? Data())
             }
@@ -56,7 +61,7 @@ struct YapTraceFolder: Sendable {
             defer { close(file) }
             do {
                 _ = try Self.call { fchmod(file, 0o600) }
-                try Self.protect(file)
+                try protect(file)
                 try FileHandle(fileDescriptor: file, closeOnDealloc: false).write(contentsOf: data)
                 _ = try Self.call { fsync(file) }
                 _ = try Self.call { renameat(folder, draft, folder, name) }
@@ -124,11 +129,17 @@ struct YapTraceFolder: Sendable {
     private func open(_ name: String?, creating: Bool) throws -> Int32 {
         guard name.map(Self.isName) ?? true, let path = Self.path(of: root) else { throw Failure(code: EINVAL) }
         let top = try Self.openFolder(path, creating: creating)
-        if creating { fchmod(top, 0o700) }
+        do { try Self.keepOthersOut(top, 0o700) } catch {
+            close(top)
+            throw error
+        }
         guard let name else { return top }
         defer { close(top) }
         let folder = try Self.openFolder(name, in: top, creating: creating)
-        if creating { fchmod(folder, 0o700) }
+        do { try Self.keepOthersOut(folder, 0o700) } catch {
+            close(folder)
+            throw error
+        }
         return folder
     }
 
@@ -164,12 +175,36 @@ struct YapTraceFolder: Sendable {
 
     // MARK: Calls
 
+    /// A plain file of this user's with no other name: making it private changes nothing elsewhere.
+    private static func checkOwn(_ file: Int32) throws {
+        var info = stat()
+        _ = try call { fstat(file, &info) }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else { throw Failure(code: EPERM) }
+    }
+
+    /// Takes away every permission beyond `most`, and looks whether that worked.
+    private static func keepOthersOut(_ file: Int32, _ most: mode_t) throws {
+        func isPrivate() throws -> Bool {
+            var info = stat()
+            _ = try call { fstat(file, &info) }
+            return info.st_mode & 0o7777 & ~most == 0
+        }
+        if try isPrivate() { return }
+        _ = try call { fchmod(file, most) }
+        guard try isPrivate() else { throw Failure(code: EPERM) }
+    }
+
     private static func protect(_ file: Int32) throws {
-        guard fcntl(file, F_SETPROTECTIONCLASS, completeUnlessOpen) != 0 else { return }
+        func isProtected() -> Bool { fcntl(file, F_GETPROTECTIONCLASS) == completeUnlessOpen }
+        if isProtected() { return }
+        let failure = fcntl(file, F_SETPROTECTIONCLASS, completeUnlessOpen) == 0 ? EPERM : errno
+        if isProtected() { return }
         #if os(iOS) && !targetEnvironment(simulator)
-        throw Failure(code: errno)
-        #endif
+        throw Failure(code: failure)
+        #else
         // A Mac's disk, and so the Simulator's, need not have protection classes.
+        _ = failure
+        #endif
     }
 
     private static func call(_ body: () -> Int32) throws -> Int32 {

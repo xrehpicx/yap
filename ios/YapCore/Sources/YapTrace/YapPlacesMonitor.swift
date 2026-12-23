@@ -64,10 +64,11 @@ public final class YapPlacesMonitor {
         let settings = store.settings, isLocked = store.isPrivacyLocked
         // Started for a visit with the iPhone locked, nobody can say what the settings are. They were
         // on if visits were being listened to.
-        let isOn = store.isReadable ? settings.isOn && settings.places : store.listensToVisits
+        let isOn = store.isReadable ? settings.isOn && settings.places : store.awaitsVisits
         let mayRun = !isLocked && isOn && (source.access == .always || source.access == .whileUsing)
-        // In `session` nothing is to be found by another launch, so nothing waits for one either.
-        if isLocked || store.isReadable { store.setListensToVisits(mayRun && !settings.isSession) }
+        // In `session` nothing is to be found by another launch, so nothing waits for one either. What
+        // waits already is not lost to Privacy Lock.
+        if !isLocked, store.isReadable { store.setListensToVisits(mayRun && !settings.isSession) }
         guard mayRun != isRunning else { return }
         isRunning = mayRun
         if mayRun {
@@ -89,13 +90,23 @@ public final class YapPlacesMonitor {
     public func catchUp() {
         guard store.isReadable else { return }
         apply()
-        for var visit in store.takeHeldVisits() {
-            if let id = YapPlaceAnchor.match(visit.tokens, in: source.anchors()) { visit.name = .named(id) }
-            visited(visit)
+        guard isRunning else { return }
+        // A stay ends when Privacy Lock comes on. All that is known is when it was last told of.
+        var known: Date?
+        func endAtTheLock() {
+            if let last = known, let stay = store.currentStay, stay.start <= last.timeIntervalSince1970 { end(at: last) }
+            known = nil
         }
+        store.fileHeldVisits { held in
+            if held.isFromBeforeLock { known = held.at } else { endAtTheLock() }
+            var visit = held.visit
+            if let id = YapPlaceAnchor.match(visit.tokens, in: source.anchors()) { visit.name = .named(id) }
+            visited(visit, since: held.since)
+        }
+        endAtTheLock()
     }
 
-    private func visited(_ visit: YapTraceVisit) {
+    private func visited(_ visit: YapTraceVisit, since: Date? = nil) {
         guard isRunning else { return }
         // However it came on, and also when this is the first to hear of it.
         guard !store.isPrivacyLocked else { return apply() }
@@ -115,7 +126,7 @@ public final class YapPlacesMonitor {
         case .unnamed:
             place = .init(label: Self.unnamed, precision: .neighborhood, devices: [me.id])
         }
-        let start = max(visit.arrived ?? visit.left ?? now(), Date(timeIntervalSince1970: settings.since))
+        let start = max(visit.arrived ?? visit.left ?? now(), since ?? Date(timeIntervalSince1970: settings.since))
         guard policy == .record else {
             // Not a word about it. What came before it ended when this began.
             end(at: start)

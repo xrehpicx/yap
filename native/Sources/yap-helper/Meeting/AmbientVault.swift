@@ -791,11 +791,19 @@ enum AmbientVault {
     ) throws -> Int {
         // Ensure key exists once up front (propagates secureEnclaveUnavailable cleanly).
         _ = try backend.ensurePublicKey()
-        try (trace ?? self.trace(for: root))?.encryptAll()
+        // A trace that cannot be sealed does not keep the moments readable, and is said at the end.
+        var traceFailure: Error?
+        do { try (trace ?? self.trace(for: root))?.encryptAll() } catch {
+            traceFailure = error
+            Log.info("vault: could not seal the trace (code=\(failureCode(error)))")
+        }
         let fm = FileManager.default
         guard let children = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-        ) else { return 0 }
+        ) else {
+            if let traceFailure { throw traceFailure }
+            return 0
+        }
 
         var count = 0
         var failed = 0
@@ -818,6 +826,7 @@ enum AmbientVault {
             }
         }
         guard failed == 0 else { throw AmbientVaultError.sealingIncomplete(failed) }
+        if let traceFailure { throw traceFailure }
         return count
     }
 

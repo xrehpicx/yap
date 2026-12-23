@@ -309,6 +309,158 @@ final class AmbientTraceStoreTests: XCTestCase {
         XCTAssertEqual(Set(makeStore(backend: backend).places.map(\.name.label)), ["Gym", "Studio"])
     }
 
+    /// Both lists readable on disk, as they are with the vault off.
+    private func readableLists(_ backend: AmbientVaultKeyBackend) -> (store: AmbientTraceStore, office: AmbientTracePlaceName) {
+        let store = makeStore(backend: backend)
+        let office = named("Office", .never, tokens: ["t-office"], in: store)
+        write([work("Xcode", at: noon, title: "Plan.swift")], to: store)
+        store.forget(ids: ["gone"])
+        XCTAssertTrue(text("places.json").contains("Office"))
+        XCTAssertTrue(text("forgotten.json").contains("gone"))
+        return (store, office)
+    }
+
+    func testSealingThatFailsIsSaidAndNothingMoreIsKeptUntilItWorks() throws {
+        let backend = TraceFailingBackend()
+        let (first, office) = readableLists(backend)
+        backend.isAvailable = false
+        for store in [first, makeStore(vault: true, backend: backend)] {
+            store.configure(vaultOn: true, retentionDays: 7)
+            store.flush()
+            let state = store.snapshot()
+            XCTAssertTrue(state.cannotLock)
+            XCTAssertFalse(state.placesLocked, "it does not say they are locked")
+            XCTAssertEqual(state.events, [])
+            XCTAssertEqual(state.places, [])
+            XCTAssertEqual(exchange(store).places, [])
+            XCTAssertTrue(exchange(store).locked)
+            XCTAssertThrowsError(try store.encryptAll()) { XCTAssertEqual($0 as? AmbientVaultError, .secureEnclaveUnavailable) }
+            XCTAssertThrowsError(try store.unlockPlaces(reason: "test"))
+            XCTAssertThrowsError(try store.unlock(day: "2026-12-23", reason: "test"))
+            XCTAssertEqual(store.snapshot().events, [])
+            XCTAssertEqual(store.recognised?[office.id]?.policy, .never, "the rule holds all the same")
+            // Nothing more is written, readable or not. What is on disk is not lost.
+            let before = files()
+            write([work("Safari", at: noon + 700)], to: store)
+            _ = named("Gym", tokens: ["t-gym"], in: store)
+            store.forget(ids: ["later"])
+            XCTAssertEqual(files().filter { $0.key.contains(".json") || $0.key.contains("seg-") },
+                           before.filter { $0.key.contains(".json") || $0.key.contains("seg-") })
+            XCTAssertFalse(onDisk().contains("Gym") || onDisk().contains("later") || onDisk().contains("Safari"))
+        }
+        // The next thing to write tries again, and takes along what waited.
+        backend.isAvailable = true
+        write([work("Mail", at: noon + 1_400)], to: first)
+        XCTAssertFalse(first.snapshot().cannotLock)
+        XCTAssertTrue(first.snapshot().placesLocked)
+        for secret in ["Office", "Gym", "t-office", "gone", "later", "Plan", "Xcode", "Mail"] {
+            XCTAssertFalse(onDisk().contains(secret), secret)
+        }
+        try first.unlockPlaces(reason: "test")
+        XCTAssertEqual(Set(first.places.map(\.name.label)), ["Office", "Gym"])
+        let last = makeStore(vault: true, backend: backend)
+        try last.unlockPlaces(reason: "test")
+        XCTAssertTrue(last.isForgotten(id: "gone", start: noon, end: nil))
+        XCTAssertTrue(last.isForgotten(id: "later", start: noon, end: nil))
+    }
+
+    func testOneListThatCannotBeSealedIsSaidAndTheOtherIsSealed() throws {
+        for name in ["places.json", "forgotten.json"] {
+            tearDownFiles()
+            let backend = SoftwareVaultBackend(keyId: "test")
+            let (store, _) = readableLists(backend)
+            // It cannot be replaced.
+            let path = root.appendingPathComponent(name).path, other = name == "places.json" ? "forgotten.json" : "places.json"
+            XCTAssertEqual(chflags(path, UInt32(UF_IMMUTABLE)), 0)
+            defer { chflags(path, 0) }
+            store.configure(vaultOn: true, retentionDays: 7)
+            store.flush()
+            XCTAssertTrue(store.snapshot().cannotLock, name)
+            XCTAssertTrue(text(other).hasPrefix("#\t"), "\(other) is sealed all the same")
+            XCTAssertFalse(onDisk().contains("Plan"))
+            XCTAssertThrowsError(try store.encryptAll(), name)
+            // The moments beside it are sealed, and the failure still gets to whoever asked.
+            XCTAssertThrowsError(try AmbientVault.encryptAllPlaintextAmbientSessions(
+                root: root.appendingPathComponent("sessions"), backend: backend, trace: store), name)
+            XCTAssertEqual(chflags(path, 0), 0)
+            XCTAssertNoThrow(try store.encryptAll())
+            XCTAssertFalse(store.snapshot().cannotLock)
+            XCTAssertTrue(text(name).hasPrefix("#\t"))
+        }
+    }
+
+    func testADayThatCannotBeSealedIsStillSaidAfterAnotherSettingChanges() throws {
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let (store, _) = readableLists(backend)
+        let path = root.appendingPathComponent(try XCTUnwrap(files().keys.first { $0.contains("seg-") })).path
+        XCTAssertEqual(chflags(path, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(path, 0) }
+        for days in [7, 30] {
+            store.configure(vaultOn: true, retentionDays: days)
+            store.flush()
+            XCTAssertTrue(store.snapshot().cannotLock, "\(days)")
+        }
+        XCTAssertEqual(chflags(path, 0), 0)
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+        XCTAssertFalse(store.snapshot().cannotLock)
+        XCTAssertFalse(onDisk().contains("Plan"))
+    }
+
+    func testSwitchingTheVaultOffAfterItCouldNotSealLosesNothing() throws {
+        let backend = TraceFailingBackend()
+        let (store, _) = readableLists(backend)
+        backend.isAvailable = false
+        store.configure(vaultOn: true, retentionDays: 7)
+        _ = named("Gym", tokens: ["t-gym"], in: store)
+        store.forget(ids: ["later"])
+        store.configure(vaultOn: false, retentionDays: 7)
+        store.flush()
+        XCTAssertFalse(store.snapshot().cannotLock)
+        _ = named("Library", tokens: ["t-library"], in: store)
+        for store in [store, makeStore(backend: backend)] {
+            XCTAssertEqual(Set(store.places.map(\.name.label)), ["Office", "Gym", "Library"])
+            XCTAssertEqual(store.places.first { $0.name.label == "Office" }?.tokens, ["t-office"])
+            XCTAssertTrue(store.isForgotten(id: "gone", start: noon, end: nil))
+            XCTAssertTrue(store.isForgotten(id: "later", start: noon, end: nil))
+        }
+    }
+
+    func testWithTheVaultOnTheListsAreNeverReadableNotEvenByDecryptingAll() throws {
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let (store, _) = readableLists(backend)
+        // Left behind by a write that was cut short.
+        try Data("Office".utf8).write(to: root.appendingPathComponent(".places.json.0a1b2c3d.tmp"))
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+        XCTAssertFalse(files().keys.contains { $0.hasSuffix(".tmp") })
+        try store.decryptAll(reason: "test")
+        for name in ["places.json", "forgotten.json"] {
+            XCTAssertTrue(text(name).split(separator: "\n").allSatisfy { $0.hasPrefix("#\t") }, name)
+        }
+        XCTAssertFalse(onDisk().contains("Office") || onDisk().contains("gone"))
+        try store.unlockPlaces(reason: "test")
+        XCTAssertEqual(store.places.map(\.name.label), ["Office"])
+    }
+
+    func testADamagedListIsNotWrittenOver() throws {
+        let broken = "[{\"name\":{\"label\":\"Clin"
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let (first, _) = readableLists(backend)
+        first.flush()
+        for name in ["places.json", "forgotten.json"] { try Data(broken.utf8).write(to: root.appendingPathComponent(name)) }
+        let store = makeStore(backend: backend)
+        _ = named("Gym", tokens: ["t"], in: store)
+        store.forget(ids: ["later"])
+        for name in ["places.json", "forgotten.json"] { XCTAssertTrue(text(name).contains(broken), name) }
+        XCTAssertEqual(makeStore(backend: backend).places.map(\.name.label), ["Gym"])
+        // It is sealed like the rest.
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+        XCTAssertFalse(store.snapshot().cannotLock)
+        XCTAssertFalse(onDisk().contains("Clin"))
+    }
+
     func testAFingerThatIsNotGivenOpensNothing() throws {
         let store = makeStore(vault: true, backend: SoftwareVaultBackend(keyId: "test") { _, _ in throw AmbientVaultError.authenticationCanceled })
         _ = named("Office", tokens: ["t"], in: store)
@@ -659,6 +811,27 @@ final class PhoneSyncTraceTests: XCTestCase {
         let feature = PhoneSyncParityCapabilities(inventory: inventory, state: PhoneSyncParityState()).ambientTrace
         XCTAssertTrue(feature.available)
         XCTAssertEqual(feature.endpoint, "/v1/trace")
+    }
+}
+
+/// A Secure Enclave that comes and goes.
+final class TraceFailingBackend: AmbientVaultKeyBackend, @unchecked Sendable {
+    private let real = SoftwareVaultBackend(keyId: "test")
+    private let lock = NSLock()
+    private var available = true
+    var isAvailable: Bool {
+        get { lock.withLock { available } }
+        set { lock.withLock { available = newValue } }
+    }
+    var isHardwareBacked: Bool { false }
+
+    func ensurePublicKey() throws -> (keyId: String, publicKey: P256.KeyAgreement.PublicKey) {
+        guard isAvailable else { throw AmbientVaultError.secureEnclaveUnavailable }
+        return try real.ensurePublicKey()
+    }
+
+    func unwrapDEK(envelope: AmbientVaultEnvelope, reason: String, allowAuthReuseSeconds: TimeInterval) throws -> SymmetricKey {
+        try real.unwrapDEK(envelope: envelope, reason: reason, allowAuthReuseSeconds: allowAuthReuseSeconds)
     }
 }
 

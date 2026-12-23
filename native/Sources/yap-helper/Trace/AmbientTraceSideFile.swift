@@ -39,6 +39,13 @@ struct AmbientTraceSideFile {
         try SessionFolder.create(at: root).write(Data(rows.map { $0.text + "\n" }.joined().utf8), to: name)
     }
 
+    /// What a write that was cut short left behind, which may be readable.
+    func removeDrafts(in root: URL) throws {
+        let folder: SessionFolder
+        do { folder = try SessionFolder(root) } catch SessionFolder.Failure.io(ENOENT) { return }
+        for draft in try folder.names() where draft.hasPrefix(".\(name).") && draft.hasSuffix(".tmp") { try folder.remove(draft) }
+    }
+
     func plain(_ value: some Encodable) throws -> Row {
         Row(text: String(decoding: try JSONEncoder.trace.encode(value), as: UTF8.self))
     }
@@ -52,6 +59,15 @@ struct AmbientTraceSideFile {
         return Row(
             text: "#\t\(try JSONEncoder.trace.encode(envelope).base64EncodedString())\t\(sealed.base64EncodedString())",
             envelope: envelope)
+    }
+
+    /// A readable row that makes no sense.
+    func isDamaged(_ row: Row) -> Bool {
+        guard !row.isSealed else { return false }
+        let data = Data(row.text.utf8)
+        return name == Self.places.name
+            ? (try? JSONDecoder().decode([AmbientTraceStore.SavedPlace].self, from: data)) == nil
+            : (try? JSONDecoder().decode(AmbientTraceForgotten.self, from: data)) == nil
     }
 
     /// Nil for a row of another file, or one that was changed.

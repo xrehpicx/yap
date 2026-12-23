@@ -39,6 +39,16 @@ struct AmbientTraceSettingsSection: View {
                     },
                     onCancel: { explaining = false })
             }
+            if trace.snapshot.cannotLock {
+                LabeledContent {
+                    Button("Try Again") { trace.lockAgain() }
+                        .buttonStyle(MatteButtonStyle())
+                        .disabled(trace.isUnlocking)
+                } label: {
+                    Text("Trace could not be locked")
+                    Text("Your Ambient moments are set to lock with Touch ID, but some of Trace may still be unencrypted on this Mac. Nothing more is noted until it is locked.")
+                }
+            }
             if config.traceEnabled {
                 activity
                 places

@@ -8,6 +8,7 @@ struct TraceSettingsView: View {
     @ObservedObject private var trace = YapTraceService.shared
     @State private var isExplaining = false
     @State private var isConfirmingForget = false
+    @State private var isConfirmingDelete = false
 
     private func binding<Value>(_ key: WritableKeyPath<YapTraceSettings, Value>) -> Binding<Value> {
         Binding(get: { trace.settings[keyPath: key] }, set: { value in trace.update { $0[keyPath: key] = value } })
@@ -15,11 +16,13 @@ struct TraceSettingsView: View {
 
     var body: some View {
         Form {
+            if trace.isDamaged { damagedSection }
             Section {
                 Toggle("Ambient Trace", isOn: Binding(
                     get: { trace.settings.isOn },
                     set: { isOn in if isOn { isExplaining = true } else { trace.update { $0.isOn = false } } }
                 ))
+                .disabled(trace.isDamaged && !trace.settings.isOn)
                 .accessibilityIdentifier("trace_settings_on")
             } footer: {
                 Text("A trace, not a recording. Shows where you were and what you were working on around a moment: names and times, and nothing else.")
@@ -43,6 +46,20 @@ struct TraceSettingsView: View {
                 onCancel: { isExplaining = false }
             )
             .presentationDetents([.medium, .large])
+        }
+    }
+
+    private var damagedSection: some View {
+        Section {
+            Button("Delete Damaged Files", role: .destructive) { isConfirmingDelete = true }
+                .accessibilityIdentifier("trace_settings_damaged")
+                .confirmationDialog("Delete Damaged Files?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+                    Button("Delete Damaged Files", role: .destructive) { trace.deleteDamaged() }
+                } message: {
+                    Text("What was in them is gone. If your settings or named places were, they start again: off, kept for 7 days, and with no places.")
+                }
+        } footer: {
+            Text("Some of what Trace kept is damaged. Yap has left it as it is, and Trace may note and show nothing until it is deleted.")
         }
     }
 
