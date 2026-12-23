@@ -167,6 +167,15 @@ final class CollabRoomSpeakerSyncTests: XCTestCase {
         XCTAssertEqual(docB.speakerRenames["S3"], "Pooja")
         XCTAssertTrue(docB.segments.filter { $0.speakerId == "S3" }.allSatisfy { $0.speakerLabel == "Pooja" })
 
+        // Somebody else's Mac changes no profile by itself: the voice waits for Ben to keep it.
+        XCTAssertFalse(result.profilesHeld.isEmpty)
+        XCTAssertNil(SpeakerVoiceprintStore.load(root: b.root).first { $0.name == "Pooja" })
+        let ledger = SyncProvenanceLedger.forMeetings(b.root)
+        let held = try XCTUnwrap(try ledger.history().first { $0.peer.id == "mac-a" && $0.items.contains { $0.key == "Pooja" } })
+        XCTAssertEqual(held.trust, .otherPeer)
+        XCTAssertEqual(held.status, .needsReview)
+        try ledger.keep(held.syncId, items: nil, targets: .files(meetingsRoot: b.root))
+
         let storeB = SpeakerVoiceprintStore.load(root: b.root)
         let pooja = try XCTUnwrap(storeB.first { $0.name == "Pooja" })
         XCTAssertFalse(pooja.samples.isEmpty)

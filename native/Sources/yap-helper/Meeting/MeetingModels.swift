@@ -205,6 +205,9 @@ struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
     var deviceId: String?
     /// Collaborative rooms: the room participant this speaker was resolved to, if any.
     var participantId: String?
+    /// How sure the diarizer was that this voice was the one talking, averaged over its words
+    /// (0…1). nil when it was not measured, and in transcripts written before it was.
+    var diarizerConfidence: Float? = nil
 
     init(
         id: String,
@@ -567,6 +570,14 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var ambientPresence: AmbientPresenceLog?
     /// Moments when Yap moved to a better microphone on its own. nil when it never did.
     var micSwitches: [MicSwitchMark]?
+    /// How an Ambient episode was heard: phase timings, noise cleanup and speaker quarantine, slice
+    /// by slice. Hashes and numbers, never words. nil on meetings and on older episodes.
+    var ambientDiagnostics: AmbientEpisodeDiagnostics?
+    /// What a coding agent did to a speaker and the user has not confirmed yet, by speaker id. None
+    /// of these speakers may teach a Voice ID (`mixedVoiceIDs`). nil when there are none.
+    var agentSpeakerEdits: [String: AgentSpeakerEdit]? {
+        didSet { if agentSpeakerEdits?.isEmpty == true { agentSpeakerEdits = nil } }
+    }
 
     static let currentAmbientClockVersion = 2
     static let currentMoodScanVersion = 1
@@ -612,6 +623,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
         case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence, micSwitches
+        case ambientDiagnostics, agentSpeakerEdits
     }
 
     init(from decoder: Decoder) throws {
@@ -644,6 +656,9 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         moodScanVersion = try? c.decodeIfPresent(Int.self, forKey: .moodScanVersion)
         ambientPresence = (try? c.decodeIfPresent(AmbientPresenceLog.self, forKey: .ambientPresence)) ?? nil
         micSwitches = (try? c.decodeIfPresent([MicSwitchMark].self, forKey: .micSwitches)) ?? nil
+        ambientDiagnostics = (try? c.decodeIfPresent(AmbientEpisodeDiagnostics.self, forKey: .ambientDiagnostics)) ?? nil
+        let edits = (try? c.decodeIfPresent([String: AgentSpeakerEdit].self, forKey: .agentSpeakerEdits)) ?? nil
+        agentSpeakerEdits = edits?.isEmpty == false ? edits : nil
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still
@@ -1346,7 +1361,7 @@ enum MeetingStore {
     static func summaryRecord(for doc: MeetingTranscriptDocument, directoryPath: String) -> MeetingSessionRecord {
         var seenSpeakers: Set<String> = []
         var speakerNames: [String] = []
-        for spk in doc.speakers {
+        for spk in doc.speakers where spk.id != AmbientDiarizationGuard.unknownSpeakerId {
             let resolved = doc.resolvedLabel(for: spk.id).trimmingCharacters(in: .whitespacesAndNewlines)
             if !resolved.isEmpty && seenSpeakers.insert(resolved.lowercased()).inserted {
                 speakerNames.append(resolved)
@@ -1392,7 +1407,7 @@ enum MeetingStore {
             captureMode: doc.captureMode,
             languageMode: doc.languageMode,
             durationSeconds: doc.metrics.durationSeconds,
-            speakerCount: doc.speakers.count,
+            speakerCount: doc.visibleSpeakerCount,
             wordCount: doc.metrics.wordCount,
             asrEngine: doc.metrics.asrEngine,
             diarizerEngine: doc.metrics.diarizerEngine,
@@ -1651,6 +1666,7 @@ enum MeetingStore {
                 try FileManager.default.removeItem(at: dir)
             }
         }
+        SpeakerAdaptationStore(root: root).forget(sessionIds: [id])
         if root.standardizedFileURL == rootDirectory.standardizedFileURL {
             MeetingSearchIndex.shared.remove(id: id)
         }
@@ -1975,8 +1991,10 @@ enum MeetingStore {
 
         // If another speaker in this meeting already has the same resolved name, merge into them
         // so the meeting never ends up with duplicate speaker chips for the same person.
+        // A name an agent gave and nobody confirmed is not one: joining it would confirm it unseen.
         if let targetIdx = doc.speakers.firstIndex(where: {
             $0.id != speakerId && doc.resolvedLabel(for: $0.id).caseInsensitiveCompare(clean) == .orderedSame
+                && doc.agentSpeakerEdits?[$0.id]?.kind != .assign
         }), let sourceIdx = doc.speakers.firstIndex(where: { $0.id == speakerId }) {
             let targetId = doc.speakers[targetIdx].id
             let source = doc.speakers[sourceIdx]
@@ -3029,6 +3047,7 @@ extension MeetingTranscriptDocument {
     mutating func clearMatchState(for speakerId: String) {
         speakerSuggestions?[speakerId] = nil
         speakerMatchDecisions?[speakerId] = nil
+        agentSpeakerEdits?[speakerId] = nil
     }
 
     /// Reverts a speaker to their `Speaker N` placeholder and records "don't guess again".
@@ -3036,6 +3055,7 @@ extension MeetingTranscriptDocument {
         let placeholder = placeholderLabel(for: speakerId)
         speakerRenames.removeValue(forKey: speakerId)
         speakerSuggestions?[speakerId] = nil
+        agentSpeakerEdits?[speakerId] = nil
         var decisions = speakerMatchDecisions ?? [:]
         decisions[speakerId] = .unknown
         speakerMatchDecisions = decisions
@@ -3745,6 +3765,9 @@ enum SpeakerVoiceprintStore {
             if updated.colorHex == nil { updated.colorHex = other.colorHex }
             entries[dstIdx] = updated
             entries.remove(at: srcIdx)
+            // Typing one person's name over another's is the user saying they are the same.
+            SpeakerAdaptationStore(root: root).merge(
+                keep: updated.id, name: updated.name, drop: other.id, confirmation: .user)
         } else {
             entries[srcIdx] = updated
         }
@@ -3920,8 +3943,10 @@ enum SpeakerVoiceprintStore {
         defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var entries = load(root: root)
-        entries.removeAll { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        let gone = entries.filter { $0.name.caseInsensitiveCompare(clean) == .orderedSame }.map(\.id)
+        entries.removeAll { gone.contains($0.id) }
         save(entries, root: root)
+        SpeakerAdaptationStore(root: root).delete(profileIds: Set(gone))
         return load(root: root)
     }
 

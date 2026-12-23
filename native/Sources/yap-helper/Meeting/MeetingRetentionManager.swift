@@ -776,6 +776,7 @@ enum MeetingRetentionManager {
         if FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.removeItem(at: dir)
         }
+        SpeakerAdaptationStore(root: root).forget(sessionIds: [id])
         MeetingSearchIndex.shared.remove(id: id)
     }
 

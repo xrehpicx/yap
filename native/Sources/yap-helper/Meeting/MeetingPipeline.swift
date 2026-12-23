@@ -2853,17 +2853,42 @@ enum MeetingFinalizer {
         mic: [Float], sys: [Float], dualChannel: Bool, options: Options, music: MusicRanges? = nil,
         progress: (@Sendable (String) -> Void)? = nil
     ) async -> (mic: [Float], sys: [Float]) {
+        let prepared = await prepareReporting(
+            mic: mic, sys: sys, dualChannel: dualChannel, options: options, music: music, progress: progress)
+        return (prepared.mic, prepared.sys)
+    }
+
+    typealias Denoiser = @Sendable (_ mic: [Float], _ sys: [Float], _ dualChannel: Bool) async
+        -> (mic: [Float], sys: [Float])?
+
+    /// `prepareForTranscription`, and what became of the LocalVQE pass. `denoiser` stands in for it in tests.
+    static func prepareReporting(
+        mic: [Float], sys: [Float], dualChannel: Bool, options: Options, music: MusicRanges? = nil,
+        denoiser: Denoiser? = nil, progress: (@Sendable (String) -> Void)? = nil
+    ) async -> (mic: [Float], sys: [Float], denoise: AmbientSliceDiagnostics.Denoise) {
         let music = music ?? musicOnlyRanges(
             mic: MeetingAudioTrack(samples: mic), sys: MeetingAudioTrack(samples: sys), options: options,
             progress: progress)
         var out = (mic: options.quietKeystrokes ? KeystrokeTransientGate.quietingIsolatedClicks(in: mic) : mic, sys: sys)
-        if options.denoiseBeforeTranscribe,
-           let cleaned = await denoiseForTranscription(
-            mic: out.mic, sys: out.sys, dualChannel: dualChannel, progress: progress)
-        {
-            out = cleaned
+        var denoise = AmbientSliceDiagnostics.Denoise.skippedOff
+        if options.denoiseBeforeTranscribe {
+            let cleaned: (mic: [Float], sys: [Float])?
+            if let denoiser {
+                cleaned = await denoiser(out.mic, out.sys, dualChannel)
+            } else {
+                cleaned = await denoiseForTranscription(
+                    mic: out.mic, sys: out.sys, dualChannel: dualChannel, progress: progress)
+            }
+            if let cleaned {
+                out = cleaned
+                denoise = .applied
+            } else {
+                denoise = denoiser != nil || MeetingVoiceIsolator.isModelCached ? .failed : .skippedModelMissing
+            }
         }
-        return (MusicSuppressor.silencing(music.mic, in: out.mic), MusicSuppressor.silencing(music.sys, in: out.sys))
+        return (
+            MusicSuppressor.silencing(music.mic, in: out.mic), MusicSuppressor.silencing(music.sys, in: out.sys),
+            denoise)
     }
 
     /// Drops words from a recognizer that read the original file instead of the prepared audio, when
@@ -3025,11 +3050,12 @@ enum MeetingFinalizer {
             matrix: diarization.matrix, audio: samples, config: options.attributionConfig)
         let attrSeconds = Date().timeIntervalSince(attrStart)
 
-        let (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+        var (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
             from: attributedWords,
             speakerEmbeddings: diarization.speakerEmbeddings,
             youSpeakerId: nil,
             config: options.attributionConfig)
+        recordDiarizerConfidence(in: &speakers, segments: segments, matrix: diarization.matrix)
 
         let totalSeconds = Date().timeIntervalSince(totalStart)
         var metrics = MeetingQualityMetadata()
@@ -3063,6 +3089,31 @@ enum MeetingFinalizer {
             segments: segments,
             metrics: metrics
         )
+    }
+
+    /// Notes, for each voice the diarizer told apart, how sure it was at the words it gave them.
+    static func recordDiarizerConfidence(
+        in speakers: inout [MeetingSpeaker], segments: [MeetingSegment], matrix: SpeakerProbabilityMatrix
+    ) {
+        let frames = matrix.numFrames
+        guard frames > 0 else { return }
+        let columns = Dictionary(matrix.speakerIDs.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        var sums: [String: (total: Double, count: Int)] = [:]
+        for seg in segments {
+            guard let column = columns[seg.speakerId] else { continue }
+            for word in seg.words {
+                let frame = SafeSampleIndex.clamp(
+                    0.5 * (word.start + word.end) / matrix.frameDurationSeconds, limit: frames - 1)
+                let p = matrix.probabilities[frame * matrix.numSpeakers + column]
+                guard p.isFinite else { continue }
+                sums[seg.speakerId, default: (0, 0)].total += Double(p)
+                sums[seg.speakerId, default: (0, 0)].count += 1
+            }
+        }
+        for i in speakers.indices {
+            guard let sum = sums[speakers[i].id], sum.count > 0 else { continue }
+            speakers[i].diarizerConfidence = Float(sum.total / Double(sum.count))
+        }
     }
 
     /// Drops words whose midpoint falls inside any excluded dictation/TTS span.
@@ -3328,11 +3379,12 @@ enum MeetingFinalizer {
             micWords: micWords,
             remoteWords: DoubleTalkDetector.refine(
                 remoteAttributed, matrix: diarization.matrix, audio: sysSamples, config: options.attributionConfig))
-        let (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+        var (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
             from: fusedWords,
             speakerEmbeddings: speakerEmbeddings,
             youSpeakerId: options.micIsRoom ? nil : "YOU",
             config: options.attributionConfig)
+        recordDiarizerConfidence(in: &speakers, segments: segments, matrix: diarization.matrix)
         let attrSec = Date().timeIntervalSince(attrStart)
 
         let totalSec = Date().timeIntervalSince(totalStart)
@@ -3907,6 +3959,8 @@ enum MeetingFinalizer {
                 !seg.isProvisional && !seg.isOverlap && !seg.isPeerMuted
                     && (reviewedIDs?.contains(seg.id) ?? true)
                     && matchingIds.contains(seg.speakerId)
+                    // Named or merged by an agent, and not confirmed: no Voice ID learns from it.
+                    && doc.agentSpeakerEdits?[seg.speakerId] == nil
                     && (seg.end - seg.start) >= 1.8
             }
             .sorted { $0.start < $1.start }
@@ -3990,6 +4044,7 @@ enum MeetingFinalizer {
             guard let latest = MeetingStore.loadTranscript(in: dir) else { return 0 }
             let valid = Set(latest.segments.filter {
                 !$0.isPeerMuted && !$0.isOverlap && !$0.isProvisional && matchingIds.contains($0.speakerId)
+                    && latest.agentSpeakerEdits?[$0.speakerId] == nil
                     && latest.resolvedLabel(for: $0.speakerId).caseInsensitiveCompare(clean) == .orderedSame
             }.map(\.id))
             guard Set(sourceIDs).isSubset(of: valid) else { return 0 }

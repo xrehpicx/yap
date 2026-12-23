@@ -2080,6 +2080,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     private(set) lazy var parity = PhoneSyncParityHandler(host: host.parity, jobs: computeJobs)
     /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
     let streams: PhoneSyncStreamStore
+    /// What paired iPhones changed on this Mac, and the way back. Beside the sync state.
+    let ledger: SyncProvenanceLedger
     /// Which sealed requests have been taken already. See `PhoneSyncE2EEEngine.swift`.
     let sealedWindow = PhoneSyncE2EE.ReplayWindow()
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
@@ -2097,6 +2099,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         self.stateURL = stateURL
         self.diagnosticLog = diagnosticLog
         self.telemetry = telemetry
+        ledger = SyncProvenanceLedger(
+            directory: stateURL.deletingLastPathComponent().appendingPathComponent("sync-ledger", isDirectory: true),
+            now: host.now)
         self.pairing = pairing ?? PhoneSyncPairing(now: host.now)
         streams = PhoneSyncStreamStore(now: host.now)
     }
@@ -2353,10 +2358,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
         // Vocabulary and snippets: one uninterrupted pass on the main thread, where the config lives.
         let shared: (
             config: Config, vocabulary: [YapSyncVocabularyEntry], snippets: [YapSyncSnippet],
-            learned: [PhoneSyncCorrectionHint]?
+            learned: [PhoneSyncCorrectionHint]?, changes: [SyncLedgerItem]
         ) =
             await MainActor.run {
                 var config = host.readConfig()
+                let configBefore = config
+                let learnedBefore = host.readLearned?()
                 var state = self.state ?? PhoneSyncState.load(from: stateURL)
                 let before = state
                 state.vocabulary.reconcile(with: PhoneSyncVocabulary.items(in: config), now: stamp)
@@ -2378,6 +2385,15 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 let learned = host.readLearned.map { read in
                     syncLearned(payload.learnedCorrections ?? [], store: read(), config: config, state: &state, now: now)
                 }
+                var changes = SyncLedgerDiff.config(
+                    from: configBefore, to: config,
+                    vocabulary: Self.sources(payload.vocabulary, record: PhoneSyncVocabulary.record),
+                    snippets: Self.sources(payload.snippets, record: PhoneSyncSnippets.record))
+                if let learnedBefore, let learnedAfter = host.readLearned?() {
+                    changes += SyncLedgerDiff.learned(
+                        from: learnedBefore, to: learnedAfter,
+                        sources: Self.sources(payload.learnedCorrections ?? [], record: PhoneSyncCorrections.record))
+                }
                 self.state = state
                 if state != before {
                     let url = stateURL
@@ -2385,9 +2401,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 }
                 return (
                     config, state.vocabulary.records.map(PhoneSyncVocabulary.entry),
-                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned
+                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned, changes
                 )
             }
+        var received = shared.changes
 
         // Dictations: file work, off the main thread. History off means nothing in and nothing out.
         var outbound: [YapSyncDictation] = []
@@ -2396,11 +2413,22 @@ final class PhoneSyncEngine: @unchecked Sendable {
             let localIDs = Set(history.filter { $0.syncId == nil }.map { PhoneSyncDictations.localID(for: $0).lowercased() })
             let incoming = PhoneSyncDictations.inbound(
                 payload.dictations, from: device, knownLocalIDs: localIDs, now: now)
+            let kept = Set(history.compactMap { $0.syncId?.lowercased() })
             if History.importSynced(incoming, to: host.historyURL) > 0 {
+                received += SyncLedgerDiff.dictations(incoming.filter { !kept.contains($0.syncId?.lowercased() ?? "") })
                 await MainActor.run { host.historyChanged() }
             }
             outbound = PhoneSyncDictations.outbound(
                 from: history, since: payload.since, excludingDevice: device.deviceId)
+        }
+
+        do {
+            try ledger.record(
+                peer: SyncPeer(id: device.deviceId, name: device.deviceName, kind: .iPhone), items: received,
+                direction: .bidirectional, protocolVersion: PhoneSyncProtocol.version, deviceId: macId, deviceName: macName)
+        } catch {
+            // What was synced stands. It only cannot be taken back from the ledger.
+            Log.info("phone sync: no receipt was kept (\(error.localizedDescription))")
         }
 
         let turns = await host.recentTurns(now)
@@ -2416,6 +2444,20 @@ final class PhoneSyncEngine: @unchecked Sendable {
             macName: macName, tailscaleHost: Self.tailscaleHost(connection), macId: macId,
             learnedCorrections: shared.learned,
             compute: await computeCapabilities(enabled: shared.config.phoneSyncComputeEnabled))
+    }
+
+    /// Identifier and hash of each entry as the iPhone sent it, by the key it has here.
+    private static func sources<Entry: Encodable>(
+        _ entries: [Entry], record: (Entry) -> PhoneSyncRecord?
+    ) -> SyncLedgerDiff.Sources {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var out: SyncLedgerDiff.Sources = [:]
+        for entry in entries.prefix(PhoneSyncLimits.entriesPerList) {
+            guard let record = record(entry), !record.key.isEmpty, let data = try? encoder.encode(entry) else { continue }
+            out[record.key] = (record.id, SyncProvenanceLedger.hash(String(decoding: data, as: UTF8.self)))
+        }
+        return out
     }
 
     /// Learned corrections, in the same turn of the main thread as vocabulary and snippets: what

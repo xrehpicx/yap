@@ -733,8 +733,14 @@ final class CrossSliceSpeakerStitcher {
         /// embedding spaces are never mixed.
         var auxCentroid: [Float]? = nil
         var auxSeconds: Double = 0
-        /// Stable `Speaker N` number assigned when the speaker was first minted (non-You only).
+        /// Stable `Speaker N` number assigned when the speaker was first minted (non-You only), or
+        /// first shown when fragments are quarantined.
         var displayNumber: Int? = nil
+        /// Diarizer probability summed over the seconds it was measured on.
+        var posteriorSum: Double = 0
+        var posteriorSeconds: Double = 0
+
+        var meanPosterior: Float? { posteriorSeconds > 0 ? Float(posteriorSum / posteriorSeconds) : nil }
     }
 
     let embedMergeThreshold: Float
@@ -742,6 +748,10 @@ final class CrossSliceSpeakerStitcher {
     /// When true (Always-On Ambient), `Speaker N` labels are fixed at creation so an open
     /// episode never renumbers speakers between slice commits.
     let stableSpeakerLabels: Bool
+    /// When true (Always-On Ambient), a new voice gets no `Speaker N` until `buildDocument` shows it,
+    /// and a clip too short for a steady voiceprint neither moves a speaker's centroid nor starts a
+    /// speaker next to one it plausibly belongs to.
+    let quarantinesFragments: Bool
     private(set) var canonical: [String: CanonicalSpeaker] = [:]
     private var nextSpeakerIndex: Int = 0
     private var nextDisplayNumber: Int = 1
@@ -768,6 +778,9 @@ final class CrossSliceSpeakerStitcher {
     /// within `orphanFragmentAttachGapSeconds` of theirs instead of stranding a new `SPEAKER_XX`.
     static let orphanFragmentMaxSeconds: Double = 1.5
     static let orphanFragmentAttachGapSeconds: Double = 2.5
+    /// A voiceprint made from less than this says little, but one this far from its neighbour's is
+    /// still somebody else.
+    static let fragmentDisagreementCosine: Float = 0.35
     /// Consolidation never merges two speakers who talk over each other for more than this
     /// fraction of the quieter speaker's time (protects genuine multi-speaker separation).
     static let consolidationOverlapGuardRatio: Double = 0.15
@@ -807,10 +820,14 @@ final class CrossSliceSpeakerStitcher {
         return ranked[1].value - first.value >= 1.0 ? first.key : nil
     }
 
-    init(embedMergeThreshold: Float = 0.56, overlapGuardCosine: Float = 0.45, stableSpeakerLabels: Bool = false) {
+    init(
+        embedMergeThreshold: Float = 0.56, overlapGuardCosine: Float = 0.45, stableSpeakerLabels: Bool = false,
+        quarantinesFragments: Bool = false
+    ) {
         self.embedMergeThreshold = embedMergeThreshold
         self.overlapGuardCosine = overlapGuardCosine
         self.stableSpeakerLabels = stableSpeakerLabels
+        self.quarantinesFragments = quarantinesFragments
     }
 
     private func newSpeaker(
@@ -841,6 +858,7 @@ final class CrossSliceSpeakerStitcher {
     /// Seconds-weighted running mean of the CAM++ centroid (dimension-guarded).
     private func updateAuxCentroid(globalId: String, aux: [Float]?, seconds: Double) {
         guard let aux, !aux.isEmpty, var cs = canonical[globalId] else { return }
+        if quarantinesFragments, cs.auxCentroid != nil, seconds < Self.orphanFragmentMaxSeconds { return }
         let u = SpeakerVoiceprintStore.normalize(aux)
         guard !u.isEmpty else { return }
         let w = max(0.5, seconds)
@@ -865,7 +883,8 @@ final class CrossSliceSpeakerStitcher {
     private func updateCentroid(globalId: String, embedding: [Float]?, seconds: Double, sliceIndex: Int) {
         guard var cs = canonical[globalId] else { return }
         cs.seenSlices.insert(sliceIndex)
-        if let u = SpeakerVoiceprintStore.unit(embedding) {
+        let isUnsteady = quarantinesFragments && cs.centroid != nil && seconds < Self.orphanFragmentMaxSeconds
+        if !isUnsteady, let u = SpeakerVoiceprintStore.unit(embedding) {
             let w = max(0.5, seconds)
             if let existing = cs.centroid, existing.count == u.count {
                 var merged = [Float](repeating: 0, count: u.count)
@@ -1075,13 +1094,22 @@ final class CrossSliceSpeakerStitcher {
 
         // Embedding-less micro-fragments (no vector to match on) are held back from minting: they
         // first try to join the single speaker whose turns sit right next to theirs.
+        // With `quarantinesFragments` a vector does not excuse them: made from a second of noise, it
+        // is what used to turn every cough into a new speaker.
         func isOrphanFragment(_ sid: String) -> Bool {
-            guard let info = localSpks[sid], !info.isYou, info.emb == nil,
-                  (auxEmbeddings[sid] ?? []).isEmpty
+            guard let info = localSpks[sid], !info.isYou,
+                  quarantinesFragments || (info.emb == nil && (auxEmbeddings[sid] ?? []).isEmpty)
             else { return false }
             let spoken = doc.segments.filter { $0.speakerId == sid }.reduce(0.0) { $0 + max(0, $1.end - $1.start) }
             return max(spoken, doc.speakers.first { $0.id == sid }?.totalSpeakingSeconds ?? 0)
                 < Self.orphanFragmentMaxSeconds
+        }
+
+        func soundsUnlike(_ sid: String, _ gid: String) -> Bool {
+            guard let voice = localSpks[sid]?.emb, let theirs = canonical[gid]?.centroid,
+                  voice.count == theirs.count
+            else { return false }
+            return SpeakerVoiceprintStore.cosine(voice, theirs) < Self.fragmentDisagreementCosine
         }
 
         // Mint fresh global IDs for genuinely new speakers.
@@ -1107,7 +1135,8 @@ final class CrossSliceSpeakerStitcher {
                 fragment: fragSegs.map { ($0.start, $0.end) },
                 neighbors: neighbors.filter {
                     $0.gid != "YOU" && canonical[$0.gid]?.isYou != true && !guardedIds.contains($0.gid)
-                })
+                }),
+                !soundsUnlike(sid, gid)
             {
                 localToGlobal[sid] = gid
                 updateCentroid(globalId: gid, embedding: nil, seconds: localSpks[sid]?.sec ?? 0.5, sliceIndex: sliceIndex)
@@ -1120,8 +1149,14 @@ final class CrossSliceSpeakerStitcher {
             usedGlobals.insert(gid)
             if !info.isYou { minted.append((gid, sid)) }
         }
+        for spk in doc.speakers {
+            guard let p = spk.diarizerConfidence, p.isFinite, let gid = localToGlobal[spk.id] else { continue }
+            let seconds = max(0.1, spk.totalSpeakingSeconds)
+            canonical[gid]?.posteriorSum += Double(p) * seconds
+            canonical[gid]?.posteriorSeconds += seconds
+        }
         // Stable `Speaker N` numbers follow first appearance inside the slice that minted them.
-        if !minted.isEmpty {
+        if !minted.isEmpty, !quarantinesFragments {
             var firstStart: [String: Double] = [:]
             for seg in doc.segments where firstStart[seg.speakerId] == nil || seg.start < firstStart[seg.speakerId]! {
                 firstStart[seg.speakerId] = seg.start
@@ -1376,6 +1411,8 @@ final class CrossSliceSpeakerStitcher {
             }
             keepSpeaker.isYou = keepSpeaker.isYou || dropSpeaker.isYou
             if keepSpeaker.displayNumber == nil { keepSpeaker.displayNumber = dropSpeaker.displayNumber }
+            keepSpeaker.posteriorSum += dropSpeaker.posteriorSum
+            keepSpeaker.posteriorSeconds += dropSpeaker.posteriorSeconds
             canonical[keep] = keepSpeaker
         }
         for idx in committedWords.indices where committedWords[idx].speakerId == drop {
@@ -1530,6 +1567,8 @@ final class CrossSliceSpeakerStitcher {
 
     /// Builds a finalized `MeetingTranscriptDocument` with clean speaker labels (`You`, `Speaker 1`, …),
     /// exact turn/word counts, and L2-normalized embeddings ready for `SpeakerVoiceprintStore`.
+    /// With `diarization`, only voices `AmbientDiarizationGuard` stands behind are speakers, and
+    /// the rest are shown under one of them or as `Unknown`.
     func buildDocument(
         id: String,
         title: String,
@@ -1541,9 +1580,23 @@ final class CrossSliceSpeakerStitcher {
         asrEngine: String,
         diarizerEngine: String,
         processingSeconds: Double,
-        isAmbient: Bool = false
+        isAmbient: Bool = false,
+        diarization: AmbientDiarizationContext? = nil
     ) -> MeetingTranscriptDocument {
-        let sortedSegs = committedSegments.sorted { $0.start < $1.start }
+        var sortedSegs = committedSegments.sorted { $0.start < $1.start }
+        let decision = diarization.map {
+            AmbientDiarizationGuard.decide(diarizationEvidence($0), policy: $0.policy)
+        }
+        if let decision, !decision.reasons.isEmpty {
+            for i in sortedSegs.indices where !sortedSegs[i].isPeerMuted {
+                let shown = decision.shownId(for: sortedSegs[i].speakerId)
+                if shown != sortedSegs[i].speakerId {
+                    sortedSegs[i].speakerId = shown
+                    for w in sortedSegs[i].words.indices { sortedSegs[i].words[w].speakerId = shown }
+                }
+                sortedSegs[i].relabelOverlap { decision.shownId(for: $0) }
+            }
+        }
 
         var speakingSec: [String: Double] = [:]
         var turns: [String: Int] = [:]
@@ -1563,8 +1616,17 @@ final class CrossSliceSpeakerStitcher {
         for gid in orderSeen {
             let isYou = gid == "YOU" || (canonical[gid]?.isYou ?? false)
             let label: String
-            if isYou {
+            if gid == AmbientDiarizationGuard.unknownSpeakerId {
+                label = AmbientDiarizationGuard.unknownSpeakerLabel
+            } else if isYou {
                 label = "You"
+            } else if quarantinesFragments, decision != nil {
+                let n = canonical[gid]?.displayNumber ?? nextDisplayNumber
+                if canonical[gid]?.displayNumber == nil {
+                    canonical[gid]?.displayNumber = n
+                    nextDisplayNumber += 1
+                }
+                label = "Speaker \(n)"
             } else if stableSpeakerLabels, let n = canonical[gid]?.displayNumber {
                 label = "Speaker \(n)"
             } else {
@@ -1581,6 +1643,7 @@ final class CrossSliceSpeakerStitcher {
                 wordCount: wordCounts[gid] ?? 0,
                 embedding: canonical[gid]?.centroid
             ))
+            speakers[speakers.count - 1].diarizerConfidence = canonical[gid]?.meanPosterior
         }
 
         let labeledSegments = sortedSegs.map { seg -> MeetingSegment in
@@ -1609,13 +1672,13 @@ final class CrossSliceSpeakerStitcher {
         metrics.rtfx = processingSeconds > 0 ? metrics.durationSeconds / processingSeconds : 0
         metrics.peakMemoryMB = ProcessMemory.peakPhysicalFootprintMB()
         metrics.wordCount = totalWords
-        metrics.speakerCount = speakers.count
+        metrics.speakerCount = speakers.lazy.filter { $0.id != AmbientDiarizationGuard.unknownSpeakerId }.count
         metrics.overlapWordRatio = committedWords.isEmpty ? 0 : Double(overlapWords) / Double(committedWords.count)
         metrics.asrEngine = asrEngine
         metrics.diarizerEngine = diarizerEngine
         metrics.captureMode = captureMode
 
-        return MeetingTranscriptDocument(
+        var document = MeetingTranscriptDocument(
             id: id,
             title: title,
             createdAt: createdAt,
@@ -1629,6 +1692,14 @@ final class CrossSliceSpeakerStitcher {
             metrics: metrics,
             isAmbient: isAmbient
         )
+        if let decision {
+            var diagnostics = AmbientEpisodeDiagnostics()
+            diagnostics.speakerBudget = decision.budget
+            for reason in decision.reasons.values { diagnostics.quarantined[reason.rawValue, default: 0] += 1 }
+            diagnostics.foldedVoices = decision.folds.count
+            document.ambientDiagnostics = diagnostics
+        }
+        return document
     }
 }
 
@@ -1728,6 +1799,9 @@ enum MeetingLongSessionFinalizer {
 
         let stitcher = CrossSliceSpeakerStitcher()
         var actualASR = options.asrEngine.rawValue
+        var asrSeconds = 0.0
+        var diarizationSeconds = 0.0
+        var attributionSeconds = 0.0
         let embedderBackend = MeetingSpeakerEmbedder.resolveBackend(options.speakerEmbedder)
         if embedderBackend == .campplus {
             Log.info("meeting: stitching slices with WeSpeaker + CAM++ speaker embeddings")
@@ -1779,6 +1853,9 @@ enum MeetingLongSessionFinalizer {
                     excludedSpans: sliceExcluded, options: options)
             }
             if !sliceDoc.metrics.asrEngine.isEmpty { actualASR = sliceDoc.metrics.asrEngine }
+            asrSeconds += sliceDoc.metrics.asrSeconds
+            diarizationSeconds += sliceDoc.metrics.diarizationSeconds
+            attributionSeconds += sliceDoc.metrics.attributionSeconds
             var auxEmbeddings: [String: [Float]] = [:]
             if embedderBackend == .campplus {
                 auxEmbeddings = await MeetingSpeakerEmbedder.shared.campPlusEmbeddings(
@@ -1799,7 +1876,7 @@ enum MeetingLongSessionFinalizer {
 
         _ = stitcher.retroactiveConsolidate()
         let procSec = Date().timeIntervalSince(totalStart)
-        return stitcher.buildDocument(
+        var document = stitcher.buildDocument(
             id: id, title: title, createdAt: createdAt, endedAt: endedAt,
             captureMode: isDual ? .dualChannel : .singleMic,
             languageMode: options.languageMode,
@@ -1808,6 +1885,10 @@ enum MeetingLongSessionFinalizer {
             diarizerEngine: options.diarizerEngine.rawValue,
             processingSeconds: procSec
         )
+        document.metrics.asrSeconds = asrSeconds
+        document.metrics.diarizationSeconds = diarizationSeconds
+        document.metrics.attributionSeconds = attributionSeconds
+        return document
     }
 
     private static func sliceAnchors(
@@ -1923,7 +2004,7 @@ enum MeetingReplayRunner {
             slices.append(tail)
         }
 
-        let stitcher = CrossSliceSpeakerStitcher()
+        let stitcher = CrossSliceSpeakerStitcher(stableSpeakerLabels: true, quarantinesFragments: true)
         var options = MeetingFinalizer.Options()
         options.computeUnits = computeUnits
         options.archiveToCompactTier = false
@@ -1936,6 +2017,8 @@ enum MeetingReplayRunner {
 
         var rawPCMBytes: Int64 = 0
         var compactAudioBytes: Int64 = 0
+        var asrSeconds = 0.0
+        var diarizationSeconds = 0.0
 
         for slice in slices {
             progress?("Finalizing Swift slice \(slice.index + 1)/\(slices.count) [\(MeetingFormatting.clock(slice.startSeconds))–\(MeetingFormatting.clock(slice.endSeconds))] (\(slice.trigger.rawValue))…")
@@ -1983,12 +2066,15 @@ enum MeetingReplayRunner {
                 overlapPrefixSeconds: slice.overlapPrefixSeconds,
                 doc: doc
             )
+            asrSeconds += doc.metrics.asrSeconds
+            diarizationSeconds += doc.metrics.diarizationSeconds
         }
 
         _ = stitcher.retroactiveConsolidate()
+        stitcher.foldQuarantinedVoices(AmbientDiarizationContext())
         let procSec = Date().timeIntervalSince(totalStart)
         let nowISO = ISO8601DateFormatter().string(from: Date())
-        let finalDoc = stitcher.buildDocument(
+        var finalDoc = stitcher.buildDocument(
             id: "replay-\(primaryURL.deletingPathExtension().lastPathComponent)",
             title: primaryURL.deletingPathExtension().lastPathComponent,
             createdAt: nowISO,
@@ -1999,8 +2085,11 @@ enum MeetingReplayRunner {
             asrEngine: options.asrEngine.rawValue,
             diarizerEngine: options.diarizerEngine.rawValue,
             processingSeconds: procSec,
-            isAmbient: true
+            isAmbient: true,
+            diarization: AmbientDiarizationContext()
         )
+        finalDoc.metrics.asrSeconds = asrSeconds
+        finalDoc.metrics.diarizationSeconds = diarizationSeconds
 
         let compactJSON = (try? JSONEncoder().encode(finalDoc))?.count ?? 0
         return Report(
@@ -2017,7 +2106,7 @@ enum MeetingReplayRunner {
             rawPCMBytes: rawPCMBytes,
             compactAudioBytes: compactAudioBytes,
             transcriptJSONBytes: Int64(compactJSON),
-            speakerCount: finalDoc.speakers.count,
+            speakerCount: finalDoc.visibleSpeakerCount,
             wordCount: finalDoc.metrics.wordCount,
             document: finalDoc,
             rttm: finalDoc.renderRTTM(fileID: primaryURL.deletingPathExtension().lastPathComponent),
@@ -2049,6 +2138,9 @@ enum AmbientFinalizeWorker {
         var detectSounds: Bool = false
         /// Slice-local `[start, end]` spans of hold-to-talk dictation / TTS to drop from the transcript.
         var excludedSpans: [[Double]] = []
+        /// The episode has closed: hear all of it once more for who spoke (`AmbientEpisodeDiarizer`).
+        /// `sessionDir` is then the only path that counts, and no words are recognized.
+        var wholeEpisode: Bool = false
 
         var excludedSpanTuples: [(start: Double, end: Double)] {
             excludedSpans.compactMap { pair in
@@ -2063,15 +2155,109 @@ enum AmbientFinalizeWorker {
         let sliceIndex: Int
         let document: MeetingTranscriptDocument?
         let error: String?
+        var episode: AmbientEpisodeDiarization? = nil
     }
 
-    static func runCLI(idleTTLSeconds: TimeInterval = defaultIdleTTLSeconds) async {
-        // Cooperatively run strictly off-ANE so hold-to-talk dictation always keeps <50 ms ANE access.
+    /// What a slice is transcribed with: the user's own meeting enhancements, LocalVQE noise cleanup
+    /// among them, on the CPU and GPU so hold-to-talk dictation always keeps <50 ms ANE access.
+    static func options(from config: Config) -> MeetingFinalizer.Options {
         var options = MeetingFinalizer.Options()
+        options.applyEnhancements(from: config)
         options.computeUnits = .cpuAndGPU
         options.archiveToCompactTier = false
         options.enableBoundedSlicing = false
         options.micIsRoom = true
+        return options
+    }
+
+    /// Diarizes and recognizes prepared audio. The models do it unless a test passes something else.
+    typealias Transcriber = @Sendable (
+        _ request: Request, _ mic: [Float], _ sys: [Float]?, _ options: MeetingFinalizer.Options
+    ) async throws -> MeetingTranscriptDocument
+
+    /// One slice from its audio files to a cleaned transcript with its timings and diagnostics.
+    static func finalize(
+        _ req: Request, config: Config, transcriber: Transcriber? = nil,
+        denoiser: MeetingFinalizer.Denoiser? = nil, useModels: Bool = true
+    ) async throws -> MeetingTranscriptDocument {
+        let options = Self.options(from: config)
+        let micURL = URL(fileURLWithPath: req.micPath)
+        var sysURL: URL? = nil
+        if req.isDualChannel, let sysPath = req.sysPath, FileManager.default.fileExists(atPath: sysPath) {
+            sysURL = URL(fileURLWithPath: sysPath)
+        }
+        let rawMic = try AudioConverter().resampleAudioFile(path: micURL.path)
+        let rawSys = try sysURL.map { try AudioConverter().resampleAudioFile(path: $0.path) }
+        let prepared = await MeetingFinalizer.prepareReporting(
+            mic: rawMic, sys: rawSys ?? [], dualChannel: rawSys != nil, options: options, denoiser: denoiser)
+
+        var doc: MeetingTranscriptDocument
+        if let transcriber {
+            doc = try await transcriber(req, prepared.mic, rawSys == nil ? nil : prepared.sys, options)
+        } else if let sysURL {
+            doc = try await MeetingFinalizer.processDualChannelSamples(
+                id: "ambient-slice-\(req.sliceIndex)",
+                title: "Ambient Slice",
+                micSamples: prepared.mic,
+                sysSamples: prepared.sys,
+                micSourceURL: micURL,
+                sysSourceURL: sysURL,
+                excludedSpans: req.excludedSpanTuples,
+                options: options
+            )
+        } else {
+            doc = try await MeetingFinalizer.processSingleChannelSamples(
+                id: "ambient-slice-\(req.sliceIndex)",
+                title: "Ambient Slice",
+                samples: prepared.mic,
+                audioSourceURL: micURL,
+                excludedSpans: req.excludedSpanTuples,
+                options: options
+            )
+        }
+
+        let rawHash = AmbientTextFormatter.transcriptHash(doc.segments)
+        let formatStart = Date()
+        let formatted = config.format ? AmbientTextFormatter.apply(to: &doc, useModels: useModels) : .init()
+        let level = levels(rawMic, segments: doc.segments)
+        var slice = AmbientSliceDiagnostics(
+            sliceIndex: req.sliceIndex, startSeconds: req.startSeconds, endSeconds: req.endSeconds,
+            denoise: prepared.denoise, rawTranscriptHash: rawHash,
+            finalTranscriptHash: AmbientTextFormatter.transcriptHash(doc.segments),
+            inputRMS: rms(rawMic), preparedRMS: rms(prepared.mic),
+            estimatedSNRdB: level.snr, activeSpeechSeconds: level.speechSeconds,
+            asrSeconds: doc.metrics.asrSeconds, diarizationSeconds: doc.metrics.diarizationSeconds)
+        slice.formatSeconds = Date().timeIntervalSince(formatStart)
+        slice.formattedTurns = formatted.changedTurns
+        slice.keptVerbatimTurns = formatted.keptVerbatimTurns
+        slice.fillersBySpeaker = formatted.fillers.isEmpty ? nil : formatted.fillers
+        doc.ambientDiagnostics = AmbientEpisodeDiagnostics(slices: [slice])
+
+        await yieldCheckpoint()
+        return await enrich(doc, request: req, micURL: micURL, sysURL: sysURL)
+    }
+
+    static func rms(_ samples: [Float]) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        var out: Float = 0
+        vDSP_rmsqv(samples, 1, &out, vDSP_Length(samples.count))
+        return out.isFinite ? Double(out) : 0
+    }
+
+    /// How far the turns rise above the quietest tenth of the slice, and how long somebody talked.
+    static func levels(_ samples: [Float], segments: [MeetingSegment]) -> (snr: Double, speechSeconds: Double) {
+        var speech = 0.0, end = 0.0
+        for seg in segments.filter({ !$0.isPeerMuted }).sorted(by: { $0.start < $1.start }) {
+            speech += max(0, seg.end - max(end, seg.start))
+            end = max(end, seg.end)
+        }
+        let turns = AmbientSelfPolicy.turnLevels(in: segments, samples: samples)
+        let seconds = turns.reduce(0.0) { $0 + $1.end - $1.start }
+        guard seconds > 0 else { return (0, speech) }
+        return (turns.reduce(0.0) { $0 + Double($1.snr) * ($1.end - $1.start) } / seconds, speech)
+    }
+
+    static func runCLI(idleTTLSeconds: TimeInterval = defaultIdleTTLSeconds) async {
         // Keep Nemotron 3 / WeSpeaker / Parakeet loaded between slices (freed when we exit).
         MeetingWarmModelCache.shared.isEnabled = true
 
@@ -2111,48 +2297,17 @@ enum AmbientFinalizeWorker {
                 continue
             }
 
+            // Read for every request: this process outlives a change in Settings.
+            let config = Config.load()
             do {
-                let micURL = URL(fileURLWithPath: req.micPath)
-                let spans = req.excludedSpanTuples
-                options.suppressMusic = Config.load().meetingMusicSuppression
-                options.quietKeystrokes = true
-                var doc: MeetingTranscriptDocument
-                var sysURL: URL? = nil
-                if req.isDualChannel, let sysPath = req.sysPath,
-                   FileManager.default.fileExists(atPath: sysPath)
-                {
-                    let url = URL(fileURLWithPath: sysPath)
-                    sysURL = url
-                    let (mic, sys) = await MeetingFinalizer.prepareForTranscription(
-                        mic: try AudioConverter().resampleAudioFile(path: micURL.path),
-                        sys: try AudioConverter().resampleAudioFile(path: url.path),
-                        dualChannel: true, options: options)
-                    doc = try await MeetingFinalizer.processDualChannelSamples(
-                        id: "ambient-slice-\(req.sliceIndex)",
-                        title: "Ambient Slice",
-                        micSamples: mic,
-                        sysSamples: sys,
-                        micSourceURL: micURL,
-                        sysSourceURL: url,
-                        excludedSpans: spans,
-                        options: options
-                    )
+                if req.wholeEpisode {
+                    let episode = try await AmbientEpisodeDiarizer.run(
+                        sessionDir: URL(fileURLWithPath: req.sessionDir), options: options(from: config))
+                    respond(Response(ok: true, sliceIndex: req.sliceIndex, document: nil, error: nil, episode: episode))
                 } else {
-                    let (mic, _) = await MeetingFinalizer.prepareForTranscription(
-                        mic: try AudioConverter().resampleAudioFile(path: micURL.path), sys: [],
-                        dualChannel: false, options: options)
-                    doc = try await MeetingFinalizer.processSingleChannelSamples(
-                        id: "ambient-slice-\(req.sliceIndex)",
-                        title: "Ambient Slice",
-                        samples: mic,
-                        audioSourceURL: micURL,
-                        excludedSpans: spans,
-                        options: options
-                    )
+                    let doc = try await finalize(req, config: config)
+                    respond(Response(ok: true, sliceIndex: req.sliceIndex, document: doc, error: nil))
                 }
-                await yieldCheckpoint()
-                doc = await Self.enrich(doc, request: req, micURL: micURL, sysURL: sysURL)
-                respond(Response(ok: true, sliceIndex: req.sliceIndex, document: doc, error: nil))
             } catch {
                 respond(Response(ok: false, sliceIndex: req.sliceIndex, document: nil, error: error.localizedDescription))
             }
@@ -2261,7 +2416,7 @@ struct IdleTimeoutLineReader {
 extension AmbientFinalizeWorker.Request {
     private enum CodingKeys: String, CodingKey {
         case sessionDir, sliceIndex, startSeconds, endSeconds, overlapPrefixSeconds, micPath, sysPath, isDualChannel
-        case emotionTagging, detectSounds, excludedSpans
+        case emotionTagging, detectSounds, excludedSpans, wholeEpisode
     }
 
     init(from decoder: Decoder) throws {
@@ -2277,7 +2432,8 @@ extension AmbientFinalizeWorker.Request {
             isDualChannel: try c.decode(Bool.self, forKey: .isDualChannel),
             emotionTagging: try c.decodeIfPresent(Bool.self, forKey: .emotionTagging) ?? false,
             detectSounds: try c.decodeIfPresent(Bool.self, forKey: .detectSounds) ?? false,
-            excludedSpans: try c.decodeIfPresent([[Double]].self, forKey: .excludedSpans) ?? []
+            excludedSpans: try c.decodeIfPresent([[Double]].self, forKey: .excludedSpans) ?? [],
+            wholeEpisode: try c.decodeIfPresent(Bool.self, forKey: .wholeEpisode) ?? false
         )
     }
 }

@@ -177,7 +177,7 @@ enum AmbientSpeakerCleanup {
                 doc.speakerMatchDecisions = decisions
             }
         }
-        doc.metrics.speakerCount = doc.speakers.count
+        doc.metrics.speakerCount = doc.visibleSpeakerCount
     }
 
     /// Episode-close cleanup for a transcript that never got a live close (crash / quit):

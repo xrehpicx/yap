@@ -5480,6 +5480,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     let data = try? JSONSerialization.data(withJSONObject: result)
                     reply(MeetingIPCResponse(ok: data != nil, sessionId: nil,
                         message: data.flatMap { String(data: $0, encoding: .utf8) }, error: nil))
+                case "reload-data":
+                    // `yap speakers` and `yap sync` change files this app also keeps in memory.
+                    self.applyConfig(Config.load(), persist: false)
+                    self.learnedStore = LearnedStore.load()
+                    self.learnedDidChange()
+                    self.store?.reloadMeetings()
+                    reply(MeetingIPCResponse(ok: true, sessionId: nil, message: "Reloaded.", error: nil))
                 case "ambient-status":
                     let snap = self.ambientController.snapshot
                     let routePart = snap.routeReason.isEmpty ? "" : " · \(snap.routeReason)"
@@ -5750,7 +5757,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let dir = MeetingStore.sessionDirectory(id: meetingId)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let cards = CollabRoomVoiceIDs.unsaved(in: dir, local: SpeakerVoiceprintStore.load())
-            for card in cards { _ = VoiceprintSyncEngine.apply([card], from: card.name) }
+            // The user pressed Save, so these are applied, with a receipt each.
+            for card in cards {
+                VoiceprintSyncEngine.receive([card], from: SyncPeer(id: "card:\(card.id)", name: card.name, kind: .mac), accepted: true)
+            }
             var stored = CollabRoomVoiceIDs.load(in: dir)
             stored.dismissed = true
             stored.save(in: dir)

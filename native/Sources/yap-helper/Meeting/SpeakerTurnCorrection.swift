@@ -9,7 +9,11 @@ struct SpeakerTurnReview: Sendable {
 }
 
 extension MeetingTranscriptDocument {
-    var mixedVoiceIDs: Set<String> { Set(segments.compactMap(\.excludedFromSpeakerID)) }
+    /// Speakers no Voice ID may learn from: split by the user, or named or merged by an agent and
+    /// not confirmed by the user yet.
+    var mixedVoiceIDs: Set<String> {
+        Set(segments.compactMap(\.excludedFromSpeakerID)).union((agentSpeakerEdits ?? [:]).keys)
+    }
 
     /// Keep a separate identity per corrected turn so naming one later can't name the others.
     mutating func excludeTurns(_ ids: Set<String>, from speakerID: String) throws {
@@ -56,7 +60,7 @@ extension MeetingTranscriptDocument {
             // This centroid predates the split. Never offer it for enrollment again.
             speakers[i].embedding = nil
         }
-        metrics.speakerCount = speakers.count
+        metrics.speakerCount = visibleSpeakerCount
     }
 
     /// Live Ambient writes fresh stitcher snapshots after each slice and again on close.

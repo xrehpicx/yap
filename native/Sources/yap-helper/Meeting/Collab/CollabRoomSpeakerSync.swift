@@ -408,8 +408,40 @@ enum CollabRoomSpeakerSync {
         var renamed: [String: String] = [:]
         /// Local profiles that gained samples, were created, or were linked to a Mac.
         var profilesUpdated: [String] = []
+        /// The same, but waiting in the sync ledger for the user to keep them.
+        var profilesHeld: [String] = []
 
-        var isEmpty: Bool { renamed.isEmpty && profilesUpdated.isEmpty }
+        var isEmpty: Bool { renamed.isEmpty && profilesUpdated.isEmpty && profilesHeld.isEmpty }
+    }
+
+    /// What other people's Macs would change in this Mac's profiles is held for the user, one
+    /// receipt for each Mac. `source` is nil when the profiles say themselves whose they are.
+    /// False when there was nothing the user has not been offered before.
+    @discardableResult
+    private static func hold(
+        from old: [SpeakerVoiceprintStore.Entry], to new: [SpeakerVoiceprintStore.Entry], roomId: String,
+        source: SyncPeer?, root: URL
+    ) -> Bool {
+        guard old != new else { return false }
+        var isNews = false
+        let known = Dictionary(old.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let changed = new.filter { known[$0.id] != $0 }
+        let groups = Dictionary(grouping: changed) { entry -> SyncPeer in
+            source ?? SyncPeer(
+                id: entry.linkedDeviceId ?? "room:\(roomId)", name: entry.linkedDeviceName ?? entry.name, kind: .mac)
+        }
+        let ledger = SyncProvenanceLedger.forMeetings(root)
+        for (peer, entries) in groups.sorted(by: { $0.key.id < $1.key.id }) {
+            do {
+                let receipt = try ledger.record(
+                    peer: peer, items: SyncLedgerDiff.people(from: entries.compactMap { known[$0.id] }, to: entries),
+                    protocolVersion: "collab-\(CollabProtocolConstants.version)")
+                if receipt != nil { isNews = true }
+            } catch {
+                Log.info("collab: shared speakers were not kept (\(error.localizedDescription))")
+            }
+        }
+        return isNews
     }
 
     /// Names still-unnamed (`Speaker N`) speakers. Never touches "You", a name the local user
@@ -522,7 +554,7 @@ enum CollabRoomSpeakerSync {
         bindRoomDevices(
             doc: doc, embeddings: embeddings, roomVoiceCards: CollabRoomVoiceIDs.load(in: sessionDir).cards,
             into: &entries, localDeviceId: localDeviceId, now: now)
-        if entries != original { SpeakerVoiceprintStore.save(entries, root: voiceprintRoot) }
+        hold(from: original, to: entries, roomId: roomId, source: nil, root: voiceprintRoot)
 
         let cards = outboundCards(speakers: doc.speakers, embeddings: embeddings, entries: entries, localDeviceId: localDeviceId)
         let payload = CollabRoomSpeakerSyncPayload(
@@ -581,15 +613,17 @@ enum CollabRoomSpeakerSync {
         MeetingStore.reviewLock.lock()
         defer { MeetingStore.reviewLock.unlock() }
         let original = SpeakerVoiceprintStore.load(root: voiceprintRoot)
-        var entries = original
         var total = ApplyResult()
         for payload in payloads.sorted(by: { $0.sourceDeviceId < $1.sourceDeviceId }) {
+            var entries = original
             let r = apply(payload, to: &doc, entries: &entries, localDeviceId: localDeviceId,
                           protectedSpeakerIds: protected, now: now)
             total.renamed.merge(r.renamed) { a, _ in a }
-            total.profilesUpdated += r.profilesUpdated
+            let source = SyncPeer(id: payload.sourceDeviceId, name: payload.sourceDisplayName, kind: .mac)
+            if hold(from: original, to: entries, roomId: payload.roomId, source: source, root: voiceprintRoot) {
+                total.profilesHeld += r.profilesUpdated
+            }
         }
-        if entries != original { SpeakerVoiceprintStore.save(entries, root: voiceprintRoot) }
         if !total.renamed.isEmpty, let doc { try? MeetingStore.saveTranscript(doc, in: sessionDir) }
         return total
     }
