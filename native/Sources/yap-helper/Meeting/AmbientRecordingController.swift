@@ -2200,13 +2200,15 @@ final class AmbientRecordingController: @unchecked Sendable {
             scratchMic16.removeFirst(chunkN)
             readBackGate.apply(&micChunk)
 
-            let sysChunk: [Float]?
+            var sysChunk: [Float]?
             if tapCaptureStorage != nil, scratchSys16.count >= chunkN {
                 sysChunk = Array(scratchSys16.prefix(chunkN))
                 scratchSys16.removeFirst(chunkN)
             } else {
                 sysChunk = nil
             }
+
+            if sysChunk != nil { readBackGate.applyRoomPause(&sysChunk!) }
 
             let dMic = gateMic.analyzeDSP(micChunk)
             levelMeter.note(micChunk, voice: gateMic.voice, noiseRMS: gateMic.noiseRMS)

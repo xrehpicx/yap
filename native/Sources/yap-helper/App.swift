@@ -536,6 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.lylaAssistant?.playbackChanged()
             self.syncAmbientDictationFlag()
             if speaking {
+                self.systemPacks.stopSpeaking()
                 if self.readAloudActivityToken == nil {
                     self.readAloudActivityToken = ResourceUsageMonitor.shared.beginActivity(.readAloud)
                 }
@@ -4719,6 +4720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     "Stop Reading\(readHotkeySuffix)",
                     symbol: "stop.circle.fill",
                     action: #selector(stopReading)))
+        } else if readBackSpanStartUptime != nil {
+            menu.addItem(
+                menuItem("Stop Reading\(readHotkeySuffix)", symbol: "stop.circle.fill", action: #selector(stopReading)))
         } else {
             let selectedText = ScreenContext.selectedText(timeout: 0.04) ?? ""
             let clipboardText = NSPasteboard.general.string(forType: .string)?
@@ -4876,6 +4880,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Text the user asked to hear, from the hotkey, the menu or a Service. Everything else that
     /// speaks (LYLA, hooks, recaps, samples) goes to `speaker` itself.
     private func readAloud(_ text: String, mode: Speaker.Mode) {
+        if systemPacks.readAloud(text) {
+            if speaker.isSpeaking { speaker.stop() }
+            return
+        }
         speaker.speak(text, mode: mode, voice: SpeakOptions.fromConfig(config))
     }
 

@@ -173,10 +173,12 @@ enum DictationRewriter {
         ],
     ]
 
+    /// What comes before the text in every request without a hint.
+    static var staticMessages: [[String: String]] { [["role": "system", "content": systemPrompt]] + fewShotMessages }
+
     /// Static message template used to pre-warm `yap-mlx`'s prefix KV cache at engine startup.
     static var warmPrefixMessages: [[String: String]] {
-        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
-        messages.append(contentsOf: fewShotMessages)
+        var messages = staticMessages
         messages.append(["role": "user", "content": "Clean:\n\"\"\"\nHello world.\n\"\"\""])
         return messages
     }
@@ -215,6 +217,7 @@ enum DictationRewriter {
 
     /// `polish`, except that nil says the engine never answered (not warm yet, timed out, or
     /// cancelled). A caller that keeps results must not keep that as the finished text.
+    /// Without `startsEngine` a cold engine is left cold, and nothing is downloaded.
     static func polishIfAnswered(
         _ text: String,
         style: DictationStyle = .standard,
@@ -225,17 +228,20 @@ enum DictationRewriter {
         requestGroup: String? = nil,
         requestSeq: Int? = nil,
         draftHint: String? = nil,
-        logsRejectedWords: Bool = true
+        logsRejectedWords: Bool = true,
+        startsEngine: Bool = true
     ) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, shouldPolish(trimmed, formattingRaw: formattingRaw) else { return text }
         let inputWords = extractWords(trimmed)
 
         // Never block the dictation hot path waiting on a cold llama-server startup or Metal compile.
-        // If not already warm, kick off background warm-up and return baseline formatted text immediately.
-        guard await SpeechRewriter.shared.isRunning else {
-            await SpeechRewriter.shared.warmUpInBackground()
-            return nil
+        // If not already warm, kick off background warm-up and return baseline formatted text immediately,
+        // unless the model that is part of macOS can answer meanwhile.
+        let bridged = await !SpeechRewriter.shared.isRunning
+        if bridged {
+            if startsEngine { await SpeechRewriter.shared.warmUpInBackground() }
+            guard SystemLanguagePolisher.shared.isOpen else { return nil }
         }
 
         let prefix = style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n"
@@ -257,7 +263,8 @@ enum DictationRewriter {
         let maxTokens = max(48, Int(Double(inputWords.count) * 1.35) + 24)
         guard let rawResponse = await SpeechRewriter.shared.complete(
             messages: messages, maxTokens: maxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds,
-            priority: priority, requestGroup: requestGroup, requestSeq: requestSeq, draftHint: draftHint)
+            priority: priority, requestGroup: requestGroup, requestSeq: requestSeq, draftHint: draftHint,
+            systemBridge: bridged)
         else {
             return nil
         }
@@ -266,7 +273,9 @@ enum DictationRewriter {
             response: rawResponse, for: text, formattingRaw: formattingRaw, hints: usableHints,
             literal: style == .technical)
         if case .reject(let reason) = outcome.verdict {
-            Log.info("dictation rewriter: rejected edit (\(logsRejectedWords ? reason : rejectionCode(reason))); keeping baseline text")
+            // Never a word of what macOS's own model was told or answered, whatever the caller allows.
+            let shown = logsRejectedWords && !bridged ? reason : rejectionCode(reason)
+            Log.info("dictation rewriter: rejected edit (\(shown)); keeping baseline text")
         }
         return outcome.text
     }

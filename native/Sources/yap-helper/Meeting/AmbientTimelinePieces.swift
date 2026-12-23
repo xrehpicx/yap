@@ -1359,6 +1359,9 @@ struct AmbientSeekStrip: View {
     /// Commit: seek there and play.
     let onSeek: (Double) -> Void
 
+    /// Where the drag in progress was last, to tell what it passes.
+    @State private var scrubbedTo: Double?
+
     private static let height: CGFloat = 18
     private static let stripHeight: CGFloat = 4
 
@@ -1440,9 +1443,19 @@ struct AmbientSeekStrip: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        if abs(value.translation.width) > 2 { onScrub(time(at: value.location.x, width: width)) }
+                        guard abs(value.translation.width) > 2 else { return }
+                        let next = time(at: value.location.x, width: width)
+                        if let scrubbedTo {
+                            TrackpadHaptics.shared.scrubbed(
+                                from: scrubbedTo, to: next, over: TrackpadDetents(segments: segments, runs: runs))
+                        }
+                        scrubbedTo = next
+                        onScrub(next)
                     }
-                    .onEnded { value in onSeek(time(at: value.location.x, width: width)) }
+                    .onEnded { value in
+                        scrubbedTo = nil
+                        onSeek(time(at: value.location.x, width: width))
+                    }
             )
         }
         .frame(height: Self.height)

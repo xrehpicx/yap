@@ -146,7 +146,7 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     func shouldZeroForRoomPause(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return armed && (roomPaused || now < roomPauseHoldUntilUptime)
+        return armed && (roomPaused || now < roomPauseHoldUntilUptime) || readingBack || now < readBackHoldUntilUptime
     }
 
     /// Zeroes `samples` in place when the gate is closed. Returns true if it zeroed them.
@@ -160,7 +160,8 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     }
 
     /// Zeroes `samples` in place while the whole room is paused (used on system audio so a room
-    /// pause silences both mic and call audio without stopping clock sync).
+    /// pause silences both mic and call audio without stopping clock sync), or while Yap reads in
+    /// the user's own voice, which macOS may play from a process that is not Yap's.
     @discardableResult
     func applyRoomPause(_ samples: inout [Float], now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard !samples.isEmpty, shouldZeroForRoomPause(now: now) else { return false }

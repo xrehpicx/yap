@@ -5175,6 +5175,9 @@ struct HomeNotetakerView: View {
             },
             onCopy: {
                 store.onCopyText?("\(spkLabel): \(seg.text)")
+            },
+            onBookmark: {
+                store.onToggleAmbientTurnBookmark?(doc.id, seg.id, seg.start, seg.end, seg.text, [spkLabel])
             }
         )
         }
@@ -5659,9 +5662,19 @@ private struct TranscriptTurnRowContainer: View {
     let onPlayFrom: () -> Void
     let onTogglePlayPause: () -> Void
     let onCopy: () -> Void
+    let onBookmark: () -> Void
 
     @State private var isHovered = false
     @State private var showingGuess = false
+
+    private var isAmbientSession: Bool { doc?.isAmbient == true }
+
+    /// Force Click. Not while the session is sealed or anything is locked.
+    private func bookmarkIfOpen() {
+        guard !seg.isProvisional, !seg.isPeerMuted,
+              TranscriptGate.shared.refusal(for: directory, isAmbient: isAmbientSession) == nil else { return }
+        onBookmark()
+    }
 
     /// Rename / filter / play / copy actions for this turn's speaker.
     @ViewBuilder
@@ -5862,6 +5875,14 @@ private struct TranscriptTurnRowContainer: View {
                     .opacity(isHovered ? 1 : 0)
                     .allowsHitTesting(isHovered)
                     .help("Copy turn")
+                    if let clip = TranscriptClip(
+                        turn: seg, speaker: spkLabel, clock: MeetingFormatting.clock(seg.start), session: directory,
+                        isAmbient: isAmbientSession, hasAudio: isAudioAvailable)
+                    {
+                        TranscriptDragHandle(clip: clip, onForceClick: bookmarkIfOpen)
+                            .opacity(isHovered ? 1 : 0)
+                            .allowsHitTesting(isHovered)
+                    }
                 }
                 .frame(minHeight: 16)
 
@@ -5882,7 +5903,9 @@ private struct TranscriptTurnRowContainer: View {
                         ? Color.primary.opacity(scheme == .dark ? 0.055 : 0.045)
                         : (isHovered ? Surface.wash(scheme) : Color.clear)
                 )
+                .allowsHitTesting(false)
         )
+        .background(ForceClickArea(action: bookmarkIfOpen))
         .onHover { hovering in
             isHovered = hovering
         }

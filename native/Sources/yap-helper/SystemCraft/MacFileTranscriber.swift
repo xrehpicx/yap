@@ -30,11 +30,11 @@ final class MacFileTranscriber {
         child.standardError = FileHandle.nullDevice
         do { try child.run() } catch { return completion(.failure(.cannotStart)) }
         process = child
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let data = output.fileHandleForReading.readDataToEndOfFile()
             child.waitUntilExit()
             let result = Self.result(data, status: child.terminationStatus)
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 if self?.process === child { self?.process = nil }
                 completion(result)
             }

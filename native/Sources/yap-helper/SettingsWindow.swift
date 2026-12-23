@@ -7224,10 +7224,7 @@ private struct SettingsView: View {
                 NarrationMusicModelRow()
             }
 
-            Toggle(isOn: binding(\.system.craft.personalVoiceReadBack)) {
-                Text("Read Aloud in my Personal Voice")
-                Text("Uses the voice you made in System Settings → Accessibility → Personal Voice, on this Mac only.")
-            }
+            PersonalVoiceSettings(isOn: binding(\.system.craft.personalVoiceReadBack))
         } header: {
             Text("Read Aloud Voice")
         } footer: {
@@ -7469,7 +7466,7 @@ private struct SettingsView: View {
             }
             Toggle(isOn: binding(\.system.craft.trackpadFeedback)) {
                 Text("Trackpad feedback & Force Click")
-                Text("Taps the trackpad at marks and speaker changes while you scrub. Force Click beside a transcript line to bookmark it.")
+                Text("Taps the trackpad at marks and speaker changes while you scrub. Force Click the empty part of a transcript line, or its grip, to bookmark it.")
             }
         }
     }

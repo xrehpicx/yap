@@ -381,6 +381,7 @@ struct PlaybackScrubPlatter: View {
                 if let current = dragTime, dragMoved || moved {
                     // Following the finger round: it never jumps across twelve o'clock.
                     next = RotaryScrubMath.dragTime(toAngle: degrees, from: current, duration: content.duration)
+                    TrackpadHaptics.shared.scrubbed(from: current, to: next, over: content.detents)
                 } else {
                     next = RotaryScrubMath.time(forAngle: degrees, duration: content.duration)
                 }

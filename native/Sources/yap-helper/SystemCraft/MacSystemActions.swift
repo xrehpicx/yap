@@ -78,6 +78,8 @@ protocol MacSystemPack: AnyObject {
     func configChanged(from old: Config, to new: Config)
     /// The dictation key went down. Must return at once.
     func dictationWillBegin(config: Config)
+    /// Text the user asked by hand to hear. True when this pack takes it, instead of `Speaker`.
+    func readAloud(_ text: String) -> Bool
     /// The user wants quiet (Esc, or the Read Aloud shortcut). True when this pack was speaking.
     func stopSpeaking() -> Bool
     func shutdown()
@@ -87,6 +89,7 @@ extension MacSystemPack {
     func install(_ actions: MacSystemActions, config: Config) {}
     func configChanged(from old: Config, to new: Config) {}
     func dictationWillBegin(config: Config) {}
+    func readAloud(_ text: String) -> Bool { false }
     func stopSpeaking() -> Bool { false }
     func shutdown() {}
 }
@@ -115,6 +118,10 @@ final class MacSystemPacks {
     func dictationWillBegin(config: Config) {
         guard isInstalled else { return }
         all.forEach { $0.dictationWillBegin(config: config) }
+    }
+
+    func readAloud(_ text: String) -> Bool {
+        isInstalled && all.contains { $0.readAloud(text) }
     }
 
     @discardableResult

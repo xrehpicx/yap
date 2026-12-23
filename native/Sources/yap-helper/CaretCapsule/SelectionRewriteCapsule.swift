@@ -219,15 +219,19 @@ final class SelectionRewriteCapsule {
     }
 
     /// The model that polishes dictation, with the same checks on what it may change. It is started
-    /// when it is not running, and never downloaded.
+    /// when it is not running, and never downloaded. Until it runs, the one in macOS answers.
     static let localRewrite: Rewriter = { text, bundleID in
         let words = text.split(whereSeparator: \.isWhitespace).count
-        guard await SpeechRewriter.shared.ensureReady(maxWaitSeconds: 25, allowDownload: false) else { return nil }
+        if await !SpeechRewriter.shared.isRunning, SystemLanguagePolisher.shared.isOpen {
+            await SpeechRewriter.shared.prewarm(while: { true })
+        } else {
+            guard await SpeechRewriter.shared.ensureReady(maxWaitSeconds: 25, allowDownload: false) else { return nil }
+        }
         return await DictationRewriter.polishIfAnswered(
             text, style: .forApp(bundleIdentifier: bundleID),
             // Without this a selection of a few words would come back untouched, unread.
             formattingRaw: words < DictationRewriter.minimumPolishWords,
-            timeoutSeconds: 20, logsRejectedWords: false)
+            timeoutSeconds: 20, logsRejectedWords: false, startsEngine: false)
     }
 
     // MARK: Size

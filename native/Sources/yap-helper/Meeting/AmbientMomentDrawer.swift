@@ -715,8 +715,24 @@ struct AmbientTurnRow: View, Equatable {
         Group {
             if stacked { stackedRow } else { row }
         }
+        // Before the content shape, which would take the press for the row.
+        .background(ForceClickArea(action: bookmarkIfOpen))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+    }
+
+    /// Force Click. Not on a line that is sealed, or while anything is locked.
+    private func bookmarkIfOpen() {
+        guard !segment.isProvisional, !segment.isPeerMuted, unlockedSession == nil,
+              TranscriptGate.shared.refusal(for: directory, isAmbient: true) == nil else { return }
+        store.toggleAmbientTurnBookmark(sessionId: sessionId, segment: segment, speakerName: speaker.name)
+    }
+
+    /// What the grip drags out: nothing of a session that is only unlocked for looking at.
+    private var clip: TranscriptClip? {
+        guard unlockedSession == nil else { return nil }
+        return TranscriptClip(
+            turn: segment, speaker: speaker.name, clock: timeLabel, session: directory, isAmbient: true, hasAudio: hasAudio)
     }
 
     private var stackedRow: some View {
@@ -816,6 +832,11 @@ struct AmbientTurnRow: View, Equatable {
             .opacity(hovering || isBookmarked ? 1 : 0)
             .help(isBookmarked ? "Saved quote. Click to remove" : "Save this line")
             .accessibilityLabel(isBookmarked ? "Remove saved quote" : "Save quote")
+
+            if let clip {
+                TranscriptDragHandle(clip: clip, onForceClick: bookmarkIfOpen)
+                    .opacity(hovering ? 1 : 0)
+            }
         }
     }
 
