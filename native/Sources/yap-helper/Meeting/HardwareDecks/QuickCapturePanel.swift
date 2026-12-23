@@ -20,6 +20,9 @@ final class QuickCaptureController {
     private var panel: QuickCaptureFloatingPanel?
     private var keyMonitor: Any?
     private var hasPositioned = false
+    /// Called before the panel opens and takes the keyboard.
+    var onWillShow: (() -> Void)?
+    var onScanText: (() -> Void)?
 
     init(camera: QuickCaptureCamera = QuickCaptureCamera()) { self.camera = camera }
 
@@ -30,6 +33,7 @@ final class QuickCaptureController {
     }
 
     func show(store: AppStore) {
+        onWillShow?()
         let panel = ensurePanel(store: store)
         // Where the user left it, unless they are on another display now.
         let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
@@ -65,6 +69,10 @@ final class QuickCaptureController {
             onGrabScreen: { [weak self] in
                 store.grabScreenRegion(
                     willGrab: { self?.stepAside() }, didGrab: { self?.comeBack() })
+            },
+            onScanText: { [weak self] in
+                self?.hide()
+                self?.onScanText?()
             })
         let host = FirstClickHostingView(rootView: root)
         let panel = QuickCaptureFloatingPanel(
@@ -116,6 +124,7 @@ extension AppStore {
             among: config.hotkeys + [
                 config.meetingHotkey, config.readClipboardHotkey, config.meetingBookmarkHotkey,
                 config.meetingNoteHotkey, config.speakImageHotkey, config.recapHotkey,
+                config.rewriteSelectionHotkey, config.scanToCursorHotkey,
             ].compactMap { $0 })
     }
 }
@@ -145,6 +154,81 @@ struct QuickCaptureShortcutButton: View {
     }
 }
 
+// MARK: - Parts shared with Scan to Cursor
+
+/// Which camera is used, over the picture it makes.
+struct QuickCaptureCameraMenu: View {
+    @ObservedObject var camera: QuickCaptureCamera
+    /// A name for an off-screen render, in place of the camera's.
+    var previewName: String? = nil
+
+    private var selectedName: String {
+        previewName ?? camera.devices.first(where: { $0.id == camera.selectedDeviceID })?.name
+            ?? (camera.devices.isEmpty ? "No camera" : "Choose camera")
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(camera.devices) { device in
+                Button {
+                    camera.select(device.id)
+                } label: {
+                    Label(device.name, systemImage: device.id == camera.selectedDeviceID ? "checkmark" : device.symbol)
+                }
+            }
+            if camera.devices.isEmpty { Text("No camera connected") }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "video.fill").font(.system(size: 9, weight: .medium))
+                Text(selectedName).font(.deckUI(11, .medium)).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9)
+            .frame(height: 22)
+            .background(Capsule().fill(Color.black.opacity(0.5)))
+            .contentShape(Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(camera.isRecording)
+        .help("Choose a camera, including an iPhone through Continuity Camera")
+        .accessibilityLabel("Camera: \(selectedName)")
+    }
+}
+
+/// Why there is no picture yet, or at all.
+struct QuickCaptureCameraNotice: View {
+    let availability: QuickCaptureCamera.Availability
+
+    var body: some View {
+        VStack(spacing: 9) {
+            Image(systemName: availability == .starting || availability == .idle ? "camera" : "video.slash")
+                .font(.system(size: 22, weight: .light))
+                .foregroundStyle(Color.white.opacity(0.5))
+                .allowsHitTesting(false)
+            Text(availability.message)
+                .font(.deckUI(11.5))
+                .foregroundStyle(Color.white.opacity(0.7))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .allowsHitTesting(false)
+            if availability == .denied {
+                Button("Open Camera Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 44)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 // MARK: - The panel
 
 /// The floating capture deck: where it attaches, the camera with its selector, the Photo and Video
@@ -156,6 +240,8 @@ struct QuickCapturePanelView: View {
     @ObservedObject var camera: QuickCaptureCamera
     let onClose: () -> Void
     let onGrabScreen: () -> Void
+    /// Reads text with the camera instead, into the field that had the keyboard.
+    var onScanText: (() -> Void)? = nil
     /// A still to draw in the viewfinder for an off-screen render, in place of the camera.
     var previewFrame: NSImage? = nil
     /// A fixed clock for an off-screen render.
@@ -227,6 +313,19 @@ struct QuickCapturePanelView: View {
                 .help("Close Quick Capture (Esc)")
                 .accessibilityLabel("Close")
                 Spacer()
+                if let onScanText {
+                    Button(action: onScanText) {
+                        Image(systemName: "text.viewfinder")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(deck.ink2)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(DeckGlyphButtonStyle())
+                    .disabled(camera.isRecording)
+                    .help("Scan to Cursor: read text with the camera and insert it where you were typing")
+                    .accessibilityLabel("Scan to Cursor")
+                }
             }
             .padding(.horizontal, 13)
             Text("Quick Capture").font(.deckUI(12.5, .semibold)).foregroundStyle(deck.ink)
@@ -280,32 +379,11 @@ struct QuickCapturePanelView: View {
                 // Over the picture, under the controls: the viewfinder moves the panel too.
                 WindowDragArea()
                 if !isLive {
-                    VStack(spacing: 9) {
-                        Image(systemName: camera.availability == .starting || camera.availability == .idle ? "camera" : "video.slash")
-                            .font(.system(size: 22, weight: .light))
-                            .foregroundStyle(Color.white.opacity(0.5))
-                            .allowsHitTesting(false)
-                        Text(camera.availability.message)
-                            .font(.deckUI(11.5))
-                            .foregroundStyle(Color.white.opacity(0.7))
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .allowsHitTesting(false)
-                        if camera.availability == .denied {
-                            Button("Open Camera Settings") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.horizontal, 44)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    QuickCaptureCameraNotice(availability: camera.availability)
                 }
                 VStack {
                     HStack(alignment: .top) {
-                        cameraMenu
+                        QuickCaptureCameraMenu(camera: camera, previewName: previewFrame == nil ? nil : "FaceTime HD Camera")
                         Spacer()
                         if camera.isRecording { recordingChip.allowsHitTesting(false) }
                     }
@@ -314,43 +392,6 @@ struct QuickCapturePanelView: View {
                 .padding(14)
             }
         }
-    }
-
-    private var selectedName: String {
-        if previewFrame != nil { return "FaceTime HD Camera" }
-        return camera.devices.first(where: { $0.id == camera.selectedDeviceID })?.name
-            ?? (camera.devices.isEmpty ? "No camera" : "Choose camera")
-    }
-
-    private var cameraMenu: some View {
-        Menu {
-            ForEach(camera.devices) { device in
-                Button {
-                    camera.select(device.id)
-                } label: {
-                    Label(device.name, systemImage: device.id == camera.selectedDeviceID ? "checkmark" : device.symbol)
-                }
-            }
-            if camera.devices.isEmpty { Text("No camera connected") }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "video.fill").font(.system(size: 9, weight: .medium))
-                Text(selectedName).font(.deckUI(11, .medium)).lineLimit(1)
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 9)
-            .frame(height: 22)
-            .background(Capsule().fill(Color.black.opacity(0.5)))
-            .contentShape(Capsule())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(camera.isRecording)
-        .help("Choose a camera, including an iPhone through Continuity Camera")
-        .accessibilityLabel("Camera: \(selectedName)")
     }
 
     private var recordingChip: some View {

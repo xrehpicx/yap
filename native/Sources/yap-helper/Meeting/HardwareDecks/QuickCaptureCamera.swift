@@ -88,6 +88,8 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     /// Counts every start and stop, so an answer to an earlier one is known to be stale.
     private var generation = 0
     private let queue = DispatchQueue(label: "yap.quick-capture.camera", qos: .userInitiated)
+    /// Set for a camera that only reads what it sees: it takes no photos and records no clips.
+    private let frames: CameraFrameTap?
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
     private var input: AVCaptureDeviceInput?
@@ -96,8 +98,9 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     private var movieCompletion: ((URL?) -> Void)?
     private var observers: [NSObjectProtocol] = []
 
-    init(system: QuickCaptureCameraSystem = QuickCaptureCameraSystem()) {
+    init(system: QuickCaptureCameraSystem = QuickCaptureCameraSystem(), frames: CameraFrameTap? = nil) {
         self.system = system
+        self.frames = frames
         super.init()
     }
 
@@ -108,13 +111,19 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     }
 
     /// The camera to open first: the one chosen last time if it is still there, else the Mac's
-    /// own before an iPhone, else whatever there is.
-    static func preferred(_ devices: [QuickCaptureDevice], remembered: String?) -> QuickCaptureDevice? {
+    /// own before an iPhone, else whatever there is. For reading a page the iPhone comes first.
+    static func preferred(
+        _ devices: [QuickCaptureDevice], remembered: String?, continuityFirst: Bool = false
+    ) -> QuickCaptureDevice? {
         if let remembered, let match = devices.first(where: { $0.id == remembered }) { return match }
-        return devices.first(where: { !$0.isContinuity }) ?? devices.first
+        return devices.first(where: { $0.isContinuity == continuityFirst }) ?? devices.first
     }
 
-    private static let rememberedKey = "yap.quickCapture.cameraID"
+    private func preferred(remembered: String?) -> QuickCaptureDevice? {
+        Self.preferred(devices, remembered: remembered, continuityFirst: frames != nil)
+    }
+
+    private var rememberedKey: String { frames == nil ? "yap.quickCapture.cameraID" : "yap.scanToCursor.cameraID" }
 
     // MARK: Lifecycle
 
@@ -150,7 +159,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
         availability = .starting
         watchDevices()
         refreshDevices()
-        let wanted = Self.preferred(devices, remembered: UserDefaults.standard.string(forKey: Self.rememberedKey))?.id
+        let wanted = preferred(remembered: UserDefaults.standard.string(forKey: rememberedKey))?.id
         queue.async { [weak self] in
             guard let self else { return }
             self.configureIfNeeded()
@@ -202,13 +211,13 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
         refreshDevices()
         // The camera in use was unplugged: move to another, or say there is none.
         if let selectedDeviceID, !devices.contains(where: { $0.id == selectedDeviceID }) {
-            if let next = Self.preferred(devices, remembered: nil) {
+            if let next = preferred(remembered: nil) {
                 select(next.id)
             } else {
                 self.selectedDeviceID = nil
                 availability = .noCamera
             }
-        } else if selectedDeviceID == nil, availability == .noCamera, let next = Self.preferred(devices, remembered: nil) {
+        } else if selectedDeviceID == nil, availability == .noCamera, let next = preferred(remembered: nil) {
             select(next.id)
         }
     }
@@ -216,7 +225,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     /// Switches to another camera.
     func select(_ deviceID: String) {
         guard isActive, deviceID != selectedDeviceID, !isRecording else { return }
-        UserDefaults.standard.set(deviceID, forKey: Self.rememberedKey)
+        UserDefaults.standard.set(deviceID, forKey: rememberedKey)
         queue.async { [weak self] in
             guard let self else { return }
             self.configureIfNeeded()
@@ -240,6 +249,11 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
         configured = true
         session.beginConfiguration()
         if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
+        if let frames {
+            if session.canAddOutput(frames.output) { session.addOutput(frames.output) }
+            session.commitConfiguration()
+            return
+        }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
         movieOutput.maxRecordedDuration = CMTime(seconds: Self.maxClipSeconds, preferredTimescale: 600)
@@ -423,22 +437,66 @@ enum QuickCaptureScratch {
     }
 }
 
+/// Hands on a frame from the camera now and then, on a queue of its own. Frames that arrive while
+/// one is being looked at are dropped, and none is kept.
+final class CameraFrameTap: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    let output = AVCaptureVideoDataOutput()
+    private let queue = DispatchQueue(label: "yap.camera.frames", qos: .userInitiated)
+    private let interval: CFTimeInterval
+    private let handle: (CVPixelBuffer) -> Void
+    private var last: CFTimeInterval = 0
+
+    init(every interval: CFTimeInterval, handle: @escaping (CVPixelBuffer) -> Void) {
+        self.interval = interval
+        self.handle = handle
+        super.init()
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: queue)
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
+    ) {
+        let now = CACurrentMediaTime()
+        guard now - last >= interval, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        handle(frame)
+        last = CACurrentMediaTime()
+    }
+}
+
 /// The live picture from the camera.
 struct QuickCapturePreviewView: NSViewRepresentable {
     let session: AVCaptureSession
+    /// The Mac shows its own camera as a mirror does, which turns writing around.
+    var readsText = false
 
     func makeNSView(context: Context) -> PreviewHost {
         let view = PreviewHost()
+        view.readsText = readsText
         view.previewLayer.session = session
         return view
     }
 
     func updateNSView(_ nsView: PreviewHost, context: Context) {
         if nsView.previewLayer.session !== session { nsView.previewLayer.session = session }
+        nsView.unmirror()
     }
 
     final class PreviewHost: NSView {
         let previewLayer = AVCaptureVideoPreviewLayer()
+        var readsText = false
+
+        /// A new camera brings a new connection, mirrored again.
+        func unmirror() {
+            guard readsText, let connection = previewLayer.connection, connection.isVideoMirroringSupported else { return }
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
+
+        override func layout() {
+            super.layout()
+            unmirror()
+        }
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)

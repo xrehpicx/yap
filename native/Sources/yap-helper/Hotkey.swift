@@ -257,6 +257,10 @@ final class HotkeyMonitor {
     let speakImageSpec: HotkeySpec?
     /// Optional global shortcut for Quick Catch-Up (5 / 10 / 15 min summary panel).
     let recapSpec: HotkeySpec?
+    /// Optional global shortcut that rewrites the selected text.
+    let rewriteSelectionSpec: HotkeySpec?
+    /// Optional global shortcut for Scan to Cursor.
+    let scanToCursorSpec: HotkeySpec?
     /// Called with the hotkey that was pressed, and later with the same one when it is released.
     var onDown: ((HotkeySpec) -> Void)?
     var onUp: ((HotkeySpec) -> Void)?
@@ -275,6 +279,8 @@ final class HotkeyMonitor {
     var onSpeakImageToggle: (() -> Void)?
     /// Called when `recapSpec` is pressed to open or dismiss the Quick Catch-Up panel.
     var onRecapToggle: (() -> Void)?
+    var onRewriteSelection: (() -> Void)?
+    var onScanToCursor: (() -> Void)?
     /// Gates the two meeting-moment shortcuts. Runs inside the event tap, so it must be a cheap
     /// read. When nil or false, those keys pass straight through to other apps.
     var isMeetingActive: (() -> Bool)?
@@ -282,6 +288,8 @@ final class HotkeyMonitor {
     var onOtherKey: (() -> Void)?
     /// Escape was pressed. Return true to swallow it.
     var onEscape: (() -> Bool)?
+    /// Return was pressed on its own. Return true to swallow it.
+    var onReturn: (() -> Bool)?
     /// Space was pressed while a modifier-only hotkey was held. Return true to swallow it
     /// (Yap uses it to lock into hands-free mode) instead of treating it as another key.
     var onSpaceWhileHeld: (() -> Bool)?
@@ -323,6 +331,7 @@ final class HotkeyMonitor {
     /// The single-action shortcuts that live beside dictation.
     private enum AuxAction {
         case meetingToggle, readClipboard, meetingBookmark, meetingNote, speakImage, quickRecap
+        case rewriteSelection, scanToCursor
 
         var needsLiveMeeting: Bool { self == .meetingBookmark || self == .meetingNote }
     }
@@ -369,6 +378,7 @@ final class HotkeyMonitor {
     /// The modifiers down at the last flagsChanged event.
     private var lastPressed: UInt64 = 0
     private var swallowSpaceUp = false
+    private var swallowReturnUp: Int64?
 
     init(
         specs: [HotkeySpec],
@@ -377,7 +387,9 @@ final class HotkeyMonitor {
         meetingBookmarkSpec: HotkeySpec? = nil,
         meetingNoteSpec: HotkeySpec? = nil,
         speakImageSpec: HotkeySpec? = nil,
-        recapSpec: HotkeySpec? = nil
+        recapSpec: HotkeySpec? = nil,
+        rewriteSelectionSpec: HotkeySpec? = nil,
+        scanToCursorSpec: HotkeySpec? = nil
     ) {
         precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
         self.specs = specs
@@ -395,6 +407,8 @@ final class HotkeyMonitor {
         self.meetingNoteSpec = accept(meetingNoteSpec)
         self.speakImageSpec = accept(speakImageSpec)
         self.recapSpec = accept(recapSpec)
+        self.rewriteSelectionSpec = accept(rewriteSelectionSpec)
+        self.scanToCursorSpec = accept(scanToCursorSpec)
         let pairs: [(AuxAction, HotkeySpec?)] = [
             (.meetingToggle, self.meetingSpec),
             (.readClipboard, self.readClipboardSpec),
@@ -402,6 +416,8 @@ final class HotkeyMonitor {
             (.meetingNote, self.meetingNoteSpec),
             (.speakImage, self.speakImageSpec),
             (.quickRecap, self.recapSpec),
+            (.rewriteSelection, self.rewriteSelectionSpec),
+            (.scanToCursor, self.scanToCursorSpec),
         ]
         slots = pairs
             .compactMap { action, spec in spec.map { AuxSlot(action: action, spec: $0) } }
@@ -470,6 +486,7 @@ final class HotkeyMonitor {
         for i in slots.indices { slots[i].clearTracking() }
         lastPressed = 0
         swallowSpaceUp = false
+        swallowReturnUp = nil
         swallowedFnDown = false
     }
 
@@ -490,6 +507,8 @@ final class HotkeyMonitor {
         case .meetingNote: onMeetingNote?()
         case .speakImage: onSpeakImageToggle?()
         case .quickRecap: onRecapToggle?()
+        case .rewriteSelection: onRewriteSelection?()
+        case .scanToCursor: onScanToCursor?()
         }
     }
 
@@ -553,6 +572,7 @@ final class HotkeyMonitor {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             swallowedFnDown = false
             swallowSpaceUp = false
+            swallowReturnUp = nil
             dictationTaps.removeAll()
             for i in slots.indices {
                 slots[i].heldKeyCode = nil
@@ -668,6 +688,14 @@ final class HotkeyMonitor {
                 return swallow
             }
             if keyCode == 53, onEscape?() == true { return true }
+            if keyCode == 36 || keyCode == 76 {
+                // The same press repeating must not reach the app after it was taken here.
+                if swallowReturnUp == keyCode { return true }
+                if !isRepeat, event.flags.rawValue & (HotkeySpec.modifierMask & ~HotkeySpec.fn) == 0, onReturn?() == true {
+                    swallowReturnUp = keyCode
+                    return true
+                }
+            }
             if let held {
                 if !held.isModifierOnly {
                     // Key repeat while held; other keys pass through untouched.
@@ -700,6 +728,10 @@ final class HotkeyMonitor {
             if slots.contains(where: { $0.heldKeyCode == keyCode }) {
                 // Release every slot holding this key (1× and 2× may share it).
                 for j in slots.indices where slots[j].heldKeyCode == keyCode { slots[j].heldKeyCode = nil }
+                return true
+            }
+            if swallowReturnUp == keyCode {
+                swallowReturnUp = nil
                 return true
             }
             if keyCode == 49, swallowSpaceUp {

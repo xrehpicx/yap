@@ -253,6 +253,9 @@ struct Config: Codable, Equatable {
     /// Sweep a warm golden-amber Liquid Ink Shimmer across each newly live-typed word (word-only;
     /// never draws a synthetic caret). Disabled by default so live typing stays zero-overhead.
     var typingShimmerAnimation = false
+    /// Show the dictation pill beside the text caret when the focused app says where that is, and
+    /// at the bottom of the screen otherwise.
+    var anchorPillAtCaret = true
     var sounds = true
     /// Which sounds Yap plays: a `SoundPack` id. One this build does not know plays as Classic.
     var soundPack = SoundPack.classic.rawValue
@@ -324,6 +327,10 @@ struct Config: Codable, Equatable {
     /// Optional global shortcut for Quick Catch-Up (5 / 10 / 15 min summary floating panel).
     /// Supports any `HotkeySpec` (single chord, single/double/triple modifier tap, or mouse click).
     var recapHotkey: String? = nil
+    /// Optional global shortcut that rewrites the selected text and shows the result beside it.
+    var rewriteSelectionHotkey: String? = nil
+    /// Optional global shortcut for Scan to Cursor: text from the camera, into the focused field.
+    var scanToCursorHotkey: String? = nil
     /// Default lookback window in minutes for Quick Catch-Up (`5`, `10`, or `15`; defaults to `5`).
     var recapWindowMinutes: Int = 5
 
@@ -476,6 +483,7 @@ struct Config: Codable, Equatable {
         trailingSpace = decode(Bool.self, forKey: .trailingSpace, default: trailingSpace)
         liveTypeAsYouSpeak = decode(Bool.self, forKey: .liveTypeAsYouSpeak, default: liveTypeAsYouSpeak)
         typingShimmerAnimation = decode(Bool.self, forKey: .typingShimmerAnimation, default: typingShimmerAnimation)
+        anchorPillAtCaret = decode(Bool.self, forKey: .anchorPillAtCaret, default: anchorPillAtCaret)
         sounds = decode(Bool.self, forKey: .sounds, default: sounds)
         soundPack = decode(String.self, forKey: .soundPack, default: soundPack)
         hud = decode(Bool.self, forKey: .hud, default: hud)
@@ -524,6 +532,8 @@ struct Config: Codable, Equatable {
         meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey, default: meetingNoteHotkey)
         speakImageHotkey = optionalHotkey(.speakImageHotkey, default: speakImageHotkey)
         recapHotkey = optionalHotkey(.recapHotkey, default: recapHotkey)
+        rewriteSelectionHotkey = optionalHotkey(.rewriteSelectionHotkey)
+        scanToCursorHotkey = optionalHotkey(.scanToCursorHotkey)
         recapWindowMinutes = Self.clampedRecapWindowMinutes(
             decode(Int.self, forKey: .recapWindowMinutes, default: recapWindowMinutes))
         ambientAlbumArtEnabled = decode(Bool.self, forKey: .ambientAlbumArtEnabled, default: ambientAlbumArtEnabled)
@@ -727,6 +737,8 @@ struct Config: Codable, Equatable {
         if meetingNoteHotkey == nil { object["meetingNoteHotkey"] = NSNull() }
         if speakImageHotkey == nil { object["speakImageHotkey"] = NSNull() }
         if recapHotkey == nil { object["recapHotkey"] = NSNull() }
+        if rewriteSelectionHotkey == nil { object["rewriteSelectionHotkey"] = NSNull() }
+        if scanToCursorHotkey == nil { object["scanToCursorHotkey"] = NSNull() }
         Self.writeJSONDictionary(object, to: url)
     }
 

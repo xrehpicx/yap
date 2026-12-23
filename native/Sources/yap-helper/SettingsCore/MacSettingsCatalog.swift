@@ -137,9 +137,12 @@ enum MacSettingsCatalog {
         Entry("hotkey-read", .actionShortcuts, "Read clipboard shortcut", "read clipboard narration tts speak aloud voice keybind shortcut"),
         Entry("hotkey-speak-image", .actionShortcuts, "Speak-an-Image shortcut", "speak image art flux klein visual picture overlay keybind shortcut"),
         Entry("hotkey-catchup", .actionShortcuts, "Quick Catch-Up shortcut", "catch up catchup recap summary summarize window minutes keybind shortcut"),
+        Entry("hotkey-rewrite", .actionShortcuts, "Rewrite Selection shortcut", "rewrite selection selected text polish improve local ai preview replace keybind shortcut"),
+        Entry("hotkey-scan", .actionShortcuts, "Scan to Cursor shortcut", "scan text camera ocr continuity camera iphone paper insert cursor caret keybind shortcut"),
         // Dictation
         Entry("dictation-deliver", .text, "Deliver text & auto-copy", "paste clipboard auto copy when no text field is focused"),
         Entry("dictation-live-typing", .text, "Type as you speak & liquid ink shimmer", "live typing type as you speak stream real time realtime shimmer liquid ink animation caret glow cursor"),
+        Entry("dictation-caret-pill", .text, "Anchor Pill at Text Caret", "caret capsule pill indicator position cursor follow bottom of screen provisional words preview hud"),
         Entry("dictation-space", .text, "Add a space after each dictation", "trailing space"),
         Entry("dictation-clipboard", .text, "Put my clipboard back after pasting", "restore clipboard pasteboard"),
         Entry("dictation-format", .cleanup, "Tidy up what I say", "format formatting filler words scratch that new line lists"),

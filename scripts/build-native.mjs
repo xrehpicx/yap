@@ -234,7 +234,7 @@ writeFileSync(
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Yap records while you hold the dictation hotkey and transcribes the audio on this Mac.</string>
-  <key>NSCameraUsageDescription</key><string>Yap uses the camera only while Quick Capture is open, to attach a photo or a short clip to your Ambient timeline or the meeting you are recording. It stays on this Mac.</string>
+  <key>NSCameraUsageDescription</key><string>Yap uses the camera only while Quick Capture or Scan to Cursor is open, to attach a photo or a short clip to your Ambient timeline or the meeting you are recording, or to read text for you to insert. It stays on this Mac.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>Yap adds selected meeting tasks to your default list. If enabled, Yap automatically adds your tasks and reads and updates completion for linked reminders. Your account may sync this list.</string>
   <key>NSCalendarsWriteOnlyAccessUsageDescription</key><string>Yap adds a meeting's scheduled events to Calendar when you click Add to Calendar. Yap can only add events, it cannot read your calendar.</string>
   <key>NSRemindersUsageDescription</key><string>Yap adds selected meeting tasks to your default list. If enabled, Yap automatically adds your tasks and reads and updates completion for linked reminders. Your account may sync this list.</string>

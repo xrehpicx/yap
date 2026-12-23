@@ -37,6 +37,7 @@ final class FloatingPanelSpacesTests: XCTestCase {
         let speakImage = SpeakImageOverlay(), recap = QuickRecapController(), capture = QuickCaptureController()
         let approval = CollabApprovalPanel(), nearby = NearbyAmbientToastController()
         let store = AppStore(config: Config(), state: DaemonState())
+        let rewrite = SelectionRewriteCapsule(insert: { _ in false }), scan = ScanToCursorController(insert: { _ in false })
         let panels: [(String, NSPanel, FloatingOverlaySpaces.Role)] = [
             ("dictation pill", hud.panel, .chip),
             ("meeting chip", meeting.panel, .chip),
@@ -47,6 +48,8 @@ final class FloatingPanelSpacesTests: XCTestCase {
             ("speak an image", speakImage.ensurePanel(), .card),
             ("quick catch-up", recap.ensurePanel(), .card),
             ("quick capture", capture.ensurePanel(store: store), .card),
+            ("rewrite", rewrite.panel, .chip),
+            ("scan to cursor", scan.ensurePanel(), .card),
         ]
         for (name, panel, role) in panels {
             let behavior = panel.collectionBehavior
@@ -63,7 +66,7 @@ final class FloatingPanelSpacesTests: XCTestCase {
             XCTAssertEqual(panel.canHide, role == .card, name)
         }
         // A click on these leaves the keyboard where it was.
-        for panel in [hud.panel, meeting.panel, shimmer.panel, nearby.makePanel()] {
+        for panel in [hud.panel, meeting.panel, shimmer.panel, nearby.makePanel(), rewrite.panel, scan.ensurePanel()] {
             XCTAssertFalse(panel.canBecomeKey)
         }
     }
