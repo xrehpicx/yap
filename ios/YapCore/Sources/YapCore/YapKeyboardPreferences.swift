@@ -136,6 +136,12 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     public var backspaceSwipeSensitivity: Double {
         didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
     }
+    /// Holding Space opens a lens over the keys with the text round the cursor in it. Off, it is
+    /// the plain trackpad.
+    public var holdSpaceLens: Bool
+    /// What is drawn while a finger drags from Delete or along Space. `nil` goes by the theme:
+    /// `YapDragAnimationStyle.themeDefault(isBlankGlass:)`.
+    public var dragAnimationStyle: YapDragAnimationStyle?
 
     // MARK: - Voice & Layout
 
@@ -179,7 +185,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees in Settings → Keyboard. The
     /// studio's `customization` and the two that follow the dictionary reset are not.
-    public static let userConfigurableCount = 29
+    public static let userConfigurableCount = 31
 
     public init(
         autoCapitalization: Bool = true,
@@ -203,6 +209,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         glideTyping: Bool = true,
         gboardGestures: Bool = true,
         backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity,
+        holdSpaceLens: Bool = true,
+        dragAnimationStyle: YapDragAnimationStyle? = nil,
         defaultDeckMode: YapKeyboardDeckMode = YapKeyboardDeckMode.defaultMode,
         autoListenOnKeyboardOpen: Bool = true,
         showToolbarExtras: Bool = true,
@@ -237,6 +245,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.gboardGestures = gboardGestures
         // Observers do not run in an initializer.
         self.backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity)
+        self.holdSpaceLens = holdSpaceLens
+        self.dragAnimationStyle = dragAnimationStyle
         self.defaultDeckMode = defaultDeckMode
         self.autoListenOnKeyboardOpen = autoListenOnKeyboardOpen
         self.showToolbarExtras = showToolbarExtras
@@ -249,6 +259,9 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.dictionaryResetGeneration = dictionaryResetGeneration
         self.dictionaryResetAt = dictionaryResetAt
     }
+
+    /// How "whatever suits the theme" is written.
+    private static let themeDragAnimation = "theme"
 
     private enum CodingKeys: String, CodingKey {
         case autoCapitalization
@@ -272,6 +285,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         case glideTyping
         case gboardGestures
         case backspaceSwipeSensitivity
+        case holdSpaceLens
+        case dragAnimationStyle
         case defaultDeckMode
         case autoListenOnKeyboardOpen
         case showToolbarExtras
@@ -308,6 +323,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         try c.encode(glideTyping, forKey: .glideTyping)
         try c.encode(gboardGestures, forKey: .gboardGestures)
         try c.encode(backspaceSwipeSensitivity, forKey: .backspaceSwipeSensitivity)
+        try c.encode(holdSpaceLens, forKey: .holdSpaceLens)
+        try c.encode(dragAnimationStyle?.rawValue ?? Self.themeDragAnimation, forKey: .dragAnimationStyle)
         try c.encode(defaultDeckMode, forKey: .defaultDeckMode)
         try c.encode(autoListenOnKeyboardOpen, forKey: .autoListenOnKeyboardOpen)
         try c.encode(showToolbarExtras, forKey: .showToolbarExtras)
@@ -357,6 +374,10 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
             (try? c.decodeIfPresent(Double.self, forKey: .backspaceSwipeSensitivity)) ?? d.backspaceSwipeSensitivity
         )
         useAmbientContextForPredictions = flag(.useAmbientContextForPredictions, d.useAmbientContextForPredictions)
+        // Added after Build 15. A style this build does not know goes by the theme.
+        holdSpaceLens = flag(.holdSpaceLens, d.holdSpaceLens)
+        dragAnimationStyle = (try? c.decodeIfPresent(String.self, forKey: .dragAnimationStyle))
+            .flatMap(YapDragAnimationStyle.init(rawValue:))
         // A deck this build does not know reads as the default one.
         defaultDeckMode = (try? c.decodeIfPresent(YapKeyboardDeckMode.self, forKey: .defaultDeckMode)) ?? d.defaultDeckMode
         autoListenOnKeyboardOpen = flag(.autoListenOnKeyboardOpen, d.autoListenOnKeyboardOpen)

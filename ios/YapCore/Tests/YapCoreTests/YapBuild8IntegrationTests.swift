@@ -148,7 +148,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         )
     }
 
-    // MARK: - Keyboard: All 29 Settings Reach the Keys
+    // MARK: - Keyboard: All 31 Settings Reach the Keys
 
     /// One row per setting on Settings → Keyboard: how it is changed, and the one field of
     /// the keyboard's runtime settings that has to move with it, and with nothing else.
@@ -181,6 +181,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("glideTyping", { $0.glideTyping = false }, [\Runtime.glideTyping]),
         ("gboardGestures", { $0.gboardGestures = false }, [\Runtime.gboardGestures]),
         ("backspaceSwipeSensitivity", { $0.backspaceSwipeSensitivity = 1.6 }, [\Runtime.backspaceSwipeSensitivity]),
+        ("holdSpaceLens", { $0.holdSpaceLens = false }, [\Runtime.holdSpaceLens]),
+        ("dragAnimationStyle", { $0.dragAnimationStyle = .beads }, [\Runtime.dragAnimationStyle]),
         ("defaultDeckMode", { $0.defaultDeckMode = .voice }, [\Runtime.defaultToABC]),
         ("autoListenOnKeyboardOpen", { $0.autoListenOnKeyboardOpen = false }, [\Runtime.autoListenOnOpen]),
         ("showToolbarExtras", { $0.showToolbarExtras = false }, [\Runtime.showToolbarExtras]),
@@ -192,11 +194,12 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("glideTrailColor", { $0.glideTrailColor = .ocean }, [\Runtime.glideTrailColor])
     ]
 
-    /// Every stored field of the runtime settings, 29 of them, to see which a change moved.
+    /// Every stored field of the runtime settings, 31 of them, to see which a change moved.
     private static let runtimeFields: [PartialKeyPath<YapKeyboardRuntimeSettings>] = [
         \Runtime.autoCapitalization, \Runtime.autoCorrection, \Runtime.checkSpelling, \Runtime.predictiveBar,
         \Runtime.enableCapsLock, \Runtime.smartPunctuation, \Runtime.doubleSpacePeriod, \Runtime.adaptiveHitboxes,
         \Runtime.useAmbientContextForPredictions, \Runtime.backspaceSwipeSensitivity,
+        \Runtime.holdSpaceLens, \Runtime.dragAnimationStyle,
         \Runtime.keyboardClicks, \Runtime.hapticFeedbackEnabled, \Runtime.keyPressHaptics, \Runtime.modifierHaptics,
         \Runtime.trackpadHaptics, \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates,
         \Runtime.slideChords, \Runtime.glideTyping, \Runtime.gboardGestures, \Runtime.autoReturnToLetters,
@@ -212,7 +215,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         "keyboardClicks", "hapticFeedbackEnabled",
         "keyPressHaptics", "modifierHaptics", "trackpadHaptics", "keyCallouts", "spacebarTrackpad",
         "longPressAlternates", "slideChords", "glideTyping", "gboardGestures", "backspaceSwipeSensitivity",
-        "autoReturnToLetters", "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance",
+        "holdSpaceLens", "dragAnimationStyle", "autoReturnToLetters", "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance",
         "blendWithBottomDock", "glideTrailColor"
     ]
 
@@ -221,8 +224,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         to after: YapKeyboardRuntimeSettings
     ) -> Set<PartialKeyPath<YapKeyboardRuntimeSettings>> {
         Set(Self.runtimeFields.filter { field in
-            // Switches, and the four choices that are not: the theme, its appearance, the
-            // trail's color and how far a Delete swipe goes.
+            // Switches, and the five choices that are not: the theme, its appearance, the
+            // trail's color, how far a Delete swipe goes and what it looks like.
             (before[keyPath: field] as? AnyHashable) != (after[keyPath: field] as? AnyHashable)
         })
     }
@@ -234,10 +237,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(YapKeyboardRuntimeSettings.default.defaultToABC)
     }
 
-    func testEachOfThe29KeyboardSettingsMovesItsOwnRuntimeField() throws {
+    func testEachOfThe31KeyboardSettingsMovesItsOwnRuntimeField() throws {
         XCTAssertEqual(Self.keyboardSettings.count, YapKeyboardPreferences.userConfigurableCount)
-        XCTAssertEqual(Self.keyboardSettings.count, 29)
-        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 29)
+        XCTAssertEqual(Self.keyboardSettings.count, 31)
+        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 31)
 
         // The names are the keys the preferences are saved under: none is missing here.
         let data = try JSONEncoder().encode(YapKeyboardPreferences.default)
@@ -253,28 +256,28 @@ final class YapBuild8IntegrationTests: XCTestCase {
             XCTAssertEqual(moved(from: defaults, to: runtime), Set(setting.moved), setting.name)
         }
 
-        // Between them the 29 settings reach every field the keyboard reads.
+        // Between them the 31 settings reach every field the keyboard reads.
         XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)), Set(Self.runtimeFields))
     }
 
-    func testTheRuntimeSettingsStore29FieldsOneForEachSetting() {
-        // What the struct stores, read off it and not off a list kept here: 29, no more, and
+    func testTheRuntimeSettingsStore31FieldsOneForEachSetting() {
+        // What the struct stores, read off it and not off a list kept here: 31, no more, and
         // the Customization Studio's one value after them.
         let fields = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
         XCTAssertEqual(fields.last, "customization")
         let stored = Array(fields.dropLast())
-        XCTAssertEqual(stored.count, 29)
+        XCTAssertEqual(stored.count, 31)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
-        XCTAssertEqual(Self.runtimeFields.count, 29)
-        XCTAssertEqual(Set(Self.runtimeFields).count, 29)
+        XCTAssertEqual(Self.runtimeFields.count, 31)
+        XCTAssertEqual(Set(Self.runtimeFields).count, 31)
 
         // One setting, one field: every row names exactly one, and no two the same.
         XCTAssertTrue(Self.keyboardSettings.allSatisfy { $0.moved.count == 1 })
-        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 29)
+        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 31)
 
         // And each on its own, from a start where every other setting is already changed:
-        // putting one back moves its field back and leaves the other twenty-eight where they are.
+        // putting one back moves its field back and leaves the other thirty where they are.
         var everyChange = YapKeyboardPreferences.default
         for setting in Self.keyboardSettings {
             setting.change(&everyChange)
@@ -304,7 +307,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 useAmbientContextForPredictions: false, keyboardClicks: false, hapticFeedbackEnabled: false, keyPressHaptics: false, modifierHaptics: false,
                 trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
                 slideChords: false, glideTyping: false, gboardGestures: false,
-                backspaceSwipeSensitivity: 1.6, autoReturnToLetters: false,
+                backspaceSwipeSensitivity: 1.6, holdSpaceLens: false, dragAnimationStyle: .beads,
+                autoReturnToLetters: false,
                 defaultToABC: false, autoListenOnOpen: false, showToolbarExtras: false,
                 themeID: .porcelainSculpt, themeAppearance: .dark, blendWithBottomDock: false,
                 glideTrailColor: .ocean
@@ -2435,7 +2439,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // The key deck is in the app (for the sandbox) and the keyboard, and nowhere else.
         let deck = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent("Shared/Keyboard").path)
             .filter { $0.hasSuffix(".swift") }
-        XCTAssertEqual(deck.count, 19)
+        XCTAssertEqual(deck.count, 21)
         for file in deck + ["YapKeyboardView.swift"] {
             XCTAssertTrue(app.contains(file), file)
             XCTAssertTrue(keyboard.contains(file), file)

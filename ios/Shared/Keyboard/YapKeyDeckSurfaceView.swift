@@ -96,6 +96,10 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// Behind the letter keys, while they are blank and there is something to show there.
     private(set) var canvas: YapBlankCanvasOverlayView?
 
+    /// What is drawn over the keys while a finger drags from Delete or along Space, and what the
+    /// Lens does with one.
+    private lazy var drag = YapDragSurface(session: session) { [weak self] in self?.overlay }
+
     // What the Customization Studio and Reed add. Made the first time they are needed.
     private lazy var studioGestures = YapDeckGestures(host: self)
     private var craftLayers: YapKeycapCraftLayers?
@@ -732,10 +736,13 @@ public final class YapKeyDeckSurfaceView: UIView {
                     touchID: touchID, point: sample.location(in: self), timestamp: sample.timestamp
                 )
                 apply(arbiter.touchMoved(moved), now: sample.timestamp, prior: prior)
+                drag.moved(touchID, to: moved.point, time: moved.timestamp)
             }
         }
         // The trail is redrawn once for the whole event, however many points it brought.
         overlay?.flushTrail()
+        // The Lens waits for a finger that rests.
+        if drag.isActive { reschedule() }
     }
 
     fileprivate func fingersEnded(_ touches: Set<UITouch>) {
@@ -748,6 +755,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             if let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) {
                 let prior = arbiter.touches
                 let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
+                drag.moved(touchID, to: event.point, time: event.timestamp)
                 if !studioFinishes(event, prior: prior) {
                     liftedTouchIDs.insert(touchID)
                     apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
@@ -765,6 +773,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             guard let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
             let prior = arbiter.touches
             let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
+            drag.moved(touchID, to: event.point, time: event.timestamp)
             if !studioFinishes(event, prior: prior) {
                 liftedTouchIDs.insert(touchID)
                 apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
@@ -869,26 +878,26 @@ public final class YapKeyDeckSurfaceView: UIView {
                 session.feedback.deleteEnded()
                 backspaceDeadline = nil
 
-            case .trackpadBegan:
-                trackpadIsLive = settings.spacebarTrackpad
-                if trackpadIsLive { session.trackpadBegan(now: now) }
-            case .caretSlideBegan:
+            case .trackpadBegan(let touchID):
+                spaceBecameTrackpad(touchID, slides: false, now: now)
+            case .caretSlideBegan(let touchID):
                 // Only asked for with the trackpad switched on (`syncGestures`).
-                trackpadIsLive = settings.spacebarTrackpad
-                if trackpadIsLive { session.trackpadBegan(now: now, slides: true) }
+                spaceBecameTrackpad(touchID, slides: true, now: now)
 
-            case .backspaceSweepBegan:
+            case .backspaceSweepBegan(let touchID):
                 session.backspaceSweepBegan(now: now)
+                drag.deleteBegan(touchID, at: place(of: touchID), snapshot: arbiter.snapshot, palette: palette)
             case .backspaceSweepDelete:
                 if session.backspaceSweepDelete(now: now).events.contains(where: Self.isSweepDelete) {
-                    session.feedback.sweepDeleted()
+                    drag.wordDeleted()
                 }
             case .backspaceSweepRestore:
                 if session.backspaceSweepRestore(now: now).events.contains(where: Self.isSweepRestore) {
-                    session.feedback.sweepRestored()
+                    drag.wordRestored()
                 }
-            case .backspaceSweepEnded:
+            case .backspaceSweepEnded(let touchID):
                 session.backspaceSweepEnded(now: now)
+                drag.deleteEnded(touchID)
 
             case .glideBegan(_, let points):
                 overlay?.beginTrail(points: points, reduceMotion: palette.accessibility.reduceMotion, at: now)
@@ -909,17 +918,19 @@ public final class YapKeyDeckSurfaceView: UIView {
             case .glideCancelled:
                 overlay?.endTrail()
             case .trackpadMoved(let touchID, let deltaX):
-                guard trackpadIsLive else { break }
+                // The Lens has the finger itself, up and down as well as sideways.
+                guard trackpadIsLive, !drag.movesCursor else { break }
                 if homing != nil, let finger = arbiter.touches.first(where: { $0.id == touchID }) {
                     home(at: finger.currentPoint, now: now)
                 }
-                let result = session.trackpadMoved(deltaX: deltaX, now: now)
-                if result.trackpadStep?.firesSelectionHaptic == true {
-                    session.feedback.selectionChanged(now: now)
+                if let step = session.trackpadMoved(deltaX: deltaX, now: now).trackpadStep {
+                    drag.cursorMoved(by: step, now: now)
                 }
             case .trackpadEnded(let touchID):
                 if trackpadIsLive {
                     trackpadIsLive = false
+                    // Before the trackpad is let go of: what the Lens does is done with it.
+                    drag.spaceEnded(touchID, lifted: liftedTouchIDs.contains(touchID), now: now)
                     session.trackpadEnded(now: now)
                 } else if liftedTouchIDs.contains(touchID) {
                     // The trackpad is switched off, so a long press on Space is a Space.
@@ -952,6 +963,19 @@ public final class YapKeyDeckSurfaceView: UIView {
         restoreLayerIfDue()
         renderIfNeeded()
         reschedule()
+    }
+
+    /// Space moves the cursor from here on, under the Lens where that is switched on.
+    private func spaceBecameTrackpad(_ touchID: UInt64, slides: Bool, now: TimeInterval) {
+        trackpadIsLive = session.settings.spacebarTrackpad
+        guard trackpadIsLive else { return }
+        session.trackpadBegan(now: now, slides: slides)
+        if session.settings.holdSpaceLens, isStudied { studioGestures.canvasLatched(touchID) }
+        drag.spaceBegan(touchID, at: place(of: touchID), snapshot: arbiter.snapshot, palette: palette, now: now)
+    }
+
+    private func place(of touchID: UInt64) -> CGPoint {
+        arbiter.touches.first { $0.id == touchID }?.currentPoint ?? .zero
     }
 
     /// Types what a finger committed, minus what the user has switched off.
@@ -1002,7 +1026,9 @@ public final class YapKeyDeckSurfaceView: UIView {
             glide: session.allowsGlide,
             spaceSlide: settings.gboardGestures && settings.spacebarTrackpad,
             backspaceSweep: settings.gboardGestures && policy.allowsShadowBuffer,
-            backspaceSwipeSensitivity: settings.backspaceSwipeSensitivity
+            backspaceSwipeSensitivity: settings.backspaceSwipeSensitivity,
+            spaceHoldDelay: settings.holdSpaceLens && settings.spacebarTrackpad
+                ? YapHoldSpaceLatch.holdDelay : YapTouchArbiter.trackpadDelay
         )
         if arbiter.gestures != gestures {
             arbiter.gestures = gestures
@@ -1154,6 +1180,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         if let d = backspaceDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = idleDeadline, earliest == nil || d < earliest! { earliest = d }
         if isStudied, let d = studioGestures.nextDeadline, earliest == nil || d < earliest! { earliest = d }
+        if let d = drag.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = overlay?.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         guard let earliest else {
             timer?.fireDate = .distantFuture
@@ -1185,6 +1212,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             session.idle(now: now)
         }
         if isStudied { studioGestures.tick(now: now) }
+        drag.tick(now: now)
         overlay?.expire(now: now)
         reschedule()
     }
@@ -1201,6 +1229,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         homing?.lifted()
         session.feedback.deleteEnded()
         apply(arbiter.cancelAll(), now: now, prior: [])
+        drag.cancel()
         touchIDs.removeAll()
         liftedTouchIDs.removeAll()
         for key in Set(pressedKeys.values) {
@@ -1239,6 +1268,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         renderer.purge()
         YapArtisanKeycap.purge()
         overlay?.purge()
+        drag.purge()
         accessibilityCache = nil
         needsRender = true
         needsFullRender = true

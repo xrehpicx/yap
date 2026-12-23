@@ -139,6 +139,15 @@ public enum YapSettingsCatalog {
             keywords: ["backspace", "swipe delete", "pull left", "distance", "gentle", "balanced", "fast", "sensitive", "words"],
             page: .keyboard, keyPath: \State.keyboard.backspaceSwipeSensitivity
         ).erased(),
+        toggle("keyboard.holdSpaceLens", "Hold-Space Lens",
+               ["canvas", "space bar", "trackpad", "move cursor", "magnifier", "loupe", "move word", "gears", "fix a word"],
+               .keyboard, .primary, \.keyboard.holdSpaceLens),
+        YapSetting(
+            id: "keyboard.dragAnimation", title: "Drag & Scrub Animation",
+            keywords: ["delete", "backspace", "swipe", "space bar", "slide", "cursor", "effect", "tape", "ruler", "glass"]
+                + YapDragAnimationStyle.allCases.map(\.title),
+            page: .keyboard, keyPath: \State.keyboard.dragAnimationStyle
+        ).erased(),
         toggle("keyboard.ambientPredictions", "Use Ambient Context for Predictions",
                ["sentence", "suggestions", "dictations", "open loops", "memory", "personal"],
                .keyboard, .primary, \.keyboard.useAmbientContextForPredictions)

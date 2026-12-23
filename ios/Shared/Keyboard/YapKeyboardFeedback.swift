@@ -263,6 +263,67 @@ public final class YapKeyboardFeedbackController {
         selection.prepare()
     }
 
+    // MARK: Drags from Delete and along Space
+
+    /// A Delete swipe took out one more word, or put one back, with a feel of the style that is
+    /// drawn. The end of a sentence is heavier than the end of a word.
+    func dragDeleted(_ detent: YapDragAnimationState.Detent, style: YapDragAnimationStyle, restoring: Bool) {
+        if !restoring { click(.delete, x: 0.8) }
+        guard settings.effectiveModifierHaptics else { return }
+        strike(detent == .sentence ? .sentence : .word, style: style, softly: restoring)
+    }
+
+    /// The cursor went on under a finger on Space.
+    func dragSlid(_ detent: YapDragAnimationState.Detent, style: YapDragAnimationStyle, now: TimeInterval) {
+        guard settings.effectiveTrackpadHaptics else { return }
+        // Letters come thick and fast. The end of a sentence is never lost among them.
+        guard detent == .sentence || now - lastSelectionAt >= Self.selectionInterval else { return }
+        lastSelectionAt = now
+        strike(detent, style: style, softly: false)
+    }
+
+    private func strike(_ detent: YapDragAnimationState.Detent, style: YapDragAnimationStyle, softly: Bool) {
+        let ease: CGFloat = softly ? 0.7 : 1
+        switch (detent, style) {
+        case (.sentence, .frost):
+            medium.impactOccurred(intensity: 0.6 * ease)
+            medium.prepare()
+        case (.sentence, _):
+            medium.impactOccurred(intensity: ease)
+            medium.prepare()
+        case (_, .frost):
+            // Glass has next to no feel to it.
+            light.impactOccurred(intensity: (detent == .word ? 0.4 : 0.25) * ease)
+            light.prepare()
+        case (.word, .beads):
+            medium.impactOccurred(intensity: 0.65 * ease)
+            medium.prepare()
+        case (.word, .rule):
+            light.impactOccurred(intensity: ease)
+            light.prepare()
+        case (.word, .spool) where softly:
+            light.impactOccurred()
+            light.prepare()
+        default:
+            selection.selectionChanged()
+            selection.prepare()
+        }
+    }
+
+    /// The finger went up or down a gear in the Lens.
+    func gearChanged() {
+        guard settings.effectiveTrackpadHaptics else { return }
+        light.impactOccurred(intensity: 0.8)
+        light.prepare()
+    }
+
+    /// The Lens stopped at a doubtful word, or a word came up out of the text or went back in.
+    func canvasCaught() {
+        guard settings.effectiveTrackpadHaptics else { return }
+        medium.impactOccurred(intensity: 0.8)
+        medium.prepare()
+    }
+
     /// Delete repeated. Clicks are rate-limited, and only a move from letters to whole
     /// words is felt.
     public func deleteRepeated(now: TimeInterval, isWordTransition: Bool) {

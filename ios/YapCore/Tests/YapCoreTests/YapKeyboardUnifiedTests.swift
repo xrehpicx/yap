@@ -241,7 +241,7 @@ final class YapKeyboardUnifiedTests: XCTestCase {
     // MARK: - Settings
 
     func testTheFourNewSettingsSitSideBySide() throws {
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 29, "21, two from each of two branches, the dock switch, the trail's color and two of Build 15's")
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 31, "21, two from each of two branches, the dock switch, the trail's color and two each of Build 15's and Build 16's")
         let defaults = YapKeyboardPreferences.default
         XCTAssertTrue(defaults.glideTyping)
         XCTAssertTrue(defaults.gboardGestures)

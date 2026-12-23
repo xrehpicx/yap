@@ -8,7 +8,7 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 29 settings in `YapKeyboardPreferences` has a field of its own here, and
+/// Each of the 31 settings in `YapKeyboardPreferences` has a field of its own here, and
 /// `init(preferences:)` copies it as it was set: nothing is folded into anything else. What
 /// the Customization Studio changes comes along whole, as `customization`. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
@@ -75,6 +75,11 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var backspaceSwipeSensitivity: Double {
         didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
     }
+    /// Holding Space opens the Lens, `YapHoldSpaceCanvasEngine`, and not the plain trackpad.
+    public var holdSpaceLens: Bool
+    /// What a drag from Delete or along Space looks like. `nil` goes by the theme. Ask
+    /// `effectiveStyle` what to draw: never this alone, which may show text.
+    public var dragAnimationStyle: YapDragAnimationStyle?
 
     // MARK: Layout
 
@@ -127,6 +132,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         glideTyping: Bool = true,
         gboardGestures: Bool = true,
         backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity,
+        holdSpaceLens: Bool = true,
+        dragAnimationStyle: YapDragAnimationStyle? = nil,
         autoReturnToLetters: Bool = true,
         defaultToABC: Bool = true,
         autoListenOnOpen: Bool = true,
@@ -158,6 +165,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.glideTyping = glideTyping
         self.gboardGestures = gboardGestures
         self.backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity)
+        self.holdSpaceLens = holdSpaceLens
+        self.dragAnimationStyle = dragAnimationStyle
         self.autoReturnToLetters = autoReturnToLetters
         self.defaultToABC = defaultToABC
         self.autoListenOnOpen = autoListenOnOpen
@@ -196,7 +205,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 29 settings into 29 fields.
+    /// one for one, 31 settings into 31 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
@@ -205,7 +214,8 @@ public extension YapKeyboardRuntimeSettings {
     ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled, hapticKeyPress,
     ///                             hapticModifiers, hapticTrackpad, keyPressCallouts,
     ///                             spacebarTrackpad, longPressAlternates, slideChords,
-    ///                             glideTyping, gboardGestures, backspaceSwipeSensitivity
+    ///                             glideTyping, gboardGestures, backspaceSwipeSensitivity,
+    ///                             holdSpaceLens, dragAnimationStyle
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
     ///   Theme                     themeID, themeAppearance, blendWithBottomDock,
@@ -237,6 +247,8 @@ public extension YapKeyboardRuntimeSettings {
             glideTyping: preferences.glideTyping,
             gboardGestures: preferences.gboardGestures,
             backspaceSwipeSensitivity: preferences.backspaceSwipeSensitivity,
+            holdSpaceLens: preferences.holdSpaceLens,
+            dragAnimationStyle: preferences.dragAnimationStyle,
             autoReturnToLetters: preferences.autoReturnToLetters,
             defaultToABC: preferences.defaultDeckMode == .abc,
             autoListenOnOpen: preferences.autoListenOnKeyboardOpen,

@@ -36,7 +36,8 @@ final class YapBuild8SettingsTests: XCTestCase {
             prefs.keyboardClicks, prefs.hapticFeedbackEnabled, prefs.hapticKeyPress, prefs.hapticModifiers,
             prefs.hapticTrackpad, prefs.keyPressCallouts, prefs.spacebarTrackpad, prefs.longPressAlternates,
             prefs.slideChords, prefs.glideTyping, prefs.gboardGestures, prefs.showToolbarExtras,
-            prefs.autoReturnToLetters, prefs.blendWithBottomDock, prefs.useAmbientContextForPredictions
+            prefs.autoReturnToLetters, prefs.blendWithBottomDock, prefs.useAmbientContextForPredictions,
+            prefs.holdSpaceLens
         ] {
             XCTAssertTrue(isOn)
         }
@@ -45,6 +46,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertEqual(prefs.themeAppearance, .automatic)
         XCTAssertEqual(prefs.glideTrailColor, .themeAccent)
         XCTAssertEqual(prefs.backspaceSwipeSensitivity, 1)
+        XCTAssertNil(prefs.dragAnimationStyle, "it goes by the theme")
         XCTAssertEqual(
             prefs.autoListenOnKeyboardOpen, YapSettings().autoListenOnKeyboardAppear,
             "the same default as the setting it took over from"
@@ -64,7 +66,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             "smartPunctuation", "periodShortcut", "adaptiveHitboxes", "useAmbientContextForPredictions",
             "keyboardClicks", "hapticFeedbackEnabled", "hapticKeyPress", "hapticModifiers", "hapticTrackpad",
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
-            "glideTyping", "gboardGestures", "backspaceSwipeSensitivity",
+            "glideTyping", "gboardGestures", "backspaceSwipeSensitivity", "holdSpaceLens", "dragAnimationStyle",
             "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters",
             "themeID", "themeAppearance", "blendWithBottomDock", "glideTrailColor"
         ]
@@ -83,7 +85,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             keyboardClicks: false, hapticFeedbackEnabled: false, hapticKeyPress: false, hapticModifiers: false,
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
             slideChords: false, glideTyping: false, gboardGestures: false,
-            backspaceSwipeSensitivity: 0.7, defaultDeckMode: .voice,
+            backspaceSwipeSensitivity: 0.7, holdSpaceLens: false, dragAnimationStyle: .frost, defaultDeckMode: .voice,
             autoListenOnKeyboardOpen: false, showToolbarExtras: false,
             autoReturnToLetters: false, themeID: .bramsOrange, themeAppearance: .light, blendWithBottomDock: false,
             dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)

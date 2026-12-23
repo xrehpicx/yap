@@ -23,6 +23,7 @@ private struct YapStudioErgonomicsPage: View {
             lettersSection
             reachSection
             rowSection
+            dragSection
             spaceSection
         }
         .yapSettingsPage()
@@ -262,6 +263,54 @@ private struct YapStudioErgonomicsPage: View {
         } footer: {
             Text("Adds a key next to the space bar for something you type a lot. Space gets a little narrower.")
         }
+    }
+
+    // MARK: - Dragging
+
+    private var preferences: YapKeyboardPreferences { model.keyboardPreferences }
+
+    private var dragSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { preferences.holdSpaceLens },
+                set: { isOn in model.updateKeyboardPreferences { $0.holdSpaceLens = isOn } }
+            )) {
+                YapStudioLabel(
+                    title: "Hold-Space Lens",
+                    note: "Hold Space, or slide along it, to see your text enlarged above the keys while you move the cursor"
+                )
+            }
+            .disabled(!preferences.spacebarTrackpad)
+            .yapSettingRow("studio_hold_space_lens")
+
+            YapStudioPicker(
+                "Drag & Scrub Animation", [nil] + YapDragAnimationStyle.allCases.map(Optional.some),
+                selection: Binding(
+                    get: { preferences.dragAnimationStyle },
+                    set: { style in model.updateKeyboardPreferences { $0.dragAnimationStyle = style } }
+                ),
+                note: Self.dragNote(preferences), name: { $0?.title ?? "Match Theme" }
+            )
+            .yapSettingRow("studio_drag_animation")
+        } header: {
+            Text("Space & Delete Drags")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                if !preferences.spacebarTrackpad {
+                    Text("The Lens needs Spacebar Cursor Trackpad, in Keyboard settings.")
+                }
+                Text("In the Lens, slide sideways to move. Slide higher to go by word, clause or sentence. Rest on a word to pick it up, then slide to move it, or drag it off the top to delete it. Words that glow may be typos: flick to one, then slide up to pick another.")
+                Text("The animation shows when you drag left from ⌫ or slide along Space. With Reduce Motion, and in password and code fields, it is always Rule, which never shows your text.")
+            }
+        }
+    }
+
+    /// What the choice looks like, in a line.
+    private static func dragNote(_ preferences: YapKeyboardPreferences) -> String {
+        if let style = preferences.dragAnimationStyle { return style.detail }
+        let theme = preferences.customization.craft.colorway ?? preferences.themeID
+        let style = YapDragAnimationStyle.themeDefault(isBlankGlass: theme.isBlankGlass)
+        return "\(style.title) with this theme: \(style.detail.prefix(1).lowercased() + style.detail.dropFirst())"
     }
 
     private var hasRadialKey: Bool { layout.leftOfSpace == .radialPunctuation || layout.rightOfSpace == .radialPunctuation }
