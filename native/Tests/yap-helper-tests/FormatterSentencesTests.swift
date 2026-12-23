@@ -89,6 +89,36 @@ final class FormatterSentencesTests: XCTestCase {
         }
     }
 
+    // MARK: - `lab format --stdin`
+
+    private func lines(of input: Data, limit: Int) throws -> [String] {
+        let file = try XCTUnwrap(tmpfile())
+        defer { fclose(file) }
+        _ = input.withUnsafeBytes { fwrite($0.baseAddress, 1, $0.count, file) }
+        rewind(file)
+        var lines: [String] = []
+        while let line = try LabFormat.boundedLine(from: file, limit: limit) { lines.append(String(decoding: line, as: UTF8.self)) }
+        return lines
+    }
+
+    func testLabInputIsReadLineByLineUpToALimit() throws {
+        XCTAssertEqual(try lines(of: Data("\"one\"\n\n\"é\u{2028}\"\nlast".utf8), limit: 8), ["\"one\"", "", "\"é\u{2028}\"", "last"])
+        XCTAssertEqual(try lines(of: Data("12345678\n12345678".utf8), limit: 8), ["12345678", "12345678"], "the limit itself fits")
+        XCTAssertEqual(try lines(of: Data("\n".utf8), limit: 8), [""])
+        for input in ["123456789", "123456789\n", "1\n123456789\n2"] {
+            XCTAssertThrowsError(try lines(of: Data(input.utf8), limit: 8), input) { error in
+                guard case LabFormat.InputError.lineTooLong(limit: 8) = error else { return XCTFail("\(error)") }
+            }
+        }
+    }
+
+    func testAnEndlessLabLineStopsAtTheLimit() throws {
+        let zeros = try XCTUnwrap(fopen("/dev/zero", "r"))
+        defer { fclose(zeros) }
+        XCTAssertThrowsError(try LabFormat.boundedLine(from: zeros))
+        XCTAssertEqual(LabFormat.maxLineBytes, 256 * 1024)
+    }
+
     // MARK: - "I mean" in the neural cleanup
 
     private func kept(_ sentence: String) -> Bool? {

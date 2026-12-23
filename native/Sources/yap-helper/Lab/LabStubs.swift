@@ -8,10 +8,11 @@ import Foundation
 
 enum LabFormat {
     /// `lab format --stdin [--rules-only]`: one JSON string per line in, its formatted text as one JSON
-    /// string per line out. No LLM runs, and nothing is logged or stored. For `scripts/mine-preai-from-polish.py`.
+    /// string per line out. No LLM runs, and nothing is logged or stored. For `scripts/mine-preai-from-polish.py`,
+    /// which sends no line over 192 KiB.
     static func lines(rulesOnly: Bool) throws {
-        while let line = readLine() {
-            let said = try JSONDecoder().decode(String.self, from: Data(line.utf8))
+        while let line = try boundedLine(from: stdin) {
+            let said = try JSONDecoder().decode(String.self, from: line)
             let done = DispatchSemaphore(value: 0)
             nonisolated(unsafe) var text = said
             Task.detached {
@@ -23,6 +24,26 @@ enum LabFormat {
             done.wait()
             print(String(decoding: try JSONEncoder().encode(text), as: UTF8.self))
             fflush(stdout)
+        }
+    }
+
+    static let maxLineBytes = 256 * 1024
+
+    enum InputError: Error { case lineTooLong(limit: Int), unreadable }
+
+    /// The next line without its newline, or nil at the end. Stops reading at `limit` bytes and throws, so an
+    /// endless line is never held in memory. `readLine()` has no such limit.
+    static func boundedLine(from file: UnsafeMutablePointer<FILE>, limit: Int = maxLineBytes) throws -> Data? {
+        var line = Data()
+        while true {
+            let byte = getc(file)
+            if byte == EOF {
+                if ferror(file) != 0 { throw InputError.unreadable }
+                return line.isEmpty ? nil : line
+            }
+            if byte == 0x0A { return line }
+            guard line.count < limit else { throw InputError.lineTooLong(limit: limit) }
+            line.append(UInt8(truncatingIfNeeded: byte))
         }
     }
 
