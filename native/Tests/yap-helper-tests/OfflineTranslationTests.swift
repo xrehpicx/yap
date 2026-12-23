@@ -328,7 +328,7 @@ final class OfflineTranslationTests: XCTestCase {
         XCTAssertEqual(translator.requests, [])
     }
 
-    func testALockedMacTranslatesNoDictation() {
+    func testALockedMacTranslatesNoDictation() async throws {
         let engine = BilingualSubtitles.engine
         defer { engine.setLocked(.screen, false); engine.setLocked(.vault, false) }
         XCTAssertTrue(DictationTranslator.isMacOpen())
@@ -336,6 +336,44 @@ final class OfflineTranslationTests: XCTestCase {
         XCTAssertTrue(DictationTranslator.isMacOpen(), "Ambient's lock is not a dictation's")
         engine.setLocked(.screen, true)
         XCTAssertFalse(DictationTranslator.isMacOpen())
+
+        // Canary direct speech translation falls back to as-said when already locked or locked mid-flight.
+        let alreadyLocked = try await DirectSpeechTranslation.run(
+            windows,
+            while: { false },
+            translate: { _ in XCTFail("Must not translate while locked"); return "translated" },
+            transcribe: { "heard \($0.lowerBound)-\($0.upperBound)" })
+        XCTAssertEqual(alreadyLocked, .init(text: "heard 0-30", isTranslated: false))
+
+        let lockedDuringWindow = Flag()
+        let midFlightCanary = try await DirectSpeechTranslation.run(
+            windows,
+            while: { !lockedDuringWindow.isSet },
+            translate: { window in
+                lockedDuringWindow.set()
+                return "translated \(window.lowerBound)"
+            },
+            transcribe: { "heard \($0.lowerBound)-\($0.upperBound)" })
+        XCTAssertEqual(midFlightCanary, .init(text: "heard 0-30", isTranslated: false))
+
+        // Apple dictation translation rejects an in-flight result if the Mac locks before completion.
+        let lockedDuringApple = Flag()
+        let translator = Translator()
+        translator.during = { lockedDuringApple.set() }
+        let afterLock = await DictationTranslator.finish(
+            mañana, plan: try XCTUnwrap(plan("es")), voiceCommands: [], translator: translator,
+            while: { !lockedDuringApple.isSet })
+        XCTAssertEqual(afterLock.text, mañana)
+        XCTAssertEqual(afterLock.outcome, .failed)
+        XCTAssertNil(afterLock.historyTag)
+
+        // An already-translated Canary result is also refused by DictationTranslator.finish when locked.
+        let lockedDirect = await DictationTranslator.finish(
+            "See you tomorrow.", plan: try XCTUnwrap(plan("es", "en", .canary)), voiceCommands: [],
+            translator: Translator(), while: { false })
+        XCTAssertEqual(lockedDirect.text, "")
+        XCTAssertEqual(lockedDirect.outcome, .failed)
+        XCTAssertNil(lockedDirect.historyTag)
     }
 
     /// On macOS 15 a session comes some time after it was asked for.

@@ -97,6 +97,7 @@ extension OfflineTranslating {
                 try TranslationLeave.check(isWanted)
                 let answer = try await translate(piece.body, from: source, to: target, while: isWanted)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                try TranslationLeave.check(isWanted)
                 guard !answer.isEmpty else { throw TranslationFailure.failed }
                 translated += answer
             }
@@ -163,7 +164,9 @@ final class HostedTranslationJob {
             try check()
             if let problem = await status().problem(from: source, to: target) { throw problem }
             try check()
-            finish(.success(try await translate()))
+            let answer = try await translate()
+            try check()
+            finish(.success(answer))
         } catch {
             finish(.failure(error))
         }

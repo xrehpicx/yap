@@ -152,6 +152,7 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
             cacheOrder = []
             subtitles = [:]
             subtitleOrder = []
+            attaching = [:]
         }
     }
 
@@ -235,6 +236,7 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     }
 
     var cachedCount: Int { lock.withLock { state.cache.count } }
+    var attachingCount: Int { lock.withLock { state.attaching.values.reduce(0) { $0 + $1.count } } }
 
     // MARK: Keyboard Live Translate
 
@@ -285,34 +287,38 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     }
 
     private func translate(
-        _ request: YapTranslationRequest, for ticket: Ticket?, remembers: Bool = true
+        _ request: YapTranslationRequest, for pass: YapSubtitlePass?, remembers: Bool = true
     ) async -> Result<YapTranslation, YapTranslationFailure> {
         let generation: Int
-        switch start(request, for: ticket) {
+        switch start(request, for: pass) {
         case .answered(let result): return result
         case .ask(let current): generation = current
         }
         do {
             let answer = try await translator.translate(request) { [weak self] in
-                self?.isWanted(generation: generation, ticket: ticket) ?? false
+                self?.isWanted(generation: generation, pass: pass) ?? false
             }
-            return finish(request, answer: answer, generation: generation, ticket: ticket, remembers: remembers)
+            return finish(request, answer: answer, generation: generation, pass: pass, remembers: remembers)
         } catch {
             // Locked or superseded meanwhile comes before what the translator says went wrong.
-            let result = finish(request, answer: nil, generation: generation, ticket: ticket, remembers: false)
+            let result = finish(request, answer: nil, generation: generation, pass: pass, remembers: false)
             guard case .failure(.failed) = result, let failure = error as? YapTranslationFailure else { return result }
             return .failure(failure)
         }
     }
 
-    private func isWanted(generation: Int, ticket: Ticket?) -> Bool {
-        lock.withLock { !state.isLocked && state.generation == generation && state.isWanted(ticket) }
+    private func isWanted(generation: Int, pass: YapSubtitlePass?) -> Bool {
+        lock.withLock {
+            guard !state.isLocked, state.generation == generation else { return false }
+            return pass.map { state.isCurrent($0) } ?? true
+        }
     }
 
-    private func start(_ request: YapTranslationRequest, for ticket: Ticket?) -> Start {
+    private func start(_ request: YapTranslationRequest, for pass: YapSubtitlePass?) -> Start {
         lock.withLock {
+            if state.isLocked { return .answered(.failure(.privacyLocked)) }
+            if let pass, !state.isCurrent(pass) { return .answered(.failure(.superseded)) }
             if let problem = problem(request.source, request.target) { return .answered(.failure(problem)) }
-            guard state.isWanted(ticket) else { return .answered(.failure(.superseded)) }
             guard !request.text.isEmpty else { return .answered(.failure(.nothingToTranslate)) }
             guard request.text.count <= Self.maxCharacters else { return .answered(.failure(.tooLong)) }
             if let known = state.cache[request] {
@@ -324,11 +330,13 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     }
 
     private func finish(
-        _ request: YapTranslationRequest, answer: String?, generation: Int, ticket: Ticket?, remembers: Bool
+        _ request: YapTranslationRequest, answer: String?, generation: Int, pass: YapSubtitlePass?, remembers: Bool
     ) -> Result<YapTranslation, YapTranslationFailure> {
         lock.withLock {
             guard !state.isLocked else { return .failure(.privacyLocked) }
-            guard state.generation == generation, state.isWanted(ticket) else { return .failure(.superseded) }
+            guard state.generation == generation, pass.map({ state.isCurrent($0) }) ?? true else {
+                return .failure(.superseded)
+            }
             let translated = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !translated.isEmpty else { return .failure(.failed) }
             let translation = YapTranslation(
@@ -389,9 +397,8 @@ public final class YapOfflineTranslationEngine: @unchecked Sendable {
     /// The same, for a line that was begun earlier. Nothing is asked of the system for a pass that
     /// was taken back, and nothing is kept for one that is taken back meanwhile.
     public func attachSubtitle(_ pass: YapSubtitlePass) async -> Result<YapBilingualSubtitle, YapTranslationFailure> {
-        guard isCurrent(pass) else { return .failure(isLocked ? .privacyLocked : .superseded) }
         let turn = pass.turn
-        switch await translate(Self.request(turn.text, from: pass.source, to: pass.target), for: pass.ticket) {
+        switch await translate(Self.request(turn.text, from: pass.source, to: pass.target), for: pass) {
         case .failure(let failure): return .failure(failure)
         case .success(let translation):
             let subtitle = YapBilingualSubtitle(

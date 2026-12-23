@@ -3591,6 +3591,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                                 output.text, plan: translationPlan.after(isTranslated: transcript.isTranslated),
                                 voiceCommands: activeVoiceCommands)
                         }
+                        if transcript.isTranslated && (!DictationTranslator.isMacOpen() || translation?.isTranslated != true) {
+                            self.liveTyper.cancel()
+                            self.liveTypingFocusSnapshot = nil
+                            Inserter.disarm(self.preparedDelivery)
+                            self.preparedDelivery = nil
+                            self.phase = .idle
+                            self.hud.hide()
+                            self.refresh()
+                            return
+                        }
+                        if !DictationTranslator.isMacOpen(), translation?.isTranslated == true {
+                            translation = nil
+                        }
                         let text = translation?.text ?? output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
@@ -4155,9 +4168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.flash(symbol: notice.symbol, notice.title, detail: notice.detail, for: notice.detail == nil ? 1.2 : 2.6)
     }
 
-    /// How a take is to be translated, as the settings are now. Nil when it is not.
+    /// How a take is to be translated, as the settings are now. Nil when it is not, or when the Mac is locked.
     private func dictationTranslationPlan(model: ModelID? = nil) -> DictationTranslationPlan? {
-        DictationTranslationPlan.make(
+        guard DictationTranslator.isMacOpen() else { return nil }
+        return DictationTranslationPlan.make(
             enabled: config.dictationTranslateEnabled, source: config.dictationTranslateSource,
             target: config.dictationTranslateTarget, model: model ?? transcriber?.model ?? .fluidPro)
     }

@@ -175,11 +175,14 @@ final class YapOfflineTranslationRaceTests: XCTestCase {
         for end in endings {
             let pass = try XCTUnwrap(engine.beginSubtitle(for: said, from: hindi, to: .english))
             XCTAssertTrue(engine.isCurrent(pass))
+            XCTAssertEqual(engine.attachingCount, 1)
             end(engine)
+            XCTAssertEqual(engine.attachingCount, 0, "Global wipes and turn removal clear attaching plaintext")
             engine.setPrivacyLock(false)
             engine.setSubtitlesEnabled(true)
             XCTAssertFalse(engine.isCurrent(pass))
             guard case .failure(.superseded) = await engine.attachSubtitle(pass) else { return XCTFail("Taken") }
+            XCTAssertEqual(engine.cachedCount, 0, "A stale pass never repopulates the translation cache")
         }
         XCTAssertEqual(translator.requests, [])
         engine.setSubtitlesEnabled(false)

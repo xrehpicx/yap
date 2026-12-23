@@ -150,6 +150,9 @@ enum DictationTranslator {
         detect: (String) -> TranslationLanguage? = SpokenLanguageDetector.language(of:)
     ) async -> DictationTranslation {
         if plan.translatesInModel {
+            guard isWanted() else {
+                return DictationTranslation(text: "", target: plan.target, outcome: .failed)
+            }
             let source = plan.source ?? .english
             return DictationTranslation(
                 text: text, target: plan.target,
@@ -163,6 +166,7 @@ enum DictationTranslator {
         guard !body.isEmpty, let source = plan.source ?? detect(body), source != plan.target else {
             return result(body, .notNeeded)
         }
+        guard isWanted() else { return result(body, .failed) }
         let target = plan.target
         let answer = await TranslationDeadline.value(within: limit) { () -> Result<String, TranslationFailure> in
             do {
@@ -173,6 +177,7 @@ enum DictationTranslator {
         }
         switch answer {
         case .success(let translated)?:
+            guard isWanted() else { return result(body, .failed) }
             warmth.heard(source)
             return result(translated, .translated(from: source, inModel: false))
         case .failure(.packMissing(let language))?:
@@ -193,7 +198,9 @@ enum DirectSpeechTranslation {
 
     /// `transcribe` gets a window, or all of the take, in the language that was spoken.
     static func run(
-        _ windows: [Range<Int>], translate: (Range<Int>) async throws -> String,
+        _ windows: [Range<Int>],
+        while isWanted: @escaping @Sendable () -> Bool = DictationTranslator.isMacOpen,
+        translate: (Range<Int>) async throws -> String,
         transcribe: (Range<Int>) async throws -> String
     ) async throws -> Output {
         guard let first = windows.first, let last = windows.last else { return Output(text: "", isTranslated: false) }
@@ -203,13 +210,16 @@ enum DirectSpeechTranslation {
             Log.info("translate: the speech model \(why), writing down what was said")
             return Output(text: clean(try await transcribe(first.lowerBound..<last.upperBound)), isTranslated: false)
         }
+        guard isWanted() else { return try await asSaid("stopped because the Mac is locked") }
         var parts: [String] = []
         for window in windows {
             try Task.checkCancellation()
+            guard isWanted() else { return try await asSaid("stopped because the Mac is locked") }
             let part: String
             do { part = clean(try await translate(window)) } catch {
                 return try await asSaid("could not translate part of it")
             }
+            guard isWanted() else { return try await asSaid("stopped because the Mac is locked") }
             guard part.isEmpty else {
                 parts.append(part)
                 continue
@@ -219,6 +229,7 @@ enum DirectSpeechTranslation {
                 return try await asSaid("left out part of it")
             }
         }
+        guard isWanted() else { return try await asSaid("stopped because the Mac is locked") }
         return Output(text: parts.joined(separator: " "), isTranslated: !parts.isEmpty)
     }
 }

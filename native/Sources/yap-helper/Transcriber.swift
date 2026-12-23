@@ -894,24 +894,32 @@ actor Transcriber {
             }
         } else if let canary {
             let raw: String
-            if options != self.options, let canaryModels {
+            if options.isTranslating, let canaryModels {
+                let pair = try options.canaryLanguages()
+                let manager = options == self.options
+                    ? canary
+                    : try CanaryManager(models: canaryModels, source: pair.source, target: pair.target)
+                let listener = try CanaryManager(models: canaryModels, source: pair.source, target: pair.source)
+                let audio = samples
+                let output = try await DirectSpeechTranslation.run(
+                    TranslationAudioWindows.split(audio),
+                    while: DictationTranslator.isMacOpen,
+                    translate: { try await manager.transcribe(audio: Array(audio[$0])) },
+                    transcribe: { try await listener.transcribe(audio: Array(audio[$0])) })
+                raw = output.text
+                transcript.isTranslated = output.isTranslated
+            } else if options != self.options, let canaryModels {
                 let pair = try options.canaryLanguages()
                 let manager = try CanaryManager(models: canaryModels, source: pair.source, target: pair.target)
-                if options.isTranslating {
-                    let listener = try CanaryManager(models: canaryModels, source: pair.source, target: pair.source)
-                    let audio = samples
-                    let output = try await DirectSpeechTranslation.run(
-                        TranslationAudioWindows.split(audio),
-                        translate: { try await manager.transcribe(audio: Array(audio[$0])) },
-                        transcribe: { try await listener.transcribe(audio: Array(audio[$0])) })
-                    raw = output.text
-                    transcript.isTranslated = output.isTranslated
-                } else {
-                    raw = try await manager.transcribe(audio: samples)
-                }
+                raw = try await manager.transcribe(audio: samples)
+            } else if self.options.isTranslating {
+                guard DictationTranslator.isMacOpen() else { throw CancellationError() }
+                let translated = try await canary.transcribe(audio: samples)
+                guard DictationTranslator.isMacOpen() else { throw CancellationError() }
+                raw = translated
+                transcript.isTranslated = true
             } else {
                 raw = try await canary.transcribe(audio: samples)
-                transcript.isTranslated = self.options.isTranslating
             }
             lastInferenceAt = Date()
             transcript.text = raw
