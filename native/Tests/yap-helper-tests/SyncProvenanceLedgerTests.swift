@@ -382,6 +382,59 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         XCTAssertEqual(people, [])
     }
 
+    /// Neither of these changes a voice, so neither would have to read them to go through.
+    private func assertNothingIsDecidedWithoutReadableVoices(
+        _ arguments: [String], line: UInt = #line, then check: (SyncLedgerItem) -> Void
+    ) throws {
+        VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
+        let receipt = try XCTUnwrap(try ledger.history().first)
+        let item = receipt.items[0].id
+        let lines = try Data(contentsOf: ledgerFile)
+        let file = SpeakerVoiceprintStore.fileURL(root: root)
+        let caller = CLICaller(environment: [:], isInteractiveTTY: { true })
+        func decide() throws {
+            _ = try SyncCLI.execute(
+                [arguments[0], receipt.syncId, "--item", item] + arguments.dropFirst(), ledger: ledger, targets: targets, caller: caller)
+        }
+        func refuses(_ why: String) throws {
+            XCTAssertThrowsError(try decide(), why, line: line) {
+                XCTAssertTrue("\($0) \($0.localizedDescription)".contains("Voice IDs on this Mac cannot be read"), "\($0)", line: line)
+            }
+            XCTAssertEqual(try Data(contentsOf: ledgerFile), lines, why, line: line)
+            XCTAssertEqual(try ledger.history(), [receipt], why, line: line)
+        }
+        try Data("not json".utf8).write(to: file)
+        try refuses("damaged")
+        XCTAssertEqual(try Data(contentsOf: file), Data("not json".utf8), line: line)
+        try Data("[]".utf8).write(to: file)
+        setMode(0, file)
+        try refuses("no permission")
+        setMode(0o600, file)
+
+        try decide()
+        check(try ledger.show(receipt.syncId).items[0])
+    }
+
+    func testAnAgentsViewOfAPersonIsNotNotedWhileVoiceIDsCannotBeRead() throws {
+        try assertNothingIsDecidedWithoutReadableVoices(["accept", "--by", "codex"]) {
+            XCTAssertEqual($0.recommendation?.keep, true)
+            XCTAssertEqual($0.status, .needsReview)
+        }
+    }
+
+    func testAnAgentsViewAgainstAPersonIsNotNotedWhileVoiceIDsCannotBeRead() throws {
+        try assertNothingIsDecidedWithoutReadableVoices(["reject", "--by", "codex", "--reason", "not her"]) {
+            XCTAssertEqual($0.recommendation?.keep, false)
+            XCTAssertEqual($0.status, .needsReview)
+        }
+    }
+
+    func testAHeldPersonIsNotTurnedDownWhileVoiceIDsCannotBeRead() throws {
+        try assertNothingIsDecidedWithoutReadableVoices(["reject", "--by", "user"]) {
+            XCTAssertEqual($0.status, .reverted)
+        }
+    }
+
     func testVoiceIDsThatBecomeUnreadableHalfwayAreNotTakenForPutBack() throws {
         VoiceprintSyncEngine.receive([card("Priya", 1)], from: mac, accepted: false, root: root, ledger: ledger)
         let held = try XCTUnwrap(try ledger.history().first)

@@ -187,14 +187,19 @@ struct SyncLedgerTargets {
         do { return try current(item) == value } catch { return false }
     }
 
-    /// A person is found by the profile the change is about, or by name when it would be a new one.
-    private func person(_ item: SyncLedgerItem) throws -> SpeakerVoiceprintStore.Entry? {
-        let entries: [SpeakerVoiceprintStore.Entry]
+    /// Everybody with a Voice ID. Throws when that cannot be told.
+    @discardableResult
+    func readVoices() throws -> [SpeakerVoiceprintStore.Entry] {
         do {
-            entries = try SpeakerVoiceprintStore.loadThrowing(root: meetingsRoot)
+            return try SpeakerVoiceprintStore.loadThrowing(root: meetingsRoot)
         } catch {
             throw SyncLedgerError.unreadableVoices
         }
+    }
+
+    /// A person is found by the profile the change is about, or by name when it would be a new one.
+    private func person(_ item: SyncLedgerItem) throws -> SpeakerVoiceprintStore.Entry? {
+        let entries = try readVoices()
         let known = [item.proposed, item.before].compactMap { $0 }
             .compactMap { Self.decode(SpeakerVoiceprintStore.Entry.self, $0)?.id }
         return entries.first { known.contains($0.id) }
@@ -741,6 +746,9 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 items?.contains(item.id) ?? (item.kind.isRevertible && !isSettled(item, keep: keep))
             }
             guard !picked.isEmpty else { throw SyncLedgerError.nothingToDo("nothing in \(id) is left to \(keep ? "keep" : "revert")") }
+            // Nothing is decided about a person, not even noted or turned down, while nobody can tell
+            // who is in the Voice IDs.
+            if picked.contains(where: \.kind.isPerson) { try targets.readVoices() }
             if let expectedBase {
                 // Checked for all of them before anything is touched.
                 for item in picked {
