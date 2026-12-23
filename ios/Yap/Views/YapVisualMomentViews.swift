@@ -3,9 +3,9 @@ import SwiftUI
 import UIKit
 import YapCore
 
-// How a photo taken in Yap is drawn outside the camera: its thumbnail, its row in the
-// Ambient timeline, the page that shows it at full size, and the strip of a day's photos in
-// Vibes.
+// How a photo taken in Yap is drawn outside the camera: its thumbnail, the page that shows it
+// at full size, and the strip of a day's photos in Vibes. Its row in the Ambient timeline is
+// `AmbientRailRow`'s.
 //
 // Privacy Lock hides summaries, and a photo follows the turn next to it: its text stays out
 // of Catch-Up and its day's photos out of Vibes, while the Ambient timeline, which shows
@@ -74,28 +74,6 @@ extension YapVisualMoment {
     }
 }
 
-/// `Whiteboard`, `Slide`, `Photo` or `Cover`: the same quiet capsule a turn's mood gets.
-struct YapVisualKindPill: View {
-    let kind: YapVisualMomentKind
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: kind.symbolName)
-                .imageScale(.small)
-            Text(kind.displayLabel)
-                .lineLimit(1)
-        }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(kind.displayLabel)
-        .accessibilityIdentifier("visual_kind_pill")
-    }
-}
-
 /// Marks the photo that is its day's Vibes cover. The one place a photo shows Yap's orange:
 /// it marks a selection, as it does on the tab bar.
 ///
@@ -133,137 +111,6 @@ struct YapRealPhotoBadge: View {
             .background(.black.opacity(0.45), in: Circle())
             .padding(7)
             .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Timeline Row
-
-/// A photo in the Ambient timeline: thumbnail, kind, what was read or said, and its actions.
-struct YapVisualMomentRow: View {
-    let moment: YapVisualMoment
-
-    @EnvironmentObject private var model: YapAppModel
-    @ObservedObject private var visual = YapVisualCaptureService.shared
-    @State private var isShowingDetail = false
-
-    /// What Copy puts on the clipboard: the caption and the text in the photo.
-    private var copyableText: String? {
-        let parts = [moment.trimmedCaption, moment.trimmedOCRText].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            YapVisualThumbnail(moment: moment)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline) {
-                    YapVisualKindPill(kind: moment.kind)
-                    // A photo taken as a cover says so in its kind. With "Real-Photo Day
-                    // Covers" off it is marked as well, as any cover is: hidden.
-                    if moment.useAsDayCover, moment.kind != .dayCover || !showsPhotoCovers {
-                        YapVibesCoverMark(isShownInVibes: showsPhotoCovers)
-                    }
-                    Spacer(minLength: 4)
-                    Text(moment.timelineLabel)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                text
-            }
-        }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            isShowingDetail = true
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint("Shows the photo")
-        .accessibilityIdentifier("ambient_visual_row")
-        .sheet(isPresented: $isShowingDetail) {
-            YapVisualMomentDetailView(momentID: moment.id)
-                .environmentObject(model)
-        }
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                visual.delete(moment)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-        }
-        .swipeActions(edge: .leading) {
-            // A swipe has room for a title and nothing else, so it is not offered where
-            // the title alone would promise a cover that Vibes is not going to show.
-            if YapPhotoCoverCopy.offersSwipe(isCover: moment.useAsDayCover, useRealPhotoDayCovers: showsPhotoCovers) {
-                coverButton
-                    .tint(Color(uiColor: .systemGray))
-            }
-        }
-        .contextMenu {
-            coverButton
-            if let copyableText {
-                Button {
-                    model.copyToClipboard(copyableText)
-                } label: {
-                    Label("Copy Text", systemImage: "doc.on.doc")
-                }
-            }
-            Button(role: .destructive) {
-                visual.delete(moment)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-        }
-    }
-
-    /// "Real-Photo Day Covers": off, Vibes shows no photo as a cover.
-    private var showsPhotoCovers: Bool {
-        model.settings.useRealPhotoDayCovers
-    }
-
-    private var coverButton: some View {
-        Button {
-            YapHaptics.light()
-            visual.setDayCover(moment, !moment.useAsDayCover)
-        } label: {
-            Label {
-                Text(moment.useAsDayCover ? "Remove as Vibes Cover" : "Set as Vibes Cover")
-                // In the menu, the line under the title: the choice is kept, and Vibes
-                // does not show it while the switch is off.
-                if !showsPhotoCovers, !moment.useAsDayCover {
-                    Text(YapPhotoCoverCopy.offNote)
-                }
-            } icon: {
-                Image(systemName: moment.useAsDayCover ? "minus.circle" : "sparkles")
-            }
-        }
-        .accessibilityHint(showsPhotoCovers || moment.useAsDayCover ? "" : YapPhotoCoverCopy.offExplanation)
-        .accessibilityIdentifier("ambient_visual_cover_action")
-    }
-
-    @ViewBuilder
-    private var text: some View {
-        if let caption = moment.trimmedCaption {
-            Text(caption)
-                .font(.body)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("ambient_visual_caption")
-        }
-        if let ocr = moment.trimmedOCRText {
-            Text(YapVisualOCRText.preview(ocr))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("ambient_visual_ocr")
-        } else if visual.readingIDs.contains(moment.id) {
-            Text("Reading text…")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-        }
     }
 }
 
@@ -310,7 +157,7 @@ struct YapVisualMomentDetailView: View {
                     )
                 }
             }
-            .background(YapTheme.background)
+            .background(YapEditorialPalette.canvas.ignoresSafeArea())
             .navigationTitle(isPrivacyLocked ? "Photo" : visual.moment(momentID)?.displayLabel ?? "Photo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -496,6 +343,8 @@ struct YapVisualMomentDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        // The page's own paper or charcoal shows between the sections, not the system's gray.
+        .scrollContentBackground(.hidden)
         .task(id: moment.imageFilename) {
             image = await YapVisualImageLoader.shared.image(
                 filename: moment.imageFilename, maxPixel: YapVisualImageProcessor.maxLongEdge

@@ -1,9 +1,9 @@
 import SwiftUI
 import YapCore
 
-/// Settings → Ambient & Meetings: the Catch-Up window, when Ambient Listening starts by
-/// itself, whether a meeting's audio is kept, what a paired Mac's session shows here,
-/// alerts, and Privacy Lock.
+/// Settings → Ambient & Meetings: the Catch-Up window and when Ambient Listening starts by
+/// itself, Privacy Lock, alerts, whether a meeting's audio is kept, and under Fine-Tune what
+/// happens after a call and what a paired Mac's session shows here.
 struct AmbientSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -11,10 +11,10 @@ struct AmbientSettingsView: View {
     var body: some View {
         Form {
             captureSection
-            meetingAudioSection
-            alertsSection
-            fineTuneSection
             privacySection
+            alertsSection
+            meetingAudioSection
+            fineTuneSection
         }
         .yapSettingsPage()
         .navigationTitle("Ambient & Meetings")
@@ -41,6 +41,60 @@ struct AmbientSettingsView: View {
             Text("Capture & Catch-Up")
         } footer: {
             Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done.")
+        }
+    }
+
+    // MARK: - Privacy
+
+    private var privacySection: some View {
+        Section {
+            // The same switch as in Privacy & Data. It goes through the model, which stops
+            // a summary being read aloud and redraws Live Activities the moment it is on.
+            Toggle("Privacy Lock", isOn: Binding(
+                get: { model.settings.privacyLockEnabled },
+                set: { model.setPrivacyLockEnabled($0) }
+            ))
+            .accessibilityIdentifier("ambient_settings_privacy_lock")
+
+            NavigationLink(value: YapSettingsRoute.privacy) {
+                YapRowLabel("Privacy & Data", systemImage: "lock.shield")
+            }
+            .accessibilityIdentifier("ambient_settings_privacy_link")
+        } header: {
+            Text("Privacy")
+        } footer: {
+            Text(YapPrivacyLock.explanation)
+        }
+    }
+
+    // MARK: - Alerts & Mentions
+
+    private var alertsSection: some View {
+        Section {
+            NavigationLink {
+                AmbientAlertsView()
+            } label: {
+                LabeledContent {
+                    Text(alertsSummary)
+                } label: {
+                    YapRowLabel("Sound & Mention Notifications", systemImage: "bell.badge")
+                }
+            }
+            .accessibilityIdentifier("settings_ambient_alerts")
+        } header: {
+            Text("Alerts & Mentions")
+        } footer: {
+            Text("A notification when your name or a sound like the doorbell is heard while Yap is listening.")
+        }
+    }
+
+    private var alertsSummary: String {
+        let alerts = model.settings.ambientAlerts
+        switch (alerts.mentionAlertsEnabled, alerts.soundAlertsEnabled) {
+        case (true, true): return "On"
+        case (true, false): return "Mentions"
+        case (false, true): return "Sounds"
+        case (false, false): return "Off"
         }
     }
 
@@ -81,60 +135,6 @@ struct AmbientSettingsView: View {
                     ? "Mirroring shows a Live Activity on your Lock Screen and in the Dynamic Island while a paired Mac is listening or recording a meeting."
                     : "With a paired Mac, mirroring shows a Live Activity on your Lock Screen and in the Dynamic Island while that Mac is listening or recording a meeting.")
             }
-        }
-    }
-
-    // MARK: - Alerts & Mentions
-
-    private var alertsSection: some View {
-        Section {
-            NavigationLink {
-                AmbientAlertsView()
-            } label: {
-                LabeledContent {
-                    Text(alertsSummary)
-                } label: {
-                    YapRowLabel("Sound & Mention Notifications", systemImage: "bell.badge")
-                }
-            }
-            .accessibilityIdentifier("settings_ambient_alerts")
-        } header: {
-            Text("Alerts & Mentions")
-        } footer: {
-            Text("A notification when your name or a sound like the doorbell is heard while Yap is listening.")
-        }
-    }
-
-    private var alertsSummary: String {
-        let alerts = model.settings.ambientAlerts
-        switch (alerts.mentionAlertsEnabled, alerts.soundAlertsEnabled) {
-        case (true, true): return "On"
-        case (true, false): return "Mentions"
-        case (false, true): return "Sounds"
-        case (false, false): return "Off"
-        }
-    }
-
-    // MARK: - Privacy
-
-    private var privacySection: some View {
-        Section {
-            // The same switch as in Privacy & Data. It goes through the model, which stops
-            // a summary being read aloud and redraws Live Activities the moment it is on.
-            Toggle("Privacy Lock", isOn: Binding(
-                get: { model.settings.privacyLockEnabled },
-                set: { model.setPrivacyLockEnabled($0) }
-            ))
-            .accessibilityIdentifier("ambient_settings_privacy_lock")
-
-            NavigationLink(value: YapSettingsRoute.privacy) {
-                YapRowLabel("Privacy & Data", systemImage: "lock.shield")
-            }
-            .accessibilityIdentifier("ambient_settings_privacy_link")
-        } header: {
-            Text("Privacy")
-        } footer: {
-            Text(YapPrivacyLock.explanation)
         }
     }
 }

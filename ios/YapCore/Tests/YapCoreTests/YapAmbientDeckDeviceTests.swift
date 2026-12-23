@@ -519,6 +519,66 @@ final class YapAmbientDeckDeviceTests: XCTestCase {
         XCTAssertTrue(tab.contains("remote.macID != model.ambientDeckDevice.macID"), "no card for the Mac on the deck")
     }
 
+    // MARK: - Console, Journal, Dock
+
+    /// The console is a few lines high: the navigation bar is the housing's until it has gone
+    /// by, and the tab bar would never be, which is why the page with a dock holds it.
+    func testAShortConsoleHoldsTheTopBarUntilItHasGoneBy() {
+        func edges(_ offset: Double) -> YapDeckEdges {
+            YapDeckEdges(offset: offset, viewport: 674, deckHeight: 114, lip: 24)
+        }
+        XCTAssertEqual(edges(0), YapDeckEdges(coversTop: true, coversBottom: false))
+        XCTAssertEqual(edges(120), YapDeckEdges(coversTop: true, coversBottom: false))
+        XCTAssertEqual(edges(130), YapDeckEdges(coversTop: false, coversBottom: false))
+    }
+
+    func testTheAmbientTabIsAConsoleAJournalAndADock() throws {
+        let tab = try source("Yap/Views/AmbientTabView.swift")
+        XCTAssertTrue(tab.contains("deckHeight: deckHeight, holdsTabBar: true)"))
+        // The dock is inside the bars: the housing goes on from it under the tab bar.
+        let dock = try XCTUnwrap(tab.range(of: ".safeAreaInset(edge: .bottom, spacing: 0) { dock }"))
+        let bars = try XCTUnwrap(tab.range(of: ".yapDeckScrollBars(deck,"))
+        XCTAssertLessThan(dock.lowerBound, bars.lowerBound)
+        // Nothing makes the console as tall as the screen: the day begins under it.
+        let deck = try source("Yap/Views/YapAmbientDeckView.swift")
+        XCTAssertFalse(tab.contains("viewportHeight"))
+        XCTAssertFalse(deck.contains("viewportHeight"))
+        for id in [
+            "ambient_search_button", "ambient_search_field", "ambient_status_message", "ambient_lock_banner",
+            "ambient_privacy_lock_toggle", "ambient_open_settings", "ambient_more_menu", "ambient_rail",
+        ] {
+            XCTAssertTrue(tab.contains("\"\(id)\""), id)
+        }
+        for id in [
+            "ambient_deck", "ambient_deck_status", "ambient_deck_clock", "ambient_deck_counts", "ambient_deck_live_line",
+            "ambient_deck_visual", "ambient_deck_link", "ambient_route", "ambient_device_switcher", "ambient_dock",
+            "ambient_toggle_button", "ambient_open_meeting_button", "ambient_mac_toggle_button", "ambient_mark_moment_button",
+            "ambient_snap_button", "ambient_open_catchup_button", "ambient_rec_meeting_button",
+        ] {
+            XCTAssertTrue(deck.contains("\"\(id)\""), id)
+        }
+        let rows = try source("Yap/Views/AmbientTimelineRows.swift")
+        for id in ["ambient_row_bookmark", "ambient_visual_sync", "ambient_meeting_row", "ambient_meeting_open", "ambient_quiet_row"] {
+            XCTAssertTrue(rows.contains("\"\(id)\""), id)
+        }
+    }
+
+    /// Why nothing is being heard was only said on a pane with no lines on it, and there
+    /// nearly always were some.
+    func testAPausedConsoleSaysWhyWhateverElseIsOnIt() throws {
+        let deck = try source("Yap/Views/YapAmbientDeckView.swift")
+        XCTAssertTrue(deck.contains("\"Paused · the microphone is in use elsewhere\""))
+        let start = try XCTUnwrap(deck.range(of: "private var conversation: some View {"))
+        let end = try XCTUnwrap(deck[start.upperBound...].range(of: "private var turns: some View {"))
+        let pane = deck[start.upperBound..<end.lowerBound]
+        let reason = try XCTUnwrap(pane.range(of: "pauseLine"))
+        let lines = try XCTUnwrap(pane.range(of: "if data.lines.isEmpty {"))
+        XCTAssertLessThan(reason.lowerBound, lines.lowerBound)
+        // One view hears the meter: five readings a second redraw a strip, not the console.
+        XCTAssertEqual(deck.components(separatedBy: "@ObservedObject private var meter").count - 1, 1)
+        XCTAssertFalse(deck.contains("repeatForever"))
+    }
+
     private func source(_ path: String) throws -> String {
         let ios = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

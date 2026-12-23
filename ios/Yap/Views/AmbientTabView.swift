@@ -8,20 +8,23 @@ private struct AmbientLinkRequest: Equatable {
     var reset: Int
 }
 
-/// The Ambient tab: the deck that says what is being heard right now, and under it one day
-/// of what was heard, as a timeline. Meetings is the first tab, and the one Yap opens on.
+/// The Ambient tab: what is being heard right now, one day of what was heard, and the keys.
+/// Meetings is the first tab, and the one Yap opens on.
 ///
-///   Deck         the first screen: the platter or the screen of the housing chosen in
-///                Settings, the newest line, the newest photo, and Record, Mark, Camera,
-///                Catch-Up (`YapAmbientDeckView`)
-///   Crown        the day's cover washed across the top of the timeline
-///   Day          the sleeve with the date, a step to the day before and after, the day's count
+///   Console      what is going on and the newest of it, on the housing chosen in Settings
+///                (`YapAmbientDeckView`)
 ///   Notes        why the microphone could not be taken, and the Mac the audio goes to
-///   A paired Mac's session, only while one is running
-///   Filter       All · Bookmarked · Visuals
-///   Scrubber     the day from left to right: moments, meetings, and now
-///   Rail         moments, photos and meetings down a hairline, quiet stretches between them,
-///                and why nothing was recorded where Yap knows ("On a call · 12 min")
+///   Journal      the day, as a timeline:
+///     Crown      the day's cover washed across the top of it
+///     Day        the sleeve with the date, the day's count, and a step to the day before
+///                and after
+///     A paired Mac's session, only while one is running
+///     Filter     All · Bookmarked · Visuals, and Search
+///     Scrubber   the day from left to right: moments, meetings, and now
+///     Rail       moments, photos and meetings down a hairline, quiet stretches between
+///                them, and why nothing was recorded where Yap knows ("On a call · 12 min")
+///   Dock         pinned over the tab bar: Mark, Camera, Listen, Catch-Up, Meeting
+///                (`YapAmbientDockView`)
 ///
 /// A meeting is recorded on the Meetings tab. Here it is one row that leads to it.
 struct AmbientTabView: View {
@@ -41,7 +44,7 @@ struct AmbientTabView: View {
     /// The photo the Visual Notes widget was tapped on, or one tapped on the rail.
     @State private var openedPhoto: OpenedPhoto?
     @State private var toast: String?
-    /// Without its lip. It changes with the page's own height, not as the page scrolls.
+    /// Without its lip. It changes with what is on the console, not as the page scrolls.
     @State private var deckHeight: CGFloat = 0
 
     private struct OpenedPhoto: Identifiable {
@@ -153,7 +156,7 @@ struct AmbientTabView: View {
 
     // MARK: - Page
 
-    /// Where the timeline begins, under the deck: Search brings it to the top.
+    /// Where the timeline begins, under the console: Search brings it to the top.
     private static let timelineAnchor = "ambient-timeline"
     private static let deckAnchor = "ambient-deck"
 
@@ -165,17 +168,9 @@ struct AmbientTabView: View {
         return GeometryReader { viewport in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                // The deck is the whole of the first screen, edge to edge.
+                // Edge to edge, and only as tall as what it says: the day begins under it.
                 YapAmbientDeckView(
-                    viewportHeight: viewport.size.height,
                     onOpenVisual: { openedPhoto = OpenedPhoto(id: $0.id) },
-                    onSearch: hasTimeline && !isPrivacyLocked ? {
-                        withAnimation(.snappy(duration: 0.25)) {
-                            isSearching = true
-                            scroller.scrollTo(Self.timelineAnchor, anchor: .top)
-                        }
-                        searchFocused = true
-                    } : nil,
                     onToast: show,
                     onHeight: { deckHeight = $0 }
                 )
@@ -185,6 +180,8 @@ struct AmbientTabView: View {
                 // Over the page it stands on, so its shadow falls on what comes next.
                 .zIndex(1)
                 .id(Self.deckAnchor)
+
+                captureNotes
 
                 AmbientDayHeader(
                     dayKey: dayKey,
@@ -202,7 +199,7 @@ struct AmbientTabView: View {
                     },
                     onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
                 )
-                .padding(.top, 30)
+                .padding(.top, 14)
                 // The day's cover, washed across the top of its timeline. It rises out of
                 // the canvas under the deck, and has no edge of its own against it.
                 .background(alignment: .top) {
@@ -219,9 +216,6 @@ struct AmbientTabView: View {
                 }
                 .id(Self.timelineAnchor)
 
-                statusNotes
-                    .padding(.top, 12)
-
                 // Not for the Mac that is on the deck already. A tap puts it there.
                 if let remote = model.remoteMacSession, remote.macID != model.ambientDeckDevice.macID {
                     YapRemoteMacSessionCard(session: remote)
@@ -231,17 +225,25 @@ struct AmbientTabView: View {
                         .padding(.top, 14)
                 }
 
-                filterBar(day)
-                    .padding(.top, 18)
+                if isSearching {
+                    searchField
+                        .padding(.top, 14)
+                }
+
+                filterBar(day, scroller: scroller)
+                    .padding(.top, isSearching ? 4 : 10)
 
                 if isSearching, let found = library.ambient.found {
                     searchResults(found)
                 } else {
-                    if !day.isEmpty || dayKey == todayKey && model.isAmbientListening {
+                    let isLive = dayKey == todayKey && model.isAmbientListening
+                    // One or two things are a glance down the rail. It takes a few for the
+                    // strip to say more than they do.
+                    if isLive || day.items.filter({ !$0.isQuiet }).count >= 3 {
                         AmbientDayScrubber(
                             dayKey: dayKey,
                             items: day.items,
-                            isLive: dayKey == todayKey && model.isAmbientListening,
+                            isLive: isLive,
                             accent: scrubberAccent(vibesDay)
                         ) { id in
                             withAnimation(.snappy(duration: 0.3)) {
@@ -249,8 +251,13 @@ struct AmbientTabView: View {
                                 scroller.scrollTo(id, anchor: .top)
                             }
                         }
-                        .frame(height: 46)
-                        .padding(.top, 14)
+                        .frame(height: AmbientDayScrubber.height)
+                        .padding(.top, 8)
+                    }
+
+                    if isPrivacyLocked, day.hasWords {
+                        lockBanner
+                            .padding(.top, 14)
                     }
 
                     let rows = library.ambient.rows(on: dayKey, filter: filter)
@@ -269,8 +276,11 @@ struct AmbientTabView: View {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
-        // The bars are the housing's only while the housing is against them.
-        .yapDeckScrollBars(deck, viewport: viewport.size.height, deckHeight: deckHeight)
+        // Before the bars: the housing goes on from the dock under the tab bar.
+        .safeAreaInset(edge: .bottom, spacing: 0) { dock }
+        // The navigation bar is the housing's only while the housing is under it. The tab
+        // bar always has the dock over it.
+        .yapDeckScrollBars(deck, viewport: viewport.size.height, deckHeight: deckHeight, holdsTabBar: true)
         }
         .background {
             YapEditorialPalette.canvas.ignoresSafeArea()
@@ -282,13 +292,10 @@ struct AmbientTabView: View {
                 moreMenu
             }
         }
-        .overlay(alignment: .top) {
-            if let toast {
-                YapEditorialToast(message: toast)
-                    .padding(.top, 6)
-            }
+        // What the lock hides is not searched either.
+        .onChange(of: isPrivacyLocked) { _, locked in
+            if locked { endSearch() }
         }
-        .animation(.snappy(duration: 0.2), value: toast)
         .sheet(isPresented: $model.isShowingCatchUpSheet) {
             QuickCatchUpSheetView()
                 .environmentObject(model)
@@ -323,6 +330,32 @@ struct AmbientTabView: View {
         }
     }
 
+    // MARK: - Dock
+
+    /// The keys, and just over them what one of them did. While something is typed into the
+    /// search field the keyboard is where they were, and they are not stacked on top of it.
+    private var dock: some View {
+        VStack(spacing: 0) {
+            if !searchFocused {
+                YapAmbientDockView(onToast: show)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .top) {
+            // No height of its own at the dock's top edge, so it stands on it.
+            VStack(spacing: 0) {
+                if let toast {
+                    YapEditorialToast(message: toast)
+                        .fixedSize()
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .offset(y: 8)))
+                }
+            }
+            .frame(height: 0, alignment: .bottom)
+        }
+        .animation(.snappy(duration: 0.2), value: toast)
+    }
+
     // MARK: - Status
 
     /// What Yap is doing, which decides what the bar says and offers.
@@ -337,39 +370,28 @@ struct AmbientTabView: View {
         return model.isAmbientListening ? .ambient : .idle
     }
 
-    /// What the deck has no room for: the search field, why the microphone could not be
-    /// taken, and that the audio goes to a paired Mac, when it does.
-    private var statusNotes: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if isSearching {
-                YapEditorialSearchField(
-                    prompt: "Search what was heard",
-                    text: query,
-                    isFocused: $searchFocused,
-                    onCancel: {
-                        library.searchAmbient(for: "")
-                        searchFocused = false
-                        withAnimation(.snappy(duration: 0.2)) { isSearching = false }
-                    }
-                )
-                .transition(.opacity.combined(with: .move(edge: .top)))
-                .accessibilityIdentifier("ambient_search_field")
+    /// Directly under the console, where they are seen without scrolling: why the microphone
+    /// could not be taken, and that the audio goes to a paired Mac, when it does.
+    @ViewBuilder
+    private var captureNotes: some View {
+        if model.ambientStatusMessage != nil || streamingLine != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                if let message = model.ambientStatusMessage {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .font(.yap(13, relativeTo: .footnote))
+                        .foregroundStyle(YapTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("ambient_status_message")
+                }
+                if let streamingLine {
+                    Text(streamingLine)
+                        .font(.yap(12, relativeTo: .caption1))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-
-            if let message = model.ambientStatusMessage {
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .font(.yap(13, relativeTo: .footnote))
-                    .foregroundStyle(YapTheme.danger)
-                    .accessibilityIdentifier("ambient_status_message")
-            }
-            if let streamingLine {
-                Text(streamingLine)
-                    .font(.yap(12, relativeTo: .caption1))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .padding(.top, 14)
         }
-        .animation(.snappy(duration: 0.2), value: captureState)
     }
 
     /// Where the audio goes, when it leaves this iPhone. While it stays here there is
@@ -384,26 +406,102 @@ struct AmbientTabView: View {
         }
     }
 
+    // MARK: - Search
+
+    private var searchField: some View {
+        YapEditorialSearchField(
+            prompt: "Search what was heard",
+            text: query,
+            isFocused: $searchFocused,
+            onCancel: endSearch
+        )
+        .transition(.opacity.combined(with: .move(edge: .top)))
+        .accessibilityIdentifier("ambient_search_field")
+    }
+
+    private func beginSearch(scroller: ScrollViewProxy) {
+        withAnimation(.snappy(duration: 0.25)) {
+            isSearching = true
+            scroller.scrollTo(Self.timelineAnchor, anchor: .top)
+        }
+        searchFocused = true
+    }
+
+    private func endSearch() {
+        library.searchAmbient(for: "")
+        searchFocused = false
+        withAnimation(.snappy(duration: 0.2)) { isSearching = false }
+    }
+
     // MARK: - Filter
 
-    /// "All   Bookmarked 3   Visuals 2" over a rule the chosen word sits on.
-    private func filterBar(_ day: YapAmbientDay) -> some View {
+    /// "All   Bookmarked 3   Visuals 2" over a rule the chosen word sits on, and Search at
+    /// the end of it. With Privacy Lock on there is nothing to search.
+    private func filterBar(_ day: YapAmbientDay, scroller: ScrollViewProxy) -> some View {
         HStack(spacing: 20) {
-            YapTextFilterTab(title: "All", selected: filter == .all) {
+            AmbientFilterTab(title: "All", selected: filter == .all) {
                 withAnimation(.snappy(duration: 0.2)) { filter = .all }
             }
             .accessibilityIdentifier("ambient_filter_all")
-            YapTextFilterTab(title: "Bookmarked", count: day.bookmarkedCount, selected: filter == .bookmarked) {
+            AmbientFilterTab(title: "Bookmarked", count: day.bookmarkedCount, selected: filter == .bookmarked) {
                 withAnimation(.snappy(duration: 0.2)) { filter = .bookmarked }
             }
             .accessibilityIdentifier("ambient_filter_bookmarked")
-            YapTextFilterTab(title: "Visuals", count: day.visualCount, selected: filter == .visuals) {
+            AmbientFilterTab(title: "Visuals", count: day.visualCount, selected: filter == .visuals) {
                 withAnimation(.snappy(duration: 0.2)) { filter = .visuals }
             }
             .accessibilityIdentifier("ambient_filter_visuals")
             Spacer(minLength: 0)
+            if hasTimeline, !isPrivacyLocked, !isSearching {
+                Button {
+                    YapHaptics.light()
+                    beginSearch(scroller: scroller)
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.2))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                // The glyph, not its 44 pt, is what lines up with the page's margin.
+                .padding(.trailing, -14)
+                .accessibilityLabel("Search Timeline")
+                .accessibilityIdentifier("ambient_search_button")
+            }
         }
         .overlay(alignment: .bottom) { YapHairline() }
+    }
+
+    // MARK: - Privacy Lock
+
+    /// Said once, over the rail, with the way out of it. The rows under it only say that they
+    /// are locked.
+    private var lockBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.fill")
+                .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.2))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text("Hidden by Privacy Lock")
+                .font(.yap(14, .medium, relativeTo: .subheadline))
+                .foregroundStyle(YapEditorialPalette.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            YapAmbientUnlockMenu {
+                HStack(spacing: 4) {
+                    Text("Unlock")
+                    Image(systemName: "chevron.up.chevron.down").imageScale(.small)
+                }
+                .font(.yap(13, .medium, relativeTo: .footnote, limit: 1.25))
+                .foregroundStyle(YapEditorialPalette.ink)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(YapEditorialPalette.stage, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("ambient_lock_banner")
     }
 
     // MARK: - Rail
@@ -567,6 +665,23 @@ struct AmbientTabView: View {
                     Label("Go to Today", systemImage: "calendar")
                 }
             }
+            Section {
+                Toggle(isOn: Binding(
+                    get: { isPrivacyLocked },
+                    set: { model.setPrivacyLockEnabled($0) }
+                )) {
+                    Label("Privacy Lock", systemImage: "lock")
+                }
+                // The menu's own check mark. The app's switch style is no use in a menu.
+                .toggleStyle(.automatic)
+                .accessibilityIdentifier("ambient_privacy_lock_toggle")
+                Button {
+                    model.openSettings(.ambient)
+                } label: {
+                    Label("Ambient Settings", systemImage: "gearshape")
+                }
+                .accessibilityIdentifier("ambient_open_settings")
+            }
             #if DEBUG
             // Debug builds only. It replaces the timeline, so it asks first when there is one.
             Button {
@@ -589,10 +704,13 @@ struct AmbientTabView: View {
             }
             #endif
             if hasTimeline || library.ambient.hasGaps {
-                Button(role: .destructive) {
-                    isConfirmingClear = true
-                } label: {
-                    Label("Clear Timeline", systemImage: "trash")
+                // On its own, away from what is tapped every day.
+                Section {
+                    Button(role: .destructive) {
+                        isConfirmingClear = true
+                    } label: {
+                        Label("Clear Timeline", systemImage: "trash")
+                    }
                 }
             }
         } label: {
@@ -633,8 +751,8 @@ struct AmbientTabView: View {
 
 // MARK: - Day Header
 
-/// The sleeve with the date: the day's cover, which day it is, what is in it, and a step
-/// to the day before and the day after.
+/// The sleeve with the date: the day's cover, which day it is and what is in it, and at the
+/// end, side by side, a step to the day before and to the day after.
 private struct AmbientDayHeader: View {
     let dayKey: String
     let todayKey: String
@@ -648,9 +766,7 @@ private struct AmbientDayHeader: View {
     let onOpenVibes: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 4) {
-            step("chevron.left", to: earlier, label: "Previous Day")
-
+        HStack(spacing: 0) {
             Button {
                 onOpenVibes?()
             } label: {
@@ -664,12 +780,19 @@ private struct AmbientDayHeader: View {
                         glyph: vibesDay?.glyph ?? "waveform"
                     )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.yap(20, .bold, relativeTo: .title3, limit: 1.3))
-                            .tracking(-0.4)
-                            .foregroundStyle(YapEditorialPalette.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                        HStack(spacing: 5) {
+                            Text(title)
+                                .font(.yap(20, .bold, relativeTo: .title3, limit: 1.3))
+                                .tracking(-0.4)
+                                .foregroundStyle(YapEditorialPalette.ink)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                            if onOpenVibes != nil {
+                                Image(systemName: "chevron.right")
+                                    .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
                         Text(stats)
                             .font(.yap(12, relativeTo: .caption1).monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -681,16 +804,19 @@ private struct AmbientDayHeader: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(onOpenVibes == nil)
+            // Not disabled without a page to open: that would gray the date out.
+            .allowsHitTesting(onOpenVibes != nil)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(title). \(stats)")
             .accessibilityHint(onOpenVibes == nil ? "" : "Shows this day in Vibes")
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("ambient_day_header")
 
+            step("chevron.left", to: earlier, label: "Previous Day")
             step("chevron.right", to: later, label: "Next Day")
         }
-        .padding(.horizontal, -8)
+        // The last chevron, not its 44 pt, is what lines up with the page's margin.
+        .padding(.trailing, -14)
         .padding(.top, 6)
     }
 
@@ -703,7 +829,7 @@ private struct AmbientDayHeader: View {
     }
 
     private var stats: String {
-        if isPrivacyLocked, !day.isEmpty { return "Hidden by Privacy Lock" }
+        if isPrivacyLocked, day.hasWords { return "Locked" }
         let line = day.statsLine
         if !line.isEmpty { return line }
         return dayKey == todayKey ? "Nothing saved yet" : "Nothing saved"
@@ -719,13 +845,57 @@ private struct AmbientDayHeader: View {
             Image(systemName: symbol)
                 .font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.2))
                 .foregroundStyle(key == nil ? Color.secondary.opacity(0.3) : Color.secondary)
-                .frame(width: 36, height: 44)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(key == nil)
         .accessibilityLabel(label)
         .accessibilityIdentifier(symbol == "chevron.left" ? "ambient_day_previous" : "ambient_day_next")
+    }
+}
+
+private extension YapAmbientDay {
+    /// There is something on it that Privacy Lock hides. A meeting's row it does not.
+    var hasWords: Bool {
+        momentCount > 0 || visualCount > 0
+    }
+}
+
+// MARK: - Filter Tab
+
+/// A filter in plain words, 44 pt tall to a thumb. The chosen one is ink with a 1.5 pt rule
+/// under it.
+private struct AmbientFilterTab: View {
+    let title: String
+    var count: Int? = nil
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.yap(14, selected ? .semibold : .medium, relativeTo: .subheadline, limit: 1.25))
+                if let count {
+                    Text("\(count)")
+                        .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.25))
+                        .opacity(0.75)
+                }
+            }
+            .lineLimit(1)
+            .foregroundStyle(selected ? YapEditorialPalette.ink : Color.secondary)
+            .frame(minHeight: 44)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(selected ? YapEditorialPalette.ink : Color.clear)
+                    .frame(height: 1.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(count.map { "\(title), \($0)" } ?? title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
