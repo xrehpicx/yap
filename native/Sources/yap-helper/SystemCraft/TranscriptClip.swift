@@ -101,11 +101,10 @@ struct TranscriptClip: Equatable, Sendable {
             return TranscriptClip(turn: turn, speaker: speaker, clock: clock, session: session, isAmbient: isAmbient, hasAudio: hasAudio)
         case .moment(let id):
             guard var moment = try folder.moments().first(where: { $0.id == id }) else { return nil }
-            // Its quote does not say which words were whose, so it goes whole. It was made of whole
-            // turns, which can reach further than the moment does.
-            let around = doc.segments.filter { $0.end >= moment.windowStart && $0.start <= moment.windowEnd }
-            let from = around.map(\.start).reduce(moment.windowStart, min), to = around.map(\.end).reduce(moment.windowEnd, max)
-            if RecordingExclusions.touch(excluded, from, to) {
+            if Self.reaches(moment, of: doc, into: excluded) {
+                // Its quote does not say which words were whose, so it goes whole, and a bookmark
+                // is nothing else.
+                guard !moment.isBookmarkOnly else { return nil }
                 moment.sourceQuote = nil
                 // Made from the same words. What the user wrote is theirs.
                 moment.autoDraft = nil
@@ -119,10 +118,27 @@ struct TranscriptClip: Equatable, Sendable {
     /// been said anywhere.
     private static func reaches(_ turn: MeetingSegment, into excluded: [ClosedRange<Double>]) -> Bool {
         guard !excluded.isEmpty else { return false }
-        // What was said during an excluded stretch can be beside it, in words that were spread.
-        let slack = turn.words.contains { $0.isTimed == false } ? MeetingASRRunner.longestPieceSeconds : 0
+        // What was said during an excluded stretch can be beside it, in words that were spread. Older
+        // transcripts do not say whether theirs were, and a turn without words says nothing.
+        let isHeard = !turn.words.isEmpty && turn.words.allSatisfy { $0.isTimed == true }
+        let slack = isHeard ? 0 : MeetingASRRunner.longestPieceSeconds
         return !(turn.end > turn.start) || RecordingExclusions.touch(excluded, turn.start - slack, turn.end + slack)
             || turn.words.contains { $0.end > $0.start && RecordingExclusions.touch(excluded, $0.start, $0.end) }
+    }
+
+    /// By any of the turns its quote was made of. Those are whole ones, which can reach further than
+    /// the moment does.
+    private static func reaches(
+        _ moment: MeetingMoment, of doc: MeetingTranscriptDocument, into excluded: [ClosedRange<Double>]
+    ) -> Bool {
+        guard !excluded.isEmpty else { return false }
+        let around = doc.segments.filter { $0.end >= moment.windowStart && $0.start <= moment.windowEnd }
+        // Without a turn of this transcript to its name, the quote is from the live preview or from
+        // an earlier transcript, and nobody knows how its words were timed.
+        let isFromHere = around.contains { $0.id == moment.segmentId }
+        let slack = isFromHere ? 0 : MeetingASRRunner.longestPieceSeconds
+        return RecordingExclusions.touch(excluded, moment.windowStart - slack, moment.windowEnd + slack)
+            || around.contains { reaches($0, into: excluded) }
     }
 
     /// Whether every word has the time the recognizer heard it at, in order, from the turn's

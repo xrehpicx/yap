@@ -773,7 +773,8 @@ final class SystemCraftTests: XCTestCase {
         var doc = MeetingTranscriptDocument(
             id: folder.lastPathComponent, title: "Budget", createdAt: "2026-12-23T10:00:00Z", captureMode: .singleMic, speakers: [],
             segments: [
-                MeetingSegment(id: "one", speakerId: "S1", speakerLabel: "Ada", start: 10, end: 14, text: "The budget is final."),
+                MeetingSegment(id: "one", speakerId: "S1", speakerLabel: "Ada", start: 10, end: 14, text: "The budget is final.",
+                               words: ["The", "budget", "is", "final."].enumerated().map { word($1, 10 + Double($0), 11 + Double($0)) }),
                 MeetingSegment(id: "two", speakerId: "S1", speakerLabel: "Ada", start: 18, end: 24, text: "Around the redaction."),
                 muted,
             ])
@@ -897,7 +898,8 @@ final class SystemCraftTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("secret"))
 
         // A moment over a redaction keeps the user's own note and none of what was heard.
-        for (note, expected) in [("Ask about this", "[00:21] Ask about this"), (nil, "[00:21] \(MeetingMoment.fallbackNote)")] {
+        // A bookmark is only what was heard.
+        for (note, expected) in [("Ask about this", "[00:21] Ask about this"), (nil, nil)] {
             let moment = MeetingMoment(
                 id: "m", timestampSeconds: 21, windowStart: 18, windowEnd: 25, userNote: note, finalSummary: "secret summary",
                 sourceQuote: "secret quote")
@@ -946,15 +948,16 @@ final class SystemCraftTests: XCTestCase {
             XCTAssertThrowsError(try promise.fulfil(at: file))
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         }
-        // Spread over a piece that had the excluded stretch in it: the secret may be in the turn beside it.
-        for (isTimed, start, goes) in [(false, 30.0, false), (false, 43, true), (true, 30, true), (nil, 30, true)] as [(Bool?, Double, Bool)] {
+        // Spread over a piece that had the excluded stretch in it, or maybe: the secret may be in the
+        // turn beside it.
+        for (name, words, start, goes) in Self.besideAnExclusion {
             var doc = original
-            doc.segments = [MeetingSegment(
-                id: "one", speakerId: "S1", start: start, end: start + 2, text: "maybe secret",
-                words: [word("maybe", start, start + 1, isTimed: isTimed), word("secret", start + 1, start + 2, isTimed: isTimed)])]
+            doc.segments = [beside(words, at: start)]
             try save(doc, in: folder)
             let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(original, 0, in: folder, hasAudio: false), gate: gate))
-            XCTAssertEqual(promise.pasteboardPropertyList(forType: .string) != nil, goes, "\(String(describing: isTimed)) at \(start)")
+            XCTAssertEqual(promise.pasteboardPropertyList(forType: .string) != nil, goes, "\(name) at \(start)")
+            let file = tmp.appendingPathComponent("\(UUID().uuidString).md")
+            XCTAssertEqual((try? promise.fulfil(at: file)) != nil, goes, "\(name) at \(start)")
         }
         // A word half inside goes as well. One that ends where it begins stays.
         var doc = original
@@ -962,6 +965,86 @@ final class SystemCraftTests: XCTestCase {
         try save(doc, in: folder)
         let promise = try XCTUnwrap(TranscriptClipPromise.make(try clip(original, 0, in: folder, hasAudio: false), gate: gate))
         XCTAssertEqual(promise.pasteboardPropertyList(forType: .string) as? String, "[00:10] Ada: The budget")
+    }
+
+    /// Turns of two seconds near something excluded from 11 to 11.5: how their two words were timed,
+    /// none for a turn without words, and whether they may go.
+    private static let besideAnExclusion: [(name: String, words: [Bool?], start: Double, goes: Bool)] = [
+        ("spread", [false, false], 30, false), ("spread", [false, false], 39.4, false), ("spread", [false, false], 39.5, true),
+        ("from before", [nil, nil], 30, false), ("from before", [nil, nil], 39.4, false), ("from before", [nil, nil], 39.5, true),
+        ("one of them from before", [true, nil], 30, false),
+        ("without words", [], 30, false), ("without words", [], 39.5, true),
+        ("heard", [true, true], 30, true), ("heard", [true, true], 11.5, true),
+    ]
+
+    private func beside(_ words: [Bool?], at start: Double) -> MeetingSegment {
+        MeetingSegment(
+            id: "one", speakerId: "S1", speakerLabel: "Ada", start: start, end: start + 2, text: "maybe secret",
+            words: zip(["maybe", "secret"], words).enumerated().map {
+                word($1.0, start + Double($0), start + Double($0) + 1, isTimed: $1.1)
+            })
+    }
+
+    /// A bookmark on a turn that may not go does not take its words out either.
+    func testAMomentGoesOnlyWhereItsTurnsMay() throws {
+        let (folder, original) = try session()
+        let gate = TranscriptGate(privacy: { .open })
+        try MeetingStore.appendManifestEvent(
+            .dictationSpan(MeetingDictationSpan(startSessionSeconds: 11, endSessionSeconds: 11.5)), in: folder)
+        func check(_ moment: MeetingMoment, _ goes: Bool, _ message: String, line: UInt = #line) throws {
+            for note in [nil, "Mine"] {
+                var moment = moment
+                moment.userNote = note
+                moment.autoDraft = "secret draft"
+                moment.finalSummary = "secret summary"
+                MeetingStore.saveMoments([moment], in: folder)
+                let dragged = try XCTUnwrap(TranscriptClip(moment: moment, session: folder, isAmbient: false, hasAudio: false))
+                let promise = try XCTUnwrap(TranscriptClipPromise.make(dragged, gate: gate))
+                let file = tmp.appendingPathComponent("\(UUID().uuidString).md")
+                try? promise.fulfil(at: file)
+                let taken = [
+                    promise.pasteboardPropertyList(forType: .string) as? String,
+                    promise.pasteboardPropertyList(forType: TranscriptClipPromise.markdownType) as? String,
+                    try? String(contentsOf: file, encoding: .utf8),
+                ]
+                for text in taken {
+                    XCTAssertEqual(text?.contains("secret") ?? false, goes, message, line: line)
+                    // What the user wrote is theirs. Without that, there is nothing to take.
+                    XCTAssertEqual(text?.contains("Mine") ?? false, note != nil, message, line: line)
+                    XCTAssertEqual(text != nil, goes || note != nil, message, line: line)
+                }
+            }
+        }
+        for (name, words, start, goes) in Self.besideAnExclusion {
+            var doc = original
+            doc.segments = [beside(words, at: start)]
+            try save(doc, in: folder)
+            // As the bookmark button makes it.
+            MeetingStore.saveMoments([], in: folder)
+            let made = MeetingStore.toggleTurnBookmark(
+                segmentId: "one", start: start, end: start + 2, quote: "maybe secret", speakerNames: ["Ada"], in: folder)
+            try check(try XCTUnwrap(made.moments.first), goes, "\(name) at \(start)")
+        }
+
+        // One such turn among those it was made of is enough, also where it only begins in the window.
+        var doc = original
+        var heard = beside([true, true], at: 41)
+        heard.id = "two"
+        doc.segments = [beside([nil, nil], at: 39), heard]
+        try save(doc, in: folder)
+        func pinned(_ start: Double, _ segment: String?) -> MeetingMoment {
+            MeetingMoment(id: "m", timestampSeconds: 42, windowStart: start, windowEnd: 45, sourceQuote: "secret quote", segmentId: segment)
+        }
+        try check(pinned(40.5, "two"), false, "with the turn before")
+        try check(pinned(41.5, "two"), true, "without it")
+
+        // A quote that is not from this transcript: from the live preview, or from the one before.
+        doc.segments = [beside([true, true], at: 38)]
+        try save(doc, in: folder)
+        try check(pinned(38, "one"), true, "from here")
+        try check(pinned(38, nil), false, "live")
+        try check(pinned(38, "gone"), false, "from the one before")
+        try check(pinned(39.5, nil), true, "live, and far enough")
     }
 
     /// Only the recognizer's own times count as times, all the way to the transcript.
