@@ -334,7 +334,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private final class EpisodeState: @unchecked Sendable {
         let token: UUID
         let createdAt: Date
-        let stitcher = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+        let stitcher = CrossSliceSpeakerStitcher(stableSpeakerLabels: true, quarantinesFragments: true)
         let io = EpisodeIO()
         /// Pre-generated so snapshots can be built before the folder exists on disk.
         var sessionId: String?
@@ -350,6 +350,17 @@ final class AmbientRecordingController: @unchecked Sendable {
         var asrEngine = ""
         var diarizerEngine = ""
         var processingSeconds: Double = 0
+        var asrSeconds: Double = 0
+        var diarizationSeconds: Double = 0
+        var attributionSeconds: Double = 0
+        var sliceDiagnostics: [AmbientSliceDiagnostics] = []
+        /// What a voice's turns were like, for its speaker profile once the episode closes.
+        var turnLevels: [String: AmbientSelfPolicy.TurnLevel] = [:]
+        var fillers: [String: [String: Int]] = [:]
+        var globalPass = GlobalPassState.notStarted
+        var globalPassResult: AmbientEpisodeDiagnostics.GlobalPass?
+        /// Where the merges of the close begin in the stitcher's log.
+        var closeMergesFrom: Int?
         /// User renames applied while the episode is open (authoritative over voiceprint matches).
         var speakerRenames: [String: String] = [:]
         /// Speakers the user marked as unknown while the episode is open: no name, never re-guessed.
@@ -385,6 +396,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         var endDate: Date { createdAt.addingTimeInterval(max(durationSeconds, queuedEndSeconds)) }
     }
 
+    /// The diarization over a whole closed episode, which has to be back before it is finished.
+    private enum GlobalPassState { case notStarted, running, done }
+
     /// What one transcript write must preserve from the user (captured on `workQueue`).
     private struct PersistPlan {
         let snapshot: MeetingTranscriptDocument
@@ -395,6 +409,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         let sensitivity: SpeakerMatchSensitivity
         let encryptWithVault: Bool
         let autoSelf: AmbientAutoSelfLedger
+        /// Speakers the user named while the episode was open.
+        var userNamed: Set<String> = []
     }
 
     private struct PersistResult {
@@ -499,6 +515,10 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastUnattendedAt: Date?
     /// Test seam: supplies the CAM++ `auxEmbeddings` handed to the stitcher for a slice.
     var auxEmbeddingsOverride: ((SealedAudioSlice, MeetingTranscriptDocument) -> [String: [Float]])?
+    /// Test seam: hears the spool of a closed episode in place of the worker (called on a background queue).
+    var episodeDiarizerOverride: ((URL) -> AmbientEpisodeDiarization?)?
+    /// workQueue: closed episodes being heard once more.
+    private var globalPassesInFlight = 0
     /// Test seam: observes worker terminations with a reason (`drained`, `quit`, `forget`, …).
     var onWorkerTerminated: ((String) -> Void)?
     /// Test seam: supplies the listener's own voiceprint centroid (defaults to `SpeakerVoiceprintStore`).
@@ -1656,7 +1676,9 @@ final class AmbientRecordingController: @unchecked Sendable {
                 guard scrub.removedSegments > 0 else { continue }
                 totalErased += scrub.removedSegments
 
+                for i in ep.sliceDiagnostics.indices { ep.sliceDiagnostics[i].dropTextHashes() }
                 for dropped in scrub.removedSpeakerIds {
+                    ep.fillers[dropped] = nil
                     ep.speakerRenames.removeValue(forKey: dropped)
                     ep.unknownSpeakerIds.remove(dropped)
                     ep.selfSpeakerIds.remove(dropped)
@@ -1771,7 +1793,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     let docCutoff = max(0, cutoffDate.timeIntervalSince(docStart))
                     let extraEmbs = isEncrypted ? [:] : MeetingStore.loadSpeakerEmbeddings(in: dir)
 
-                    let (scrubbedDoc, removed, zeroedSpans) = AmbientSliceScrubber.scrubDocumentRetroactively(
+                    var (scrubbedDoc, removed, zeroedSpans) = AmbientSliceScrubber.scrubDocumentRetroactively(
                         doc,
                         docStartDate: docStart,
                         cutoffEpisodeSeconds: docCutoff,
@@ -1785,6 +1807,9 @@ final class AmbientRecordingController: @unchecked Sendable {
                     )
                     guard removed > 0 else { continue }
                     finalErased += removed
+                    scrubbedDoc.ambientDiagnostics?.dropTextHashes()
+                    SpeakerOperationJournal.erase(in: dir)
+                    SpeakerAdaptationStore(root: storage.meetingsRoot).forget(sessionIds: [rec.id])
 
                     let hasUnmutedTurns = scrubbedDoc.segments.contains { !$0.isPeerMuted }
                     if !hasUnmutedTurns {
@@ -1906,7 +1931,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// After a toggle-off, once every slice has committed: release the warm worker instead of
     /// waiting for its idle TTL. (Episodes close themselves via `finalizeEpisodeIfDrained`.)
     private func finishDrainIfStoppedLocked() {
-        guard !isEnabled, inFlightSlicesCount == 0 else { return }
+        guard !isEnabled, inFlightSlicesCount == 0, globalPassesInFlight == 0 else { return }
         if workerProcess != nil || sliceFinalizerOverride != nil || sliceTranscriberOverride != nil {
             terminateWorkerLocked(reason: "drained")
         }
@@ -2485,10 +2510,10 @@ final class AmbientRecordingController: @unchecked Sendable {
     func waitUntilQuiescentForTesting(timeout: TimeInterval = 10) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            let busy = workQueue.sync { inFlightSlicesCount > 0 }
+            let busy = workQueue.sync { inFlightSlicesCount + globalPassesInFlight > 0 }
             if !busy {
                 ioQueue.sync {}
-                let stillBusy = workQueue.sync { inFlightSlicesCount > 0 }
+                let stillBusy = workQueue.sync { inFlightSlicesCount + globalPassesInFlight > 0 }
                 if !stillBusy {
                     ioQueue.sync {}
                     return true
@@ -2797,6 +2822,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 enrolledVoiceprints: enrolledVoiceprints
             )
             sliceDoc = scrubbed.doc
+            if scrubbed.removedSegmentCount > 0 { sliceDoc.ambientDiagnostics?.dropTextHashes() }
             if scrubbed.removedSegmentCount > 0 || !scrubbed.zeroedSpans.isEmpty {
                 effectiveJob.slice = job.slice.withAudio(
                     primary: scrubbed.primarySamples, secondary: scrubbed.secondaryMicSamples)
@@ -3103,7 +3129,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         // Zero-anchored episode clock: the stitcher, transcript and audio spool all agree.
         let mergesBefore = ep.stitcher.mergeLog.count
         let sliceStart = job.slice.episodeRelativeStartSeconds
-        let farField = AmbientSelfPolicy.farFieldSpans(in: sliceDoc.segments, samples: job.slice.primarySamples)
+        let levels = AmbientSelfPolicy.turnLevels(in: sliceDoc.segments, samples: job.slice.primarySamples)
+        let farField = levels.filter { $0.snr < AmbientSelfPolicy.nearFieldSNR }.map { [$0.start, $0.end] }
+        for level in levels { ep.turnLevels[level.segmentId] = level }
         ep.presence.farField += farField.map { [sliceStart + $0[0], sliceStart + $0[1]] }
         let profile = SpeakerVoiceprintStore.selfEntry(in: resolveEnrolledVoiceprints())
         // Nobody was at the Mac: each voice has to be you by itself before it joins you.
@@ -3111,7 +3139,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             in: sliceDoc.segments,
             log: AmbientPresenceLog(
                 unattended: [[0, job.slice.episodeRelativeEndSeconds - sliceStart]], farField: farField))
-        ep.stitcher.ingestSlice(
+        let stitched = ep.stitcher.ingestSlice(
             sliceIndex: job.slice.index,
             sliceStartSeconds: job.slice.episodeRelativeStartSeconds,
             sliceEndSeconds: job.slice.episodeRelativeEndSeconds,
@@ -3127,6 +3155,18 @@ final class AmbientRecordingController: @unchecked Sendable {
                     profile: profile, evidence: sliceEvidence[local])
             }
         )
+        for var slice in sliceDoc.ambientDiagnostics?.slices ?? [] {
+            // A speaker who is not in the episode (a muted peer) leaves no counts behind either.
+            for (local, counts) in slice.fillersBySpeaker ?? [:] {
+                guard let speaker = stitched[local] else { continue }
+                ep.fillers[speaker, default: [:]].merge(counts, uniquingKeysWith: +)
+            }
+            slice.fillersBySpeaker = nil
+            // On the episode clock, like everything else in the transcript.
+            slice.startSeconds = sliceStart
+            slice.endSeconds = job.slice.episodeRelativeEndSeconds
+            ep.sliceDiagnostics.append(slice)
+        }
         // Light post-commit consolidation heals early over-splits while the episode is open;
         // two speakers the user named differently are never folded together.
         var carried = mergesBefore
@@ -3141,6 +3181,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         if !sliceDoc.metrics.asrEngine.isEmpty { ep.asrEngine = sliceDoc.metrics.asrEngine }
         if !sliceDoc.metrics.diarizerEngine.isEmpty { ep.diarizerEngine = sliceDoc.metrics.diarizerEngine }
         ep.processingSeconds += sliceDoc.metrics.processingSeconds
+        ep.asrSeconds += sliceDoc.metrics.asrSeconds
+        ep.diarizationSeconds += sliceDoc.metrics.diarizationSeconds
+        ep.attributionSeconds += sliceDoc.metrics.attributionSeconds
         if job.pinOnCommit { ep.pinOnCommit = true }
         if Self.sliceWasMoodTagged(sliceDoc, emotionTagging: job.emotionTagging) {
             ep.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
@@ -3340,8 +3383,14 @@ final class AmbientRecordingController: @unchecked Sendable {
             asrEngine: ep.asrEngine,
             diarizerEngine: ep.diarizerEngine,
             processingSeconds: ep.processingSeconds,
-            isAmbient: true
+            isAmbient: true,
+            diarization: diarizationContextLocked(ep)
         )
+        doc.metrics.asrSeconds = ep.asrSeconds
+        doc.metrics.diarizationSeconds = ep.diarizationSeconds
+        doc.metrics.attributionSeconds = ep.attributionSeconds
+        doc.ambientDiagnostics?.slices = ep.sliceDiagnostics
+        doc.ambientDiagnostics?.globalPass = ep.globalPassResult
         doc.endedAt = iso.string(from: ep.createdAt.addingTimeInterval(doc.metrics.durationSeconds))
         doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
         doc.moodScanVersion = ep.moodScanVersion
@@ -3356,13 +3405,29 @@ final class AmbientRecordingController: @unchecked Sendable {
         return doc
     }
 
+    /// workQueue: whose voice has to stay a speaker of its own, however little was heard of it.
+    private func diarizationContextLocked(_ ep: EpisodeState) -> AmbientDiarizationContext {
+        // Read from disk only when there is a voice to compare.
+        lazy var enrolled = resolveEnrolledVoiceprints().filter(\.hasVoiceprint)
+        return AmbientDiarizationContext(
+            protectedIds: Set(ep.speakerRenames.keys).union(ep.unknownSpeakerIds).union(ep.selfSpeakerIds)
+                .union(currentIds(ep.io.autoSelf.ids, in: ep)),
+            farField: ep.presence.farField,
+            isKnownVoice: { voice in
+                enrolled.contains {
+                    SpeakerVoiceprintStore.profileScore(voice, $0) >= SpeakerMatchSensitivity.balanced.confidentCosine
+                }
+            })
+    }
+
     private func persistPlanLocked(_ ep: EpisodeState, merges: [(drop: String, keep: String)] = []) -> PersistPlan? {
         guard let dir = ep.dir, let snapshot = buildSnapshotLocked(ep) else { return nil }
         let encrypt = vaultRequired
         return PersistPlan(
             snapshot: snapshot, dir: dir, pinnedOverride: ep.pinnedOverride,
             pinOnCommit: ep.pinOnCommit, merges: merges, sensitivity: config.speakerMatchSensitivity,
-            encryptWithVault: encrypt, autoSelf: ep.io.autoSelf)
+            encryptWithVault: encrypt, autoSelf: ep.io.autoSelf,
+            userNamed: Set(ep.speakerRenames.keys))
     }
 
     /// ioQueue: writes the snapshot while preserving what the user (or another writer) put on
@@ -3537,6 +3602,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         for i in doc.segments.indices where !doc.segments[i].isPeerMuted {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
+        // Words only one of the speakers uses, spelled the way they say them.
+        SpeakerAdaptationStore(root: storage.meetingsRoot).correct(&doc, enrolled: enrolled)
         if let prior { doc.preserveTurnCorrections(from: prior) }
         if plan.encryptWithVault || io.vaultDEK != nil || AmbientVault.isSessionEncrypted(in: dir) {
             // The voiceprints are in the transcript itself, so no `embeddings.json` beside it.
@@ -3818,14 +3885,21 @@ final class AmbientRecordingController: @unchecked Sendable {
         let token = ep.token
         if plan.roomAlerts, !isForgotten(token) {
             let targetNames = Array(selfAliases) + plan.extraAlertNames
-            if let nameAlert = roomAwareness.checkNameCalls(in: doc, targetNames: targetNames) {
+            let before = roomAwareness.nameCalloutCounters
+            let nameAlerts = roomAwareness.nameCalls(
+                in: doc, targetNames: targetNames,
+                otherNames: Set(enrolled.filter { $0.isSelf != true }.map(\.name)),
+                since: job.slice.episodeRelativeStartSeconds)
+            if !nameAlerts.isEmpty {
                 let sid = plan.sessionId
                 workQueue.async { [self] in
                     // Re-checked on workQueue: a Forget may have landed since the commit began.
                     guard !isForgotten(token) else { return }
-                    emitAlertLocked(nameAlert, sessionId: sid)
+                    for alert in nameAlerts { emitAlertLocked(alert, sessionId: sid) }
                 }
             }
+            let counters = roomAwareness.nameCalloutCounters
+            if counters != before { Log.info("ambient: name calls \(counters.summary)") }
         }
         if plan.extractOpenLoops, !vaulted {
             let updatedLoops = AmbientOpenLoopStore.ingestCommitments(
@@ -3983,6 +4057,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// and fires the title / `ambient.episode_finalized` callback.
     private func finalizeEpisodeIfDrained(_ token: UUID) {
         guard let ep = episodes[token], ep.closed, ep.pendingJobs == 0 else { return }
+        if ep.globalPass == .notStarted { startGlobalPassLocked(ep) }
+        guard ep.globalPass == .done else { return } // Asked again once it is back.
         episodes.removeValue(forKey: token)
         guard ep.sessionId != nil, ep.dir != nil, !isForgotten(token) else {
             ioQueue.async { [self] in releaseEpisodeIO(ep) }
@@ -3998,6 +4074,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         let titleCb = onEpisodeClosedForTitle
         let updatedCb = onEpisodeUpdated
         let root = storage.meetingsRoot
+        let heard = speakerObservationsLocked(ep)
         ioQueue.async { [self] in
             let io = ep.io
             retryUnsealedFolderIO(io, plan: plan, token: token)
@@ -4030,6 +4107,11 @@ final class AmbientRecordingController: @unchecked Sendable {
                 if sealFailure == nil { AmbientVault.removeSpool(in: plan.dir) }
             }
             releaseEpisodeIO(ep)
+            // What an encrypted episode was about stays inside it.
+            if !vaulted, !isForgottenFromIO(token) {
+                SpeakerAdaptationStore(root: root).learn(
+                    from: doc, heard: heard, userNamed: plan.userNamed, enrolled: persisted.enrolled)
+            }
             MeetingRetentionManager.enforcePolicy(budgetBytes: budget, maxAudioAgeDays: maxDays, root: root)
             let notes = vaulted ? "" : MeetingStore.loadNotes(in: plan.dir)
             let seal = sealFailure != nil ? " [vault seal failed]" : (vaulted ? " [vault-encrypted]" : "")
@@ -4041,12 +4123,87 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
+    /// workQueue: has the whole episode diarized in one piece before it is finished, when there is
+    /// more than one speaker to put together and its audio is there to be read. Everything about
+    /// it is optional: without an answer the episode closes on what the slices said.
+    private func startGlobalPassLocked(_ ep: EpisodeState) {
+        let speakers = Set(ep.stitcher.committedSegments.lazy.filter { !$0.isPeerMuted }.map(\.speakerId))
+        guard hardwareEnabled || episodeDiarizerOverride != nil, let dir = ep.dir, !isForgotten(ep.token),
+              !vaultRequired, speakers.count > 1, ep.durationSeconds >= AmbientEpisodeDiarizer.minEpisodeSeconds
+        else {
+            ep.globalPass = .done
+            return
+        }
+        ep.globalPass = .running
+        globalPassesInFlight += 1
+        let queue = finalizeQueueOverride ?? DispatchQueue.global(qos: AmbientCadence.forTier(currentTier).qos)
+        queue.async { [self] in
+            // The last chunk has its length written when it is closed. Nothing more is coming.
+            ioQueue.sync { ep.io.spool?.close() }
+            Self.markSliceFinalizing(1)
+            let result: AmbientEpisodeDiarization?
+            if let episodeDiarizerOverride {
+                result = episodeDiarizerOverride(dir)
+            } else {
+                result = sendToAmbientWorker(AmbientFinalizeWorker.Request(
+                    sessionDir: dir.path, sliceIndex: -1, startSeconds: 0, endSeconds: ep.durationSeconds,
+                    overlapPrefixSeconds: 0, micPath: "", sysPath: nil, isDualChannel: false, wholeEpisode: true
+                ))?.episode
+            }
+            Self.markSliceFinalizing(-1)
+            workQueue.async { [self] in
+                globalPassesInFlight -= 1
+                ep.globalPass = .done
+                // Forgotten or taken by a quit meanwhile: there is nothing left to finish.
+                if let result, episodes[ep.token] != nil { applyGlobalPassLocked(ep, result) }
+                finalizeEpisodeIfDrained(ep.token)
+                finishDrainIfStoppedLocked()
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    /// workQueue: joins the speakers the whole-episode pass heard as one, under the same rules as
+    /// any other consolidation. What it merges is written with the close.
+    private func applyGlobalPassLocked(_ ep: EpisodeState, _ result: AmbientEpisodeDiarization) {
+        let profile = SpeakerVoiceprintStore.selfEntry(in: resolveEnrolledVoiceprints())
+        var carried = ep.stitcher.mergeLog.count
+        let before = carried
+        ep.closeMergesFrom = before
+        let voices = ep.stitcher.canonical.compactMapValues(\.centroid)
+        for (drop, keep) in AmbientEpisodeDiarizer.merges(
+            segments: ep.stitcher.committedSegments, voices: voices, diarization: result)
+        {
+            carryMergesLocked(ep, from: &carried)
+            guard mayConsolidateLocked(drop, keep, in: ep, profile: profile) else { continue }
+            ep.stitcher.mergeSpeaker(drop: drop, into: keep)
+        }
+        carryMergesLocked(ep, from: &carried)
+        let merges = ep.stitcher.mergeLog.count - before
+        ep.diarizationSeconds += result.processingSeconds
+        ep.globalPassResult = .init(
+            windows: result.windows, clusters: result.clusters.count, merges: merges, seconds: result.processingSeconds,
+            denoise: result.denoise)
+        Log.info("ambient: whole-episode diarization heard \(result.clusters.count) voice(s) and joined \(merges) speaker(s)")
+    }
+
+    /// workQueue: what was measured about each speaker's voice, under the ids they ended up with.
+    private func speakerObservationsLocked(_ ep: EpisodeState) -> SpeakerAdaptationStore.Heard {
+        var fillers: [String: [String: Int]] = [:]
+        for (id, counts) in ep.fillers {
+            fillers[currentIds([id], in: ep).first ?? id, default: [:]].merge(counts, uniquingKeysWith: +)
+        }
+        return SpeakerAdaptationStore.Heard(
+            turnLevels: ep.turnLevels, fillers: fillers, farField: ep.presence.farField)
+    }
+
     /// workQueue: episode-close speaker consolidation (retroactive merges + `< 4 s` orphan folds),
     /// carrying renames / You / unknown decisions onto the surviving speaker. Returns the merges.
     private func consolidateForCloseLocked(_ ep: EpisodeState) -> [(drop: String, keep: String)] {
-        let before = ep.stitcher.mergeLog.count
+        // The whole-episode pass may have merged some already, and no write has said so yet.
+        let before = ep.closeMergesFrom ?? ep.stitcher.mergeLog.count
         let profile = SpeakerVoiceprintStore.selfEntry(in: resolveEnrolledVoiceprints())
-        var carried = before
+        var carried = ep.stitcher.mergeLog.count
         func mayFold(_ a: String, _ b: String) -> Bool {
             carryMergesLocked(ep, from: &carried)
             return mayConsolidateLocked(a, b, in: ep, profile: profile)
@@ -4057,6 +4214,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         ep.stitcher.foldShortEmbeddinglessOrphans(
             protectedIds: Set(ep.speakerRenames.keys).union(ep.unknownSpeakerIds).union(ep.selfSpeakerIds),
             canFold: mayFold)
+        carryMergesLocked(ep, from: &carried)
+        // Fragments that sound like somebody join them for good. The rest stay `Unknown`.
+        ep.stitcher.foldQuarantinedVoices(diarizationContextLocked(ep), canFold: mayFold)
         carryMergesLocked(ep, from: &carried)
         let merges = Array(ep.stitcher.mergeLog[before...])
         return merges

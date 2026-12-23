@@ -208,9 +208,18 @@ struct PhoneSyncVoiceprintLedger {
 
     private var url: URL { root.appendingPathComponent(Self.fileName) }
 
+    typealias Saving = (
+        _ old: [SpeakerVoiceprintStore.Entry], _ new: [SpeakerVoiceprintStore.Entry], _ save: () throws -> Void
+    ) throws -> Void
+
     /// Returns all that was agreed, also the deletions the file had no room for.
+    ///
+    /// - Parameter saving: told what the profiles are and what they are about to be, and writes them by
+    ///   calling `save`. When it throws, neither they nor the file beside them are touched.
     func update(
-        from peer: String, _ merge: ([YapVoiceprintSyncRecord]) -> [YapVoiceprintSyncRecord]
+        from peer: String,
+        saving: Saving = { _, _, save in try save() },
+        _ merge: ([YapVoiceprintSyncRecord]) -> [YapVoiceprintSyncRecord]
     ) throws -> [YapVoiceprintSyncRecord] {
         // Held throughout: two iPhones, or a name typed on this Mac, cannot come in between.
         MeetingStore.reviewLock.lock()
@@ -223,7 +232,9 @@ struct PhoneSyncVoiceprintLedger {
         // no room for never becomes a profile. One that has a profile already keeps it.
         let limit = PhoneSyncVoiceprints.maxRecords
         let room = Set(YapVoiceprintMerge.capped(merged, to: limit).map(\.id))
-        let applied = apply(merged.filter { $0.isDeleted || room.contains($0.id) }, over: local, profiles: profiles, from: peer)
+        let applied = try apply(
+            merged.filter { $0.isDeleted || room.contains($0.id) }, over: local, profiles: profiles, from: peer,
+            saving: saving)
         let ids = Set(YapVoiceprintMerge.capped(applied.map(\.record), to: limit).map(\.id))
         let kept = applied.filter { ids.contains($0.record.id) }
         let encoder = JSONEncoder()
@@ -287,8 +298,8 @@ struct PhoneSyncVoiceprintLedger {
     /// an iPhone.
     private func apply(
         _ merged: [YapVoiceprintSyncRecord], over local: [Item], profiles: [SpeakerVoiceprintStore.Entry],
-        from peer: String
-    ) -> [Item] {
+        from peer: String, saving: Saving
+    ) throws -> [Item] {
         let before = Dictionary(local.map { ($0.record.id, $0) }, uniquingKeysWith: { first, _ in first })
         let stamp = ISO8601DateFormatter().string(from: now())
         var entries = profiles
@@ -353,7 +364,9 @@ struct PhoneSyncVoiceprintLedger {
             changed = true
             kept.append(Item(record: record, profileUpdatedAt: changedAt))
         }
-        if changed { SpeakerVoiceprintStore.save(entries, root: root) }
+        if changed {
+            try saving(profiles, entries) { try SpeakerVoiceprintStore.saveThrowing(entries, root: root) }
+        }
         return kept
     }
 }

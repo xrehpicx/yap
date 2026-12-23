@@ -78,7 +78,13 @@ final class AmbientRoomAwareness: @unchecked Sendable {
     private var ringFilled: Int = 0
     private var samplesSinceLastCheck = 0
     private var lastAlertByKey: [String: Date] = [:]
-    private var seenNameCallSegmentIDs: Set<String> = []
+    /// Turns already looked at for a name call, by episode, oldest episode first.
+    private var seenCalloutTurns: [String: Set<String>] = [:]
+    private var seenCalloutDocs: [String] = []
+    private var lastCallouts: [String: (docId: String, start: Double, at: Date)] = [:]
+    private var doubtfulCallouts: [String: (docId: String, start: Double)] = [:]
+    private var calloutCounters = AmbientNameCallout.Counters()
+    private var cachedTargets: (names: [String], others: Set<String>, targets: [AmbientNameCallout.Target])?
 
     // Adaptive noise/impulse gating & steady-noise suppression.
     private var adaptiveRMSFloor: Float = 0.004
@@ -104,7 +110,10 @@ final class AmbientRoomAwareness: @unchecked Sendable {
         ringWritePos = 0
         ringFilled = 0
         samplesSinceLastCheck = 0
-        seenNameCallSegmentIDs.removeAll()
+        seenCalloutTurns.removeAll()
+        seenCalloutDocs.removeAll()
+        lastCallouts.removeAll()
+        doubtfulCallouts.removeAll()
         adaptiveRMSFloor = 0.004
         learnedSteadyProfiles.removeAll()
         tokenBucket = 5.0
@@ -365,56 +374,129 @@ final class AmbientRoomAwareness: @unchecked Sendable {
         return dot
     }
 
-    /// Scans newly finalized ambient segments for someone calling the user's name.
+    /// Name-call counts since this Mac started listening.
+    var nameCalloutCounters: AmbientNameCallout.Counters {
+        lock.lock(); defer { lock.unlock() }
+        return calloutCounters
+    }
+
+    /// The newest call in `doc`, for a caller that shows one. See `nameCalls`.
     func checkNameCalls(
         in doc: MeetingTranscriptDocument,
         targetNames: [String],
         now: Date = Date()
     ) -> AmbientAlertEvent? {
-        let cleanedNames = Self.normalizedAlertNames(targetNames)
-        guard !cleanedNames.isEmpty else { return nil }
+        nameCalls(in: doc, targetNames: targetNames, now: now).last
+    }
 
+    /// Everybody who called the user in turns not looked at before, oldest first.
+    ///
+    /// Each turn is judged once, however many of them a slice brings. A name called again within
+    /// `nameCallCooldown` of the last alert for it is the same call; another of the user's names,
+    /// or the same one later in the conversation, is not. The distance is measured on the episode's
+    /// own clock, since a slice hands over ten minutes of talk in one moment.
+    ///
+    /// - Parameter since: turns that ended before this (episode seconds) are old: room alerts were
+    ///   only just switched on, and nobody wants to hear about the last hour.
+    func nameCalls(
+        in doc: MeetingTranscriptDocument,
+        targetNames: [String],
+        otherNames: Set<String> = [],
+        since: Double? = nil,
+        now: Date = Date()
+    ) -> [AmbientAlertEvent] {
+        let names = Self.normalizedAlertNames(targetNames)
+        guard !names.isEmpty else { return [] }
+        let targets = calloutTargets(names, others: otherNames)
         let youIds = Set(doc.speakers.filter(\.isYou).map(\.id))
-        // Inspect only the newest 6 segments so we alert only on fresh speech.
-        for seg in doc.segments.suffix(6).reversed() where !seg.isProvisional && !seg.isPeerMuted {
-            let segKey = "\(doc.id)::\(seg.id)"
-            lock.lock()
-            let alreadySeen = !seenNameCallSegmentIDs.insert(segKey).inserted
-            lock.unlock()
-            if alreadySeen { continue }
+        var events: [AmbientAlertEvent] = []
 
-            let isYou = seg.speakerId == "YOU" || youIds.contains(seg.speakerId)
-            guard !isYou else { continue }
-            guard Self.textCallsName(seg.text, names: cleanedNames) else { continue }
+        lock.lock()
+        defer { lock.unlock() }
+        for seg in doc.segments.sorted(by: { $0.start < $1.start }) where !seg.isProvisional && !seg.isPeerMuted {
+            guard rememberCalloutTurnLocked(seg.id, of: doc.id) else { continue }
+            if let since, seg.end < since { continue }
+            guard seg.speakerId != "YOU", !youIds.contains(seg.speakerId) else { continue }
 
-            lock.lock()
-            let prev = lastAlertByKey["nameCall"]
-            if let prev, now.timeIntervalSince(prev) < nameCallCooldown {
-                lock.unlock()
-                return nil
+            var called: [String: AmbientNameCallout.Match] = [:]
+            for hit in AmbientNameCallout.hits(in: seg.text, words: seg.words, targets: targets) {
+                if hit.address == .mentioned {
+                    calloutCounters.rejectedThirdPerson += 1
+                } else if AmbientNameCallout.isCall(hit) {
+                    if called[hit.name] != .literal { called[hit.name] = hit.match }
+                } else if let last = doubtfulCallouts[hit.name], last.docId == doc.id,
+                          seg.start > last.start, seg.start - last.start <= AmbientNameCallout.retrySeconds {
+                    if called[hit.name] == nil { called[hit.name] = .doubtful }
+                } else {
+                    calloutCounters.lowConfidenceCandidate += 1
+                    doubtfulCallouts[hit.name] = (doc.id, seg.start)
+                }
             }
-            lastAlertByKey["nameCall"] = now
-            lock.unlock()
-
-            let resolved = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
-            let caller = (resolved.isEmpty || VibeAnalytics.isUnlabeledSpeakerName(resolved))
-                ? "Someone in the room"
-                : resolved
-            let snippet = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let clipped = snippet.count > 64 ? String(snippet.prefix(64)) + "…" : snippet
-            return AmbientAlertEvent(
-                kind: .nameCall,
-                symbol: "person.wave.2.fill",
-                title: "\(caller) called your name",
-                detail: "“\(clipped)”",
-                at: now,
-                caller: caller,
-                snippet: clipped,
-                timestampSeconds: seg.start,
-                endSeconds: seg.end
-            )
+            for name in targets.map(\.name) {
+                guard let match = called[name] else { continue }
+                doubtfulCallouts[name] = nil
+                if let last = lastCallouts[name] {
+                    let apart = last.docId == doc.id ? abs(seg.start - last.start) : now.timeIntervalSince(last.at)
+                    if apart < nameCallCooldown {
+                        calloutCounters.cooldownSuppressed += 1
+                        continue
+                    }
+                }
+                lastCallouts[name] = (doc.id, seg.start, now)
+                switch match {
+                case .literal: calloutCounters.literalHit += 1
+                case .phonetic: calloutCounters.phoneticHit += 1
+                case .doubtful: calloutCounters.retryConfirmedHit += 1
+                }
+                // One turn is one alert, whichever of the user's names were in it.
+                if events.last?.timestampSeconds != seg.start || events.last?.endSeconds != seg.end {
+                    events.append(Self.nameCallEvent(seg, in: doc, at: now))
+                }
+            }
         }
-        return nil
+        return events
+    }
+
+    private static func nameCallEvent(
+        _ seg: MeetingSegment, in doc: MeetingTranscriptDocument, at now: Date
+    ) -> AmbientAlertEvent {
+        let resolved = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
+        let caller = (resolved.isEmpty || VibeAnalytics.isUnlabeledSpeakerName(resolved))
+            ? "Someone in the room"
+            : resolved
+        let snippet = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clipped = snippet.count > 64 ? String(snippet.prefix(64)) + "…" : snippet
+        return AmbientAlertEvent(
+            kind: .nameCall,
+            symbol: "person.wave.2.fill",
+            title: "\(caller) called your name",
+            detail: "“\(clipped)”",
+            at: now,
+            caller: caller,
+            snippet: clipped,
+            timestampSeconds: seg.start,
+            endSeconds: seg.end
+        )
+    }
+
+    /// Aliases take a moment to work out, and the names hardly ever change.
+    private func calloutTargets(_ names: [String], others: Set<String>) -> [AmbientNameCallout.Target] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cachedTargets, cached.names == names, cached.others == others { return cached.targets }
+        let targets = AmbientNameCallout.targets(for: names, others: others)
+        cachedTargets = (names, others, targets)
+        return targets
+    }
+
+    /// True the first time a turn is seen. Remembers the last few episodes, which may still be
+    /// finishing beside the open one.
+    private func rememberCalloutTurnLocked(_ segmentId: String, of docId: String) -> Bool {
+        if seenCalloutTurns[docId] == nil {
+            if seenCalloutDocs.count >= 6 { seenCalloutTurns[seenCalloutDocs.removeFirst()] = nil }
+            seenCalloutDocs.append(docId)
+        }
+        return seenCalloutTurns[docId, default: []].insert(segmentId).inserted
     }
 
     static func normalizedAlertNames(_ raw: [String]) -> [String] {
@@ -440,27 +522,8 @@ final class AmbientRoomAwareness: @unchecked Sendable {
     /// True when `text` calls one of `names` (vocative: `Hey Raj`, `Raj, can you…`, `…right, Raj?`,
     /// `Raj!`), not just mentions them (`she's dating Raj`, `this is for Raj`).
     static func textCallsName(_ text: String, names: [String]) -> Bool {
-        let lower = text.lowercased()
-        for name in names {
-            let escaped = NSRegularExpression.escapedPattern(for: name)
-            guard let regex = try? NSRegularExpression(pattern: #"\b"# + escaped + #"\b"#) else { continue }
-            let ns = lower as NSString
-            for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
-                let before = ns.substring(to: match.range.location)
-                if !isThirdPersonMention(precededBy: before) { return true }
-            }
-        }
-        return false
-    }
-
-    /// Looks at what comes right before a name: a lead word like `for` / `dating` directly in
-    /// front (no comma or other punctuation in between) marks a third-person mention.
-    static func isThirdPersonMention(precededBy before: String) -> Bool {
-        let trimmed = before.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
-        guard let last = trimmed.last, last.isLetter || last == "'" || last == "’" else { return false }
-        let word = trimmed.reversed().prefix { $0.isLetter || $0 == "'" || $0 == "’" }
-        let lead = String(word.reversed()).lowercased()
-        return thirdPersonLeadWords.contains(lead)
+        AmbientNameCallout.hits(in: text, targets: AmbientNameCallout.targets(for: names))
+            .contains(where: AmbientNameCallout.isCall)
     }
 }
 

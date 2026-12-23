@@ -9,7 +9,12 @@ struct SpeakerTurnReview: Sendable {
 }
 
 extension MeetingTranscriptDocument {
-    var mixedVoiceIDs: Set<String> { Set(segments.compactMap(\.excludedFromSpeakerID)) }
+    /// Speakers no Voice ID may learn from: split by the user, named or merged by an agent and not
+    /// confirmed by the user yet, or named by the user without giving the voice away with it.
+    var mixedVoiceIDs: Set<String> {
+        Set(segments.compactMap(\.excludedFromSpeakerID)).union((agentSpeakerEdits ?? [:]).keys)
+            .union(voiceOptOutSpeakers ?? [])
+    }
 
     /// Keep a separate identity per corrected turn so naming one later can't name the others.
     mutating func excludeTurns(_ ids: Set<String>, from speakerID: String) throws {
@@ -39,24 +44,33 @@ extension MeetingTranscriptDocument {
         for j in segments[i].words.indices { segments[i].words[j].speakerId = id }
     }
 
+    /// Counts the turns, words and seconds of these speakers again.
+    mutating func recountTurns(of ids: Set<String>) {
+        let groups = Dictionary(grouping: segments.filter { ids.contains($0.speakerId) && !$0.isPeerMuted }, by: \.speakerId)
+        for i in speakers.indices where ids.contains(speakers[i].id) {
+            let turns = groups[speakers[i].id] ?? []
+            speakers[i].turnCount = turns.count
+            speakers[i].wordCount = turns.reduce(0) { $0 + ($1.words.isEmpty ? $1.text.split(whereSeparator: \.isWhitespace).count : $1.words.count) }
+            speakers[i].totalSpeakingSeconds = turns.reduce(0) { $0 + max(0, $1.end - $1.start) }
+        }
+    }
+
     private mutating func refreshTurnTotals(for ids: [String]) {
         let affected = Set(ids)
-        let groups = Dictionary(grouping: segments.filter { affected.contains($0.speakerId) && !$0.isPeerMuted }, by: \.speakerId)
+        recountTurns(of: affected)
+        let speaking = Set(segments.lazy.filter { !$0.isPeerMuted }.map(\.speakerId))
         for id in affected {
             guard let i = speakers.firstIndex(where: { $0.id == id }) else { continue }
-            guard let turns = groups[id] else {
+            guard speaking.contains(id) else {
                 speakers.remove(at: i)
                 speakerRenames[id] = nil
                 clearMatchState(for: id)
                 continue
             }
-            speakers[i].turnCount = turns.count
-            speakers[i].wordCount = turns.reduce(0) { $0 + ($1.words.isEmpty ? $1.text.split(whereSeparator: \.isWhitespace).count : $1.words.count) }
-            speakers[i].totalSpeakingSeconds = turns.reduce(0) { $0 + max(0, $1.end - $1.start) }
             // This centroid predates the split. Never offer it for enrollment again.
             speakers[i].embedding = nil
         }
-        metrics.speakerCount = speakers.count
+        metrics.speakerCount = visibleSpeakerCount
     }
 
     /// Live Ambient writes fresh stitcher snapshots after each slice and again on close.

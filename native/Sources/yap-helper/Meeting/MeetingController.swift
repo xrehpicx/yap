@@ -89,7 +89,7 @@ final class PreviewFloatRing {
 // MARK: - Authenticated Local Unix Domain Socket IPC (Mode 0600 + Peer UID Check)
 
 struct MeetingIPCRequest: Codable {
-    let command: String // "start" | "stop" | "status" | "ambient-on" | "ambient-off" | "ambient-pause" | "ambient-resume" | "ambient-forget" | "ambient-status"
+    let command: String // "start" | "stop" | "status" | "ambient-on" | "ambient-off" | "ambient-pause" | "ambient-resume" | "ambient-forget" | "ambient-status" | "reload-data"
     let title: String?
     let mode: String?
     let lang: String?

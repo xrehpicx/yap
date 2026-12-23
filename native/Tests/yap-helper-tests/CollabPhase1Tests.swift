@@ -642,9 +642,17 @@ final class CollabPhase1Tests: XCTestCase {
         // Push the joiner's own Voice ID to the host.
         let mine = try XCTUnwrap(SpeakerVoiceprintStore.selfEntry(in: joinerAfter))
         let pushed = try await VoiceprintSyncEngine.push([VoiceprintSyncCard(entry: mine)], channel: channels.joiner)
-        XCTAssertEqual(pushed.added, ["Raj"])
+        XCTAssertEqual(pushed.held, ["Raj"], "nobody on the host asked for it, so it waits there")
+        XCTAssertTrue(pushed.added.isEmpty)
         await VoiceprintSyncEngine.finish(channel: channels.joiner)
         try await serving.value
+
+        XCTAssertNil(SpeakerVoiceprintStore.load(root: hostRoot).first { $0.name == "Raj" })
+        let ledger = SyncProvenanceLedger.forMeetings(hostRoot)
+        let receipt = try XCTUnwrap(try ledger.history().first)
+        XCTAssertEqual(receipt.peer.name, "Joiner Mac")
+        XCTAssertEqual(receipt.status, .needsReview)
+        try ledger.keep(receipt.syncId, items: nil, targets: .files(meetingsRoot: hostRoot))
 
         let hostAfter = SpeakerVoiceprintStore.load(root: hostRoot)
         let raj = try XCTUnwrap(hostAfter.first { $0.name == "Raj" })

@@ -213,6 +213,22 @@ enum AmbientSelfPolicy {
 
     /// Turns of one slice that barely rise above its noise floor, in slice seconds.
     static func farFieldSpans(in segments: [MeetingSegment], samples: [Float], sampleRate: Double = 16_000) -> [[Double]] {
+        turnLevels(in: segments, samples: samples, sampleRate: sampleRate)
+            .filter { $0.snr < nearFieldSNR }.map { [$0.start, $0.end] }
+    }
+
+    struct TurnLevel: Equatable, Sendable {
+        var segmentId: String
+        var start: Double
+        var end: Double
+        /// Decibels above the noise floor of the slice.
+        var snr: Float
+        /// That noise floor, in dBFS.
+        var floorDB: Float
+    }
+
+    /// How loud each microphone turn of one slice is against the room around it.
+    static func turnLevels(in segments: [MeetingSegment], samples: [Float], sampleRate: Double = 16_000) -> [TurnLevel] {
         let frame = Int(sampleRate * 0.05)
         guard samples.count >= frame else { return [] }
         let levels: [Float] = samples.withUnsafeBufferPointer { buffer in
@@ -230,7 +246,8 @@ enum AmbientSelfPolicy {
             guard lo < hi else { return nil }
             let power = levels[lo..<hi].reduce(Float(0)) { $0 + $1 * $1 } / Float(hi - lo)
             let snr = 20 * log10(max(1e-6, power.squareRoot()) / floor)
-            return snr < nearFieldSNR ? [seg.start, seg.end] : nil
+            return TurnLevel(
+                segmentId: seg.id, start: seg.start, end: seg.end, snr: snr, floorDB: 20 * log10(floor))
         }
     }
 

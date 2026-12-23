@@ -28,7 +28,14 @@ extension PhoneSyncParityHost {
         host.intel = PhoneSyncParityLive.intel
         host.search = PhoneSyncParityLive.searchers(root: root)
         host.updateVoiceprints = { peer, merge in
-            try PhoneSyncVoiceprintLedger(root: root).update(from: peer, merge)
+            // No receipt, no change: the iPhone is told it did not work, and tries again.
+            try PhoneSyncVoiceprintLedger(root: root).update(from: peer, saving: { old, new, save in
+                // Told apart by name here: the merge is not handed the iPhone's identifier.
+                try SyncProvenanceLedger.forMeetings(root).record(
+                    peer: SyncPeer(id: "iphone:\(peer)", name: peer, kind: .iPhone),
+                    items: SyncLedgerDiff.people(from: old, to: new),
+                    direction: .bidirectional, protocolVersion: PhoneSyncProtocol.version, applying: save)
+            }, merge)
         }
         host.renderCover = { try await PhoneSyncParityLive.render($0) }
         host.allowedHookEvents = allowedHookEvents

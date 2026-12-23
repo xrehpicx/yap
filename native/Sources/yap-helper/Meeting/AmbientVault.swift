@@ -485,6 +485,7 @@ enum AmbientVault {
         "title.generated",
         "agent_panels.json",
         "agent_panel_state.json",
+        SpeakerOperationJournal.fileName,
     ]
 
     /// Readable renderings of `transcript.json`. Removed when a moment is sealed, not sealed

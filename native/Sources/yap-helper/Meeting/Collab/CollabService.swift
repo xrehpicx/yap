@@ -1283,10 +1283,12 @@ final class CollabService: @unchecked Sendable {
                     approve: { _ in await self.requestApproval(id: requestId) })
                 await MainActor.run { self.publishTrustedPeers() }
                 Log.info("collab: \(outcome.trusted ? "trusted" : "approved") Mac connected for Voice ID sync (\(outcome.verification.rawValue))")
-                try await VoiceprintSyncEngine.serve(channel: channel, peerName: peer.displayName) { result in
+                try await VoiceprintSyncEngine.serve(
+                    channel: channel, peerName: peer.displayName, peerId: peer.deviceId
+                ) { result in
                     await MainActor.run {
                         self.store?.reloadMeetings()
-                        if !(result.added.isEmpty && result.samplesAdded.isEmpty) {
+                        if !(result.added.isEmpty && result.samplesAdded.isEmpty && (result.held ?? []).isEmpty) {
                             self.store?.voiceprintSyncNotice = "Received Voice IDs from \(peer.displayName): \(result.summary)"
                         }
                     }
@@ -1511,7 +1513,8 @@ final class CollabService: @unchecked Sendable {
                     return
                 }
                 await MainActor.run { self.setSyncPhase(.applying) }
-                let received = VoiceprintSyncEngine.apply(selection.pull, from: peer.displayName)
+                let received = VoiceprintSyncEngine.receive(
+                    selection.pull, from: SyncPeer(id: peer.deviceId, name: peer.displayName, kind: .mac), accepted: true)
                 let sent = selection.push.isEmpty
                     ? VoiceprintSyncApplyResult()
                     : try await VoiceprintSyncEngine.push(selection.push, channel: channel)

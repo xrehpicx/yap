@@ -77,6 +77,8 @@ struct VoiceprintSyncApplyResult: Codable, Equatable, Sendable {
     var added: [String] = []
     var samplesAdded: [String] = []
     var skipped: [String] = []
+    /// Waiting for the other Mac's user to agree. Nil from a Mac that does not hold anything.
+    var held: [String]? = nil
 
     var summary: String {
         var parts: [String] = []
@@ -85,6 +87,7 @@ struct VoiceprintSyncApplyResult: Codable, Equatable, Sendable {
             parts.append(samplesAdded.count == 1 ? "1 profile updated" : "\(samplesAdded.count) profiles updated")
         }
         if !skipped.isEmpty { parts.append("\(skipped.count) skipped") }
+        if let held, !held.isEmpty { parts.append("\(held.count) waiting for review") }
         return parts.isEmpty ? "Nothing to change" : parts.joined(separator: ", ")
     }
 }
@@ -220,12 +223,58 @@ enum VoiceprintSyncEngine {
         return result
     }
 
+    /// Takes cards from another person's Mac and keeps a receipt of it.
+    ///
+    /// - Parameter accepted: the user of this Mac picked these cards. Without that nothing changes
+    ///   yet: they are held in the sync ledger until the user keeps them (`yap sync keep`).
+    @discardableResult
+    static func receive(
+        _ cards: [VoiceprintSyncCard], from peer: SyncPeer, accepted: Bool, root: URL = MeetingStore.rootDirectory,
+        ledger: SyncProvenanceLedger? = nil
+    ) -> VoiceprintSyncApplyResult {
+        let ledger = ledger ?? .forMeetings(root)
+        return MeetingStore.withSpeakerReviewLock {
+            guard let before = try? SpeakerVoiceprintStore.loadThrowing(root: root) else {
+                Log.info("collab: the Voice IDs here could not be read, so no shared ones were taken")
+                return VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+            }
+            var result = VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+            let after: [SpeakerVoiceprintStore.Entry]
+            do {
+                // Worked out, not written.
+                after = try SpeakerVoiceprintStore.proposing(before) { result = apply(cards, from: peer.name, root: $0) }
+            } catch {
+                Log.info("collab: shared Voice IDs could not be looked at (code \((error as NSError).code))")
+                return VoiceprintSyncApplyResult(skipped: cards.map(\.name))
+            }
+            let changed = result.added + result.samplesAdded
+            if !accepted {
+                result.held = changed
+                (result.added, result.samplesAdded) = ([], [])
+            }
+            do {
+                // The receipt first: what has none cannot be taken back.
+                try ledger.record(
+                    peer: peer, items: SyncLedgerDiff.people(from: before, to: after),
+                    protocolVersion: "collab-\(CollabProtocolConstants.version)", accepted: accepted
+                ) {
+                    if accepted, !changed.isEmpty { try SpeakerVoiceprintStore.saveThrowing(after, root: root) }
+                }
+            } catch {
+                Log.info("collab: shared Voice IDs were not taken, as they or their receipt could not be written")
+                result = VoiceprintSyncApplyResult(skipped: result.skipped + changed)
+            }
+            return result
+        }
+    }
+
     // MARK: Conversation
 
     /// Host side: answers list/push requests until the joiner finishes or disconnects.
     static func serve(
         channel: CollabSecureChannel,
         peerName: String,
+        peerId: String? = nil,
         root: URL = MeetingStore.rootDirectory,
         idleTimeout: TimeInterval = 300,
         onApplied: (@Sendable (VoiceprintSyncApplyResult) async -> Void)? = nil
@@ -237,7 +286,9 @@ enum VoiceprintSyncEngine {
                 let cards = cards(from: SpeakerVoiceprintStore.load(root: root))
                 try await channel.send(.voiceprintResponse(.cards(cards)))
             case .voiceprintRequest(.push(let cards)):
-                let result = apply(cards, from: peerName, root: root)
+                // Nobody on this Mac asked for them.
+                let result = receive(
+                    cards, from: SyncPeer(id: peerId ?? "mac:\(peerName)", name: peerName, kind: .mac), accepted: false, root: root)
                 try await channel.send(.voiceprintResponse(.pushResult(result)))
                 await onApplied?(result)
             case .voiceprintRequest(.finish):

@@ -285,11 +285,12 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
                 seen.append(turn.speaker)
                 speakers.append(MeetingSpeaker(id: turn.speaker, displayName: turn.speaker, embedding: turn.embedding))
             }
-            let start = 0.4 + Double(i) * 1.6
+            // Long enough to be somebody: Ambient shows no speaker for under 2 s of clean speech.
+            let start = 0.4 + Double(i) * 2.6
             let parts = turn.text.split(separator: " ").map(String.init)
-            let step = 1.4 / Double(max(1, parts.count))
+            let step = 2.4 / Double(max(1, parts.count))
             segments.append(MeetingSegment(
-                speakerId: turn.speaker, speakerLabel: turn.speaker, start: start, end: start + 1.4, text: turn.text,
+                speakerId: turn.speaker, speakerLabel: turn.speaker, start: start, end: start + 2.4, text: turn.text,
                 words: parts.enumerated().map { j, w in
                     MeetingWord(text: w, start: start + Double(j) * step, end: start + Double(j + 1) * step - 0.02,
                                 confidence: 0.9, speakerId: turn.speaker)
@@ -300,7 +301,7 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
             id: "slice", title: "Slice", createdAt: "", captureMode: .singleMic, speakers: speakers, segments: segments)
     }
 
-    private func makeSlice(index: Int, startSec: Double, seconds: Double = 4) -> SealedAudioSlice {
+    private func makeSlice(index: Int, startSec: Double, seconds: Double = 6) -> SealedAudioSlice {
         let n = Int(seconds * 16_000)
         let samples = (0..<n).map { 0.15 * sinf(2 * .pi * 220 * Float($0) / 16_000) }
         let rel = Int64((startSec * 16_000).rounded())

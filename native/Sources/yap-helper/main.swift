@@ -1040,6 +1040,12 @@ case "skill":
         fail("usage: skill <status|install|uninstall> [--agent <id>] [--force]")
     }
 
+case "speakers", "speaker":
+    SpeakersCLI.run(Array(arguments.dropFirst()))
+
+case "sync":
+    SyncCLI.run(Array(arguments.dropFirst()))
+
 case "lyla":
     LylaCLI.run(Array(arguments.dropFirst()))
 
