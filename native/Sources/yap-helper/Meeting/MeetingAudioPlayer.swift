@@ -60,6 +60,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private static let supportedRates: [Float] = [1.0, 1.25, 1.5, 2.0]
     static let defaultWaveformBinCount = 320
 
+    /// The one that played last, for controls outside the window. Main thread.
+    private(set) static weak var lastPlayed: MeetingAudioPlayer?
+
     private var player: AVAudioPlayer?
     private var tickTimer: Timer?
     private var tickCounter: UInt64 = 0
@@ -958,6 +961,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     private func startTimer() {
         stopTimer()
+        Self.lastPlayed = self
         // Run at 60 Hz when active gain-gating is enabled so cosine mute/unmute fades stay silky,
         // while keeping SwiftUI `currentTime` updates at 30 Hz.
         let highFreq = !mixerPlan.isPassThrough

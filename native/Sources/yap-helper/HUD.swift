@@ -12,8 +12,9 @@ final class HUD {
         /// Reading text aloud via local TTS. Shows live output waveform + pause/play (or replay when
         /// finished), speed, and stop/dismiss controls.
         case speaking(paused: Bool = false, rate: Float = 1.0, finished: Bool = false)
-        /// No text input was focused and auto-copy is off; lets the user copy with one click.
-        case copyPrompt(text: String)
+        /// No text input was focused and auto-copy is off; lets the user copy with one click. With a
+        /// pass it goes at the first lock or Forget, and a click after that copies nothing.
+        case copyPrompt(text: String, pass: MacPrivacyPass? = nil)
         /// Live dictation was held on focus loss and released — tail is parked waiting for return.
         case parked(
             originAppName: String,
@@ -153,7 +154,7 @@ final class HUD {
     }
 
     /// Called when the user clicks "Copy" on a no-text-field copy prompt pill.
-    var onCopyPromptText: ((String) -> Void)? {
+    var onCopyPromptText: ((String, MacPrivacyPass?) -> Void)? {
         get { model.onCopyPromptText }
         set { model.onCopyPromptText = newValue }
     }
@@ -264,6 +265,10 @@ final class HUD {
     var isShowingParked: Bool {
         if case .parked = model.content { return true }
         return false
+    }
+
+    func privacyClosed() {
+        if case .copyPrompt(_, .some) = model.content { hide() }
     }
 
     var isShowingSpeakerReplay: Bool {
@@ -483,8 +488,9 @@ final class HUD {
     }
 
     /// Shows an interactive one-click Copy chip when no text input is focused and auto-copy is off.
-    func showCopyPrompt(text: String, for duration: TimeInterval = 6.5) {
-        show(.copyPrompt(text: text))
+    /// With a `pass` it goes as soon as something is locked (`privacyClosed`).
+    func showCopyPrompt(text: String, for duration: TimeInterval = 6.5, pass: MacPrivacyPass? = nil) {
+        show(.copyPrompt(text: text, pass: pass))
         hide(after: duration)
     }
 
@@ -543,7 +549,7 @@ final class HUDModel: ObservableObject {
     var onReplaySpeaker: (() -> Void)?
     var onToggleSpeakerMusicMute: (() -> Void)?
     var onSwitchToMeeting: (() -> Void)?
-    var onCopyPromptText: ((String) -> Void)?
+    var onCopyPromptText: ((String, MacPrivacyPass?) -> Void)?
     var onDismissCopyPrompt: (() -> Void)?
     var onActivateParkedOrigin: (() -> Void)?
     var onCopyParkedAll: (() -> Void)?
@@ -736,10 +742,10 @@ private struct Pill: View {
                     .padding(.trailing, -8)
                     .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
-            case .copyPrompt(let text):
+            case .copyPrompt(let text, let pass):
                 HStack(spacing: 5) {
                     CopyPromptActionButton(text: text) {
-                        model.onCopyPromptText?(text)
+                        model.onCopyPromptText?(text, pass)
                     }
                     CopyPromptDismissButton(ink: ink) {
                         model.onDismissCopyPrompt?()

@@ -325,6 +325,10 @@ actor SpeechRewriter {
 
     /// Non-streaming chat completion against the shared loopback engine.
     /// Returns `nil` if the engine is not ready, errors, or times out.
+    ///
+    /// With `systemBridge`, an engine that is not ready is stood in for by the model macOS brings
+    /// along (`SystemLanguagePolisher`). Only for a caller that puts the answer past
+    /// `DictationRewriter.guarded`.
     func complete(
         messages: [[String: String]],
         maxTokens: Int,
@@ -334,11 +338,16 @@ actor SpeechRewriter {
         requestGroup: String? = nil,
         requestSeq: Int? = nil,
         draftHint: String? = nil,
-        promptLookup: Bool? = nil
+        promptLookup: Bool? = nil,
+        systemBridge: Bool = false
     ) async -> String? {
         guard serverReady, serverPort != 0,
             let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions")
-        else { return nil }
+        else {
+            guard systemBridge else { return nil }
+            return await SystemLanguagePolisher.shared.complete(
+                messages: messages, maxTokens: maxTokens, timeoutSeconds: timeoutSeconds)
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"

@@ -456,6 +456,8 @@ struct Config: Codable, Equatable {
     var meetingStorageBudgetGB: Double = 2.0
     /// Optional audio retention age limit in days (`0` = keep audio until disk budget is reached).
     var meetingAudioRetentionDays: Int = 0
+    /// What Yap does with macOS itself: Services, trackpad, hardware and widgets.
+    var system = MacSystemConfig()
     /// Configurable coding-agent detection and global `SKILL.md` installation settings.
     var agentSkills = AgentSkillConfig()
     /// Master kill switch for local event hooks (in addition to `hooks.json` fail-closed state).
@@ -618,6 +620,7 @@ struct Config: Codable, Equatable {
         meetingStorageBudgetGB = max(0.5, min(100.0, decodedBudget))
         let decodedRetention = decode(Int.self, forKey: .meetingAudioRetentionDays, default: meetingAudioRetentionDays)
         meetingAudioRetentionDays = max(0, min(3650, decodedRetention))
+        system = decode(MacSystemConfig.self, forKey: .system, default: system)
         agentSkills = decode(AgentSkillConfig.self, forKey: .agentSkills, default: agentSkills)
         hooksEnabled = decode(Bool.self, forKey: .hooksEnabled, default: hooksEnabled)
         allowedAgentURLSchemes = decode([String].self, forKey: .allowedAgentURLSchemes, default: allowedAgentURLSchemes)

@@ -425,6 +425,8 @@ enum MeetingVocabularyCorrector {
             return zip(words, newTokens).map { w, tok in
                 var copy = w
                 copy.text = tok
+                // One pair joined and another word split leaves the count and moves the words between.
+                if normalizeTokenKey(tok) != normalizeTokenKey(w.text) { copy.isTimed = nil }
                 return copy
             }
         }

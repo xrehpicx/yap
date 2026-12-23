@@ -9,6 +9,9 @@ import Foundation
 /// 40 ms), so the tail of a private dictation never leaks.
 final class CollabSourceZeroGate: @unchecked Sendable {
     static let releaseHoldSeconds: TimeInterval = 0.15
+    /// Longer after Yap read in the user's own voice: what the room still rings with, and what was
+    /// heard before the end but is only taken out of the capture buffer after it.
+    static let readBackHoldSeconds: TimeInterval = 1
 
     private let lock = NSLock()
     private var muted = false
@@ -17,12 +20,15 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     /// The last mute or unmute of that recording that was made. See `setMuted(_:owner:sequence:)`.
     private var muteSequence: UInt64 = 0
     private var dictating = false
+    private var readingBack = false
     private var roomPaused = false
     private var holdUntilUptime: TimeInterval = 0
     private var roomPauseHoldUntilUptime: TimeInterval = 0
     private var muteHoldUntilUptime: TimeInterval = 0
+    private var readBackHoldUntilUptime: TimeInterval = 0
     /// Dictation and a room's pause only zero at the source in rooms; solo meetings keep their
-    /// existing exclude-at-finalize behavior. Mute zeroes the mic in both.
+    /// existing exclude-at-finalize behavior. Mute, and Yap reading in the user's own voice, zero
+    /// the mic in both.
     private var armed = false
 
     func setArmed(_ on: Bool) {
@@ -112,6 +118,13 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setReadBack(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        if readingBack && !on { readBackHoldUntilUptime = max(readBackHoldUntilUptime, now + Self.readBackHoldSeconds) }
+        readingBack = on
+        lock.unlock()
+    }
+
     func setRoomPaused(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
         if roomPaused && !on {
@@ -126,13 +139,14 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     func shouldZero(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return muted || now < muteHoldUntilUptime || (armed && (dictating || roomPaused || now < holdUntilUptime))
+        return muted || now < muteHoldUntilUptime || readingBack || now < readBackHoldUntilUptime
+            || (armed && (dictating || roomPaused || now < holdUntilUptime))
     }
 
     func shouldZeroForRoomPause(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return armed && (roomPaused || now < roomPauseHoldUntilUptime)
+        return armed && (roomPaused || now < roomPauseHoldUntilUptime) || readingBack || now < readBackHoldUntilUptime
     }
 
     /// Zeroes `samples` in place when the gate is closed. Returns true if it zeroed them.
@@ -146,7 +160,8 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     }
 
     /// Zeroes `samples` in place while the whole room is paused (used on system audio so a room
-    /// pause silences both mic and call audio without stopping clock sync).
+    /// pause silences both mic and call audio without stopping clock sync), or while Yap reads in
+    /// the user's own voice, which macOS may play from a process that is not Yap's.
     @discardableResult
     func applyRoomPause(_ samples: inout [Float], now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard !samples.isEmpty, shouldZeroForRoomPause(now: now) else { return false }

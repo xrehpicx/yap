@@ -80,6 +80,11 @@ struct MeetingWord: Codable, Equatable, Sendable {
     /// Who else was talking over this word, when known. Only set on overlapped words; absent in
     /// older transcripts. Read it through `attribution`.
     var overlapWith: [String]?
+    /// True when the recognizer itself said when this word began and ended. False when a whole piece
+    /// of text was spread over the time it took, so the word can be anywhere in that piece
+    /// (`MeetingASRRunner.longestPieceSeconds`). Absent when it is not known, as in older transcripts.
+    /// Only true is good enough to tell what was said during a stretch that must not get out.
+    var isTimed: Bool?
 
     init(
         text: String,
@@ -90,7 +95,8 @@ struct MeetingWord: Codable, Equatable, Sendable {
         channel: MeetingChannel = .mixed,
         isOverlap: Bool = false,
         language: String? = nil,
-        overlapWith: [String]? = nil
+        overlapWith: [String]? = nil,
+        isTimed: Bool? = nil
     ) {
         self.text = text
         self.start = start
@@ -101,6 +107,7 @@ struct MeetingWord: Codable, Equatable, Sendable {
         self.isOverlap = isOverlap
         self.language = language
         self.overlapWith = overlapWith
+        self.isTimed = isTimed
     }
 }
 
@@ -583,6 +590,10 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var voiceOptOutSpeakers: [String]? {
         didSet { if voiceOptOutSpeakers?.isEmpty == true { voiceOptOutSpeakers = nil } }
     }
+    /// Stretches of the kept audio that were never for the recording (dictation, Yap's own voice,
+    /// people who muted themselves), as `[start, end]` on the transcript's clock. Empty when there
+    /// were none. nil when they were not kept here: see `RecordingExclusions`.
+    var excludedAudioSpans: [[Double]]?
 
     static let currentAmbientClockVersion = 2
     static let currentMoodScanVersion = 1
@@ -628,7 +639,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
         case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence, micSwitches
-        case ambientDiagnostics, agentSpeakerEdits, voiceOptOutSpeakers
+        case ambientDiagnostics, agentSpeakerEdits, voiceOptOutSpeakers, excludedAudioSpans
     }
 
     init(from decoder: Decoder) throws {
@@ -666,6 +677,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         agentSpeakerEdits = edits?.isEmpty == false ? edits : nil
         let optOuts = (try? c.decodeIfPresent([String].self, forKey: .voiceOptOutSpeakers)) ?? nil
         voiceOptOutSpeakers = optOuts?.isEmpty == false ? optOuts : nil
+        excludedAudioSpans = (try? c.decodeIfPresent([[Double]].self, forKey: .excludedAudioSpans)) ?? nil
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still

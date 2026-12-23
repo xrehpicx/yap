@@ -9,6 +9,19 @@ struct MeetingMomentsList: View {
     @Environment(\.colorScheme) private var scheme
     @State private var expandedIds: Set<String> = []
     @State private var hoveredClockId: String?
+    @State private var hoveredId: String?
+
+    private var session: MeetingSessionRecord? { store.meetingSessions.first { $0.id == meetingId } }
+
+    /// What the grip drags out: the note, and the sound around it where that was kept.
+    private func clip(_ moment: MeetingMoment) -> TranscriptClip? {
+        guard let session, !session.isEncrypted, !moment.isLiveDraft, store.activeMeetingId != meetingId else { return nil }
+        let directory = MeetingStore.sessionDirectory(id: meetingId)
+        let hasAudio = ["audio.m4a", "audio.wav"].contains {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }
+        return TranscriptClip(moment: moment, session: directory, isAmbient: session.isAmbient, hasAudio: hasAudio)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -100,7 +113,13 @@ struct MeetingMomentsList: View {
                 .help(expanded ? "Hide what was said" : "Show what was said around \(moment.clockLabel)")
                 .accessibilityLabel(expanded ? "Hide context" : "Show context")
             }
+            // Always there, and only seen under the pointer: a drag ends with the view it began in.
+            if let clip = clip(moment) {
+                TranscriptDragHandle(clip: clip).opacity(hoveredId == moment.id ? 1 : 0)
+            }
         }
+        .contentShape(Rectangle())
+        .onHover { hoveredId = $0 ? moment.id : (hoveredId == moment.id ? nil : hoveredId) }
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
         .animation(.easeOut(duration: 0.16), value: expanded)

@@ -348,6 +348,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private final class EpisodeState: @unchecked Sendable {
         let token: UUID
         let createdAt: Date
+        /// Where its clock begins on the slice machine's.
+        let startSample: Int64
         let stitcher = CrossSliceSpeakerStitcher(stableSpeakerLabels: true, quarantinesFragments: true)
         let io = EpisodeIO()
         /// Pre-generated so snapshots can be built before the folder exists on disk.
@@ -384,8 +386,14 @@ final class AmbientRecordingController: @unchecked Sendable {
         /// Explicit Save / Unsave from the UI; nil = keep what's on disk.
         var pinnedOverride: Bool?
         var pinOnCommit = false
-        /// Episode-relative spans when dictation / TTS was active during capture.
+        /// Episode-relative spans when dictation / TTS was active during capture. One from before the
+        /// episode is negative: the pre-roll may still have the last of it.
         var excludedSpans: [(start: Double, end: Double)] = []
+        /// Where the kept audio has what was not for it. What was heard before such a span ended is
+        /// taken out of the capture buffer up to `readBackHoldSeconds` after it.
+        var excludedAudioSpans: [[Double]] {
+            excludedSpans.map { [max(0, $0.start), $0.end + CollabSourceZeroGate.readBackHoldSeconds] }.filter { $0[1] > 0 }
+        }
         /// An early (first-minute) LLM title has been requested for this episode.
         var earlyTitleRequested = false
         var closedAt: Date?
@@ -396,9 +404,10 @@ final class AmbientRecordingController: @unchecked Sendable {
         /// first-slice commit; backfilled in `cues.json` once `sessionId` is minted.
         var pendingCueIds: [String] = []
 
-        init(token: UUID, createdAt: Date) {
+        init(token: UUID, createdAt: Date, startSample: Int64) {
             self.token = token
             self.createdAt = createdAt
+            self.startSample = startSample
         }
 
         var defaultTitle: String {
@@ -550,6 +559,15 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// and read lock-free-ish from `workQueue` and the finalizer threads.
     private let dictationLock = NSLock()
     private var dictationOrTTSActive = false
+    /// workQueue: the last stretches that were dictation or Yap speaking, on the slice machine's
+    /// clock and whether or not an episode was open. Audio can change episodes after it was heard (the
+    /// tail of a rollover, the pre-roll of an onset), and takes these along: `carryExclusionsLocked`.
+    private var recentExclusions: [(start: Int64, end: Int64)] = []
+    /// When a new episode is started. Tests cannot wait for 3 hours.
+    var episodeCapSeconds = AmbientEpisodeSpool.maxSpoolSeconds
+
+    /// Closed while Yap reads in the user's own voice: nothing of that is kept, not even unheard.
+    let readBackGate = CollabSourceZeroGate()
 
     var isDictationOrTTSActive: Bool {
         dictationLock.lock(); defer { dictationLock.unlock() }
@@ -593,6 +611,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// (Fast / Balanced tier, not dictating) so long conversations get a real title early.
     var onEpisodeEarlyTitle: ((MeetingTranscriptDocument) -> Void)?
     var onAmbientAlert: ((AmbientAlertEvent) -> Void)?
+    /// A Privacy Mute or a Forget was asked for: at the click, on the caller's thread, before any of
+    /// it is done. Set once, at launch.
+    var onPrivacyClosing: (@Sendable () -> Void)?
     /// After a Forget (window or single moment) finishes: what was erased, as identifiers only.
     var onForgotten: ((ForgetReceipt) -> Void)?
     var onOpenLoopsUpdated: (([AmbientOpenLoop]) -> Void)?
@@ -635,6 +656,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             pendingPrivacyMutes += 1
             privacyMutesAsked += 1
         }
+        onPrivacyClosing?()
         workQueue.async { [self] in
             mute()
             snapshotLock.withLock { pendingPrivacyMutes -= 1 }
@@ -1195,6 +1217,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Permanently forgets one ambient moment: its folder, open loops, and room cues heard during it.
     func forgetSession(id: String, completion: ((Bool) -> Void)? = nil) {
+        onPrivacyClosing?()
         workQueue.async { [self] in
             let storage = self.storage
             var span: ClosedRange<Date>? = nil
@@ -1371,6 +1394,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Time windows match any episode whose span **overlaps** the window (`end >= cutoff`).
     func forget(_ window: ForgetWindow, completion: ((Int) -> Void)? = nil) {
         BilingualSubtitles.engine.beginForgetting()
+        onPrivacyClosing?()
         workQueue.async { [self] in
             let storage = self.storage
             onAssistantReset?()
@@ -2194,16 +2218,19 @@ final class AmbientRecordingController: @unchecked Sendable {
         let suppressOnset = isDictationOrTTSActive
 
         while scratchMic16.count >= chunkN {
-            let micChunk = Array(scratchMic16.prefix(chunkN))
+            var micChunk = Array(scratchMic16.prefix(chunkN))
             scratchMic16.removeFirst(chunkN)
+            readBackGate.apply(&micChunk)
 
-            let sysChunk: [Float]?
+            var sysChunk: [Float]?
             if tapCaptureStorage != nil, scratchSys16.count >= chunkN {
                 sysChunk = Array(scratchSys16.prefix(chunkN))
                 scratchSys16.removeFirst(chunkN)
             } else {
                 sysChunk = nil
             }
+
+            if sysChunk != nil { readBackGate.applyRoomPause(&sysChunk!) }
 
             let dMic = gateMic.analyzeDSP(micChunk)
             levelMeter.note(micChunk, voice: gateMic.voice, noiseRMS: gateMic.noiseRMS)
@@ -2279,6 +2306,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
 
+        if suppressOnset { noteExclusionLocked(samples: micChunk.count) }
         var speech = micSpeech
         if suppressOnset && stateMachine.state == .idle {
             speech = false
@@ -2305,9 +2333,13 @@ final class AmbientRecordingController: @unchecked Sendable {
         if wasIdle && stateMachine.state == .active {
             if let idx = activeEpisodeIndex, idx != stateMachine.episodeIndex {
                 closeActiveEpisodeLocked()
+            } else if let ep = activeEpisode, ep.queuedEndSeconds == 0, ep.startSample != stateMachine.currentEpisodeStartSample {
+                // Nothing came of it, and the machine began anew without a new number: another clock.
+                closeActiveEpisodeLocked()
             }
             let ep = ensureActiveEpisodeLocked(createdAt: Date().addingTimeInterval(-stateMachine.episodeElapsedSeconds))
             attachRecentIdleSoundCuesToActiveEpisodeLocked(ep)
+            carryExclusionsLocked(to: ep)
             capturingStartedAt = Date()
             publishSnapshotLocked()
         }
@@ -2395,6 +2427,32 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
+    /// workQueue, before the chunk is ingested.
+    private func noteExclusionLocked(samples: Int) {
+        let start = stateMachine.currentCursorSamples, end = start + Int64(samples)
+        // Nothing older than the open slice, or than any pre-roll, can still be kept.
+        let minuteAgo = start - 60 * 16_000
+        let oldest = (stateMachine.state == .active ? min(stateMachine.currentSliceStartSample, minuteAgo) : minuteAgo)
+            - Int64(CollabSourceZeroGate.readBackHoldSeconds * 16_000)
+        recentExclusions.removeAll { $0.end < oldest }
+        if let last = recentExclusions.last, last.end >= start {
+            recentExclusions[recentExclusions.count - 1].end = end
+        } else {
+            recentExclusions.append((start, end))
+        }
+    }
+
+    /// workQueue: gives `ep` the excluded stretches it does not have yet, on its own clock.
+    private func carryExclusionsLocked(to ep: EpisodeState) {
+        let episodeStart = stateMachine.currentEpisodeStartSample
+        for span in recentExclusions {
+            let start = Double(span.start - episodeStart) / 16_000, end = Double(span.end - episodeStart) / 16_000
+            let known = ep.excludedSpans.last?.end ?? -.infinity
+            guard end > known, end + CollabSourceZeroGate.readBackHoldSeconds > 0 else { continue }
+            recordExcludedSpan(ep, start: max(start, known), end: end)
+        }
+    }
+
     private func updateDemandGatedSystemTapLocked() {
         guard #available(macOS 14.2, *) else { return }
         let userExcluded = Set(config.ambientExcludedApps.filter { !$0.isEmpty })
@@ -2453,9 +2511,11 @@ final class AmbientRecordingController: @unchecked Sendable {
     @discardableResult
     private func ensureActiveEpisodeLocked(createdAt: Date) -> EpisodeState {
         if let ep = activeEpisode { return ep }
-        let ep = EpisodeState(token: UUID(), createdAt: createdAt)
+        let ep = EpisodeState(
+            token: UUID(), createdAt: createdAt, startSample: stateMachine.currentEpisodeStartSample)
         episodes[ep.token] = ep
         activeEpisode = ep
+        carryExclusionsLocked(to: ep)
         return ep
     }
 
@@ -2595,10 +2655,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         ep.queuedEndSeconds = max(ep.queuedEndSeconds, relEnd)
 
         // Disk safety: cap one episode's spool at ~3 h, then start a fresh episode.
-        if relEnd >= AmbientEpisodeSpool.maxSpoolSeconds {
+        if relEnd >= episodeCapSeconds {
             Log.info("ambient: episode reached the 3 h spool cap; starting a new episode")
             stateMachine.breakEpisode()
             closeActiveEpisodeLocked()
+            // The end of this slice goes on as the beginning of the next one. Its episode opens now:
+            // what is dictated before that slice is sealed has to be written down somewhere.
+            if stateMachine.state == .active {
+                ensureActiveEpisodeLocked(createdAt: Date().addingTimeInterval(-stateMachine.episodeElapsedSeconds))
+            }
         }
 
         // Respect the resource governor before dispatching heavy off-ANE work.
@@ -3413,6 +3478,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
         doc.moodScanVersion = ep.moodScanVersion
         doc.ambientPresence = ep.presence
+        doc.excludedAudioSpans = ep.excludedAudioSpans
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = ep.speakerRenames.filter { present.contains($0.key) }
         doc.speakerMatchDecisions = Dictionary(
