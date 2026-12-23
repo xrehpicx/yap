@@ -14,7 +14,9 @@ import YapCore
 /// otherwise.
 ///
 /// Motion is read twice a second, and only while a meeting is being recorded, with its page
-/// or the viewfinder on screen, and no clip is.
+/// or the viewfinder on screen, and no clip is. Raise to Talk and Flip to Pause, both off unless
+/// they were switched on, are told how the iPhone is held from the same readings (`watchPose`),
+/// which then come more often.
 @MainActor
 final class YapScreenAwakeCoordinator {
     static let shared = YapScreenAwakeCoordinator()
@@ -36,6 +38,10 @@ final class YapScreenAwakeCoordinator {
     private let motion = CMMotionManager()
     private var gravityZ: Double?
     private var tilt = YapSteadyTilt()
+    /// Motion is read for the screen, and not only for somebody else.
+    private var readsForScreen = false
+    /// When the screen last took a reading, by the clock of the readings.
+    private var screenReadAt: TimeInterval?
     private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -123,6 +129,58 @@ final class YapScreenAwakeCoordinator {
         refresh()
     }
 
+    // MARK: How It Is Held
+
+    /// One reading of how the iPhone is held.
+    struct Pose {
+        /// In g, on Core Motion's axes.
+        var gravity: (x: Double, y: Double, z: Double)
+        /// Something covers the sensor. `nil` while a sensor that was only just switched on has
+        /// not said so either way.
+        var isNear: Bool?
+        /// By the clock of `ProcessInfo.systemUptime`.
+        var uptime: TimeInterval
+    }
+
+    private var poseWatchers: [UUID: (watch: YapPoseWatch, take: @MainActor (Pose) -> Void)] = [:]
+    /// A dictation is going on with the iPhone at the ear. It is not to lock itself there.
+    private var isHeldAtEar = false
+    /// When the proximity sensor was switched on; `nil` while it is off.
+    private var sensorOnSince: TimeInterval?
+
+    /// Tells `take` how the iPhone is held, for as long as `YapScreenAwakePolicy.serves` says.
+    func watchPose(_ id: UUID, _ watch: YapPoseWatch, _ take: @escaping @MainActor (Pose) -> Void) {
+        poseWatchers[id] = (watch, take)
+        refresh()
+    }
+
+    func stopWatchingPose(_ id: UUID) {
+        guard poseWatchers.removeValue(forKey: id) != nil else { return }
+        refresh()
+    }
+
+    func holdAtEar(_ isHeld: Bool) {
+        guard isHeldAtEar != isHeld else { return }
+        isHeldAtEar = isHeld
+        refresh()
+    }
+
+    private func isServed(_ watch: YapPoseWatch) -> Bool {
+        // With a meeting playing, or a quote waiting to be heard, the ear is for listening.
+        let isClaimed = !claims.isEmpty || isPlaybackAsking || !earWaits.isEmpty
+        return YapScreenAwakePolicy.serves(watch, isClaimed: isClaimed, appActivity: activity)
+    }
+
+    private var servedWatches: [YapPoseWatch] {
+        poseWatchers.values.map(\.watch).filter(isServed)
+    }
+
+    private var isNear: Bool? {
+        guard isSensorOn, let sensorOnSince else { return false }
+        if UIDevice.current.proximityState { return true }
+        return ProcessInfo.processInfo.systemUptime - sensorOnSince < YapRaisePoseEngine.sensorWarmUp ? nil : false
+    }
+
     // MARK: Deciding
 
     private var isRecording: Bool { claims.values.contains(where: \.isRecording) }
@@ -150,8 +208,9 @@ final class YapScreenAwakeCoordinator {
         )
         decision.enableProximityDimming = YapScreenAwakePolicy.usesSensor(
             decision: decision, isPlaybackAsking: isPlaybackAsking, isTapeWaiting: !earWaits.isEmpty,
-            isRecording: isRecording, appActivity: activity
+            isRecording: isRecording, appActivity: activity, isRaiseServed: servedWatches.contains(.raise)
         )
+        if isHeldAtEar, servedWatches.contains(.raise) { decision.keepAwake = true }
         apply(decision)
     }
 
@@ -160,6 +219,7 @@ final class YapScreenAwakeCoordinator {
         guard decision != applied || decision == .released else { return }
         applied = decision
         Self.setScreen(decision)
+        sensorOnSince = isSensorOn ? sensorOnSince ?? ProcessInfo.processInfo.systemUptime : nil
     }
 
     private static func setScreen(_ decision: YapScreenAwakeDecision) {
@@ -173,26 +233,54 @@ final class YapScreenAwakeCoordinator {
 
     // MARK: Motion
 
-    private func readMotion(_ wanted: Bool) {
-        guard wanted else {
-            if motion.isDeviceMotionActive {
-                motion.stopDeviceMotionUpdates()
-            }
+    /// - Parameter isForScreen: the screen wants it. The others are asked for here.
+    private func readMotion(_ isForScreen: Bool) {
+        readsForScreen = isForScreen
+        if !isForScreen {
             // An old reading says nothing about how the iPhone lies the next time.
             gravityZ = nil
             tilt.reset()
+            screenReadAt = nil
+        }
+        guard let interval = YapScreenAwakePolicy.motionInterval(
+            readsForScreen: isForScreen, serving: servedWatches
+        ) else {
+            if motion.isDeviceMotionActive {
+                motion.stopDeviceMotionUpdates()
+            }
             return
         }
-        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-        motion.deviceMotionUpdateInterval = 0.5
+        guard motion.isDeviceMotionAvailable else { return }
+        if motion.deviceMotionUpdateInterval != interval {
+            motion.deviceMotionUpdateInterval = interval
+        }
+        guard !motion.isDeviceMotionActive else { return }
         motion.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
             MainActor.assumeIsolated {
                 // One that was on its way when motion was stopped is not used.
-                guard let self, self.motion.isDeviceMotionActive, let gravity = sample?.gravity else { return }
-                self.gravityZ = gravity.z
-                self.tilt.add(x: gravity.x, y: gravity.y, z: gravity.z)
-                self.refresh()
+                guard let self, self.motion.isDeviceMotionActive, let sample else { return }
+                self.take(sample)
             }
+        }
+    }
+
+    private func take(_ sample: CMDeviceMotion) {
+        let gravity = sample.gravity
+        // The screen goes by two readings a second, however many there are for somebody else:
+        // how long the iPhone has been steady is counted in them.
+        let taken = servedWatches.isEmpty
+            ? sample.timestamp : YapScreenAwakePolicy.screenReading(at: sample.timestamp, last: screenReadAt)
+        if readsForScreen, let taken {
+            screenReadAt = taken
+            gravityZ = gravity.z
+            tilt.add(x: gravity.x, y: gravity.y, z: gravity.z)
+            refresh()
+        }
+        guard !poseWatchers.isEmpty else { return }
+        let pose = Pose(gravity: (gravity.x, gravity.y, gravity.z), isNear: isNear, uptime: sample.timestamp)
+        // A copy: whoever is told may stop watching.
+        for watcher in Array(poseWatchers.values) where isServed(watcher.watch) {
+            watcher.take(pose)
         }
     }
 }

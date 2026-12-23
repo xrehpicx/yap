@@ -327,6 +327,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     private var trail = YapUtteranceTrail()
     /// When the audio in the core was said. Under `lock` as well.
     private var timeline = YapCaptureTimeline()
+    /// Whether the Pause button or Flip to Pause holds the capture. Under `lock` too.
+    private var holds = YapAmbientHolds()
 
     /// The box that is capturing. Mark asks it what was just being said.
     private final class Live: @unchecked Sendable {
@@ -398,7 +400,7 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         lock.lock()
         let previous = self.continuation
         self.continuation = continuation
-        core.begin(pausedFor: reasons)
+        core.begin(pausedFor: holds.begin(pausedFor: reasons))
         trail.reset()
         timeline.reset()
         updateFeed()
@@ -438,9 +440,24 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     ///
     /// Does nothing before `begin`: what the capture starts as is given to `begin`.
     func setPaused(_ paused: Bool, reason: YapRecordingPauseReason) {
+        setPaused(paused, reason: reason, byFlip: false)
+    }
+
+    /// Flip to Pause: the iPhone was turned face down with Ambient Listening on, or back over.
+    /// Lifts its own pause and no other: the Pause button's, a dictation's and a call's hold on.
+    /// Before `begin` it is remembered, and the capture begins paused.
+    func setFlipPaused(_ paused: Bool) {
+        setPaused(paused, reason: .user, byFlip: true)
+    }
+
+    private func setPaused(_ paused: Bool, reason: YapRecordingPauseReason, byFlip: Bool) {
         lock.lock()
         drain()
-        let last = core.setPaused(paused, reason: reason)
+        // The core holds the capture for as long as any reason is left, and lifts only the one
+        // it is told. Button and flip share `.user`, so that one is lifted when neither holds: a
+        // dictation or a call that is over never lifts it.
+        let isPaused = reason == .user ? holds.set(paused, byFlip: byFlip) : paused
+        let last = core.setPaused(isPaused, reason: reason)
         updateFeed()
         deliver(last, to: continuation)
         lock.unlock()
@@ -453,6 +470,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         // What came in before this is still the conversation it was said in.
         drain()
         let last = core.setMeeting(id)
+        // A meeting is recorded face down too, from its first word. When it ends with the iPhone
+        // lying there still, Ambient Listening comes back paused, and hears nothing in between.
+        // What was being said has just been cut, so there is nothing more to hand over.
+        _ = core.setPaused(holds.setMeeting(isActive: id != nil), reason: .user)
+        updateFeed()
         deliver(last, to: continuation)
         lock.unlock()
     }

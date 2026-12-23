@@ -37,6 +37,10 @@ final class YapEarTape: ObservableObject {
     private var ending: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
 
+    init() {
+        YapAudiblePlayback.shared.register(self) { [weak self] in self?.isPlaying == true }
+    }
+
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
         if let claim { releaseAudioSession(claim) }

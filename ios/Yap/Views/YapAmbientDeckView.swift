@@ -67,6 +67,8 @@ struct YapAmbientDeckData {
     var streamingMac: String?
     /// The paired Mac the deck is showing. `nil` for this iPhone.
     var mac: YapPairedMacLiveStatus?
+    /// Paused by Flip to Pause, and not because the microphone is gone.
+    var isFlipPaused = false
 
     /// The microphone's level is this iPhone's own: a Mac does not send its.
     var showsLevel: Bool {
@@ -106,7 +108,10 @@ struct YapAmbientDeckData {
     /// Why nothing is being heard although Ambient Listening is on. `nil` when it is not
     /// paused, and for a Mac, which does not say.
     var pauseReason: String? {
-        mac == nil && phase == .paused ? "Paused · the microphone is in use elsewhere" : nil
+        guard mac == nil, phase == .paused else { return nil }
+        guard isFlipPaused else { return "Paused · the microphone is in use elsewhere" }
+        // Turned back over with the lock on, it stays paused: say what for.
+        return isLocked ? "Paused until Privacy Lock is off" : "Paused · this iPhone was turned face down"
     }
 
     /// What was said is hidden by this iPhone's own Privacy Lock, which can be turned off
@@ -123,8 +128,9 @@ struct YapAmbientDeckData {
             phase = .meeting(isPaused: model.isMeetingPaused)
             since = model.activeMeeting?.startedAt
         } else if model.isAmbientListening {
-            phase = model.speechService.isAmbientCapturePaused ? .paused : .listening
+            phase = model.isAmbientPaused ? .paused : .listening
             since = model.ambientListeningSince
+            isFlipPaused = !model.speechService.isAmbientCapturePaused && model.isAmbientFlipPaused
         } else {
             phase = .standby
             since = nil
@@ -1049,7 +1055,7 @@ private struct YapAmbientDeckSwitcher: View {
     private var iPhoneState: String {
         if model.activeMeeting != nil { return model.isMeetingPaused ? "Paused" : "Recording" }
         guard model.isAmbientListening else { return "Standby" }
-        return model.speechService.isAmbientCapturePaused ? "Paused" : "Listening"
+        return model.isAmbientPaused ? "Paused" : "Listening"
     }
 
     /// The lamp for a device that is not on the deck and has its microphone on: red for a

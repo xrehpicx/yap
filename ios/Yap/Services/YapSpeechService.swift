@@ -1109,6 +1109,9 @@ final class YapSpeechService: NSObject, ObservableObject {
         var onError: @MainActor (String) -> Void
         var onCaptureStarted: (@MainActor () -> Void)?
         var onFinishing: (@MainActor () -> Void)?
+        /// Somebody has spoken. Said once.
+        var onSpeechHeard: (@MainActor () -> Void)?
+        var hasReportedSpeech = false
         /// Nothing more is recorded: a sound played from here on is not in the dictation.
         var onCaptureStopped: (@MainActor () -> Void)?
         var onCountdown: (@MainActor (Int?) -> Void)?
@@ -1223,6 +1226,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     override init() {
         super.init()
         synthesizer.delegate = self
+        YapAudiblePlayback.shared.register(self) { [weak self] in
+            self.map { $0.isSpeakingCatchUp || $0.synthesizer.isSpeaking } ?? false
+        }
         observeAudioSystem()
         Task {
             await refreshParakeetStatus()
@@ -1852,6 +1858,19 @@ final class YapSpeechService: NSObject, ObservableObject {
         yapLog(.audio, held ? "ambient.capture_paused" : "ambient.capture_resumed")
     }
 
+    /// Flip to Pause, for Ambient Listening. Apart from the hold above, so that turning the
+    /// iPhone back over never lifts it. The engine keeps running here as well: it is what
+    /// keeps Yap awake to notice.
+    func setAmbientFlipPaused(_ paused: Bool) {
+        ambientBox.setFlipPaused(paused)
+        yapLog(.audio, paused ? "ambient.flip_paused" : "ambient.flip_resumed")
+    }
+
+    /// Somebody has spoken in the dictation that is running.
+    var hasDictationHeardSpeech: Bool {
+        active != nil && box.snapshot().heardSpeech
+    }
+
     /// A meeting recording started (`id`) or stopped (`nil`). Every utterance cut from
     /// here on is for that meeting; the one being said right now is cut and handed over
     /// under the meeting it was said in.
@@ -2418,6 +2437,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         touchDownUptime: TimeInterval? = nil,
         onCaptureStarted: (@MainActor () -> Void)? = nil,
         onFinishing: (@MainActor () -> Void)? = nil,
+        onSpeechHeard: (@MainActor () -> Void)? = nil,
         onCaptureStopped: (@MainActor () -> Void)? = nil,
         onCountdown: (@MainActor (Int?) -> Void)? = nil,
         onPartial: @escaping @MainActor (String, Double) -> Void,
@@ -2433,6 +2453,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             onError: onError,
             onCaptureStarted: onCaptureStarted,
             onFinishing: onFinishing,
+            onSpeechHeard: onSpeechHeard,
             onCaptureStopped: onCaptureStopped,
             onCountdown: onCountdown,
             autoStopAfterSilence: autoStopAfterSilence,
@@ -3167,6 +3188,10 @@ final class YapSpeechService: NSObject, ObservableObject {
 
         let snapshot = box.snapshot()
         dictation.onPartial(text, snapshot.level)
+        if snapshot.heardSpeech, !dictation.hasReportedSpeech {
+            active?.hasReportedSpeech = true
+            dictation.onSpeechHeard?()
+        }
 
         let countdown = YapIslandDictationTiming.countdown(
             heardSpeech: snapshot.heardSpeech,

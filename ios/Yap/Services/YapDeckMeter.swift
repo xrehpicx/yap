@@ -103,7 +103,7 @@ final class YapDeckMeter: ObservableObject {
             // paused. Taken once: a reading that is not renewed is silence.
             reading = app.isMeetingPaused ? 0 : (meetingLevel ?? 0)
             meetingLevel = nil
-        } else if app.speechService.isAmbientCapturePaused {
+        } else if app.isAmbientPaused {
             reading = 0
         } else {
             #if targetEnvironment(simulator)

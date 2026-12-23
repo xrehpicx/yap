@@ -305,6 +305,35 @@ public final class YapMeetingPlaybackGate {
     }
 }
 
+/// Whether anything of Yap's own is being played for somebody to hear: a meeting, a summary read
+/// aloud, a brief, a quote at the ear, a clip. Each player says so itself when it is asked, so
+/// it does not matter what it is heard on, or whether it wanted the proximity sensor.
+///
+/// Not the short sounds a button makes. Other apps are the audio session's to tell of.
+@MainActor
+public final class YapAudiblePlayback {
+    public static let shared = YapAudiblePlayback()
+
+    private struct Player {
+        weak var owner: AnyObject?
+        let isPlaying: @MainActor () -> Bool
+    }
+
+    private var players: [Player] = []
+
+    public init() {}
+
+    /// `isPlaying` is asked for as long as `owner` is there. It must not hold on to `owner`.
+    public func register(_ owner: AnyObject, isPlaying: @escaping @MainActor () -> Bool) {
+        players.removeAll { $0.owner == nil || $0.owner === owner }
+        players.append(Player(owner: owner, isPlaying: isPlaying))
+    }
+
+    public var isPlaying: Bool {
+        players.contains { $0.owner != nil && $0.isPlaying() }
+    }
+}
+
 /// Where a meeting's audio is kept, and which of it goes when there is too much.
 public enum YapMeetingAudioFiles {
     public static let directoryName = "meeting-audio"

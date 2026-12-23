@@ -37,10 +37,13 @@ struct AmbientSettingsView: View {
 
             Toggle("Auto-Start on App Open", isOn: model.settingBinding(\.autoStartAmbientOnLaunch))
                 .yapSettingRow("ambient_settings_auto_start")
+
+            Toggle("Flip to Pause Ambient", isOn: model.settingBinding(\.flipToPauseAmbient))
+                .yapSettingRow("ambient_settings_flip_to_pause")
         } header: {
             Text("Capture & Catch-Up")
         } footer: {
-            Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done.")
+            Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done. Flip to Pause pauses it while your iPhone lies face down, and never pauses a meeting. With Privacy Lock on, it stays paused until you turn the lock off.")
         }
     }
 

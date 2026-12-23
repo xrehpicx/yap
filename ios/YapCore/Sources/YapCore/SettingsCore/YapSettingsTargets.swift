@@ -213,6 +213,7 @@ public extension YapSettingsCatalog {
             "dictation.autoCopy": .init(.dictation, "settings_auto_copy", section: delivery),
             "dictation.autoPaste": .init(.dictation, "settings_auto_paste", section: delivery),
             "dictation.keepWarm": .init(.dictation, "settings_keep_warm", section: delivery),
+            "dictation.raiseToTalk": .init(.dictation, "settings_raise_to_talk", section: "Raise to Talk"),
             "dictation.neural": .init(.dictation, "settings_neural_formatting", section: cleanup),
             "dictation.polish": .init(.dictation, "settings_ai_polish", section: cleanup),
             "dictation.fillers": .init(.dictation, "settings_stage_fillers", section: cleanup),
@@ -225,6 +226,7 @@ public extension YapSettingsCatalog {
 
             "ambient.catchUp": .init(.ambient, "ambient_settings_catchup_window", section: "Capture & Catch-Up"),
             "ambient.autoStart": .init(.ambient, "ambient_settings_auto_start", section: "Capture & Catch-Up"),
+            "ambient.flipToPause": .init(.ambient, "ambient_settings_flip_to_pause", section: "Capture & Catch-Up"),
             "ambient.mentionAlerts": .init(.alerts, "alerts_mention_toggle", section: "Alerts & Mentions"),
             "ambient.soundAlerts": .init(.alerts, "alerts_sound_toggle", section: "Alerts & Mentions"),
             // Its rows are only there while Sound Alerts is on, and right under that switch.

@@ -408,6 +408,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         gate.register(self) { [weak self] in
             self?.unload()
         }
+        YapAudiblePlayback.shared.register(self) { [weak self] in self?.isPlaying == true }
         appObservers = [
             (UIApplication.didEnterBackgroundNotification, true),
             (UIApplication.didBecomeActiveNotification, false)

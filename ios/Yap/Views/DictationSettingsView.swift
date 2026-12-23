@@ -10,6 +10,7 @@ struct DictationSettingsView: View {
     var body: some View {
         Form {
             deliverySection
+            raiseSection
             formattingSection
             fineTuneSection
             personalizationSection
@@ -57,6 +58,19 @@ struct DictationSettingsView: View {
         guard sync.isPaired else { return stayReady }
         let mac = sync.state.macName ?? "your Mac"
         return "Auto-Paste puts what you dictate from the Action Button into whatever you’re typing in on \(mac). It’s always copied on this iPhone too. \(stayReady)"
+    }
+
+    // MARK: - Raise to Talk
+
+    private var raiseSection: some View {
+        Section {
+            Toggle("Raise to Talk", isOn: model.settingBinding(\.raiseToTalk))
+                .yapSettingRow("settings_raise_to_talk")
+        } header: {
+            Text("Raise to Talk")
+        } footer: {
+            Text("With the Dictation page open, lift your iPhone to your ear to dictate and lower it to finish. The screen turns off while something covers the top of your iPhone. It doesn’t start while Privacy Lock is on or while audio is playing.")
+        }
     }
 
     // MARK: - Formatting & Repair
