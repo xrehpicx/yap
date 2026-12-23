@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.89 · Dec 23, 2026
+
+- **Phone Vibes Cover Art Sync Parity (macOS ↔ iOS):** Sends ETag-verified Vibes cover art over end-to-end encrypted phone sync so your iPhone displays the exact same editorial covers as your Mac, with strict ETag cache validation and automatic purging on cover removal or Privacy Lock.
+- **Yap for iOS `0.1.87` (Build 19):**
+  - **Best-in-Class Emoji Picker:** Always-visible **Recent** tab (opened by default once you have picks or pins, blending pins, recents, and most-used up to 48 with zero mid-tap jump), continuous multi-section scrolling with bidirectional category scrub, a dedicated Search pill with ~300 everyday/slang aliases, per-emoji skin tone memory (capped & Privacy Lock gated), and an anchored long-press popover with skin-tone slide-to-select and Pin/Unpin.
+  - **Mobile Vibes 2.0 Editorial Redesign:** Magazine-style editorial Vibes view on iPhone with synced Mac cover art parity, generous typography, day navigation, and clean privacy lock gating.
+  - **Yap Notes (Core + App):** Create, edit, and dictate structured notes with live checklists directly in Yap, backed by atomic local storage and full Privacy Lock protection.
+  - **Speed-Adaptive Delete Scrub, Emoji Favourites Ribbon, Morphing Main Guess & Wide Social Spacebar:** Scrub back by words or characters smoothly by swipe speed, reach favourite emoji right beside your thumb, watch the primary word guess morph smoothly, and keep Space nearly full width in Instagram/social comment fields (`.twitter`) with a compact `@` key (long-press for `#`) that yields its gutter to Space.
+  - **Raise-to-Talk & Flip-to-Pause Ambient (Default OFF):** Opt in under **Settings → Dictation** to raise your iPhone to dictate or flip it face-down to pause Ambient listening.
+
 ## 0.1.88 · Dec 23, 2026
 
 - **Zero-Download Local Semantic Search (`NLEmbedding`):** Search Meetings and Ambient by meaning as well as exact words, with a subtle **Related** section below keyword matches, strictly in-memory vector caching, and full `AmbientVault` / Touch ID privacy gating.

@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 19,
+            date: "2026-12-23",
+            headline: "Best-in-class emoji picker with an always-on Recent tab, Mobile Vibes 2.0 with synced desktop cover art, Yap Notes with checklists, speed-adaptive swipe delete, and opt-in Raise-to-Talk.",
+            highlights: [
+                YapChangelogHighlight("Best-in-Class Emoji Picker", "Opens straight to an always-visible Recent tab blending pinned, recent, and most-used emoji with zero mid-tap jumping, continuous multi-section scrolling with category drag-scrub, ~300 everyday search aliases, per-emoji skin tone memory, and an anchored long-press tone and pin popover.", category: .keyboard),
+                YapChangelogHighlight("Mobile Vibes 2.0 and Cover Art Parity", "A calmer editorial redesign for Vibes on iPhone with end-to-end encrypted cover art synced from your desktop and strict ETag verification under Privacy Lock.", category: .vibes),
+                YapChangelogHighlight("Yap Notes", "Capture, dictate, and check off quick notes right inside Yap with clean live editing and full Privacy Lock support.", category: .app),
+                YapChangelogHighlight("Speed-Adaptive Delete Scrub, Emoji Ribbon and Morphing Guess", "Swipe left on Delete to sweep whole words fast or slow down to single letters, pick favourite emoji from a thumb-reach ribbon, watch the main prediction morph smoothly, and enjoy a full-size spacebar in Instagram and social comment fields with a compact @ key (hold for #).", category: .keyboard),
+                YapChangelogHighlight("Raise-to-Talk and Flip-to-Pause Ambient", "Opt in under Settings to raise your iPhone to speak or flip it face-down to pause Ambient listening quietly.", category: .dictation)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 18,
             date: "2026-12-23",
             headline: "Two-surface Snap and Scan camera with full-bleed Live Text viewer, 100% offline bilingual subtitles and translation, zero-download semantic search, and AirPods stem pinch with live mic switching.",

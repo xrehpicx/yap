@@ -338,10 +338,25 @@ final class YapKeyboardTypeLayoutTests: XCTestCase {
         )
     }
 
-    func testTwitterFieldsHaveAtAndHash() {
-        let snapshot = layout(.twitter)
-        XCTAssertEqual(bottomRow(snapshot), [.layerToggle, .space, .bottomRow("@"), .bottomRow("#"), .return])
-        XCTAssertEqual(snapshot.required(.bottomRow("#")).output, "#")
+    func testTwitterFieldsKeepWideSpaceWithCompactAtAndHashAlternate() {
+        for width in yapPortraitWidths {
+            let snapshot = layout(.twitter, width: width)
+            let plain = layout(.default, width: width)
+            XCTAssertEqual(bottomRow(snapshot), [.layerToggle, .space, .bottomRow("@"), .return], "\(width)")
+            let at = snapshot.required(.bottomRow("@"))
+            XCTAssertEqual(at.output, "@")
+            XCTAssertEqual(at.alternates, ["@", "#"])
+            let space = snapshot.required(.space)
+            let plainSpace = plain.required(.space)
+            // Social comment fields (Instagram, X, Threads) keep Space within 90% of default
+            // width and well past screen centre so right-thumb taps never miss onto `@`.
+            XCTAssertGreaterThan(space.visualFrame.width, plainSpace.visualFrame.width * 0.9, "\(width)")
+            XCTAssertGreaterThan(space.visualFrame.maxX, width * 0.68, "\(width)")
+            XCTAssertGreaterThan(at.visualFrame.minX, width * 0.70, "\(width)")
+            // `@` yields 60% of the gutter beside Space to Space.
+            let gutter = at.visualFrame.minX - space.visualFrame.maxX
+            XCTAssertEqual(space.hitFrame.maxX - space.visualFrame.maxX, gutter * 0.6, accuracy: 0.001, "\(width)")
+        }
         XCTAssertNil(layout(.twitter, mic: true).key(.mic))
     }
 

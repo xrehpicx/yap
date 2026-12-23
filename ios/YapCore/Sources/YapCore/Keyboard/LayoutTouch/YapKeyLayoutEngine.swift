@@ -775,13 +775,26 @@ public enum YapKeyLayoutEngine {
         case .webSearch:
             items += [.flexible(space), .fixed(typing("."))]
         case .twitter:
-            items += [.flexible(space), .fixed(typing("@", alternates: [])), .fixed(typing("#", alternates: []))]
+            // Social comment fields (Instagram, X, Threads) are prose first: a single
+            // letter-width `@` (with `#` on hold) and a compact Return keep Space nearly
+            // full width so right-thumb space taps never land on `@`.
+            var at = character("@", x: 0, width: frame.unit, id: .bottomRow("@"), alternates: ["@", "#"])
+            at.yieldsGutter = true
+            items += [.flexible(space), .fixed(at)]
         default:
             items += [.flexible(space)]
         }
+        let returnWidth: CGFloat
+        if type == .twitter {
+            returnWidth = returnKey.label.count > 6
+                ? 1.95 * frame.unit + 0.95 * frame.gap
+                : 1.75 * frame.unit + 0.75 * frame.gap
+        } else {
+            returnWidth = wide
+        }
         items.append(.fixed(Draft(
             id: .return, label: returnKey.label, output: "\n", role: .return,
-            x: 0, width: wide, isEnabled: returnKey.isEnabled
+            x: 0, width: returnWidth, isEnabled: returnKey.isEnabled
         )))
 
         var fixedTotal: CGFloat = 0

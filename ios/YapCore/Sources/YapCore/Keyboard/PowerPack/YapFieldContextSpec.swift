@@ -95,7 +95,7 @@ public struct YapFieldContextSpec: Equatable, Sendable {
             bottomRowKeys = ["/", ".", ".com"]
             if kind == .url { chips = ["https://", "www."].map { Chip(role: .fragment, text: $0) } }
         case .text:
-            bottomRowKeys = keyboardType == .twitter ? ["@", "#"] : []
+            bottomRowKeys = keyboardType == .twitter ? ["@"] : []
         case .numpad:
             bottomRowKeys = []
         }
