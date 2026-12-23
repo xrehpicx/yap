@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -53,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import com.yapdictate.android.MainActivity
 import com.yapdictate.android.SetupStatus
 import com.yapdictate.android.core.AdaptiveKeyMode
+import com.yapdictate.android.core.ClipboardKeep
 import com.yapdictate.android.core.KeyboardCurve
 import com.yapdictate.android.ime.KeyReachStats
 import com.yapdictate.android.ime.YapKeyReachability
@@ -215,6 +217,57 @@ internal fun KeyboardSettingsContent(activity: MainActivity, setup: SetupStatus)
             color = colors.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
         )
+    }
+
+    SettingsCard("Clipboard history") {
+        Text(
+            "Keep what you copy for",
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
+        ) {
+            ClipboardKeep.entries.forEachIndexed { i, keep ->
+                ToggleButton(
+                    checked = settings.clipboardKeep == keep,
+                    onCheckedChange = {
+                        app.haptics.lightClick()
+                        repo.updateSettings { it.copy(clipboardKeep = keep) }
+                    },
+                    shapes = when (i) {
+                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        ClipboardKeep.entries.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    },
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                    modifier = Modifier.weight(1f).height(46.dp)
+                ) { Text(keep.label, style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+            }
+        }
+        SettingsSwitch(
+            "Pinned clips expire too",
+            if (settings.clipboardPinsExpire) "Pinned clips go after the same time" else "Pinned clips stay until you unpin or clear them",
+            settings.clipboardPinsExpire
+        ) { v ->
+            repo.updateSettings { it.copy(clipboardPinsExpire = v) }
+        }
+        Text(
+            "One-time codes, card and bank account numbers, passwords, and anything an app marks as sensitive are never kept. Yap tells most of them by how they look, so clear the history if one slips through.",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+        )
+        OutlinedButton(
+            onClick = {
+                app.haptics.keyTick()
+                repo.clearClipboard()
+                app.emit("Clipboard history cleared")
+            },
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        ) { Text("Clear all, pinned too") }
     }
 
     // 4. Built-in Sandbox to test the keyboard right away!

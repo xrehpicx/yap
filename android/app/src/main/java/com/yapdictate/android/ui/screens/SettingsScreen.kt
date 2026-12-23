@@ -34,11 +34,13 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Spellcheck
 import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -110,6 +112,7 @@ private enum class SettingsPage(val title: String) {
     VocabAndSnippets("Vocabulary & Snippets"),
     Widgets("Widgets & Shortcuts"),
     Themes("Themes"),
+    About("About & Licenses"),
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -164,6 +167,7 @@ fun SettingsScreen(activity: MainActivity, setup: SetupStatus, resumeTick: Int) 
                     SettingsPage.VocabAndSnippets -> VocabAndSnippetsSection(activity)
                     SettingsPage.Widgets -> WidgetsSection(activity)
                     SettingsPage.Themes -> ThemeSettings(activity)
+                    SettingsPage.About -> AboutAndLicenses()
                     SettingsPage.Hub -> Unit
                 }
             }
@@ -309,12 +313,19 @@ private fun SettingsHub(
             }
         }
 
-        Text(
-            "Yap for Android · ${BuildConfig.VERSION_NAME}",
-            style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurfaceVariant,
-            modifier = Modifier.padding(start = 8.dp, bottom = 24.dp)
-        )
+        Surface(shape = RoundedCornerShape(30.dp), color = colors.surfaceContainerLow) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                HubRow(
+                    icon = Icons.Rounded.Info,
+                    iconBg = colors.surfaceContainerHighest,
+                    iconFg = colors.onSurface,
+                    title = "About & Licenses",
+                    subtitle = "Yap for Android · ${BuildConfig.VERSION_NAME}",
+                    onClick = { onOpen(SettingsPage.About) }
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
     }
 }
 
@@ -405,9 +416,52 @@ private fun DictationSection(activity: MainActivity) {
         SwitchRow("Copy dictations automatically", null, settings.autoCopyDictations) { v ->
             repo.updateSettings { it.copy(autoCopyDictations = v) }
         }
-        SwitchRow("Prefer on-device recognition", "Keeps audio on your phone when possible", settings.preferOnDeviceRecognition) { v ->
-            repo.updateSettings { it.copy(preferOnDeviceRecognition = v) }
+    }
+    SpeechPrivacySection(activity)
+}
+
+/** Whether speech may ever leave the phone for anywhere but your own Mac. It takes a yes to a plain question. */
+@Composable
+private fun SpeechPrivacySection(activity: MainActivity) {
+    val repo = activity.yap.repository
+    val settings by repo.settings.collectAsState()
+    var asking by remember { mutableStateOf(false) }
+
+    Section("Speech privacy") {
+        SwitchRow(
+            "Allow cloud recognition",
+            if (settings.allowCloudRecognition) "On: what you say may be sent to Google. Never used in password or incognito fields"
+            else "Off: speech is only read on this phone, or by your paired Mac",
+            settings.allowCloudRecognition
+        ) { v ->
+            if (v) asking = true else repo.updateSettings { it.copy(allowCloudRecognition = false) }
         }
+        if (settings.allowCloudRecognition) {
+            SwitchRow("Prefer on-device recognition", "Only use the cloud when this phone can't do it", settings.preferOnDeviceRecognition) { v ->
+                repo.updateSettings { it.copy(preferOnDeviceRecognition = v) }
+            }
+        }
+    }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false },
+            icon = { Icon(Icons.Rounded.Warning, null) },
+            title = { Text("Send speech to the cloud?") },
+            text = {
+                Text(
+                    "When this phone can't recognize speech itself, Yap would use Android's default recognizer. " +
+                        "It may send the audio of what you say, and of people near you during Catch-Up, to Google.\n\n" +
+                        "To stay offline, download your language in On-device AI & Voices, or pair your Mac."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    repo.updateSettings { it.copy(allowCloudRecognition = true) }
+                    asking = false
+                }) { Text("Allow") }
+            },
+            dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep it off") } }
+        )
     }
 }
 
@@ -700,6 +754,7 @@ private fun MacSection(activity: MainActivity) {
                 OutlinedButton(onClick = { app.syncClient.unpair() }, shapes = ButtonDefaults.shapes()) { Text("Unpair") }
             }
         } else {
+            PairingWarning()
             Text(
                 "On your Mac, open Yap → Settings → iPhone Sync, turn it ON, and click Pair iPhone to show a 6-digit PIN. Android uses the same protocol.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -821,6 +876,31 @@ private fun MacSection(activity: MainActivity) {
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.padding(bottom = 12.dp)
                 ) { Text(if (busy) "Pairing…" else "Pair") }
+            }
+        }
+    }
+}
+
+/** Pairing happens before there's a key to encrypt with, so it's only as private as the network. */
+@Composable
+private fun PairingWarning() {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = colors.errorContainer,
+        contentColor = colors.onErrorContainer,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Rounded.Warning, null, Modifier.size(22.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Pair only on a network you trust", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Pairing itself isn't encrypted: the PIN and this phone's new key cross the network once, and anyone listening could take them. " +
+                        "Use your home Wi-Fi, your own hotspot or Tailscale, never public Wi-Fi. " +
+                        "Once paired, everything is end-to-end encrypted, as long as Yap on your Mac is up to date.",
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }

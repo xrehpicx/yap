@@ -26,6 +26,7 @@ import com.yapdictate.android.ime.YapClipboardMonitor
 import com.yapdictate.android.ime.YapKeyReachability
 import com.yapdictate.android.service.YapHaptic
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -90,6 +91,17 @@ class YapApplication : Application() {
         scope.launch {
             repository.settings.map { it.look }.distinctUntilChanged().drop(1).collect { YapWidgets.refresh(this@YapApplication) }
         }
+        // Cloud recognition was switched off: whoever is using it stops now, not at the next pause.
+        scope.launch {
+            repository.settings.map { it.allowCloudRecognition }.distinctUntilChanged().drop(1).collect { YapMic.owner.value?.enforcePolicy() }
+        }
+        // What's in clipboard history goes when its time is up, whether or not anyone looks.
+        scope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(YapRepository.CLIPBOARD_SWEEP_MS)
+                repository.purgeClipboard()
+            }
+        }
         YapSpeakers.init(this)
     }
 
@@ -123,9 +135,15 @@ class YapApplication : Application() {
         source: YapDictationSource,
         copyToClipboard: Boolean = repository.settings.value.autoCopyDictations,
         polish: Boolean = true,
+        /** Off for a private field: the words go into it and nowhere else. */
+        keep: Boolean = true,
     ): YapDictationItem? {
         val formatted = repository.formatDictation(raw)
         if (formatted.isBlank()) return null
+        if (!keep) {
+            haptics.dictationLanded()
+            return YapDictationItem(formattedText = formatted, rawText = raw, source = source)
+        }
         val item = repository.addDictation(raw, formatted, source)
         haptics.dictationLanded()
         if (copyToClipboard) copyToClipboard(formatted)

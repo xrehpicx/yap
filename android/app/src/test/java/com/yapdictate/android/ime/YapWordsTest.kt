@@ -126,6 +126,8 @@ class YapWordsTest {
         YapWords.useVocabulary(listOf("Zorvath Labs", "R2-D2"))
         try {
             assertEquals("Zorvath", YapWords.glide(swipe, centers, prev = null).first())
+            // In a private field, none of your own words turn up.
+            assertTrue("Zorvath" !in YapWords.glide(swipe, centers, prev = null, personal = false))
             assertEquals("Zorvath", YapWords.suggest("zorvath").autocorrect)
             assertNull(YapWords.suggest("Zorvath").autocorrect)
             assertTrue("Zorvath" in YapWords.completions("zor"))

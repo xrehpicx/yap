@@ -21,11 +21,13 @@ import kotlinx.serialization.json.Json
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.util.concurrent.Executors
 
 // Wire-compatible with Yap macOS PhoneSyncServer.swift and iOS YapPeerSync.swift!
@@ -163,6 +165,24 @@ fun isLocalNetworkHost(host: String): Boolean {
     val o = h.split('.').map { it.toIntOrNull() ?: return false }
     if (o.size != 4) return false
     return o[0] == 10 || (o[0] == 172 && o[1] in 16..31) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+}
+
+/**
+ * Whether [address] is somewhere only a network of yours goes: this phone, a private or link-local
+ * range, or a VPN's shared one (Tailscale's 100.64.0.0/10). [onLink] says if it's on the very
+ * network this phone is on, which is as good even where that hands out public addresses.
+ *
+ * Yap and the Mac speak plain HTTP to each other, sealed inside once they're paired, and Android's
+ * network_security_config.xml can't express any of these ranges. So this is where it's decided
+ * that a PIN, a token or a sync never goes out over the open internet.
+ */
+internal fun isTrustedForSync(address: InetAddress, onLink: (InetAddress) -> Boolean = { false }): Boolean {
+    if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) return true
+    val b = address.address
+    val first = b[0].toInt() and 0xff
+    if (b.size == 4 && first == 100 && b[1].toInt() and 0xc0 == 0x40) return true
+    if (b.size == 16 && first and 0xfe == 0xfc) return true
+    return !address.isAnyLocalAddress && !address.isMulticastAddress && onLink(address)
 }
 
 @Serializable
@@ -576,11 +596,35 @@ class YapMacSyncClient(
         }
     )
 
+    /** [address] is on a network one of this phone's own interfaces is on, mobile data aside. */
+    private fun isOnLink(address: InetAddress): Boolean = runCatching {
+        NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isPointToPoint }.flatMap { it.interfaceAddresses }.any { own ->
+            val a = own.address.address
+            val b = address.address
+            val bits = own.networkPrefixLength.toInt()
+            a.size == b.size && bits in 8..a.size * 8 && (0 until bits).all { i -> (a[i / 8].toInt() xor b[i / 8].toInt()) shr (7 - i % 8) and 1 == 0 }
+        }
+    }.getOrDefault(false)
+
+    private fun requireTrusted(host: String) {
+        val addresses = try {
+            InetAddress.getAllByName(host.trim('[', ']'))
+        } catch (e: UnknownHostException) {
+            throw IllegalStateException("Couldn't find \"$host\" — check the address, and that both devices are on the same Wi-Fi or Tailscale.", e)
+        }
+        check(addresses.all { isTrustedForSync(it, ::isOnLink) }) {
+            "\"$host\" is on the public internet. Yap only connects to your Mac over your own network or Tailscale."
+        }
+    }
+
     /** One request, one answer, whatever its status. */
     private fun http(request: MacRequest, host: String, port: Int): MacAnswer {
         check(hasLocalNetworkAccess || !isLocalNetworkHost(host)) { LOCAL_NETWORK_BLOCKED }
+        requireTrusted(host)
         val conn = (URL("http://$host:$port${request.path}").openConnection() as HttpURLConnection).apply {
             requestMethod = request.method
+            // The Mac never redirects, and nothing else gets to send a token somewhere new.
+            instanceFollowRedirects = false
             connectTimeout = request.connectTimeoutMs
             readTimeout = request.readTimeoutMs
             setRequestProperty("Accept", "application/json")

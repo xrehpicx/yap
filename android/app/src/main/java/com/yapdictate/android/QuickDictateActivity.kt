@@ -75,6 +75,7 @@ import androidx.core.content.ContextCompat
 import com.yapdictate.android.core.YapDictationItem
 import com.yapdictate.android.core.YapDictationSource
 import com.yapdictate.android.speech.DictationState
+import com.yapdictate.android.speech.SpeechPolicy
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.ui.components.OrbMode
 import com.yapdictate.android.ui.components.YapOrb
@@ -99,7 +100,7 @@ class QuickDictateActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "quick", mac = yap.macCompute)
+        engine = YapSpeechEngine(this, policy = { SpeechPolicy.of(yap.repository.settings.value) }, tag = "quick", mac = yap.macCompute)
 
         setContent {
             val settings by yap.repository.settings.collectAsState()
@@ -275,7 +276,11 @@ private fun QuickSheet(
                     ) { text ->
                         Text(
                             text,
-                            style = if (result != null) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
+                            style = when {
+                                result != null -> MaterialTheme.typography.titleLarge
+                                (state as? DictationState.Error)?.local != null -> MaterialTheme.typography.bodyLarge
+                                else -> MaterialTheme.typography.headlineSmall
+                            },
                             color = when {
                                 state is DictationState.Error && result == null -> colors.error
                                 result != null -> colors.onSurface

@@ -414,10 +414,16 @@ object YapWords {
 
     val canGlide: Boolean get() = glideWords != null
 
-    /** The words a finger's [trail] over the letter keys could be, likeliest first. */
-    fun glide(trail: List<Offset>, centers: Map<Char, Offset>, prev: String?, limit: Int = 3): List<String> {
+    /**
+     * The words a finger's [trail] over the letter keys could be, likeliest first. Unless it's
+     * [personal], only the built-in lists count: none of your words, habits or corrections.
+     */
+    fun glide(trail: List<Offset>, centers: Map<Char, Offset>, prev: String?, limit: Int = 3, personal: Boolean = true): List<String> {
         val common = glideWords ?: return emptyList()
         val keys = GlideKeys.from(centers) ?: return emptyList()
+        if (!personal) {
+            return GlideDecoder(listOfNotNull(common, rareGlideWords)).decode(trail, keys, followers(prev), limit = limit).map { it.word }
+        }
         val own = ownGlideWords ?: gatherOwnWords(common).also { ownGlideWords = it }
         return GlideDecoder(listOfNotNull(own, common, rareGlideWords))
             .decode(trail, keys, followers(prev), Habits(prev?.lowercase()), limit)

@@ -1,6 +1,8 @@
 package com.yapdictate.android.service
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +10,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -19,6 +22,7 @@ import com.yapdictate.android.MainActivity
 import com.yapdictate.android.QuickDictateActivity
 import com.yapdictate.android.R
 import com.yapdictate.android.speech.DictationState
+import com.yapdictate.android.speech.SpeechPolicy
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.speech.YapMic
 import com.yapdictate.android.speech.YapAudioFeed
@@ -101,10 +105,20 @@ class YapAmbientService : Service() {
         }
         meeting = intent?.getBooleanExtra(EXTRA_MEETING, false) == true
         ensureChannel()
-        ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, buildNotification(meeting, ""),
-            if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        )
+        try {
+            ServiceCompat.startForeground(
+                this, NOTIFICATION_ID, buildNotification(meeting, ""),
+                if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+            )
+        } catch (e: RuntimeException) {
+            if (!isStartRefusal(e)) throw e
+            Log.w(TAG, "Android won't let capture have the microphone from here", e)
+            if (engine == null) {
+                stopSelf()
+                startFromApp(this)
+            }
+            return START_NOT_STICKY
+        }
         if (engine == null) startCapture(meeting)
         return START_NOT_STICKY
     }
@@ -112,6 +126,7 @@ class YapAmbientService : Service() {
     private fun startCapture(meeting: Boolean) {
         val repo = yap.repository
         repo.setAmbientState(true, if (meeting) System.currentTimeMillis() else null)
+        getSystemService(NotificationManager::class.java).cancel(NOTICE_ID)
         scope.launch { YapWidgets.refresh(this@YapAmbientService) }
         // Who said it: Yap records the audio itself, and each recognized utterance is matched to a
         // voice on a background thread before it lands in the timeline.
@@ -121,7 +136,7 @@ class YapAmbientService : Service() {
         var lastCut = -1L
         val e = YapSpeechEngine(
             context = this,
-            preferOnDevice = { repo.settings.value.preferOnDeviceRecognition },
+            policy = { SpeechPolicy.of(repo.settings.value) },
             onSegment = { text, range ->
                 val at = System.currentTimeMillis()
                 if (!feed.isRunning) {
@@ -164,16 +179,27 @@ class YapAmbientService : Service() {
             streamToRecognizer = true,
         )
         engine = e
+        var refusals = 0
         e.start()
         yap.gestures.attach(gestures, YapGestures.PRIORITY_CAPTURE)
         scope.launch {
             e.state.collectLatest { st ->
                 when (st) {
                     is DictationState.Listening -> {
+                        if (st.text.isNotBlank()) refusals = 0
                         repo.updateAmbientLive(st.text.takeLast(160), e.level.value)
                     }
                     is DictationState.Error, is DictationState.Done, DictationState.Idle -> {
                         if (st == DictationState.Idle && !e.wasPreempted) return@collectLatest
+                        // This phone can't read speech itself and mustn't send it away: trying for
+                        // ever would only look like listening.
+                        val local = (st as? DictationState.Error)?.local
+                        if (local != null && (local.lasting || ++refusals >= MAX_REFUSALS)) {
+                            tell("Catch-Up stopped listening", st.message)
+                            yap.emit(st.message)
+                            stopSelf()
+                            return@collectLatest
+                        }
                         // Someone is dictating: wait until they're done with the mic, then resume.
                         YapMic.owner.first { it == null }
                         kotlinx.coroutines.delay(1_200)
@@ -203,15 +229,6 @@ class YapAmbientService : Service() {
         super.onDestroy()
     }
 
-    private fun ensureChannel() {
-        val nm = getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "Ambient capture", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-    }
-
     private fun buildNotification(meeting: Boolean, text: String): Notification {
         val open = PendingIntent.getActivity(
             this, 1,
@@ -238,12 +255,78 @@ class YapAmbientService : Service() {
         private const val NOTIFICATION_ID = 42
         private const val ACTION_STOP = "com.yapdictate.android.STOP_AMBIENT"
         private const val EXTRA_MEETING = "meeting"
+        private const val TAG = "YapAmbient"
+        private const val NOTICE_ID = 43
+        /** How often on-device recognition may fail in a row before capture gives up. */
+        private const val MAX_REFUSALS = 5
 
-        fun start(context: Context, meeting: Boolean) {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, YapAmbientService::class.java).putExtra(EXTRA_MEETING, meeting)
-            )
+        /**
+         * Android only lets an app open the microphone for the background while it's in front of
+         * you. From a widget it may say no, now or when the service comes up; then this opens Yap,
+         * where one tap starts it. False if it couldn't be started from here.
+         */
+        fun start(context: Context, meeting: Boolean): Boolean {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                val open = openApp(context, Intent().putExtra(MainActivity.EXTRA_REQUEST_MIC, true))
+                context.tell("Yap needs the microphone", "Tap here and allow it, then tap Start listening.", open)
+                return false
+            }
+            return try {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, YapAmbientService::class.java).putExtra(EXTRA_MEETING, meeting)
+                )
+                true
+            } catch (e: RuntimeException) {
+                if (!isStartRefusal(e)) throw e
+                Log.w(TAG, "Android won't start capture from here", e)
+                startFromApp(context)
+                false
+            }
+        }
+
+        /** A foreground service start turned down for where it came from, rather than something broken. */
+        private fun isStartRefusal(e: RuntimeException): Boolean =
+            // Since Android 14, a microphone service that may not have the microphone.
+            e is SecurityException ||
+                Build.VERSION.SDK_INT >= 31 && e is ForegroundServiceStartNotAllowedException
+
+        private fun startFromApp(context: Context) {
+            // Opening Yap may be refused as well, and then silently, so the notification says it too.
+            val open = openApp(context, Intent().putExtra(MainActivity.EXTRA_CAPTURE_REFUSED, true))
+            context.tell("Open Yap to start listening", "Android only allows the microphone while Yap is on screen. Tap here, then tap Start listening.", open)
+        }
+
+        /** Brings Yap up on Catch-Up. Capture itself waits for a tap there: any app can send this. */
+        private fun openApp(context: Context, extras: Intent): Intent {
+            val open = Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(MainActivity.TabKey.name, MainActivity.TAB_CATCH_UP)
+                .putExtras(extras)
+            runCatching { context.startActivity(open) }.onFailure { Log.w(TAG, "couldn't open Yap", it) }
+            return open
+        }
+
+        /** A notification that stays until it's read. */
+        private fun Context.tell(title: String, text: String, open: Intent = Intent(this, MainActivity::class.java)) {
+            ensureChannel()
+            val tap = PendingIntent.getActivity(this, 3, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val notice = NotificationCompat.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_yap_wave)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(tap)
+                .setAutoCancel(true)
+                .build()
+            runCatching { getSystemService(NotificationManager::class.java).notify(NOTICE_ID, notice) }
+        }
+
+        private fun Context.ensureChannel() {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(NotificationChannel(CHANNEL, "Ambient capture", NotificationManager.IMPORTANCE_LOW))
+            }
         }
 
         fun stop(context: Context) {

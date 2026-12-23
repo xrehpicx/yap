@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.yapdictate.android.MainActivity
 import com.yapdictate.android.service.YapHaptic
 import com.yapdictate.android.speech.DictationState
+import com.yapdictate.android.speech.SpeechPolicy
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.ui.components.YapWaveform
 import com.yapdictate.android.yap
@@ -243,7 +244,7 @@ private fun VoicePad(activity: MainActivity) {
     val settings by app.repository.settings.collectAsState()
     val colors = MaterialTheme.colorScheme
     val engine = remember {
-        YapSpeechEngine(activity, preferOnDevice = { app.repository.settings.value.preferOnDeviceRecognition }, tag = "lab")
+        YapSpeechEngine(activity, policy = { SpeechPolicy.of(app.repository.settings.value) }, tag = "lab")
     }
     DisposableEffect(engine) { onDispose { engine.destroy() } }
     val state by engine.state.collectAsState()
@@ -275,7 +276,7 @@ private fun VoicePad(activity: MainActivity) {
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (listening) colors.onPrimaryContainer else colors.onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = if (state is DictationState.Error) Int.MAX_VALUE else 2,
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.size(8.dp))

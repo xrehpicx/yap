@@ -1,6 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Why cleartext is allowed here at all.
+
+  Yap reaches your Mac at whatever address it has on your own network (192.168.x.x, 10.x.x.x, a
+  Tailscale 100.x.y.z, my-mac.local) over plain HTTP, matching PhoneSyncServer on the Mac: there is
+  no certificate anyone could issue for those. <domain-config> matches host names and exact
+  addresses only. It has no way to say "192.168.0.0/16", so the base has to permit cleartext.
+
+  What keeps that narrow is in the code, not in this file:
+  - YapMacSyncClient is the only thing in Yap that opens an http:// connection. Before each one it
+    resolves the host and refuses any address that isn't private, link-local, Tailscale's, or on the
+    network the phone is on (isTrustedForSync), and it follows no redirects.
+  - Once paired, everything is sealed inside that HTTP (SealedSync, end-to-end encryption v2).
+    Pairing itself, /v1/pair, happens before there is a key, so Settings asks for a trusted network.
+
+  Certificates people install themselves are not trusted for the https:// connections of the
+  libraries Yap uses.
+-->
 <network-security-config>
-    <!-- Yap Mac Sync uses plain HTTP over local Wi-Fi or Tailscale (matching Mac PhoneSyncServer) -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />

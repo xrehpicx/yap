@@ -114,6 +114,15 @@ enum class AdaptiveKeyMode(val label: String, val subtitle: String) {
     ORGANIC("Organic sizing", "Keys subtly grow and shrink to fit your reach")
 }
 
+/** How long clipboard history holds on to what you copied. */
+@Serializable
+enum class ClipboardKeep(val label: String, val millis: Long) {
+    NOTHING("Off", 0),
+    HOUR("1 hour", 60 * 60_000L),
+    DAY("24 hours", 24 * 60 * 60_000L),
+    WEEK("7 days", 7 * 24 * 60 * 60_000L),
+}
+
 @Serializable
 data class YapClipboardItem(
     val id: String = UUID.randomUUID().toString().uppercase(),
@@ -204,6 +213,11 @@ data class YapSettings(
     /** Let the paired Mac's speech model read dictations when it's there and free. */
     val macDictation: Boolean = true,
     val preferOnDeviceRecognition: Boolean = true,
+    /**
+     * You've agreed that speech may go to the phone's default recognizer, which can send it to
+     * Google. Off, nothing but on-device recognition and your own Mac ever hears you.
+     */
+    val allowCloudRecognition: Boolean = false,
     val hapticFeedbackEnabled: Boolean = true,
     /** 0.3–1.0 multiplier applied to every haptic pattern. */
     val hapticStrength: Float = 1f,
@@ -216,6 +230,9 @@ data class YapSettings(
     val keyboardCurve: KeyboardCurve = KeyboardCurve.INWARD,
     val keyboardKeyPreview: Boolean = true,
     val keyboardClipboardStrip: Boolean = true,
+    val clipboardKeep: ClipboardKeep = ClipboardKeep.DAY,
+    /** Pinned clips go when their time is up, like the rest. */
+    val clipboardPinsExpire: Boolean = false,
     val aiPolishDictations: Boolean = true,
     val aiCatchUp: Boolean = true,
     /** Lift the phone to your ear to dictate; lower it to finish. */

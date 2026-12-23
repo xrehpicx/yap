@@ -43,8 +43,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Backspace
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -76,6 +78,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -561,6 +564,32 @@ private fun ToolbarIconPill(
     }
 }
 
+/** Speech couldn't be read on this phone and wasn't sent anywhere else. Stays until you've read it. */
+@Composable
+private fun LocalOnlyPanel(ime: YapInputMethodService, message: String) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurface,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { ime.cancelVoice() }) { Text("Back to keys") }
+            TextButton(onClick = {
+                ime.cancelVoice()
+                ime.openApp()
+            }) { Text("Open Yap") }
+        }
+    }
+}
+
 @Composable
 private fun VoicePanel(ime: YapInputMethodService) {
     val colors = MaterialTheme.colorScheme
@@ -569,6 +598,8 @@ private fun VoicePanel(ime: YapInputMethodService) {
     val onDevice by ime.speech.onDevice.collectAsState()
     val onMac by ime.speech.onMac.collectAsState()
     val mode = state.orbMode()
+
+    (state as? DictationState.Error)?.takeIf { it.local != null }?.let { return LocalOnlyPanel(ime, it.message) }
 
     Row(
         Modifier.fillMaxSize().padding(horizontal = 12.dp),

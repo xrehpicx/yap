@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -75,6 +76,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.glance.action.ActionParameters
+import com.yapdictate.android.speech.SpeechPolicy
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.speech.DictationState
 import com.yapdictate.android.core.LOCAL_NETWORK_PERMISSION
@@ -123,6 +125,7 @@ class MainActivity : ComponentActivity() {
         const val TAB_CATCH_UP = "catchup"
         const val EXTRA_REQUEST_MIC = "yap.requestMic"
         const val EXTRA_NOTE = "yap.note"
+        const val EXTRA_CAPTURE_REFUSED = "yap.captureRefused"
     }
 
     lateinit var engine: YapSpeechEngine
@@ -140,7 +143,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "app", mac = yap.macCompute)
+        engine = YapSpeechEngine(this, policy = { SpeechPolicy.of(yap.repository.settings.value) }, tag = "app", mac = yap.macCompute)
         // Turned round, it's the same intent as before: already dealt with.
         if (savedInstanceState == null) handleIntent(intent)
         lifecycleScope.launch {
@@ -258,6 +261,9 @@ class MainActivity : ComponentActivity() {
     /** The note on screen in the Notes tab, or none for all of them. */
     var openNote by mutableStateOf<String?>(null)
 
+    /** Something to say as soon as there's a screen to say it on. */
+    var notice by mutableStateOf<String?>(null)
+
     private fun handleIntent(intent: Intent?) {
         if (intent?.getStringExtra(TabKey.name) == TAB_CATCH_UP) tab = YapTab.CatchUp
         if (intent?.data?.host == "catchup") tab = YapTab.CatchUp
@@ -266,6 +272,9 @@ class MainActivity : ComponentActivity() {
             openNote = it
         }
         if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC, false) == true) requestMic()
+        if (intent?.getBooleanExtra(EXTRA_CAPTURE_REFUSED, false) == true) {
+            notice = "Android only allows the microphone while Yap is on screen. Tap Start listening."
+        }
     }
 
     fun refreshSetup() {
@@ -310,6 +319,11 @@ private fun YapRoot(
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
         activity.yap.events.collect { snackbar.showSnackbar(it) }
+    }
+    LaunchedEffect(activity.notice) {
+        val notice = activity.notice ?: return@LaunchedEffect
+        snackbar.showSnackbar(notice, duration = SnackbarDuration.Long)
+        activity.notice = null
     }
 
     val colors = MaterialTheme.colorScheme

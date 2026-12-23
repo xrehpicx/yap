@@ -4,6 +4,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import com.yapdictate.android.core.ClipSecrets
 import com.yapdictate.android.core.YapRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +24,10 @@ data class FreshClip(
 /**
  * Watches the system clipboard for recent copies and surfaces a one-tap paste pill inside
  * the Yap keyboard toolbar (automatically hiding sensitive/password clips and auto-detecting OTPs).
+ *
+ * The pill is only ever in memory, and gone after three minutes. What goes into clipboard history,
+ * and for how long, is a separate matter: [YapRepository.recordClipboard] turns away codes, card
+ * numbers and passwords, and nothing gets that far that an app marked as sensitive.
  */
 class YapClipboardMonitor(
     context: Context,
@@ -30,12 +35,13 @@ class YapClipboardMonitor(
 ) {
     companion object {
         private const val FRESH_WINDOW_MS = 3 * 60_000L
-        private val otpRegex = Regex("""(?<!\d)(\d{4,8})(?!\d)""")
-        private val otpHintWords = listOf("code", "otp", "verify", "verification", "pin", "passcode", "login", "sign in", "2fa")
     }
 
     private val cm = context.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private var lastSeenText: String? = null
+
+    /** The keyboard is in a field nothing may be kept from. A copy first seen now stays out of history. */
+    @Volatile var inPrivateField = false
 
     private val _fresh = MutableStateFlow<FreshClip?>(null)
     val fresh: StateFlow<FreshClip?> = _fresh.asStateFlow()
@@ -51,6 +57,7 @@ class YapClipboardMonitor(
 
     /** Re-check current clipboard (Android only lets the active IME or foreground app read it). */
     fun refreshFromSystem(isNewEvent: Boolean = false) {
+        repository.purgeClipboard()
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
         val desc = clip.description
         if (isSensitive(desc)) {
@@ -64,11 +71,11 @@ class YapClipboardMonitor(
         val changed = raw != lastSeenText
         if (changed || isNewEvent) {
             lastSeenText = raw
-            repository.recordClipboard(raw)
             // After a restart everything looks new, so go by when it was really copied.
             val now = System.currentTimeMillis()
             val copiedAt = desc?.timestamp?.takeIf { it in 1..now } ?: now
-            _fresh.value = if (now - copiedAt <= FRESH_WINDOW_MS) FreshClip(raw, extractOtp(raw), copiedAt) else null
+            if (!inPrivateField) repository.recordClipboard(raw, copiedAt)
+            _fresh.value = if (now - copiedAt <= FRESH_WINDOW_MS) FreshClip(raw, ClipSecrets.oneTimeCode(raw), copiedAt) else null
         } else {
             // Expire stale pill after 3 minutes so the toolbar stays uncluttered.
             val cur = _fresh.value
@@ -98,16 +105,5 @@ class YapClipboardMonitor(
         } else {
             desc.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
         }
-    }
-
-    internal fun extractOtp(text: String): String? {
-        val trimmed = text.trim()
-        if (trimmed.length <= 8 && trimmed.all { it.isDigit() } && trimmed.length >= 4) {
-            return trimmed
-        }
-        if (trimmed.length > 180) return null
-        val lower = trimmed.lowercase()
-        if (otpHintWords.none { it in lower }) return null
-        return otpRegex.find(trimmed)?.groupValues?.getOrNull(1)
     }
 }

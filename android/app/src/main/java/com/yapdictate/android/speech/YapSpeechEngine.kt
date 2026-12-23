@@ -23,7 +23,8 @@ sealed interface DictationState {
     data class Listening(val text: String, val ready: Boolean = true) : DictationState
     data class Finishing(val text: String) : DictationState
     data class Done(val text: String) : DictationState
-    data class Error(val message: String) : DictationState
+    /** [local]: why speech couldn't be read on this phone, when it wasn't allowed to go anywhere else. */
+    data class Error(val message: String, val local: LocalSpeechProblem? = null) : DictationState
 }
 
 /**
@@ -52,7 +53,7 @@ object YapMic {
 
     val isFree: Boolean get() = _owner.value == null
 
-    /** While the system's on-device recognizer is saturated, go straight to the default one. */
+    /** While the system's on-device recognizer is saturated, go straight to the default one, if that's allowed. */
     @Volatile internal var onDeviceBusyUntil = 0L
 
     /** Raw, unsmoothed mic level (dB) from whoever holds the mic — used for voice haptics. */
@@ -68,8 +69,10 @@ object YapMic {
  *
  *  - Holds a recognizer only while listening, and releases it the moment it stops.
  *  - Uses one continuous ("segmented") session on Android 13+, else chains sessions across pauses.
- *  - Survives a busy or wedged recognizer: bounded retries, a fresh instance, then the default
- *    recognizer, then a clear error — never a silent loop.
+ *  - Survives a busy or wedged recognizer: bounded retries, a fresh instance, then a clear error —
+ *    never a silent loop.
+ *  - Never lets speech off the phone unasked: only with [SpeechPolicy.allowCloud] is the default
+ *    recognizer, which may send audio to Google, ever created or started.
  *  - Lets the paired Mac do the reading when it's known to be ready. If the Mac lets go, the phone
  *    reads the same recording from the first word the Mac hadn't finished with.
  *
@@ -77,7 +80,8 @@ object YapMic {
  */
 class YapSpeechEngine(
     context: Context,
-    private val preferOnDevice: () -> Boolean = { true },
+    /** Asked again before every session, as the setting and the field you're in can change. */
+    private val policy: () -> SpeechPolicy = { SpeechPolicy() },
     /**
      * Called with each finalized utterance and, when Yap is streaming its own audio, the exact
      * sample range it came from (used by ambient capture to work out who said it).
@@ -120,6 +124,7 @@ class YapSpeechEngine(
     /** The recognizer has said it's listening, this session. */
     @Volatile private var recognizerReady = false
 
+    private var route = SpeechRoute.OnDevice
     private var recognizer: SpeechRecognizer? = null
     private var onDeviceRec: SpeechRecognizer? = null
     private var defaultRec: SpeechRecognizer? = null
@@ -151,9 +156,6 @@ class YapSpeechEngine(
     private val readyWatchdog = Runnable { onReadyTimeout() }
 
     val isActive: Boolean get() = active || stopping
-
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(appContext) ||
-        (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext))
 
     fun toggle() {
         if (active) stop() else if (!stopping) start()
@@ -342,18 +344,37 @@ class YapSpeechEngine(
      * slot in the system speech service, and enough leaks make it report "busy" for everyone.
      */
     private fun createRecognizer() {
-        val onDevice = preferOnDevice() && !useDefaultRecognizer && Build.VERSION.SDK_INT >= 31 &&
-            android.os.SystemClock.uptimeMillis() > YapMic.onDeviceBusyUntil &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
         runCatching { recognizer?.cancel() }
-        recognizer = if (onDevice) {
-            onDeviceRec ?: runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }.getOrNull()
-                ?.also { it.setRecognitionListener(listener); onDeviceRec = it; Log.d(TAG, "[$tag] on-device recognizer created") }
-        } else {
-            defaultRec ?: runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
+        recognizer = null
+        val allowed = policy()
+        val gaveUp = useDefaultRecognizer || android.os.SystemClock.uptimeMillis() <= YapMic.onDeviceBusyUntil
+        if (Build.VERSION.SDK_INT >= 31) {
+            route = allowed.route(onDeviceUsable = SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext), onDeviceGaveUp = gaveUp)
+            if (route == SpeechRoute.OnDevice) {
+                recognizer = onDeviceRec ?: runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }.getOrNull()
+                    ?.also { it.setRecognitionListener(listener); onDeviceRec = it; Log.d(TAG, "[$tag] on-device recognizer created") }
+            }
+        }
+        if (recognizer == null) route = allowed.route(onDeviceUsable = false)
+        // The only place a recognizer that may use the network is made.
+        if (route == SpeechRoute.Cloud) {
+            recognizer = defaultRec ?: runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
                 ?.also { it.setRecognitionListener(listener); defaultRec = it; Log.d(TAG, "[$tag] default recognizer created") }
         }
-        _onDevice.value = onDevice
+        _onDevice.value = route == SpeechRoute.OnDevice
+    }
+
+    /**
+     * The setting changed, or you're in another field: if what's listening now may no longer hear
+     * you, it stops at once and this phone takes over, if it can. What was already written is kept.
+     */
+    fun enforcePolicy() {
+        if (!isActive || macSession != null || route != SpeechRoute.Cloud || policy().allowCloud) return
+        Log.d(TAG, "[$tag] cloud recognition isn't allowed any more")
+        main.removeCallbacksAndMessages(RESTART_TOKEN)
+        keepPartial()
+        createRecognizer()
+        if (stopping) finish() else restartSoon(250)
     }
 
     /** End the current session (the recognizer instance is kept for reuse). */
@@ -377,8 +398,10 @@ class YapSpeechEngine(
     }
 
     private fun listen() {
+        val allowed = policy()
+        if (route == SpeechRoute.Cloud && !allowed.allowCloud) createRecognizer()
         val r = recognizer ?: run {
-            fail("Speech recognition unavailable")
+            if (route == SpeechRoute.Refused) giveUp(LocalSpeechProblem.Unavailable) else fail("Speech recognition unavailable")
             return
         }
         recognizerReady = false
@@ -387,7 +410,7 @@ class YapSpeechEngine(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOnDevice())
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, allowed.preferOnDevice || !allowed.allowCloud)
             if (Build.VERSION.SDK_INT >= 33) {
                 putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
             }
@@ -421,7 +444,7 @@ class YapSpeechEngine(
         runCatching { r.startListening(intent) }
             .onFailure {
                 Log.w(TAG, "[$tag] startListening threw", it)
-                recover("Speech recognition unavailable")
+                recover("Speech recognition unavailable", LocalSpeechProblem.Failed)
             }
     }
 
@@ -439,33 +462,47 @@ class YapSpeechEngine(
     private fun onReadyTimeout() {
         if (!active || ready) return
         Log.w(TAG, "[$tag] no audio within 3s")
-        recover("Couldn't open the microphone")
+        // Either is possible: something else has the mic, or the recognizer is stuck.
+        recover("Couldn't open the microphone", LocalSpeechProblem.Failed)
     }
 
-    /** Escalating recovery: fresh recognizer → default recognizer → error. */
-    private fun recover(finalMessage: String) {
-        when {
-            !useDefaultRecognizer && _onDevice.value -> {
+    /**
+     * Escalating recovery: the default recognizer if you allow it, or else a fresh on-device one,
+     * then an error. [problem] is what the recognizer did wrong, or null if it was the microphone.
+     */
+    private fun recover(finalMessage: String, problem: LocalSpeechProblem?) {
+        when (policy().afterFailure(route, problem, recreated)) {
+            SpeechRecovery.SwitchToCloud -> {
                 useDefaultRecognizer = true
                 Log.d(TAG, "[$tag] recovering: switching to default recognizer")
                 createRecognizer()
                 restartSoon(250)
             }
-            !recreated -> {
-                // The default recognizer seems wedged: replace that one instance, once.
+            SpeechRecovery.TryAgain -> {
+                // It seems wedged: replace that one instance, once.
                 recreated = true
-                Log.d(TAG, "[$tag] recovering: recreating default recognizer")
-                runCatching { defaultRec?.destroy() }
-                defaultRec = null
+                Log.d(TAG, "[$tag] recovering: recreating the $route recognizer")
+                recognizer?.let { old -> runCatching { old.destroy() } }
+                if (route == SpeechRoute.OnDevice) onDeviceRec = null else defaultRec = null
+                recognizer = null
                 createRecognizer()
                 restartSoon(250)
             }
-            currentText().isNotBlank() -> {
-                stopping = true
-                finish()
-            }
-            else -> fail(finalMessage)
+            SpeechRecovery.GiveUp ->
+                if (problem != null && route != SpeechRoute.Cloud) giveUp(problem) else stopWith(DictationState.Error(finalMessage))
         }
+    }
+
+    /** Nothing on this phone can read it, and it may not go anywhere else: stop, and say what would help. */
+    private fun giveUp(problem: LocalSpeechProblem) =
+        stopWith(DictationState.Error(policy().explain(problem, macCanHelp = mac != null && Build.VERSION.SDK_INT >= 33), problem))
+
+    /** Over, but for the words there are already. */
+    private fun stopWith(error: DictationState.Error) {
+        if (currentText().isNotBlank()) {
+            stopping = true
+            finish()
+        } else fail(error)
     }
 
     /** Level from our own capture (the recognizer may not report RMS for external audio). */
@@ -506,14 +543,16 @@ class YapSpeechEngine(
         _state.value = if (text.isBlank()) DictationState.Error("Didn't catch that") else DictationState.Done(text)
     }
 
-    private fun fail(message: String) {
+    private fun fail(message: String) = fail(DictationState.Error(message))
+
+    private fun fail(error: DictationState.Error) {
         clearCallbacks()
         active = false
         stopping = false
         _level.value = 0f
         releaseRecognizer()
-        Log.w(TAG, "[$tag] failed: $message")
-        _state.value = DictationState.Error(message)
+        Log.w(TAG, "[$tag] failed: ${error.message}")
+        _state.value = error
     }
 
     private val listener = object : RecognitionListener {
@@ -619,8 +658,8 @@ class YapSpeechEngine(
 
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                     // Busy before we ever got audio: the on-device service is saturated system-wide.
-                    // Don't make the user wait — one quick retry, then the default recognizer.
-                    if (!ready && _onDevice.value && !useDefaultRecognizer) {
+                    // Don't make the user wait — one quick retry, then the default recognizer, if it's allowed.
+                    if (!ready && _onDevice.value && policy().allowCloud) {
                         busyRetries++
                         if (busyRetries == 1) {
                             runCatching { recognizer?.cancel() }
@@ -642,7 +681,7 @@ class YapSpeechEngine(
                         restartSoon(200L shl busyRetries)
                     } else {
                         busyRetries = 0
-                        recover("Speech service is busy — try again in a moment")
+                        recover("Speech service is busy — try again in a moment", LocalSpeechProblem.Busy)
                     }
                 }
 
@@ -650,7 +689,7 @@ class YapSpeechEngine(
 
                 SpeechRecognizer.ERROR_AUDIO -> {
                     keepPartial()
-                    recover("Microphone is in use by another app")
+                    recover("Microphone is in use by another app", null)
                 }
 
                 else -> {
@@ -677,15 +716,20 @@ class YapSpeechEngine(
                         return
                     }
                     keepPartial()
-                    recover(describe(error))
+                    recover(
+                        describe(error),
+                        if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+                            LocalSpeechProblem.LanguageMissing
+                        else LocalSpeechProblem.Failed
+                    )
                 }
             }
         }
     }
 
-    /** The recognizer wouldn't take the recording: try the other one, then slower, then make do with the Mac's last words. */
+    /** The recognizer wouldn't take the recording: try the other one if it's allowed, then slower, then make do with the Mac's last words. */
     private fun rereadFailed(error: Int) {
-        if (!useDefaultRecognizer && _onDevice.value) {
+        if (_onDevice.value && policy().allowCloud) {
             useDefaultRecognizer = true
             if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
                 YapMic.onDeviceBusyUntil = android.os.SystemClock.uptimeMillis() + 60_000

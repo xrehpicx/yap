@@ -55,7 +55,7 @@ internal fun ClipboardDrawer(ime: YapInputMethodService) {
         EmptyDrawerState(
             icon = Icons.Rounded.ContentPaste,
             title = "Clipboard is empty",
-            subtitle = "Anything you copy shows up here and in the top bar for one-tap paste."
+            subtitle = "What you copy shows up here for a while, and in the top bar for one-tap paste. Codes and passwords aren't kept."
         )
         return
     }

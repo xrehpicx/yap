@@ -104,6 +104,26 @@ val fetchSpeakerModel = tasks.register<FetchFile>("fetchSpeakerModel") {
 }
 tasks.named("preBuild") { dependsOn(fetchSherpa, fetchSpeakerModel) }
 
+/** Puts the repository's own NOTICE and LICENSE in the app, where Settings → About & Licenses shows them. */
+abstract class CopyNotices : DefaultTask() {
+    @get:InputFiles @get:PathSensitive(PathSensitivity.NAME_ONLY) abstract val notices: ConfigurableFileCollection
+    @get:OutputDirectory abstract val assets: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val licenses = assets.get().dir("licenses").asFile.apply { mkdirs() }
+        notices.forEach { it.copyTo(File(licenses, it.name), overwrite = true) }
+    }
+}
+androidComponents {
+    onVariants { variant ->
+        val copy = tasks.register<CopyNotices>("copy${variant.name.replaceFirstChar { it.uppercase() }}Notices") {
+            notices.from(rootDir.resolve("../NOTICE"), rootDir.resolve("../LICENSE"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(copy, CopyNotices::assets)
+    }
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)

@@ -11,10 +11,19 @@ import java.io.File
 /**
  * Shared local JSON repository accessed directly by the main Compose app, YapKeyboard IME,
  * Ambient foreground service, and Glance widgets — all running inside one process on Android!
+ *
+ * The keyboard and the app write from the main thread while a sync with the Mac is merged on
+ * another. Every change is read, made and written to disk under one [lock], so none is lost to
+ * another made at the same moment, and what's on disk is what was changed last.
  */
-class YapRepository(context: Context) {
+class YapRepository internal constructor(private val dir: File, private val now: () -> Long = System::currentTimeMillis) {
 
-    private val dir = File(context.applicationContext.filesDir, "yap_store").apply { mkdirs() }
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, "yap_store"))
+
+    init { dir.mkdirs() }
+
+    /** Held for every change. Reentrant, so one change may be part of another. */
+    private val lock = Any()
     private val json = Json {
         prettyPrint = false
         ignoreUnknownKeys = true
@@ -47,6 +56,9 @@ class YapRepository(context: Context) {
 
     private val _syncState = MutableStateFlow(readJson<YapSyncState>(syncFile) ?: YapSyncState())
     val syncState: StateFlow<YapSyncState> = _syncState.asStateFlow()
+
+    // What ran out, or shouldn't have been kept by an earlier version, goes before anyone sees it.
+    init { purgeClipboard(alsoSecrets = true) }
 
     private val _isAmbientListening = MutableStateFlow(false)
     val isAmbientListening: StateFlow<Boolean> = _isAmbientListening.asStateFlow()
@@ -94,74 +106,89 @@ class YapRepository(context: Context) {
             rawText = rawText,
             source = source
         )
-        val updated = (listOf(item) + _history.value).take(200)
-        _history.value = updated
-        writeJson(historyFile, updated)
+        _history.change(historyFile) { (listOf(item) + it).take(200) }
         return item
     }
 
     fun updateDictation(id: String, transform: (YapDictationItem) -> YapDictationItem): YapDictationItem? {
         var updatedItem: YapDictationItem? = null
-        val updated = _history.value.map {
-            if (it.id == id) transform(it).also { n -> updatedItem = n } else it
+        _history.change(historyFile) { items ->
+            items.map { if (it.id == id) transform(it).also { n -> updatedItem = n } else it }
         }
-        _history.value = updated
-        writeJson(historyFile, updated)
         return updatedItem
     }
 
-    fun deleteDictation(id: String) {
-        val updated = _history.value.filterNot { it.id == id }
-        _history.value = updated
-        writeJson(historyFile, updated)
-
+    fun deleteDictation(id: String) = synchronized(lock) {
+        // Noted first: a sync that comes in next must not bring it back.
         updateSyncState { it.copy(deletedDictationIds = (it.deletedDictationIds + id).distinct().takeLast(500)) }
+        _history.change(historyFile) { items -> items.filterNot { it.id == id } }
+        Unit
     }
 
-    fun restoreDictation(item: YapDictationItem) {
+    fun restoreDictation(item: YapDictationItem): Unit = synchronized(lock) {
         if (_history.value.any { it.id == item.id }) return
-        val updated = (_history.value + item).sortedByDescending { it.createdAtMillis }.take(200)
-        _history.value = updated
-        writeJson(historyFile, updated)
+        _history.change(historyFile) { items -> (items + item).sortedByDescending { it.createdAtMillis }.take(200) }
 
         if (item.id in _syncState.value.deletedDictationIds) {
             updateSyncState { it.copy(deletedDictationIds = it.deletedDictationIds - item.id) }
         }
     }
 
-    fun recordClipboard(rawText: String): YapClipboardItem? {
+    /**
+     * Keep [rawText], copied at [copiedAt], in clipboard history. Null if it isn't something to
+     * keep: a code, a card number or a password (see [ClipSecrets]), or a copy whose time is up.
+     */
+    fun recordClipboard(rawText: String, copiedAt: Long = now()): YapClipboardItem? {
         val text = rawText.trim()
-        if (text.isEmpty() || text.length > 4_000) return null
-        val existing = _clipboardHistory.value.firstOrNull { it.text == text }
-        val item = existing?.copy(createdAtMillis = System.currentTimeMillis())
-            ?: YapClipboardItem(text = text)
-        val rest = _clipboardHistory.value.filterNot { it.text == text }
-        val pinned = (listOf(item) + rest).filter { it.pinned }.sortedByDescending { it.createdAtMillis }
-        val unpinned = (listOf(item) + rest).filter { !it.pinned }.sortedByDescending { it.createdAtMillis }.take(24)
-        val merged = (pinned + unpinned)
-        _clipboardHistory.value = merged
-        writeJson(clipboardFile, merged)
-        return item
+        if (text.isEmpty() || text.length > 4_000 || ClipSecrets.isSecret(text)) return null
+        return synchronized(lock) {
+            val clips = _clipboardHistory.value
+            val existing = clips.firstOrNull { it.text == text }
+            val item = existing?.copy(createdAtMillis = maxOf(existing.createdAtMillis, copiedAt)) ?: YapClipboardItem(text = text, createdAtMillis = copiedAt)
+            val kept = (listOf(item) + clips.filterNot { it.text == text }).filterNot { isOver(it) }
+            setClipboard(kept.filter { it.pinned } + kept.filterNot { it.pinned }.sortedByDescending { it.createdAtMillis }.take(24))
+            item.takeIf { it in kept }
+        }
     }
 
-    fun togglePinClipboard(id: String) {
-        val updated = _clipboardHistory.value
-            .map { if (it.id == id) it.copy(pinned = !it.pinned) else it }
-            .sortedWith(compareByDescending<YapClipboardItem> { it.pinned }.thenByDescending { it.createdAtMillis })
-        _clipboardHistory.value = updated
-        writeJson(clipboardFile, updated)
+    fun togglePinClipboard(id: String) = changeClipboard { clips ->
+        // Unpinned, its time starts now; it would be gone at once if it had been pinned for long.
+        clips.map { if (it.id != id) it else if (it.pinned) it.copy(pinned = false, createdAtMillis = now()) else it.copy(pinned = true) }
     }
 
-    fun deleteClipboard(id: String) {
-        val updated = _clipboardHistory.value.filterNot { it.id == id }
-        _clipboardHistory.value = updated
-        writeJson(clipboardFile, updated)
+    fun deleteClipboard(id: String) = changeClipboard { clips -> clips.filterNot { it.id == id } }
+
+    fun clearUnpinnedClipboard() = changeClipboard { clips -> clips.filter { it.pinned } }
+
+    /** Pinned clips too. */
+    fun clearClipboard() = changeClipboard { emptyList() }
+
+    /** Takes what has run out off the disk. Cheap when there's nothing to do. */
+    fun purgeClipboard() = purgeClipboard(alsoSecrets = false)
+
+    private fun purgeClipboard(alsoSecrets: Boolean): Unit = synchronized(lock) {
+        val clips = _clipboardHistory.value
+        // One you pinned yourself is yours to keep or clear.
+        val kept = clips.filterNot { isOver(it) || alsoSecrets && !it.pinned && ClipSecrets.isSecret(it.text) }
+        if (kept.size != clips.size) setClipboard(kept)
     }
 
-    fun clearUnpinnedClipboard() {
-        val updated = _clipboardHistory.value.filter { it.pinned }
-        _clipboardHistory.value = updated
-        writeJson(clipboardFile, updated)
+    private fun isOver(clip: YapClipboardItem): Boolean {
+        val s = _settings.value
+        if (clip.pinned && !s.clipboardPinsExpire) return false
+        val age = now() - clip.createdAtMillis
+        // From the future means the clock was wrong, and its real age can't be told.
+        return age >= s.clipboardKeep.millis || age < -CLOCK_SLACK_MS
+    }
+
+    private fun changeClipboard(transform: (List<YapClipboardItem>) -> List<YapClipboardItem>): Unit = synchronized(lock) {
+        setClipboard(transform(_clipboardHistory.value).filterNot { isOver(it) })
+    }
+
+    private fun setClipboard(clips: List<YapClipboardItem>) {
+        _clipboardHistory.change(clipboardFile) {
+            clips.sortedWith(compareByDescending<YapClipboardItem> { it.pinned }.thenByDescending { it.createdAtMillis })
+        }
     }
 
     fun addTurn(
@@ -180,16 +207,12 @@ class YapRepository(context: Context) {
             timestampMillis = timestampMillis,
             speakerKey = speakerKey,
         )
-        val updated = (_turns.value + turn).sortedBy { it.timestampMillis }.takeLast(500)
-        _turns.value = updated
-        writeJson(turnsFile, updated)
+        _turns.change(turnsFile) { turns -> (turns + turn).sortedBy { it.timestampMillis }.takeLast(500) }
         return turn
     }
 
     fun updateTurn(id: String, transform: (YapTranscriptTurn) -> YapTranscriptTurn) {
-        val updated = _turns.value.map { if (it.id == id) transform(it) else it }
-        _turns.value = updated
-        writeJson(turnsFile, updated)
+        _turns.change(turnsFile) { turns -> turns.map { if (it.id == id) transform(it) else it } }
     }
 
     fun addBookmark(note: String = ""): YapMomentBookmark {
@@ -203,37 +226,29 @@ class YapRepository(context: Context) {
             source = source,
             note = note
         )
-        val updated = (_bookmarks.value + bm).takeLast(200)
-        _bookmarks.value = updated
-        writeJson(bookmarksFile, updated)
+        _bookmarks.change(bookmarksFile) { (it + bm).takeLast(200) }
         return bm
     }
 
     /** Rename a voice everywhere it appears (by cluster key, or by its old label for older turns). */
     fun renameSpeaker(key: String?, oldName: String, newName: String) {
-        val updated = _turns.value.map {
-            if ((key != null && it.speakerKey == key) || (key == null && it.speaker == oldName)) it.copy(speaker = newName) else it
+        _turns.change(turnsFile) { turns ->
+            turns.map { if ((key != null && it.speakerKey == key) || (key == null && it.speaker == oldName)) it.copy(speaker = newName) else it }
         }
-        _turns.value = updated
-        writeJson(turnsFile, updated)
     }
 
     /** Two voice clusters turned out to be one person: relabel the absorbed one's turns. */
     fun mergeSpeakers(fromKeys: List<String>, toKey: String, toName: String) {
         if (fromKeys.isEmpty()) return
         val keys = fromKeys.toSet()
-        val updated = _turns.value.map {
-            if (it.speakerKey in keys || it.speakerKey == toKey) it.copy(speakerKey = toKey, speaker = toName) else it
+        _turns.change(turnsFile) { turns ->
+            turns.map { if (it.speakerKey in keys || it.speakerKey == toKey) it.copy(speakerKey = toKey, speaker = toName) else it }
         }
-        _turns.value = updated
-        writeJson(turnsFile, updated)
     }
 
-    fun clearTimeline() {
-        _turns.value = emptyList()
-        _bookmarks.value = emptyList()
-        writeJson(turnsFile, emptyList<YapTranscriptTurn>())
-        writeJson(bookmarksFile, emptyList<YapMomentBookmark>())
+    fun clearTimeline(): Unit = synchronized(lock) {
+        _turns.change(turnsFile) { emptyList() }
+        _bookmarks.change(bookmarksFile) { emptyList() }
     }
 
     fun seedSampleConversation() {
@@ -268,32 +283,28 @@ class YapRepository(context: Context) {
                 soundTags = listOf(YapSoundTag.FOCUS)
             )
         )
-        val merged = (_turns.value + sample).sortedBy { it.timestampMillis }.takeLast(500)
-        _turns.value = merged
-        writeJson(turnsFile, merged)
+        _turns.change(turnsFile) { turns -> (turns + sample).sortedBy { it.timestampMillis }.takeLast(500) }
     }
 
-    fun updateSettings(transform: (YapSettings) -> YapSettings) {
-        val updated = transform(_settings.value)
-        _settings.value = updated
-        writeJson(settingsFile, updated)
+    fun updateSettings(transform: (YapSettings) -> YapSettings): Unit = synchronized(lock) {
+        val kept = _settings.value.run { clipboardKeep to clipboardPinsExpire }
+        _settings.change(settingsFile, transform)
+        if (_settings.value.run { clipboardKeep to clipboardPinsExpire } != kept) purgeClipboard()
     }
 
-    @Synchronized
     fun updateSyncState(transform: (YapSyncState) -> YapSyncState) {
-        val updated = transform(_syncState.value)
-        _syncState.value = updated
-        writeJson(syncFile, updated)
+        _syncState.change(syncFile, transform)
     }
 
     /** The pairing with [token] is encrypted from now on. False if that couldn't be written down. */
-    fun keepSealed(token: String, keyName: String): Boolean {
+    fun keepSealed(token: String, keyName: String): Boolean = synchronized(lock) {
         updateSyncState { if (it.token == token) it.copy(sealedKey = keyName) else it }
         val saved = readJson<YapSyncState>(syncFile) ?: return false
-        return saved.token != token || saved.sealedKey == keyName
+        saved.token != token || saved.sealedKey == keyName
     }
 
-    fun mergeSyncResponse(response: YapSyncResponse) {
+    /** All of it in one go: nothing you change meanwhile falls between the parts. */
+    fun mergeSyncResponse(response: YapSyncResponse): Unit = synchronized(lock) {
         val deletedIds = _syncState.value.deletedDictationIds.toSet()
 
         // 1. Union dictations by ID
@@ -312,8 +323,7 @@ class YapRepository(context: Context) {
             }
         }
         val mergedHistory = dictMap.values.sortedByDescending { it.createdAtMillis }.take(200)
-        _history.value = mergedHistory
-        writeJson(historyFile, mergedHistory)
+        _history.change(historyFile) { mergedHistory }
 
         // 2. Union ambient turns by ID
         val turnMap = _turns.value.associateBy { it.id }.toMutableMap()
@@ -330,8 +340,7 @@ class YapRepository(context: Context) {
             }
         }
         val mergedTurns = turnMap.values.sortedBy { it.timestampMillis }.takeLast(500)
-        _turns.value = mergedTurns
-        writeJson(turnsFile, mergedTurns)
+        _turns.change(turnsFile) { mergedTurns }
 
         // 3. Last-write-wins vocabulary & snippets
         updateSettings { current ->
@@ -393,6 +402,15 @@ class YapRepository(context: Context) {
         return tags
     }
 
+    /** The one way anything here changes: from what it is now, under the lock, and onto the disk. */
+    private inline fun <reified T> MutableStateFlow<T>.change(file: File, transform: (T) -> T) {
+        synchronized(lock) {
+            val updated = transform(value)
+            value = updated
+            writeJson(file, updated)
+        }
+    }
+
     private inline fun <reified T> readJson(file: File): T? {
         if (!file.exists()) return null
         return runCatching { json.decodeFromString<T>(file.readText()) }.getOrNull()
@@ -404,5 +422,11 @@ class YapRepository(context: Context) {
             tmp.writeText(json.encodeToString(value))
             tmp.renameTo(file)
         }
+    }
+
+    companion object {
+        /** How often expired clips are looked for while Yap is running. */
+        const val CLIPBOARD_SWEEP_MS = 10 * 60_000L
+        private const val CLOCK_SLACK_MS = 60_000L
     }
 }

@@ -128,7 +128,7 @@ fun DictateScreen(
             }
             is DictationState.Error -> {
                 app.haptics.errorPulse()
-                delay(1_800)
+                delay(if (s.local != null) LOCAL_ONLY_SHOWN_MS else 1_800)
                 engine.reset()
             }
             else -> Unit
@@ -215,7 +215,7 @@ fun DictateScreen(
             } else {
                 Text(
                     headline(state),
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = if ((state as? DictationState.Error)?.local != null) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.headlineSmall,
                     color = if (state is DictationState.Error) colors.error else colors.onSurface,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp)
@@ -305,6 +305,9 @@ fun DictateScreen(
         Spacer(Modifier.height(28.dp))
     }
 }
+
+/** Time to read why Yap wouldn't use the cloud, and what to do about it. */
+private const val LOCAL_ONLY_SHOWN_MS = 12_000L
 
 @Composable
 private fun LiveTranscriptBox(text: String, listening: Boolean) {
