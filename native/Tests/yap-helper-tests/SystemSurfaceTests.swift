@@ -1058,6 +1058,7 @@ final class SystemSurfaceTests: XCTestCase {
         XCTAssertEqual(try plist("native/Resources/Yap.entitlements"), [
             "com.apple.security.device.audio-input": true, "com.apple.security.device.camera": true,
             "com.apple.security.personal-information.calendars": true,
+            "com.apple.security.personal-information.location": true,
         ])
     }
 
