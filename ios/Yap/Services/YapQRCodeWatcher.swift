@@ -1,0 +1,154 @@
+import AVFoundation
+import Combine
+import UIKit
+import YapCore
+
+// The QR code in the viewfinder: found by the camera itself, offered above the deck, and forgotten
+// once it is out of the picture. Nothing of it is saved, synced or logged, whether Privacy Lock is on
+// or not.
+
+/// Hears of every QR code the camera sees. AVFoundation finds them, on the frames it has anyway.
+///
+/// It is the last thing the session is given, and one that will not take it is left as it is: photos,
+/// clips and the page's edge come first.
+final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+    /// On a queue of its own. The bounds are the camera's, and not the viewfinder's.
+    var onSee: (([YapQRCodeSighting]) -> Void)?
+
+    private let output = AVCaptureMetadataOutput()
+    private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.codes", qos: .userInitiated)
+    private let lock = NSLock()
+    private var paused = true
+    private var enabled = false
+    // Only touched on `queue`.
+    private var lastCodes: [String] = []
+    private var lastTold: TimeInterval = 0
+
+    /// What is found is dropped: a clip is being recorded, or something is over the viewfinder. The
+    /// session is not touched for this, so that a clip never has to wait for it.
+    var isPaused: Bool {
+        get { lock.withLock { paused } }
+        set { lock.withLock { paused = newValue } }
+    }
+
+    /// The switch in Settings. Off, the camera looks for nothing. Read as the session is set up.
+    var isEnabled: Bool {
+        get { lock.withLock { enabled } }
+        set { lock.withLock { enabled = newValue } }
+    }
+
+    /// Inside a configuration, on the session queue, each time the session is given a camera.
+    func attach(to session: AVCaptureSession) {
+        if !session.outputs.contains(output) {
+            guard isEnabled, session.canAddOutput(output) else { return }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(self, queue: queue)
+        }
+        // Asking for a type that this camera does not have is an exception.
+        output.metadataObjectTypes = isEnabled && output.availableMetadataObjectTypes.contains(.qr) ? [.qr] : []
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection
+    ) {
+        guard !isPaused else { return }
+        let sightings = metadataObjects.compactMap { object -> YapQRCodeSighting? in
+            guard let code = object as? AVMetadataMachineReadableCodeObject, let text = code.stringValue else { return nil }
+            let box = code.bounds
+            return YapQRCodeSighting(payload: text, bounds: YapQRCodeBounds(
+                x: Double(box.minX), y: Double(box.minY), width: Double(box.width), height: Double(box.height)
+            ))
+        }
+        // The same codes a few times a second are enough to follow them.
+        let codes = sightings.map(\.payload)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard codes != lastCodes || now - lastTold >= 0.08 else { return }
+        lastCodes = codes
+        lastTold = now
+        onSee?(sightings)
+    }
+}
+
+/// Where the code is in the viewfinder. Apart from the code, so that following it draws the four
+/// corners again and not the whole camera.
+final class YapQRCodeOutline: ObservableObject {
+    @Published fileprivate(set) var frame: CGRect?
+}
+
+/// The code that is offered just now. Main thread only.
+final class YapLiveQRCode: ObservableObject {
+    struct Offer: Equatable {
+        let payload: String
+        let action: YapQRCodeAction
+    }
+
+    @Published private(set) var offer: Offer?
+    let outline = YapQRCodeOutline()
+    let watcher = YapQRCodeWatcher()
+    /// From the camera's bounds to the viewfinder's points.
+    var frameInViewfinder: (CGRect) -> CGRect = { _ in .zero }
+
+    private var tracker = YapQRCodeTracker()
+    private var isExpiryPending = false
+
+    init() {
+        tracker.suppress(true)
+        watcher.onSee = { [weak self] sightings in
+            DispatchQueue.main.async { self?.see(sightings) }
+        }
+    }
+
+    /// Codes are offered. Off, the one that is shown goes at once.
+    func setActive(_ isActive: Bool) {
+        guard tracker.isSuppressed == isActive else { return }
+        watcher.isPaused = !isActive
+        tracker.suppress(!isActive)
+        publish()
+        #if DEBUG && targetEnvironment(simulator)
+        showSample()
+        #endif
+    }
+
+    func dismiss() {
+        tracker.dismiss(at: ProcessInfo.processInfo.systemUptime)
+        publish()
+    }
+
+    private func see(_ sightings: [YapQRCodeSighting]) {
+        tracker.see(sightings, at: ProcessInfo.processInfo.systemUptime)
+        publish()
+    }
+
+    private func publish() {
+        let shown = tracker.shown
+        let next = shown.map { Offer(payload: $0.payload, action: $0.action) }
+        if next != offer { offer = next }
+        let frame = shown?.bounds
+            .map { frameInViewfinder(CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)) }
+            .flatMap { $0.isNull || $0.isInfinite || $0.isEmpty || $0.minX.isNaN || $0.minY.isNaN ? nil : $0.integral }
+        if frame != outline.frame { outline.frame = frame }
+        scheduleExpiry()
+    }
+
+    /// The camera says nothing more once a code is out of the picture.
+    private func scheduleExpiry() {
+        guard !isExpiryPending, let next = tracker.nextExpiry else { return }
+        isExpiryPending = true
+        let wait = max(0.02, next - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            self.isExpiryPending = false
+            self.tracker.expire(at: ProcessInfo.processInfo.systemUptime)
+            self.publish()
+        }
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// The Simulator has no camera. `-YapSampleQR "upi://pay?pa=cafe@okaxis"` holds a code up to it.
+    private func showSample() {
+        guard !tracker.isSuppressed, let text = UserDefaults.standard.string(forKey: "YapSampleQR") else { return }
+        see([YapQRCodeSighting(payload: text, bounds: YapQRCodeBounds(x: 0.3, y: 0.3, width: 0.4, height: 0.19))])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.showSample() }
+    }
+    #endif
+}

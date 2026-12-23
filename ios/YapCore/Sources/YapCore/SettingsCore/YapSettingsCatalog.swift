@@ -390,6 +390,13 @@ public enum YapSettingsCatalog {
                .vibes, .primary, \.settings.dayLookEnabled),
         toggle("vibes.lookOffDocuments", "Look Off for Documents", ["whiteboard", "receipt", "original", "filter"],
                .vibes, .primary, \.settings.lookOffForDocuments),
+        toggle("vibes.liveQR", "Live QR Scanner in Camera", ["qr code", "barcode", "scan", "link", "wifi"],
+               .vibes, .primary, \.settings.cameraLiveQREnabled),
+        YapSetting(
+            id: "vibes.defaultUPIApp", title: "Default UPI App",
+            keywords: ["qr", "pay", "payment", "gpay"] + YapUPIApp.priority.map(\.name),
+            page: .vibes, keyPath: \State.settings.defaultUPIApp
+        ).erased(),
         toggle("vibes.glimpse", "Glimpse", ["motion", "live photo", "moving"],
                .vibes, .primary, \.settings.glimpseEnabled),
         toggle("vibes.snapContext", "Snap Context", ["people", "who", "meeting"],

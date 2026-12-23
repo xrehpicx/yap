@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import SwiftUI
 import UIKit
 import VisionKit
@@ -9,7 +10,9 @@ import YapVision
 //
 // Text and codes light up as the camera finds them (`DataScannerViewController`). A tap on one
 // puts it, word for word, in a tray at the bottom, where it can be left for Yap Keyboard,
-// copied, opened or called. "Keep Photo" is the only thing here that saves anything.
+// copied, opened or called. A payment code or a link in a code is opened by the tap itself, the way
+// the viewfinder's pill opens it (`YapQRCodeLauncher`). "Keep Photo" is the only thing here that
+// saves anything.
 
 // MARK: - Model
 
@@ -22,6 +25,11 @@ final class YapScanModel: ObservableObject {
         var isBarcode: Bool
         var kind: YapIncomingChipPayload.Kind
         var action: YapScannedText.Action?
+        /// What a code is, and the code itself. `nil` for text.
+        var code: YapLiveQRCode.Offer?
+
+        /// It holds a password: neither shown nor left for the keyboard.
+        var isSecret: Bool { code.map { YapQRCodeAction.holdsSecret($0.payload) } ?? false }
     }
 
     enum Availability: Equatable {
@@ -39,6 +47,8 @@ final class YapScanModel: ObservableObject {
     /// The tapped text is waiting for the keyboard.
     @Published var isOnKeyboard = false
     @Published var didCopy = false
+    /// A code was tapped that a tap opens.
+    let codeTaps = PassthroughSubject<YapLiveQRCode.Offer, Never>()
     /// All the text in view, in reading order: a receipt's total is not on the line its name is.
     private(set) var pageText: String?
     /// Takes the picture, with the scanner that is running.
@@ -80,10 +90,14 @@ final class YapScanModel: ObservableObject {
         YapHaptics.light()
         isOnKeyboard = false
         didCopy = false
+        // From the code as it is: cleaned for the tray, it may not be the same link any more.
+        let code = isBarcode ? YapLiveQRCode.Offer(payload: text, action: YapQRCodeAction(scanned: text)) : nil
         item = Item(
             text: clean, isBarcode: isBarcode,
-            kind: YapScannedText.kind(of: clean, isBarcode: isBarcode), action: YapScannedText.action(for: clean)
+            kind: YapScannedText.kind(of: clean, isBarcode: isBarcode),
+            action: isBarcode ? nil : YapScannedText.action(for: clean), code: code
         )
+        if let code, [.upi, .web].contains(code.action.kind) { codeTaps.send(code) }
     }
 
     func dismissItem() {
@@ -181,6 +195,7 @@ struct YapScanSurfaceView: View {
         .onChange(of: isPrivacyLocked) { _, locked in
             if locked { receipt = nil }
         }
+        .onReceive(scan.codeTaps, perform: open)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_scan_surface")
     }
@@ -217,7 +232,7 @@ struct YapScanSurfaceView: View {
                     .frame(width: 20, height: 22)
                     .accessibilityHidden(true)
                 ScrollView {
-                    Text(item.text)
+                    Text(item.isSecret ? item.code?.action.title ?? "" : item.text)
                         .font(.body)
                         .foregroundStyle(.white)
                         .textSelection(.enabled)
@@ -239,33 +254,21 @@ struct YapScanSurfaceView: View {
                 .accessibilityLabel("Dismiss")
                 .accessibilityIdentifier("scan_tray_dismiss")
             }
-            Button {
-                scan.isOnKeyboard = visual.sendToKeyboard(item.text, kind: item.kind, source: .liveScan)
-                if scan.isOnKeyboard {
-                    YapHaptics.success()
-                    AccessibilityNotification.Announcement(YapIncomingChipPayload.confirmation).post()
-                } else {
-                    say("That couldn't be left for the keyboard.")
-                }
-            } label: {
-                Label(
-                    scan.isOnKeyboard ? YapIncomingChipPayload.confirmation : "Send to Keyboard",
-                    systemImage: scan.isOnKeyboard ? "checkmark" : "keyboard"
-                )
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("scan_send_to_keyboard")
+            if !item.isSecret { keyboardButton(item) }
             HStack(spacing: 8) {
-                trayKey(scan.didCopy ? "Copied" : "Copy", scan.didCopy ? "checkmark" : "doc.on.doc", id: "scan_copy") {
-                    model.copyToClipboard(item.text)
+                trayKey(
+                    scan.didCopy ? "Copied" : copyTitle(item), scan.didCopy ? "checkmark" : "doc.on.doc", id: "scan_copy"
+                ) {
+                    if item.isSecret, let code = item.code {
+                        open(code)
+                    } else {
+                        model.copyToClipboard(item.text)
+                    }
                     scan.didCopy = true
                 }
-                if let action = item.action, let url = action.url {
+                if let code = item.code, code.action.opensSomething {
+                    trayKey("Open", "arrow.up.right", id: "scan_open_code") { open(code) }
+                } else if let action = item.action, let url = action.url {
                     trayKey(action.title, action.symbolName, id: "scan_action") {
                         UIApplication.shared.open(url)
                     }
@@ -283,6 +286,45 @@ struct YapScanSurfaceView: View {
         .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scan_tray")
+    }
+
+    private func keyboardButton(_ item: YapScanModel.Item) -> some View {
+        Button {
+            scan.isOnKeyboard = visual.sendToKeyboard(item.text, kind: item.kind, source: .liveScan)
+            if scan.isOnKeyboard {
+                YapHaptics.success()
+                AccessibilityNotification.Announcement(YapIncomingChipPayload.confirmation).post()
+            } else {
+                say("That couldn't be left for the keyboard.")
+            }
+        } label: {
+            Label(
+                scan.isOnKeyboard ? YapIncomingChipPayload.confirmation : "Send to Keyboard",
+                systemImage: scan.isOnKeyboard ? "checkmark" : "keyboard"
+            )
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.black)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("scan_send_to_keyboard")
+    }
+
+    /// Into the app a code is for, or onto the clipboard when it opens nothing.
+    private func open(_ code: YapLiveQRCode.Offer) {
+        Task { @MainActor in
+            let outcome = await YapQRCodeLauncher.shared.perform(
+                code.action, scanned: code.payload, upiApp: model.settings.defaultUPIApp
+            )
+            if case .failed(let text) = outcome { say(text) }
+        }
+    }
+
+    private func copyTitle(_ item: YapScanModel.Item) -> String {
+        if case .wifi(_, _, true)? = item.code?.action { return "Copy Password" }
+        return "Copy"
     }
 
     private func trayKey(_ title: String, _ symbol: String, id: String, action: @escaping () -> Void) -> some View {
@@ -484,6 +526,10 @@ private struct YapScanSamples: View {
 
     private let lines = ["Ship beta Friday", "https://yap-dictate.com/beta", "+1 (415) 555-0132", "TOTAL $42.10"]
 
+    private let codes = [
+        "upi://pay?pa=cafe@okaxis&pn=Cafe%20Coffee&am=180&cu=INR", "https://www.youtube.com/watch?v=1", "WIFI:T:WPA;S:Cafe;P:latte123;;"
+    ]
+
     var body: some View {
         VStack(spacing: 12) {
             ForEach(lines, id: \.self) { line in
@@ -493,6 +539,13 @@ private struct YapScanSamples: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(Color.yellow.opacity(0.28), in: RoundedRectangle(cornerRadius: 6))
+            }
+            HStack(spacing: 24) {
+                ForEach(codes, id: \.self) { code in
+                    Button { scan.pick(code, isBarcode: true) } label: { Image(systemName: "qrcode").font(.system(size: 54)) }
+                        .foregroundStyle(.white)
+                        .accessibilityLabel(String(code.prefix { $0 != ":" }))
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

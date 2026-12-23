@@ -321,6 +321,7 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
             "modelTier": try XCTUnwrap(YapModelTier.allCases.first { $0 != base.modelTier }).rawValue,
             "hardwareDeckStyle": try XCTUnwrap(YapHardwareDeckStyle.allCases.first { $0 != base.hardwareDeckStyle }).rawValue,
             "airPodsStemPinchMode": YapAirPodsStemPinchMode.markMoment.rawValue,
+            "defaultUPIApp": YapUPIApp.phonePe.rawValue,
             "soundPack": try XCTUnwrap(YapSoundPack.allCases.first { $0 != base.soundPack }).rawValue,
             "formatting": try JSONSerialization.jsonObject(with: coder.encode(YapFormattingConfig(autoCapitalize: false))),
             "ambientAlerts": try JSONSerialization.jsonObject(with: coder.encode(YapAmbientAlertSettings(watchWords: "tea")))
