@@ -30,12 +30,26 @@ extension YapSentencePredictionEngine {
         guard let generation = files.unlockedGeneration() else { return [] }
         let since = now.addingTimeInterval(-ambientWindow)
 
-        var lines = openPromises(in: store.containerURL)
-        let vibes = (try? files.vibes()) ?? nil
-        lines += moments(files, vibes: vibes, since: since)
-        lines += summaries(vibes, since: since)
-        let dictations = ((try? files.history()) ?? []).prefix(maximumDictations).filter { $0.createdAt >= since }
-        lines += dictations.map(\.formattedText)
+        var lines = autoreleasepool { openPromises(in: store.containerURL) }
+        // Extract lightweight interval + summary data from vibes and drop the full decoded
+        // snapshot immediately so vibes, turns, and history are never resident simultaneously
+        // inside the ~60 MB keyboard extension jetsam ceiling.
+        let vibesSummary: (locked: [ClosedRange<Date>], unlockedMac: [ClosedRange<Date>], summaryLines: [String]) = autoreleasepool {
+            let vibes = (try? files.vibes()) ?? nil
+            return (
+                locked: lockedIntervals(vibes),
+                unlockedMac: unlockedMacIntervals(vibes),
+                summaryLines: summaries(vibes, since: since)
+            )
+        }
+        lines += autoreleasepool {
+            moments(files, locked: vibesSummary.locked, unlockedMac: vibesSummary.unlockedMac, since: since)
+        }
+        lines += vibesSummary.summaryLines
+        lines += autoreleasepool {
+            let dictations = ((try? files.history()) ?? []).prefix(maximumDictations).filter { $0.createdAt >= since }
+            return dictations.map(\.formattedText)
+        }
 
         var seen = Set<String>()
         var safe: [String] = []
@@ -57,11 +71,12 @@ extension YapSentencePredictionEngine {
             .sorted { $0.createdAt > $1.createdAt }.prefix(12).map(\.summary)
     }
 
-    private static func moments(_ files: YapDrawerSharedFiles, vibes: YapVibesSnapshot?, since: Date) -> [String] {
-        let locked = lockedIntervals(vibes)
-        // Without the Mac's word that a moment is unlocked, none of its turns is used — including
-        // older Mac turns whose lock record has fallen out of the 30-meeting Vibes snapshot.
-        let unlockedMac = unlockedMacIntervals(vibes)
+    private static func moments(
+        _ files: YapDrawerSharedFiles,
+        locked: [ClosedRange<Date>],
+        unlockedMac: [ClosedRange<Date>],
+        since: Date
+    ) -> [String] {
         let all: [YapTranscriptTurn] = (try? files.turns()) ?? []
         let turns = all.filter { turn in
             guard turn.source == .ambient, turn.timestamp >= since else { return false }

@@ -82,16 +82,18 @@ struct YapDrawerSharedFiles {
     }
 
     private func value<Value: Decodable>(_ type: Value.Type, in name: String) throws -> Value? {
-        guard let folder = try YapDrawerFolder.descriptor(of: store.containerURL) else { return nil }
-        defer { close(folder) }
-        let directory = YapDrawerDirectory(descriptor: folder, protector: .disk)
-        guard let data = try directory.data(of: name, maximumBytes: Self.maximumBytes) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        do {
-            return try decoder.decode(type, from: data)
-        } catch {
-            throw YapDrawerStorageError.corrupt
+        try autoreleasepool {
+            guard let folder = try YapDrawerFolder.descriptor(of: store.containerURL) else { return nil }
+            defer { close(folder) }
+            let directory = YapDrawerDirectory(descriptor: folder, protector: .disk)
+            guard let data = try directory.data(of: name, maximumBytes: Self.maximumBytes) else { return nil }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            do {
+                return try decoder.decode(type, from: data)
+            } catch {
+                throw YapDrawerStorageError.corrupt
+            }
         }
     }
 }
