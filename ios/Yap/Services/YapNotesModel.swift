@@ -123,15 +123,21 @@ final class YapNotesModel: ObservableObject {
         endLostDictation()
     }
 
+    /// Something is about to be said for a note from Yap Keyboard. `nil` under Privacy Lock.
+    func listen(for id: UUID) -> YapNoteSpeech? {
+        isPrivacyLocked ? nil : writer.listen(for: id)
+    }
+
     /// Writes down what was said for a note from Yap Keyboard. It may be any note, or a new one,
     /// and nobody need have looked at the notes. Returns what kept it out of the file, or `nil`.
     ///
     /// It goes into the file first, where Privacy Lock is asked, and only from there onto the
-    /// desk: what a desk holds is saved even as the lock seals it, and this must not be.
-    func add(_ text: String, to id: UUID) -> YapNotesStoreError? {
+    /// desk: what a desk holds is saved even as the lock seals it, and this must not be. Nor may it
+    /// be when the lock has been on since `listen`, and is off again.
+    func add(_ text: String, for speech: YapNoteSpeech) -> YapNotesStoreError? {
         guard !isPrivacyLocked else { return .privacyLocked }
         flush()
-        let error = writer.add(text, to: id)
+        let error = writer.add(text, for: speech)
         if error == nil { refresh() }
         showUnsaved()
         return error

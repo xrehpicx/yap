@@ -105,6 +105,18 @@ private struct YapNoteMergeLine {
         return lines.indices.map { gone.contains($0) ? nil : kept.next() }
     }
 
+    /// What it says, with or without a box, whatever its number is and whether it is ticked.
+    struct Saying: Hashable {
+        let isBox: Bool
+        let words: [UInt16]
+    }
+
+    var saying: Saying {
+        let words = words.drop(while: YapNoteText.isSpace)
+        let end = words.lastIndex { !YapNoteText.isSpace($0) }.map { $0 + 1 } ?? words.startIndex
+        return Saying(isBox: isDone != nil, words: Array(words[words.startIndex..<end]))
+    }
+
     /// Whether this is `other` with some of its words changed, and not another thing altogether.
     func isLike(_ other: YapNoteMergeLine) -> Bool {
         let shorter = min(words.count, other.words.count)
@@ -167,19 +179,35 @@ extension YapNoteEditing {
         }
     }
 
-    /// Where the lines of `old` are in `here`, those with a box also when their words were changed.
+    /// Where the lines of `old` are in `here`: also those that were moved, and those with a box
+    /// whose words were changed where they stand.
     private static func followed(_ old: [YapNoteMergeLine], into here: [YapNoteMergeLine]) -> [Int?] {
-        var places = YapNoteMergeLine.places(of: old, in: here)
+        let inOrder = YapNoteMergeLine.places(of: old, in: here)
+        var places = inOrder
+        var taken = Set(inOrder.compactMap { $0 })
+
+        // Moved: gone from its place, and there in another. Only when there is one such line on
+        // either side. Of two that say the same nobody can tell which is which.
+        let gone = Dictionary(grouping: old.indices.filter { inOrder[$0] == nil && !old[$0].isFree }) { old[$0].saying }
+        let new = Dictionary(grouping: here.indices.filter { !taken.contains($0) && !here[$0].isFree }) { here[$0].saying }
+        for (saying, lines) in gone where lines.count == 1 {
+            guard let there = new[saying], there.count == 1 else { continue }
+            places[lines[0]] = there[0]
+            taken.insert(there[0])
+        }
+
+        // Changed: between the same neighbours, which are those that were not moved.
         var next = 0
         for index in old.indices {
-            if let place = places[index] {
+            if let place = inOrder[index] {
                 next = place + 1
-            } else if old[index].isDone != nil {
-                let end = places[(index + 1)...].lazy.compactMap { $0 }.first ?? here.count
+            } else if places[index] == nil, old[index].isDone != nil {
+                let end = inOrder[(index + 1)...].lazy.compactMap { $0 }.first ?? here.count
                 guard next < end, let place = (next..<end).first(where: {
-                    here[$0].isDone != nil && here[$0].isLike(old[index])
+                    !taken.contains($0) && here[$0].isDone != nil && here[$0].isLike(old[index])
                 }) else { continue }
                 places[index] = place
+                taken.insert(place)
                 next = place + 1
             }
         }

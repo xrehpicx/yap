@@ -579,9 +579,9 @@ final class YapNoteCardTests: XCTestCase {
         let one = note("Shopping\n☐ milk", at: 1), two = note("two\n", at: 2)
         try notes.save([.put(one), .put(two)])
         let writer = YapNotesWriter(store: notes)
-        XCTAssertNil(writer.add("eggs", to: one.id))
+        XCTAssertNil(writer.add("eggs", for: writer.listen(for: one.id)))
         let id = UUID()
-        XCTAssertNil(writer.add("Hello there.", to: id), "one that is not there yet")
+        XCTAssertNil(writer.add("Hello there.", for: writer.listen(for: id)), "one that is not there yet")
         let all = Dictionary(uniqueKeysWithValues: try notes.load().map { ($0.id, $0.text) })
         XCTAssertEqual(all, [one.id: "Shopping\n☐ milk\n☐ eggs", two.id: "two\n", id: "Hello there.\n"])
         XCTAssertEqual(writer.unsaved, [])
@@ -612,7 +612,7 @@ final class YapNoteCardTests: XCTestCase {
                 XCTAssertEqual($0 as? YapNotesStoreError, .privacyLocked)
             }
             let writer = YapNotesWriter(store: notes(lockedAfter: answers))
-            XCTAssertEqual(writer.add("secret", to: one.id), .privacyLocked, "\(answers)")
+            XCTAssertEqual(writer.add("secret", for: writer.listen(for: one.id)), .privacyLocked, "\(answers)")
             XCTAssertEqual(writer.unsaved, [], "it is not kept for later")
             // Not even with what may still be written once the desk is sealed.
             XCTAssertNil(writer.seal([]))
@@ -622,17 +622,57 @@ final class YapNoteCardTests: XCTestCase {
         // The lock Yap has not heard of, and then does. Nothing comes back when it is off.
         let writer = YapNotesWriter(store: notes)
         setLock(true)
-        XCTAssertEqual(writer.add("secret", to: one.id), .privacyLocked)
+        XCTAssertEqual(writer.add("secret", for: writer.listen(for: one.id)), .privacyLocked)
         XCTAssertNil(writer.seal([]))
-        XCTAssertEqual(writer.add("secret", to: one.id), .privacyLocked)
+        XCTAssertEqual(writer.add("secret", for: writer.listen(for: one.id)), .privacyLocked)
         setLock(false)
         XCTAssertEqual(try writer.load(), [one])
         XCTAssertEqual(try Data(contentsOf: file), before)
-        XCTAssertNil(writer.add("fine", to: one.id), "read again, it is taken again")
+        XCTAssertNil(writer.add("fine", for: writer.listen(for: one.id)), "read again, it is taken again")
         // Or with nobody having looked at the notes since.
         XCTAssertNil(writer.seal([]))
         writer.unseal()
-        XCTAssertNil(writer.add("fine too", to: one.id))
+        XCTAssertNil(writer.add("fine too", for: writer.listen(for: one.id)))
+    }
+
+    /// The first is still being cleaned up when the next is spoken, and is only done when the lock
+    /// has come and gone.
+    func testWhatWasBegunBeforeTheLockIsNotSavedAfterIt() async throws {
+        let one = note("one\n")
+        try notes.save([.put(one)])
+        let before = try Data(contentsOf: file)
+        for isReadAgain in [false, true] {
+            let writer = YapNotesWriter(store: notes), cleanUp = Gate()
+            let first = writer.listen(for: one.id), other = writer.listen(for: UUID())
+            async let error = withCheckedContinuation { done in
+                cleanUp.add { done.resume(returning: writer.add("secret", for: first)) }
+            }
+            await settle { cleanUp.count == 1 }
+            let second = writer.listen(for: one.id)
+
+            setLock(true)
+            XCTAssertNil(writer.seal([]))
+            // Begun under the lock, by whoever has not heard of it.
+            let third = writer.listen(for: one.id)
+            XCTAssertEqual(writer.add("secret", for: third), .privacyLocked)
+            setLock(false)
+            if isReadAgain { XCTAssertEqual(try writer.load(), [one]) } else { writer.unseal() }
+
+            cleanUp.open()
+            let answer = await error
+            XCTAssertEqual(answer, .privacyLocked)
+            for speech in [other, second, third] {
+                XCTAssertEqual(writer.add("secret", for: speech), .privacyLocked)
+            }
+            XCTAssertEqual(writer.unsaved, [], "nor is it kept for later")
+            XCTAssertNil(writer.saveNow([]))
+            XCTAssertEqual(try Data(contentsOf: file), before)
+        }
+        let writer = YapNotesWriter(store: notes)
+        let first = writer.listen(for: one.id), second = writer.listen(for: one.id)
+        XCTAssertNil(writer.add("b", for: second))
+        XCTAssertNil(writer.add("a", for: first), "without a lock both are taken")
+        XCTAssertEqual(try notes.load().map(\.text), ["one\nb\na"])
     }
 
     func testWhatIsSaidAndCannotBeWrittenWaitsButNotForTheLock() throws {
@@ -640,7 +680,7 @@ final class YapNoteCardTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
         try Data().write(to: folder)
         let writer = YapNotesWriter(store: notes)
-        XCTAssertNotNil(writer.add("one", to: id))
+        XCTAssertNotNil(writer.add("one", for: writer.listen(for: id)))
         XCTAssertEqual(writer.unsaved, [id])
         try FileManager.default.removeItem(at: folder)
         XCTAssertNil(writer.saveNow([]))
@@ -648,7 +688,7 @@ final class YapNoteCardTests: XCTestCase {
 
         try FileManager.default.removeItem(at: folder)
         try Data().write(to: folder)
-        XCTAssertNotNil(writer.add("secret", to: id))
+        XCTAssertNotNil(writer.add("secret", for: writer.listen(for: id)))
         setLock(true)
         XCTAssertNil(writer.seal([]))
         try FileManager.default.removeItem(at: folder)
@@ -710,6 +750,52 @@ final class YapNoteCardTests: XCTestCase {
         XCTAssertEqual(merged("T\n☐ a", mine: "T\n☐ a", theirs: tick(1)), "T\n☑ a", "only pinned here, or dated")
     }
 
+    func testATickFollowsItsLineWhereverItWasMoved() {
+        func tick(_ line: Int) -> (YapNote) -> YapNote? { { $0.ticking(YapNoteLine.lines(of: $0.text.noteUnits)[line]) } }
+        let shop = "Shop\n☐ milk\n☐ bread\n☐ tea"
+        XCTAssertEqual(merged(shop, mine: "Shop\n☐ bread\n☐ tea\n☐ milk", theirs: tick(1)), "Shop\n☐ bread\n☐ tea\n☑ milk")
+        XCTAssertEqual(merged(shop, mine: "Shop\n☐ tea\n☐ milk\n☐ bread", theirs: tick(3)), "Shop\n☑ tea\n☐ milk\n☐ bread")
+        for line in 1...3 {
+            let name = ["milk", "bread", "tea"][line - 1]
+            XCTAssertEqual(
+                merged(shop, mine: "Shop\n☐ tea\n☐ bread\n☐ milk", theirs: tick(line)),
+                "Shop\n☐ tea\n☐ bread\n☐ milk".replacingOccurrences(of: "☐ \(name)", with: "☑ \(name)")
+            )
+        }
+        // Cleared, with a space behind it, and with a line of the keyboard's own that says the same.
+        XCTAssertEqual(merged("T\n☑ a\n☐ b\n☐ c", mine: "T\n☐ b\n☐ c\n☑ a", theirs: tick(1)), "T\n☐ b\n☐ c\n☐ a")
+        XCTAssertEqual(merged("T\n☐ a\n☐ b\n☐ c", mine: "T\n☐ b\n☐ c\n☐ a ", theirs: tick(1)), "T\n☐ b\n☐ c\n☑ a ")
+        XCTAssertEqual(
+            merged(shop, mine: "Shop\n☐ bread\n☐ tea\n☐ milk", theirs: { tick(1)($0)?.adding("milk") }),
+            "Shop\n☐ bread\n☐ tea\n☑ milk\n☐ milk"
+        )
+        // It is that line, and not one like it where it was, which is then free for another.
+        XCTAssertEqual(
+            merged(shop, mine: "Shop\n☐ oat milk\n☐ bread\n☐ tea\n☐ milk", theirs: tick(1)),
+            "Shop\n☐ oat milk\n☐ bread\n☐ tea\n☑ milk"
+        )
+        // Ticked here already, no box any more, or gone.
+        XCTAssertEqual(merged(shop, mine: "Shop\n☐ bread\n☐ tea\n☑ milk", theirs: tick(1)), "Shop\n☐ bread\n☐ tea\n☑ milk")
+        XCTAssertEqual(merged(shop, mine: "Shop\n☐ bread\n☐ tea\n• milk", theirs: tick(1)), "Shop\n☐ bread\n☐ tea\n• milk")
+        XCTAssertEqual(merged(shop, mine: "Shop\n☐ tea\n☐ bread", theirs: tick(1)), "Shop\n☐ tea\n☐ bread")
+    }
+
+    /// Of two lines that say the same, none is ticked on a guess, and never both.
+    func testATickIsNotGivenToOneOfTwoThatWereMoved() {
+        func tick(_ line: Int) -> (YapNote) -> YapNote? { { $0.ticking(YapNoteLine.lines(of: $0.text.noteUnits)[line]) } }
+        let twice = "T\n☐ milk\n☐ milk\n☐ a\n☐ b\n☐ c", moved = "T\n☐ a\n☐ b\n☐ c\n☐ milk\n☐ milk"
+        XCTAssertEqual(merged(twice, mine: moved, theirs: tick(1)), moved)
+        XCTAssertEqual(merged(twice, mine: moved, theirs: tick(2)), moved)
+        XCTAssertEqual(merged("T\n☐ milk\n☐ a\n☐ b\n☐ c", mine: moved, theirs: tick(1)), moved, "one became two")
+        // The others go on being followed.
+        XCTAssertEqual(merged(twice, mine: moved, theirs: tick(4)), "T\n☐ a\n☑ b\n☐ c\n☐ milk\n☐ milk")
+        // Where they stayed they are told apart by their place.
+        XCTAssertEqual(
+            merged("T\n☐ milk\n☐ a\n☐ milk", mine: "T\n☐ milk\n☐ a\n☐ milk\n☐ b", theirs: tick(3)),
+            "T\n☐ milk\n☐ a\n☑ milk\n☐ b"
+        )
+    }
+
     func testWhatIsWrittenHereKeepsItsLooksAndIsNoOlder() throws {
         let old = YapNote(text: "T\nbold", marks: [YapNoteMark(.title, 0, 1), YapNoteMark(.bold, 2, 6)], isTitled: true, createdAtMillis: 1)
         let stored = try XCTUnwrap(old.adding("theirs", now: 40))
@@ -736,7 +822,8 @@ final class YapNoteCardTests: XCTestCase {
             var mine = base.count == 1 ? ["Title", ""] : base
             for step in 0..<Int.random(in: 1...4, using: &random) {
                 let place = Int.random(in: 1..<max(mine.count, 2), using: &random)
-                switch Int.random(in: 0..<4, using: &random) {
+                switch Int.random(in: 0..<5, using: &random) {
+                case 4: mine.insert(mine.remove(at: place), at: Int.random(in: 1..<mine.count + 1, using: &random))
                 case 0 where mine.count > 2: mine.remove(at: place)
                 case 1 where mine[place].hasPrefix("☐"): mine[place] = "☑" + mine[place].dropFirst()
                 case 2 where !mine[place].isEmpty: mine[place] += " more\(step)"
@@ -933,7 +1020,7 @@ final class YapNoteCardTests: XCTestCase {
 
         let app = try source("Yap/Services/YapDictationBridge.swift")
         let deliver = try function("private func deliverDictation(", in: app)
-        let taken = try XCTUnwrap(deliver.range(of: "if let id = context.keyboardNote {"))
+        let taken = try XCTUnwrap(deliver.range(of: "if let speech = context.keyboardNote {"))
         for later in ["store.appendDictation(item)", "finalText: delivered", "copyAutomatically("] {
             XCTAssertLessThan(taken.lowerBound, try XCTUnwrap(deliver.range(of: later), later).lowerBound, later)
         }
@@ -944,14 +1031,24 @@ final class YapNoteCardTests: XCTestCase {
         // Into the file, which asks the lock, and never onto the desk: that is saved as it is sealed.
         let model = try source("Yap/Services/YapNotesModel.swift")
         let add = try function("func add(_ text: String", in: model)
+        XCTAssertTrue(try function("func listen(for", in: model).contains("isPrivacyLocked ? nil : writer.listen(for: id)"))
         XCTAssertTrue(add.contains("guard !isPrivacyLocked else { return .privacyLocked }"))
-        XCTAssertTrue(add.contains("writer.add(text, to: id)"))
+        XCTAssertTrue(add.contains("writer.add(text, for: speech)"))
         XCTAssertFalse(add.contains("desk."))
         XCTAssertEqual(model.components(separatedBy: "writer.seal(").count - 1, 1)
         XCTAssertTrue(try function("func setPrivacyLocked(", in: model).contains("writer.seal(changes)"))
         XCTAssertTrue(try function("func setPrivacyLocked(", in: model).contains("writer.unseal()"))
         XCTAssertTrue(app.contains("let isForNote = note != nil || keyboardNote != nil\n"))
         XCTAssertTrue(try function("private func applyPrivacyLockEffects(", in: app).contains("cancelKeyboardNoteDictation()"))
+        // Every one that is being cleaned up, and not only the last. One that gets through all the
+        // same has begun before the lock, which the writer knows (`YapNoteSpeech`).
+        let finish = try function("private func finishDictation(", in: app)
+        XCTAssertTrue(finish.contains("if context.keyboardNote != nil { keyboardNoteTasks[id] = task }"))
+        XCTAssertTrue(finish.contains("self.keyboardNoteTasks[id] = nil"))
+        XCTAssertTrue(try function("private func cancelKeyboardNoteDictation()", in: app)
+            .contains("keyboardNoteTasks.values.forEach { $0.cancel() }"))
+        XCTAssertTrue(app.contains("let speech = command.noteID.flatMap { notes.listen(for: $0) }"))
+        XCTAssertTrue(app.contains("keyboardNote: speech\n"))
         XCTAssertTrue(app.contains("observe(.notesChanged) { $0.notes.refresh() }"))
         XCTAssertTrue(try function("func sceneDidBecomeActive()", in: app).contains("notes.refresh()"))
     }

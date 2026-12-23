@@ -140,6 +140,14 @@ public struct YapNotesStore: Sendable {
     }
 }
 
+/// Leave to write what is about to be said in a note: `YapNotesWriter.listen`. It is asked for as
+/// the microphone opens. Privacy Lock takes back all that were given, and for good: words that
+/// are only ready once the lock is off again are still from before it.
+public struct YapNoteSpeech: Equatable, Sendable {
+    public let noteID: UUID
+    fileprivate let turn: Int
+}
+
 /// Saves notes one after another, off the main thread, and never drops one: what could not be
 /// saved is kept and goes with the next. A note there is no more room for keeps no other from
 /// being saved, or read.
@@ -152,8 +160,12 @@ public final class YapNotesWriter: @unchecked Sendable {
     /// may be written once Privacy Lock is on: it is forgotten then. Only touched on `queue`.
     private var said: [(id: UUID, text: String)] = []
     /// Privacy Lock sealed the desk: all that waits is from before it. Only touched on `queue`.
-    private var isSealed = false
+    private var isSealed = false {
+        didSet { if isSealed != oldValue { lock.withLock { turn += 1 } } }
+    }
     private let lock = NSLock()
+    /// How often `isSealed` has changed. Only ever goes up.
+    private var turn = 0
     private var unsavedNotes: Set<UUID> = []
 
     public init(store: YapNotesStore) {
@@ -201,8 +213,8 @@ public final class YapNotesWriter: @unchecked Sendable {
 
     /// Privacy Lock has come on, and these are the last of the desk it sealed. They are written
     /// all the same, with what still waited, now or as soon as they can be. What was said and is
-    /// not in a note yet is forgotten. Nothing more that is said is taken until `unseal`, or until
-    /// the notes are read again.
+    /// not in a note yet is forgotten, and what is still being worked on is not taken any more:
+    /// not now, and not after `unseal`, or once the notes are read again.
     @discardableResult
     public func seal(_ changes: [YapNoteChange]) -> YapNotesStoreError? {
         queue.sync {
@@ -215,16 +227,22 @@ public final class YapNotesWriter: @unchecked Sendable {
     /// Privacy Lock is off again, whether or not anybody wants to read the notes.
     public func unseal() { queue.sync { isSealed = false } }
 
+    /// Something is about to be said for this note. What `add` takes has to have begun here.
+    public func listen(for id: UUID) -> YapNoteSpeech {
+        YapNoteSpeech(noteID: id, turn: lock.withLock { turn })
+    }
+
     /// Writes what was said at the end of a note as it is in the file, after everything that was
     /// handed over here: see `YapNote.adding`. One that is not there is started. Under Privacy
     /// Lock nothing is written and `text` is forgotten, also when the lock comes on in the middle
-    /// of this. What cannot be written for another reason goes with the next.
-    public func add(_ text: String, to id: UUID) -> YapNotesStoreError? {
+    /// of this, or was on at any time since `listen`. What cannot be written for another reason
+    /// goes with the next.
+    public func add(_ text: String, for speech: YapNoteSpeech) -> YapNotesStoreError? {
         queue.sync {
-            guard !isSealed else { return .privacyLocked }
+            guard !isSealed, speech.turn == lock.withLock({ turn }) else { return .privacyLocked }
             defer { noteUnsaved() }
             _ = writeWaiting()
-            said.append((id, text))
+            said.append((speech.noteID, text))
             return writeSaid()
         }
     }
