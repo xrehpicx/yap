@@ -401,6 +401,48 @@ final class YapIncomingChipTests: XCTestCase {
         wait("it is offered") { model.chip != nil }
     }
 
+    /// The keyboard is back, and has not read yet how Privacy Lock stands. It may have gone on.
+    func testNothingIsLookedForAsLongAsNobodyKnowsOfTheLock() throws {
+        let store = try makeStore()
+        XCTAssertTrue(try store.offerToKeyboard(YapIncomingChipPayload(text: "Gate B12", origin: .sendToKeyboard)))
+        let clipboard = Clipboard()
+        clipboard.patterns = []
+        // Everything on the disk at once: what is not there after a call was not asked for.
+        let model = YapIncomingChipModel(store: store, clipboard: clipboard, worker: { $0() })
+        model.hasFullAccess = true
+        model.setField(YapTextFieldTraits(), contentType: nil)
+        model.setPrivacyLocked(false)
+        wait("it is offered") { model.chip?.title == "Gate B12" }
+        let detections = clipboard.detections
+
+        model.end()
+        model.setPrivacyLocked(true, isKnown: false)
+        clipboard.changeCount = 2
+        clipboard.patterns = [.webURL]
+        model.setField(YapTextFieldTraits(), contentType: nil)
+        model.refresh()
+        model.refreshClipboard()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertNil(model.chip)
+        XCTAssertEqual(clipboard.detections, detections, "iOS is not asked what was copied")
+        XCTAssertNotNil(store.loadIncomingChipPayload(), "what Yap left is not lost for it")
+
+        // It is off: both are looked for, without another word.
+        model.setPrivacyLocked(false)
+        XCTAssertEqual(clipboard.detections, detections + 1)
+        wait("it is offered again") { model.chip != nil }
+
+        // The next time it is on, and what Yap left goes with it.
+        model.setPrivacyLocked(true, isKnown: false)
+        XCTAssertNil(model.chip)
+        XCTAssertNotNil(store.loadIncomingChipPayload())
+        model.setPrivacyLocked(true)
+        XCTAssertNil(store.loadIncomingChipPayload())
+        model.refresh()
+        XCTAssertNil(model.chip)
+        XCTAssertEqual(clipboard.detections, detections + 1)
+    }
+
     /// `ios/Shared/Keyboard` is not in this package: what it asks the clipboard is read off its
     /// source.
     func testNothingButTheKindAndTheCountIsAskedBeforeATap() throws {

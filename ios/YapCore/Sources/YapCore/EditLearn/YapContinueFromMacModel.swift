@@ -101,6 +101,9 @@ public final class YapContinueFromMacModel: ObservableObject {
     private var isPrivacyLocked = true
     /// It went on while this keyboard was up.
     private var wasLockedHere = false
+    /// The keyboard says that it is on, or that it does not know yet. The store is not asked
+    /// until it says that it is off.
+    private var isHeldByKeyboard = false
     /// The draft the user typed past. It stays away until there is a newer one.
     private var passedOver: UUID?
     private var generation = 0
@@ -132,7 +135,7 @@ public final class YapContinueFromMacModel: ObservableObject {
     /// Looks for something new from the Mac. When the keyboard appears, and when Yap has
     /// changed its store.
     public func refresh() {
-        guard let store else { return }
+        guard let store, !isHeldByKeyboard else { return }
         guard !isReading else {
             needsAnotherRead = true
             return
@@ -174,16 +177,21 @@ public final class YapContinueFromMacModel: ObservableObject {
     /// Turning it on takes the chip away at once, and the text behind it with it. Turning it
     /// off brings nothing back by itself: the store is asked again.
     public func setPrivacyLocked(_ isLocked: Bool) {
+        isHeldByKeyboard = isLocked
         if isLocked {
-            // A read that is still on its way was made before the lock.
-            generation += 1
-            isPrivacyLocked = true
-            wasLockedHere = true
-            update()
+            lock()
         } else if wasLockedHere {
             wasLockedHere = false
             refresh()
         }
+    }
+
+    private func lock() {
+        // A read that is still on its way was made before the lock.
+        generation += 1
+        isPrivacyLocked = true
+        wasLockedHere = true
+        update()
     }
 
     /// The chip was tapped. The text to type, once; `nil` when it is no longer to be had.
@@ -194,7 +202,7 @@ public final class YapContinueFromMacModel: ObservableObject {
     public func insert(_ shown: YapContinueFromMacChip) -> String? {
         guard let store else { return nil }
         // Read again: Privacy Lock may have gone on in Yap a moment ago.
-        if YapDrawerSharedFiles(store: store).isPrivacyLocked { setPrivacyLocked(true) }
+        if YapDrawerSharedFiles(store: store).isPrivacyLocked { lock() }
         defer { update() }
         let now = clock()
         guard engine.chip(in: context, now: now) == shown else { return nil }

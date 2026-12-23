@@ -16,6 +16,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     private var defaultsSuite: String!
     private var field: Field!
     private var originalProxy: IMP?
+    private var originalAccess: IMP?
     private var hosts: [Host] = []
 
     override func setUp() async throws {
@@ -40,6 +41,8 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         for host in hosts { host.controller.viewWillDisappear(false) }
         hosts = []
         if let originalProxy { method_setImplementation(try proxyGetter(), originalProxy) }
+        if let originalAccess { method_setImplementation(try accessGetter(), originalAccess) }
+        originalAccess = nil
         UserDefaults.standard.removePersistentDomain(forName: defaultsSuite)
         try? FileManager.default.removeItem(at: storeFolder)
         store = nil
@@ -53,7 +56,32 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         ))
     }
 
+    private func accessGetter() throws -> Method {
+        try XCTUnwrap(class_getInstanceMethod(
+            UIInputViewController.self, #selector(getter: UIInputViewController.hasFullAccess)
+        ))
+    }
+
+    /// Every keyboard from here on has Full Access from its first moment on, as one that a user has
+    /// given it. The test process has none.
+    private func giveFullAccess() throws {
+        let yes: @convention(block) (AnyObject) -> Bool = { _ in true }
+        originalAccess = method_setImplementation(try accessGetter(), imp_implementationWithBlock(yes))
+    }
+
     // MARK: - The Field, the Host and the Finger
+
+    /// A clipboard that counts what it is asked.
+    @MainActor
+    private final class Clipboard: YapIncomingClipboard {
+        var count = 1
+        private(set) var looks = 0
+        private(set) var detections = 0
+        private(set) var reads = 0
+        var changeCount: Int { looks += 1; return count }
+        func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) { detections += 1; answer([.webURL]) }
+        func read(_ answer: @escaping @MainActor (String?) -> Void) { reads += 1; answer("https://yap.app") }
+    }
 
     /// A real text view, seen the way a keyboard sees one.
     private final class Field: NSObject, UITextDocumentProxy {
@@ -107,8 +135,9 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         let container = UIView(frame: .zero)
         private let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 600, height: 900))
 
-        init(store: YapSharedStore) {
+        init(store: YapSharedStore, clipboard: Clipboard? = nil) {
             controller = KeyboardViewController(store: store)
+            controller.incomingClipboard = clipboard
             window.addSubview(container)
             window.isHidden = false
             let root: UIView = controller.view
@@ -143,14 +172,18 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         override func location(in view: UIView?) -> CGPoint { point }
     }
 
-    private func showKeyboard(_ change: (inout YapKeyboardPreferences) -> Void = { _ in }) -> Host {
+    private func showKeyboard(
+        clipboard: Clipboard? = nil, _ change: (inout YapKeyboardPreferences) -> Void = { _ in }
+    ) -> Host {
         var preferences = YapKeyboardPreferences.default
         preferences.defaultDeckMode = .abc
         change(&preferences)
         XCTAssertTrue(store.saveKeyboardPreferences(preferences))
-        let host = Host(store: store)
+        let host = Host(store: store, clipboard: clipboard)
         hosts.append(host)
         host.controller.viewWillAppear(false)
+        // At once, but on a Mac that is so busy that the settings are old by now.
+        wait("the settings are read") { host.viewModel.knowsPrivacyLock }
         // What Full Access would have given it: the test process has none to say so.
         host.viewModel.hasFullAccess = true
         host.controller.viewDidAppear(false)
@@ -459,7 +492,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     func testLettingGoOfTheMicrophoneInAnotherFieldTypesNothingThere() throws {
         let draft = "Thanks, I will have a look at it "
         for hasInk in [true, false] {
-            for (name, before) in [("told", ""), ("untold", ""), ("same words", draft), ("there and back", ""), ("same page", "")] {
+            for (name, before) in [("told", ""), ("untold", ""), ("same words", draft), ("there and back", ""), ("same page", ""), ("same page, for an address", "")] {
                 let about = "\(name), ink \(hasInk)"
                 field = Field()
                 field.view.insertText(before)
@@ -471,6 +504,8 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
 
                 if name == "same page" {
                     field.returnKeyType = .search
+                } else if name == "same page, for an address" {
+                    field.textContentType = .emailAddress
                 } else {
                     // As a text view does itself when the cursor leaves it. The keyboard cannot
                     // reach it any more.
@@ -536,6 +571,67 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             pump(0.6)
             XCTAssertEqual(field.text, "", name)
             XCTAssertFalse(first.text.contains("eight"), name)
+        }
+    }
+
+    /// The same document, and all that differs is what the field is for.
+    func testWordsThatAreStillLandingStopInAnotherFieldOfThePage() throws {
+        let host = showKeyboard { $0.customization.fusion.landing = .wordByWordTick }
+        for saysSo in [true, false] {
+            field = Field()
+            host.controller.textDidChange(nil)
+            XCTAssertEqual(host.viewModel.insertText?("one two three four five six seven eight "), true)
+            pump(0.03)
+            XCTAssertTrue(field.text.hasPrefix("one"))
+            field.textContentType = .emailAddress
+            let there = field.text
+            if saysSo { host.controller.textDidChange(nil) }
+            pump(0.6)
+            XCTAssertEqual(field.text, there, "\(saysSo)")
+            XCTAssertFalse(there.contains("eight"))
+        }
+    }
+
+    /// An Action Button dictation is for the field Yap saw the keyboard in. It names the document,
+    /// and a page has one for all of its fields.
+    func testTheActionButtonDoesNotTypeInAnotherFieldOfThePage() throws {
+        for moves in [false, true] {
+            field = Field()
+            let host = showKeyboard()
+            // As the heartbeat does, with Full Access.
+            host.viewModel.keyboardDidAppear()
+            if moves { field.textContentType = .emailAddress }
+            store.postKeyboardDelivery(YapKeyboardDirectDelivery(
+                id: UUID(), text: "On my way", documentID: field.identifier.uuidString
+            ))
+            host.viewModel.handleDirectDelivery()
+            XCTAssertEqual(field.text, moves ? "" : "On my way ")
+            XCTAssertEqual(host.viewModel.pendingText, moves ? "On my way" : nil)
+            host.controller.viewWillDisappear(false)
+        }
+    }
+
+    /// The keyboard is started again in the middle of a dictation. One that an older build began
+    /// names the document, which is this one, and does not say what kind of field it was.
+    func testADictationOfAnUnknownFieldIsNeverInkNorTypedByItself() throws {
+        try giveFullAccess()
+        for knowsTheField in [true, false] {
+            field = Field()
+            let first = showKeyboard()
+            var request = try XCTUnwrap({ _ = try dictate(first); return store.loadPendingKeyboardRequest() }())
+            first.controller.viewWillDisappear(false)
+            if !knowsTheField { request.anchor?.traits = nil }
+            store.savePendingKeyboardRequest(request)
+
+            let host = showKeyboard()
+            hear("Dear Ana", host, request.id)
+            XCTAssertEqual(host.viewModel.liveText, "Dear Ana", "it is on the bar either way")
+            XCTAssertEqual(field.marked, knowsTheField ? "Dear Ana" : nil)
+            finish("Dear Ana, how are you?", host, request.id)
+            XCTAssertEqual(field.text, knowsTheField ? "Dear Ana, how are you? " : "")
+            XCTAssertEqual(host.viewModel.pendingText, knowsTheField ? nil : "Dear Ana, how are you?")
+            host.controller.viewWillDisappear(false)
+            store.clearPendingKeyboardRequest()
         }
     }
 
@@ -686,6 +782,138 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertNotNil(host.session.incomingChip)
         host.viewModel.settings.privacyLockEnabled = true
         XCTAssertNil(host.session.incomingChip)
+    }
+
+    /// Privacy Lock goes on in Yap while the keyboard is away. When it is back it asks iOS nothing
+    /// about the clipboard, and looks for nothing from Yap or the Mac, on the strength of what it
+    /// knew before: not until it has read that the lock is off.
+    func testAKeyboardThatComesBackOffersNothingUntilItKnowsOfTheLock() throws {
+        try giveFullAccess()
+        store.saveSyncState(YapSyncState(macName: "Studio", isPaired: true))
+        store.appendDictation(YapDictationItem(
+            rawText: "Look at the build before lunch", formattedText: "Look at the build before lunch", source: .mac
+        ))
+        func leave() throws -> UUID {
+            let payload = YapIncomingChipPayload(text: "Gate B12", origin: .sendToKeyboard)
+            XCTAssertTrue(try store.offerToKeyboard(payload))
+            return payload.id
+        }
+        let clipboard = Clipboard()
+        let host = showKeyboard(clipboard: clipboard)
+        let session = host.session
+        wait("the Mac's is offered") { session.macDraft.chip != nil }
+        wait("the clipboard's is") { session.incoming.chip?.title == "Paste link" }
+        /// Everything that has the keyboard look, but for the settings being read.
+        func poke() {
+            host.controller.viewDidAppear(false)
+            host.controller.textDidChange(nil)
+            host.controller.selectionDidChange(nil)
+            host.viewModel.onHeartbeat?()
+            host.viewModel.onStoreUpdated?()
+            // Something else of the settings is changed on the keyboard itself.
+            host.viewModel.settings.defaultCatchUpWindow = host.viewModel.settings.defaultCatchUpWindow
+        }
+
+        for isOn in [true, false, true] {
+            host.controller.viewWillDisappear(false)
+            XCTAssertTrue(session.isPrivacyLocked, "it counts as on while the keyboard is away")
+            XCTAssertNil(session.incomingChip)
+            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+            let left = try leave()
+            XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn)))
+            clipboard.count += 1
+            let (looks, detections) = (clipboard.looks, clipboard.detections)
+
+            host.controller.viewWillAppear(false)
+            poke()
+            XCTAssertFalse(host.viewModel.knowsPrivacyLock)
+            XCTAssertTrue(session.isPrivacyLocked)
+            // What was on its way comes in before the settings do, or not at all.
+            XCTAssertEqual(clipboard.looks, looks, "not even counted")
+            XCTAssertEqual(clipboard.detections, detections)
+            XCTAssertNil(session.macDraft.chip)
+            XCTAssertNil(session.incoming.chip)
+
+            var shown = false
+            wait("the settings are read") {
+                if !host.viewModel.knowsPrivacyLock { shown = shown || session.incomingChip != nil }
+                return host.viewModel.knowsPrivacyLock
+            }
+            XCTAssertFalse(shown)
+            XCTAssertEqual(session.isPrivacyLocked, isOn)
+            if isOn {
+                poke()
+                pump(0.3)
+                XCTAssertEqual(clipboard.looks, looks)
+                XCTAssertEqual(clipboard.detections, detections)
+                XCTAssertNil(session.incomingChip)
+                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+                XCTAssertNil(store.loadIncomingChipPayload(), "what Yap left goes with the lock")
+            } else {
+                XCTAssertGreaterThan(clipboard.detections, detections)
+                wait("the Mac's is offered again") { session.macDraft.chip != nil }
+                wait("and the others") { session.incoming.chip != nil }
+                XCTAssertEqual(store.loadIncomingChipPayload()?.id, left, "nothing is lost for the wait")
+            }
+            XCTAssertEqual(clipboard.reads, 0)
+        }
+    }
+
+    /// Nor is what was learned lost: it is still being saved as the keyboard goes.
+    func testTheSentencesOutliveTheWaitAndNotTheLock() throws {
+        let host = showKeyboard()
+        XCTAssertTrue(host.session.sentenceEngine.recordSentence("See you at the station"))
+        host.controller.viewWillDisappear(false)
+        XCTAssertFalse(host.session.sentenceEngine.isPrivacyLocked)
+        let file = YapSentencePredictionEngine.storageURL(inContainer: store.containerURL)
+        wait("it was saved") { (try? String(contentsOf: file, encoding: .utf8))?.contains("station") == true }
+        host.controller.viewWillAppear(false)
+        XCTAssertFalse(host.session.sentenceEngine.isPrivacyLocked)
+        XCTAssertFalse(host.session.allowsSentenceMode, "none is offered meanwhile")
+        host.controller.viewWillDisappear(false)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        host.controller.viewWillAppear(false)
+        wait("the settings are read") { host.viewModel.knowsPrivacyLock }
+        XCTAssertTrue(host.session.sentenceEngine.isPrivacyLocked)
+    }
+
+    /// The dictation was finished while the keyboard was away. What is done with it is up to the
+    /// settings, as they are now: it waits for them, and is typed then, whether the lock is on or not.
+    func testADictationWaitsForTheSettingsWhenTheKeyboardComesBack() throws {
+        for isOn in [true, false] {
+            for isDirect in [true, false] {
+                let about = "lock \(isOn), Action Button \(isDirect)"
+                field = Field()
+                let (host, copies) = showCopyingKeyboard()
+                let request = try isDirect ? nil : dictate(host)
+                host.controller.viewWillDisappear(false)
+                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn, autoCopyDictations: false)))
+                if let request {
+                    store.saveKeyboardSession(YapKeyboardSessionState(
+                        status: .completed, finalText: "On my way", finalTextId: UUID(), requestId: request
+                    ))
+                } else {
+                    store.postKeyboardDelivery(YapKeyboardDirectDelivery(
+                        id: UUID(), text: "On my way", documentID: field.identifier.uuidString
+                    ))
+                }
+                try giveFullAccess()
+                host.controller.viewWillAppear(false)
+                host.controller.viewDidAppear(false)
+                host.viewModel.refreshSession()
+                host.viewModel.handleDirectDelivery()
+                XCTAssertFalse(host.viewModel.knowsPrivacyLock, about)
+                XCTAssertEqual(field.text, "", about)
+                wait("\(about): it is typed") { self.field.text == "On my way " }
+                XCTAssertTrue(host.viewModel.knowsPrivacyLock, about)
+                XCTAssertEqual(copies(), 0, "\(about): it is not to be copied any more")
+                pump(0.1)
+                XCTAssertEqual(field.text, "On my way ", "\(about): once")
+                host.controller.viewWillDisappear(false)
+                method_setImplementation(try accessGetter(), try XCTUnwrap(originalAccess))
+                originalAccess = nil
+            }
+        }
     }
 
     // MARK: - Words for the Field

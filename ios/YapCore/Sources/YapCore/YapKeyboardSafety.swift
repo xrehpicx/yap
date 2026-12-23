@@ -106,14 +106,19 @@ public struct YapTextTraitsFingerprint: Codable, Equatable, Hashable, Sendable {
     public var autocapitalizationType: Int
     /// Whether text may go in there at all. `nil` in what an older build saved.
     public var sensitivity: YapFieldSensitivity?
+    /// `UITextContentType.rawValue`: of two fields on one page it may be all that differs. `nil`
+    /// for a field that names none.
+    public var contentType: String?
 
     public init(
-        keyboardType: Int, returnKeyType: Int, autocapitalizationType: Int, sensitivity: YapFieldSensitivity? = nil
+        keyboardType: Int, returnKeyType: Int, autocapitalizationType: Int, sensitivity: YapFieldSensitivity? = nil,
+        contentType: String? = nil
     ) {
         self.keyboardType = keyboardType
         self.returnKeyType = returnKeyType
         self.autocapitalizationType = autocapitalizationType
         self.sensitivity = sensitivity
+        self.contentType = contentType
     }
 }
 
@@ -278,6 +283,9 @@ public enum YapPendingDeliveryLogic {
         guard let anchor else { return .askFirst(.unverifiable) }
         // One that does not say, as an older build's does not, is no better than a password's.
         guard anchor.sensitivity == .ordinary else { return .askFirst(.restrictedField) }
+        // One document may hold several fields, and the same words may be in front of the cursor
+        // in two of them.
+        guard anchor.hasSameTraits(as: current) else { return .askFirst(.documentChanged) }
         if now.timeIntervalSince(completedAt) > maximumResultAge {
             return .askFirst(.stale)
         }

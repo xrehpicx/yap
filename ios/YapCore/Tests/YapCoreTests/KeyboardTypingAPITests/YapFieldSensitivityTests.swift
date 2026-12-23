@@ -75,6 +75,30 @@ final class YapFieldSensitivityTests: XCTestCase {
         XCTAssertFalse(here.isAnotherField(than: unsaid))
     }
 
+    /// Two fields of one page that differ in what they are for, and in nothing else.
+    func testWhatAFieldIsForTellsItFromAnother() throws {
+        func anchor(_ contentType: String?, _ id: UUID? = nil) -> YapDocumentAnchor {
+            var anchor = self.anchor(.ordinary, id)
+            anchor.traits?.contentType = contentType
+            return anchor
+        }
+        func decide(_ asked: YapDocumentAnchor, _ here: YapDocumentAnchor) -> YapPendingDeliveryDecision {
+            YapPendingDeliveryLogic.decide(
+                anchor: asked, current: here, completedAt: now, wake: YapWakeReturn(wokeAt: now, appearances: 1), now: now
+            )
+        }
+        XCTAssertFalse(anchor("name").isAnotherField(than: anchor("name")))
+        XCTAssertEqual(decide(anchor("name"), anchor("name")), .insert)
+        for (asked, here) in [("name", "email"), ("name", nil), (nil, "email")] as [(String?, String?)] {
+            XCTAssertTrue(anchor(asked).isAnotherField(than: anchor(here)))
+            // The very same document, and another with the same words, on the way back from Yap.
+            XCTAssertEqual(decide(anchor(asked), anchor(here)), .askFirst(.documentChanged))
+            XCTAssertEqual(decide(anchor(asked), anchor(here, UUID())), .askFirst(.documentChanged))
+        }
+        let saved = try JSONEncoder().encode(anchor("name"))
+        XCTAssertEqual(try JSONDecoder().decode(YapDocumentAnchor.self, from: saved), anchor("name"))
+    }
+
     func testTheActionButtonHasNoKeyboardThere() {
         let delivery = YapKeyboardDirectDelivery(
             id: UUID(), text: "On my way", createdAt: now, documentID: document.uuidString

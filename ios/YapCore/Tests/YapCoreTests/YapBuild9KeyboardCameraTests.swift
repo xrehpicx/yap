@@ -433,7 +433,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         // The transcript is read on a utility queue, when Catch-Up is opened.
         XCTAssertEqual(count(of: "store.loadTurns()", in: model), 1)
         let reload = block(in: model, from: "private func reloadTurns() {")
-        XCTAssertTrue(reload.contains("guard wantsTurns, hasFullAccess else { return }"))
+        XCTAssertTrue(reload.contains("guard wantsTurns, hasFullAccess, knowsPrivacyLock else { return }"))
         XCTAssertTrue(reload.contains("DispatchQueue.global(qos: .utility).async"))
         let wanted = block(in: model, from: "func loadTurnsIfNeeded() {")
         XCTAssertTrue(wanted.contains("wantsTurns = true"))

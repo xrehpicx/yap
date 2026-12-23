@@ -808,29 +808,19 @@ final class YapBuild6Tests: XCTestCase {
     }
 
     func testCertainMatchesStillInsertPlainly() {
-        // The same document, or the same substantial text: no Undo banner needed.
-        let asked = anchor(fieldA, "", traits: messageTraits)
-        XCTAssertEqual(
+        // The same document, or the same substantial text: no Undo banner needed. A search field
+        // is not the message field it was asked for in, whatever document it says it is.
+        func decide(_ context: String, _ id: UUID, _ traits: YapTextTraitsFingerprint, _ wake: YapWakeReturn) -> YapPendingDeliveryDecision {
             YapPendingDeliveryLogic.decide(
-                anchor: asked,
-                current: anchor(fieldA, "", traits: searchTraits),
-                completedAt: now,
-                wake: wake(appearances: 4),
-                now: now
-            ),
-            .insert
-        )
+                anchor: anchor(fieldA, context, traits: messageTraits), current: anchor(id, context, traits: traits),
+                completedAt: now, wake: wake, now: now
+            )
+        }
+        XCTAssertEqual(decide("", fieldA, messageTraits, wake(appearances: 4)), .insert)
+        XCTAssertEqual(decide("", fieldA, searchTraits, wake(appearances: 4)), .askFirst(.documentChanged))
         let long = "Thanks for the update, I will look at it"
-        XCTAssertEqual(
-            YapPendingDeliveryLogic.decide(
-                anchor: anchor(fieldA, long, traits: messageTraits),
-                current: anchor(fieldB, long, traits: searchTraits),
-                completedAt: now,
-                wake: wake(),
-                now: now
-            ),
-            .insert
-        )
+        XCTAssertEqual(decide(long, fieldB, messageTraits, wake()), .insert)
+        XCTAssertEqual(decide(long, fieldB, searchTraits, wake()), .askFirst(.documentChanged))
         XCTAssertTrue(YapPendingDeliveryDecision.insert.insertsWithoutAsking)
         XCTAssertFalse(YapPendingDeliveryDecision.askFirst(.stale).insertsWithoutAsking)
     }

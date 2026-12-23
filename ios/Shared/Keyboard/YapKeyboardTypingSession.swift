@@ -288,30 +288,41 @@ public final class YapKeyboardTypingSession: ObservableObject {
     ///
     /// It also closes a clipboard or sticker drawer, and takes the text from the Mac off the
     /// bar.
+    ///
+    /// It counts as on as long as nobody knows: see `awaitPrivacyLock()`.
     public var isPrivacyLocked: Bool {
         get { recentWriting.isPrivacyLocked }
         set {
-            // These two have their own idea of whether it is on, and take it again at no cost.
+            let wasAwaited = awaitsPrivacyLock
+            awaitsPrivacyLock = false
+            // These have their own idea of whether it is on, and take it again at no cost.
             drawers.setPrivacyLocked(newValue)
             macDraft.setPrivacyLocked(newValue)
             incoming.setPrivacyLocked(newValue)
-            guard recentWriting.isPrivacyLocked != newValue else { return }
+            guard recentWriting.isPrivacyLocked != newValue || wasAwaited else { return }
             if newValue {
                 // Before anything is forgotten: the mark comes off the words in the field.
                 leaveInk()
                 dropLexicons()
             }
             recentWriting.isPrivacyLocked = newValue
+            // One that was only waited for has let go of none of its sentences.
+            let hasSentences = wasAwaited && !sentenceEngine.isPrivacyLocked
             sentenceEngine.isPrivacyLocked = newValue
             syncFaultLines()
             // On, the bar is back to words at once. Off, what was saved is read again.
             refreshSentences(always: true)
-            if !newValue { loadSentences(force: true) }
+            if !newValue, isDeckActive || !wasAwaited { loadSentences(force: !hasSentences) }
             if newValue {
                 studio.forgetPrivateContent()
                 reed.forgetWhatWasSaid()
             }
             resolveFieldProfile()
+            if wasAwaited, !newValue {
+                // `begin` could not read these yet.
+                reed.loadTouchModel()
+                if settings.customization.commandBar.isOn(.clipboardPeek) { studio.reload() }
+            }
             if newValue {
                 // The bar may be showing words that were just forgotten, a swipe's
                 // alternates among them. It is emptied now, not when the next one is ready.
@@ -331,6 +342,29 @@ public final class YapKeyboardTypingSession: ObservableObject {
             refreshQuickType()
         }
     }
+
+    /// Nobody has read yet whether Privacy Lock is on.
+    private var awaitsPrivacyLock = false
+
+    /// The keyboard goes away, or is back and has not read the settings yet. Until `isPrivacyLocked`
+    /// is set, Privacy Lock counts as on: nothing is looked for on the clipboard, from Yap or from
+    /// the Mac, and nothing is learned or offered of what was.
+    ///
+    /// It may well be off, so nothing is lost for it, as it is once the lock is known to be on: what
+    /// Yap left for the keyboard stays there, and what `end()` has just handed over is still saved.
+    /// The drawers are not told: they read the lock themselves each time.
+    public func awaitPrivacyLock() {
+        awaitsPrivacyLock = true
+        macDraft.setPrivacyLocked(true)
+        incoming.setPrivacyLocked(true, isKnown: false)
+        guard !recentWriting.isPrivacyLocked else { return }
+        leaveInk()
+        dropLexicons()
+        recentWriting.isPrivacyLocked = true
+        syncFaultLines()
+        refreshSentences(always: true)
+    }
+
     private var lastDocumentID: String?
     private var retryScheduled = false
     /// What the deck last measured, waiting for the turn of the run loop it is published on.
@@ -1066,7 +1100,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The keyboard appeared, or the focused field changed. Starts a clean session.
     public func begin(field: YapKeyboardFieldContext) {
         // An earlier look at the store may have found no telling whether it was locked.
-        sentenceEngine.isPrivacyLocked = isPrivacyLocked
+        if !awaitsPrivacyLock { sentenceEngine.isPrivacyLocked = isPrivacyLocked }
         if isDeckActive { loadSentences() }
         update(field: field, forceNewDocument: true)
         macDraft.refresh()

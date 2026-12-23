@@ -98,6 +98,21 @@ final class YapContinueFromMacModelTests: XCTestCase {
         await settle { model.chip != nil }
     }
 
+    /// The keyboard is back, and has not read yet how the lock stands. The store may say that it is
+    /// off: it is asked when the keyboard says so.
+    func testNothingIsReadAsLongAsTheKeyboardHoldsIt() async throws {
+        dictate(text)
+        let model = model()
+        await settle { model.chip != nil }
+        model.end()
+        model.setPrivacyLocked(true)
+        model.setField(YapTextFieldTraits())
+        model.refresh()
+        await assertNoChip(model, "nobody knows of the lock yet")
+        model.setPrivacyLocked(false)
+        await settle { model.chip != nil }
+    }
+
     func testALockTheKeyboardHasNotHeardOfStillCounts() async throws {
         dictate(text)
         let model = model()

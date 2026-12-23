@@ -2564,6 +2564,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         func appear() {
             viewModel.keyboardWillAppear()
             viewModel.keyboardDidAppear()
+            // Nothing is placed before the settings were read again.
+            wait { viewModel.knowsPrivacyLock }
         }
         /// The tile, and the request Yap is opened with.
         func ask() throws -> UUID {

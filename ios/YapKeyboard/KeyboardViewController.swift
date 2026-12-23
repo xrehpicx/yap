@@ -75,7 +75,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// `settings` was read since the keyboard came up. While it was away the lock may have been
     /// turned on, and what `settings` says of it until then is what it was before.
     private(set) var knowsPrivacyLock = false
-    /// It was read after the keyboard had come up.
+    /// It was read after the keyboard had come up. What waited for that comes after it.
     var onPrivacyLockKnown: (() -> Void)?
     /// Yap saved something the keyboard goes by, in this file or in one beside it.
     var onKeyboardFilesChanged: (() -> Void)?
@@ -157,7 +157,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var lastDeliveryAt = Date.distantPast
     private var presenceTimer: Timer?
     /// The field the presence stamp last named.
-    private var presenceDocumentID: String?
+    private var presenceAnchor: YapDocumentAnchor?
     /// The last Action Button dictation this keyboard dealt with.
     private var lastHandledDeliveryId: UUID?
 
@@ -285,9 +285,16 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func keyboardDidAppear() {
         isOnScreen = true
         countWakeReturn()
+        beginPresence()
+        if knowsPrivacyLock { placeWhatWaited() } else { refreshSession() }
+    }
+
+    /// Once the keyboard is on screen and has read how Privacy Lock stands, whichever comes last.
+    /// What a delivery may do beside typing the text is up to the settings: it waits for them.
+    private func placeWhatWaited() {
+        guard isOnScreen, knowsPrivacyLock else { return }
         refreshSession()
         dropUnansweredLipReading()
-        beginPresence()
         // One that was posted while the keyboard was still coming up.
         handleDirectDelivery()
     }
@@ -337,7 +344,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             knowsPrivacyLock = isVisible
             return
         }
-        settingsLoadedAt = now
+        // What is read while the keyboard is away does not save it the reading when it is back.
+        settingsLoadedAt = isVisible ? now : .distantPast
         settingsReads &+= 1
         settingsGeneration &+= 1
         if minimumInterval > 0 {
@@ -369,6 +377,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         guard isVisible, !knowsPrivacyLock else { return }
         knowsPrivacyLock = true
         onPrivacyLockKnown?()
+        // Catch-Up was opened before.
+        reloadTurns()
+        placeWhatWaited()
     }
 
     /// Memory is short: the transcript goes. It is read again if Catch-Up is still open
@@ -390,7 +401,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Reads the turns off the main thread. Decoding hundreds of them takes long enough to
     /// drop frames, and a keyboard that stalls while it is coming up is taken away.
     private func reloadTurns() {
-        guard wantsTurns, hasFullAccess else { return }
+        guard wantsTurns, hasFullAccess, knowsPrivacyLock else { return }
         turnsRequest += 1
         let request = turnsRequest
         let store = self.store
@@ -439,7 +450,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func stampPresence() {
         guard hasFullAccess, isVisible, isOnScreen else { return }
         let anchor = currentAnchor?()
-        presenceDocumentID = anchor?.documentID
+        presenceAnchor = anchor
         let presence = YapActiveKeyboardPresence(isVisible: true, anchor: anchor)
         let store = self.store
         ioQueue.async {
@@ -450,7 +461,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func endPresence() {
         presenceTimer?.invalidate()
         presenceTimer = nil
-        presenceDocumentID = nil
+        presenceAnchor = nil
         guard hasFullAccess else { return }
         let store = self.store
         ioQueue.async {
@@ -463,14 +474,18 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// another field since, it waits behind Insert and Discard instead. Either way Yap is
     /// told, so it does not send the same text to the Mac as well.
     func handleDirectDelivery() {
-        guard hasFullAccess, let delivery = store.loadKeyboardDelivery() else { return }
+        // Not yet: `placeWhatWaited` is back here as soon as it is known.
+        guard knowsPrivacyLock, hasFullAccess, let delivery = store.loadKeyboardDelivery() else { return }
         let current = currentAnchor?() ?? YapDocumentAnchor(documentID: nil, contextBeforeInput: nil)
-        let acceptance = YapKeyboardDirectInsert.accept(
+        var acceptance = YapKeyboardDirectInsert.accept(
             delivery,
             current: current,
             isOnScreen: isVisible && isOnScreen,
             handled: lastHandledDeliveryId
         )
+        // Yap names the document alone, and a page has one for all of its fields. This is not the
+        // one it saw the keyboard in.
+        if acceptance == .insert, presenceAnchor?.isAnotherField(than: current) == true { acceptance = .askFirst }
         // Left where it is when it is not for this keyboard: Yap withdraws it.
         guard acceptance != .ignore, store.consumeKeyboardDelivery()?.id == delivery.id else { return }
         lastHandledDeliveryId = delivery.id
@@ -944,10 +959,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The words so far go in the field the dictation was asked for in, while it is being taken
     /// right here. One that was started by a trip to Yap has its field looked at first.
     private func ink(_ text: String, for request: YapKeyboardPendingRequest) {
-        guard isVisible, isOnScreen, !text.isEmpty, inkLeft == nil,
+        guard isVisible, isOnScreen, knowsPrivacyLock, !text.isEmpty, inkLeft == nil,
               request.wake == nil, request.isLipReading != true, isInOrdinaryField,
+              // It was asked for in an ordinary field too. One an older build saved does not say.
+              let anchor = request.anchor, anchor.sensitivity == .ordinary,
               // Every time: the cursor may have gone to another field since the last words.
-              let document = request.anchor?.documentID, currentDocumentID?() == document else { return }
+              let document = anchor.documentID, currentDocumentID?() == document else { return }
         if stageInk?(text) == true { inkRequest = request.id }
     }
 
@@ -1114,8 +1131,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 phase = .processing
             }
         case .completed:
-            // Wait until the keyboard is on screen and knows which field it is typing into.
-            guard isVisible, isOnScreen else { return }
+            // Wait until the keyboard is on screen and knows which field it is typing into, and
+            // how Privacy Lock stands.
+            guard isVisible, isOnScreen, knowsPrivacyLock else { return }
             watchdog?.cancel()
             let text = session.finalText ?? ""
             if !text.isEmpty, session.finalTextId != lastHandledFinalId {
@@ -1203,9 +1221,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if inkRequest == request.id {
             // What the app shows now, and not what it was handed.
             var state = inkState?() ?? .none
-            if state == .live, request.anchor == nil {
-                // The field is not what it was when they went in: they stay, and the rest is asked
-                // about.
+            if state == .live, request.anchor?.sensitivity != .ordinary {
+                // The field is not what it was when they went in, or nobody knows what it was: they
+                // stay, and the rest is asked about.
                 leaveInk?()
                 state = .none
             }
@@ -1413,7 +1431,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // of 5 via `currentAnchor`) and only stamp full anchor when it actually changed.
         if isOnScreen, presenceTimer != nil {
             let docID = currentDocumentID?() ?? currentAnchor?().documentID
-            if docID != presenceDocumentID {
+            if docID != presenceAnchor?.documentID {
                 stampPresence()
             }
         }
@@ -1542,7 +1560,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The field the letter keys type into. Nothing is timed under Privacy Lock, in a field
     /// that may hold something private or did not say what it is, or where it cannot be kept.
     func cadenceField(_ field: YapKeyboardFieldContext) {
-        let isBlocked = settings.privacyLockEnabled || !hasFullAccess || !field.hasTraits
+        let isBlocked = settings.privacyLockEnabled || !knowsPrivacyLock || !hasFullAccess || !field.hasTraits
             || !field.traits.policy.allowsLearning
         if cadence.isBlocked != isBlocked { cadence.isBlocked = isBlocked }
     }
@@ -1733,8 +1751,12 @@ final class KeyboardViewController: UIInputViewController {
     private static let preferencesReloadInterval: TimeInterval = 1
     /// What is left to go in of a dictation that lands a word at a time.
     private var landing: (
-        text: String, document: String?, steps: ArraySlice<YapLandingStyle.Step>, task: Task<Void, Never>
+        text: String, document: String?, traits: YapTextTraitsFingerprint, steps: ArraySlice<YapLandingStyle.Step>, task: Task<Void, Never>
     )?
+
+    /// What the chip has for a clipboard. The system's, but for a test that sets its own before the
+    /// view is loaded.
+    var incomingClipboard: (any YapIncomingClipboard)?
 
     /// The keyboard's one root: both `view` and `inputView`, made in `loadView()`. The
     /// system shows `inputView`, so the surface, its edges and the height constraint all
@@ -1851,12 +1873,7 @@ final class KeyboardViewController: UIInputViewController {
                 contextBeforeInput: proxy.documentContextBeforeInput,
                 // What kind of field this is: an empty message field and an empty search
                 // field differ in these when they differ in nothing else.
-                traits: YapTextTraitsFingerprint(
-                    keyboardType: (proxy.keyboardType ?? .default).rawValue,
-                    returnKeyType: (proxy.returnKeyType ?? .default).rawValue,
-                    autocapitalizationType: (proxy.autocapitalizationType ?? .sentences).rawValue,
-                    sensitivity: self.viewModel.fieldSensitivity?() ?? .unknown
-                )
+                traits: self.fieldFingerprint()
             )
         }
         viewModel.contextBeforeInput = { [weak self] in
@@ -1944,11 +1961,9 @@ final class KeyboardViewController: UIInputViewController {
             self.updateHeight(animated: self.viewModel.isVisible)
         }
         typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
-        viewModel.onPrivacyLockChanged = { [weak self, weak typing] isLocked in
-            typing?.isPrivacyLocked = isLocked
-            self?.syncLexicons()
-        }
-        viewModel.onPrivacyLockKnown = { [weak self] in self?.syncLexicons() }
+        viewModel.onPrivacyLockChanged = { [weak self] _ in self?.syncPrivacyLock() }
+        // Off: only now is anything looked for on the clipboard, from Yap and from the Mac.
+        viewModel.onPrivacyLockKnown = { [weak self] in self?.syncPrivacyLock() }
         viewModel.onStoreUpdated = { [weak typing] in
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
@@ -2036,7 +2051,7 @@ final class KeyboardViewController: UIInputViewController {
     private func makeIncomingChips() -> YapIncomingChipModel {
         let memory = YapKeyboardMemory(store: store)
         let incoming = YapIncomingChipModel(
-            store: store, clipboard: YapSystemIncomingClipboard(), record: memory.clipboardRecord,
+            store: store, clipboard: incomingClipboard ?? YapSystemIncomingClipboard(), record: memory.clipboardRecord,
             save: { memory.clipboardRecord = $0 }, worker: Self.keptRunning(on: "app.yap.keyboard.incoming")
         )
         // Not every app says at once that its field has become another.
@@ -2124,8 +2139,9 @@ final class KeyboardViewController: UIInputViewController {
         typing?.incoming.hasFullAccess = fullAccess
         surface?.deck.hardwareStyle = viewModel.settings.hardwareDeckStyle
         typing?.feedback.soundPack = viewModel.settings.soundPack
-        // Nothing of an earlier time is offered before the lock is known to be off still.
-        if !viewModel.knowsPrivacyLock { typing?.dropLexicons() }
+        // Before anything is looked for: nothing is, nor is anything of an earlier time offered,
+        // until the lock is known to be off still.
+        syncPrivacyLock()
         typing?.begin(field: currentField())
         if typing?.field.sensitivity == .restricted { viewModel.enteredRestrictedField() }
         // A keypad has no rows over it, and a password has no Reed.
@@ -2168,6 +2184,8 @@ final class KeyboardViewController: UIInputViewController {
         lexiconsLoaded = false
         lexiconPlace = nil
         viewModel.keyboardDidDisappear()
+        // Yap may turn it on before the keyboard is back.
+        typing?.awaitPrivacyLock()
     }
 
     override func viewWillLayoutSubviews() {
@@ -2292,6 +2310,31 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         return field
+    }
+
+    /// What of the field tells it from another one of the same document.
+    private func fieldFingerprint() -> YapTextTraitsFingerprint {
+        let proxy = textDocumentProxy
+        return YapTextTraitsFingerprint(
+            keyboardType: (proxy.keyboardType ?? .default).rawValue,
+            returnKeyType: (proxy.returnKeyType ?? .default).rawValue,
+            autocapitalizationType: (proxy.autocapitalizationType ?? .sentences).rawValue,
+            sensitivity: viewModel.fieldSensitivity?() ?? .unknown,
+            contentType: proxy.textContentType.flatMap { $0 }?.rawValue
+        )
+    }
+
+    /// Privacy Lock as it was last read, and on for as long as it was not since the keyboard came
+    /// up, whatever `settings` says of it until then.
+    private func syncPrivacyLock() {
+        guard let typing else { return }
+        if viewModel.knowsPrivacyLock {
+            typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
+            if viewModel.isVisible { viewModel.cadenceField(typing.field) }
+        } else {
+            typing.awaitPrivacyLock()
+        }
+        syncLexicons()
     }
 
     /// Has the typing engine hold the names and corrections where it may, and nowhere else.
@@ -2448,7 +2491,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             self?.landed(text)
         }
-        landing = (text, viewModel.currentDocumentID?(), steps[...], task)
+        landing = (text, viewModel.currentDocumentID?(), fieldFingerprint(), steps[...], task)
     }
 
     /// The rest goes in at once: the keyboard is leaving, or something else is to be typed.
@@ -2463,7 +2506,9 @@ final class KeyboardViewController: UIInputViewController {
 
     /// The words still belong where the cursor is: the same field, and still an ordinary one.
     private var mayGoOnLanding: Bool {
-        landing?.document == viewModel.currentDocumentID?() && currentField().sensitivity == .ordinary
+        guard let landing, landing.document == viewModel.currentDocumentID?() else { return false }
+        let here = fieldFingerprint()
+        return here == landing.traits && here.sensitivity == .ordinary
     }
 
     /// The cursor went elsewhere in the middle of it. The rest is not typed into another field.

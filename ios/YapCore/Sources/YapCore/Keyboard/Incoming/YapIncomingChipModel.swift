@@ -39,6 +39,8 @@ public final class YapIncomingChipModel: ObservableObject {
     private var contentType: String?
     /// Until it is said to be off, it is taken to be on.
     private var isPrivacyLocked = true
+    /// It was said to be on, and not only that nobody knows yet.
+    private var isKnownToBeLocked = false
     /// Asked right before anything is typed: has the host say again what the field is, by
     /// `setField` and `fieldDidChange`, where that may have changed without a word.
     public var lookAgain: (() -> Void)?
@@ -134,14 +136,21 @@ public final class YapIncomingChipModel: ObservableObject {
     }
 
     /// Turning it on takes the chip away at once, and what Yap left for the keyboard with it.
-    public func setPrivacyLocked(_ isLocked: Bool) {
-        guard isPrivacyLocked != isLocked else { return }
-        isPrivacyLocked = isLocked
-        generation += 1
-        place += 1
-        update()
-        guard isLocked else { return refresh() }
-        guard hasFullAccess, let store else { return }
+    /// Turning it off has everything looked at again.
+    ///
+    /// - Parameter isKnown: `false` while nobody has read yet whether it is on. Nothing is asked
+    ///   of the clipboard or offered then either, but what Yap left stays where it is.
+    public func setPrivacyLocked(_ isLocked: Bool, isKnown: Bool = true) {
+        let wasKnownToBeLocked = isKnownToBeLocked, changes = isPrivacyLocked != isLocked
+        isKnownToBeLocked = isLocked && isKnown
+        if changes {
+            isPrivacyLocked = isLocked
+            generation += 1
+            place += 1
+            update()
+            if !isLocked { return refresh() }
+        }
+        guard isKnownToBeLocked, !wasKnownToBeLocked, hasFullAccess, let store else { return }
         work { store.clearIncomingChipPayload() }
     }
 
