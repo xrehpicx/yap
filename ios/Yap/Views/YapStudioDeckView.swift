@@ -538,6 +538,17 @@ private struct YapStudioModulesPage: View {
     var body: some View {
         YapStudioPage(title: "Modules", session: session) {
             Section {
+                Toggle(isOn: Binding(
+                    get: { session.customization.commandBar.showsDrawerKey },
+                    set: { isOn in session.change { $0.commandBar.showsDrawerKey = isOn } }
+                )) {
+                    YapStudioLabel(
+                        title: "Emoji & Drawers Button",
+                        note: "The smiley button on the left for emoji, kaomoji, clipboard and stickers"
+                    )
+                }
+            }
+            Section {
                 ForEach(session.customization.commandBar.slots, id: \.module) { slot in
                     Toggle(isOn: Binding(
                         get: { session.customization.commandBar.isOn(slot.module) },

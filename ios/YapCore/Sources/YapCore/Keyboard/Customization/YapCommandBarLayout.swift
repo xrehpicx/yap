@@ -96,6 +96,8 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
     public var drawerTabs: YapDrawerTabLayout
     /// The bar slims while the user is typing fast: `YapBreathingBar`.
     public var breathes: Bool
+    /// The smiley button at the start of the bar for emoji, kaomoji, clipboard and stickers.
+    public var showsDrawerKey: Bool
 
     public init(
         slots: [YapCommandBarSlot] = YapCommandBarLayout.defaultSlots,
@@ -103,7 +105,8 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
         selectionPills: [YapSelectionPill] = YapSelectionPill.defaults,
         shelves: YapSnippetShelves = YapSnippetShelves(),
         drawerTabs: YapDrawerTabLayout = YapDrawerTabLayout(),
-        breathes: Bool = false
+        breathes: Bool = false,
+        showsDrawerKey: Bool = true
     ) {
         self.slots = Self.complete(slots)
         self.waveform = waveform
@@ -111,10 +114,11 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
         self.shelves = shelves
         self.drawerTabs = drawerTabs
         self.breathes = breathes
+        self.showsDrawerKey = showsDrawerKey
     }
 
     private enum CodingKeys: String, CodingKey {
-        case slots, waveform, selectionPills, shelves, drawerTabs, breathes
+        case slots, waveform, selectionPills, shelves, drawerTabs, breathes, showsDrawerKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -125,7 +129,8 @@ public struct YapCommandBarLayout: Codable, Equatable, Sendable {
             selectionPills: c.list(.selectionPills, or: YapSelectionPill.defaults),
             shelves: c.value(.shelves, or: YapSnippetShelves()),
             drawerTabs: c.value(.drawerTabs, or: YapDrawerTabLayout()),
-            breathes: c.value(.breathes, or: false)
+            breathes: c.value(.breathes, or: false),
+            showsDrawerKey: c.value(.showsDrawerKey, or: true)
         )
     }
 

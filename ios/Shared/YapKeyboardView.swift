@@ -1403,7 +1403,8 @@ public struct YapKeyboardView: View {
     /// keep their room and the microphone its end. It makes way while a dictation is taken.
     @ViewBuilder
     private var drawerKey: some View {
-        if typing.field.allowsDrawers, !phase.isCapturing {
+        if typing.field.allowsDrawers, !phase.isCapturing,
+           customization.commandBar.showsDrawerKey || drawers.open != nil {
             let isOpen = drawers.open != nil
             Button {
                 guard !hasHeldDrawerKey else {

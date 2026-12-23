@@ -520,13 +520,17 @@ struct YapStudioPainter {
     /// the rest of the bar begins.
     private func drawBarStart(in context: inout GraphicsContext, frame: CGRect, isListening: Bool) -> CGFloat {
         guard !isListening else { return frame.minX }
-        let drawers = CGRect(x: frame.minX + 4, y: frame.minY, width: Self.drawerKeyWidth, height: frame.height)
-        symbol("face.smiling", at: drawers, size: 18, ink: bar.secondaryLabel, context: &context)
-        guard look.customization.fields.showsLearningLamp else { return drawers.maxX }
-        let lamp = CGRect(x: drawers.maxX + Self.lampWidth / 2 - 10, y: frame.midY - 10, width: 20, height: 20)
+        var x = frame.minX
+        if look.customization.commandBar.showsDrawerKey {
+            let drawers = CGRect(x: frame.minX + 4, y: frame.minY, width: Self.drawerKeyWidth, height: frame.height)
+            symbol("face.smiling", at: drawers, size: 18, ink: bar.secondaryLabel, context: &context)
+            x = drawers.maxX
+        }
+        guard look.customization.fields.showsLearningLamp else { return x }
+        let lamp = CGRect(x: x + Self.lampWidth / 2 - 10, y: frame.midY - 10, width: 20, height: 20)
         context.fill(Path(ellipseIn: lamp), with: .color(YapTheme.success.opacity(0.16)))
         symbol(YapLearningLampView.symbolName, at: lamp, size: 11, weight: .semibold, ink: YapTheme.success, context: &context)
-        return drawers.maxX + Self.lampWidth
+        return x + Self.lampWidth
     }
 
     private func drawMiddle(in rect: CGRect, context: inout GraphicsContext, moment: YapStudioMoment) {
