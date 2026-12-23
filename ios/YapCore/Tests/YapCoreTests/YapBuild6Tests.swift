@@ -28,9 +28,9 @@ final class YapBuild6Tests: XCTestCase {
     private let fieldB = UUID(uuidString: "BBBBBBBB-0000-4000-8000-000000000002")!
 
     /// A message field: default keyboard, a Send key, sentences capitalized.
-    private let messageTraits = YapTextTraitsFingerprint(keyboardType: 0, returnKeyType: 4, autocapitalizationType: 2)
+    private let messageTraits = YapTextTraitsFingerprint(keyboardType: 0, returnKeyType: 4, autocapitalizationType: 2, sensitivity: .ordinary)
     /// A search field: web search keyboard, a Search key, nothing capitalized.
-    private let searchTraits = YapTextTraitsFingerprint(keyboardType: 10, returnKeyType: 6, autocapitalizationType: 0)
+    private let searchTraits = YapTextTraitsFingerprint(keyboardType: 10, returnKeyType: 6, autocapitalizationType: 0, sensitivity: .ordinary)
 
     private func anchor(
         _ id: UUID?,
@@ -723,7 +723,7 @@ final class YapBuild6Tests: XCTestCase {
         let untyped = anchor(fieldA, "", traits: nil)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: untyped, current: returned, completedAt: now, wake: wake(), now: now),
-            .askFirst(.documentChanged)
+            .askFirst(.restrictedField)
         )
     }
 
@@ -808,29 +808,19 @@ final class YapBuild6Tests: XCTestCase {
     }
 
     func testCertainMatchesStillInsertPlainly() {
-        // The same document, or the same substantial text: no Undo banner needed.
-        let asked = anchor(fieldA, "", traits: messageTraits)
-        XCTAssertEqual(
+        // The same document, or the same substantial text: no Undo banner needed. A search field
+        // is not the message field it was asked for in, whatever document it says it is.
+        func decide(_ context: String, _ id: UUID, _ traits: YapTextTraitsFingerprint, _ wake: YapWakeReturn) -> YapPendingDeliveryDecision {
             YapPendingDeliveryLogic.decide(
-                anchor: asked,
-                current: anchor(fieldA, "", traits: searchTraits),
-                completedAt: now,
-                wake: wake(appearances: 4),
-                now: now
-            ),
-            .insert
-        )
+                anchor: anchor(fieldA, context, traits: messageTraits), current: anchor(id, context, traits: traits),
+                completedAt: now, wake: wake, now: now
+            )
+        }
+        XCTAssertEqual(decide("", fieldA, messageTraits, wake(appearances: 4)), .insert)
+        XCTAssertEqual(decide("", fieldA, searchTraits, wake(appearances: 4)), .askFirst(.documentChanged))
         let long = "Thanks for the update, I will look at it"
-        XCTAssertEqual(
-            YapPendingDeliveryLogic.decide(
-                anchor: anchor(fieldA, long, traits: messageTraits),
-                current: anchor(fieldB, long, traits: nil),
-                completedAt: now,
-                wake: wake(),
-                now: now
-            ),
-            .insert
-        )
+        XCTAssertEqual(decide(long, fieldB, messageTraits, wake()), .insert)
+        XCTAssertEqual(decide(long, fieldB, searchTraits, wake()), .askFirst(.documentChanged))
         XCTAssertTrue(YapPendingDeliveryDecision.insert.insertsWithoutAsking)
         XCTAssertFalse(YapPendingDeliveryDecision.askFirst(.stale).insertsWithoutAsking)
     }

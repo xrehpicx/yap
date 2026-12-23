@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 import YapCore
 
@@ -25,7 +26,10 @@ public final class YapKeyboardFeedbackController {
     public static let repeatClickInterval: TimeInterval = 0.085
 
     public var settings: YapKeyboardRuntimeSettings {
-        didSet { if settings.customization.switchVoice != oldValue.customization.switchVoice { voiceDidChange() } }
+        didSet {
+            if settings.customization.switchVoice != oldValue.customization.switchVoice { voiceDidChange() }
+            if hasSpoken { speaker.settingsDidChange() }
+        }
     }
     /// What Yap has the microphone for just now. The keys' own voices are not heard over it.
     public var conditions = YapKeySoundGate.Conditions()
@@ -44,6 +48,22 @@ public final class YapKeyboardFeedbackController {
     private let light = UIImpactFeedbackGenerator(style: .light)
     private let medium = UIImpactFeedbackGenerator(style: .medium)
     private let selection = UISelectionFeedbackGenerator()
+    /// Says the three words. It has a haptic engine only while it says one, and none is made
+    /// before the first.
+    private lazy var speaker = YapTactileSpeaker(
+        mayBeFelt: { [weak self] in self?.mayBeFelt ?? false },
+        makeEngine: { YapCoreHapticsEngine() },
+        tap: { [weak self] in self?.play($0) },
+        after: { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(work) }
+        }
+    )
+    private var hasSpoken = false
+    /// Reduce Motion goes on in the middle of a word. Listened for from the first one on.
+    private var motionSink: AnyCancellable?
+    /// Settings → Accessibility → Motion. Asked for every word: it may change at any time.
+    var reducesMotion: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
+    private var mayBeFelt: Bool { settings.effectiveModifierHaptics && !reducesMotion() }
     private var lastSelectionAt: TimeInterval = -.infinity
     private var lastRepeatClickAt: TimeInterval = -.infinity
     private var prepareScheduled = false
@@ -73,6 +93,7 @@ public final class YapKeyboardFeedbackController {
         deleteEnded()
         flow.reset()
         player?.release()
+        if hasSpoken { speaker.rest() }
     }
 
     /// Warms the generators. Call when the keyboard appears, after a finger lifts or is
@@ -144,6 +165,34 @@ public final class YapKeyboardFeedbackController {
     }
 
     // MARK: What the Studio adds
+
+    /// The words went in, were thrown away, or came from a picture. Felt where the keys with
+    /// a job of their own are, and never on a key press: those click, as they always have. Not
+    /// felt at all with Reduce Motion on: each is a small movement, and none says anything that
+    /// is not seen as well.
+    public func say(_ word: YapTactileWord) {
+        if !hasSpoken {
+            hasSpoken = true
+            motionSink = NotificationCenter.default
+                .publisher(for: UIAccessibility.reduceMotionStatusDidChangeNotification)
+                .sink { [weak self] _ in MainActor.assumeIsolated { self?.speaker.settingsDidChange() } }
+        }
+        speaker.say(word)
+    }
+
+    /// Whether a haptic engine is held just now. For the tests.
+    var holdsHapticEngine: Bool { hasSpoken && speaker.holdsEngine }
+
+    private func play(_ tap: YapTactileTap) {
+        let intensity = CGFloat(tap.intensity)
+        switch tap.generator {
+        case .light: light.impactOccurred(intensity: intensity)
+        case .medium: medium.impactOccurred(intensity: intensity)
+        case .soft: UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: intensity)
+        case .rigid: UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: intensity)
+        case .selection: selection.selectionChanged()
+        }
+    }
 
     /// Reed was not sure of the word it put in: two quick taps, worth a glance at the bar.
     func confidenceTick() {

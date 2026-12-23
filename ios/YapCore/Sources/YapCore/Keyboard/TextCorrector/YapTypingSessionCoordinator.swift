@@ -31,6 +31,11 @@ public struct YapTypingResult: Equatable, Sendable {
         case deferredBackspace
         case backspaceStopped
         case cursorMoved
+        /// Provisional text is in the field, or is another one than it was.
+        case inkStaged
+        /// It is in for good, or was taken out again.
+        case inkLanded
+        case inkDiscarded
         case shiftChanged
         /// The shadow buffer and every record were cleared.
         case wiped
@@ -61,6 +66,12 @@ public struct YapTypingResult: Equatable, Sendable {
 
     public func contains(_ event: Event) -> Bool {
         events.contains(event)
+    }
+
+    func retrying(_ isNeeded: Bool) -> YapTypingResult {
+        var result = self
+        result.needsReconcileRetry = result.needsReconcileRetry || isNeeded
+        return result
     }
 }
 
@@ -170,6 +181,17 @@ public final class YapTypingSessionCoordinator {
     }
 
     private var deferredBackspace: DeferredBackspace?
+
+    /// Words in the field that may still change: a dictation as it is heard, or a rewrite that
+    /// is only a suggestion.
+    public private(set) var ink = YapLiveInkEngine()
+    /// The user typed, or moved the cursor, while there was ink. The words stayed in the field
+    /// as they were, and are ordinary text from here on. Handed those words.
+    public var onInkLeft: ((String) -> Void)?
+    /// The cursor went to another field while there was ink. The words are in the last one, and
+    /// nothing more may be done about them from here.
+    public var onInkLeftBehind: (() -> Void)?
+
     private var quickTypeGeneration: UInt64 = 0
 
     // MARK: Host reads
@@ -474,6 +496,7 @@ public final class YapTypingSessionCoordinator {
         held += [trackpadBefore, trackpadAfter].compactMap { $0 }
         held += learner.heldText
         held += faultLines.heldText
+        held += [ink.text, ink.original].compactMap { $0 }
         return held.filter { !$0.isEmpty }
     }
     private var reconcilesSinceLocalEdit = 0
@@ -608,12 +631,30 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: - Lexicon
 
+    /// Not taken in a secure or restricted field, where `dropLexicons` has let go of the last.
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
+        guard !policy.isRestricted || entries.isEmpty else { return }
         corrector.updateSupplementaryLexicon(entries)
     }
 
+    /// The same goes for these.
     public func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
+        guard !policy.isRestricted || corrections.isEmpty else { return }
         corrector.updateLearnedCorrections(corrections)
+    }
+
+    /// The names of the user's contacts and what Yap has learned are let go of: the field is a
+    /// restricted one, or Privacy Lock went on. Whoever handed them over does so again after.
+    public func dropLexicons() {
+        guard corrector.holdsLexicons else { return }
+        corrector.updateSupplementaryLexicon([])
+        corrector.updateLearnedCorrections([])
+    }
+
+    /// Names and terms that belong to this field, the likeliest first: the people in a meeting,
+    /// while notes on it are taken.
+    public func updateFieldTerms(_ terms: [String]) {
+        corrector.updateFieldTerms(terms)
     }
 
     // MARK: - Characters
@@ -625,6 +666,10 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleCharacter(_ input: String, now: TimeInterval, isShiftChord: Bool = false) -> YapTypingResult {
         if notesFaultLines, let letter = input.first, letter.isLetter { faultLines.letterTyped(at: now) }
+        if ink.isLive {
+            beginAction()
+            leaveInk(beforeTyping: input.first, now: now)
+        }
         if let result = typeLetterFromShadow(input, now: now, isShiftChord: isShiftChord) {
             return result
         }
@@ -1528,6 +1573,289 @@ public final class YapTypingSessionCoordinator {
         return finish([.suggestionAccepted])
     }
 
+    // MARK: - Live ink
+
+    /// Words that may still change go in at the cursor as marked text, or take the place of
+    /// the ones that did last. The app is handed the text before anything else happens here, and
+    /// what it shows of it is only looked at when it calls back.
+    ///
+    /// Ignored in a secure or restricted field, over a selection (it could not be put back),
+    /// where nothing is known of the text before the cursor, and in a field whose app made a
+    /// mess of marked text before: the words then go in when they are final.
+    @discardableResult
+    public func handleInkStaged(_ text: String, now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard !leavesInkBehind() else { return finish([.ignored], reevaluatesAutoCap: false) }
+        if !ink.isLive {
+            guard !text.isEmpty, ink.mayInk(documentID: hostDocumentID()), !ink.isTidying,
+                  beginInk(original: nil, now: now)
+            else { return finish([.ignored], reevaluatesAutoCap: false) }
+        }
+        return stageInk(text, now: now)
+    }
+
+    /// The text right before the cursor is shown rewritten, in its place, until the user takes
+    /// it (`handleInkLanded`) or not (`handleInkDiscarded`, which puts the text back).
+    ///
+    /// Ignored unless the app itself shows `original` before the cursor.
+    @discardableResult
+    public func handleRewriteStaged(_ text: String, replacing original: String, now: TimeInterval) -> YapTypingResult {
+        if ink.isLive, ink.original == original {
+            beginAction()
+            guard !leavesInkBehind() else { return finish([.ignored]) }
+            return stageInk(text, now: now)
+        }
+        prepare(now: now)
+        guard !text.isEmpty, !original.isEmpty, original.count <= Self.selectionEditLimit, !hasSelection,
+              context().relation == .confirmed, hostBefore()?.hasSuffix(original) == true,
+              ink.mayInk(documentID: hostDocumentID()), canInk
+        else { return finish([.ignored]) }
+        replace(deleting: original.count, inserting: "", now: now)
+        guard beginInk(original: original, now: now) else {
+            insert(original, now: now)
+            return finish([.ignored])
+        }
+        return stageInk(text, now: now)
+    }
+
+    /// The words are final: `text` in the place of what is marked, or what is marked as it is.
+    /// The app is looked at once more a moment later: `checkInk`.
+    @discardableResult
+    public func handleInkLanded(_ text: String? = nil, now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard !leavesInkBehind(), ink.isLive else { return finish([.ignored], reevaluatesAutoCap: false) }
+        if let text, text != ink.text { setMarkedText(text, now: now) }
+        bridge.unmarkText()
+        ink.land(ink.text, at: now)
+        noteInkEnded()
+        return finish([.inkLanded])
+    }
+
+    /// The words are not wanted: the field is as it was before them.
+    @discardableResult
+    public func handleInkDiscarded(now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard !leavesInkBehind(), ink.isLive else { return finish([.ignored], reevaluatesAutoCap: false) }
+        let original = ink.original, before = ink.textBefore
+        let marked = ink.text
+        bridge.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        bridge.unmarkText()
+        forgetTextReads()
+        projectedContext = nil
+        ink.leave()
+        // As it was, and not only without the words: a long one pushed the text before it out.
+        let isKnown = shadowEngine.shadow.tail.hasSuffix(YapTextClass.tail(marked, graphemes: YapTextShadow.maxTailGraphemes))
+        shadowEngine.recordReplace(
+            deleting: isKnown ? shadowEngine.shadow.tail.count : 0, inserting: isKnown ? before : "", now: now
+        )
+        noteLocalEdit()
+        if let original { insert(original, now: now) }
+        noteInkEnded()
+        return finish([.inkDiscarded])
+    }
+
+    /// Takes the mark off, with the words staying, because something else is about to happen.
+    @discardableResult
+    public func handleInkLeft(now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard ink.isLive || ink.isTidying || ink.isSettling else { return finish([.ignored], reevaluatesAutoCap: false) }
+        leaveInk(now: now)
+        return finish([.inkLanded])
+    }
+
+    /// Looks at what the app made of the ink, off the touch path: a moment after it landed, and
+    /// after an app that cannot do it was handed some. Looks at nothing else.
+    @discardableResult
+    public func checkInk(now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        if !leavesInkBehind(), hostDocumentID() == shadowEngine.shadow.documentID, let result = lookAtInk(now: now) {
+            return result
+        }
+        return finish([], reevaluatesAutoCap: false)
+    }
+
+    private var canInk: Bool {
+        bridge.supportsMarkedText && policy.allowsShadowBuffer && shadowEngine.isEnabled && !isSensitiveContent
+            && deferredBackspace == nil && sweep == nil && trackpad.phase != .active
+    }
+
+    private func beginInk(original: String?, now: TimeInterval) -> Bool {
+        if original == nil {
+            prepare(now: now)
+            guard !hasSelection else { return false }
+        }
+        guard canInk else { return false }
+        let current = context()
+        // An app that shows nothing could not be seen to make a mess of it either.
+        guard current.source != .unknown, current.relation != .contradictory, current.relation != .unobservable,
+              ink.begin(
+                  documentID: hostDocumentID(), before: current.text, startsAtFieldStart: current.startsAtFieldStart,
+                  original: original
+              )
+        else { return false }
+        backspace.end()
+        shadowEngine.invalidateTransientRecords()
+        return true
+    }
+
+    private func stageInk(_ text: String, now: TimeInterval) -> YapTypingResult {
+        guard ink.text != text else { return finish([], reevaluatesAutoCap: false) }
+        setMarkedText(text, now: now)
+        return finish([.inkStaged], reevaluatesAutoCap: false)
+    }
+
+    private func setMarkedText(_ text: String, now: TimeInterval) {
+        let last = ink.text
+        guard ink.stage(text) else { return }
+        bridge.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0))
+        forgetTextReads()
+        projectedContext = nil
+        selection = .none
+        // The shadow has the field as it is with the words in it. The app is not believed over
+        // it while there is ink, however late it is.
+        hostAgreedAtLastLook = false
+        trustsShadow = true
+        let known = YapTextClass.tail(last, graphemes: YapTextShadow.maxTailGraphemes)
+        shadowEngine.recordReplace(
+            deleting: shadowEngine.shadow.tail.hasSuffix(known) ? known.count : 0, inserting: text, now: now
+        )
+        // Not typed, and nothing is learned from it.
+        typedRun.forget()
+        learner.placeLost()
+        noteLocalEdit()
+    }
+
+    private func noteInkEnded() {
+        typedRun.forget()
+        learner.placeLost()
+        pairClosers = []
+        hostAgreedAtLastLook = false
+        shadowEngine.invalidateTransientRecords()
+        punctuation.reset()
+        shift.handleCursorMove()
+    }
+
+    /// The one way ink ends other than by landing or being thrown away. The app is told first,
+    /// and only then is anything forgotten here: a mark nobody knows of any more would stay in
+    /// the field for good.
+    ///
+    /// - Parameter clearing: the words go too. For a field that turns out to be for a password:
+    ///   they may not stay in it. What a rewrite took the place of is the user's own, and is put
+    ///   back.
+    /// - Returns: the words that stay in this field. `nil` when none do, or it is another field.
+    private func releaseInk(clearing: Bool = false) -> String? {
+        guard ink.isLive else {
+            if ink.isTidying { bridge.unmarkText() }
+            if ink.isTidying || ink.isSettling { ink.leave() }
+            return nil
+        }
+        let isHere = hostDocumentID() == shadowEngine.shadow.documentID
+        let words = ink.text
+        if clearing, isHere {
+            let original = ink.original ?? ""
+            bridge.setMarkedText(original, selectedRange: NSRange(location: original.utf16.count, length: 0))
+        }
+        bridge.unmarkText()
+        forgetTextReads()
+        projectedContext = nil
+        ink.leave()
+        noteInkEnded()
+        editGeneration &+= 1
+        if !isHere { onInkLeftBehind?() }
+        return isHere && !clearing ? words : nil
+    }
+
+    /// Ends the ink because the session on this field does.
+    private func endInk(in policy: YapKeyboardPrivacyPolicy) {
+        if let words = releaseInk(clearing: policy.isRestricted), !words.isEmpty { onInkLeft?(words) }
+    }
+
+    /// The cursor is in another field than the ink: what was to be done about it is not done.
+    private func leavesInkBehind() -> Bool {
+        guard ink.isLive, hostDocumentID() != shadowEngine.shadow.documentID else { return false }
+        _ = releaseInk()
+        return true
+    }
+
+    /// Words the user has seen are never lost: before anything is typed, deleted or moved the
+    /// mark comes off and they stay.
+    ///
+    /// - Parameter character: what is about to be typed. A new word gets a space before it, as
+    ///   the dictation would have left one.
+    private func leaveInk(beforeTyping character: Character? = nil, now: TimeInterval) {
+        guard let words = releaseInk() else { return }
+        // The next Space does not put a dictated word right.
+        if let last = YapKeyboardCorrectorEngine.trailingToken(in: words) { corrector.suppress(last.text) }
+        if let character, character.isLetter || character.isNumber, let last = words.last, !last.isWhitespace {
+            insert(" ", now: now)
+        }
+        // The capital was for the start of the field, and there are words before the cursor now.
+        if shift.state == .off || shift.state == .autoOnce { shift.applyAutoCapitalization(autoCapWouldApply()) }
+        if !words.isEmpty { onInkLeft?(words) }
+    }
+
+    /// Holds what the app shows against what it was handed. `nil` when there is nothing left to
+    /// look for, and the host is compared with the shadow as ever.
+    private func lookAtInk(now: TimeInterval) -> YapTypingResult? {
+        let before = hostBefore()
+        switch ink.look(before: before, hasText: hostHasText(given: before), now: now) {
+        case .idle:
+            return nil
+        case .shown, .unclear:
+            guard ink.isLive || ink.isTidying else { return nil }
+            return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
+                .retrying(ink.wantsAnotherLook)
+        case .departed:
+            // The user put the cursor elsewhere. What they saw stays where it is.
+            leaveInk(now: now)
+            return nil
+        case .mangled:
+            bridge.unmarkText()
+            forgetTextReads()
+            return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
+        case .leftovers(let count):
+            putRight(deleting: count, typing: "", now: now)
+            return finish([.inkDiscarded])
+        case .tidied:
+            shadowEngine.recordCursorMove()
+            return nil
+        case .lost(let count, let words):
+            guard !hasSelection else { return nil }
+            putRight(deleting: count, typing: words, now: now)
+            return finish([.inkLanded])
+        }
+    }
+
+    /// Only for text the app was just seen to show right before the cursor.
+    private func putRight(deleting count: Int, typing text: String, now: TimeInterval) {
+        for _ in 0..<count { bridge.deleteBackward() }
+        if !text.isEmpty { bridge.insertText(text) }
+        forgetTextReads()
+        projectedContext = nil
+        selection = .none
+        // What the shadow had was what should have been there.
+        shadowEngine.recordCursorMove()
+        noteInkEnded()
+        noteLocalEdit()
+    }
+
+    /// One of the names or addresses offered in a field for an address was tapped. It takes the
+    /// place of what was typed of it, with no space after it.
+    @discardableResult
+    public func handleFieldCompletion(_ completion: YapFieldCompletion, now: TimeInterval) -> YapTypingResult {
+        prepare(now: now)
+        backspace.end()
+        guard !policy.isRestricted, shadowEngine.isEnabled, !completion.text.isEmpty, !hasSelection,
+              completion.typed.isEmpty || verify(completion.typed).allowsDestructiveEdit
+        else { return finish([.ignored]) }
+        replace(deleting: completion.typed.count, inserting: completion.text, now: now)
+        learner.placeLost()
+        typedRun.forget()
+        shadowEngine.invalidateTransientRecords()
+        punctuation.noteUnrelatedAction()
+        return finish([.suggestionAccepted])
+    }
+
     // MARK: - Superpowers
 
     /// The most text a selection edit works on. A host may show only part of a longer
@@ -2014,6 +2342,7 @@ public final class YapTypingSessionCoordinator {
             beginSession(now: now, resetCorrector: true)
             return finish([.wiped], reconcile: .rebuiltFromHost)
         }
+        if ink.isLive || ink.isTidying || ink.isSettling, let result = lookAtInk(now: now) { return result }
         // Before the journal is reconciled: a rebuild makes the shadow agree with whatever
         // the host shows, and a cursor that moved would no longer be told apart.
         cancelDeferredBackspaceIfTheCursorChanged()
@@ -2031,6 +2360,17 @@ public final class YapTypingSessionCoordinator {
         return finish(events, reconcile: outcome, needsReconcileRetry: needsRetry)
     }
 
+    /// The host is about to change the text, the cursor or the field: `textWillChange`. It is
+    /// called for the keyboard's own edits as well, so ink only ends here when the field it is
+    /// in is another one by now, or has become one it may not be in.
+    @discardableResult
+    public func handleHostWillChange(traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard !leavesInkBehind(), ink.isLive || ink.isTidying, traits.policy.isRestricted
+        else { return finish([], reevaluatesAutoCap: false, refreshesQuickType: false) }
+        return handleTraitsChanged(traits, now: now)
+    }
+
     /// Nothing was typed for `YapTextShadowEngine.idleReconcileInterval`.
     @discardableResult
     public func handleIdle(now: TimeInterval) -> YapTypingResult {
@@ -2041,6 +2381,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleCursorMoved(now: TimeInterval) -> YapTypingResult {
         beginAction()
+        leaveInk(now: now)
         hostAgreedAtLastLook = false
         selection = .unknown
         shadowEngine.recordCursorMove()
@@ -2063,6 +2404,8 @@ public final class YapTypingSessionCoordinator {
     public func handleTraitsChanged(_ traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
         beginAction()
         guard traits != self.traits else { return finish([]) }
+        endInk(in: traits.policy)
+        if traits.policy.isRestricted { dropLexicons() }
         let wasShadowed = policy.allowsShadowBuffer
         let becameSecure = !self.traits.isSecureTextEntry && traits.isSecureTextEntry
         self.traits = traits
@@ -2090,6 +2433,8 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleDocumentChanged(traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
         beginAction()
+        endInk(in: traits.policy)
+        if traits.policy.isRestricted { dropLexicons() }
         // The last field's word was finished in the last field, and is learned as such.
         endLearning()
         self.traits = traits
@@ -2103,6 +2448,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleDisappear() -> YapTypingResult {
         beginAction()
+        endInk(in: policy)
         hostAgreedAtLastLook = false
         selection = .unknown
         endLearning()
@@ -2126,10 +2472,17 @@ public final class YapTypingSessionCoordinator {
     /// personal model's do. That is a swiped word's alternates, the pills that undo a
     /// correction or a Delete swipe, and the words accepted and restored in this session.
     ///
+    /// So do the names of the user's contacts and what Yap has learned.
+    ///
     /// It is a new generation, so a bar worked out before the lock is refused when it
-    /// arrives. The text field is not touched or asked anything, and typing goes on from
-    /// where it was.
+    /// arrives. The text field is not touched or asked anything, but for words in it that could
+    /// still change: they stay as they are. Typing goes on from where it was.
     public func forgetSuggestions() {
+        if ink.isLive || ink.isTidying || ink.isSettling {
+            beginAction()
+            endInk(in: policy)
+        }
+        dropLexicons()
         editGeneration &+= 1
         forgetRememberedText()
         shadowEngine.lastAutoReplacement = nil
@@ -2141,6 +2494,7 @@ public final class YapTypingSessionCoordinator {
     // MARK: - Internals
 
     private func beginSession(now: TimeInterval, resetCorrector: Bool, looksAtSelection: Bool = true) {
+        endInk(in: policy)
         editGeneration &+= 1
         endLearning()
         syncLearner()
@@ -2166,6 +2520,7 @@ public final class YapTypingSessionCoordinator {
     /// delete something before the cursor, and an action that only inserts leaves none.
     private func prepare(now: TimeInterval) {
         beginAction()
+        leaveInk(now: now)
         if hostDocumentID() != shadowEngine.shadow.documentID {
             beginSession(now: now, resetCorrector: true, looksAtSelection: false)
             return

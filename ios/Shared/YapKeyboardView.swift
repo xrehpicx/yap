@@ -586,6 +586,8 @@ public struct YapKeyboardView: View {
     /// Emoji, kaomoji, the clipboard and stickers: the drawers that take the keys' place.
     @ObservedObject private var drawers: YapKeyboardDrawerModel
     @ObservedObject private var macDraft: YapContinueFromMacModel
+    /// What was copied, or was sent here from Yap.
+    @ObservedObject private var incoming: YapIncomingChipModel
     /// What the Customization Studio puts on the bar.
     @ObservedObject private var studio: YapKeyboardStudio
 
@@ -603,6 +605,9 @@ public struct YapKeyboardView: View {
     @State private var hasHeldDrawerKey = false
     /// The finger on the bar's microphone has slid well off it: lifting is no tap.
     @State private var hasLeftMic = false
+    /// The finger holding the microphone was flicked to the left: lifting throws away what was
+    /// said. Sliding back takes that back.
+    @State private var throwsAway = false
     @State private var holdTask: Task<Void, Never>?
     @GestureState private var isVoiceDown = false
 
@@ -649,6 +654,7 @@ public struct YapKeyboardView: View {
         self.typing = typing
         self.drawers = typing.drawers
         self.macDraft = typing.macDraft
+        self.incoming = typing.incoming
         self.studio = typing.studio
         self.actions = actions
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)
@@ -903,6 +909,8 @@ public struct YapKeyboardView: View {
         if typing.quickType.isPinned, barMode == .standard {
             return typing.quickType
         }
+        // Names and addresses, in a field for one. Words are not predicted there.
+        if typing.showsFieldCompletions, activity == .idle { return typing.quickType }
         guard typing.settings.predictiveBar else { return nil }
         let content = YapAccessoryBarContent.resolve(
             activity: activity, quickType: typing.quickType, policy: typing.policy
@@ -926,6 +934,7 @@ public struct YapKeyboardView: View {
             HStack(spacing: 0) {
                 drawerKey
                 lamps
+                tuckedChipKey
                 suggestionArea
                     .frame(maxWidth: .infinity)
                 barMicKey
@@ -954,8 +963,8 @@ public struct YapKeyboardView: View {
         Group {
             if let takeover {
                 takeoverBar(takeover)
-            } else if let macChip {
-                continueFromMacBar(macChip)
+            } else if let wideChip {
+                incomingBar(wideChip)
             } else if typing.isSentenceMode, offersSentences {
                 sentenceBar
             } else if let state = quickTypeState {
@@ -976,7 +985,7 @@ public struct YapKeyboardView: View {
     /// The bar has nothing to say of its own, and sentences may be offered in this field.
     private var offersSentences: Bool {
         guard typing.allowsSentenceMode, barMode == .standard, statusText.isEmpty else { return false }
-        return takeover == nil && macChip == nil && !typing.quickType.isPinned
+        return takeover == nil && wideChip == nil && !typing.quickType.isPinned
     }
 
     private var sentenceSwipe: some Gesture {
@@ -1243,7 +1252,7 @@ public struct YapKeyboardView: View {
     /// Yap has something to say, or the typing engine does: it needs the whole of the bar but
     /// for the microphone.
     private var needsWholeBar: Bool {
-        barMode != .standard || takeover != nil || macChip != nil || hasPassingStatus || typing.quickType.isPinned
+        barMode != .standard || takeover != nil || wideChip != nil || hasPassingStatus || typing.quickType.isPinned
             || (typing.isSentenceMode && offersSentences)
     }
 
@@ -1272,6 +1281,7 @@ public struct YapKeyboardView: View {
         HStack(spacing: 0) {
             drawerKey
             lamps
+            tuckedChipKey
             GeometryReader { proxy in
                 ZStack(alignment: .topLeading) {
                     ForEach(placements(in: proxy.size), id: \.module) { place in
@@ -1367,7 +1377,7 @@ public struct YapKeyboardView: View {
 
     /// Reed's own bar makes way for a recording, a dictation that waits and a passing note.
     private var isReedBarBusy: Bool {
-        isReed && (barMode != .standard || takeover != nil || macChip != nil || hasPassingStatus)
+        isReed && (barMode != .standard || takeover != nil || wideChip != nil || hasPassingStatus)
     }
 
     /// The microphone, where Reed's strip leaves room for it, and nothing else until there is
@@ -1447,67 +1457,43 @@ public struct YapKeyboardView: View {
 
     private static let drawerKeyWidth: CGFloat = 36
 
-    // MARK: Continue From Mac
+    // MARK: The Chip From Elsewhere
 
-    /// What was just dictated on the Mac, while the bar has nothing of its own to say. Never
-    /// under Privacy Lock, whatever the model still thinks.
-    private var macChip: YapContinueFromMacChip? {
+    /// What was just copied, read off a picture, sent from Yap or dictated on the Mac, while the
+    /// bar has nothing of its own to say. One of them, the newest. Never under Privacy Lock,
+    /// whatever the models still think.
+    private var incomingChip: YapIncomingChip? {
         guard !privacyLockEnabled, barMode == .standard, note?.isEmpty != false,
               !(isQwerty && (typing.quickType.isPinned || !statusText.isEmpty)) else { return nil }
-        return macDraft.chip
+        return typing.incomingChip
     }
 
-    /// One capsule: a tap types it, and the small cross beside it says no.
-    private func continueFromMacBar(_ chip: YapContinueFromMacChip) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                guard let text = macDraft.insert(chip) else { return }
-                typing.feedback.barTap()
-                // As a dictation goes in: ready for the next word.
-                actions.onInsertText(text + " ")
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(Self.macChipTitle(chip))
-                        .font(.system(size: 15))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .foregroundStyle(palette.activeCandidateLabel)
-                .padding(.horizontal, 12)
-                .frame(height: candidateCapsuleHeight)
-                .background(Capsule().fill(palette.activeCandidateFill))
-                .frame(height: barHeight)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Continue from Mac")
-            .accessibilityValue(chip.snippet ?? "\(chip.characterCount) characters")
-            .accessibilityHint("Types what you dictated on your Mac")
-            .accessibilityIdentifier("yap_keyboard_mac_chip")
-            Button {
-                typing.feedback.tap()
-                macDraft.dismiss(chip)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.secondaryLabel)
-                    .frame(width: 32, height: barHeight)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss")
-            .accessibilityIdentifier("yap_keyboard_mac_chip_dismiss")
+    /// The chip in full. Once the user types on it steps back and the suggestions have the bar.
+    private var wideChip: YapIncomingChip? {
+        guard let chip = incomingChip else { return nil }
+        if case .mac = chip.source { return chip }
+        return isQwerty && incoming.isTucked ? nil : chip
+    }
+
+    @ViewBuilder
+    private var tuckedChipKey: some View {
+        if wideChip == nil, takeover == nil, let chip = incomingChip {
+            YapTuckedChipKey(
+                chip: chip, palette: palette, height: barHeight, capsuleHeight: candidateCapsuleHeight,
+                onUse: { use(chip) }, onDismiss: { typing.dismissIncomingChip(chip) }
+            )
         }
-        .padding(.leading, 6)
-        .frame(maxWidth: .infinity)
-        .transition(.opacity)
     }
 
-    /// The first words, or how much there is where those may not be shown.
-    private static func macChipTitle(_ chip: YapContinueFromMacChip) -> String {
-        chip.snippet ?? "From Mac · \(chip.characterCount) characters"
+    private func incomingBar(_ chip: YapIncomingChip) -> some View {
+        YapIncomingChipBar(
+            chip: chip, palette: palette, height: barHeight, capsuleHeight: candidateCapsuleHeight,
+            onUse: { use(chip) }, onDismiss: { typing.dismissIncomingChip(chip) }
+        )
+    }
+
+    private func use(_ chip: YapIncomingChip) {
+        typing.useIncomingChip(chip) { actions.onInsertText($0) }
     }
 
     // MARK: The Microphone on the Bar
@@ -1571,6 +1557,7 @@ public struct YapKeyboardView: View {
                     .onChanged { value in
                         let hasLeft = hypot(value.translation.width, value.translation.height) > 48
                         if hasLeftMic != hasLeft { hasLeftMic = hasLeft }
+                        followHold(value.translation)
                     }
             )
             .onChange(of: isVoiceDown) { _, down in
@@ -1804,8 +1791,8 @@ public struct YapKeyboardView: View {
                     .layoutPriority(1)
                     .padding(.trailing, 6)
 
-            case .standard where macChip != nil:
-                if let macChip { continueFromMacBar(macChip) }
+            case .standard where wideChip != nil:
+                if let wideChip { incomingBar(wideChip) }
 
             case .standard:
                 standardStatus
@@ -1955,7 +1942,7 @@ public struct YapKeyboardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("yap_keyboard_live_text")
             if phase == .listening(hold: true) {
-                Text("Release to insert")
+                Text(releaseHint)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.secondaryLabel)
                     .lineLimit(1)
@@ -1990,8 +1977,7 @@ public struct YapKeyboardView: View {
     /// Stop listening and keep nothing.
     private var cancelButton: some View {
         Button {
-            typing.feedback.tap()
-            actions.onVoiceCancel()
+            throwAway()
         } label: {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 20))
@@ -2469,6 +2455,7 @@ public struct YapKeyboardView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .updating($isVoiceDown) { _, state, _ in state = true }
+                    .onChanged { followHold($0.translation) }
             )
             .onChange(of: isVoiceDown) { _, down in
                 down ? voicePressBegan() : voicePressEnded()
@@ -2487,6 +2474,7 @@ public struct YapKeyboardView: View {
         guard !isShutterClosed else { return }
         holdTask?.cancel()
         isHolding = false
+        throwsAway = false
         typing.feedback.tap()
         holdTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(Int(YapBridgeTiming.holdThreshold * 1000)))
@@ -2503,11 +2491,33 @@ public struct YapKeyboardView: View {
         holdTask = nil
         if isHolding {
             isHolding = false
-            actions.onVoiceHoldEnded()
+            if throwsAway {
+                throwsAway = false
+                throwAway()
+            } else {
+                actions.onVoiceHoldEnded()
+            }
         } else {
             actions.onVoiceTap()
         }
     }
+
+    /// While the microphone is held: a flick to the left arms throwing away what was said.
+    private func followHold(_ translation: CGSize) {
+        let discards = isHolding && YapMicKeyGesture.discards(dx: translation.width, dy: translation.height)
+        guard throwsAway != discards else { return }
+        throwsAway = discards
+        typing.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
+    }
+
+    /// Stops listening and keeps nothing, and says so to the finger.
+    private func throwAway() {
+        actions.onVoiceCancel()
+        typing.feedback.say(.discarded)
+    }
+
+    /// What ends a dictation that is held, and what becomes of it.
+    private var releaseHint: String { throwsAway ? "Release to discard" : "Release to insert" }
 
     @ViewBuilder
     private var padContent: some View {
@@ -2667,7 +2677,7 @@ public struct YapKeyboardView: View {
             }
             HStack(spacing: 6) {
                 YapLiveDot(size: 6)
-                Text(hold ? "Release to insert" : "Tap to finish")
+                Text(hold ? releaseHint : "Tap to finish")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.keySecondaryLabel)
             }

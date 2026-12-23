@@ -2456,6 +2456,10 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertTrue(isPrivate(), "Says it is a password")
     }
 
+    private static let ordinaryTraits = YapTextTraitsFingerprint(
+        keyboardType: 0, returnKeyType: 0, autocapitalizationType: 2, sensitivity: .ordinary
+    )
+
     /// Dictates and presses Send on the keyboard's own view model, with `change` made before one
     /// of its steps, and returns how many sends are on record then.
     private func recordedSends(at step: Int = 0, _ change: (_ settings: URL) throws -> Void) throws -> Int {
@@ -2473,9 +2477,10 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let good = try Data(contentsOf: settings)
 
         let viewModel = KeyboardExtensionViewModel(store: store, diagnostics: YapDiagnosticLog(directory: folder))
-        let anchor = YapDocumentAnchor(documentID: UUID(), contextBeforeInput: "")
+        let anchor = YapDocumentAnchor(documentID: UUID(), contextBeforeInput: "", traits: Self.ordinaryTraits)
         viewModel.hasFullAccess = true
         viewModel.isSensitiveField = { false }
+        viewModel.fieldSensitivity = { .ordinary }
         viewModel.currentAnchor = { anchor }
         viewModel.currentDocumentID = { anchor.documentID }
         viewModel.insertText = { _ in true }
@@ -2533,7 +2538,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
     /// itself into another, and with nothing left waiting when none was chosen.
     func testALipReadSentenceComesBackToTheFieldItWasAskedForIn() throws {
         func field(_ context: String) -> YapDocumentAnchor {
-            YapDocumentAnchor(documentID: UUID(), contextBeforeInput: context)
+            YapDocumentAnchor(documentID: UUID(), contextBeforeInput: context, traits: Self.ordinaryTraits)
         }
         let id = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
@@ -2550,6 +2555,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         viewModel.currentAnchor = { current }
         viewModel.currentDocumentID = { current.documentID }
         viewModel.isSensitiveField = { false }
+        viewModel.fieldSensitivity = { .ordinary }
         viewModel.insertText = { inserted.append($0); return true }
         viewModel.openHostApp = { url, completion in
             opened.append(url)
@@ -2558,6 +2564,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         func appear() {
             viewModel.keyboardWillAppear()
             viewModel.keyboardDidAppear()
+            // Nothing is placed before the settings were read again.
+            wait { viewModel.knowsPrivacyLock }
         }
         /// The tile, and the request Yap is opened with.
         func ask() throws -> UUID {

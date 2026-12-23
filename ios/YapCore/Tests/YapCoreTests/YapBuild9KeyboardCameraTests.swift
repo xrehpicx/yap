@@ -260,9 +260,9 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertLessThan(connect.lowerBound, appear.lowerBound)
         XCTAssertEqual(keyboard.components(separatedBy: "connectSendTiming()").count - 1, 2)
         let timing = block(in: keyboard, from: "private func connectSendTiming() {")
-        for closure in ["currentFieldExtent", "isSensitiveField"] {
+        for closure in ["currentFieldExtent", "isSensitiveField", "fieldSensitivity"] {
             XCTAssertTrue(timing.contains("viewModel.\(closure) = { [weak self] in"), closure)
-            XCTAssertFalse(didLoad.contains(closure), closure)
+            XCTAssertFalse(didLoad.contains("viewModel.\(closure) ="), closure)
         }
         XCTAssertTrue(willAppear.contains("viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey"))
 
@@ -433,7 +433,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         // The transcript is read on a utility queue, when Catch-Up is opened.
         XCTAssertEqual(count(of: "store.loadTurns()", in: model), 1)
         let reload = block(in: model, from: "private func reloadTurns() {")
-        XCTAssertTrue(reload.contains("guard wantsTurns, hasFullAccess else { return }"))
+        XCTAssertTrue(reload.contains("guard wantsTurns, hasFullAccess, knowsPrivacyLock else { return }"))
         XCTAssertTrue(reload.contains("DispatchQueue.global(qos: .utility).async"))
         let wanted = block(in: model, from: "func loadTurnsIfNeeded() {")
         XCTAssertTrue(wanted.contains("wantsTurns = true"))
@@ -804,7 +804,9 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let strip = block(in: view, from: "private var recordingStrip: some View {")
         XCTAssertTrue(strip.contains("YapLiveDot(size: 8)"))
         XCTAssertTrue(strip.contains("YapWaveformView("))
-        XCTAssertTrue(strip.contains("Text(\"Release to insert\")"))
+        XCTAssertTrue(strip.contains("Text(releaseHint)"))
+        XCTAssertTrue(block(in: view, from: "private var releaseHint: String {")
+            .contains("throwsAway ? \"Release to discard\" : \"Release to insert\""))
         XCTAssertTrue(strip.contains("Text(\"Done\")"))
         XCTAssertTrue(strip.contains("cancelButton"))
         XCTAssertTrue(strip.contains("liveText"))
@@ -863,7 +865,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(listening.contains("YapWaveformView("))
         XCTAssertTrue(listening.contains("tint: YapTheme.accent,"))
         XCTAssertTrue(listening.contains("Text(liveText.isEmpty ? \"Listening…\" : YapLiveTranscriptTail.tail(of: liveText))"))
-        XCTAssertTrue(listening.contains("hold ? \"Release to insert\" : \"Tap to finish\""))
+        XCTAssertTrue(listening.contains("hold ? releaseHint : \"Tap to finish\""))
     }
 
     func testThePadShowsTheEndOfALongDictationFromAWholeWord() {

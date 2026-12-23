@@ -624,7 +624,9 @@ final class YapLipReadingTests: XCTestCase {
             customContainerURL: directory, customDefaults: UserDefaults(suiteName: "lip-\(UUID().uuidString)"),
             enableDarwinNotifications: false
         )
-        let anchor = YapDocumentAnchor(documentID: UUID(), contextBeforeInput: "Hello there, ")
+        let anchor = YapDocumentAnchor(documentID: UUID(), contextBeforeInput: "Hello there, ", traits: YapTextTraitsFingerprint(
+            keyboardType: 0, returnKeyType: 0, autocapitalizationType: 2, sensitivity: .ordinary
+        ))
         let asked = YapKeyboardPendingRequest(anchor: anchor, wake: YapWakeReturn(), isLipReading: true)
         store.savePendingKeyboardRequest(asked)
 

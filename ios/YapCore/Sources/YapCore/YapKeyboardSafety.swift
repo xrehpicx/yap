@@ -104,11 +104,21 @@ public struct YapTextTraitsFingerprint: Codable, Equatable, Hashable, Sendable {
     public var keyboardType: Int
     public var returnKeyType: Int
     public var autocapitalizationType: Int
+    /// Whether text may go in there at all. `nil` in what an older build saved.
+    public var sensitivity: YapFieldSensitivity?
+    /// `UITextContentType.rawValue`: of two fields on one page it may be all that differs. `nil`
+    /// for a field that names none.
+    public var contentType: String?
 
-    public init(keyboardType: Int, returnKeyType: Int, autocapitalizationType: Int) {
+    public init(
+        keyboardType: Int, returnKeyType: Int, autocapitalizationType: Int, sensitivity: YapFieldSensitivity? = nil,
+        contentType: String? = nil
+    ) {
         self.keyboardType = keyboardType
         self.returnKeyType = returnKeyType
         self.autocapitalizationType = autocapitalizationType
+        self.sensitivity = sensitivity
+        self.contentType = contentType
     }
 }
 
@@ -158,6 +168,9 @@ public struct YapDocumentAnchor: Codable, Equatable, Sendable {
         return String(hash, radix: 16)
     }
 
+    /// An anchor that does not say is no better than a field that did not.
+    public var sensitivity: YapFieldSensitivity { traits?.sensitivity ?? .unknown }
+
     /// The same document, as far as iOS says.
     public func isSameDocument(as other: YapDocumentAnchor) -> Bool {
         guard let documentID, let otherID = other.documentID else { return false }
@@ -177,6 +190,15 @@ public struct YapDocumentAnchor: Codable, Equatable, Sendable {
     /// ever used together with the traits and the timing of a wake.
     public func hasIdenticalContext(as other: YapDocumentAnchor) -> Bool {
         contextLength == other.contextLength && contextHash == other.contextHash
+    }
+
+    /// The cursor is in another field now: iOS says that it is another document, or the field
+    /// says that it is of another kind. A web page may have one document for all of its fields.
+    /// What is not known on either side is no sign of it.
+    public func isAnotherField(than other: YapDocumentAnchor) -> Bool {
+        if let documentID, let otherID = other.documentID, documentID != otherID { return true }
+        if let traits, let otherTraits = other.traits, traits != otherTraits { return true }
+        return false
     }
 
     /// Both fields are of the same kind, and both said so.
@@ -202,6 +224,9 @@ public enum YapPendingDeliveryDecision: Equatable, Sendable {
         case documentChanged
         /// Nothing says it is the same field.
         case unverifiable
+        /// It is, or was asked for in, a field for a password, a code or an identifier, or one
+        /// that did not say what it is. Nothing goes in there, asked or not.
+        case restrictedField
     }
 
     /// The text goes in without asking.
@@ -240,9 +265,8 @@ public enum YapPendingDeliveryLogic {
     public static let maximumWakeAge: TimeInterval = 90
 
     /// - Parameters:
-    ///   - anchor: where the dictation was asked for, or last confirmed (finishing it from
-    ///     the keyboard confirms the field it is finished in). `nil` for a request made by
-    ///     an older build.
+    ///   - anchor: where the dictation was asked for. Finishing it somewhere else does not move
+    ///     it. `nil` when that is not known, or the cursor has been in another field since.
     ///   - current: where the cursor is now.
     ///   - completedAt: when Yap finished the text.
     ///   - wake: set when the dictation was started by opening Yap from a cold keyboard.
@@ -253,11 +277,17 @@ public enum YapPendingDeliveryLogic {
         wake: YapWakeReturn? = nil,
         now: Date = Date()
     ) -> YapPendingDeliveryDecision {
+        // Before anything else: a password field may be the very one the cursor was in, once its
+        // contents are hidden again.
+        guard current.sensitivity == .ordinary else { return .askFirst(.restrictedField) }
+        guard let anchor else { return .askFirst(.unverifiable) }
+        // One that does not say, as an older build's does not, is no better than a password's.
+        guard anchor.sensitivity == .ordinary else { return .askFirst(.restrictedField) }
+        // One document may hold several fields, and the same words may be in front of the cursor
+        // in two of them.
+        guard anchor.hasSameTraits(as: current) else { return .askFirst(.documentChanged) }
         if now.timeIntervalSince(completedAt) > maximumResultAge {
             return .askFirst(.stale)
-        }
-        guard let anchor else {
-            return .askFirst(.unverifiable)
         }
         if anchor.isSameDocument(as: current) {
             return .insert
@@ -319,11 +349,12 @@ public struct YapActiveKeyboardPresence: Codable, Equatable, Sendable {
         self.anchor = anchor
     }
 
-    /// The keyboard is on screen now, in a field it can name.
+    /// The keyboard is on screen now, in a field it can name and may type into.
     public func canReceive(now: Date = Date()) -> Bool {
         let age = now.timeIntervalSince1970 - updatedAt
         // A stamp from the future means a clock change; do not trust it.
-        return isVisible && age >= -1 && age < Self.freshness && anchor?.documentID != nil
+        return isVisible && age >= -1 && age < Self.freshness
+            && anchor?.documentID != nil && anchor?.sensitivity == .ordinary
     }
 }
 
@@ -418,6 +449,8 @@ public enum YapKeyboardDirectInsert {
         now: Date = Date()
     ) -> Acceptance {
         guard isOnScreen, delivery.source == .actionButton, delivery.id != handled else { return .ignore }
+        // Yap then does with it what it does when no keyboard is up.
+        guard current.sensitivity == .ordinary else { return .ignore }
         guard !delivery.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .ignore }
         let age = now.timeIntervalSince1970 - delivery.createdAt
         guard age >= -1, age <= deliveryLifetime else { return .ignore }

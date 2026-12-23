@@ -481,7 +481,7 @@ public final class YapReedController {
         }
     }
 
-    private func loadTouchModel() {
+    func loadTouchModel() {
         guard let touchStore, session?.isPrivacyLocked == false, touchModel.isNeutral else { return }
         queue.async { [weak self] in
             guard let loaded = try? touchStore.load() else { return }

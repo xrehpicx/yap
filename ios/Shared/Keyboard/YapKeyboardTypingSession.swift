@@ -40,6 +40,11 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         self.hasTraits = hasTraits
     }
 
+    /// Whether a dictation may go in here. Only where this is `.ordinary`.
+    public var sensitivity: YapFieldSensitivity {
+        YapFieldSensitivity(traits: traits, contentType: contentType, saysAll: hasTraits)
+    }
+
     /// Whether the drawers have a place here. Not on a keypad, where only digits are asked
     /// for, and not in a field for a password, a one-time code or a card.
     public var allowsDrawers: Bool { YapKeyboardDrawer.isOffered(in: traits) }
@@ -192,6 +197,19 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private var stickerPurges: Set<AnyCancellable> = []
     /// "Continue from Mac" in the bar.
     public let macDraft: YapContinueFromMacModel
+    /// What was copied, or was sent here from Yap. It has one place on the bar with the draft
+    /// from the Mac: `incomingChip`.
+    public let incoming: YapIncomingChipModel
+    /// What the words are suited to in this field. Nothing on the keyboard shows it.
+    public private(set) var fieldPlan: YapFieldLexiconPlan
+    /// The names and addresses the bar offers in a field for an address, by slot.
+    private var fieldCompletions: [YapFieldCompletion?] = []
+    private var systemLexicon: [YapSupplementaryLexiconEntry] = []
+    private var learnedCorrections: [YapLearnedCorrection] = []
+    private var addressLexicon: YapAddressLexicon?
+    private var meetingTermsLoadedAt: TimeInterval = -.infinity
+    private var meetingTermLoads = 0
+    private static let meetingTermsInterval: TimeInterval = 20
     /// Reed, the one-row keyboard.
     public let reed: YapReedController
     /// What the Customization Studio lets the user set.
@@ -209,6 +227,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public var onMicHoldCancelled: (() -> Void)?
     /// A key changed the text. The host hides anything that belonged to the old text.
     public var onLocalEdit: (() -> Void)?
+
+    /// The user typed on while words that could still change were in the field. They stayed.
+    public var onInkLeft: ((String) -> Void)?
+    /// The cursor went to another field while such words were in the last one.
+    public var onInkLeftBehind: (() -> Void)?
 
     /// The deck's hooks: a result to mirror, and a field or setting that changed the layout.
     var onResult: ((YapTypingResult, TimeInterval) -> Void)?
@@ -265,24 +288,41 @@ public final class YapKeyboardTypingSession: ObservableObject {
     ///
     /// It also closes a clipboard or sticker drawer, and takes the text from the Mac off the
     /// bar.
+    ///
+    /// It counts as on as long as nobody knows: see `awaitPrivacyLock()`.
     public var isPrivacyLocked: Bool {
         get { recentWriting.isPrivacyLocked }
         set {
-            // These two have their own idea of whether it is on, and take it again at no cost.
+            let wasAwaited = awaitsPrivacyLock
+            awaitsPrivacyLock = false
+            // These have their own idea of whether it is on, and take it again at no cost.
             drawers.setPrivacyLocked(newValue)
             macDraft.setPrivacyLocked(newValue)
-            guard recentWriting.isPrivacyLocked != newValue else { return }
+            incoming.setPrivacyLocked(newValue)
+            guard recentWriting.isPrivacyLocked != newValue || wasAwaited else { return }
+            if newValue {
+                // Before anything is forgotten: the mark comes off the words in the field.
+                leaveInk()
+                dropLexicons()
+            }
             recentWriting.isPrivacyLocked = newValue
+            // One that was only waited for has let go of none of its sentences.
+            let hasSentences = wasAwaited && !sentenceEngine.isPrivacyLocked
             sentenceEngine.isPrivacyLocked = newValue
             syncFaultLines()
             // On, the bar is back to words at once. Off, what was saved is read again.
             refreshSentences(always: true)
-            if !newValue { loadSentences(force: true) }
+            if !newValue, isDeckActive || !wasAwaited { loadSentences(force: !hasSentences) }
             if newValue {
                 studio.forgetPrivateContent()
                 reed.forgetWhatWasSaid()
             }
             resolveFieldProfile()
+            if wasAwaited, !newValue {
+                // `begin` could not read these yet.
+                reed.loadTouchModel()
+                if settings.customization.commandBar.isOn(.clipboardPeek) { studio.reload() }
+            }
             if newValue {
                 // The bar may be showing words that were just forgotten, a swipe's
                 // alternates among them. It is emptied now, not when the next one is ready.
@@ -302,6 +342,29 @@ public final class YapKeyboardTypingSession: ObservableObject {
             refreshQuickType()
         }
     }
+
+    /// Nobody has read yet whether Privacy Lock is on.
+    private var awaitsPrivacyLock = false
+
+    /// The keyboard goes away, or is back and has not read the settings yet. Until `isPrivacyLocked`
+    /// is set, Privacy Lock counts as on: nothing is looked for on the clipboard, from Yap or from
+    /// the Mac, and nothing is learned or offered of what was.
+    ///
+    /// It may well be off, so nothing is lost for it, as it is once the lock is known to be on: what
+    /// Yap left for the keyboard stays there, and what `end()` has just handed over is still saved.
+    /// The drawers are not told: they read the lock themselves each time.
+    public func awaitPrivacyLock() {
+        awaitsPrivacyLock = true
+        macDraft.setPrivacyLocked(true)
+        incoming.setPrivacyLocked(true, isKnown: false)
+        guard !recentWriting.isPrivacyLocked else { return }
+        leaveInk()
+        dropLexicons()
+        recentWriting.isPrivacyLocked = true
+        syncFaultLines()
+        refreshSentences(always: true)
+    }
+
     private var lastDocumentID: String?
     private var retryScheduled = false
     /// What the deck last measured, waiting for the turn of the run loop it is published on.
@@ -315,6 +378,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// - Parameters:
     ///   - drawers: what the drawers show. Left out, they keep nothing and read nothing.
     ///   - macDraft: what the Mac has to continue. Left out, there is never anything.
+    ///   - incoming: what was copied or sent from Yap. Left out, there is never anything.
     ///   - keepsakes: where Reed's touch model, the keys' wear, the sentences and what is
     ///     remembered of kinds of field are kept. Left out, they last as long as the session.
     public init(
@@ -325,10 +389,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
         deferInitialSessionSync: Bool = false,
         drawers: YapKeyboardDrawerModel? = nil,
         macDraft: YapContinueFromMacModel? = nil,
+        incoming: YapIncomingChipModel? = nil,
         keepsakes: YapSharedStore? = nil
     ) {
         self.drawers = drawers ?? YapKeyboardDrawerModel(store: nil)
         self.macDraft = macDraft ?? YapContinueFromMacModel(store: nil)
+        self.incoming = incoming ?? YapIncomingChipModel(store: nil)
         let checker = YapUITextCheckerAdapter()
         // Voice-only never spell checks: the system's checker is not even made for it.
         checker.isEnabled = settings.defaultToABC
@@ -350,7 +416,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.field = field
         self.isDeckActive = settings.defaultToABC
         self.feedback = YapKeyboardFeedbackController(settings: settings)
-        let traits = Self.effectiveTraits(field.traits, settings: settings)
+        let plan = YapFieldLexiconPlan(
+            traits: field.traits, returnKeyType: field.returnKeyType, contentType: field.contentType
+        )
+        self.fieldPlan = plan
+        let traits = plan.applied(to: Self.effectiveTraits(field.traits, settings: settings))
         self.coordinator = YapTypingSessionCoordinator(
             bridge: taped,
             spellChecker: checker,
@@ -366,6 +436,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
         coordinator.sentenceEngine = sentenceEngine
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
         syncFaultLines()
+        coordinator.onInkLeft = { [weak self] words in
+            guard let self else { return }
+            self.studio.noteDictation(words)
+            self.onInkLeft?(words)
+        }
+        coordinator.onInkLeftBehind = { [weak self] in self?.onInkLeftBehind?() }
         reed.session = self
         studio.session = self
         syncLetterKeys(nil)
@@ -730,11 +806,206 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func suggestionTapped(slot: Int) {
         guard displayedGeneration == coordinator.editGeneration else { return }
         // What is on the bar is what the tap is for, whoever put it there.
+        if showsFieldCompletions {
+            guard fieldCompletions.indices.contains(slot), let completion = fieldCompletions[slot] else { return }
+            feedback.barTap()
+            let now = Self.now()
+            finish(coordinator.handleFieldCompletion(completion, now: now), now: now)
+            return
+        }
         guard quickType.slots.indices.contains(slot), quickType.slots[slot] == coordinator.quickType.slots[slot]
         else { return }
         feedback.barTap()
         let now = Self.now()
         finish(coordinator.handleSuggestionTap(slot: slot, now: now), now: now)
+    }
+
+    // MARK: Live Ink
+
+    /// Whether words that may still change can be in the field. Not where the user has a
+    /// dictation wait on the bar, or choose among the words there.
+    public var allowsInk: Bool {
+        let fusion = settings.customization.fusion
+        return bridge.supportsMarkedText && fusion.landing != .proofStrip && !fusion.speakToPick
+    }
+
+    /// There are such words in the field.
+    public var isInkLive: Bool { coordinator.ink.isLive }
+    /// The app made a mess of them, and it is not tidied up yet. Nothing may go in before that.
+    public var isInkUntidy: Bool { coordinator.ink.isTidying }
+
+    /// The words heard so far go in at the cursor, or take the place of the last ones.
+    ///
+    /// - Returns: whether they are in the field. Where they are not, they go in when they are
+    ///   final, as they always did.
+    @discardableResult
+    public func stageInk(_ text: String) -> Bool {
+        guard allowsInk || isInkLive else { return false }
+        let now = Self.now()
+        finish(coordinator.handleInkStaged(text, now: now), now: now, isLocalEdit: false)
+        return isInkLive
+    }
+
+    /// The final words, in the place of the ones that are there.
+    @discardableResult
+    public func landInk(_ text: String) -> Bool {
+        guard isInkLive else { return false }
+        let now = Self.now()
+        finish(coordinator.handleInkLanded(text, now: now), now: now, isLocalEdit: false)
+        checkInk(in: YapLiveInkEngine.settleInterval + 0.02)
+        return true
+    }
+
+    /// The mark comes off and the words stay: something else is about to happen to the text.
+    public func leaveInk() {
+        guard coordinator.ink.isLive || coordinator.ink.isTidying || coordinator.ink.isSettling else { return }
+        let now = Self.now()
+        finish(coordinator.handleInkLeft(now: now), now: now, isLocalEdit: false)
+    }
+
+    /// The words go, and the field is as it was.
+    public func discardInk() {
+        guard isInkLive else { return }
+        let now = Self.now()
+        finish(coordinator.handleInkDiscarded(now: now), now: now, isLocalEdit: false)
+    }
+
+    /// Looks at what the app shows right now, before something is decided from it.
+    public func checkInk() {
+        for _ in 0..<2 {
+            let now = Self.now()
+            finish(coordinator.checkInk(now: now), now: now, isLocalEdit: false)
+            guard coordinator.ink.wantsAnotherLook else { return }
+        }
+    }
+
+    /// Shows the text right before the cursor rewritten, in its place. `landRewrite` takes it,
+    /// typing on does too, and `discardInk` puts the text back.
+    ///
+    /// - Returns: `false` where the app cannot show it: the caller then has to ask on the bar.
+    @discardableResult
+    public func stageRewrite(_ text: String, replacing original: String) -> Bool {
+        guard bridge.supportsMarkedText else { return false }
+        let now = Self.now()
+        finish(coordinator.handleRewriteStaged(text, replacing: original, now: now), now: now, isLocalEdit: false)
+        return isInkLive && coordinator.ink.original == original
+    }
+
+    @discardableResult
+    public func landRewrite() -> Bool { landInk(coordinator.ink.text) }
+
+    private var inkCheckScheduled = false
+
+    private func checkInk(in delay: TimeInterval) {
+        guard !inkCheckScheduled else { return }
+        inkCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.inkCheckScheduled = false
+            guard self.coordinator.ink.isTidying || self.coordinator.ink.isSettling else { return }
+            self.checkInk()
+        }
+    }
+
+    // MARK: The Chip From Elsewhere
+
+    /// The one chip there is: of the Mac's draft, Yap's own and the clipboard the newest.
+    public var incomingChip: YapIncomingChip? {
+        YapIncomingChip.newest([macDraft.chip.map(YapIncomingChip.init(mac:)), incoming.chip])
+    }
+
+    /// The chip was tapped. What it stands for is handed to `insert`, once and as it is to be
+    /// typed, and whatever was waiting behind it is let go of.
+    public func useIncomingChip(_ chip: YapIncomingChip, insert: @escaping (String) -> Void) {
+        if case .mac(let draft) = chip.source {
+            guard let text = macDraft.insert(draft) else { return }
+            feedback.barTap()
+            incoming.dismiss()
+            // As a dictation goes in: ready for the next word.
+            insert(text + " ")
+            return
+        }
+        incoming.take(chip) { [weak self] text in
+            guard let self, let text else { return }
+            if chip.isFromPicture { self.feedback.say(.fromPicture) } else { self.feedback.barTap() }
+            insert(text)
+        }
+        macDraft.passOver()
+        incoming.dismiss()
+    }
+
+    /// Its ✕.
+    public func dismissIncomingChip(_ chip: YapIncomingChip) {
+        feedback.tap()
+        if case .mac(let draft) = chip.source { macDraft.dismiss(draft) } else { macDraft.passOver() }
+        incoming.dismiss()
+    }
+
+    // MARK: Words for the Field
+
+    /// The bar offers names and addresses.
+    public var showsFieldCompletions: Bool { !fieldCompletions.isEmpty }
+
+    private func traitsInField(_ traits: YapTextFieldTraits) -> YapTextFieldTraits {
+        fieldPlan.applied(to: Self.effectiveTraits(traits, settings: settings))
+    }
+
+    private func syncFieldPlan(_ profile: YapResolvedFieldProfile) {
+        let rows = profile.profile.extraRows ?? []
+        let plan = YapFieldLexiconPlan(
+            traits: field.traits, returnKeyType: field.returnKeyType, contentType: field.contentType,
+            usesCodeKeys: rows.contains(.programmer) || rows.contains(.terminal),
+            isTakingMeetingNotes: profile.isTakingMeetingNotes
+        )
+        guard plan != fieldPlan else { return }
+        let hadMeetingTerms = fieldPlan.usesMeetingTerms
+        fieldPlan = plan
+        if plan.usesMeetingTerms { loadMeetingTerms() } else if hadMeetingTerms { setMeetingTerms([]) }
+    }
+
+    /// The people in the meeting that is being recorded and what was said in it, for the notes
+    /// on it. Read off the main thread, and again now and then while it goes on.
+    public func refreshMeetingTerms() {
+        guard fieldPlan.usesMeetingTerms, Self.now() - meetingTermsLoadedAt >= Self.meetingTermsInterval else { return }
+        loadMeetingTerms()
+    }
+
+    private func loadMeetingTerms() {
+        guard isDeckActive, let sentenceStore, !isPrivacyLocked else { return }
+        meetingTermsLoadedAt = Self.now()
+        meetingTermLoads += 1
+        let load = meetingTermLoads
+        sentenceQueue.async { [weak self] in
+            let terms = YapMeetingVocabulary.load(from: sentenceStore)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.meetingTermLoads == load, self.fieldPlan.usesMeetingTerms, !self.isPrivacyLocked
+                    else { return }
+                    self.setMeetingTerms(terms)
+                }
+            }
+        }
+    }
+
+    private func setMeetingTerms(_ terms: [String]) {
+        guard coordinator.corrector.fieldTerms != terms else { return }
+        coordinator.updateFieldTerms(terms)
+        glideDecoder = nil
+        requestedGeneration = nil
+        refreshQuickType()
+    }
+
+    /// The names and addresses for what is typed so far. Empty in every field but one for an
+    /// address, and under Privacy Lock.
+    private func completionsForField() -> [YapFieldCompletion] {
+        guard isDeckActive, !isReed, fieldPlan.completesAddresses, settings.predictiveBar, !isPrivacyLocked,
+              !coordinator.policy.isRestricted else { return [] }
+        let lexicon = addressLexicon ?? YapAddressLexicon(
+            lexicon: systemLexicon, savedEmail: studio.savedEmail,
+            learnedTerms: learnedCorrections.filter(\.isUsable).map(\.intended)
+        )
+        addressLexicon = lexicon
+        return lexicon.completions(forTextBeforeCursor: coordinator.typingContext.text)
     }
 
     // MARK: Sentences
@@ -829,13 +1100,23 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The keyboard appeared, or the focused field changed. Starts a clean session.
     public func begin(field: YapKeyboardFieldContext) {
         // An earlier look at the store may have found no telling whether it was locked.
-        sentenceEngine.isPrivacyLocked = isPrivacyLocked
+        if !awaitsPrivacyLock { sentenceEngine.isPrivacyLocked = isPrivacyLocked }
         if isDeckActive { loadSentences() }
         update(field: field, forceNewDocument: true)
         macDraft.refresh()
+        incoming.refresh()
+        if fieldPlan.usesMeetingTerms { loadMeetingTerms() }
         reed.keyboardWillAppear()
         studio.reload()
         feedback.prepare()
+    }
+
+    /// `textWillChange`. The text is not looked at yet, only whether words that may still change
+    /// are in a field they may no longer be in.
+    public func hostWillChange(field: YapKeyboardFieldContext) {
+        guard coordinator.ink.isLive || coordinator.ink.isTidying else { return }
+        let now = Self.now()
+        finish(coordinator.handleHostWillChange(traits: traitsInField(field.traits), now: now), now: now, isLocalEdit: false)
     }
 
     /// `textDidChange` or `selectionDidChange`. A different document starts a clean
@@ -867,6 +1148,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The keyboard is going away. Everything typed is forgotten, but for the sentences that
     /// were learned, which are saved.
     public func end() {
+        // The words that are in the field stay there.
+        leaveInk()
         newestGeneration.invalidate()
         requestedGeneration = nil
         displayedGeneration = nil
@@ -882,6 +1165,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
         checker.forget()
         drawers.close()
         macDraft.end()
+        incoming.end()
+        meetingTermLoads += 1
+        coordinator.updateFieldTerms([])
+        fieldCompletions = []
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
         onResult?(result, Self.now())
     }
@@ -960,11 +1247,32 @@ public final class YapKeyboardTypingSession: ObservableObject {
         forgetSentences()
         update(field: field, forceNewDocument: true)
         macDraft.refresh()
+        incoming.refresh()
         // The keyboard is still up: `end` let the word list go, and it is wanted again.
         syncGlideMemory()
     }
 
+    /// Names of people and what Yap has learned are held neither in a restricted field nor under
+    /// Privacy Lock.
+    public var mayHoldLexicons: Bool { !isPrivacyLocked && !coordinator.policy.isRestricted }
+    /// There are any.
+    public var holdsLexicons: Bool { !systemLexicon.isEmpty || !learnedCorrections.isEmpty }
+
+    /// Lets go of them at once. The host hands them over again when they may be held.
+    public func dropLexicons() {
+        coordinator.dropLexicons()
+        guard holdsLexicons || addressLexicon != nil else { return }
+        systemLexicon = []
+        learnedCorrections = []
+        addressLexicon = nil
+        // Its words are theirs too.
+        glideDecoder = nil
+    }
+
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
+        guard mayHoldLexicons else { return }
+        systemLexicon = entries
+        addressLexicon = nil
         coordinator.updateSupplementaryLexicon(entries)
         glideDecoder = nil
         requestedGeneration = nil
@@ -972,6 +1280,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
     }
 
     public func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
+        guard mayHoldLexicons else { return }
+        learnedCorrections = corrections
+        addressLexicon = nil
         coordinator.updateLearnedCorrections(corrections)
         glideDecoder = nil
         requestedGeneration = nil
@@ -987,6 +1298,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
         guard self.settings != settings else {
             // The safelight came on, or the microphone's shutter closed: no setting says so.
             if let before, before != studio.profile { onFieldChange?(false) }
+            // Nor that notes are being taken, or that the field is one for code.
+            let traits = traitsInField(field.traits)
+            if traits != coordinator.traits {
+                let now = Self.now()
+                finish(coordinator.handleTraitsChanged(traits, now: now), now: now, isLocalEdit: false)
+            }
             return
         }
         isAdaptingToField = true
@@ -1010,12 +1327,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
                 refreshSentences(always: true)
             }
         }
+        syncFieldPlan(profile)
         return profile.applied(to: chosenSettings)
     }
 
     /// What the Studio reads by itself has arrived.
     func studioDidReload(movesKeys: Bool) {
         let before = settings
+        addressLexicon = nil
         resolveFieldProfile()
         syncSoundConditions()
         // A change of settings has told the deck already.
@@ -1084,7 +1403,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         syncFaultLines()
         let now = Self.now()
         let result = coordinator.handleTraitsChanged(
-            Self.effectiveTraits(field.traits, settings: settings), now: now
+            traitsInField(field.traits), now: now
         )
         onFieldChange?(false)
         requestedGeneration = nil
@@ -1112,8 +1431,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         // A field that did not say what it is may be a password's: nothing is offered there.
         macDraft.setField(newField.hasTraits ? newField.traits : nil)
+        if documentChanged { incoming.fieldDidChange() }
+        incoming.setField(newField.hasTraits ? newField.traits : nil, contentType: newField.contentType)
 
-        let traits = Self.effectiveTraits(newField.traits, settings: settings)
+        let traits = traitsInField(newField.traits)
+        if traits.policy.isRestricted { dropLexicons() }
         if traits.isSecureTextEntry {
             newestGeneration.invalidate()
             checker.forget()
@@ -1148,12 +1470,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
         studio.textDidChange(result, isLocalEdit: isLocalEdit, now: now)
         if isLocalEdit, result.events.contains(where: Self.changesText) {
             macDraft.passOver()
+            incoming.stepBack()
             onLocalEdit?()
         }
         onResult?(result, now)
         if result.needsReconcileRetry {
             scheduleReconcileRetry()
         }
+        if coordinator.ink.isTidying { checkInk(in: 0.12) }
         return result
     }
 
@@ -1164,7 +1488,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
              .undidAutoPeriod, .undidSmartDash, .glideInserted, .glideReplaced, .undidGlide,
              .sweepDeleted, .sweepRestored, .sweepUndone:
             return true
-        case .deferredBackspace, .backspaceStopped, .cursorMoved, .shiftChanged, .wiped, .ignored:
+        case .deferredBackspace, .backspaceStopped, .cursorMoved, .shiftChanged, .wiped, .ignored,
+             .inkStaged, .inkLanded, .inkDiscarded:
             return false
         }
     }
@@ -1192,6 +1517,23 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// after a Delete swipe) is shown at once and nothing is worked out in its place: it
     /// is there with the predictive bar switched off, too.
     private func refreshQuickType() {
+        let completions = completionsForField()
+        if !completions.isEmpty {
+            let generation = coordinator.editGeneration
+            // The likeliest is in the middle, where the bar has its best guess.
+            fieldCompletions = [completions.count > 2 ? completions[2] : nil, completions[0], completions.count > 1 ? completions[1] : nil]
+            newestGeneration.set(generation)
+            requestedGeneration = generation
+            displayedGeneration = generation
+            let slots = fieldCompletions.map { $0.map { YapQuickTypeCandidate(text: $0.text, kind: .completion) } }
+            let state = YapQuickTypeBarState(verbatim: slots[0], primary: slots[1], secondary: slots[2])
+            if quickType != state { quickType = state }
+            return
+        }
+        if !fieldCompletions.isEmpty {
+            fieldCompletions = []
+            requestedGeneration = nil
+        }
         if isDeckActive, let pinned = coordinator.pinnedQuickType {
             let generation = coordinator.editGeneration
             newestGeneration.set(generation)

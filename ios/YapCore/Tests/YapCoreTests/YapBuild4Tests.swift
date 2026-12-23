@@ -134,10 +134,14 @@ final class YapBuild4Tests: XCTestCase {
     // MARK: - Pending Dictation Delivery
 
     private let asked = Date(timeIntervalSince1970: 1_800_000_000)
+    /// A field that said it is no private one. Nothing goes into any other.
+    private let plain = YapTextTraitsFingerprint(
+        keyboardType: 0, returnKeyType: 0, autocapitalizationType: 2, sensitivity: .ordinary
+    )
 
     func testDictationIsInsertedInTheFieldItWasAskedFor() {
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "", at: asked)
-        let current = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "", at: asked.addingTimeInterval(8))
+        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "", traits: plain, at: asked)
+        let current = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "", traits: plain, at: asked.addingTimeInterval(8))
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(
                 anchor: anchor,
@@ -151,8 +155,8 @@ final class YapBuild4Tests: XCTestCase {
 
     func testDictationIsNeverInsertedIntoADifferentField() {
         // Two empty message fields look exactly the same, apart from their identifier.
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "", at: asked)
-        let other = YapDocumentAnchor(documentID: documentB, contextBeforeInput: "", at: asked.addingTimeInterval(8))
+        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "", traits: plain, at: asked)
+        let other = YapDocumentAnchor(documentID: documentB, contextBeforeInput: "", traits: plain, at: asked.addingTimeInterval(8))
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(
                 anchor: anchor,
@@ -164,8 +168,8 @@ final class YapBuild4Tests: XCTestCase {
         )
 
         // Different text in front of the cursor, too.
-        let elsewhere = YapDocumentAnchor(documentID: documentB, contextBeforeInput: "Dear landlord, about the rent", at: asked)
-        let reply = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "Sounds good, see you at", at: asked)
+        let elsewhere = YapDocumentAnchor(documentID: documentB, contextBeforeInput: "Dear landlord, about the rent", traits: plain, at: asked)
+        let reply = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "Sounds good, see you at", traits: plain, at: asked)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: reply, current: elsewhere, completedAt: asked, now: asked),
             .askFirst(.documentChanged)
@@ -173,7 +177,7 @@ final class YapBuild4Tests: XCTestCase {
     }
 
     func testStaleDictationAlwaysAsksEvenInTheSameField() {
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "Sounds good, see you at", at: asked)
+        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "Sounds good, see you at", traits: plain, at: asked)
         let completedAt = asked.addingTimeInterval(5)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(
@@ -198,7 +202,7 @@ final class YapBuild4Tests: XCTestCase {
     }
 
     func testDictationWithNoKnownOriginAsksFirst() {
-        let current = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "Hello", at: asked)
+        let current = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "Hello", traits: plain, at: asked)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: nil, current: current, completedAt: asked, now: asked),
             .askFirst(.unverifiable)
@@ -208,27 +212,27 @@ final class YapBuild4Tests: XCTestCase {
     func testSameTextBeforeTheCursorStandsInForAMissingIdentifier() {
         let text = "Sounds good, see you at"
         // The keyboard came back in a new process and iOS handed out a new identifier.
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: text, at: asked)
-        let returned = YapDocumentAnchor(documentID: documentB, contextBeforeInput: text, at: asked)
+        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: text, traits: plain, at: asked)
+        let returned = YapDocumentAnchor(documentID: documentB, contextBeforeInput: text, traits: plain, at: asked)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: anchor, current: returned, completedAt: asked, now: asked),
             .insert
         )
 
         // No identifier at all, same text.
-        let unnamed = YapDocumentAnchor(documentID: nil, contextBeforeInput: text, at: asked)
+        let unnamed = YapDocumentAnchor(documentID: nil, contextBeforeInput: text, traits: plain, at: asked)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: unnamed, current: unnamed, completedAt: asked, now: asked),
             .insert
         )
 
         // A couple of characters prove nothing.
-        let short = YapDocumentAnchor(documentID: nil, contextBeforeInput: "Hi", at: asked)
+        let short = YapDocumentAnchor(documentID: nil, contextBeforeInput: "Hi", traits: plain, at: asked)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: short, current: short, completedAt: asked, now: asked),
             .askFirst(.unverifiable)
         )
-        let empty = YapDocumentAnchor(documentID: nil, contextBeforeInput: nil, at: asked)
+        let empty = YapDocumentAnchor(documentID: nil, contextBeforeInput: nil, traits: plain, at: asked)
         XCTAssertEqual(
             YapPendingDeliveryLogic.decide(anchor: empty, current: empty, completedAt: asked, now: asked),
             .askFirst(.unverifiable)
@@ -237,7 +241,7 @@ final class YapBuild4Tests: XCTestCase {
 
     func testDocumentAnchorKeepsAHashAndNeverTheText() throws {
         let secret = "my bank PIN is 4471 and the door code is"
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: secret, at: asked)
+        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: secret, traits: plain, at: asked)
         XCTAssertEqual(anchor.contextLength, secret.count)
         XCTAssertNotNil(anchor.contextHash)
 
