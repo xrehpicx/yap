@@ -25,6 +25,23 @@ final class HUD {
         /// Parked tail or live take just landed cleanly — one soft pulse, then hides after 0.6 s.
         case landed
         case message(symbol: String, title: String, detail: String? = nil)
+
+        /// Whether this belongs beside the text it is about. Everything else keeps to the bottom.
+        var followsCaret: Bool {
+            switch self {
+            case .listening, .transcribing, .landed: return true
+            case .speaking, .copyPrompt, .parked, .message: return false
+            }
+        }
+    }
+
+    /// Where the pill is: at the bottom of the display in use, or beside the text caret.
+    private enum Anchor: Equatable {
+        case bottom
+        /// The caret is being looked for. What is shown meanwhile waits for the answer, so the pill
+        /// never appears in one place and jumps to another.
+        case finding(token: UInt64)
+        case caret(CaretPlacement)
     }
 
     enum LiveTypingHUDState: Equatable, Sendable {
@@ -259,8 +276,13 @@ final class HUD {
         case readAloudStartup(startedAt: TimeInterval)
     }
 
-    private let model = HUDModel()
+    let model = HUDModel()
     let panel: NSPanel
+    static let bottomSize = CGSize(width: 360, height: 76)
+    static let caretSize = CGSize(width: 420, height: 64)
+    private var anchor = Anchor.bottom
+    private var anchorToken: UInt64 = 0
+    private var waiting: Content?
     private var hideWorkItem: DispatchWorkItem?
     private var activeLatencyPhase: LatencyPhase?
     private var latencyCheckWorkItems: [DispatchWorkItem] = []
@@ -273,7 +295,7 @@ final class HUD {
 
     init() {
         panel = HUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 76),
+            contentRect: NSRect(origin: .zero, size: Self.bottomSize),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -284,20 +306,99 @@ final class HUD {
         let host = FirstClickHostingView(rootView: HUDView(model: model))
         host.sizingOptions = []
         panel.contentView = host
-        FloatingOverlaySpaces.shared.adopt(panel, as: .chip) { [weak self] in self?.placeOnActiveScreen() }
+        // Another Desktop, or other displays: the caret is not where it was.
+        FloatingOverlaySpaces.shared.adopt(panel, as: .chip) { [weak self] in self?.releaseCaret() }
     }
 
-    /// The pill sits at the bottom of whichever display the user is working on.
-    private func placeOnActiveScreen() {
+    /// The pill sits at the bottom of whichever display the user is working on, unless it is
+    /// beside the text caret.
+    private func place() {
+        if case .caret(let placement) = anchor {
+            model.placement = placement
+            if panel.frame != placement.frame { panel.setFrame(placement.frame, display: true) }
+            return
+        }
+        model.placement = nil
         guard let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame else { return }
-        let origin = NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 6)
-        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        let frame = NSRect(
+            origin: NSPoint(x: visible.midX - Self.bottomSize.width / 2, y: visible.minY + 6), size: Self.bottomSize)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+
+    // MARK: Beside the text caret
+
+    var isAtCaret: Bool {
+        if case .caret = anchor { return true }
+        return false
+    }
+
+    /// Holds the next recording pill back until `resolveCaret` says where it goes.
+    func findCaret() -> UInt64 {
+        anchorToken &+= 1
+        anchor = .finding(token: anchorToken)
+        waiting = nil
+        model.words = ""
+        return anchorToken
+    }
+
+    /// Shows what was held back beside the caret, or at the bottom when `placement` is nil. Only the
+    /// first answer to the latest search counts. True when the pill is at the caret.
+    @discardableResult
+    func resolveCaret(_ token: UInt64, placement: CaretPlacement?) -> Bool {
+        guard anchor == .finding(token: token) else { return false }
+        anchor = placement.map { .caret($0) } ?? .bottom
+        guard let content = waiting else {
+            // Hidden again before the caret was found.
+            anchor = .bottom
+            return false
+        }
+        waiting = nil
+        show(content)
+        return isAtCaret
+    }
+
+    /// Follows the caret to another line. Small steps along the line are left alone.
+    func moveCaret(to placement: CaretPlacement) {
+        guard case .caret(let current) = anchor, model.content?.followsCaret == true else { return }
+        let moved = abs(current.frame.minY - placement.frame.minY) > 3
+            || abs(current.frame.minX - placement.frame.minX) > 120 || current.side != placement.side
+        guard moved else { return }
+        anchor = .caret(placement)
+        place()
+    }
+
+    /// Puts the pill back at the bottom of the screen, without the words heard so far.
+    func releaseCaret() {
+        model.words = ""
+        anchor = .bottom
+        // A pill on its way out finishes where it is.
+        if model.content != nil { place() }
+        if let content = waiting {
+            waiting = nil
+            show(content)
+        }
+    }
+
+    /// The last words heard, shown only beside the caret.
+    func showWords(_ words: String) {
+        guard isAtCaret, model.words != words else { return }
+        model.words = words
     }
 
     func show(_ content: Content) {
         hideWorkItem?.cancel()
+        if content.followsCaret {
+            if case .finding = anchor {
+                waiting = content
+                return
+            }
+        } else {
+            anchor = .bottom
+            waiting = nil
+            model.words = ""
+        }
         // Also while it is showing: the user may have moved to another display since.
-        placeOnActiveScreen()
+        place()
         if !panel.isVisible || !panel.isOnActiveSpace { panel.orderFrontRegardless() }
         // Clicks pass through the pill except when it has interactive buttons.
         let isInteractive: Bool
@@ -389,6 +490,7 @@ final class HUD {
 
     func hide(after delay: TimeInterval = 0) {
         hideWorkItem?.cancel()
+        waiting = nil
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if let fallback = self.idleFallback?() {
@@ -400,7 +502,10 @@ final class HUD {
             self.updatePressureMonitoring(for: nil)
             // Let the exit animation finish before taking the window off screen.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                if self.model.content == nil { self.panel.orderOut(nil) }
+                guard self.model.content == nil else { return }
+                self.panel.orderOut(nil)
+                if self.isAtCaret { self.anchor = .bottom }
+                self.model.words = ""
             }
         }
         hideWorkItem = work
@@ -426,6 +531,10 @@ final class HUDModel: ObservableObject {
     @Published var resourcePressureReason: String?
     @Published var liveTypingState: HUD.LiveTypingHUDState = .listening
     @Published var liveWordNudgeToken: UInt64 = 0
+    /// Set while the pill is beside the text caret.
+    @Published var placement: CaretPlacement?
+    /// The last words heard, not final. Empty at the bottom of the screen.
+    @Published var words = ""
     var levelProvider: (() -> Float)?
     var waveformProvider: (() -> [Float])?
     var onStop: (() -> Void)?
@@ -458,20 +567,42 @@ enum Palette {
 
 struct HUDView: View {
     @ObservedObject var model: HUDModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        let placement = model.placement
+        ZStack(alignment: placement?.alignment ?? .bottom) {
             if let content = model.content {
                 Pill(content: content, model: model)
-                    .transition(
-                        .asymmetric(
-                            insertion: .scale(scale: 0.4, anchor: .bottom).combined(with: .opacity),
-                            removal: .scale(scale: 0.85, anchor: .bottom).combined(with: .opacity)))
+                    .transition(placement.map { $0.transition(reduceMotion: reduceMotion) } ?? Self.bottomTransition)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .padding(.bottom, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: placement?.alignment ?? .bottom)
+        .padding(.top, placement?.side == .below ? CaretPlacement.margin : 0)
+        .padding(.bottom, placement.map { $0.side == .above ? CaretPlacement.margin : 0 } ?? 18)
         .animation(.spring(response: 0.32, dampingFraction: 0.78), value: model.content)
+    }
+
+    private static let bottomTransition = AnyTransition.asymmetric(
+        insertion: .scale(scale: 0.4, anchor: .bottom).combined(with: .opacity),
+        removal: .scale(scale: 0.85, anchor: .bottom).combined(with: .opacity))
+}
+
+extension CaretPlacement {
+    var alignment: Alignment {
+        switch (side, edge) {
+        case (.below, .leading): return .topLeading
+        case (.below, .trailing): return .topTrailing
+        case (.above, .leading): return .bottomLeading
+        case (.above, .trailing): return .bottomTrailing
+        }
+    }
+
+    /// Grows out of the caret, and shrinks back into it as the text lands.
+    func transition(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        let caret = UnitPoint(x: edge == .leading ? 0 : 1, y: side == .below ? 0 : 1)
+        return .scale(scale: 0.15, anchor: caret).combined(with: .opacity)
     }
 }
 
@@ -557,6 +688,16 @@ private struct Pill: View {
                     )
                     .padding(.leading, -4)
                     .transition(.opacity)
+                }
+                if speakingState == nil, !model.words.isEmpty {
+                    // Not final: what is pasted may differ, so it is drawn lighter than text.
+                    Text(model.words)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(ink.opacity(0.72))
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
                 }
                 if !(speakingState?.finished ?? false), let pressureReason = model.resourcePressureReason {
                     ResourcePressureIndicator(reason: pressureReason, scheme: scheme)
@@ -697,6 +838,7 @@ private struct Pill: View {
         .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.16), radius: 12, y: 5)
         .padding(.horizontal, 10)
         .animation(.easeInOut(duration: 0.22), value: model.resourcePressureReason)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.words)
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.24, dampingFraction: 0.82), value: model.liveTypingState)
     }
 }

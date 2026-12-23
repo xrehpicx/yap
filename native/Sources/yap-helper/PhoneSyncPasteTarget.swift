@@ -159,7 +159,7 @@ extension PhoneSyncPasteEnvironment {
     }
 }
 
-/// Reads the focused element through the accessibility API. Main thread only.
+/// Reads the focused element through the accessibility API. Each one is used from one thread only.
 final class PhoneSyncPasteProbe: @unchecked Sendable {
     /// How long a Chromium or Electron app gets to build its accessibility tree after first
     /// being asked for it.
@@ -174,7 +174,10 @@ final class PhoneSyncPasteProbe: @unchecked Sendable {
 
     /// The focused element and what it says about itself. `element` is nil while an app that was
     /// only just asked to describe itself has not said what is focused.
-    func focus(front: PhoneSyncPasteApp) -> (element: AXUIElement?, description: PhoneSyncPasteElement)? {
+    /// `known` is described instead of asking the system what is focused.
+    func focus(
+        front: PhoneSyncPasteApp, element known: AXUIElement? = nil
+    ) -> (element: AXUIElement?, description: PhoneSyncPasteElement)? {
         var result = PhoneSyncPasteElement()
         let frontApp = NSRunningApplication(processIdentifier: front.pid)
         result.inWebEngine = frontApp.map(ScreenContext.isElectronOrChromium) ?? false
@@ -183,7 +186,7 @@ final class PhoneSyncPasteProbe: @unchecked Sendable {
             ScreenContext.enableElectronAccessibility(pid: front.pid)
             result.settling = isSettling(front.pid)
         }
-        guard let element = Self.focused(front) else { return result.settling ? (nil, result) : nil }
+        guard let element = known ?? Self.focused(front) else { return result.settling ? (nil, result) : nil }
         AXUIElementSetMessagingTimeout(element, Self.messagingTimeout)
 
         var pids = [front.pid]

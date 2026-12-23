@@ -157,6 +157,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let quickRecapController = QuickRecapController()
     /// The floating camera, screen-region and drop panel. Its camera runs only while it is open.
     private let quickCaptureController = QuickCaptureController()
+    /// Puts the dictation pill beside the text caret while a take is recorded.
+    private lazy var caretCapsule = CaretCapsule(hud: hud)
+    private lazy var rewriteCapsule = SelectionRewriteCapsule()
+    private lazy var scanToCursor = ScanToCursorController(trailing: { [weak self] in self?.config.trailingSpace == true ? " " : "" })
+    /// The field that had the keyboard when Quick Capture opened and took it.
+    private var fieldBeforeQuickCapture: RetainedCaretTarget?
     /// On-demand ASR of audio Ambient has not committed yet; idle until Quick Catch-Up opens.
     private var quickRecapLiveTail: QuickRecapLiveTailTranscriber?
     private let editObserver = EditObserver()
@@ -225,6 +231,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 restoreNarrationAfterDictation()
                 onUpdater { $0.notifyIdle() }
             }
+            // No more words are looked for once the keys are up: the recognizer has the take to finish.
+            if case .recording = phase {} else if case .recording = oldValue { caretCapsule.end() }
             if case .recording(_, handsFree: true) = phase { handsFreeTake.set(true) } else { handsFreeTake.set(false) }
             syncAmbientDictationFlag()
         }
@@ -329,7 +337,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             meetingBookmarkSpec: parseOptionalHotkey(config.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
             meetingNoteSpec: parseOptionalHotkey(config.meetingNoteHotkey, name: "meetingNoteHotkey"),
             speakImageSpec: speakImageSpec,
-            recapSpec: recapSpec)
+            recapSpec: recapSpec,
+            rewriteSelectionSpec: parseOptionalHotkey(config.rewriteSelectionHotkey, name: "rewriteSelectionHotkey"),
+            scanToCursorSpec: parseOptionalHotkey(config.scanToCursorHotkey, name: "scanToCursorHotkey"))
         if let display = speakImageSpec?.displayName {
             speakImageController.updateShortcutDisplay(display)
         }
@@ -388,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         speaker.onFirstAudio = { [weak self] in
             self?.hud.notifyReadAloudAudioStarted()
         }
+        configureCaretTools()
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
         hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }
@@ -613,6 +624,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self?.ambientSearch?.reset()
                     self?.meetingSearch.reset()
                     self?.liveTyper.handleAppSwitch(toPID: newPID)
+                    self?.caretCapsule.appActivated(pid: newPID)
+                    if self?.rewriteCapsule.isActive == true { self?.rewriteCapsule.dismiss() }
                 }
             }
         }
@@ -1419,12 +1432,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func makeHotkeyMonitor(
         specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil,
         meetingBookmarkSpec: HotkeySpec? = nil, meetingNoteSpec: HotkeySpec? = nil,
-        speakImageSpec: HotkeySpec? = nil, recapSpec: HotkeySpec? = nil
+        speakImageSpec: HotkeySpec? = nil, recapSpec: HotkeySpec? = nil,
+        rewriteSelectionSpec: HotkeySpec? = nil, scanToCursorSpec: HotkeySpec? = nil
     ) -> HotkeyMonitor {
         let monitor = HotkeyMonitor(
             specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
             meetingBookmarkSpec: meetingBookmarkSpec, meetingNoteSpec: meetingNoteSpec,
-            speakImageSpec: speakImageSpec, recapSpec: recapSpec)
+            speakImageSpec: speakImageSpec, recapSpec: recapSpec,
+            rewriteSelectionSpec: rewriteSelectionSpec, scanToCursorSpec: scanToCursorSpec)
         // Read inside the event tap (main run loop): a plain Bool, so it costs nothing.
         monitor.isMeetingActive = { [weak self] in self?.meetingController.isRecording ?? false }
         monitor.onMeetingBookmark = { [weak self] in
@@ -1438,6 +1453,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         monitor.onRecapToggle = { [weak self] in
             DispatchQueue.main.async { self?.toggleQuickRecapFromHotkey() }
+        }
+        monitor.onRewriteSelection = { [weak self] in
+            DispatchQueue.main.async { self?.rewriteSelection() }
+        }
+        monitor.onScanToCursor = { [weak self] in
+            DispatchQueue.main.async { self?.toggleScanToCursor() }
+        }
+        monitor.onReturn = { [weak self] in
+            guard let self, self.rewriteCapsule.isReady else { return false }
+            DispatchQueue.main.async { self.rewriteCapsule.accept() }
+            return true
         }
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
@@ -1455,7 +1481,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.returnDuringTake = true
             if self.liveTyper.isListeningOrActive { self.liveTyper.cancel() }
         }
-        monitor.onKeyPassedThrough = { [weak self] key in self?.sendTimer.keyPressed(key) }
+        monitor.onKeyPassedThrough = { [weak self] key in
+            self?.sendTimer.keyPressed(key)
+            // Typing on is an answer too: the text the rewrite was for is being changed.
+            if !key.isSynthetic, self?.rewriteCapsule.isActive == true {
+                DispatchQueue.main.async { self?.rewriteCapsule.dismiss() }
+            }
+        }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -1572,6 +1604,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.meetingNoteHotkey != normalized.meetingNoteHotkey
             || previous.speakImageHotkey != normalized.speakImageHotkey
             || previous.recapHotkey != normalized.recapHotkey
+            || previous.rewriteSelectionHotkey != normalized.rewriteSelectionHotkey
+            || previous.scanToCursorHotkey != normalized.scanToCursorHotkey
         {
             let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
@@ -1587,7 +1621,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 meetingBookmarkSpec: parseOptionalHotkey(normalized.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
                 meetingNoteSpec: parseOptionalHotkey(normalized.meetingNoteHotkey, name: "meetingNoteHotkey"),
                 speakImageSpec: speakImageSpec,
-                recapSpec: recapSpec)
+                recapSpec: recapSpec,
+                rewriteSelectionSpec: parseOptionalHotkey(normalized.rewriteSelectionHotkey, name: "rewriteSelectionHotkey"),
+                scanToCursorSpec: parseOptionalHotkey(normalized.scanToCursorHotkey, name: "scanToCursorHotkey"))
             if let display = speakImageSpec?.displayName {
                 speakImageController.updateShortcutDisplay(display)
             }
@@ -2003,6 +2039,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             editObserver.cancel()
             sendTimer.cancel()
             if case .recording = phase { cancelRecording() }
+            rewriteCapsule.dismiss()
+            scanToCursor.hide()
             hotkey.stop()
             state.hotkeyActive = false
             recorder.keepsPrepared = false
@@ -2689,6 +2727,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             return true
         }
+        if rewriteCapsule.isActive {
+            DispatchQueue.main.async { [weak self] in self?.rewriteCapsule.dismiss() }
+            return true
+        }
         if speakImageController.isActive {
             DispatchQueue.main.async { [weak self] in
                 _ = self?.speakImageController.dismissIfActive()
@@ -2712,6 +2754,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if hud.isShowingSpeakerReplay {
             DispatchQueue.main.async { [weak self] in self?.hud.hide() }
+            return true
+        }
+        // Last: the scan panel stays open while its lines are inserted, also through a dictation.
+        if scanToCursor.isActive {
+            DispatchQueue.main.async { [weak self] in self?.scanToCursor.hide() }
             return true
         }
         return false
@@ -2767,8 +2814,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         sendTimer.started(at: sendStart)
         if handsFree { scheduleHandsFreeLimit() }
         if click { playSound(.press) }
+        rewriteCapsule.dismiss()
         if config.hud {
             hud.updateLiveTypingState(.listening)
+            if config.anchorPillAtCaret {
+                let app = NSWorkspace.shared.frontmostApplication
+                caretCapsule.begin(pid: app?.processIdentifier, bundleID: app?.bundleIdentifier, words: capsuleWords())
+            } else {
+                hud.releaseCaret()
+            }
             hud.show(.listening(handsFree: handsFree, canSwitchToMeeting: handsFree && !meetingController.isRecording))
         }
         refresh()
@@ -2790,6 +2844,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             preparedDelivery = Inserter.prepare(config: config)
         }
         captureInsertionContextForCurrentTake()
+    }
+
+    /// The last words heard, for the pill at the caret. Nothing here is ever pasted. The recognizer
+    /// is asked only while the user is speaking: in a pause it belongs to the pass that is.
+    private func capsuleWords() -> (@Sendable () async -> String?)? {
+        guard let transcriber, state.modelReady, let takeID = activeStreamingTakeID else { return nil }
+        // Words typed as they are spoken are already in the field.
+        let liveTyper = liveTyper
+        let typesLive: @Sendable () async -> Bool = { await MainActor.run { liveTyper.isSessionActive } }
+        if transcriber.model.isStreaming {
+            return { await typesLive() ? nil : await transcriber.committedStreamingText(generation: takeID) }
+        }
+        let recorder = recorder, speculation = speculation, screenBox = screenVocabBox
+        return {
+            guard await !typesLive() else { return nil }
+            let timeline = recorder.captureTimeline
+            guard timeline.heard, timeline.totalSeconds >= 0.4 else { return nil }
+            if let known = speculation.livePartial(
+                take: takeID, timeline: timeline, screenVersion: screenBox.snapshot().version)
+            {
+                return known.isEmpty ? nil : known
+            }
+            guard timeline.totalSeconds - timeline.loudEndSeconds < 0.12, !Task.isCancelled else { return nil }
+            let samples = SpeechOnset.trimmingLead(Recorder.resample(CapsuleWords.tail(of: recorder.snapshotRaw().segments)))
+            guard samples.count >= Int(Recorder.targetSampleRate * 0.3), !Task.isCancelled else { return nil }
+            let heard = try? await transcriber.transcribe(samples)
+            return heard?.isEmpty == false ? heard : nil
+        }
     }
 
     private func startLiveTypingSessionIfEligible() {
@@ -4460,6 +4542,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             capture.toolTip = "Snap the camera, grab part of the screen or drop files into what is being recorded"
             menu.addItem(capture)
         }
+        if !config.paused {
+            let scanKeys = store?.scanToCursorHotkeyDisplay.map { " (\($0))" } ?? ""
+            let scan = menuItem(
+                scanToCursor.isVisible ? "Close Scan to Cursor" : "Scan to Cursor…\(scanKeys)",
+                symbol: "text.viewfinder", action: #selector(toggleScanToCursor))
+            scan.toolTip = "Read text with your Mac’s or iPhone’s camera and insert it where you are typing"
+            menu.addItem(scan)
+            let rewriteKeys = store?.rewriteSelectionHotkeyDisplay.map { " (\($0))" } ?? ""
+            let rewrite = menuItem(
+                "Rewrite Selection\(rewriteKeys)", symbol: "wand.and.stars", action: #selector(rewriteSelection))
+            rewrite.isEnabled = phase.isIdle
+            rewrite.toolTip = "Polish the selected text with local AI and preview it before it is replaced"
+            menu.addItem(rewrite)
+        }
 
         if config.ambientEnabled {
             menu.addItem(.separator())
@@ -5610,6 +5706,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func toggleQuickCaptureFromMenu() {
         guard let store else { return }
         quickCaptureController.toggle(store: store)
+    }
+
+    // MARK: - Rewrite Selection and Scan to Cursor
+
+    private func configureCaretTools() {
+        rewriteCapsule.onOutcome = { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .replaced: break
+            case .copied(let refusal):
+                self.hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: refusal.reason, for: 2.6)
+            case .unchanged:
+                self.hud.flash(symbol: "text.badge.checkmark", "No changes suggested")
+            case .failed(let reason):
+                self.hud.flash(symbol: "exclamationmark.triangle.fill", reason, for: 2.2)
+            }
+        }
+        quickCaptureController.onWillShow = { [weak self] in
+            guard let self else { return }
+            self.scanToCursor.hide()
+            self.fieldBeforeQuickCapture = nil
+            self.scanToCursor.currentTarget { [weak self] in self?.fieldBeforeQuickCapture = $0 }
+        }
+        quickCaptureController.onScanText = { [weak self] in
+            // A beat for the keyboard to go back to the app in front.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self?.openScanToCursor() }
+        }
+    }
+
+    @objc private func rewriteSelection() {
+        guard !config.paused, phase.isIdle else { return }
+        if rewriteCapsule.isActive {
+            rewriteCapsule.dismiss()
+            return
+        }
+        rewriteCapsule.begin(atCaret: config.anchorPillAtCaret)
+    }
+
+    @objc private func toggleScanToCursor() {
+        guard !config.paused else { return }
+        if scanToCursor.isActive {
+            scanToCursor.hide()
+            return
+        }
+        fieldBeforeQuickCapture = nil
+        openScanToCursor()
+    }
+
+    private func openScanToCursor() {
+        guard !config.paused else { return }
+        let fallback = fieldBeforeQuickCapture
+        fieldBeforeQuickCapture = nil
+        // One camera at a time.
+        if quickCaptureController.isVisible { quickCaptureController.hide() }
+        var live: (label: String, attach: (String) -> Void)?
+        if let store, config.ambientEnabled || meetingController.isRecording {
+            live = (store.attachmentTargetLabel, { [weak store] text in
+                guard let store else { return }
+                store.attachments.attach(
+                    data: Data(text.utf8), fileExtension: "txt", as: .droppedFile, target: store.liveAttachmentTarget,
+                    displayName: Self.truncated(text, to: 40))
+            })
+        }
+        scanToCursor.open(fallback: fallback, live: live)
     }
 
     @objc private func stopMeetingFromMenu() {

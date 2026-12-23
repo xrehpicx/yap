@@ -2254,6 +2254,37 @@ final class AppStore: ObservableObject {
     var meetingNoteHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingNoteHotkey) }
     var speakImageHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.speakImageHotkey) }
     var recapHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.recapHotkey) }
+    var rewriteSelectionHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.rewriteSelectionHotkey) }
+    var scanToCursorHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.scanToCursorHotkey) }
+
+    /// Sets one of the shortcuts that are off until the user picks keys for them.
+    func setActionHotkey(_ spec: String, _ field: WritableKeyPath<Config, String?>) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearActionHotkey(field)
+            return
+        }
+        do {
+            let parsed = try HotkeySpec.parse(trimmed)
+            if config.hotkeys.contains(where: { HotkeySpec.same($0, parsed.description) }) {
+                hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different shortcut."
+                return
+            }
+            if let conflict = auxHotkeyConflict(parsed.description, ignoring: field) {
+                hotkeyError = "\(parsed.displayName) is already used for \(conflict). Pick a different shortcut."
+                return
+            }
+            hotkeyError = nil
+            updateConfig { $0[keyPath: field] = parsed.description }
+        } catch {
+            hotkeyError = "\(error)"
+        }
+    }
+
+    func clearActionHotkey(_ field: WritableKeyPath<Config, String?>) {
+        hotkeyError = nil
+        updateConfig { $0[keyPath: field] = nil }
+    }
 
     func setRecapHotkey(_ spec: String) {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2340,6 +2371,8 @@ final class AppStore: ObservableObject {
             (\.meetingNoteHotkey, "bookmark + note"),
             (\.speakImageHotkey, "Speak-an-Image"),
             (\.recapHotkey, "Quick Catch-Up"),
+            (\.rewriteSelectionHotkey, "Rewrite Selection"),
+            (\.scanToCursorHotkey, "Scan to Cursor"),
         ]
         for (key, label) in named where key != field {
             if let existing = config[keyPath: key], HotkeySpec.same(existing, spec) { return label }
@@ -6888,9 +6921,36 @@ private struct SettingsView: View {
                 Text("Quick Catch-Up")
                 Text("Summarize what happened in Ambient or your active meeting over the last 5, 10, or 15 minutes. Supports single or double tap/click.")
             }
+
+            LabeledContent {
+                actionHotkeyField(\.rewriteSelectionHotkey, display: store.rewriteSelectionHotkeyDisplay)
+            } label: {
+                Text("Rewrite Selection")
+                Text("Polish the selected text with local AI and preview it at the caret. Return replaces it, Esc keeps the original.")
+            }
+
+            LabeledContent {
+                actionHotkeyField(\.scanToCursorHotkey, display: store.scanToCursorHotkeyDisplay)
+            } label: {
+                Text("Scan to Cursor")
+                Text("Read printed text with your Mac’s or iPhone’s camera and click a line to insert it where you are typing")
+            }
         } header: {
             Text("Action Shortcuts")
         }
+    }
+
+    private func actionHotkeyField(_ field: WritableKeyPath<Config, String?>, display: String?) -> some View {
+        HotkeyKeysField(
+            keys: display.map { [$0] } ?? [],
+            rawSpecs: store.config[keyPath: field].map { [$0] } ?? [],
+            canAdd: display == nil,
+            allowEmpty: true,
+            emptyAddLabel: "Set shortcut…",
+            onSuspend: { store.onSuspendHotkey?($0) },
+            onRecorded: { spec, _ in store.setActionHotkey(spec, field) },
+            onRemove: { _ in store.clearActionHotkey(field) }
+        )
     }
 
     private var modelSection: some View {
@@ -7137,6 +7197,12 @@ private struct SettingsView: View {
                     Text("Sweeps a subtle golden-amber light wave across each newly typed word.")
                 }
             }
+
+            Toggle(isOn: binding(\.anchorPillAtCaret)) {
+                Text("Anchor Pill at Text Caret")
+                Text("Shows the dictation pill and the words it hears beside your cursor. Where an app doesn’t say where the cursor is, the pill stays at the bottom of the screen.")
+            }
+            .disabled(!store.config.hud)
 
             Toggle("Add a space after each dictation", isOn: binding(\.trailingSpace))
             Toggle("Put my clipboard back after pasting", isOn: binding(\.restoreClipboard))
