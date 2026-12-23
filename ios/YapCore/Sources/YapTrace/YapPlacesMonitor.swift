@@ -61,14 +61,22 @@ public final class YapPlacesMonitor {
 
     /// Starts or stops as the settings and iOS allow.
     public func apply() {
-        let settings = store.settings
-        let mayRun = settings.isOn && settings.places && (source.access == .always || source.access == .whileUsing)
+        let settings = store.settings, isLocked = store.isPrivacyLocked
+        // Started for a visit with the iPhone locked, nobody can say what the settings are. They were
+        // on if visits were being listened to.
+        let isOn = store.isReadable ? settings.isOn && settings.places : store.listensToVisits
+        let mayRun = !isLocked && isOn && (source.access == .always || source.access == .whileUsing)
+        // In `session` nothing is to be found by another launch, so nothing waits for one either.
+        if isLocked || store.isReadable { store.setListensToVisits(mayRun && !settings.isSession) }
         guard mayRun != isRunning else { return }
         isRunning = mayRun
         if mayRun {
             source.start()
         } else {
             source.stop()
+            // The store has ended the stay. What kind of place this is still counts: nobody hears of
+            // it being left.
+            guard !isLocked else { return }
             end(at: now())
             store.setQuiet(until: now().timeIntervalSince1970)
             follow(.record)
@@ -77,9 +85,23 @@ public final class YapPlacesMonitor {
 
     // MARK: - Visits
 
+    /// The settings can be read by now: what could not be told before is.
+    public func catchUp() {
+        guard store.isReadable else { return }
+        apply()
+        for var visit in store.takeHeldVisits() {
+            if let id = YapPlaceAnchor.match(visit.tokens, in: source.anchors()) { visit.name = .named(id) }
+            visited(visit)
+        }
+    }
+
     private func visited(_ visit: YapTraceVisit) {
+        guard isRunning else { return }
+        // However it came on, and also when this is the first to hear of it.
+        guard !store.isPrivacyLocked else { return apply() }
+        guard store.isReadable else { return store.hold(visit) }
         let settings = store.settings
-        guard isRunning, settings.isOn, settings.places else { return }
+        guard settings.isOn, settings.places else { return }
         var place: YapTraceEvent.Place
         var policy = YapTracePlaceName.Policy.record
         let me = identity()
@@ -162,8 +184,9 @@ public final class YapPlacesMonitor {
     /// Names the spot this iPhone is at, or moves a place here. `done` gets false when it cannot say
     /// where it is.
     public func nameHere(_ name: YapTracePlaceName, done: @escaping (Bool) -> Void) {
+        guard !store.isPrivacyLocked else { return done(false) }
         source.whereAmI { [weak self] visit in
-            guard let self, let visit else { return done(false) }
+            guard let self, let visit, !self.store.isPrivacyLocked else { return done(false) }
             self.store.savePlace(name, tokens: visit.tokens)
             if self.isRunning {
                 // From now on. How long it was here before is not known by that name.
@@ -171,6 +194,31 @@ public final class YapPlacesMonitor {
             }
             done(true)
         }
+    }
+}
+
+// MARK: - Pausing Ambient
+
+/// Ambient Listening that ended because of where this iPhone is, until it may go on again.
+public struct YapPlacePause: Equatable, Sendable {
+    /// Arriving ended it, and it has not gone on yet.
+    public private(set) var isPending = false
+
+    public init() {}
+
+    /// Whether Ambient Listening has to end now.
+    public mutating func arrived(at policy: YapTracePlaceName.Policy, isListening: Bool) -> Bool {
+        guard policy == .pause, isListening else { return false }
+        isPending = true
+        return true
+    }
+
+    /// Whether it is to go on now that Yap is open. Never under Privacy Lock, which it waits out: the
+    /// microphone does not come on by itself while somebody has everything hidden.
+    public mutating func opened(at policy: YapTracePlaceName.Policy, isPrivacyLocked: Bool, isListening: Bool) -> Bool {
+        guard isPending, !isPrivacyLocked, policy != .pause else { return false }
+        isPending = false
+        return !isListening
     }
 }
 

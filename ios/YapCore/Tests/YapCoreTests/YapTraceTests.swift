@@ -14,6 +14,16 @@ private final class Clock: @unchecked Sendable {
     func advance(_ by: Double) { lock.withLock { seconds += by } }
 }
 
+private final class Switch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isOn: Bool {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
 private final class Visits: YapPlaceSource {
     var access: YapPlaceAccess = .always
     var anchors: () -> [String: [String]] = { [:] }
@@ -38,10 +48,12 @@ private actor Mac: YapSyncTransport {
     var responses: [YapTraceSyncResponse] = []
     private(set) var requests: [YapTraceSyncRequest] = []
     private(set) var largest = 0
+    private var meanwhile: (@Sendable () -> Void)?
 
-    func answer(_ responses: [YapTraceSyncResponse], status: Int = 200) {
+    func answer(_ responses: [YapTraceSyncResponse], status: Int = 200, meanwhile: (@Sendable () -> Void)? = nil) {
         self.responses = responses
         self.status = status
+        self.meanwhile = meanwhile
     }
 
     func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
@@ -49,6 +61,7 @@ private actor Mac: YapSyncTransport {
         XCTAssertEqual(request.headers["Authorization"], "Bearer token")
         largest = max(largest, request.body.count)
         requests.append(try JSONDecoder().decode(YapTraceSyncRequest.self, from: request.body))
+        meanwhile?()
         guard status == 200 else { return YapHTTPResponse(status: status, body: Data("{}".utf8)) }
         let answer = responses.isEmpty ? YapTraceSyncResponse(macId: "mac", macName: "Mac Studio") : responses.removeFirst()
         return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(answer))
@@ -58,6 +71,8 @@ private actor Mac: YapSyncTransport {
 final class YapTraceTests: XCTestCase {
     private var root: URL!
     private var clock: Clock!
+    /// Privacy Lock as the app's settings have it saved.
+    private var saved: Switch!
     private var calendar = Calendar(identifier: .gregorian)
     private let nine = 1_798_016_400.0 // 2026-12-23 09:00 UTC
     private let phone = YapTraceIdentity(id: "phone", name: "iPhone", deviceClass: .iphone)
@@ -65,14 +80,14 @@ final class YapTraceTests: XCTestCase {
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("yap-trace-\(UUID().uuidString)", isDirectory: true)
         clock = Clock(nine)
+        saved = Switch()
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
     }
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
 
     private func makeStore(isOn: Bool = true, days: Int = 7, places: Bool = true) -> YapTraceStore {
-        let clock = clock!
-        let store = YapTraceStore(root: root, calendar: calendar, now: { clock.date })
+        let store = again()
         store.update {
             $0.isOn = isOn
             $0.retentionDays = days
@@ -82,8 +97,8 @@ final class YapTraceTests: XCTestCase {
     }
 
     private func again() -> YapTraceStore {
-        let clock = clock!
-        return YapTraceStore(root: root, calendar: calendar, now: { clock.date })
+        let clock = clock!, saved = saved!
+        return YapTraceStore(root: root, calendar: calendar, savedPrivacyLock: { saved.isOn }, now: { clock.date })
     }
 
     private func place(_ label: String, _ from: Double, _ to: Double? = nil) -> YapTraceEvent {
@@ -146,14 +161,7 @@ final class YapTraceTests: XCTestCase {
         let store = makeStore()
         store.write([place("Mitte", 0)])
         XCTAssertEqual(try root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
-        // Each file with the protection its use allows, and none of it near the App Group.
         let source = try String(contentsOf: sources.appendingPathComponent("YapTrace/YapTraceStore.swift"), encoding: .utf8)
-        for line in [
-            #""inbox/\(clean.id).json", .completeFileProtectionUnlessOpen"#, #""days/\(name)", .completeFileProtection)"#,
-            #""places.json", .completeFileProtectionUntilFirstUserAuthentication"#, #""forgotten.json", .completeFileProtection)"#,
-        ] {
-            XCTAssertTrue(source.contains(line), line)
-        }
         for word in ["YapSharedStore", "forSecurityApplicationGroupIdentifier", "UserDefaults"] {
             XCTAssertFalse(source.contains(word), word)
         }
@@ -355,6 +363,336 @@ final class YapTraceTests: XCTestCase {
         XCTAssertEqual(blurred.1, 151.21, accuracy: 1e-9)
     }
 
+    // MARK: Files
+
+    private func mode(_ path: String) throws -> Int {
+        try XCTUnwrap(FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(path).path)[.posixPermissions] as? Int)
+    }
+
+    /// One of every file there is.
+    private func filled() -> YapTraceStore {
+        let store = makeStore()
+        store.write([place("Mitte", 0)])
+        store.open()
+        store.write([place("Wedding", 100, 200)])
+        _ = named("Office", in: store)
+        store.forget(ids: ["x"])
+        store.hold(YapTraceVisit(name: .unnamed, tokens: ["t"], arrived: clock.date))
+        XCTAssertEqual(Set(files().keys.map { $0.split(separator: "/")[0] }), [
+            "settings.json", "places.json", "forgotten.json", "days", "visits",
+        ])
+        return store
+    }
+
+    func testEveryFileIsForThisUserAloneAndClosedWhileTheIPhoneIsLocked() throws {
+        let old = umask(0)
+        defer { umask(old) }
+        // A folder from before, open to others.
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        _ = filled()
+        for name in files().keys {
+            XCTAssertEqual(try mode(name), 0o600, name)
+            let file = open(root.appendingPathComponent(name).path, O_RDONLY)
+            defer { close(file) }
+            // A Mac's disk may have no classes. One that has them says which this is.
+            let protection = fcntl(file, F_GETPROTECTIONCLASS)
+            if protection > 0 { XCTAssertEqual(protection, YapTraceFolder.completeUnlessOpen, name) }
+        }
+        for folder in ["", "days", "visits"] { XCTAssertEqual(try mode(folder), 0o700, folder) }
+        XCTAssertEqual(YapTraceFolder.completeUnlessOpen, 2)
+        // Nothing gets round the one way to the disk.
+        let sources = sources.appendingPathComponent("YapTrace")
+        for case let name as String in try XCTUnwrap(FileManager.default.enumerator(atPath: sources.path)) {
+            let source = try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8)
+            for call in ["Data(contentsOf", ".write(to:", "FileManager.default.createDirectory", "UntilFirstUser", ".createFile("] {
+                XCTAssertFalse(source.contains(call), "\(name): \(call)")
+            }
+        }
+    }
+
+    func testALinkInTheirPlaceIsNeitherReadNorWrittenThrough() throws {
+        let store = filled()
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("yap-outside-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let on = Data(#"{"isOn":true,"places":true,"retentionDays":30}"#.utf8)
+        let target = outside.appendingPathComponent("settings.json")
+        try on.write(to: target)
+        let link = root.appendingPathComponent("settings.json")
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let next = again()
+        XCTAssertFalse(next.settings.isOn, "not read through a link")
+        next.update { $0.isOn = false }
+        XCTAssertEqual(try Data(contentsOf: target), on, "nor written")
+        store.update { $0.retentionDays = 7 }
+        store.update { $0.retentionDays = 30 }
+        XCTAssertEqual(try Data(contentsOf: target), on)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), target.path)
+
+        // The same for a folder in it, and for the folder itself.
+        let folder = YapTraceFolder(root: root)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("days"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("days"), withDestinationURL: outside)
+        XCTAssertThrowsError(try folder.write(on, to: "days/2026-12-23.json"))
+        XCTAssertEqual(folder.read("days/settings.json"), .unreadable)
+        XCTAssertEqual(folder.names(in: "days"), [])
+        folder.remove("days")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path), "only the link goes")
+        let door = outside.appendingPathComponent("Trace")
+        try FileManager.default.createSymbolicLink(at: door, withDestinationURL: root)
+        XCTAssertThrowsError(try YapTraceFolder(root: door).write(on, to: "a.json"))
+        XCTAssertThrowsError(try YapTraceFolder(root: door.appendingPathComponent("deeper")).write(on, to: "a.json"))
+        XCTAssertEqual(YapTraceFolder(root: door).read("places.json"), .unreadable)
+        for name in ["../a.json", "days/../../a.json", "", "/a.json", "a/b/c.json"] {
+            XCTAssertThrowsError(try folder.write(on, to: name), name)
+        }
+    }
+
+    func testWhatCannotBeReadIsNotTakenForEmptyOrWrittenOver() throws {
+        _ = filled()
+        let before = files()
+        func all(_ mode: Int) throws {
+            for name in before.keys {
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: root.appendingPathComponent(name).path)
+            }
+        }
+        // As with the iPhone locked.
+        try all(0)
+        let store = again()
+        XCTAssertFalse(store.isReadable)
+        store.open()
+        store.update { $0.isOn = false }
+        store.savePlace(YapTracePlaceName(label: "Gym", rev: 1), tokens: ["g"])
+        store.forget(ids: ["y"])
+        store.forgetAll()
+        try all(0o600)
+        XCTAssertEqual(files(), before)
+        store.open()
+        XCTAssertEqual(store.allEvents.count, 2)
+        XCTAssertEqual(store.places.map(\.name.label), ["Office"])
+        XCTAssertTrue(store.settings.isOn)
+    }
+
+    func testAVisitThatWakesYapWithTheIPhoneLockedIsToldApartLater() throws {
+        let first = makeStore()
+        let clinic = named("Clinic", .never, in: first)
+        _ = named("Office", in: first)
+        let running = monitor(first, Visits())
+        for name in ["settings.json", "places.json"] {
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: root.appendingPathComponent(name).path)
+        }
+        let store = again(), visits = Visits()
+        XCTAssertTrue(store.awaitsVisits)
+        let monitor = monitor(store, visits)
+        XCTAssertTrue(visits.isRunning)
+        clock.advance(20_000)
+        visits.onVisit?(.init(
+            name: .unnamed, tokens: ["t-Office"], arrived: Date(timeIntervalSince1970: nine + 60),
+            left: Date(timeIntervalSince1970: nine + 9_000)))
+        visits.onVisit?(.init(name: .unnamed, tokens: ["t-Clinic"], arrived: Date(timeIntervalSince1970: nine + 10_000)))
+        XCTAssertFalse(files().keys.contains { $0.hasPrefix("inbox/") })
+        for name in ["settings.json", "places.json"] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: root.appendingPathComponent(name).path)
+        }
+        store.open()
+        monitor.catchUp()
+        XCTAssertEqual(store.allEvents.map { $0.place?.label }, ["Office"])
+        XCTAssertEqual(store.allEvents.map(\.end), [nine + 9_000])
+        XCTAssertEqual(monitor.policy, .never)
+        XCTAssertFalse(files().filter { $0.key != "places.json" }.values.contains { $0.contains(clinic) || $0.contains("Clinic") })
+        XCTAssertFalse(files().keys.contains { $0.hasPrefix("visits/") })
+        // Nothing waits for another launch once visits are not listened to, or in `session`.
+        store.update { $0.retentionDays = 0 }
+        monitor.apply()
+        XCTAssertFalse(store.listensToVisits)
+        withExtendedLifetime(running) {}
+    }
+
+    // MARK: Privacy Lock
+
+    func testPrivacyLockEmptiesMemoryAndStopsEveryWrite() throws {
+        let store = makeStore()
+        store.open()
+        let office = named("Office", in: store)
+        let visits = Visits(), monitor = monitor(store, visits)
+        visits.onVisit?(.init(name: .named(office), tokens: ["t"], arrived: Date(timeIntervalSince1970: nine)))
+        clock.advance(600)
+        saved.isOn = true
+        store.setPrivacyLocked(true)
+        monitor.apply()
+        XCTAssertEqual(store.allEvents, [])
+        XCTAssertEqual(store.places, [])
+        XCTAssertNil(store.currentStay)
+        XCTAssertFalse(visits.isRunning)
+        XCTAssertFalse(store.listensToVisits)
+
+        // Not one byte, whoever asks.
+        let before = files()
+        let snap = YapTraceDeviceEvents.Made(type: .snap, ref: "snap", start: nine + 700, end: nine + 700)
+        func everything(_ store: YapTraceStore, _ monitor: YapPlacesMonitor, _ visits: Visits) {
+            store.open()
+            store.write([place("Mitte", 700)])
+            store.reconcile([snap], identity: phone)
+            store.savePlace(YapTracePlaceName(label: "Gym", rev: 1), tokens: ["g"])
+            store.setCurrentStay(place("Mitte", 700))
+            store.setQuiet(from: nine)
+            store.hold(YapTraceVisit(name: .unnamed, tokens: ["t"]))
+            monitor.apply()
+            monitor.catchUp()
+            visits.onVisit?(.init(name: .named(office), tokens: ["t"], arrived: Date(timeIntervalSince1970: nine + 700)))
+            visits.here = .init(name: .unnamed, tokens: ["a"])
+            monitor.nameHere(YapTracePlaceName(label: "Gym", rev: 1)) { XCTAssertFalse($0) }
+            store.prune()
+            XCTAssertNil(store.request(for: "m", identity: phone))
+            XCTAssertFalse(visits.isRunning)
+            XCTAssertEqual(visits.asked, 0)
+            XCTAssertEqual(store.allEvents, [])
+            XCTAssertEqual(store.places, [])
+            XCTAssertEqual(files(), before)
+        }
+        clock.advance(200)
+        everything(store, monitor, visits)
+        // Started with the lock on already: the saved settings say so before anybody else does.
+        let later = Visits(), next = again()
+        everything(next, self.monitor(next, later), later)
+
+        // Off: what there was is back, and nothing is ever noted about the time between.
+        clock.advance(200)
+        saved.isOn = false
+        store.setPrivacyLocked(false)
+        store.open()
+        monitor.catchUp()
+        XCTAssertTrue(visits.isRunning)
+        store.reconcile([snap], identity: phone)
+        XCTAssertEqual(store.allEvents.map { $0.place?.label }, ["Office"])
+        XCTAssertEqual(store.allEvents.map(\.end), [nine + 600], "the stay ended when the lock came on")
+        XCTAssertEqual(store.places.map(\.name.label), ["Office"])
+        store.reconcile([snap, .init(type: .snap, ref: "after", start: nine + 1_001, end: nine + 1_001)], identity: phone)
+        XCTAssertEqual(store.allEvents.compactMap { $0.device?.ref }, ["after"])
+    }
+
+    func testTheSavedLockCountsBeforeAnybodyTellsTheStore() {
+        let store = makeStore()
+        store.open()
+        store.write([place("Mitte", 0, 600)])
+        let visits = Visits(), monitor = monitor(store, visits)
+        saved.isOn = true
+        let before = files()
+        visits.onVisit?(.init(name: .unnamed, tokens: ["a"], arrived: clock.date))
+        store.write([place("Wedding", 700, 800)])
+        XCTAssertEqual(files().filter { $0.key.contains("/") }, before.filter { $0.key.contains("/") })
+        XCTAssertEqual(store.allEvents, [])
+        XCTAssertTrue(store.isPrivacyLocked)
+        XCTAssertFalse(visits.isRunning)
+        // Told that it is off while it is saved as on: it is on.
+        store.setPrivacyLocked(false)
+        XCTAssertTrue(store.isPrivacyLocked)
+        withExtendedLifetime(monitor) {}
+    }
+
+    func testForgettingWorksUnderPrivacyLock() {
+        let store = makeStore()
+        store.open()
+        store.write([place("Mitte", 0, 600)])
+        let office = named("Office", in: store)
+        saved.isOn = true
+        store.setPrivacyLocked(true)
+        clock.advance(700)
+        store.forgetAll()
+        XCTAssertFalse(files().values.contains { $0.contains("Mitte") })
+        XCTAssertEqual(store.allEvents, [])
+        saved.isOn = false
+        store.setPrivacyLocked(false)
+        store.open()
+        XCTAssertEqual(store.allEvents, [])
+        XCTAssertEqual(store.places.map(\.name.id), [office], "named places stay")
+        XCTAssertEqual(store.request(for: "m", identity: phone)?.body.forgottenRanges.count, 1)
+    }
+
+    func testPrivacyLockComingOnDuringASyncTakesNothingInAndAsksNoMore() async {
+        let store = makeStore()
+        store.open()
+        store.write([place("Mitte", 0, 600)])
+        let mac = Mac(), saved = saved!
+        await mac.answer(
+            [YapTraceSyncResponse(macId: "mac", macName: "Mac", cursor: nine + 700, events: [work("Xcode", 0, 700)], more: true)],
+            meanwhile: {
+                saved.isOn = true
+                store.setPrivacyLocked(true)
+            })
+        _ = await exchange(store, mac)
+        var asked = await mac.requests.count
+        XCTAssertEqual(asked, 1)
+        XCTAssertFalse(files().values.contains { $0.contains("Xcode") })
+        let locked = await exchange(store, mac)
+        XCTAssertEqual(locked, .nothingToDo)
+        asked = await mac.requests.count
+        XCTAssertEqual(asked, 1)
+        saved.isOn = false
+        store.setPrivacyLocked(false)
+        store.open()
+        _ = await exchange(store, mac)
+        let last = await mac.requests.last
+        XCTAssertEqual(last?.cursor, 0, "nothing was counted as taken in")
+        XCTAssertEqual(last?.events.count, 1)
+    }
+
+    func testLeavingAPausePlaceUnderPrivacyLockDoesNotBringAmbientBack() {
+        var pause = YapPlacePause()
+        XCTAssertFalse(pause.arrived(at: .never, isListening: true))
+        XCTAssertFalse(pause.arrived(at: .pause, isListening: false))
+        XCTAssertFalse(pause.opened(at: .record, isPrivacyLocked: false, isListening: false), "it was off before")
+        XCTAssertTrue(pause.arrived(at: .pause, isListening: true))
+        XCTAssertFalse(pause.opened(at: .pause, isPrivacyLocked: false, isListening: false), "still there")
+        for _ in 0..<3 {
+            XCTAssertFalse(pause.opened(at: .record, isPrivacyLocked: true, isListening: false))
+            XCTAssertTrue(pause.isPending)
+        }
+        XCTAssertTrue(pause.opened(at: .record, isPrivacyLocked: false, isListening: false))
+        XCTAssertFalse(pause.opened(at: .record, isPrivacyLocked: false, isListening: false), "once")
+    }
+
+    func testAPausePlaceIsStillOneAfterThePrivacyLock() {
+        let store = makeStore()
+        store.open()
+        let home = named("Home", .pause, in: store)
+        let visits = Visits(), monitor = monitor(store, visits)
+        var policies: [YapTracePlaceName.Policy] = []
+        monitor.onPolicy = { policies.append($0) }
+        visits.onVisit?(.init(name: .named(home), tokens: ["t"], arrived: clock.date))
+        saved.isOn = true
+        store.setPrivacyLocked(true)
+        monitor.apply()
+        saved.isOn = false
+        store.setPrivacyLocked(false)
+        monitor.catchUp()
+        XCTAssertEqual(monitor.policy, .pause)
+        XCTAssertEqual(policies, [.pause], "nobody heard of it being left")
+    }
+
+    /// The service cannot be made here. What it does first is read from its source.
+    func testTheServiceFollowsPrivacyLockBeforeAnythingElse() throws {
+        let app = sources.deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: app.appendingPathComponent("Yap/Services/YapTraceService.swift"), encoding: .utf8)
+        func body(_ name: String) throws -> Substring {
+            let start = try XCTUnwrap(source.range(of: "func \(name)"), name).lowerBound
+            return source[start...].components(separatedBy: "\n    }\n")[0][...]
+        }
+        XCTAssertTrue(source.contains("savedPrivacyLock: { YapSharedStore.shared.loadSettings().privacyLockEnabled }"))
+        let start = try body("start(app")
+        let lock = try XCTUnwrap(start.range(of: "$settings.map(\\.privacyLockEnabled)"))
+        XCTAssertLessThan(lock.lowerBound, try XCTUnwrap(start.range(of: "startPlacesIfOn()")).lowerBound)
+        for (name, guarded) in [
+            ("becameActive", "isPrivacyLocked: store.isPrivacyLocked, isListening"), ("startPlacesIfOn", "!store.isPrivacyLocked"),
+            ("nameHere", "!store.isPrivacyLocked"), ("sync(", "guard !store.isPrivacyLocked"),
+            ("letGo", "exchanges.values.forEach { $0.cancel() }"), ("start(app", "!self.store.isPrivacyLocked"),
+        ] {
+            XCTAssertTrue(try body(name).contains(guarded), name)
+        }
+        XCTAssertEqual(source.components(separatedBy: "toggleAmbientListening()").count, 3, "off on arriving, on in becameActive")
+    }
+
     // MARK: What this iPhone made
 
     func testWhatWasMadeIsReferencesOnly() throws {
@@ -417,7 +755,7 @@ final class YapTraceTests: XCTestCase {
     private let endpoint = YapSyncEndpoint(host: "192.168.1.2", port: 8_080)
 
     private func exchange(_ store: YapTraceStore, _ mac: Mac) async -> YapTraceSyncClient.Outcome {
-        await YapTraceSyncClient(transport: mac).exchange(
+        await YapTraceSyncClient(standIn: mac).exchange(
             store: store, mac: "paired", endpoint: endpoint, token: "token", identity: phone)
     }
 
@@ -484,6 +822,74 @@ final class YapTraceTests: XCTestCase {
         _ = await exchange(store, mac)
         let last = await mac.requests.last
         XCTAssertEqual(last?.cursor, 0)
+    }
+
+    /// Everything that goes out over the wire, and a Mac that answers as it is told to.
+    private final class Wire: YapSyncTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [YapHTTPRequest] = []
+        let answer: @Sendable (YapHTTPRequest) -> YapHTTPResponse
+        var requests: [YapHTTPRequest] { lock.withLock { kept } }
+
+        init(answer: @escaping @Sendable (YapHTTPRequest) -> YapHTTPResponse) { self.answer = answer }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            lock.withLock { kept.append(request) }
+            return answer(request)
+        }
+    }
+
+    private struct Pins: YapE2EEPinStoring {
+        struct Broken: Error {}
+        var pinned: Bool? = false
+        func hasPin(_ id: UUID) throws -> Bool {
+            guard let pinned else { throw Broken() }
+            return pinned
+        }
+        func savePin(_ id: UUID) throws { if pinned == nil { throw Broken() } }
+    }
+
+    func testATraceIsNeverSentInTheClear() async throws {
+        let store = makeStore()
+        store.open()
+        store.write([place("Mitte", 0, 600)])
+        _ = named("Office", in: store)
+        let answer = try JSONEncoder().encode(YapTraceSyncResponse(macId: "mac", macName: "Mac"))
+        // A Mac from before encryption, one that says yes to anything, one that says it can and
+        // does not, and one that turns it away.
+        let macs: [@Sendable (YapHTTPRequest) -> YapHTTPResponse] = [
+            { YapHTTPResponse(status: $0.path == "/v1/trace" ? 200 : 404, body: answer) },
+            { _ in YapHTTPResponse(status: 200, body: answer) },
+            { _ in YapHTTPResponse(status: 404, headers: ["x-yap-e2ee": "2"]) },
+            { _ in YapHTTPResponse(status: 401) },
+        ]
+        for (index, mac) in macs.enumerated() {
+            for pinned in [false, true, nil] {
+                for endpoint in [endpoint, YapSyncEndpoint(host: "mac.tailnet.ts.net", port: 8_080)] {
+                    let wire = Wire(answer: mac)
+                    // The transport everything else uses, which would send to such a Mac in the clear.
+                    let transport = YapPhoneSyncE2EETransport(base: wire, pins: Pins(pinned: pinned))
+                    let outcome = await YapTraceSyncClient(sealing: transport).exchange(
+                        store: store, mac: "paired", endpoint: endpoint, token: "token", identity: phone)
+                    guard case .failed = outcome else { return XCTFail("mac \(index), pinned \(String(describing: pinned)): \(outcome)") }
+                    XCTAssertFalse(wire.requests.contains { $0.path == "/v1/trace" }, "\(index)")
+                    for request in wire.requests {
+                        let sent = String(decoding: request.serialized(hostHeader: "mac"), as: UTF8.self)
+                        for word in ["Bearer", "Mitte", "Office", "phone"] { XCTAssertFalse(sent.contains(word), "\(index): \(word)") }
+                    }
+                }
+            }
+        }
+        // It is still there for a Mac that can.
+        XCTAssertEqual(store.request(for: "paired", identity: phone)?.body.events.count, 1)
+        // Without a token there is nothing to seal with, and nothing goes out.
+        let wire = Wire(answer: macs[1])
+        let strict = YapPhoneSyncE2EETransport(base: wire, pins: Pins()).requiringEncryption
+        do {
+            _ = try await strict.send(YapHTTPRequest(method: "POST", path: "/v1/trace"), to: endpoint, timeout: 1)
+            XCTFail("sent without a key")
+        } catch {}
+        XCTAssertEqual(wire.requests.count, 0)
     }
 
     func testForgettingAndPlacesGoBothWaysAndTokensDoNot() async throws {

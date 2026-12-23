@@ -7,7 +7,10 @@ import YapTrace
 /// Ambient Trace in the app: the store, the places, what this iPhone made, and the pages about it.
 ///
 /// Made at launch, also at one iOS makes only to hand over a visit, with no window and maybe with
-/// the iPhone locked. Then nothing is read but the settings and the places.
+/// the iPhone locked. Then nothing can be read, and the visit waits.
+///
+/// Under Privacy Lock none of it runs: no visits, no events of this iPhone, no sync, nothing in
+/// memory. The store asks the saved settings by itself each time, and this follows the switch.
 @MainActor
 final class YapTraceService: ObservableObject {
     static let shared = YapTraceService()
@@ -30,11 +33,13 @@ final class YapTraceService: ObservableObject {
     private weak var app: YapAppModel?
     /// Macs that have no `/v1/trace`, until Yap is started again.
     private var withoutTrace: Set<UUID> = []
-    /// Ambient Listening ended because of where this iPhone is.
-    private var endedByPlace = false
+    private var pause = YapPlacePause()
+    /// What is being told to a Mac, to be called off when Privacy Lock comes on.
+    private var exchanges: [UUID: Task<YapTraceSyncClient.Outcome, Never>] = [:]
 
-    private init(store: YapTraceStore = YapTraceStore()) {
-        self.store = store
+    private init() {
+        // One that cannot be read counts as on.
+        store = YapTraceStore(savedPrivacyLock: { YapSharedStore.shared.loadSettings().privacyLockEnabled })
         settings = store.settings
         places = store.places.map(\.name)
         store.onChange = { [weak self] in
@@ -47,6 +52,11 @@ final class YapTraceService: ObservableObject {
     /// At launch, before iOS hands over what it started Yap for.
     func start(app: YapAppModel) {
         self.app = app
+        // The value comes with the call: a `@Published` property has not changed yet. Before
+        // anything else is started, and in the same turn as the switch from then on.
+        app.$settings.map(\.privacyLockEnabled).removeDuplicates()
+            .sink { [weak self] in self?.follow(isPrivacyLocked: $0) }
+            .store(in: &subscriptions)
         startPlacesIfOn()
         app.sync.onSynced = { [weak self] route in await self?.sync(route) }
         app.sync.onUnpaired = { [weak self] macs in self?.macsWereUnpaired(macs) }
@@ -57,7 +67,8 @@ final class YapTraceService: ObservableObject {
             // Turns come one at a time while somebody speaks. What they add up to can wait.
             .debounce(for: .seconds(2), scheduler: DispatchQueue.main)
             .sink { [weak self] made, isOn in
-                guard let self, isOn, UIApplication.shared.applicationState == .active else { return }
+                guard let self, isOn, !self.store.isPrivacyLocked, UIApplication.shared.applicationState == .active
+                else { return }
                 self.store.reconcile(
                     YapTraceDeviceEvents.made(history: made.0, visuals: made.1, turns: made.2, meetings: made.3),
                     identity: self.identity)
@@ -71,12 +82,47 @@ final class YapTraceService: ObservableObject {
 
     /// Yap came forward, so the iPhone is unlocked and the days can be read.
     func becameActive() {
+        guard let app else { return }
+        // Switched off, it may not have been saved at once.
+        follow(isPrivacyLocked: app.settings.privacyLockEnabled)
         store.open()
-        if endedByPlace, monitor?.policy ?? .record != .pause {
-            endedByPlace = false
-            // iOS does not let an app in the background take the microphone, so leaving could not.
-            if app?.isAmbientListening == false { app?.toggleAmbientListening() }
+        catchUpWithVisits()
+        // iOS does not let an app in the background take the microphone, so leaving could not.
+        if pause.opened(
+            at: monitor?.policy ?? .record, isPrivacyLocked: store.isPrivacyLocked, isListening: app.isAmbientListening) {
+            app.toggleAmbientListening()
         }
+    }
+
+    // MARK: - Privacy Lock
+
+    private func follow(isPrivacyLocked: Bool) {
+        let wasLocked = store.isPrivacyLocked
+        store.setPrivacyLocked(isPrivacyLocked)
+        if store.isPrivacyLocked {
+            letGo()
+        } else if wasLocked, UIApplication.shared.applicationState == .active {
+            store.open()
+            catchUpWithVisits()
+            reload()
+        }
+    }
+
+    /// The store has nothing in memory any more, and neither has this.
+    private func letGo() {
+        exchanges.values.forEach { $0.cancel() }
+        monitor?.apply()
+        if !events.isEmpty { events = [] }
+        if !places.isEmpty { places = [] }
+        if message != nil { message = nil }
+        if isMacLocked { isMacLocked = false }
+    }
+
+    /// Visits from while the iPhone was locked, now that it can be told what they were.
+    private func catchUpWithVisits() {
+        settings = store.settings
+        startPlacesIfOn()
+        monitor?.catchUp()
     }
 
     private var identity: YapTraceIdentity {
@@ -86,6 +132,8 @@ final class YapTraceService: ObservableObject {
     }
 
     private func reload() {
+        // The store may be the first to have heard of it.
+        if store.isPrivacyLocked { letGo() }
         let next = store.settings
         if settings != next { settings = next }
         let names = store.places.map(\.name)
@@ -107,7 +155,7 @@ final class YapTraceService: ObservableObject {
 
     /// No location manager is ever made while Places is off.
     private func startPlacesIfOn() {
-        guard settings.isOn, settings.places, monitor == nil else { return }
+        guard monitor == nil, !store.isPrivacyLocked, settings.isOn && settings.places || store.awaitsVisits else { return }
         let monitor = YapPlacesMonitor(store: store, source: YapPlaceResolver()) { [weak self] in
             self?.identity ?? YapTraceIdentity(id: "", name: "iPhone", deviceClass: .iphone)
         }
@@ -126,13 +174,12 @@ final class YapTraceService: ObservableObject {
     func requestAccess() { monitor?.requestAccess() }
 
     private func follow(_ policy: YapTracePlaceName.Policy) {
-        guard policy == .pause, let app, app.isAmbientListening else { return }
-        endedByPlace = true
+        guard let app, pause.arrived(at: policy, isListening: app.isAmbientListening) else { return }
         app.toggleAmbientListening()
     }
 
     func nameHere(_ name: YapTracePlaceName) {
-        guard let monitor, !isNaming else { return }
+        guard let monitor, !isNaming, !store.isPrivacyLocked else { return }
         isNaming = true
         message = nil
         monitor.nameHere(name) { [weak self] worked in
@@ -176,9 +223,16 @@ final class YapTraceService: ObservableObject {
     // MARK: - Sync
 
     private func sync(_ route: YapSyncManager.SyncedRoute) async {
-        guard settings.isOn, !withoutTrace.contains(route.macID) else { return }
-        let outcome = await client.exchange(
-            store: store, mac: route.macID.uuidString, endpoint: route.endpoint, token: route.token, identity: identity)
+        guard !store.isPrivacyLocked, settings.isOn, !withoutTrace.contains(route.macID) else { return }
+        let task = Task { [client, store, identity] in
+            await client.exchange(
+                store: store, mac: route.macID.uuidString, endpoint: route.endpoint, token: route.token, identity: identity)
+        }
+        let id = UUID()
+        exchanges[id] = task
+        let outcome = await task.value
+        exchanges[id] = nil
+        guard !store.isPrivacyLocked else { return }
         switch outcome {
         case .notSupported:
             withoutTrace.insert(route.macID)
@@ -194,7 +248,6 @@ final class YapTraceService: ObservableObject {
     }
 
     private func macsWereUnpaired(_ macs: Set<UUID>) {
-        store.open()
         for mac in macs { store.forgetMac(mac.uuidString) }
         withoutTrace.subtract(macs)
         isMacLocked = false

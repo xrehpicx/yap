@@ -20,7 +20,7 @@ final class AmbientTraceStoreTests: XCTestCase {
         vault: Bool = false, days: Int = 7, backend: AmbientVaultKeyBackend = SoftwareVaultBackend(keyId: "test")
     ) -> AmbientTraceStore {
         let clock = clock
-        let store = AmbientTraceStore(root: root, backend: backend, calendar: calendar, now: { clock.date })
+        let store = AmbientTraceStore(root: root, backend: backend, keys: TraceTestKey(), calendar: calendar, now: { clock.date })
         store.configure(vaultOn: vault, retentionDays: days)
         store.flush()
         return store
@@ -157,6 +157,11 @@ final class AmbientTraceStoreTests: XCTestCase {
         let store = makeStore(vault: true, backend: Missing())
         write([work("Xcode", at: noon)], to: store)
         XCTAssertEqual(files().values.reduce(0) { $0 + $1.count }, 0)
+        _ = named("Office", tokens: ["t"], in: store)
+        store.forget(ids: ["x"])
+        XCTAssertNil(files()["places.json"])
+        XCTAssertNil(files()["forgotten.json"])
+        XCTAssertFalse(onDisk().contains("Office"))
         XCTAssertEqual(store.snapshot().events, [])
     }
 
@@ -203,6 +208,149 @@ final class AmbientTraceStoreTests: XCTestCase {
         try Data(swapped.utf8).write(to: root.appendingPathComponent(name))
         try store.unlock(day: "2026-12-23", reason: "test")
         XCTAssertEqual(store.snapshot().events, [])
+    }
+
+    private func named(_ label: String, _ policy: AmbientTracePlaceName.Policy = .record, tokens: [String], in store: AmbientTraceStore)
+        -> AmbientTracePlaceName
+    {
+        let name = AmbientTracePlaceName(label: label, policy: policy, rev: 1)
+        store.savePlace(name, tokens: tokens)
+        return name
+    }
+
+    private func text(_ name: String) -> String { files()[name].map { String(decoding: $0, as: UTF8.self) } ?? "" }
+
+    func testTheVaultSealsThePlacesAndWhatWasForgotten() throws {
+        let asked = TraceCounter()
+        let backend = SoftwareVaultBackend(keyId: "test") { _, _ in asked.add() }
+        let store = makeStore(backend: backend)
+        let token = String(repeating: "ab", count: 16)
+        let office = named("Office", .never, tokens: [token], in: store)
+        let gone = work("Xcode", at: noon)
+        write([gone], to: store)
+        store.forget(ids: [gone.id])
+        XCTAssertTrue(text("places.json").contains(token))
+        XCTAssertTrue(text("forgotten.json").contains(gone.id))
+
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+        func checkSealed(_ line: UInt = #line) throws {
+            for name in ["places.json", "forgotten.json"] {
+                XCTAssertTrue(text(name).split(separator: "\n").allSatisfy { $0.hasPrefix("#\t") }, name, line: line)
+            }
+            // Nor a copy of it under any other name, nor hidden behind the encoding.
+            for (name, data) in files() {
+                let words = String(decoding: data, as: UTF8.self)
+                let inside = words.split(whereSeparator: { "\t\n".contains($0) }).compactMap { Data(base64Encoded: String($0)) }
+                    .map { String(decoding: $0, as: UTF8.self) }.joined()
+                for secret in [token, "Office", "Studio", "Gym", "never", gone.id] {
+                    XCTAssertFalse(words.contains(secret) || inside.contains(secret), "\(name): \(secret)", line: line)
+                }
+                let mode = try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(name).path)[.posixPermissions]
+                XCTAssertEqual(mode as? Int, 0o600, name, line: line)
+            }
+        }
+        try checkSealed()
+        for locked in [store, makeStore(vault: true, backend: backend)] {
+            XCTAssertEqual(locked.places, [])
+            XCTAssertEqual(locked.snapshot().places, [])
+            XCTAssertTrue(locked.snapshot().placesLocked)
+            XCTAssertEqual(exchange(locked).places, [])
+            XCTAssertEqual(locked.recognised?[office.id]?.policy, .never)
+            XCTAssertEqual(locked.recognised?[office.id]?.tokens, [token])
+        }
+        XCTAssertEqual(asked.count, 0)
+
+        // A change while it is locked asks for no finger either, and counts at once.
+        let next = makeStore(vault: true, backend: backend)
+        var renamed = office
+        (renamed.label, renamed.policy) = ("Studio", .pause)
+        next.savePlace(renamed)
+        let gym = AmbientTracePlaceName(label: "Gym", rev: noon)
+        for _ in 0..<3 {
+            _ = next.exchange(
+                AmbientTraceSyncRequest(deviceId: "phone", deviceName: "iPhone", deviceClass: .iphone, places: [gym]),
+                deviceId: "phone", macId: "mac", macName: "Mac", keeps: true, keepsDeviceEvents: true)
+        }
+        next.forget(ids: ["another"])
+        XCTAssertEqual(next.recognised?[office.id]?.policy, .pause)
+        XCTAssertEqual(asked.count, 0)
+        XCTAssertEqual(text("places.json").split(separator: "\n").count, 3, "sent three times, kept once")
+        try checkSealed()
+
+        try next.unlockPlaces(reason: "test")
+        XCTAssertGreaterThan(asked.count, 0)
+        XCTAssertEqual(next.snapshot().places.map(\.label), ["Gym", "Studio"])
+        XCTAssertFalse(next.snapshot().placesLocked)
+        XCTAssertEqual(next.places.first { $0.name.id == office.id }?.tokens, [token], "what it is recognised by is still there")
+        XCTAssertTrue(next.isForgotten(id: gone.id, start: noon, end: nil))
+        XCTAssertTrue(next.isForgotten(id: "another", start: noon, end: nil))
+        XCTAssertEqual(text("places.json").split(separator: "\n").count, 1)
+        XCTAssertEqual(exchange(next).places, [], "unlocked for this screen only")
+        try checkSealed()
+        next.relock()
+        next.flush()
+        XCTAssertEqual(next.snapshot().places, [])
+        XCTAssertEqual(next.places, [])
+        let before = files()
+        _ = next.exchange(
+            AmbientTraceSyncRequest(deviceId: "phone", deviceName: "iPhone", deviceClass: .iphone, places: [gym]),
+            deviceId: "phone", macId: "mac", macName: "Mac", keeps: true, keepsDeviceEvents: true)
+        XCTAssertEqual(files(), before, "nothing new in what it told before")
+
+        // Opened for good, with the vault off.
+        next.configure(vaultOn: false, retentionDays: 7)
+        next.flush()
+        XCTAssertTrue(next.snapshot().placesLocked)
+        try next.decryptAll(reason: "test")
+        XCTAssertTrue(text("places.json").contains("Studio"))
+        XCTAssertTrue(text("forgotten.json").contains(gone.id))
+        XCTAssertNil(files()[AmbientTraceRecognition.fileName], "not needed beside places that can be read")
+        XCTAssertEqual(Set(makeStore(backend: backend).places.map(\.name.label)), ["Gym", "Studio"])
+    }
+
+    func testAFingerThatIsNotGivenOpensNothing() throws {
+        let store = makeStore(vault: true, backend: SoftwareVaultBackend(keyId: "test") { _, _ in throw AmbientVaultError.authenticationCanceled })
+        _ = named("Office", tokens: ["t"], in: store)
+        let before = files()
+        XCTAssertThrowsError(try store.unlockPlaces(reason: "test"))
+        XCTAssertThrowsError(try store.decryptAll(reason: "test"))
+        XCTAssertEqual(store.snapshot().places, [])
+        XCTAssertTrue(store.snapshot().placesLocked)
+        XCTAssertEqual(files(), before)
+    }
+
+    func testAnEventForgottenBeforeARelaunchDoesNotComeBackFromAnIPhone() throws {
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let stay = place("Mitte", at: noon, end: noon + 60)
+        let first = makeStore(vault: true, backend: backend)
+        _ = exchange(first, [stay])
+        first.forget(ids: [stay.id])
+        // Nobody can tell while it is locked. Once it is not, it goes, also from the disk.
+        for opensForGood in [false, true] {
+            let store = makeStore(vault: true, backend: backend)
+            _ = exchange(store, [stay])
+            if opensForGood {
+                store.configure(vaultOn: false, retentionDays: 7)
+                try store.decryptAll(reason: "test")
+            } else {
+                try store.unlock(day: "2026-12-23", reason: "test")
+            }
+            XCTAssertEqual(store.snapshot().events, [])
+            XCTAssertFalse(files().filter { $0.key.contains("seg-") }.values.contains { String(decoding: $0, as: UTF8.self).contains(stay.id) })
+            XCTAssertEqual(exchange(store).forgotten, [stay.id])
+        }
+    }
+
+    func testARowCannotBeMovedToTheOtherList() throws {
+        let backend = SoftwareVaultBackend(keyId: "test")
+        let store = makeStore(vault: true, backend: backend)
+        _ = named("Office", tokens: ["t"], in: store)
+        store.forget(ids: ["x"])
+        try Data(text("forgotten.json").utf8).write(to: root.appendingPathComponent("places.json"))
+        let next = makeStore(vault: true, backend: backend)
+        try next.unlockPlaces(reason: "test")
+        XCTAssertEqual(next.places, [])
     }
 
     // MARK: Forgetting
@@ -512,6 +660,11 @@ final class PhoneSyncTraceTests: XCTestCase {
         XCTAssertTrue(feature.available)
         XCTAssertEqual(feature.endpoint, "/v1/trace")
     }
+}
+
+struct TraceTestKey: AmbientTraceKeyProvider {
+    var byte: UInt8 = 7
+    func key() -> SymmetricKey { SymmetricKey(data: Data(repeating: byte, count: 32)) }
 }
 
 final class TraceClock: @unchecked Sendable {

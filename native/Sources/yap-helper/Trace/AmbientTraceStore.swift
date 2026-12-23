@@ -12,6 +12,9 @@ import Foundation
 ///
 /// Every segment belongs to one hour and one launch: a key is never needed again to go on writing.
 ///
+/// The named places and what was forgotten are sealed with it (`AmbientTraceSideFile`), and not read
+/// again without a finger. Until then no place has a name here.
+///
 /// Any thread. All of it happens on one queue, in the order it was asked for.
 final class AmbientTraceStore: @unchecked Sendable {
     typealias Event = AmbientTraceEvent
@@ -31,6 +34,8 @@ final class AmbientTraceStore: @unchecked Sendable {
         /// How many events each day (`yyyy-MM-dd`) has that are locked: a count, and no more.
         var locked: [String: Int] = [:]
         var places: [AmbientTracePlaceName] = []
+        /// There are places, and it takes Touch ID to say which.
+        var placesLocked = false
         /// Every day in either of the two.
         var days: Set<String> = []
     }
@@ -69,6 +74,7 @@ final class AmbientTraceStore: @unchecked Sendable {
 
     let root: URL
     private let backend: AmbientVaultKeyBackend
+    private let keys: AmbientTraceKeyProvider
     private let now: @Sendable () -> Date
     private let calendar: Calendar
     private let queue = DispatchQueue(label: "yap.trace.store", qos: .utility)
@@ -82,7 +88,15 @@ final class AmbientTraceStore: @unchecked Sendable {
     private var events: [String: Event] = [:]
     private var unlockedDay: String?
     private var forgotten = AmbientTraceForgotten()
+    /// Every place without the vault, and with it only while they are unlocked.
     private var savedPlaces: [SavedPlace] = []
+    private var placesOpen = false
+    /// The sealed rows whose contents are in memory, so that a new row can take their place.
+    private var openRows: Set<String> = []
+    /// The newest change to each place that a row was written for while they were locked.
+    private var sealedRevs: [String: Double] = [:]
+    /// Nil when it is there and cannot be read: nobody knows then where nothing may be noted.
+    private var recognition: AmbientTraceRecognition? = AmbientTraceRecognition()
     /// The segment being written for each hour, and its key while it is sealed.
     private var writing: [String: (name: String, key: SymmetricKey?)] = [:]
     /// The ids of the events of the days being written.
@@ -92,11 +106,13 @@ final class AmbientTraceStore: @unchecked Sendable {
 
     init(
         root: URL = Paths.support.appendingPathComponent("ambient/trace", isDirectory: true),
-        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared, calendar: Calendar = .current,
+        backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared,
+        keys: AmbientTraceKeyProvider = KeychainTraceKey.shared, calendar: Calendar = .current,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.root = root
         self.backend = backend
+        self.keys = keys
         self.calendar = calendar
         self.now = now
     }
@@ -117,8 +133,9 @@ final class AmbientTraceStore: @unchecked Sendable {
             if isSession, !first, self.retentionDays != 0 { load() }
             self.vaultOn = vaultOn
             self.retentionDays = retentionDays
+            if first { loadSideFiles() }
+            if vaultOn { lockSideFiles() } else { saveRecognition() }
             if isSession {
-                loadSideFiles()
                 removeEveryDay()
                 // Memory is not what the vault is for: there is nothing on this Mac to unlock.
                 if vaultOn { events = [:] }
@@ -146,13 +163,23 @@ final class AmbientTraceStore: @unchecked Sendable {
             let events = visible().sorted { ($0.start, $0.id) < ($1.start, $1.id) }, locked = lockedCounts()
             return Snapshot(
                 events: events, locked: locked, places: savedPlaces.map(\.name).filter { !$0.deleted },
+                placesLocked: arePlacesLocked,
                 days: Set(locked.keys).union(events.lazy.filter { $0.kind != .place }.map { self.hour(of: $0).day }))
         }
     }
 
     private func visible() -> [Event] {
         let time = now().timeIntervalSince1970
-        return events.values.filter { $0.expires > time && !forgotten.covers($0) }
+        let names = Dictionary(
+            savedPlaces.filter { !$0.name.deleted }.map { ($0.name.id, $0.name.label) }, uniquingKeysWith: { first, _ in first })
+        return events.values.filter { $0.expires > time && !forgotten.covers($0) }.map { event in
+            // Noted while the places were locked.
+            guard event.place?.label == AmbientTracePlaces.locked, let id = event.place?.placeId, let name = names[id]
+            else { return event }
+            var event = event
+            event.place?.label = name
+            return event
+        }
     }
 
     private func lockedCounts() -> [String: Int] {
@@ -169,7 +196,7 @@ final class AmbientTraceStore: @unchecked Sendable {
     /// Opens one day for looking at, with Touch ID. Off the main thread: it waits for the finger.
     func unlock(day: String, reason: String) throws {
         // The finger is waited for with the queue free, or the main thread could be waiting for it.
-        let sealed = queue.sync { segments(on: day) }
+        let (sealed, rows) = queue.sync { (segments(on: day), sealedRows()) }
         var opened: [Event] = []
         for segment in sealed {
             guard let envelope = segment.envelope else {
@@ -179,9 +206,14 @@ final class AmbientTraceStore: @unchecked Sendable {
             let key = try backend.unwrapDEK(envelope: envelope, reason: reason, allowAuthReuseSeconds: 30)
             opened += segment.lines.compactMap { Self.open($0, in: segment, key: key) }
         }
+        let keys = try unwrap(rows, reason: reason)
         queue.sync {
             unlockedDay = day
             if vaultOn { events = [:] }
+            do { try openSideFiles(keys) } catch {
+                // The day is shown all the same.
+                Log.info("trace: could not open the places (code=\(AmbientVault.failureCode(error)))")
+            }
             for event in opened { keep(event) }
             // Forgotten while it was locked, when only its hour could be seen.
             let gone = Set(events.values.filter(forgotten.covers).map(\.id))
@@ -190,10 +222,20 @@ final class AmbientTraceStore: @unchecked Sendable {
         }
     }
 
-    /// Lets go of the day that was unlocked.
+    /// Opens the named places alone, with Touch ID.
+    func unlockPlaces(reason: String) throws {
+        let keys = try unwrap(queue.sync { sealedRows() }, reason: reason)
+        try queue.sync {
+            defer { announce() }
+            try openSideFiles(keys)
+        }
+    }
+
+    /// Lets go of the day that was unlocked, and of the places.
     func relock() {
         queue.async { [self] in
-            guard unlockedDay != nil else { return }
+            guard unlockedDay != nil || (vaultOn && placesOpen) else { return }
+            if vaultOn { letGoOfPlaces() }
             unlockedDay = nil
             // Without the vault, only what is not sealed.
             loadEvents()
@@ -383,20 +425,32 @@ final class AmbientTraceStore: @unchecked Sendable {
 
     /// Seals every readable segment with the public key alone. Returns how many there were.
     @discardableResult
-    func encryptAll() throws -> Int { try queue.sync { try seal() } }
+    func encryptAll() throws -> Int {
+        try queue.sync {
+            try sealSideFiles()
+            letGoOfPlaces()
+            return try seal()
+        }
+    }
 
     /// Opens every sealed segment for good (Touch ID, once for all of them).
     @discardableResult
     func decryptAll(reason: String) throws -> Int {
         // As in `unlock`, the finger is waited for with the queue free.
-        let sealed = queue.sync { dayNames().flatMap { segments(on: $0) } }.compactMap { segment in
-            segment.envelope.map { (segment.day + "/" + segment.name, $0) }
-        }
+        let (found, rows) = queue.sync { (dayNames().flatMap { segments(on: $0) }, sealedRows()) }
+        let sealed = found.compactMap { segment in segment.envelope.map { (segment.day + "/" + segment.name, $0) } }
         var keys: [String: SymmetricKey] = [:]
         for (name, envelope) in sealed {
             keys[name] = try backend.unwrapDEK(envelope: envelope, reason: reason, allowAuthReuseSeconds: 30)
         }
-        return keys.isEmpty ? 0 : try queue.sync { try convert { keys[$0.day + "/" + $0.name] } }
+        let rowKeys = try unwrap(rows, reason: reason)
+        return try queue.sync {
+            try openSideFiles(rowKeys, forGood: true)
+            // With the vault still on they are on disk for the user, and not for the screen.
+            if vaultOn { letGoOfPlaces() }
+            announce()
+            return keys.isEmpty ? 0 : try convert { keys[$0.day + "/" + $0.name] }
+        }
     }
 
     private func seal() throws -> Int { try convert(opening: nil) }
@@ -427,6 +481,8 @@ final class AmbientTraceStore: @unchecked Sendable {
                     text = ""
                     for line in segment.lines {
                         guard let event = Self.open(line, in: segment, key: key) else { throw AmbientVaultError.decryptionFailed }
+                        // Sent again by an iPhone while what was forgotten was locked.
+                        if forgotten.covers(event) { continue }
                         text += Line(
                             id: line.id, rev: line.rev, expires: line.expires,
                             payload: String(decoding: try JSONEncoder.trace.encode(event), as: UTF8.self)).text
@@ -480,11 +536,6 @@ final class AmbientTraceStore: @unchecked Sendable {
     }
 
     private func load() {
-        guard !loaded else {
-            loadEvents()
-            return
-        }
-        loadSideFiles()
         loaded = true
         loadEvents()
     }
@@ -524,23 +575,168 @@ final class AmbientTraceStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - Places and what was forgotten, on disk
+
+    /// Reads what is not sealed.
     private func loadSideFiles() {
-        guard let folder = try? SessionFolder(root) else { return }
-        if let data = try? folder.read("forgotten.json"),
-           let saved = try? JSONDecoder().decode(AmbientTraceForgotten.self, from: data) { forgotten = saved }
-        if let data = try? folder.read("places.json"),
-           let saved = try? JSONDecoder().decode([SavedPlace].self, from: data) { savedPlaces = saved }
+        var hasLocked = true
+        do {
+            for row in try AmbientTraceSideFile.forgotten.rows(in: root) where !row.isSealed {
+                if let saved = try? JSONDecoder().decode(AmbientTraceForgotten.self, from: Data(row.text.utf8)) { remember(saved) }
+            }
+            hasLocked = try AmbientTraceSideFile.places.rows(in: root).contains { $0.isSealed }
+            loadReadablePlaces()
+        } catch {
+            Log.info("trace: a list could not be read (code=\(AmbientVault.failureCode(error)))")
+        }
+        // Missing or damaged beside places that are locked, nobody knows what they say.
+        recognition = try? AmbientTraceRecognition.load(from: root, keys: keys)
+        if recognition == nil {
+            if hasLocked { Log.info("trace: places cannot be recognised") } else { recognition = AmbientTraceRecognition() }
+        }
+        recognition?.learn(savedPlaces)
+    }
+
+    private func remember(_ saved: AmbientTraceForgotten) {
+        forgotten.ids.merge(saved.ids) { min($0, $1) }
+        forgotten.ranges.merge(saved.ranges) { min($0, $1) }
+    }
+
+    /// The newest of each place. One that came from an iPhone while they were locked says nothing of
+    /// what this Mac recognises it by.
+    private func merge(_ more: [SavedPlace]) {
+        let all = savedPlaces + more
+        savedPlaces = AmbientTraceMerge.places(all.map(\.name), [], now: now().timeIntervalSince1970).map { name in
+            let known = all.filter { $0.name.id == name.id && !$0.tokens.isEmpty }.max { $0.name.rev < $1.name.rev }
+            return SavedPlace(name: name, tokens: name.deleted ? [] : known?.tokens ?? [])
+        }
+    }
+
+    private var arePlacesLocked: Bool {
+        guard !placesOpen, let rows = try? AmbientTraceSideFile.places.rows(in: root) else { return false }
+        return vaultOn ? !rows.isEmpty : rows.contains { $0.isSealed }
+    }
+
+    /// Seals them with the public key alone and lets go of the names, whether or not that worked.
+    private func lockSideFiles() {
+        do { try sealSideFiles() } catch {
+            Log.info("trace: could not seal the places (code=\(AmbientVault.failureCode(error)))")
+        }
+        letGoOfPlaces()
+    }
+
+    private func letGoOfPlaces() {
+        // So that an iPhone telling of them again is not taken for news.
+        for place in savedPlaces { sealedRevs[place.name.id] = max(sealedRevs[place.name.id] ?? 0, place.name.rev) }
+        (savedPlaces, placesOpen) = ([], false)
+        openRows = openRows.filter { !$0.hasPrefix("trace/\(AmbientTraceSideFile.places.name)/") }
+        if !vaultOn { loadReadablePlaces() }
+    }
+
+    private func loadReadablePlaces() {
+        for row in (try? AmbientTraceSideFile.places.rows(in: root)) ?? [] where !row.isSealed {
+            if let saved = try? JSONDecoder().decode([SavedPlace].self, from: Data(row.text.utf8)) { merge(saved) }
+        }
+    }
+
+    private func sealSideFiles() throws {
+        // First, so there is no moment in which a place is locked and not recognised.
+        if try !AmbientTraceSideFile.places.rows(in: root).isEmpty { saveRecognition(isSealing: true) }
+        for file in [AmbientTraceSideFile.places, .forgotten] {
+            let rows = try file.rows(in: root)
+            guard rows.contains(where: { !$0.isSealed }) else { continue }
+            try file.save(rows.map { $0.isSealed ? $0 : try file.sealed(Data($0.text.utf8), with: backend) }, in: root)
+        }
+    }
+
+    private func sealedRows() -> [AmbientTraceSideFile.Row] {
+        [AmbientTraceSideFile.places, .forgotten].flatMap { (try? $0.rows(in: root)) ?? [] }
+            .filter { $0.id.map { !openRows.contains($0) } ?? false }
+    }
+
+    /// Waits for the finger, so not on the queue. A row that can never be opened is passed over, and
+    /// does not keep the others shut.
+    private func unwrap(_ rows: [AmbientTraceSideFile.Row], reason: String) throws -> [String: SymmetricKey] {
+        var keys: [String: SymmetricKey] = [:]
+        for row in rows {
+            guard let envelope = row.envelope else { continue }
+            do {
+                keys[envelope.sessionId] = try backend.unwrapDEK(envelope: envelope, reason: reason, allowAuthReuseSeconds: 30)
+            } catch AmbientVaultError.keyMismatch, AmbientVaultError.corruptedEnvelope, AmbientVaultError.decryptionFailed {
+                continue
+            }
+        }
+        return keys
+    }
+
+    /// Takes in what the rows hold and writes it back as one: sealed, or readable when the vault is
+    /// off or it was opened `forGood`.
+    private func openSideFiles(_ keys: [String: SymmetricKey], forGood: Bool = false) throws {
+        loadReadablePlaces()
+        let places = try AmbientTraceSideFile.places.rows(in: root), lost = try AmbientTraceSideFile.forgotten.rows(in: root)
+        for row in places {
+            guard let id = row.id, let key = keys[id],
+                  let saved = AmbientTraceSideFile.places.open([SavedPlace].self, row, key: key) else { continue }
+            merge(saved)
+            openRows.insert(id)
+        }
+        for row in lost {
+            guard let id = row.id, let key = keys[id],
+                  let saved = AmbientTraceSideFile.forgotten.open(AmbientTraceForgotten.self, row, key: key) else { continue }
+            remember(saved)
+            openRows.insert(id)
+        }
+        placesOpen = true
+        // Every place is known now, so this is as well.
+        if recognition == nil { recognition = AmbientTraceRecognition() }
+        recognition?.learn(savedPlaces)
+        let isReadable = forGood || !vaultOn
+        // To be made readable, also a row whose contents were in memory already.
+        func isChanged(_ row: AmbientTraceSideFile.Row) -> Bool { row.id.map { isReadable || keys[$0] != nil } ?? false }
+        if places.contains(where: isChanged) { try save(savedPlaces, to: .places, readable: isReadable) }
+        if lost.contains(where: isChanged) { try save(forgotten, to: .forgotten, readable: isReadable) }
+        saveRecognition()
+    }
+
+    /// Writes this in place of the rows it already takes in, and beside the ones that are locked.
+    private func save(_ value: some Encodable, to file: AmbientTraceSideFile, readable: Bool) throws {
+        var rows = try file.rows(in: root).filter { row in
+            // One that is readable is in memory, or it is sealed now.
+            row.isSealed ? row.id.map { !openRows.contains($0) } ?? true : vaultOn && !readable && !placesOpen
+        }
+        if readable {
+            rows.append(try file.plain(value))
+        } else {
+            rows = try rows.map { $0.isSealed ? $0 : try file.sealed(Data($0.text.utf8), with: backend) }
+            let row = try file.sealed(JSONEncoder.trace.encode(value), with: backend)
+            // What is written while the places are locked is not kept in memory.
+            if let id = row.id, file.name != AmbientTraceSideFile.places.name || placesOpen { openRows.insert(id) }
+            rows.append(row)
+        }
+        try file.save(rows, in: root)
     }
 
     private func saveForgotten() {
         // In `session` there is nothing on disk to forget.
         guard retentionDays != 0 else { return }
-        save(forgotten, to: "forgotten.json")
+        do { try save(forgotten, to: .forgotten, readable: !vaultOn) } catch {
+            Log.info("trace: could not save (code=\(AmbientVault.failureCode(error)))")
+        }
     }
 
-    private func save(_ value: some Encodable, to name: String) {
-        do { try SessionFolder.create(at: root).write(JSONEncoder.trace.encode(value), to: name) } catch {
-            Log.info("trace: could not save (code=\(AmbientVault.failureCode(error)))")
+    /// Kept for as long as places are sealed, also when it is empty: that says there are no rules.
+    private func saveRecognition(isSealing: Bool = false) {
+        guard let recognition else { return }
+        do {
+            guard try isSealing || AmbientTraceSideFile.places.rows(in: root).contains(where: { $0.isSealed }) else {
+                if let folder = try? SessionFolder(root), try folder.exists(AmbientTraceRecognition.fileName) {
+                    try folder.remove(AmbientTraceRecognition.fileName)
+                }
+                return
+            }
+            if (try? AmbientTraceRecognition.load(from: root, keys: keys)) != recognition { try recognition.save(in: root, keys: keys) }
+        } catch {
+            Log.info("trace: could not save what places are recognised by")
         }
     }
 
@@ -583,22 +779,38 @@ final class AmbientTraceStore: @unchecked Sendable {
 
     // MARK: - Places
 
+    /// None while the vault keeps them locked.
     var places: [SavedPlace] { queue.sync { savedPlaces } }
 
-    /// Adds a place or changes one. `tokens` nil leaves what it is recognised by.
+    /// What to recognise places by and what to do there, locked or not. Nil when nobody knows.
+    var recognised: [String: AmbientTraceRecognition.Rule]? { queue.sync { loaded ? recognition?.rules : nil } }
+
+    /// Adds a place or changes one, also while they are locked. `tokens` nil leaves what it is
+    /// recognised by.
     func savePlace(_ name: AmbientTracePlaceName, tokens: [String]? = nil) {
         queue.sync {
-            guard var clean = AmbientTraceSanitizer.placeName(name) else { return }
-            let known = savedPlaces.firstIndex { $0.name.id == clean.id }
-            clean.rev = max(now().timeIntervalSince1970, (known.map { savedPlaces[$0].name.rev } ?? 0) + 0.001)
-            let tokens = clean.deleted ? [] : tokens ?? known.map { savedPlaces[$0].tokens } ?? []
-            if let known {
-                savedPlaces[known] = SavedPlace(name: clean, tokens: tokens)
-            } else {
-                savedPlaces.append(SavedPlace(name: clean, tokens: tokens))
-            }
-            save(savedPlaces, to: "places.json")
+            guard loaded, var clean = AmbientTraceSanitizer.placeName(name) else { return }
+            let known = savedPlaces.first { $0.name.id == clean.id }
+            let last = max(known?.name.rev ?? 0, sealedRevs[clean.id] ?? 0, recognition?.rules[clean.id]?.rev ?? 0)
+            clean.rev = max(now().timeIntervalSince1970, last + 0.001)
+            keep([SavedPlace(name: clean, tokens: clean.deleted ? [] : tokens ?? known?.tokens ?? [])])
             announce()
+        }
+    }
+
+    private func keep(_ changed: [SavedPlace]) {
+        recognition?.learn(changed)
+        saveRecognition(isSealing: vaultOn)
+        do {
+            if vaultOn, !placesOpen {
+                try save(changed, to: .places, readable: false)
+                for place in changed { sealedRevs[place.name.id] = place.name.rev }
+            } else {
+                merge(changed)
+                try save(savedPlaces, to: .places, readable: !vaultOn)
+            }
+        } catch {
+            Log.info("trace: could not save (code=\(AmbientVault.failureCode(error)))")
         }
     }
 
@@ -626,14 +838,12 @@ final class AmbientTraceStore: @unchecked Sendable {
                 let ids = Set(request.forgotten), ranges = request.forgottenRanges
                 erase { [self] line, segment in ids.contains(line.id) || covers(line, segment, ranges) }
             }
-            if !request.places.isEmpty {
-                let merged = AmbientTraceMerge.places(savedPlaces.map(\.name), request.places, now: time)
-                let tokens = Dictionary(savedPlaces.map { ($0.name.id, $0.tokens) }, uniquingKeysWith: { first, _ in first })
-                let next = merged.map { SavedPlace(name: $0, tokens: $0.deleted ? [] : tokens[$0.id] ?? []) }
-                if next != savedPlaces, keeps {
-                    savedPlaces = next
-                    save(savedPlaces, to: "places.json")
-                }
+            if keeps, loaded {
+                // Only what is newer: an iPhone sends every place each time.
+                let known = Dictionary(savedPlaces.map { ($0.name.id, $0.name.rev) }, uniquingKeysWith: max)
+                    .merging(sealedRevs, uniquingKeysWith: max)
+                let newer = request.places.filter { $0.rev > known[$0.id] ?? 0 }
+                if !newer.isEmpty { keep(newer.map { SavedPlace(name: $0) }) }
             }
             if keeps, loaded {
                 let limit = AmbientTraceSyncRequest.maxEvents
@@ -649,11 +859,12 @@ final class AmbientTraceStore: @unchecked Sendable {
 
             var response = AmbientTraceSyncResponse(macId: macId, macName: macName, cursor: request.cursor)
             (response.forgotten, response.forgottenRanges) = forgotten.newest
-            response.places = Array(savedPlaces.map(\.name).prefix(AmbientTraceSyncRequest.maxPlaces))
             guard !vaultOn else {
+                // Unlocked is for this screen, and not for an iPhone.
                 response.locked = true
                 return response
             }
+            response.places = Array(savedPlaces.map(\.name).prefix(AmbientTraceSyncRequest.maxPlaces))
             // `session` never leaves this Mac's memory.
             guard keeps, retentionDays != 0 else { return response }
             let mine = visible().filter { $0.deviceId == macId && $0.rev > request.cursor }.sorted { $0.rev < $1.rev }

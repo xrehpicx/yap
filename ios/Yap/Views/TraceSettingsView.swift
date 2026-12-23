@@ -52,8 +52,8 @@ struct TraceSettingsView: View {
                 .accessibilityIdentifier("trace_settings_places")
             if trace.settings.places {
                 NavigationLink { TracePlacesView() } label: {
-                    // How many there are says nothing about where.
-                    LabeledContent("Named Places", value: "\(trace.places.count)")
+                    // How many there are says nothing about where. Under Privacy Lock not even that.
+                    LabeledContent("Named Places", value: model.settings.privacyLockEnabled ? "" : "\(trace.places.count)")
                 }
                 .accessibilityIdentifier("trace_settings_named_places")
                 Toggle("Neighbourhood Names", isOn: binding(\.neighborhoodNames))
@@ -103,7 +103,7 @@ struct TraceSettingsView: View {
         } footer: {
             Text(trace.settings.isSession
                 ? "Only in memory: nothing is written or sent to your Mac. What was kept before is deleted."
-                : "On this iPhone and your paired Mac, and in no backup. Privacy Lock hides all of it.")
+                : "On this iPhone and your paired Mac, and in no backup. While Privacy Lock is on, all of it is hidden and nothing is noted or sent.")
         }
     }
 

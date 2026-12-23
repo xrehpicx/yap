@@ -1,7 +1,8 @@
 import Foundation
 import YapCore
 
-/// `POST /v1/trace` to a paired Mac.
+/// `POST /v1/trace` to a paired Mac, sealed or not at all: a Mac that cannot open what is sealed
+/// gets none of it.
 public struct YapTraceSyncClient: Sendable {
     /// What one go came to.
     public enum Outcome: Equatable, Sendable {
@@ -17,14 +18,20 @@ public struct YapTraceSyncClient: Sendable {
     private let transport: YapSyncTransport
     private let timeout: TimeInterval
 
-    public init(transport: YapSyncTransport, timeout: TimeInterval = 8) {
+    /// The only way in from outside, so that nothing else can ever carry a trace.
+    public init(sealing: YapPhoneSyncE2EETransport, timeout: TimeInterval = 8) {
+        self.init(standIn: sealing.requiringEncryption, timeout: timeout)
+    }
+
+    /// For a Mac that a test stands in for.
+    init(standIn transport: YapSyncTransport, timeout: TimeInterval = 8) {
         self.transport = transport
         self.timeout = timeout
     }
 
     #if canImport(Network)
     public init(timeout: TimeInterval = 8) {
-        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout)
+        self.init(sealing: .standard, timeout: timeout)
     }
     #endif
 

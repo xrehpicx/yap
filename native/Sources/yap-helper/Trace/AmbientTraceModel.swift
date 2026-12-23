@@ -48,7 +48,7 @@ final class AmbientTraceModel: ObservableObject {
         config = next
         store.configure(vaultOn: next.ambientEncryptWithSecureEnclave, retentionDays: next.traceRetentionDays)
         // The vault coming on takes what was readable off the screen now, not when files are done.
-        if next.ambientEncryptWithSecureEnclave, !snapshot.events.isEmpty { reload(clearing: true) }
+        if next.ambientEncryptWithSecureEnclave { clearIfReadable() }
         engine?.apply(next)
         places?.apply(next)
         showState()
@@ -64,7 +64,7 @@ final class AmbientTraceModel: ObservableObject {
     private func reload(clearing: Bool = false) {
         generation &+= 1
         let mine = generation
-        if clearing { snapshot.events = [] }
+        if clearing { (snapshot.events, snapshot.places) = ([], []) }
         DispatchQueue.global(qos: .userInitiated).async { [store, weak self] in
             let next = store.snapshot()
             DispatchQueue.main.async {
@@ -72,6 +72,10 @@ final class AmbientTraceModel: ObservableObject {
                 self.snapshot = next
             }
         }
+    }
+
+    private func clearIfReadable() {
+        if !snapshot.events.isEmpty || !snapshot.places.isEmpty { reload(clearing: true) }
     }
 
     /// For previews: this instead of what is kept.
@@ -179,17 +183,25 @@ final class AmbientTraceModel: ObservableObject {
 
     /// Opens one day with Touch ID, until `relock`.
     func unlock(_ day: Date) {
+        let name = store.dayName(day)
+        unlock { try $0.unlock(day: name, reason: "Show the activity of this day") }
+    }
+
+    /// Opens the named places with Touch ID, until `relock`.
+    func unlockPlaces() { unlock { try $0.unlockPlaces(reason: "Show your named places") } }
+
+    private func unlock(_ body: @escaping (AmbientTraceStore) throws -> Void) {
         guard !isUnlocking else { return }
         isUnlocking = true
         message = nil
-        let name = store.dayName(day)
         DispatchQueue.global(qos: .userInitiated).async { [store, weak self] in
             var problem: String?
-            do { try store.unlock(day: name, reason: "Show the activity of this day") } catch {
+            do { try body(store) } catch {
                 if error as? AmbientVaultError != .authenticationCanceled { problem = error.localizedDescription }
             }
             DispatchQueue.main.async {
                 self?.isUnlocking = false
+                self?.places?.placesWereOpened()
                 self?.message = problem
             }
         }
@@ -197,7 +209,7 @@ final class AmbientTraceModel: ObservableObject {
 
     func relock() {
         store.relock()
-        if config.ambientEncryptWithSecureEnclave, !snapshot.events.isEmpty { reload(clearing: true) }
+        if config.ambientEncryptWithSecureEnclave { clearIfReadable() }
     }
 
     // MARK: - Places

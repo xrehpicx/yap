@@ -40,6 +40,8 @@ final class AmbientTracePlaces {
     private var stopDebounce: (() -> Void)?
     private var stopNetwork: (() -> Void)?
     private var generation = 0
+    /// It could not be told where nothing may be noted.
+    private var isBlind = false
     /// A place with another policy was arrived at. At one that is never recorded Trace notes nothing
     /// at all, work included, and one that pauses does the same to Ambient.
     var onPolicy: ((AmbientTracePlaceName.Policy) -> Void)?
@@ -78,6 +80,9 @@ final class AmbientTracePlaces {
 
     func didWake() { if isOn { askSoon(after: 5) } }
 
+    /// The named places were unlocked, and with them what to recognise them by.
+    func placesWereOpened() { if isBlind { ask() } }
+
     /// Something was forgotten. If it was this stay, it is not written again: what goes on is new.
     func forgetIfForgotten() {
         guard let event = stay?.event, store.isForgotten(id: event.id, start: event.start, end: event.end) else { return }
@@ -93,6 +98,13 @@ final class AmbientTracePlaces {
 
     private func ask() {
         guard isOn else { return }
+        // Nobody knows where nothing may be noted, so nothing is.
+        isBlind = anchors == nil
+        guard let anchors else {
+            close()
+            stay = nil
+            return follow(.never)
+        }
         generation &+= 1
         let mine = generation
         environment.whereAmI(anchors, config.traceNeighborhoodNames) { [weak self] answer in
@@ -101,10 +113,7 @@ final class AmbientTracePlaces {
         }
     }
 
-    private var anchors: [String: [String]] {
-        Dictionary(store.places.filter { !$0.name.deleted && !$0.tokens.isEmpty }.map { ($0.name.id, $0.tokens) },
-                   uniquingKeysWith: { first, _ in first })
-    }
+    private var anchors: [String: [String]]? { store.recognised?.mapValues(\.tokens) }
 
     private func arrived(_ answer: YapPlaceResolver.Answer) {
         var place: AmbientTraceEvent.Place
@@ -112,10 +121,11 @@ final class AmbientTracePlaces {
         var isNamed = false
         switch answer.name {
         case .named(let id):
-            guard let name = store.places.first(where: { $0.name.id == id })?.name else { return }
-            policy = name.policy
+            guard let rule = store.recognised?[id] else { return }
+            policy = rule.policy
             isNamed = true
-            place = .init(placeId: id, label: name.label, precision: .named, devices: [identity.id])
+            let label = store.places.first { $0.name.id == id }?.name.label ?? Self.locked
+            place = .init(placeId: id, label: label, precision: .named, devices: [identity.id])
         case .area(let label, let isCity):
             place = .init(label: label, precision: isCity ? .city : .neighborhood, devices: [identity.id])
         case .unnamed:
@@ -130,7 +140,8 @@ final class AmbientTracePlaces {
             return
         }
         let now = environment.now()
-        if var last = stay, last.event.place?.placeId == place.placeId, last.event.place?.label == place.label,
+        if var last = stay, last.event.place?.placeId == place.placeId,
+           last.event.place?.label == place.label || place.label == Self.locked || last.event.place?.label == Self.locked,
            last.closedAt.map({ now.timeIntervalSince($0) <= Self.resume }) ?? true
         {
             guard last.closedAt != nil else { return }
@@ -150,6 +161,8 @@ final class AmbientTracePlaces {
     }
 
     static let unnamed = "Somewhere new"
+    /// A named place while the vault keeps the names. The store puts the name in once it may.
+    static let locked = "Named place"
 
     private func follow(_ next: AmbientTracePlaceName.Policy) {
         guard next != policy else { return }
@@ -178,7 +191,7 @@ final class AmbientTracePlaces {
     /// Names the spot this Mac is at, or moves a place here. `done` gets false when this Mac cannot
     /// say where it is.
     func nameHere(_ name: AmbientTracePlaceName, done: @escaping (Bool) -> Void) {
-        guard isOn else { return done(false) }
+        guard isOn, let anchors else { return done(false) }
         environment.whereAmI(anchors, false) { [weak self] answer in
             guard let self, self.isOn, let answer else { return done(false) }
             self.store.savePlace(name, tokens: answer.tokens)

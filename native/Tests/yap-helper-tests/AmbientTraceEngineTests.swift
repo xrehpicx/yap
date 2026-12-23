@@ -474,11 +474,83 @@ final class AmbientTracePlacesTests: XCTestCase {
     override func setUp() {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("trace-places-\(UUID().uuidString)", isDirectory: true)
         let clock = clock
-        store = AmbientTraceStore(root: root, backend: SoftwareVaultBackend(), now: { clock.date })
+        store = AmbientTraceStore(root: root, backend: backend, keys: TraceTestKey(), now: { clock.date })
         store.configure(vaultOn: false, retentionDays: 7)
     }
 
+    private let backend = SoftwareVaultBackend()
+
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    // MARK: With the vault on
+
+    /// Another launch, with the vault on and nobody at the sensor.
+    private func relaunch(keys: AmbientTraceKeyProvider = TraceTestKey()) {
+        let clock = clock
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+        store = AmbientTraceStore(root: root, backend: backend, keys: keys, now: { clock.date })
+        store.configure(vaultOn: true, retentionDays: 7)
+    }
+
+    func testAPlaceKeepsItsRuleWhileItsNameIsLocked() throws {
+        let clinic = named("Clinic", .never, tokens: ["c"]), office = named("Office", tokens: ["o"])
+        relaunch()
+        XCTAssertEqual(store.places, [])
+        answer = .init(name: .named(clinic), tokens: ["c"])
+        var policies: [AmbientTracePlaceName.Policy] = []
+        let places = places()
+        places.onPolicy = { policies.append($0) }
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(store.snapshot().locked, [:], "not even that something was there")
+        answer = .init(name: .named(office), tokens: ["o"])
+        places.didWake()
+        later.removeLast().body()
+        XCTAssertEqual(policies, [.record])
+        XCTAssertEqual(store.snapshot().locked.values.reduce(0, +), 1)
+        XCTAssertEqual(stays, [])
+        // Its name is put in once it may be read.
+        try store.unlock(day: store.dayName(clock.date), reason: "test")
+        XCTAssertEqual(store.snapshot().events.map { $0.place?.label }, ["Office"])
+    }
+
+    func testNothingIsNotedWhenNobodyKnowsWhereNothingMayBe() throws {
+        let office = named("Office", tokens: ["o"])
+        for damage in 0..<3 {
+            store.configure(vaultOn: true, retentionDays: 7)
+            store.flush()
+            let file = root.appendingPathComponent(AmbientTraceRecognition.fileName)
+            let kept = try Data(contentsOf: file)
+            if damage == 0 { try FileManager.default.removeItem(at: file) }
+            if damage == 1 { try Data("nonsense".utf8).write(to: file) }
+            relaunchKeeping(keys: damage == 2 ? TraceTestKey(byte: 9) : TraceTestKey())
+            XCTAssertNil(store.recognised)
+            asked = 0
+            answer = .init(name: .named(office), tokens: ["o"])
+            var policies: [AmbientTracePlaceName.Policy] = []
+            let places = places { $0.tracePlaces = false }
+            places.onPolicy = { policies.append($0) }
+            var config = Config()
+            (config.traceEnabled, config.tracePlaces) = (true, true)
+            places.apply(config)
+            XCTAssertEqual(policies, [.never])
+            XCTAssertEqual(asked, 0)
+            try store.unlockPlaces(reason: "test")
+            places.placesWereOpened()
+            XCTAssertEqual(policies, [.never, .record])
+            XCTAssertEqual(asked, 1)
+            store.relock()
+            store.flush()
+            try kept.write(to: file)
+        }
+    }
+
+    private func relaunchKeeping(keys: AmbientTraceKeyProvider) {
+        let clock = clock
+        store = AmbientTraceStore(root: root, backend: backend, keys: keys, now: { clock.date })
+        store.configure(vaultOn: true, retentionDays: 7)
+        store.flush()
+    }
 
     private func places(_ change: (inout Config) -> Void = { _ in }) -> AmbientTracePlaces {
         var config = Config()

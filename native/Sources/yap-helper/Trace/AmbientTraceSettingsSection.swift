@@ -168,6 +168,23 @@ struct AmbientTraceSettingsSection: View {
                 Text("What to call where this Mac stands. It does not move, so it never asks where it is.")
             }
         }
+        if trace.snapshot.placesLocked {
+            LabeledContent {
+                Button("Unlock…") { trace.unlockPlaces() }
+                    .buttonStyle(MatteButtonStyle())
+                    .disabled(trace.isUnlocking)
+            } label: {
+                Text("Your places are locked")
+                Text("With your Ambient moments, by Touch ID. Never Record and Pause Ambient Here still count.")
+            }
+        } else if config.ambientEncryptWithSecureEnclave, !trace.snapshot.places.isEmpty {
+            LabeledContent {
+                Button("Lock") { trace.relock() }.buttonStyle(MatteButtonStyle())
+            } label: {
+                Text("Your places are unlocked")
+            }
+            .onDisappear { trace.relock() }
+        }
         ForEach(trace.snapshot.places) { place in
             AmbientTracePlaceRow(place: place, trace: trace, canMove: isPortable && config.tracePlaces)
         }
