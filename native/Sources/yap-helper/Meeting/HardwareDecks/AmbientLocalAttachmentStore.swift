@@ -537,6 +537,14 @@ enum AmbientLocalAttachmentStore {
         /// What may hold a picture or words and has no sidecar that can be read to say whose it is:
         /// the UUID it is named for, or its whole name when it is not named for one.
         var unplaced: Set<String> = []
+        /// The recordings that the sidecar of an unplaced one names all the same, by its name in
+        /// `unplaced`: it does not fit its picture, but it may well be a slide of theirs.
+        var claims: [String: Set<String>] = [:]
+
+        fileprivate mutating func leave(_ name: String, claimedBy sessions: Set<String>) {
+            unplaced.insert(name)
+            if !sessions.isEmpty { claims[name] = sessions }
+        }
     }
 
     /// Reads the folder as `records` does, but passes over nothing in silence: it throws when the
@@ -557,7 +565,9 @@ enum AmbientLocalAttachmentStore {
             let visible = String(name.drop { $0 == "." })
             let id = String(visible.prefix(36))
             guard PhoneSyncMedia.canonicalID(id) == id, visible.dropFirst(36).hasPrefix(".") else {
-                if holdsPicture(name) || visible.hasSuffix(sidecarSuffix) { census.unplaced.insert(name) }
+                if holdsPicture(name) || visible.hasSuffix(sidecarSuffix) {
+                    census.leave(name, claimedBy: claims(in: [name], root: root))
+                }
                 continue
             }
             if name == ".\(id).partial" || name == ".\(id)\(sidecarSuffix).partial" {
@@ -569,19 +579,41 @@ enum AmbientLocalAttachmentStore {
         }
         for (id, names) in files {
             guard names.contains(id + sidecarSuffix) else {
-                if names.contains(where: holdsPicture) { census.unplaced.insert(id) }
+                if names.contains(where: holdsPicture) { census.leave(id, claimedBy: claims(in: names, root: root)) }
                 continue
             }
             guard let record = record(id: id, root: root) else {
-                census.unplaced.insert(id)
+                census.leave(id, claimedBy: claims(in: names, root: root))
                 continue
             }
             // A picture under its name that is not the one it tells of.
             let own = "\(id).\(record.fileExtension)"
             let hasAnother = names.contains { name in !name.hasPrefix(".") && name != own && holdsPicture(name) }
-            if hasAnother { census.unplaced.insert(id) } else { census.records.append(record) }
+            if hasAnother {
+                census.leave(id, claimedBy: claims(in: names, root: root))
+            } else {
+                census.records.append(record)
+            }
         }
         return census
+    }
+
+    /// The recordings named by the sidecars among `names`, read for that alone and however little
+    /// else in them is right. One that says it is something else than a slide names none.
+    private static func claims(in names: [String], root: URL) -> Set<String> {
+        var sessions: Set<String> = []
+        for name in names where name.contains(sidecarSuffix) {
+            let url = root.appendingPathComponent(name, isDirectory: false)
+            guard let data = PhoneSyncFileStamp.read(url, limit: maxSidecarBytes),
+                  let told = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else { continue }
+            let source = (told["source"] as? String).flatMap(AmbientLocalAttachment.Source.init(rawValue:))
+            if let source, source != .slide { continue }
+            for key in ["meetingId", "sessionId"] {
+                if let session = told[key] as? String { sessions.insert(session) }
+            }
+        }
+        return sessions
     }
 
     /// Whether a file named `name` is a picture, or the hidden original or half-written copy of one.

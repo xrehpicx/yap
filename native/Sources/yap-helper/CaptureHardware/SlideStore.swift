@@ -144,8 +144,8 @@ extension AmbientLocalAttachmentStore {
     /// those before it are sealed, each under a key of its own.
     ///
     /// It throws as well when the folder cannot be listed, and when there is a picture or a sidecar
-    /// in it that nothing readable places: that may be a slide of this recording. Only for one that
-    /// `cannotOwnSlides` is that no reason: a slide known to be its own still is.
+    /// in it that nothing readable places: that may be a slide of this recording. For one that
+    /// `cannotOwnSlides` the latter is no reason, unless a sidecar names it: then it is its own.
     static func sealSlides(
         of sessions: Set<String>, cannotOwnSlides: Bool = false, root: URL = rootDirectory,
         backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
@@ -156,14 +156,13 @@ extension AmbientLocalAttachmentStore {
         var sealed = 0
         defer { if sealed > 0 { NotificationCenter.default.post(name: .yapSlidesChanged, object: nil) } }
         do {
-            var census = Census()
-            do { census = try self.census(in: root) } catch {
-                guard cannotOwnSlides else { throw error }
-                Log.info("slides: could not list them (code=\(AmbientVault.failureCode(error)))")
-            }
+            var census = try census(in: root)
             let slides = slides(in: &census)
             let resealed = resealed(census.records, root: root)
-            for name in census.unplaced where !cannotOwnSlides {
+            for name in census.unplaced {
+                let claims = census.claims[name] ?? []
+                let isOwn = claims.contains { claim in sessions.contains { PhoneSyncText.sameID($0, claim) } }
+                if cannotOwnSlides, !isOwn { continue }
                 guard resealed.contains(name) else { throw AmbientLocalAttachmentError.slideNotSealed }
                 try clear(id: name, root: root)
                 sealed += 1
