@@ -358,6 +358,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
     public var finishCountdown: Int?
     /// The Pause button was pressed, as opposed to iOS taking the microphone away.
     public var pausedByUser: Bool
+    /// What paused it was a squeeze of an AirPods stem, which is a mute to whoever squeezed.
+    public var isMicMuted: Bool
     /// The recording's waveform strip. Only a dictation and a meeting have one.
     public var waveform: YapWaveformBars?
     /// The recording's clock, when it can be paused: it says how long the pauses were.
@@ -375,6 +377,7 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         completion: YapDictationCompletion? = nil,
         finishCountdown: Int? = nil,
         pausedByUser: Bool = false,
+        isMicMuted: Bool = false,
         waveform: YapWaveformBars? = nil,
         clock: YapRecordingClock? = nil
     ) {
@@ -389,6 +392,7 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         self.completion = completion
         self.finishCountdown = finishCountdown
         self.pausedByUser = pausedByUser
+        self.isMicMuted = isMicMuted && pausedByUser
         self.waveform = waveform
         self.clock = clock
     }

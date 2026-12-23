@@ -231,7 +231,12 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var finishCountdown: Int? = nil
     /// Pause was pressed on the meeting recording.
     @Published private(set) var isMeetingPaused: Bool = false
+    /// It was paused by a squeeze of an AirPods stem, which to whoever squeezed is a mute.
+    @Published private(set) var isMeetingMicMuted: Bool = false
     private let meetingStem = YapMeetingStem()
+    /// `setMeetingPaused` is being called for a squeeze, and not for the Pause button.
+    private var isAnsweringStem = false
+    private var stemSettingObservation: AnyCancellable?
     /// The meeting that was just stopped, while its speakers are gone over once more: its
     /// page says "Identifying speakers…" until this is `nil` again.
     @Published private(set) var identifyingSpeakersMeetingID: UUID? = nil
@@ -466,11 +471,23 @@ final class YapAppModel: ObservableObject {
         speechService.onEngineLost = { [weak self] in
             self?.bridgeDidCool()
         }
-        // A squeeze of an AirPods stem is a meeting's Pause button. A dictation during a
-        // paused meeting is heard all the same.
+        // A squeeze of an AirPods stem mutes the meeting, or marks the moment. A dictation
+        // during a muted meeting is heard all the same. Off by default, and followed from here
+        // on: switched in Settings during a meeting, it takes effect in that meeting.
         meetingStem.onPauseChange = { [weak self] paused in
-            self?.setMeetingPaused(paused)
+            guard let self else { return }
+            self.isAnsweringStem = true
+            defer { self.isAnsweringStem = false }
+            self.setMeetingPaused(paused)
         }
+        meetingStem.onMark = { [weak self] in
+            self?.markMoment()
+        }
+        stemSettingObservation = $settings.map(\.airPodsStemPinch.activeMode)
+            .removeDuplicates()
+            .sink { [weak self] mode in
+                self?.meetingStem.setMode(mode)
+            }
         speechService.onDictationHoldsMicrophone = { [weak self] holds in
             self?.meetingStem.setDictating(holds)
         }
@@ -2535,6 +2552,7 @@ final class YapAppModel: ObservableObject {
         store.saveMeetings(meetings)
         ambientStatusMessage = nil
         isMeetingPaused = false
+        isMeetingMicMuted = false
         var clock = YapRecordingClock(startedAt: now)
         if speechService.isAmbientCapturePaused {
             // Ambient Listening is on underneath and iOS has its microphone (a call).
@@ -2609,6 +2627,7 @@ final class YapAppModel: ObservableObject {
         meetingStem.end()
         activeMeeting = nil
         isMeetingPaused = false
+        isMeetingMicMuted = false
         meetingClock = nil
         noteTimelineGap(at: now)
         stopMeetingLevelTimer()
@@ -2818,6 +2837,7 @@ final class YapAppModel: ObservableObject {
     func setMeetingPaused(_ paused: Bool) {
         guard activeMeeting != nil, isMeetingPaused != paused else { return }
         isMeetingPaused = paused
+        isMeetingMicMuted = paused && isAnsweringStem
         let now = Date()
         if paused {
             meetingClock?.pause(at: now, reason: .user)
@@ -4317,6 +4337,7 @@ final class YapAppModel: ObservableObject {
                 latestText: latest?.text,
                 privacyLockEnabled: locked,
                 pausedByUser: pausedByUser,
+                isMicMuted: pausedByUser && isMeetingMicMuted,
                 waveform: mode == .meeting ? meetingWaveform.bars : nil,
                 clock: mode == .meeting ? meetingClock : nil
             )

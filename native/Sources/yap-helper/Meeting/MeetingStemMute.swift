@@ -39,7 +39,12 @@ struct MeetingMuteState {
 }
 
 /// A squeeze of an AirPods stem mutes the user's own microphone while a meeting is recorded,
-/// and squeezing again unmutes it. Call audio is recorded all the while.
+/// and squeezing again unmutes it. Call audio is recorded all the while. Or it marks the moment:
+/// `setMode` says which.
+///
+/// It is off until then, and off is the default ("AirPods Stem Pinch" in Settings). While it is,
+/// macOS is told nothing and asked nothing: there is no handler, and the app's input mute is not
+/// touched. Muting in Yap silences the mic at its source all the same.
 ///
 /// On a Mac the app does the muting itself: macOS says that the input is to be muted and Yap
 /// silences the mic track at its source (`CollabSourceZeroGate`). Muting in Yap is passed on to
@@ -92,22 +97,66 @@ final class MeetingStemMute: @unchecked Sendable {
     /// answer is not newer than the request it belongs to, and does not undo a later one.
     private var unanswered: [(muted: Bool, stamp: MeetingMuteStamp)] = []
     private var isActive = false
-    /// The gate of the recording that is on, and what it knows that recording by.
-    private var claim: (gate: CollabSourceZeroGate, owner: Int)?
+    /// The gate of the recording that is on, what it knows that recording by, and who is told.
+    private struct Claim {
+        let gate: CollabSourceZeroGate
+        let owner: Int
+        let onChange: (Bool, MeetingMuteStamp) -> Void
+    }
+    private var claim: Claim?
+    /// What a squeeze does. `nil`: nothing, and macOS is left alone.
+    private var mode: AirPodsStemPinchMode?
+    /// macOS has a handler of Yap's, or is about to be given one.
+    private var isListening = false
+    private var pinches = StemPinchDetector()
+    private let uptime: () -> TimeInterval
+    /// The stem was squeezed to mark the moment. On the main thread, and set there before the
+    /// first recording.
+    var onMark: () -> Void = {}
     private let willSilence: @Sendable (Bool) -> Void
     private let checkDelay: TimeInterval
 
     /// - Parameters:
+    ///   - mode: what a squeeze does, until `setMode` says otherwise. Nothing, unless told.
     ///   - checkDelay: how long after a call that was refused macOS is asked how things are.
     ///   - willSilence: runs on macOS's thread just before the mic is silenced or heard again. A
     ///     test holds a squeeze up there.
     init(
-        system: System = .audioApplication, checkDelay: TimeInterval = 0.3,
+        system: System = .audioApplication, mode: AirPodsStemPinchMode? = nil, checkDelay: TimeInterval = 0.3,
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         willSilence: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         self.system = system
+        self.mode = mode
         self.checkDelay = checkDelay
+        self.uptime = uptime
         self.willSilence = willSilence
+    }
+
+    /// "AirPods Stem Pinch" in Settings: what a squeeze does, or `nil` for nothing at all. On the
+    /// main thread, and at once, also while something is being recorded. Switched off, macOS is
+    /// told that nothing is muted and the handler is taken away. A mic that is muted in Yap stays
+    /// muted: switching this off is not a reason to record somebody.
+    func setMode(_ next: AirPodsStemPinchMode?) {
+        lock.lock()
+        guard mode != next else { return lock.unlock() }
+        mode = next
+        pinches.reset()
+        guard isActive, let claim else { return lock.unlock() }
+        let wasListening = isListening
+        isListening = next != nil
+        sequence += 1
+        lastRequest = sequence
+        let request = MeetingMuteStamp(generation: generation, sequence: sequence)
+        lock.unlock()
+        let muted = next?.mutes == true && claim.gate.isMuted
+        if next != nil, !wasListening {
+            listen(for: claim, muted: muted, request: request)
+        } else if next != nil {
+            queue.async { [self] in try? tell(muted, request: request) }
+        } else if wasListening {
+            stopListening(request: request)
+        }
     }
 
     /// A recording has begun, unmuted.
@@ -121,32 +170,78 @@ final class MeetingStemMute: @unchecked Sendable {
     func begin(
         gate: CollabSourceZeroGate, onChange: @escaping (Bool, MeetingMuteStamp) -> Void
     ) -> MeetingMuteStamp {
-        let owner = gate.claimMute()
-        let begun = advance(active: true, claim: (gate, owner))
-        queue.async { [self] in
-            do {
-                try system.setHandler { [weak self] muted in
-                    guard let self, let call = self.receive(muted, in: begun.generation) else { return true }
-                    self.willSilence(muted)
-                    if call.stamp.generation == begun.generation,
-                       gate.setMuted(muted, owner: owner, sequence: call.stamp.sequence) {
-                        self.report(muted, at: call.stamp, to: onChange)
-                    } else {
-                        self.check(after: call.sequence, gate: gate, owner: owner, onChange: onChange)
-                    }
-                    return true
-                }
-                // A squeeze before the recording is not a mute of it. macOS takes this only
-                // once there is a handler.
-                try tell(false, request: begun)
-            } catch {
-                Log.info("meeting: AirPods stem mute is unavailable (\((error as NSError).code))")
-            }
+        let claim = Claim(gate: gate, owner: gate.claimMute(), onChange: onChange)
+        let begun = advance(active: true, claim: claim)
+        let listens = lock.withLock {
+            isListening = mode != nil
+            return isListening
+        }
+        if listens {
+            // A squeeze before the recording is not a mute of it.
+            listen(for: claim, muted: false, request: begun)
         }
         return begun
     }
 
-    /// Muted or unmuted in Yap: silences the mic, or lets it be heard, at once, and tells macOS.
+    /// Asks macOS for the squeezes of the recording that `request` is of, and tells it whether
+    /// the mic is muted now.
+    private func listen(for claim: Claim, muted: Bool, request: MeetingMuteStamp) {
+        queue.async { [self] in
+            do {
+                try system.setHandler { [weak self] muted in
+                    self?.answer(muted, in: request.generation, claim: claim)
+                    return true
+                }
+                // macOS takes this only once there is a handler.
+                try tell(muted, request: request)
+            } catch {
+                Log.info("meeting: AirPods stem pinch is unavailable (\((error as NSError).code))")
+            }
+        }
+    }
+
+    private func stopListening(request: MeetingMuteStamp) {
+        queue.async { [self] in
+            // Left to the next recording when that has begun by now: it begins with the same.
+            try? tell(false, request: request)
+            try? system.setHandler(nil)
+        }
+    }
+
+    /// macOS has called the handler: for a squeeze, or for what Yap has told it.
+    private func answer(_ muted: Bool, in generation: Int, claim: Claim) {
+        guard let call = receive(muted, in: generation) else { return }
+        if call.mode.mutes {
+            willSilence(muted)
+            if call.stamp.generation == generation,
+               claim.gate.setMuted(muted, owner: claim.owner, sequence: call.stamp.sequence) {
+                report(muted, at: call.stamp, to: claim.onChange)
+            } else {
+                check(after: call.sequence, claim: claim)
+            }
+        } else if call.isSqueeze {
+            // The squeeze has muted Yap as far as macOS and the AirPods know. It was a mark, and
+            // the gate was never closed.
+            unmuteSystem()
+        }
+        guard call.marks else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            self.onMark()
+        }
+    }
+
+    private func unmuteSystem() {
+        lock.lock()
+        sequence += 1
+        lastRequest = sequence
+        let request = MeetingMuteStamp(generation: generation, sequence: sequence)
+        lock.unlock()
+        queue.async { [self] in try? tell(false, request: request) }
+    }
+
+    /// Muted or unmuted in Yap: silences the mic, or lets it be heard, at once, and tells macOS
+    /// if a squeeze is to unmute it again.
     /// Returns `nil`, having changed nothing, when nothing is being recorded or a squeeze has
     /// come in between.
     @discardableResult
@@ -154,11 +249,14 @@ final class MeetingStemMute: @unchecked Sendable {
         lock.lock()
         let claim = isActive ? claim : nil
         sequence += 1
-        if claim != nil { lastRequest = sequence }
+        let tellsSystem = claim != nil && mode?.mutes == true
+        if tellsSystem { lastRequest = sequence }
         let stamp = MeetingMuteStamp(generation: generation, sequence: sequence)
         lock.unlock()
         guard let claim, claim.gate.setMuted(muted, owner: claim.owner, sequence: stamp.sequence) else { return nil }
-        queue.async { [self] in try? tell(muted, request: stamp) }
+        if tellsSystem {
+            queue.async { [self] in try? tell(muted, request: stamp) }
+        }
         return stamp
     }
 
@@ -167,16 +265,16 @@ final class MeetingStemMute: @unchecked Sendable {
         lock.lock()
         let active = isActive
         let claim = claim
+        let wasListening = isListening
+        isListening = false
         lock.unlock()
         guard active else { return }
         let ended = advance(active: false, claim: nil)
         if let claim {
             claim.gate.releaseMute(owner: claim.owner)
         }
-        queue.async { [self] in
-            // Left to the next recording when that has begun by now: it begins with the same.
-            try? tell(false, request: ended)
-            try? system.setHandler(nil)
+        if wasListening {
+            stopListening(request: ended)
         }
     }
 
@@ -186,7 +284,7 @@ final class MeetingStemMute: @unchecked Sendable {
     }
 
     @discardableResult
-    private func advance(active: Bool, claim: (gate: CollabSourceZeroGate, owner: Int)?) -> MeetingMuteStamp {
+    private func advance(active: Bool, claim: Claim?) -> MeetingMuteStamp {
         lock.lock()
         defer { lock.unlock() }
         generation += 1
@@ -194,40 +292,54 @@ final class MeetingStemMute: @unchecked Sendable {
         lastRequest = sequence
         isActive = active
         self.claim = claim
+        pinches.reset()
         // An answer to the recording before may still come. One from further back will not.
         unanswered.removeAll { $0.stamp.generation < generation - 2 }
         return MeetingMuteStamp(generation: generation, sequence: sequence)
     }
 
-    /// macOS has called the handler of the recording `other`. `nil` when that one is over.
-    ///
-    /// `stamp` is that of the request it answers, of this recording or the one before, and a new
-    /// one for a squeeze. `sequence` is the number of the call itself.
-    private func receive(_ muted: Bool, in other: Int) -> (stamp: MeetingMuteStamp, sequence: UInt64)? {
+    /// One call of the handler.
+    private struct Call {
+        /// That of the request it answers, of this recording or the one before, and a new one for
+        /// a squeeze.
+        var stamp: MeetingMuteStamp
+        /// The number of the call itself.
+        var sequence: UInt64
+        var isSqueeze: Bool
+        var marks: Bool
+        var mode: AirPodsStemPinchMode
+    }
+
+    /// macOS has called the handler of the recording `other`. `nil` when that one is over, or
+    /// when a squeeze does nothing any more.
+    private func receive(_ muted: Bool, in other: Int) -> Call? {
         lock.lock()
         defer { lock.unlock() }
         var answered: MeetingMuteStamp?
         if let index = unanswered.firstIndex(where: { $0.muted == muted }) {
             answered = unanswered.remove(at: index).stamp
         }
-        guard isActive, generation == other else { return nil }
+        guard isActive, generation == other, let mode else { return nil }
         sequence += 1
-        return (answered ?? MeetingMuteStamp(generation: generation, sequence: sequence), sequence)
+        var marks = false
+        if answered == nil {
+            marks = mode.mutes ? mode.marksOnDoublePinch && pinches.pinch(at: uptime()) : true
+        }
+        return Call(
+            stamp: answered ?? MeetingMuteStamp(generation: generation, sequence: sequence),
+            sequence: sequence, isSqueeze: answered == nil, marks: marks, mode: mode)
     }
 
     /// A call that was refused as an old answer looks the same as a squeeze whose turn it was,
     /// if macOS never gave that answer. Which of the two it was shows a moment later: macOS then
     /// is as Yap has it, or as the squeeze left it. Whatever has been made since `sequence`
     /// settles it as well, and nothing is asked.
-    private func check(
-        after sequence: UInt64, gate: CollabSourceZeroGate, owner: Int,
-        onChange: @escaping (Bool, MeetingMuteStamp) -> Void
-    ) {
+    private func check(after sequence: UInt64, claim: Claim) {
         queue.asyncAfter(deadline: .now() + checkDelay) { [weak self] in
             guard let self, let stamp = self.stampForCheck(after: sequence) else { return }
             let muted = self.system.isMuted()
-            guard gate.setMuted(muted, owner: owner, sequence: stamp.sequence) else { return }
-            self.report(muted, at: stamp, to: onChange)
+            guard claim.gate.setMuted(muted, owner: claim.owner, sequence: stamp.sequence) else { return }
+            self.report(muted, at: stamp, to: claim.onChange)
         }
     }
 
@@ -236,7 +348,7 @@ final class MeetingStemMute: @unchecked Sendable {
     private func stampForCheck(after other: UInt64) -> MeetingMuteStamp? {
         lock.lock()
         defer { lock.unlock() }
-        guard isActive, sequence == other, lastTaken == lastRequest else { return nil }
+        guard isActive, mode?.mutes == true, sequence == other, lastTaken == lastRequest else { return nil }
         sequence += 1
         return MeetingMuteStamp(generation: generation, sequence: sequence)
     }

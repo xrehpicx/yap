@@ -483,15 +483,16 @@ private struct YapAmbientStatusRow: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            row(counts: true)
-            row(counts: false)
+            row(counts: true, micName: true)
+            row(counts: true, micName: false)
+            row(counts: false, micName: false)
         }
         // The switcher is 44 pt to a thumb. The row is no taller for it: it reaches into
         // the padding above and below.
         .frame(height: 32)
     }
 
-    private func row(counts showsCounts: Bool) -> some View {
+    private func row(counts showsCounts: Bool, micName showsMicName: Bool) -> some View {
         HStack(spacing: 8) {
             if !model.pairedMacStatuses.isEmpty {
                 YapAmbientDeckSwitcher(deck: deck, actions: actions)
@@ -521,6 +522,13 @@ private struct YapAmbientStatusRow: View {
             if showsCounts, let counts = data.counts {
                 YapDeckLegend(counts, size: 13, color: deck.ink2, weight: .regular)
                     .accessibilityIdentifier("ambient_deck_counts")
+            }
+            // This iPhone's microphone, and only while it is on: a Mac's is chosen on the Mac.
+            if data.mac == nil, data.phase.isOn {
+                YapLiveMicButton(
+                    deck: deck, isHeld: !data.phase.isLive, isMuted: model.isMeetingMicMuted, showsName: showsMicName
+                )
+                .fixedSize()
             }
         }
         .padding(.horizontal, 4)

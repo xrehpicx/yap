@@ -59,8 +59,15 @@ struct TEComposerAmbientDeck: View {
             transcript.padding(.top, 18)
             Spacer(minLength: 22)
             HStack(spacing: 0) {
+                if let mics = actions.mics {
+                    DeckMicButton(
+                        deck: .teDark, picker: mics, feed: feed, live: content.isLive, muted: content.status == .muted,
+                        look: .compact(ink: DeckLamp.screenInk.opacity(0.72)))
+                    .padding(.trailing, 14)
+                }
                 if let stats = content.stats {
                     DeckLegend(stats, color: DeckLamp.screenInk.opacity(0.5))
+                        .accessibilityHidden(true)
                 }
                 Spacer(minLength: 0)
                 if let phone = content.phoneName {
@@ -68,9 +75,9 @@ struct TEComposerAmbientDeck: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(DeckLamp.screenInk.opacity(0.5))
                         .help("\(phone) is paired")
+                        .accessibilityHidden(true)
                 }
             }
-            .accessibilityHidden(true)
         }
     }
 

@@ -55,6 +55,16 @@ struct MonolithAmbientDeck: View {
                 .padding(.bottom, 22)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // In the corner the platter leaves free.
+        .overlay(alignment: .topTrailing) {
+            if let mics = actions.mics {
+                DeckMicButton(
+                    deck: deck, picker: mics, feed: feed, live: content.isLive, muted: content.status == .muted,
+                    look: .compact(ink: deck.engrave))
+                .padding(.top, 14)
+                .padding(.trailing, 18)
+            }
+        }
         .background(deck.chassis)
     }
 }

@@ -64,7 +64,13 @@ struct AlabasterAmbientDeck: View {
     /// it last sent something, and what that has come to.
     private var sources: some View {
         VStack(spacing: 11) {
-            MacRow(deck: deck, feed: feed, live: content.isLive)
+            if let mics = actions.mics {
+                DeckMicButton(
+                    deck: deck, picker: mics, feed: feed, live: content.isLive, muted: content.status == .muted,
+                    look: .row)
+            } else {
+                MacRow(deck: deck, feed: feed, live: content.isLive)
+            }
             if let phone = content.phoneName {
                 let last = content.phoneTimes.max().map { AmbientFormat.time.string(from: $0) }
                 DeckSourceRow(deck: deck, name: phone, symbol: "iphone") {

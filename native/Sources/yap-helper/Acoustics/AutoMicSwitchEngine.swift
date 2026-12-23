@@ -245,6 +245,11 @@ struct AutoMicSwitchEngine {
         better = nil
     }
 
+    /// The user gave the choice back.
+    mutating func forgetManualSelection() {
+        isManuallyChosen = false
+    }
+
     /// Takes in how the current microphone sounds. Nil until enough speech has been heard on it.
     mutating func evaluate(quality: MicQuality?, now: Double) {
         guard let activeID else { return }
@@ -411,6 +416,27 @@ final class MeetingAutoMic: @unchecked Sendable {
         // Already logged. The capture's own watchdog keeps trying; this makes sure it is not for
         // ever the microphone that does not work.
         capture.onRecoveryFailed = { [weak self] _ in self?.captureFailed() }
+    }
+
+    /// The user picked a microphone on the deck, and it stays for this recording; or, with nil,
+    /// gave the choice back. In the middle of a word if need be: somebody asked for it.
+    func userPicked(_ id: UInt32?) {
+        queue.async { [self] in
+            let now = readDevices()
+            defaultID = now.defaultID
+            knownIDs = Set(now.devices.map(\.id))
+            pinned = id.flatMap { id in now.devices.first { $0.id == id } }
+            requested = nil
+            releaseInPause = false
+            engine.updateDevices(now.devices, activeID: pinned?.id ?? now.defaultID)
+            if let pinned {
+                engine.noteManualSelection(pinned.id)
+            } else {
+                engine.forgetManualSelection()
+            }
+            lastAudioAt = uptime()
+            selectMic(pinned?.id)
+        }
     }
 
     /// The recording has opened a microphone, whoever asked for it.

@@ -1284,6 +1284,7 @@ struct AmbientTimelineView: View {
             actions.laterDay = nextDay.map { day in { stepDay(to: day) } }
         }
         actions.stepMoment = { delta in stepMoment(by: delta) }
+        actions.mics = store.ambientMicPicker
         return actions
     }
 

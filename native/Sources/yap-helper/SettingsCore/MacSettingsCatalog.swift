@@ -162,6 +162,7 @@ enum MacSettingsCatalog {
         Entry("meetings-language", .meetings, "Transcription language", "language english hinglish multilingual"),
         Entry("meetings-exclude", .meetings, "Keep my dictations out of transcripts", "exclude dictation meeting"),
         Entry("meetings-mic", .meetings, "Move to a better microphone automatically", "auto mic switch microphone"),
+        Entry("meetings-stem", .meetings, "AirPods Stem Pinch", "airpods stem squeeze pinch mute mark moment double headphones"),
         Entry("meetings-settings", .meetingSpeakers, "Meetings & diarization", "meeting diarization nemotron wespeaker speaker models download"),
         Entry("meetings-sensitivity", .meetingSpeakers, "Speaker auto-identification sensitivity", "voice id voiceprint sensitivity strict balanced relaxed confidence unsure names"),
         Entry("meetings-brief", .meetingNotes, "Write a brief when a meeting ends", "brief summary decisions action items questions"),

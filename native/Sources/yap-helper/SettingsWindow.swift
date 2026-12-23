@@ -636,6 +636,9 @@ final class AppStore: ObservableObject {
     let ambientDeckSession = AmbientDeckSessionClock()
     /// The Mac microphone's level as Ambient hears it, `0...1`. A level only: never audio.
     var ambientMicLevelProvider: (() -> Float)?
+    /// The live mic picker of each deck. Set by `AppDelegate`; without one a deck has no button.
+    var ambientMicPicker: LiveMicPickerModel?
+    var meetingMicPicker: LiveMicPickerModel?
     /// Opens (or closes) the floating Quick Capture panel.
     var onToggleQuickCapture: (() -> Void)?
     /// Opens Quick Catch-Up, as its hotkey does.
@@ -6418,6 +6421,23 @@ private struct SettingsView: View {
             Toggle(isOn: binding(\.meetingAutoMicSwitch)) {
                 Text("Move to a better microphone automatically")
                 Text("If yours sounds poor during a meeting, Yap switches in a pause and marks the spot in the transcript. A microphone you pick yourself stays.")
+            }
+
+            Toggle(isOn: binding(\.airPodsStemPinchEnabled)) {
+                Text(AirPodsStemPinchMode.settingTitle)
+                Text(AirPodsStemPinchMode.settingExplanation)
+            }
+
+            if store.config.airPodsStemPinchEnabled {
+                Picker(selection: Binding(
+                    get: { store.config.airPodsStemPinchMode },
+                    set: { mode in store.updateConfig { $0.airPodsStemPinchMode = mode } }
+                )) {
+                    ForEach(AirPodsStemPinchMode.allCases) { Text($0.title).tag($0) }
+                } label: {
+                    Text("Squeeze to")
+                    Text(store.config.airPodsStemPinchMode.explanation)
+                }
             }
         } header: {
             Text("Capture")

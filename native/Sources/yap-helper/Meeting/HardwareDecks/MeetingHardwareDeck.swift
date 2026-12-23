@@ -42,6 +42,8 @@ struct MeetingDeckActions {
     var grabScreen: () -> Void = {}
     var chooseFiles: () -> Void = {}
     var attach: ([URL]) -> Void = { _ in }
+    /// The live mic picker. Without one there is no button for it.
+    var mics: LiveMicPickerModel? = nil
 }
 
 /// The deck beside a meeting's notes while it is being recorded, in the style chosen in
@@ -60,6 +62,11 @@ struct MeetingHardwareDeck<Visuals: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             readout
+            if let mics = actions.mics {
+                DeckMicButton(deck: deck, picker: mics, feed: micFeed, live: live, muted: content.isMicMuted)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+            }
             keys.padding(.horizontal, 14).padding(.vertical, 16)
             DeckSeam(deck: deck)
             visuals.padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 16)
@@ -90,7 +97,8 @@ struct MeetingHardwareDeck<Visuals: View>: View {
             VStack(spacing: 0) {
                 DeckOLED(radius: 12) { screen.padding(16) }
                     .frame(minHeight: 190, maxHeight: 270)
-                DeckGrille(deck: deck).frame(minHeight: 34, maxHeight: 130).padding(.top, 14)
+                // It gives way first: the mic button under it takes its place in a low window.
+                DeckGrille(deck: deck).frame(minHeight: actions.mics == nil ? 34 : 10, maxHeight: 130).padding(.top, 14)
             }
             .padding(.horizontal, 14)
             .padding(.top, 14)
@@ -333,7 +341,8 @@ struct LiveMeetingDeckColumn: View {
             snap: { store.onToggleQuickCapture?() },
             grabScreen: { store.grabScreenRegion() },
             chooseFiles: { store.chooseFilesToAttach() },
-            attach: { urls in store.attachToLive(urls: urls) })
+            attach: { urls in store.attachToLive(urls: urls) },
+            mics: store.meetingMicPicker)
     }
 
     private var meetingStart: Date? {
@@ -402,7 +411,8 @@ struct LiveMeetingDeckColumn: View {
             callFeed.applyPreview(preview.callLevels)
             return
         }
-        guard visible, !store.isMeetingPaused, layout != .rail,
+        // On the rail as well: the list of microphones opens from there, with the level in it.
+        guard visible, !store.isMeetingPaused, layout != .rail || store.meetingMicPicker != nil,
               let mic = store.meetingMicLevelProvider
         else {
             micFeed.stop()
@@ -410,12 +420,12 @@ struct LiveMeetingDeckColumn: View {
             return
         }
         micFeed.start(mic)
-        if let call = store.meetingSystemLevelProvider { callFeed.start(call) } else { callFeed.stop() }
+        if layout != .rail, let call = store.meetingSystemLevelProvider { callFeed.start(call) } else { callFeed.stop() }
     }
 
     /// The deck folded down for a small window: the capture keys, each still real.
     private var rail: some View {
-        MeetingDeckRail(deck: deck, content: content, actions: actions, onExpand: onExpand)
+        MeetingDeckRail(deck: deck, content: content, actions: actions, micFeed: micFeed, onExpand: onExpand)
     }
 }
 
@@ -424,6 +434,7 @@ struct MeetingDeckRail: View {
     let deck: DeckTheme
     let content: MeetingDeckContent
     let actions: MeetingDeckActions
+    let micFeed: DeckLevelFeed
     let onExpand: () -> Void
 
     var body: some View {
@@ -431,6 +442,10 @@ struct MeetingDeckRail: View {
             DeckExpandButton(deck: deck, action: onExpand)
             DeckStatusLight(deck: deck, input: content.ledInput, size: 5)
                 .padding(.bottom, 2)
+            if let mics = actions.mics {
+                DeckMicButton(
+                    deck: deck, picker: mics, feed: micFeed, live: !content.isPaused, muted: content.isMicMuted, look: .rail)
+            }
             key("bookmark", "Bookmark this moment", action: actions.mark)
             key("camera", "Snap a photo or clip", action: actions.snap)
             key("rectangle.dashed", "Capture a region of the screen", action: actions.grabScreen)

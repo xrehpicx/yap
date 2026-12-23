@@ -304,6 +304,11 @@ struct Config: Codable, Equatable {
     var meetingMusicSuppression = true
     /// Move a meeting to a better microphone by itself, during a pause.
     var meetingAutoMicSwitch = true
+    /// Let a squeeze of an AirPods stem mute the mic or mark the moment while a meeting is
+    /// recorded. Off unless it is switched on: until then Yap does not ask macOS for the squeeze.
+    var airPodsStemPinchEnabled = false
+    /// What that squeeze does.
+    var airPodsStemPinchMode = AirPodsStemPinchMode.privacyMute
     /// Speaker embedder for cross-slice speaker stitching: "auto" (CAM++ when downloaded, else
     /// WeSpeaker), "campplus", or "wespeaker". Saved Voice IDs always stay WeSpeaker.
     var meetingSpeakerEmbedder = "auto"
@@ -513,6 +518,9 @@ struct Config: Codable, Equatable {
         meetingMusicSuppression = decode(
             Bool.self, forKey: .meetingMusicSuppression, default: meetingMusicSuppression)
         meetingAutoMicSwitch = decode(Bool.self, forKey: .meetingAutoMicSwitch, default: meetingAutoMicSwitch)
+        airPodsStemPinchEnabled = decode(Bool.self, forKey: .airPodsStemPinchEnabled, default: false)
+        airPodsStemPinchMode = decode(
+            AirPodsStemPinchMode.self, forKey: .airPodsStemPinchMode, default: airPodsStemPinchMode)
         meetingSpeakerEmbedder = MeetingSpeakerEmbedderChoice(
             configValue: decode(String.self, forKey: .meetingSpeakerEmbedder, default: meetingSpeakerEmbedder)
         ).rawValue

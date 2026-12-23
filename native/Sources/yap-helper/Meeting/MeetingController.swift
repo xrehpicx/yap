@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import CoreML
 import Darwin
 import FluidAudio
@@ -779,8 +780,33 @@ final class MeetingController: @unchecked Sendable {
     var micLevel: Float { recorder.micLevel }
     var systemLevel: Float { recorder.systemLevel }
 
+    /// The AirPods stem was squeezed to mark the moment. On the main thread.
+    var onStemMark: (() -> Void)?
+
+    /// "AirPods Stem Pinch" in Settings: what a squeeze does, or `nil` for nothing at all, which is
+    /// how it begins. Takes effect at once, also while a meeting is recorded.
+    func setStemPinchMode(_ mode: AirPodsStemPinchMode?) {
+        stemMute.setMode(mode)
+    }
+
+    /// The microphone of the recording, for the picker on its deck.
+    var openMicID: AudioDeviceID? { recorder.openMicID }
+    var pickedMicID: AudioDeviceID? { recorder.pickedMicID }
+    var onMicOpened: (() -> Void)? {
+        get { recorder.onMicOpened }
+        set { recorder.onMicOpened = newValue }
+    }
+
+    func selectMicrophone(_ id: AudioDeviceID?) {
+        recorder.selectMicrophone(id)
+    }
+
     init(stemMute: MeetingStemMute = MeetingStemMute()) {
         self.stemMute = stemMute
+        stemMute.onMark = { [weak self] in
+            guard let self, self.isRecording else { return }
+            self.onStemMark?()
+        }
         recorder.onSystemAudioPermissionWarning = { [weak self] warned in
             guard let self else { return }
             self.systemAudioWarning = warned

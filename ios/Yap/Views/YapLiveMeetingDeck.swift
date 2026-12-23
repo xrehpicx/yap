@@ -47,7 +47,8 @@ struct YapLiveMeetingHead: View {
     }
 
     private var status: String {
-        isPaused ? "Paused" : "Recording"
+        guard isPaused else { return "Recording" }
+        return model.isMeetingMicMuted ? "Muted" : "Paused"
     }
 
     private var speakerLine: String? {
@@ -196,7 +197,7 @@ struct YapLiveMeetingCompactHead: View {
         .padding(.horizontal, 16)
         .padding(.top, 4)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isPaused ? "Paused" : "Recording")
+        .accessibilityLabel(isPaused ? (model.isMeetingMicMuted ? "Muted" : "Paused") : "Recording")
         .accessibilityValue(YapEditorialFormat.clock(model.meetingElapsed() ?? 0))
         .accessibilityIdentifier("live_meeting_clock")
     }

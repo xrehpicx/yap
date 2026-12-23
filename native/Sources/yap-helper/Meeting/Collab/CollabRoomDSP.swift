@@ -41,6 +41,13 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Muted by its user, as it was last left.
+    var isMuted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return muted
+    }
+
     /// A recording begins, unmuted. The gate outlives a recording: what the stem of this one says
     /// comes with the owner returned here, and whatever is still on its way from an earlier one
     /// is refused from now on.

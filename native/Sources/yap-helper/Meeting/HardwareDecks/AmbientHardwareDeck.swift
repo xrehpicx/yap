@@ -122,6 +122,8 @@ struct AmbientDeckActions {
     var laterDay: (() -> Void)?
     /// Opens the moment one newer (`-1`) or one older (`+1`) than the one that is open.
     var stepMoment: (Int) -> Void = { _ in }
+    /// The live mic picker. Without one there is no button for it.
+    var mics: LiveMicPickerModel? = nil
 }
 
 extension AmbientDeckContent {
@@ -395,7 +397,7 @@ struct AmbientHardwareDeckColumn: View {
                     full(height: height)
                 }
             case .rail:
-                AmbientDeckRail(deck: deck, content: content, actions: actions, onExpand: onExpand)
+                AmbientDeckRail(deck: deck, content: content, actions: actions, feed: feed, onExpand: onExpand)
                     .frame(width: DeckLayout.railWidth)
             }
         }
@@ -464,6 +466,7 @@ struct AmbientDeckRail: View {
     let deck: DeckTheme
     let content: AmbientDeckContent
     let actions: AmbientDeckActions
+    let feed: DeckLevelFeed
     let onExpand: () -> Void
 
     var body: some View {
@@ -483,6 +486,10 @@ struct AmbientDeckRail: View {
                 .accessibilityValue(content.spoken(at: now))
             }
             .padding(.bottom, 2)
+            if let mics = actions.mics {
+                DeckMicButton(
+                    deck: deck, picker: mics, feed: feed, live: content.isLive, muted: content.status == .muted, look: .rail)
+            }
             DeckRailKey(deck: deck, key: content.snapKey(actions))
             DeckRailKey(deck: deck, key: content.regionKey(actions))
             DeckRailKey(deck: deck, key: content.attachKey(actions))
