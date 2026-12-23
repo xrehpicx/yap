@@ -43,6 +43,8 @@ sources=(
   Shared/Keyboard/YapKeycapSculptor.swift
   Shared/Keyboard/YapKeyDeckSurfaceView.swift
   Shared/Keyboard/YapCalloutOverlayView.swift
+  Shared/Keyboard/YapHoldSpaceCanvasView.swift
+  Shared/Keyboard/YapDragAnimationOverlayView.swift
   Shared/Keyboard/YapBlankCanvasOverlayView.swift
   Shared/Keyboard/YapUITextCheckerAdapter.swift
   Shared/Keyboard/YapKeyboardTypingSession.swift

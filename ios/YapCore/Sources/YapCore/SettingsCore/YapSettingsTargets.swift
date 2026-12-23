@@ -143,6 +143,9 @@ public extension YapSettingsCatalog {
             "studio.spaceSlots": studio(.studioErgonomics, "space_slots"),
             "studio.radialKey": studio(.studioErgonomics, "radial_key"),
 
+            "keyboard.holdSpaceLens": studio(.studioErgonomics, "hold_space_lens"),
+            "keyboard.dragAnimation": studio(.studioErgonomics, "drag_animation"),
+
             "studio.modules": studio(.studioCommandBar, "modules"),
             "studio.waveform": studio(.studioCommandBar, "waveform"),
             "studio.proofStrip": studio(.studioCommandBar, "proof_strip"),

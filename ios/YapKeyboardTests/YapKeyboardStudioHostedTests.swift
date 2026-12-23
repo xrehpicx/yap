@@ -1515,6 +1515,261 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         XCTAssertEqual(studio.profile?.learning, .active, "only the indicator went")
     }
 
+    // MARK: - Build 16: Hold-Space Lens and Drag Animations
+
+    /// A finger that stays down, on the test's clock.
+    @MainActor
+    private final class Hold {
+        let host: Host
+        let finger = Finger()
+
+        init(_ host: Host, on id: YapKeyID, at time: TimeInterval) throws {
+            self.host = host
+            let key = try XCTUnwrap(host.deck.snapshot.key(id)).visualFrame
+            finger.point = CGPoint(x: key.midX, y: key.midY)
+            finger.time = time
+            host.deck.touchesBegan([finger], with: nil)
+        }
+
+        /// Still, for this long.
+        func rest(_ duration: TimeInterval) {
+            finger.time += duration
+            host.deck.touchesMoved([finger], with: nil)
+        }
+
+        func slide(_ dx: CGFloat, _ dy: CGFloat = 0, over duration: TimeInterval = 0.4) {
+            let from = finger.point, pieces = 12
+            for piece in 1...pieces {
+                let share = CGFloat(piece) / CGFloat(pieces)
+                finger.point = CGPoint(x: from.x + dx * share, y: from.y + dy * share)
+                finger.time += duration / Double(pieces)
+                host.deck.touchesMoved([finger], with: nil)
+            }
+        }
+
+        func lift(after pause: TimeInterval = 0.1) {
+            finger.time += pause
+            host.deck.touchesEnded([finger], with: nil)
+        }
+
+        var lens: YapHoldSpaceLens? {
+            host.surface.overlay.subviews.compactMap { $0 as? YapHoldSpaceCanvasView }.first { !$0.isHidden }?.lens
+        }
+        var strip: YapDragAnimationState? {
+            host.surface.overlay.subviews.compactMap { $0 as? YapDragAnimationOverlayView }.first { !$0.isHidden }?.state
+        }
+    }
+
+    private func hold(_ host: Host, _ id: YapKeyID = .space) throws -> Hold {
+        clock = max(clock + 1, YapKeyboardTypingSession.now())
+        return try Hold(host, on: id, at: clock)
+    }
+
+    private var marked: String { field.before + "|" + field.after }
+
+    func testHoldingSpaceOpensTheLensAndEachRowIsAGear() throws {
+        field.before = "It rained. We stayed in, and we read"
+        field.after = " a book"
+        let host = showKeyboard()
+        let rows = host.deck.snapshot.deckFrame.height / 4
+        let space = try hold(host)
+        XCTAssertNil(space.lens)
+        space.rest(0.31)
+        XCTAssertEqual(space.lens?.isTextHidden, false)
+        XCTAssertEqual(space.strip?.mode, .spaceSlide)
+        space.slide(-27)
+        XCTAssertEqual(marked, "It rained. We stayed in, and we r|ead a book")
+        try save(picture: host, "b16-lens-char", when: true)
+        space.slide(0, -rows)
+        XCTAssertEqual(space.lens?.gear, .word)
+        space.slide(-25)
+        XCTAssertEqual(marked, "It rained. We stayed in, and we| read a book")
+        try save(picture: host, "b16-lens-word", when: true)
+        space.slide(0, -rows)
+        space.slide(-41)
+        XCTAssertEqual(space.lens?.gear, .clause)
+        XCTAssertEqual(marked, "It rained. We stayed in,| and we read a book")
+        space.slide(0, -rows)
+        space.slide(-57)
+        XCTAssertEqual(space.lens?.gear, .sentence)
+        XCTAssertEqual(marked, "It rained.| We stayed in, and we read a book")
+        space.lift()
+        XCTAssertEqual(space.lens ?? YapHoldSpaceLens(), YapHoldSpaceLens(), "nothing of the text is kept while it fades")
+        XCTAssertEqual(field.text, "It rained. We stayed in, and we read a book", "and no space is typed")
+        try tap(host.deck, typing: "x")
+        XCTAssertEqual(marked, "It rained.x| We stayed in, and we read a book")
+        try tap(host.deck, typing: " ")
+        XCTAssertEqual(marked, "It rained.x | We stayed in, and we read a book", "a tap on Space is a space")
+    }
+
+    func testAWordIsCarriedAlongAndOffTheTop() throws {
+        field.before = "the quick brown fox"
+        field.after = " jumps"
+        let host = showKeyboard()
+        let rows = host.deck.snapshot.deckFrame.height / 4
+        let space = try hold(host)
+        space.rest(0.31)
+        space.slide(0, -rows)
+        space.slide(-25)
+        XCTAssertEqual(marked, "the quick brown| fox jumps")
+        space.rest(0.4)
+        XCTAssertEqual(space.lens?.tile?.text, "brown")
+        try save(picture: host, "b16-grip", when: true)
+        space.slide(-31)
+        try save(picture: host, "b16-grip-moved", when: true)
+        XCTAssertEqual(field.text, "the quick brown fox jumps", "nothing is done until it is let go of")
+        space.lift()
+        XCTAssertEqual(marked, "the brown| quick fox jumps")
+
+        let again = try hold(host)
+        again.rest(0.31)
+        again.slide(0, -rows)
+        again.slide(-25)
+        again.slide(27)
+        again.rest(0.4)
+        XCTAssertEqual(again.lens?.tile?.text, "brown")
+        again.slide(0, -rows * 3)
+        XCTAssertEqual(again.lens?.tile?.isDiscarding, true)
+        try save(picture: host, "b16-grip-discard", when: true)
+        again.lift()
+        XCTAssertEqual(marked, "the |quick fox jumps")
+        host.controller.textDidChange(nil)
+        let undo = try XCTUnwrap(host.session.quickType.slots.firstIndex { $0?.kind == .restoreDeleted })
+        host.session.suggestionTapped(slot: undo)
+        XCTAssertEqual(marked, "the brown |quick fox jumps")
+
+        // The keyboard goes away with a word in the air.
+        let taken = try hold(host)
+        taken.rest(0.31)
+        taken.slide(0, -rows)
+        taken.slide(-25)
+        taken.rest(0.4)
+        taken.slide(31)
+        host.surface.cancelInteraction()
+        XCTAssertNil(taken.lens)
+        XCTAssertEqual(field.text, "the brown quick fox jumps")
+    }
+
+    func testADoubtfulWordIsFlickedToAndPutRight() throws {
+        let host = showKeyboard()
+        host.session.coordinator.handleGlide(candidates: ["for", "far", "fur", "four"], now: clock)
+        try tap(host.deck, typing: " me now")
+        XCTAssertEqual(field.text, "for me now")
+        let space = try hold(host)
+        space.slide(-80, over: 0.06)
+        XCTAssertEqual(marked, "for| me now")
+        XCTAssertEqual(space.lens?.alternates, ["far", "fur", "four"])
+        space.rest(0.1)
+        space.slide(0, -26)
+        space.slide(60)
+        XCTAssertEqual(space.lens?.selectedAlternate, 2)
+        try save(picture: host, "b16-fault-fan", when: true)
+        space.lift()
+        XCTAssertEqual(marked, "four| me now")
+    }
+
+    func testAPrivateFieldIsAPlainTrackpadWithARule() throws {
+        field.isSecureTextEntry = true
+        field.before = "hunter2"
+        let host = showKeyboard { $0.dragAnimationStyle = .spool }
+        let space = try hold(host)
+        space.rest(0.31)
+        space.slide(-40)
+        XCTAssertEqual(space.lens, YapHoldSpaceLens())
+        XCTAssertEqual(space.strip?.style, .rule)
+        XCTAssertEqual(space.strip?.nearby.count, 0)
+        XCTAssertLessThan(field.before.count, 7, "the cursor still moves")
+        try save(picture: host, "b16-private", when: true)
+        space.lift()
+        XCTAssertEqual(field.text, "hunter2")
+    }
+
+    func testWithTheLensOffSpaceIsTheTrackpadItWas() throws {
+        field.before = "one two three"
+        let host = showKeyboard {
+            $0.holdSpaceLens = false
+            $0.customization.spaceLeader = YapSpaceLeaderConfig(isEnabled: true, bindings: ["a": .text("led")])
+        }
+        let space = try hold(host)
+        space.rest(0.31)
+        XCTAssertNil(space.strip, "not for 0.38 seconds")
+        space.rest(0.1)
+        XCTAssertNotNil(space.strip)
+        XCTAssertNil(space.lens)
+        space.slide(-40)
+        XCTAssertLessThan(field.before.count, 13)
+        space.lift()
+        XCTAssertEqual(field.text, "one two three")
+        XCTAssertFalse(host.session.coordinator.tracksFaultLines)
+    }
+
+    func testAChordStillLeadsFromAHeldSpaceAndNotFromTheLens() throws {
+        field.before = "say "
+        let host = showKeyboard {
+            $0.customization.spaceLeader = YapSpaceLeaderConfig(isEnabled: true, bindings: ["a": .text("led")])
+        }
+        let a = try XCTUnwrap(host.deck.snapshot.key(typing: "a")).visualFrame
+        let chord = try hold(host)
+        chord.finger.time += 0.2
+        chord.slide(0, -40, over: 0.05)
+        chord.slide(a.midX - chord.finger.point.x, a.midY - chord.finger.point.y)
+        XCTAssertNil(chord.lens)
+        chord.lift()
+        XCTAssertEqual(field.text, "say led")
+        // Held into the Lens, the same way up is a gear, and neither the chord nor a flick.
+        let mapped = showKeyboard {
+            $0.customization.spaceLeader = YapSpaceLeaderConfig(isEnabled: true, bindings: ["a": .text("led")])
+            $0.customization.gestures = YapGestureMapConfig([.spaceUp: .insertNewline])
+        }
+        let space = try hold(mapped)
+        space.rest(0.31)
+        space.slide(0, -60)
+        space.slide(a.midX - space.finger.point.x, a.midY - space.finger.point.y)
+        XCTAssertNotNil(space.lens)
+        space.lift(after: 0.2)
+        XCTAssertEqual(field.text, "say led")
+    }
+
+    func testADeleteDragIsDrawnInEveryStyle() throws {
+        let sentence = "It rained. We stayed in and we read a book"
+        for style in YapDragAnimationStyle.allCases {
+            for theme in [YapKeyboardThemeID.systemGlass, .glassBlank] {
+                field = TextField()
+                field.before = sentence
+                field.after = " by the fire. Then we slept"
+                let host = showKeyboard {
+                    $0.dragAnimationStyle = style
+                    $0.themeID = theme
+                }
+                let delete = try hold(host, .delete)
+                delete.slide(-190)
+                XCTAssertEqual(delete.strip?.mode, .deleteSweep)
+                XCTAssertEqual(delete.strip?.style, style)
+                XCTAssertEqual(delete.strip?.deleted.count, 8)
+                XCTAssertEqual(delete.strip?.deleted.contains { $0.text != nil }, style.drawsText)
+                pump(0.35)
+                try save(picture: host, "b16-delete-\(style.rawValue)-\(theme.rawValue)", when: true)
+                delete.slide(190)
+                XCTAssertEqual(delete.strip?.deleted.count, 0)
+                delete.lift()
+                XCTAssertEqual(field.before, sentence)
+
+                field.before = sentence
+                let space = try hold(host)
+                space.slide(-60)
+                pump(0.35)
+                try save(picture: host, "b16-space-\(style.rawValue)-\(theme.rawValue)", when: true)
+                space.lift()
+            }
+        }
+        let host = showKeyboard { $0.themeID = .glassBlank }
+        field.before = sentence
+        let delete = try hold(host, .delete)
+        delete.slide(-60)
+        XCTAssertEqual(delete.strip?.style, .frost, "the theme's own")
+        delete.lift()
+    }
+
     // MARK: - Pictures
 
     /// Saves the keyboard as it is drawn to the folder `YAP_KEYBOARD_TESTS_PICTURES` names, for

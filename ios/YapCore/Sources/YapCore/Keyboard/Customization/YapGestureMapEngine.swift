@@ -445,6 +445,12 @@ public struct YapSpaceLeaderChordEngine: Equatable, Sendable {
         return state
     }
 
+    /// Space was held still long enough to be the canvas before the finger left it: going up is
+    /// for the canvas now. A chord that has begun is not taken back.
+    public mutating func canvasLatched() {
+        if state == .armed { state = .trackpad }
+    }
+
     private func letter(at point: CGPoint, in snapshot: YapKeyLayoutSnapshot) -> String? {
         guard let key = snapshot.hitKey(at: point), key.isLetter, let letter = key.output,
               config.bindings[letter] != nil else { return nil }

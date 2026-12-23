@@ -486,6 +486,7 @@ final class YapStudioSession: ObservableObject {
 
     var isUntouched: Bool {
         customization == .default && trail == .default && canvas == .clean && !showsNumberRow
+            && model.keyboardPreferences.holdSpaceLens && model.keyboardPreferences.dragAnimationStyle == nil
     }
 
     func reset() {
@@ -494,7 +495,11 @@ final class YapStudioSession: ObservableObject {
         trail = .default
         showsNumberRow = false
         writePowerPack()
-        model.updateKeyboardPreferences { $0.glideTrailColor = .themeAccent }
+        model.updateKeyboardPreferences {
+            $0.glideTrailColor = .themeAccent
+            $0.holdSpaceLens = true
+            $0.dragAnimationStyle = nil
+        }
         attempt { wear = try store.updateKeycapWear { $0.patina.isEnabled = false } }
         setCanvas(.clean)
     }

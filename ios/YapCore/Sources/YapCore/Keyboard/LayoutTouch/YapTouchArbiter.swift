@@ -163,11 +163,16 @@ public struct YapTouchGestureOptions: Equatable, Sendable {
     public var backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity {
         didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
     }
+    /// How long Space is held still before it is a trackpad. The Hold-Space Lens has its own:
+    /// `YapHoldSpaceLatch.holdDelay`.
+    public var spaceHoldDelay: TimeInterval
 
     public init(
         glide: Bool = false, spaceSlide: Bool = false, backspaceSweep: Bool = false,
-        backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity
+        backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity,
+        spaceHoldDelay: TimeInterval = YapTouchArbiter.trackpadDelay
     ) {
+        self.spaceHoldDelay = spaceHoldDelay
         self.glide = glide
         self.spaceSlide = spaceSlide
         self.backspaceSweep = backspaceSweep
@@ -325,7 +330,8 @@ public struct YapTouchArbiter: Sendable {
     public static let maximumTouches = 4
     /// How long a key is held before its alternates open.
     public static let alternateDelay: TimeInterval = 0.375
-    /// How long Space is held still before it becomes a trackpad.
+    /// How long Space is held still before it becomes a trackpad, unless
+    /// `YapTouchGestureOptions.spaceHoldDelay` says otherwise.
     public static let trackpadDelay: TimeInterval = 0.380
     /// How far a finger on Space may drift and still count as still.
     public static let trackpadSlop: CGFloat = 12
@@ -737,7 +743,7 @@ public struct YapTouchArbiter: Sendable {
         case .space:
             touch.role = .spacebar(isTrackpad: false)
             touch.highlightedKey = key.id
-            touch.trackpadDeadline = isAlone ? event.timestamp + Self.trackpadDelay : nil
+            touch.trackpadDeadline = isAlone ? event.timestamp + gestures.spaceHoldDelay : nil
             touch.slideCandidate = gestures.spaceSlide && isAlone
             effects.append(.feedback(.keyDown(.space)))
             effects.append(.highlight(touchID: touchID, key: key.id))
@@ -896,7 +902,11 @@ public struct YapTouchArbiter: Sendable {
             let began = touches[index].beganPoint
             let dx = event.point.x - began.x
             let dy = event.point.y - began.y
-            if touches[index].slideCandidate, abs(dx) >= Self.spaceSlideThreshold, abs(dx) >= abs(dy) {
+            // The hold has a deadline of its own.
+            switch YapHoldSpaceLatch.outcome(
+                dx: dx, dy: dy, heldFor: 0, holdDelay: .infinity, allowsSlide: touches[index].slideCandidate
+            ) {
+            case .slid:
                 // Slid along the key: the cursor moves from here, with no hold to wait out.
                 // What the finger travels from this point on is what moves it.
                 let touchID = touches[index].id
@@ -911,13 +921,14 @@ public struct YapTouchArbiter: Sendable {
                     .keycapLabelsDimmed(true),
                     .caretSlideBegan(touchID: touchID)
                 ]
-            }
-            if (dx * dx + dy * dy).squareRoot() > Self.trackpadSlop {
+            case .upward, .drifted:
                 // Drifted off, up or down: neither held still nor slid along.
                 touches[index].trackpadDeadline = nil
                 touches[index].slideCandidate = false
+                return []
+            case .undecided, .held:
+                return []
             }
-            return []
 
         case .backspace:
             guard touches[index].sweepCandidate, !touches[index].backspaceEnded else { return [] }

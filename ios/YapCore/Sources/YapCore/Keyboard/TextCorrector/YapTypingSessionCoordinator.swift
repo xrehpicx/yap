@@ -124,7 +124,10 @@ public final class YapTypingSessionCoordinator {
     public var isSensitiveContent = false {
         didSet {
             syncLearner()
-            if isSensitiveContent { typedRun.forget() }
+            if isSensitiveContent {
+                typedRun.forget()
+                faultLines.forget()
+            }
         }
     }
     /// The conveniences that are on. None, unless the keyboard asks for them.
@@ -413,6 +416,17 @@ public final class YapTypingSessionCoordinator {
     }
 
     private var caseCycle: CaseCycle?
+
+    /// The doubtful words typed here, for the Lens to mark. Empty unless `tracksFaultLines`.
+    public private(set) var faultLines = YapFaultLineLedger()
+    /// Doubtful words are remembered while the field is open. Off, none are, and those that
+    /// were are forgotten.
+    public var tracksFaultLines = false {
+        didSet { if !tracksFaultLines { faultLines.forget() } }
+    }
+    private var notesFaultLines: Bool {
+        tracksFaultLines && policy.allowsShadowBuffer && !isSensitiveContent
+    }
     /// What closes each pair the keyboard opened, the innermost last. Typing one that is
     /// already there steps over it.
     private var pairClosers: [Character] = []
@@ -432,6 +446,7 @@ public final class YapTypingSessionCoordinator {
         undoneGlide = nil
         pickedSentence = nil
         typedRun.forget()
+        faultLines.forget()
         sweep = nil
         sweepUndo = nil
         touchDeleted = nil
@@ -458,6 +473,7 @@ public final class YapTypingSessionCoordinator {
         if let caseCycle { held.append(caseCycle.text) }
         held += [trackpadBefore, trackpadAfter].compactMap { $0 }
         held += learner.heldText
+        held += faultLines.heldText
         return held.filter { !$0.isEmpty }
     }
     private var reconcilesSinceLocalEdit = 0
@@ -608,6 +624,7 @@ public final class YapTypingSessionCoordinator {
     /// - Parameter isShiftChord: The key was reached by sliding off Shift.
     @discardableResult
     public func handleCharacter(_ input: String, now: TimeInterval, isShiftChord: Bool = false) -> YapTypingResult {
+        if notesFaultLines, let letter = input.first, letter.isLetter { faultLines.letterTyped(at: now) }
         if let result = typeLetterFromShadow(input, now: now, isShiftChord: isShiftChord) {
             return result
         }
@@ -1198,6 +1215,9 @@ public final class YapTypingSessionCoordinator {
 
         insert(prefix + word, now: now)
         noteWordFinished(in: current, correction: nil)
+        if notesFaultLines, shaped.count > 1 {
+            faultLines.note(YapFaultLineCandidate(word: word, reason: .glide, alternates: Array(shaped.dropFirst())))
+        }
         learner.swiped(
             word, after: current.text + prefix, startsAtFieldStart: current.startsAtFieldStart,
             isCapsLockActive: shift.state == .capsLock, traits: traits
@@ -1709,11 +1729,27 @@ public final class YapTypingSessionCoordinator {
 
     /// - Parameter current: The text up to the end of the word, corrected already.
     private func noteWordFinished(in current: YapEffectiveContext, correction: YapCorrectionDecision?) {
+        noteFaultLine(in: current, correction: correction)
         guard learner.isListening() else { return }
         learner.wordFinished(
             in: current.text, startsAtFieldStart: current.startsAtFieldStart, correction: correction,
             isCapsLockActive: shift.state == .capsLock, traits: traits
         )
+    }
+
+    /// A word that was corrected, nearly was, or was typed haltingly is one to look at again.
+    private func noteFaultLine(in current: YapEffectiveContext, correction: YapCorrectionDecision?) {
+        guard notesFaultLines, let word = YapKeyboardCorrectorEngine.trailingToken(in: current.text)?.text else { return }
+        faultLines.wordFinished(word)
+        if let correction {
+            guard correction.source != .textReplacement else { return }
+            faultLines.note(YapFaultLineCandidate(word: word, reason: .autocorrect, alternates: [correction.original]))
+        } else if quickType.slots.contains(where: { $0?.kind == .verbatim && $0?.text == word }) {
+            // The bar still says what it made of this very word.
+            let others = quickType.slots.compactMap { $0?.kind == .correction ? $0?.text : nil }
+            guard !others.isEmpty else { return }
+            faultLines.note(YapFaultLineCandidate(word: word, reason: .autocorrect, alternates: others))
+        }
     }
 
     /// The same, where `current` is the text from before `decision` was applied.
@@ -1808,7 +1844,13 @@ public final class YapTypingSessionCoordinator {
         guard step.utf16Offset != 0 else {
             return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
         }
+        return moveTrackpadCursor(by: step)
+    }
 
+    private func moveTrackpadCursor(by step: YapTrackpadStep) -> YapTypingResult {
+        guard step.utf16Offset != 0 else {
+            return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
         bridge.adjustTextPosition(byCharacterOffset: step.utf16Offset)
         forgetTextReads()
         // Moving the cursor leaves nothing selected, and nothing known of what is before it.
@@ -1827,6 +1869,121 @@ public final class YapTypingSessionCoordinator {
         advanceTrackpadView(by: step.graphemeSteps)
         return finish([.cursorMoved], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
     }
+
+    // MARK: - Hold-Space canvas
+
+    /// The text round the cursor while Space is the trackpad, as far as the app shows it.
+    /// Nothing at all of a private field.
+    public var holdSpaceSnapshot: YapHoldSpaceSnapshot {
+        guard trackpad.phase == .active, policy.allowsShadowBuffer, !isSensitiveContent else { return .hidden }
+        return YapHoldSpaceSnapshot(before: trackpadBefore, after: trackpadAfter, beforeIsWindow: trackpadBeforeIsWindow)
+    }
+
+    /// The cursor came to the end of what was known: the app may show more from here.
+    public func refreshHoldSpaceSnapshot() -> YapHoldSpaceSnapshot {
+        guard trackpad.phase == .active else { return .hidden }
+        beginAction()
+        // An app that has not moved its cursor yet shows the text that was just gone over as if
+        // it were still on the other side. That is not more text.
+        if trackpadBefore?.isEmpty ?? true {
+            readTrackpadContextBefore()
+            if let before = trackpadBefore, !before.isEmpty, trackpadAfter?.hasPrefix(before) == true { trackpadBefore = "" }
+        }
+        if trackpadAfter?.isEmpty ?? true {
+            let after = hostAfter()
+            trackpadAfter = after.map { !$0.isEmpty && trackpadBefore?.hasSuffix($0) == true ? "" : $0 }
+        }
+        return holdSpaceSnapshot
+    }
+
+    /// Moves the cursor over exactly this many grapheme clusters, or as many as are known.
+    /// `trackpadStep` says how many.
+    @discardableResult
+    public func handleHoldSpaceMove(graphemes: Int, now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard trackpad.phase == .active else { return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false) }
+        let moved = YapTrackpadEngine.utf16Offset(
+            graphemeSteps: graphemes, contextBefore: trackpadBefore, contextAfter: trackpadAfter
+        )
+        var step = YapTrackpadStep.none
+        step.graphemeSteps = moved.graphemeSteps
+        step.utf16Offset = moved.utf16Offset
+        return moveTrackpadCursor(by: step)
+    }
+
+    /// Swaps a word, carries one elsewhere or takes one out, at once and as it was planned.
+    ///
+    /// Ignored when the text round the cursor is not what the plan was made for. What is taken
+    /// out is offered back by the bar's Undo pill, as after a Delete swipe.
+    @discardableResult
+    public func handleHoldSpaceEdit(_ plan: YapHoldSpaceEditPlan, now: TimeInterval) -> YapTypingResult {
+        beginAction()
+        guard trackpad.phase == .active, policy.allowsShadowBuffer, shadowEngine.isEnabled, !hasSelection,
+              hostDocumentID() == shadowEngine.shadow.documentID, plan.applied() != nil,
+              YapTextClass.ends(trackpadBefore ?? "", with: plan.before), (trackpadAfter ?? "").hasPrefix(plan.after)
+        else { return finish([.ignored]) }
+
+        /// The shadow starts on the text at a new place. The app is not asked: it has had no
+        /// time to move its cursor, and what it is going to show is known.
+        func settleShadow() {
+            shadowEngine.recordCursorMove()
+            _ = shadowEngine.reconcile(
+                proxyBefore: trackpadBefore ?? "", hasText: true, documentID: shadowEngine.shadow.documentID,
+                proxyAfter: trackpadAfter, now: now
+            )
+        }
+        settleShadow()
+        for step in plan.steps {
+            switch step {
+            case .move(let count):
+                let offset = YapTrackpadEngine.utf16Offset(
+                    graphemeSteps: count, contextBefore: trackpadBefore, contextAfter: trackpadAfter
+                )
+                bridge.adjustTextPosition(byCharacterOffset: offset.utf16Offset)
+                advanceTrackpadView(by: offset.graphemeSteps)
+                settleShadow()
+            case .delete(let count):
+                for _ in 0..<count { bridge.deleteBackward() }
+                shadowEngine.recordDelete(graphemes: count, now: now)
+                trackpadBefore = String((trackpadBefore ?? "").dropLast(count))
+            case .insert(let text):
+                bridge.insertText(text)
+                shadowEngine.recordInsert(text, now: now)
+                trackpadBefore = (trackpadBefore ?? "") + text
+            }
+        }
+
+        forgetTextReads()
+        projectedContext = nil
+        selection = .none
+        hostAgreedAtLastLook = false
+        learner.placeLost()
+        typedRun.forget()
+        pairClosers = []
+        deferredBackspace = nil
+        punctuation.reset()
+        shift.handleCursorMove()
+        shadowEngine.invalidateTransientRecords()
+        noteLocalEdit()
+
+        switch plan.kind {
+        case .swap:
+            faultLines.resolve(word: plan.removed)
+            return finish([.suggestionAccepted])
+        case .move:
+            return finish([.inserted])
+        case .discard:
+            faultLines.resolve(word: plan.removed.trimmingCharacters(in: .whitespaces))
+            sweepUndo = SweepUndo(
+                text: plan.removed, documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken, generation: editGeneration
+            )
+            return finish([.sweepDeleted(graphemes: plan.removed.count)])
+        }
+    }
+
+    /// What each step of the Delete swipe in hand took out, the last of them last.
+    public var sweptText: [String] { sweep?.chunks ?? [] }
 
     /// The trackpad touch ended or was cancelled.
     @discardableResult

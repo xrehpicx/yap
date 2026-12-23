@@ -46,6 +46,9 @@ final class YapDeckGestures {
         case radial(YapKeySpec)
         /// Space was held and the finger is among the letters.
         case leading
+        /// Space is the canvas: up and down change its gears, and are no flick or chord. The
+        /// arbiter has it until it lifts.
+        case canvas
         /// One of two that landed together, kept back until it is known what they are.
         case pair
         case spent
@@ -198,9 +201,17 @@ final class YapDeckGestures {
         case .pair:
             // A finger that travels is typing, or gliding, and not tapping.
             if fingers[index].moved > 10 { releasePair() }
+        case .canvas: return .pass
         case .spent: break
         }
         return .taken
+    }
+
+    /// The finger has Space for the canvas now.
+    func canvasLatched(_ id: UInt64) {
+        guard !isIdle, let index = index(of: id), case .typing(.space) = fingers[index].role else { return }
+        leader.canvasLatched()
+        fingers[index].role = .canvas
     }
 
     private var ledLetter: String?
@@ -246,6 +257,10 @@ final class YapDeckGestures {
             ledLetter = nil
             host.show(nil as YapKeyID?, pressedBy: id)
             if let binding = leader.ended() { host.session.studio.insert(binding) }
+        case .canvas:
+            fingers.remove(at: index)
+            leader.cancelled()
+            return .pass
         case .pair:
             fingers[index].ended = (point, time)
             finishPair(at: time)
@@ -262,7 +277,7 @@ final class YapDeckGestures {
         if repeatDeadline?.id == id { repeatDeadline = nil }
         if holdDeadline?.id == id { holdDeadline = nil }
         switch finger.role {
-        case .typing:
+        case .typing, .canvas:
             leader.cancelled()
             return .pass
         case .radial: host.show(nil as YapRadialWheel?)

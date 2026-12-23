@@ -270,6 +270,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             guard recentWriting.isPrivacyLocked != newValue else { return }
             recentWriting.isPrivacyLocked = newValue
             sentenceEngine.isPrivacyLocked = newValue
+            syncFaultLines()
             // On, the bar is back to words at once. Off, what was saved is read again.
             refreshSentences(always: true)
             if !newValue { loadSentences() }
@@ -360,6 +361,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         // It is handed `recentWriting` too, for sentences put together from the user's own words.
         coordinator.sentenceEngine = sentenceEngine
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
+        syncFaultLines()
         reed.session = self
         studio.session = self
         syncLetterKeys(nil)
@@ -541,6 +543,35 @@ public final class YapKeyboardTypingSession: ObservableObject {
     @discardableResult
     func trackpadBegan(now: TimeInterval, slides: Bool = false) -> YapTypingResult {
         finish(coordinator.handleTrackpadBegan(now: now, slides: slides), now: now)
+    }
+
+    // MARK: Hold-Space canvas
+
+    /// Whether what is in this field may be drawn anywhere but in the field: never a password, a
+    /// code, a card or a telephone number.
+    var hidesFieldText: Bool {
+        !coordinator.policy.allowsShadowBuffer || coordinator.isSensitiveContent
+    }
+
+    /// The text round the cursor, for the Lens. `.hidden` in a private field.
+    var holdSpaceSnapshot: YapHoldSpaceSnapshot { coordinator.holdSpaceSnapshot }
+
+    func refreshHoldSpaceSnapshot() -> YapHoldSpaceSnapshot { coordinator.refreshHoldSpaceSnapshot() }
+
+    @discardableResult
+    func holdSpaceMoved(graphemes: Int, now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleHoldSpaceMove(graphemes: graphemes, now: now), now: now)
+    }
+
+    @discardableResult
+    func holdSpaceEdit(_ plan: YapHoldSpaceEditPlan, now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleHoldSpaceEdit(plan, now: now), now: now)
+    }
+
+    /// Doubtful words are only remembered for the Lens, and never under Privacy Lock.
+    private func syncFaultLines() {
+        let tracks = settings.holdSpaceLens && settings.spacebarTrackpad && !isPrivacyLocked
+        if coordinator.tracksFaultLines != tracks { coordinator.tracksFaultLines = tracks }
     }
 
     // MARK: Delete swipe
@@ -1043,6 +1074,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         reed.settingsDidChange(settings)
         studio.settingsDidChange()
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
+        syncFaultLines()
         let now = Self.now()
         let result = coordinator.handleTraitsChanged(
             Self.effectiveTraits(field.traits, settings: settings), now: now
