@@ -746,6 +746,118 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         XCTAssertEqual(input.reads, reads)
     }
 
+    /// Muted by something other than Yap, which was not told of it: Yap neither asks nor unmutes.
+    func testSwitchingItOffLeavesAMuteThatIsNotYapsAlone() {
+        for mode in YapAirPodsStemPinchMode.allCases {
+            for isPaused in [false, true] {
+                let input = FakeInput()
+                let (stem, asked) = makeStem(input, retryDelays: [0.01], mode: mode)
+                stem.begin()
+                input.isMuted = true
+                if isPaused, mode.mutes { stem.setPaused(true) }
+                XCTAssertFalse(stem.ownsInputMute)
+                let (tries, reads) = (input.tries, input.reads)
+                stem.setMode(nil)
+                stem.setPaused(!isPaused)
+                stem.setDictating(true)
+                stem.setDictating(false)
+                input.notify()
+                post(AVAudioSession.routeChangeNotification)
+                stem.end()
+                stem.begin()
+                stem.end()
+                XCTAssertTrue(input.isMuted)
+                XCTAssertEqual(input.tries, tries)
+                XCTAssertEqual(input.reads, reads)
+                XCTAssertNil(stem.appliedMuted)
+                XCTAssertEqual(asked(), [])
+            }
+        }
+    }
+
+    /// Muted by Yap's Pause, or by a squeeze that Yap took: lifted once, and never touched again.
+    func testSwitchingItOffLiftsYapsOwnMuteOnce() {
+        for isSqueezed in [false, true] {
+            let input = FakeInput()
+            let (stem, asked) = makeStem(input, retryDelays: [0.01])
+            stem.begin()
+            if isSqueezed { input.squeeze() } else { stem.setPaused(true) }
+            XCTAssertTrue(input.isMuted)
+            XCTAssertTrue(stem.ownsInputMute)
+            let before = input.tries
+            stem.setMode(nil)
+            XCTAssertFalse(input.isMuted)
+            XCTAssertFalse(stem.ownsInputMute)
+            XCTAssertEqual(input.tries, before + 1)
+
+            let reads = input.reads
+            input.squeeze()
+            stem.setPaused(false)
+            stem.setPaused(true)
+            stem.setDictating(true)
+            stem.setDictating(false)
+            post(AVAudioSession.routeChangeNotification)
+            stem.end()
+            XCTAssertTrue(input.isMuted, "a squeeze is iOS's now")
+            XCTAssertEqual(input.tries, before + 1)
+            XCTAssertEqual(input.reads, reads)
+            XCTAssertEqual(asked(), isSqueezed ? [true] : [])
+        }
+    }
+
+    /// While Privacy Lock is on a squeeze neither pauses, resumes nor marks, in any mode, and the
+    /// input mute goes back to what the meeting has.
+    func testWhilePrivacyLockIsOnASqueezeChangesNothing() {
+        for mode in YapAirPodsStemPinchMode.allCases {
+            for isPaused in [false, true] {
+                let input = FakeInput()
+                let (stem, asked) = makeStem(input, retryDelays: [], mode: mode)
+                var marks = 0
+                stem.onMark = { marks += 1 }
+                stem.begin()
+                if isPaused { stem.setPaused(true) }
+                let isMuted = input.isMuted
+                XCTAssertEqual(isMuted, isPaused && mode.mutes)
+                stem.setPrivacyLocked(true)
+                // Twice quickly as well: the clock of `makeStem` stands still.
+                for _ in 0..<3 {
+                    input.squeeze()
+                    XCTAssertEqual(input.isMuted, isMuted, "a paused meeting stays muted")
+                }
+                // Nor is one during a dictation made up for afterwards.
+                stem.setDictating(true)
+                input.squeeze()
+                stem.setDictating(false)
+                XCTAssertEqual(input.isMuted, isMuted)
+                XCTAssertEqual(asked(), [])
+                XCTAssertEqual(marks, 0)
+
+                // Off again, the next one counts, and is not the second of a pair.
+                stem.setPrivacyLocked(false)
+                XCTAssertEqual(asked(), [], "nothing is caught up on")
+                input.squeeze()
+                XCTAssertEqual(asked(), mode.mutes ? [!isPaused] : [])
+                XCTAssertEqual(marks, mode.mutes ? 0 : 1)
+                stem.end()
+            }
+        }
+    }
+
+    /// iOS refuses to mute a paused meeting again after a squeeze: tried again, never resumed.
+    func testAPausedMeetingIsMutedAgainAfterASqueezeUnderPrivacyLockEvenIfIOSRefuses() async throws {
+        let input = FakeInput()
+        let (stem, asked) = makeStem(input, retryDelays: [0.01])
+        stem.begin()
+        stem.setPaused(true)
+        stem.setPrivacyLocked(true)
+        input.refusals = 1
+        input.squeeze()
+        XCTAssertFalse(input.isMuted)
+        try await waitUntil { input.isMuted }
+        XCTAssertEqual(asked(), [])
+        stem.end()
+    }
+
     func testSwitchingItOnInAMeetingTakesEffectInThatMeeting() {
         let input = FakeInput()
         let (stem, asked) = makeStem(input, retryDelays: [], mode: nil)

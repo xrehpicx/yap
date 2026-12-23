@@ -37,7 +37,8 @@ public struct YapStemPinchDetector: Equatable, Sendable {
 /// iOS mutes the whole app, not one recording. A dictation during a paused meeting would hear
 /// nothing, so the mute is lifted for as long as the dictation has the microphone.
 ///
-/// With no `mode` it wants nothing muted and answers no squeeze.
+/// With no `mode` it wants nothing muted and answers no squeeze. Nor does it answer one while
+/// Privacy Lock is on: the meeting stays as it is, recorded or paused, and nothing is marked.
 public struct YapStemMute: Equatable, Sendable {
     /// What a squeeze has asked for.
     public struct Response: Equatable, Sendable {
@@ -66,6 +67,12 @@ public struct YapStemMute: Equatable, Sendable {
     public var isPaused = false
     /// A dictation or a voice caption has the microphone.
     public var isDictating = false
+    /// Privacy Lock is on. AirPods can be squeezed by anybody, without unlocking anything.
+    public var isPrivacyLocked = false {
+        didSet {
+            if isPrivacyLocked != oldValue { detector.reset() }
+        }
+    }
     private var detector = YapStemPinchDetector()
 
     public init(mode: YapAirPodsStemPinchMode? = nil) {
@@ -80,7 +87,7 @@ public struct YapStemMute: Equatable, Sendable {
     /// The input mute has been switched to `muted`, by a squeeze or by Yap itself. When it is
     /// what it is to be already, it was Yap, or the notice is late, and nothing follows from it.
     public mutating func squeeze(inputMuted muted: Bool, at time: TimeInterval) -> Response {
-        guard let mode, isRecording else { return Response() }
+        guard let mode, isRecording, !isPrivacyLocked else { return Response() }
         guard mode.mutes else {
             // The mute is lifted again at once by whoever asks: only a muted input was squeezed.
             return Response(marks: muted)
@@ -93,6 +100,6 @@ public struct YapStemMute: Equatable, Sendable {
     /// during it was not the dictation's to answer: the meeting is paused now, and does not
     /// go on recording somebody who was told that they are muted.
     public func pause(afterDictationWithInputMuted muted: Bool) -> Bool {
-        mode?.mutes == true && isRecording && !isPaused && muted
+        mode?.mutes == true && isRecording && !isPaused && !isPrivacyLocked && muted
     }
 }

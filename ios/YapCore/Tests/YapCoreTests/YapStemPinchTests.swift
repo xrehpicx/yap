@@ -146,6 +146,52 @@ final class YapStemPinchTests: XCTestCase {
         XCTAssertEqual(stem.squeeze(inputMuted: true, at: 1.4), Response(pause: true))
     }
 
+    // MARK: Privacy Lock
+
+    func testWhilePrivacyLockIsOnNoSqueezeIsAnswered() {
+        for mode in YapAirPodsStemPinchMode.allCases {
+            for paused in [false, true] {
+                var stem = YapStemMute(mode: mode)
+                stem.isRecording = true
+                stem.isPaused = paused
+                let wanted = stem.wantsInputMuted
+                stem.isPrivacyLocked = true
+                for muted in [true, false, true, false] {
+                    XCTAssertEqual(stem.squeeze(inputMuted: muted, at: 1), Response())
+                    XCTAssertFalse(stem.pause(afterDictationWithInputMuted: muted))
+                }
+                XCTAssertEqual(stem.wantsInputMuted, wanted, "the lock itself neither mutes nor unmutes")
+                stem.isPrivacyLocked = false
+                XCTAssertNotEqual(stem.squeeze(inputMuted: !wanted, at: 1), Response())
+            }
+        }
+    }
+
+    func testAPairDoesNotSpanPrivacyLock() {
+        var stem = YapStemMute(mode: .privacyMuteAndDoublePinchMark)
+        stem.isRecording = true
+        XCTAssertEqual(stem.squeeze(inputMuted: true, at: 1), Response(pause: true))
+        stem.isPaused = true
+        stem.isPrivacyLocked = true
+        stem.isPrivacyLocked = false
+        XCTAssertEqual(stem.squeeze(inputMuted: false, at: 1.2), Response(pause: false))
+    }
+
+    /// The app hands every change of the lock to the stem, and asks once more before it acts.
+    func testTheAppGatesTheStemOnPrivacyLock() throws {
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let model = try String(
+            contentsOf: ios.appendingPathComponent("Yap/Services/YapDictationBridge.swift"), encoding: .utf8)
+        for callback in ["meetingStem.onPauseChange = {", "meetingStem.onMark = {"] {
+            let body = try XCTUnwrap(model.components(separatedBy: callback).dropFirst().first)
+            XCTAssertTrue(body.prefix(140).contains("guard let self, !self.settings.privacyLockEnabled else { return }"), callback)
+        }
+        let lock = try XCTUnwrap(model.range(of: "$settings.map(\\.privacyLockEnabled)"))
+        let mode = try XCTUnwrap(model.range(of: "$settings.map(\\.airPodsStemPinch.activeMode)"))
+        XCTAssertTrue(model[lock.upperBound..<mode.lowerBound].contains("meetingStem.setPrivacyLocked(locked)"))
+    }
+
     func testStemPinchDetectorTellsAPairFromTwoSqueezes() {
         var detector = YapStemPinchDetector()
         XCTAssertFalse(detector.pinch(at: 5))

@@ -45,7 +45,7 @@ public enum YapAirPodsStemPinchMode: String, Codable, CaseIterable, Identifiable
 public struct YapAirPodsStemPinchConfig: Equatable, Sendable {
     public static let title = "AirPods Stem Pinch"
     public static let explanation =
-        "Off by default. When on, squeezing your AirPods stem controls Yap privacy-mute or marks a moment while a meeting is recorded."
+        "Off by default. When on, squeezing your AirPods stem controls Yap privacy-mute or marks a moment while a meeting is recorded. Ignored while Privacy Lock is on."
 
     public var isEnabled: Bool
     public var mode: YapAirPodsStemPinchMode

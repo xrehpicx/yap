@@ -23,6 +23,9 @@ final class MeetingStemMuteTests: XCTestCase {
         /// How often macOS was called at all, in any way.
         var calls: Int { lock.withLock { callCount } }
         private var callCount = 0
+        /// What `setMuted` was told, in order.
+        var told: [Bool] { lock.withLock { toldSoFar } }
+        private var toldSoFar: [Bool] = []
         private func count() { lock.withLock { callCount += 1 } }
 
         var isMuted: Bool { lock.withLock { muted } }
@@ -36,7 +39,9 @@ final class MeetingStemMuteTests: XCTestCase {
                 },
                 setMuted: {
                     self.count()
-                    try self.tell($0)
+                    let on = $0
+                    self.lock.withLock { self.toldSoFar.append(on) }
+                    try self.tell(on)
                 },
                 isMuted: {
                     self.count()
@@ -64,6 +69,9 @@ final class MeetingStemMuteTests: XCTestCase {
             }
             done.wait()
         }
+
+        /// Muted by something other than Yap, and Yap is not told.
+        func muteFromOutside() { lock.withLock { muted = true } }
 
         var heldAnswers: Int { lock.withLock { held.count } }
 
@@ -577,6 +585,63 @@ final class MeetingStemMuteTests: XCTestCase {
         stem.end()
         stem.waitForSystem()
         XCTAssertEqual(fake.calls, calls)
+    }
+
+    func testSwitchingItOffLeavesAMuteThatIsNotYapsAlone() throws {
+        for mode in AirPodsStemPinchMode.allCases {
+            for wasMutedBefore in [false, true] {
+                let fake = FakeSystem()
+                let gate = CollabSourceZeroGate()
+                let stem = MeetingStemMute(system: fake.system, mode: mode)
+                stem.begin(gate: gate, onChange: { _, _ in })
+                stem.waitForSystem()
+                if wasMutedBefore {
+                    // Yap has muted and unmuted: that one is over, and the next is not Yap's.
+                    try fake.set(true)
+                    if mode.mutes { try fake.set(false) }
+                    stem.waitForSystem()
+                    XCTAssertFalse(fake.isMuted)
+                }
+                fake.muteFromOutside()
+                let told = fake.told
+                stem.setMode(nil)
+                stem.waitForSystem()
+                XCTAssertFalse(fake.hasHandler)
+                XCTAssertTrue(fake.isMuted)
+                XCTAssertEqual(fake.told, told, "macOS is not told to unmute")
+                let calls = fake.calls
+                stem.end()
+                stem.waitForSystem()
+                XCTAssertTrue(fake.isMuted)
+                XCTAssertEqual(fake.calls, calls)
+            }
+        }
+    }
+
+    /// Muted with the chip, or by a squeeze: lifted once, however macOS answers.
+    func testSwitchingItOffLiftsYapsOwnMuteOnce() throws {
+        for answers in [FakeSystem.Answers.atOnce, .whenLetGo, .never] {
+            for isSqueezed in [false, true] {
+                let fake = FakeSystem(answers: answers)
+                let gate = CollabSourceZeroGate()
+                let stem = MeetingStemMute(system: fake.system, mode: .privacyMute)
+                stem.begin(gate: gate, onChange: { _, _ in })
+                stem.waitForSystem()
+                if isSqueezed { try fake.set(true) } else { XCTAssertNotNil(stem.setMuted(true)) }
+                stem.waitForSystem()
+                XCTAssertTrue(fake.isMuted)
+                let told = fake.told
+                stem.setMode(nil)
+                stem.waitForSystem()
+                XCTAssertEqual(fake.told, told + [false])
+                XCTAssertFalse(fake.isMuted)
+                XCTAssertFalse(fake.hasHandler)
+                XCTAssertTrue(isSilenced(gate), "whoever muted themselves stays muted")
+                stem.end()
+                stem.waitForSystem()
+                XCTAssertEqual(fake.told, told + [false])
+            }
+        }
     }
 
     func testSwitchingItOnInAMeetingTakesEffectInThatMeeting() throws {

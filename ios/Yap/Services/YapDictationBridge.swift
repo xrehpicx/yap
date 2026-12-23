@@ -237,6 +237,7 @@ final class YapAppModel: ObservableObject {
     /// `setMeetingPaused` is being called for a squeeze, and not for the Pause button.
     private var isAnsweringStem = false
     private var stemSettingObservation: AnyCancellable?
+    private var stemLockObservation: AnyCancellable?
     /// The meeting that was just stopped, while its speakers are gone over once more: its
     /// page says "Identifying speakers…" until this is `nil` again.
     @Published private(set) var identifyingSpeakersMeetingID: UUID? = nil
@@ -473,16 +474,25 @@ final class YapAppModel: ObservableObject {
         }
         // A squeeze of an AirPods stem mutes the meeting, or marks the moment. A dictation
         // during a muted meeting is heard all the same. Off by default, and followed from here
-        // on: switched in Settings during a meeting, it takes effect in that meeting.
+        // on: switched in Settings during a meeting, it takes effect in that meeting. While
+        // Privacy Lock is on, the meeting is neither paused, resumed nor marked by one.
         meetingStem.onPauseChange = { [weak self] paused in
-            guard let self else { return }
+            guard let self, !self.settings.privacyLockEnabled else { return }
             self.isAnsweringStem = true
             defer { self.isAnsweringStem = false }
             self.setMeetingPaused(paused)
         }
         meetingStem.onMark = { [weak self] in
-            self?.markMoment()
+            guard let self, !self.settings.privacyLockEnabled else { return }
+            self.markMoment()
         }
+        // Followed like the switch below, so that no way of locking Yap goes past it. Before the
+        // switch: the stem knows of the lock before it listens for anything.
+        stemLockObservation = $settings.map(\.privacyLockEnabled)
+            .removeDuplicates()
+            .sink { [weak self] locked in
+                self?.meetingStem.setPrivacyLocked(locked)
+            }
         stemSettingObservation = $settings.map(\.airPodsStemPinch.activeMode)
             .removeDuplicates()
             .sink { [weak self] mode in
