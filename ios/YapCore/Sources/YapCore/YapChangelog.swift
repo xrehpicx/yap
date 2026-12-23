@@ -210,6 +210,18 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 17,
+            date: "2026-12-23",
+            headline: "Live Ink dictation with tactile CoreHaptics, zero-banner Incoming Chips, silent field-aware vocabulary, and direct zero-Wi-Fi Mac proximity sync.",
+            highlights: [
+                YapChangelogHighlight("Live Ink and Tactile Haptics", "Dictated words land smoothly as live marked text with three subtle CoreHaptics tactile patterns and strict field-fingerprint safety so nothing lands in passwords or switched fields.", category: .keyboard),
+                YapChangelogHighlight("Zero-Permission Incoming Chip", "Insert recent clipboard copies, desktop drafts, and in-app captures with one tap from the keyboard bar without triggering repeated iOS permission banners, always gated behind Privacy Lock.", category: .keyboard),
+                YapChangelogHighlight("Silent Field-Aware Lexicon", "Yap Keyboard quietly adapts predictions to the kind of field you are typing in—ordinary messages, emails, or notes—without ever learning from sensitive fields.", category: .keyboard),
+                YapChangelogHighlight("Zero-Wi-Fi Mac Proximity Sync", "Pair and sync directly with your nearby Mac over Apple peer-to-peer Wi-Fi even on airplane or guest networks, secured with mutual-auth match codes and Keychain-pinned end-to-end encryption.", category: .sync)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 16,
             date: "2026-12-23",
             headline: "Hold-Space precision cursor canvas with four drag styles, a redesigned mobile Ambient console and journal, experimental silent lip-reading, and cleaner keyboard ergonomics.",
