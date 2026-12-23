@@ -5,7 +5,10 @@ import Foundation
 /// The language's own habits (`YapGlideContext`) where they were counted, and otherwise which kind
 /// of word comes after which: after "you" something is done, and after "the" there is a thing.
 struct YapShorthandContext {
+    /// Of the words asked about last. Those of a whole long sentence would be megabytes.
     private var followers: [String: [String: Double]] = [:]
+    static let maximumKept = 64
+    var keptCount: Int { followers.count }
 
     /// How much of a counted habit is taken at its word.
     static let followerWeight = 0.8
@@ -22,6 +25,7 @@ struct YapShorthandContext {
             counted = known
         } else {
             counted = YapGlideContext.followers(of: previous)
+            if followers.count >= Self.maximumKept { followers.removeAll(keepingCapacity: true) }
             followers[previous] = counted
         }
         return min(counted[word] ?? 0, 4) * Self.followerWeight + Self.kindBonus(for: word, after: previous)

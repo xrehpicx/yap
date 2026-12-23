@@ -129,6 +129,105 @@ final class YapSilentShorthandTests: XCTestCase {
         XCTAssertNil(YapShorthandDecoder().decode(YapSentenceLattice(tokens: []), in: context("")))
     }
 
+    // MARK: - Privacy Lock
+
+    /// On, or when nobody can tell, which the gate has as on.
+    func testUnderPrivacyLockNothingIsWrittenOutOrProtected() throws {
+        var book = YapStubBook()
+        try book.set("adr", to: "Main Street")
+        let decoder = YapShorthandDecoder(book: book, terms: ["Srinivas"])
+        let all: (inout YapSilentTypingConfig) -> Void = { $0 = YapSilentTypingConfig().switched(on: true); $0.initials = true }
+        for typed in ["cn u snd th rprt", "tm", "adr", "cll srnvs", "i w b l tomorrow"] {
+            XCTAssertNotNil(flick(typed, gate(all), decoder: decoder), typed)
+            XCTAssertNil(flick(typed, gate(all, locked: true), decoder: decoder), typed)
+            XCTAssertNil(decoder.decode(YapSentenceLattice(text: typed), in: context(typed, gate(all, locked: true))), typed)
+        }
+        XCTAssertNotNil(YapShorthandTokenGuard(gate: gate(all), book: book))
+        XCTAssertNil(YapShorthandTokenGuard(gate: gate(all, locked: true), book: book))
+
+        // What another lane read is still decided, and no more is made of the rest.
+        let lattice = YapSentenceLattice(tokens: [
+            YapSilentToken(typed: "thsnk", trailing: " ", readings: [.init("thank", kind: .spelling, cost: 0), .init("thsnk", kind: .asTyped, cost: 6)]),
+            YapSilentToken(typed: "u")
+        ])
+        XCTAssertEqual(decoder.decode(lattice, in: context("", gate(all, locked: true)))?.text, "Thank u")
+    }
+
+    // MARK: - Long text
+
+    private var most: Int { YapShorthandDecoder.maximumTokens }
+
+    func testOnlyTheEndOfALongSentenceIsRead() throws {
+        XCTAssertEqual(YapShorthandDecoder.end(of: "  cn  u "), "  cn  u ")
+        XCTAssertEqual(YapShorthandDecoder.end(of: ""), "")
+        let all = (0..<200).map { "w\($0)" }
+        XCTAssertEqual(YapShorthandDecoder.end(of: all.joined(separator: " ") + " "), " " + all.suffix(most).joined(separator: " ") + " ")
+
+        for count in [most - 1, most, most + 1, most + 40, 5 * most] {
+            let typed = String(repeating: "rprt ", count: count - 1) + "tm"
+            let edit = try XCTUnwrap(YapShorthandDecoder().expansion(in: context(typed)))
+            XCTAssertLessThanOrEqual(edit.words.count, most)
+            XCTAssertTrue(typed.hasSuffix(edit.replaced), "\(count)")
+            let after = typed.dropLast(edit.replaced.count) + edit.inserted
+            XCTAssertTrue(after.hasSuffix(" report tomorrow"))
+            XCTAssertEqual(after.split(separator: " ").count, count)
+            XCTAssertEqual(after.hasPrefix("Report report "), count <= most, "what is before the end stays as it is: \(count)")
+            XCTAssertFalse(after.dropFirst().contains("Report"), "the end begins no sentence")
+        }
+    }
+
+    func testALongLatticeOfAnotherLaneIsReadToTheEnd() throws {
+        let tokens = (0..<most + 30).map { index in
+            YapSilentToken(typed: "thsnk", trailing: index == most + 29 ? "" : " ", readings: [
+                .init("think", kind: .spelling, cost: 0.4), .init("thsnk", kind: .asTyped, cost: 6)
+            ])
+        }
+        let read = try XCTUnwrap(YapShorthandDecoder().decode(YapSentenceLattice(tokens: tokens), in: context("")))
+        XCTAssertEqual(read.words.count, tokens.count)
+        XCTAssertEqual(read.words.compactMap(\.typed).count, tokens.count)
+        XCTAssertEqual(read.text.lowercased(), Array(repeating: "think", count: tokens.count).joined(separator: " "))
+    }
+
+    /// What is said of each word is kept for the words asked about last, and not a whole sentence's.
+    func testTheHabitsOfAWholeSentenceAreNotKept() {
+        var habits = YapShorthandContext()
+        for match in YapSkeletonIndex.english.commonest.values.joined() { _ = habits.bonus(for: "the", after: match.word) }
+        XCTAssertLessThanOrEqual(habits.keptCount, YapShorthandContext.maximumKept)
+    }
+
+    /// As many readings of as many words as there may be.
+    func testTheMostThereCanBeIsReadInTime() {
+        let typed = String(repeating: "t w s c b ", count: 100), on = gate { $0.initials = true }
+        _ = flick(typed, on)
+        // This thread's own time: a Mac that is busy with something else says nothing about it.
+        let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        XCTAssertNotNil(flick(typed, on))
+        XCTAssertLessThan(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1e9, 2)
+    }
+
+    func testTheWordsAreReadFromSeveralThreadsAtOnce() {
+        final class Seen: @unchecked Sendable {
+            let lock = NSLock()
+            var all: [[Character: [YapSkeletonIndex.Match]]] = []
+        }
+        // A new one each time: what is made on first use is made by whoever is first.
+        for _ in 0..<8 {
+            let index = YapSkeletonIndex(source: "the they report rapport can't send sand Monday"), seen = Seen()
+            DispatchQueue.concurrentPerform(iterations: 64) { place in
+                let commonest = index.commonest
+                XCTAssertTrue(index.matches(for: "rprt").contains { $0.word == "report" })
+                XCTAssertEqual(index.entry(for: "send")?.word, "send")
+                if place % 8 == 0 { seen.lock.withLock { seen.all.append(commonest) } }
+            }
+            XCTAssertEqual(seen.all.count, 8)
+            XCTAssertTrue(seen.all.allSatisfy { $0 == seen.all[0] && $0["r"]?.count == 2 })
+        }
+        let context = context("cn u snd th rprt", gate { $0.initials = true })
+        DispatchQueue.concurrentPerform(iterations: 16) { _ in
+            XCTAssertEqual(YapShorthandDecoder().expansion(in: context)?.inserted, "Can you send the report")
+        }
+    }
+
     // MARK: - Safety chips
 
     func testGuessesThatChangeTheMeaningArePointedOut() throws {

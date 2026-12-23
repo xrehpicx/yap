@@ -9,6 +9,9 @@ import Foundation
 /// A word that is a word stays as it is, and so does anything that may be deliberate: capitals, a
 /// name, a number, an address. Tokens another lane has already read are decided along with the
 /// rest, by its readings.
+///
+/// With Privacy Lock on, or when there is no telling, it writes nothing out: only what another lane
+/// has read is still decided.
 public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     /// The user's own stubs. Under Privacy Lock there are none.
     public var book: YapStubBook
@@ -17,7 +20,7 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     public var prefersCurlyApostrophe: Bool
     private let termKeys: Set<String>
 
-    /// Longer than any sentence. Only the end of more is read.
+    /// Longer than any sentence. Only the end of more is read, and nothing is made for the rest.
     static let maximumTokens = 80
     static let maximumReadings = 10
     static let maximumTerms = 2_000
@@ -37,7 +40,35 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     public static func warm() { _ = YapSkeletonIndex.english }
 
     public func decode(_ lattice: YapSentenceLattice, in context: YapSilentContext) -> YapSilentDecoding? {
-        read(lattice, in: context)?.decoding
+        let over = lattice.tokens.count - Self.maximumTokens
+        guard over > 0 else { return read(lattice, in: context)?.decoding }
+        // What another lane has read of the words before the end is taken word by word.
+        let start = YapSentenceLattice(leading: lattice.leading, tokens: Array(lattice.tokens[..<over]))
+        let end = YapSentenceLattice(tokens: Array(lattice.tokens[over...]))
+        let first = YapReferenceSentenceDecoder().decode(start, in: context), last = read(end, in: context, goesOn: true)?.decoding
+        guard first != nil || last != nil else { return nil }
+        func asTyped(_ lattice: YapSentenceLattice) -> YapSilentDecoding {
+            YapSilentDecoding(text: lattice.source, words: lattice.tokens.map { .init($0.typed, typed: $0.typed) })
+        }
+        let parts = [first ?? asTyped(start), last ?? asTyped(end)]
+        return YapSilentDecoding(text: parts[0].text + parts[1].text, words: parts[0].words + parts[1].words)
+    }
+
+    /// The last `maximumTokens` words of a sentence, with the space before them.
+    static func end(of sentence: String) -> Substring {
+        var start = sentence.endIndex, words = 0, isInWord = false
+        while start > sentence.startIndex {
+            let place = sentence.index(before: start)
+            if sentence[place].isWhitespace {
+                isInWord = false
+            } else if !isInWord {
+                guard words < maximumTokens else { break }
+                words += 1
+                isInWord = true
+            }
+            start = place
+        }
+        return sentence[start...]
     }
 
     // MARK: Writing it out
@@ -45,9 +76,9 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     /// What takes the place of the open sentence. `nil` when nothing in it is short for anything,
     /// or it may not be written out here.
     public func expansion(in context: YapSilentContext) -> YapSilentEdit? {
-        guard context.gate.allows(YapSilentFeature.expand), !context.hasSelection else { return nil }
-        let sentence = context.openSentence
-        guard let read = read(YapSentenceLattice(text: sentence), in: context),
+        guard !context.gate.isPrivacyLocked, context.gate.allows(YapSilentFeature.expand), !context.hasSelection else { return nil }
+        let whole = context.openSentence, sentence = Self.end(of: whole)
+        guard let read = read(YapSentenceLattice(text: String(sentence)), in: context, goesOn: sentence.startIndex > whole.startIndex),
               let first = read.decoding.words.firstIndex(where: \.isAdded) else { return nil }
         // What comes before the first new word stays where it is.
         let kept = read.pieces[..<first].reduce(read.leading) { $0 + $1.typed + $1.trailing }
@@ -98,10 +129,11 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
         var isCapitalized: Bool
     }
 
-    private func read(_ lattice: YapSentenceLattice, in context: YapSilentContext) -> Read? {
+    /// - Parameter lattice: no more than `maximumTokens`.
+    /// - Parameter goesOn: there is more of the sentence before it.
+    private func read(_ lattice: YapSentenceLattice, in context: YapSilentContext, goesOn: Bool = false) -> Read? {
         guard !lattice.tokens.isEmpty else { return nil }
-        let features = Set(YapSilentFeature.allCases.filter { context.gate.allows($0) })
-        let skipped = max(0, lattice.tokens.count - Self.maximumTokens)
+        let features = context.gate.isPrivacyLocked ? [] : Set(YapSilentFeature.allCases.filter { context.gate.allows($0) })
         let parts = lattice.tokens.map { YapShorthandToken($0.typed) }
         let options = lattice.tokens.indices.map { index -> [Option] in
             let token = lattice.tokens[index]
@@ -109,8 +141,8 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
             if token.readings.contains(where: { $0.text != token.typed }) {
                 return token.readings.sorted { $0.cost < $1.cost }.prefix(Self.maximumReadings).map { Option($0) }
             }
-            let own = index < skipped ? [] : readings(
-                of: parts[index], after: index > 0 ? parts[index - 1] : nil, isFirst: index == 0, features: features)
+            let own = readings(
+                of: parts[index], after: index > 0 ? parts[index - 1] : nil, isFirst: index == 0 && !goesOn, features: features)
             return own.isEmpty ? [Option(YapSilentReading(token.typed, kind: .asTyped, cost: 0))] : own
         }
         guard options.contains(where: { $0.count > 1 || $0[0].reading.kind != .asTyped }) else { return nil }
@@ -147,7 +179,7 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
         // An "i" that is to be a capital is no reason to take the space away.
         guard hasExpansion else { return nil }
 
-        let isCapitalized = words[0].text != lattice.tokens[0].typed && startsSentence(lattice, in: context)
+        let isCapitalized = !goesOn && words[0].text != lattice.tokens[0].typed && startsSentence(lattice, in: context)
         if isCapitalized {
             words[0].text = Self.capitalized(words[0].text)
             words[0].alternates = words[0].alternates.map { $0 == lattice.tokens[0].typed ? $0 : Self.capitalized($0) }
@@ -158,27 +190,30 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
             leading: lattice.leading, pieces: pieces, decoding: YapSilentDecoding(text: text, words: words), isCapitalized: isCapitalized)
     }
 
-    /// What the cheapest sentence costs with each of the readings in it.
+    /// What the cheapest sentence costs with each of the readings in it: up to that word from the
+    /// front, and from there on from the back. What one word says about the next is worked out as it
+    /// is needed, both times, and not kept: all there is to hold is one number for each reading.
     private func costs(through options: [[Option]]) -> [[Double]] {
         var context = YapShorthandContext()
         func step(_ from: Option, _ to: Option) -> Double { -context.bonus(for: to.first, after: from.last) }
 
-        var steps: [[[Double]]] = []
-        var forward: [[Double]] = [options[0].map { $0.reading.cost - context.bonus(for: $0.first, after: nil) }]
+        var through = [options[0].map { $0.reading.cost - context.bonus(for: $0.first, after: nil) }]
+        through.reserveCapacity(options.count)
         for index in options.indices.dropFirst() {
-            let into = options[index].map { to in options[index - 1].map { from in step(from, to) } }
-            forward.append(zip(options[index], into).map { to, costs in
-                to.reading.cost + (zip(forward[index - 1], costs).map(+).min() ?? 0)
+            through.append(options[index].map { to in
+                var least = Double.infinity
+                for (from, cost) in zip(options[index - 1], through[index - 1]) { least = min(least, cost + step(from, to)) }
+                return to.reading.cost + least
             })
-            steps.append(into)
         }
-        var backward = [Double](repeating: 0, count: options[options.count - 1].count)
-        var through = forward
+        var after = [Double](repeating: 0, count: options[options.count - 1].count)
         for index in options.indices.reversed() {
-            through[index] = zip(forward[index], backward).map(+)
+            for place in after.indices { through[index][place] += after[place] }
             guard index > 0 else { break }
-            backward = options[index - 1].indices.map { from in
-                options[index].indices.map { steps[index - 1][$0][from] + options[index][$0].reading.cost + backward[$0] }.min() ?? 0
+            after = options[index - 1].map { from in
+                var least = Double.infinity
+                for (to, cost) in zip(options[index], after) { least = min(least, step(from, to) + to.reading.cost + cost) }
+                return least
             }
         }
         return through
@@ -338,7 +373,8 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     }
 }
 
-/// Words that autocorrect leaves alone, since a flick on Space writes them out.
+/// Words that autocorrect leaves alone, since a flick on Space writes them out. Under Privacy Lock
+/// it does not, and there are none.
 public struct YapShorthandTokenGuard: YapSilentTokenGuard, YapRedactedDebugOutput {
     private let allowsStubs: Bool
     private let allowsTelegraph: Bool
@@ -350,7 +386,7 @@ public struct YapShorthandTokenGuard: YapSilentTokenGuard, YapRedactedDebugOutpu
     public init?(gate: YapSilentGate, book: YapStubBook) {
         allowsStubs = gate.allows(YapSilentFeature.stubs)
         allowsTelegraph = gate.allows(YapSilentFeature.telegraph)
-        guard allowsStubs || allowsTelegraph else { return nil }
+        guard !gate.isPrivacyLocked, allowsStubs || allowsTelegraph else { return nil }
         own = allowsStubs ? Set((book.own + book.learned).map(\.short)) : []
     }
 

@@ -7,6 +7,9 @@ import YapCore
 ///
 /// `YapShorthandDecoder` and `YapGist` decide what is written. Here is what goes with the keyboard:
 /// the user's stubs, what is learned from an expansion that stayed, and the safety chips.
+///
+/// All of it goes with Privacy Lock, which counts as on until every saved copy of the settings says
+/// that it is off: `YapSilentGate` leaves these features to the lane, and the lane asks each time.
 @MainActor
 final class YapShorthandLane: YapSilentLane {
     private unowned let host: YapSilentTypingCoordinator
@@ -49,28 +52,46 @@ final class YapShorthandLane: YapSilentLane {
     // MARK: - What There Is to Do
 
     func answer(to action: YapGestureAction, in context: YapSilentContext) -> YapSilentAnswer {
-        switch action {
-        case .expand:
-            return decoder(context.gate).expansion(in: context).map(YapSilentAnswer.edit) ?? .pass
-        case .gist:
-            return YapGist(in: context)?.edit(in: context, decoder: decoder(context.gate)).map(YapSilentAnswer.edit) ?? .pass
-        default:
+        guard let decoder = decoder(context.gate) else {
+            putAway()
             return .pass
+        }
+        switch action {
+        case .expand: return decoder.expansion(in: context).map(YapSilentAnswer.edit) ?? .pass
+        case .gist: return YapGist(in: context)?.edit(in: context, decoder: decoder).map(YapSilentAnswer.edit) ?? .pass
+        default: return .pass
         }
     }
 
-    private func decoder(_ gate: YapSilentGate) -> YapShorthandDecoder {
+    /// `nil` under Privacy Lock: nothing is handed the user's words then.
+    private func decoder(_ gate: YapSilentGate) -> YapShorthandDecoder? {
+        guard !gate.isPrivacyLocked else { return nil }
         let corrector = host.session?.coordinator.corrector
         return YapShorthandDecoder(
-            book: gate.isPrivacyLocked ? YapStubBook() : book ?? YapStubBook(), terms: corrector?.vocabularyTerms ?? [],
+            book: book ?? YapStubBook(), terms: corrector?.vocabularyTerms ?? [],
             prefersCurlyApostrophe: host.session?.coordinator.policy.allowsSmartQuotes ?? false)
     }
 
     func tokenGuard(for gate: YapSilentGate) -> (any YapSilentTokenGuard)? {
-        // Also how it hears that the lock went on, or off.
-        if gate.isPrivacyLocked { dropBook() }
+        // Also how it hears that the lock went on, or off: the coordinator asks whenever that changes.
+        guard !gate.isPrivacyLocked else {
+            putAway()
+            return nil
+        }
         loadBook(gate)
         return YapShorthandTokenGuard(gate: gate, book: book ?? YapStubBook())
+    }
+
+    /// Privacy Lock is on, or nobody can tell: what was typed, what went in for it and what was
+    /// learned are neither kept nor shown.
+    private func putAway() {
+        pending = nil
+        nextChoices = []
+        showsGistChip = false
+        dropBook()
+        // Another lane's receipt is its own.
+        if let source = host.receipt?.source, source == .expand || source == .gist { host.closeReceipt() }
+        showChips()
     }
 
     // MARK: - A Chip for Gist
@@ -115,6 +136,16 @@ final class YapShorthandLane: YapSilentLane {
         }
         // Another one right behind it: the first has stayed.
         if !isReplacing { settle() }
+        guard !host.gate.isPrivacyLocked else {
+            pending = nil
+            // It is only about to be shown.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    if self?.host.gate.isPrivacyLocked == true { self?.putAway() }
+                }
+            }
+            return
+        }
         pending = Pending(edit: edit, generation: host.session?.coordinator.editGeneration ?? 0, chosen: isReplacing ? nextChoices : [])
     }
 
@@ -155,9 +186,15 @@ final class YapShorthandLane: YapSilentLane {
     /// Takes out what went in last and puts `edit` in, which was made for the same text. Only while
     /// that is the last thing that happened to the text: Delete would otherwise take a letter.
     private func replace(with edit: YapSilentEdit, choosing chosen: Set<Int>) {
+        let gate = host.gate
+        guard !gate.isPrivacyLocked else {
+            putAway()
+            host.session?.feedback.refused()
+            return
+        }
         guard let last = pending, let session = host.session, edit.replaced == last.edit.replaced,
               last.generation == session.coordinator.editGeneration, host.receipt == last.edit,
-              host.gate.allows(edit.source) else {
+              gate.allows(edit.source) else {
             host.session?.feedback.refused()
             return
         }
@@ -167,7 +204,8 @@ final class YapShorthandLane: YapSilentLane {
         let isBack = session.backspaceDown(now: now).contains(.undidReplacement)
         session.backspaceUp(now: now)
         pending = nil
-        if isBack { host.apply(edit) }
+        // The lock may have gone on meanwhile: what was typed is back, and stays.
+        if isBack, !host.gate.isPrivacyLocked { host.apply(edit) }
         isReplacing = false
         nextChoices = []
     }
@@ -216,6 +254,7 @@ final class YapShorthandLane: YapSilentLane {
 
     func reload() {
         let gate = host.gate
+        guard !gate.isPrivacyLocked else { return putAway() }
         if gate.allows(YapSilentFeature.telegraph) || gate.allows(YapSilentFeature.stubs) {
             // The first flick is not to wait for the words.
             DispatchQueue.global(qos: .utility).async { YapShorthandDecoder.warm() }
@@ -228,6 +267,6 @@ final class YapShorthandLane: YapSilentLane {
     func forget() {
         pending = nil
         showsGistChip = false
-        if host.session?.isPrivacyLocked != false { dropBook() }
+        if host.gate.isPrivacyLocked { dropBook() }
     }
 }

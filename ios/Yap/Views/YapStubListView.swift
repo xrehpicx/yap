@@ -5,7 +5,7 @@ import YapCore
 /// with. Under Privacy Lock only the last are shown, and nothing can be changed.
 struct YapStubListView: View {
     @EnvironmentObject private var model: YapAppModel
-    private let store = YapStubStore(store: .shared)
+    @StateObject private var list = YapStubListModel(store: YapStubStore(store: .shared))
 
     private struct Draft: Identifiable {
         let id = UUID()
@@ -15,15 +15,18 @@ struct YapStubListView: View {
         var text = ""
     }
 
-    @State private var book = YapStubBook()
-    @State private var isLocked = false
-    @State private var isLoaded = false
-    /// There is a file, and it makes no sense. It is never written over without being asked.
-    @State private var isDamaged = false
     @State private var draft: Draft?
     @State private var isConfirmingReset = false
     @State private var couldNotSave = false
     @Environment(\.scenePhase) private var scenePhase
+
+    private var book: YapStubBook { list.book }
+    /// Yap knows of its own lock before anything is read again.
+    private var isLocked: Bool { model.settings.privacyLockEnabled || list.state == .locked }
+    private var isLoaded: Bool {
+        if case .open = list.state { return !isLocked }
+        return false
+    }
 
     var body: some View {
         List {
@@ -42,12 +45,11 @@ struct YapStubListView: View {
             } else if isLoaded {
                 ownSection
                 learnedSection
-            } else if isDamaged {
+            } else if list.state == .damaged {
                 Section {
                     Text("Your stubs can’t be read.")
                     Button("Delete Them and Start Over", role: .destructive) {
-                        couldNotSave = (try? store.clear()) == nil
-                        Task { await load() }
+                        couldNotSave = (try? list.clear()) == nil
                     }
                     .accessibilityIdentifier("stubs_start_over")
                 }
@@ -62,11 +64,16 @@ struct YapStubListView: View {
                 .disabled(isLocked || !isLoaded)
                 .accessibilityIdentifier("stubs_add")
         }
-        .task { await load() }
-        .onChange(of: model.settings.privacyLockEnabled) { _, _ in Task { await load() } }
+        .onAppear(perform: load)
+        .onChange(of: model.settings.privacyLockEnabled) { _, _ in load() }
         // Privacy Lock may have been turned on from somewhere else.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await load() } }
+            if phase == .active { load() }
+        }
+        .onChange(of: isLocked) { _, isLocked in
+            guard isLocked else { return }
+            draft = nil
+            isConfirmingReset = false
         }
         .sheet(item: $draft) { draft in
             YapStubEditor(isNew: draft.original == nil, short: draft.short, text: draft.text) { short, text in
@@ -137,34 +144,29 @@ struct YapStubListView: View {
 
     // MARK: - Changes
 
-    private func load() async {
-        let store = store
-        let read = await Task.detached(priority: .userInitiated) { (store.isOpen, store.load()) }.value
-        isLocked = !read.0
-        book = read.1 ?? YapStubBook()
-        isLoaded = read.1 != nil
-        isDamaged = !isLocked && !isLoaded
-        if isLocked { draft = nil }
+    private func load() {
+        if model.settings.privacyLockEnabled { list.lock() } else { list.refresh() }
     }
 
     private func save(_ short: String, _ text: String, replacing original: String?) throws {
-        guard let saved = try store.change({ book in
+        guard !isLocked else { throw YapDraftRejection.privacyLocked }
+        try list.change { book in
             try book.set(short, to: text)
             if let original, original != short.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() { book.remove(original) }
-        }) else { throw YapDraftRejection.privacyLocked }
-        book = saved
+        }
         YapHaptics.success()
     }
 
     private func remove(_ shorts: [String]) { change { book in shorts.forEach { book.remove($0) } } }
 
-    private func change(_ change: @escaping (inout YapStubBook) -> Void) {
-        guard let saved = (try? store.change(change)) ?? nil else {
+    private func change(_ change: (inout YapStubBook) -> Void) {
+        do {
+            guard !isLocked else { throw YapDraftRejection.privacyLocked }
+            try list.change(change)
+        } catch {
             couldNotSave = true
-            Task { await load() }
-            return
+            load()
         }
-        book = saved
     }
 }
 

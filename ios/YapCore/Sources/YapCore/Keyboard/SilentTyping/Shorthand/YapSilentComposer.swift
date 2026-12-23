@@ -23,8 +23,9 @@ public struct YapSilentComposePrompts: YapSilentPromptBuilder {
 ///
 /// The model is handed over by Yap (`YapSilentComposeService`): the keyboard carries none.
 ///
-/// Every answer is checked before anyone sees it, and nothing of it is logged. Privacy Lock is
-/// asked for before the model is and again when it has answered.
+/// Every answer is checked before anyone sees it, and nothing of it is logged. With Privacy Lock on,
+/// or when there is no telling, there is no text at all, not even the fragments': that is asked
+/// before there is a prompt, whoever makes it, and again when the model has answered or failed.
 public struct YapSilentComposer: Sendable {
     /// Longer than this nobody waits for a message.
     public static let defaultPatience: TimeInterval = 8
@@ -55,27 +56,31 @@ public struct YapSilentComposer: Sendable {
     public var isAvailable: Bool { model.isAvailable && !isPrivacyLocked() }
 
     /// What there is without the model: a Gist's fragments as sentences, and no answer at all.
-    public static func fallback(for request: YapSilentComposeRequest) -> String {
+    /// Not for Privacy Lock: `compose` is what asks for that.
+    static func fallback(for request: YapSilentComposeRequest) -> String {
         switch request {
         case .gist(let beats): return YapGist.message(from: beats)
         case .reply: return ""
         }
     }
 
-    /// `rejection` says why the text is not the model's.
+    /// `rejection` says why the text is not the model's. For `.privacyLocked` it is empty.
     public func compose(_ request: YapSilentComposeRequest) async -> YapDraftResult {
+        let nothing = YapDraftResult(text: "", rejection: .privacyLocked)
         func keep(_ reason: YapDraftRejection) -> YapDraftResult {
-            // Not even that is an answer to a message that may not be read.
-            YapDraftResult(text: Self.fallback(for: request), rejection: reason)
+            // Asked here, so that no way out of this writes the fragments out under the lock.
+            guard reason != .privacyLocked, !isPrivacyLocked() else { return nothing }
+            return YapDraftResult(text: Self.fallback(for: request), rejection: reason)
         }
+        guard !isPrivacyLocked() else { return nothing }
         let prompt: YapOnDevicePrompt
-        switch prompts.prompt(for: request, privacyLockEnabled: isPrivacyLocked()) {
+        switch prompts.prompt(for: request, privacyLockEnabled: false) {
         case .success(let made): prompt = made
         case .failure(let reason): return keep(reason)
         }
         guard model.isAvailable else { return keep(.modelUnavailable) }
         guard let response = await answer(to: prompt) else { return keep(.modelFailed) }
-        guard !isPrivacyLocked() else { return keep(.privacyLocked) }
+        guard !isPrivacyLocked() else { return nothing }
         switch YapDraftTasks.resolve(response, draft: request.draft, transform: request.transform) {
         case .failure(let reason): return keep(reason)
         case .success(let text):

@@ -4,13 +4,14 @@ import XCTest
 /// Gist: which text is fragments, what is made of them at once, and what is taken from the model.
 final class YapSilentShorthandGistTests: XCTestCase {
     private func context(
-        _ before: String, start: Bool = true, selection: Bool = false, _ change: (inout YapSilentTypingConfig) -> Void = { $0.gist = true }
+        _ before: String, start: Bool = true, selection: Bool = false, locked: Bool = false,
+        _ change: (inout YapSilentTypingConfig) -> Void = { $0.gist = true }
     ) -> YapSilentContext {
         var config = YapSilentTypingConfig()
         change(&config)
         return YapSilentContext(
             before: before, startsAtFieldStart: start, hasSelection: selection,
-            gate: YapSilentGate(config: config, isSensitiveField: false, isPrivacyLocked: false, hasFullAccess: true))
+            gate: YapSilentGate(config: config, isSensitiveField: false, isPrivacyLocked: locked, hasFullAccess: true))
     }
 
     private func write(_ text: String) -> String? {
@@ -136,23 +137,95 @@ final class YapSilentShorthandGistTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 10)
     }
 
-    func testUnderPrivacyLockTheModelIsNotAsked() async {
-        let model = Model("Sure, see you there.")
-        for request in [YapSilentComposeRequest.gist(beats: beats), .reply(to: "Coming?", stance: .neutral)] {
-            let result = await YapSilentComposer(model: model, isPrivacyLocked: { true }).compose(request)
-            XCTAssertEqual(result.rejection, .privacyLocked)
+    /// Makes a prompt whatever it is told of the lock.
+    private final class Careless: YapSilentPromptBuilder, @unchecked Sendable {
+        var asked = 0
+        func prompt(for request: YapSilentComposeRequest, privacyLockEnabled: Bool) -> Result<YapOnDevicePrompt, YapDraftRejection> {
+            asked += 1
+            return .success(YapOnDevicePrompt(instructions: "own", prompt: request.draft, maxTokens: 9))
         }
-        XCTAssertTrue(model.asked.isEmpty)
+    }
 
-        // It went on while the model was at it.
-        final class Lock: @unchecked Sendable { var asked = 0 }
-        let lock = Lock()
-        let late = await YapSilentComposer(model: model, isPrivacyLocked: {
-            lock.asked += 1
-            return lock.asked > 1
-        }).compose(.reply(to: "Coming?", stance: .neutral))
-        XCTAssertEqual(late.rejection, .privacyLocked)
-        XCTAssertEqual(late.text, "")
+    private final class Lock: @unchecked Sendable { var isOn = false }
+
+    private var requests: [YapSilentComposeRequest] { [.gist(beats: beats), .reply(to: "Coming?", stance: .neutral)] }
+
+    func testLockedBeforehandThereIsNoPromptAndNoText() async {
+        let model = Model("I'm running late, order without me."), prompts = Careless()
+        for request in requests {
+            for composer in [
+                YapSilentComposer(model: model, isPrivacyLocked: { true }),
+                YapSilentComposer(model: model, prompts: prompts, isPrivacyLocked: { true })
+            ] {
+                let result = await composer.compose(request)
+                XCTAssertEqual(result, YapDraftResult(text: "", rejection: .privacyLocked))
+            }
+        }
+        model.isAvailable = false
+        let without = await YapSilentComposer(model: model, prompts: prompts, isPrivacyLocked: { true }).compose(requests[0])
+        XCTAssertEqual(without, YapDraftResult(text: "", rejection: .privacyLocked), "not the fragments, without a model either")
+        XCTAssertTrue(model.asked.isEmpty)
+        XCTAssertEqual(prompts.asked, 0)
+    }
+
+    /// The lock goes on while the model is at it, which then answers, fails, or takes too long.
+    func testLockedMeanwhileThereIsNoTextWhateverBecomesOfTheModel() async {
+        final class Locking: YapOnDeviceTextModel, @unchecked Sendable {
+            let lock: Lock, answer: String?, delay: TimeInterval
+            var isAvailable: Bool { true }
+            init(_ lock: Lock, answer: String?, delay: TimeInterval = 0) { (self.lock, self.answer, self.delay) = (lock, answer, delay) }
+            func respond(to prompt: YapOnDevicePrompt) async throws -> String {
+                lock.isOn = true
+                if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+                guard let answer else { throw CancellationError() }
+                return answer
+            }
+        }
+        for request in requests {
+            for (answer, delay) in [("I'm running late, order without me.", 0), (nil, 0), ("", 0), ("Too late.", 20)] as [(String?, TimeInterval)] {
+                let lock = Lock()
+                let result = await YapSilentComposer(
+                    model: Locking(lock, answer: answer, delay: delay), prompts: Careless(), patience: delay > 0 ? 0.1 : 8,
+                    isPrivacyLocked: { lock.isOn }).compose(request)
+                XCTAssertEqual(result, YapDraftResult(text: "", rejection: .privacyLocked), answer ?? "failed")
+            }
+        }
+    }
+
+    /// A prompt builder that says it is locked is believed.
+    func testABuilderMayRefuseForTheLock() async {
+        struct Refusing: YapSilentPromptBuilder {
+            func prompt(for request: YapSilentComposeRequest, privacyLockEnabled: Bool) -> Result<YapOnDevicePrompt, YapDraftRejection> {
+                .failure(.privacyLocked)
+            }
+        }
+        let result = await YapSilentComposer(model: Model("x"), prompts: Refusing(), isPrivacyLocked: { false }).compose(requests[0])
+        XCTAssertEqual(result, YapDraftResult(text: "", rejection: .privacyLocked))
+    }
+
+    func testOnlyASavedUnlockLetsItWrite() async throws {
+        let name = "yap-compose-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        let model = Model(nil), composer = YapSilentComposer(model: model, store: store)
+        var result = await composer.compose(requests[0])
+        XCTAssertEqual(result.text, "", "nothing saved: no telling")
+        store.saveSettings(YapSettings(privacyLockEnabled: true))
+        result = await composer.compose(requests[0])
+        XCTAssertEqual(result.text, "")
+        XCTAssertTrue(model.asked.isEmpty)
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        result = await composer.compose(requests[0])
+        XCTAssertEqual(result, YapDraftResult(text: "I'm running late. Order without me.", rejection: .modelFailed))
+    }
+
+    func testUnderPrivacyLockThereIsNoGist() {
+        XCTAssertNotNil(YapGist(in: context("late; back by 8")))
+        XCTAssertNil(YapGist(in: context("late; back by 8", locked: true)))
     }
 
     /// The Reply Pad asks the same way, with a prompt of its own if it has one.

@@ -19,9 +19,10 @@ public struct YapGist: Equatable, Sendable, YapRedactedDebugOutput {
 
     public var redactedSummary: String { "YapGist(\(beats.count) beats)" }
 
-    /// `nil` when there are none, too many, or it cannot be told where they begin.
+    /// `nil` when there are none, too many, or it cannot be told where they begin. Also with Privacy
+    /// Lock on, or when there is no telling.
     public init?(in context: YapSilentContext) {
-        guard context.gate.allows(YapSilentFeature.gist), !context.hasSelection else { return nil }
+        guard !context.gate.isPrivacyLocked, context.gate.allows(YapSilentFeature.gist), !context.hasSelection else { return nil }
         let before = context.before
         let end = before.lastIndex { !$0.isWhitespace }.map(before.index(after:)) ?? before.startIndex
         guard end > before.startIndex else { return nil }

@@ -1,13 +1,14 @@
 import Foundation
+import os
 
 /// Finds the words somebody may have meant who left the vowels out: `rprt` is "report".
 ///
 /// The words are those of `YapGlideWordList`, which stay where they are in the binary. All that
 /// is kept in memory is one number for each: a hash of its consonants, where it begins in the
 /// list and how common it is. That is 200 KB for the whole of English, made on first use and off
-/// the main thread, with nothing of the user's in it.
-final class YapSkeletonIndex: @unchecked Sendable {
-    struct Match: Equatable {
+/// the main thread, with nothing of the user's in it. It is read from several threads at once.
+final class YapSkeletonIndex: Sendable {
+    struct Match: Equatable, Sendable {
         /// As the list writes it: `I'm`, `Friday`.
         var word: String
         /// 0 for the commonest.
@@ -97,8 +98,9 @@ final class YapSkeletonIndex: @unchecked Sendable {
     static let wordsPerLetter = 24
 
     /// The commonest words by their first letter, for First-Letter Taps. Only made for that.
-    private(set) lazy var commonest: [Character: [Match]] = {
-        initialsLock.withLock {
+    var commonest: [Character: [Match]] {
+        initials.withLock { made in
+            if let made { return made }
             var found: [Character: [Match]] = [:]
             Self.withBytes(of: source) { bytes in
                 let ranked = entries.sorted { Self.rank(of: $0) < Self.rank(of: $1) }
@@ -111,10 +113,11 @@ final class YapSkeletonIndex: @unchecked Sendable {
                         word: String(decoding: word, as: UTF8.self), rank: Self.rank(of: entry), dropped: word.count - 1))
                 }
             }
+            made = found
             return found
         }
-    }()
-    private let initialsLock = NSLock()
+    }
+    private let initials = OSAllocatedUnfairLock<[Character: [Match]]?>(initialState: nil)
 
     // MARK: Bytes
 

@@ -7,8 +7,8 @@ import FoundationModels
 /// Writes a message whole, for Gist and the Reply Pad, on this iPhone's own model. What to ask it
 /// is a `YapSilentPromptBuilder`'s, so a lane that knows better brings its own.
 ///
-/// `YapSilentComposer` checks every answer, and nothing is asked unless every saved copy of the
-/// settings has Privacy Lock off. The model is here and not in the keyboard, which is not to carry
+/// `YapSilentComposer` checks every answer. Unless every saved copy of the settings has Privacy Lock
+/// off, before and after, nothing is asked and there is no text. The model is here and not in the keyboard, which is not to carry
 /// it: a Gist there is `YapGist`'s own, made at once.
 @MainActor
 final class YapSilentComposeService {
@@ -28,7 +28,7 @@ final class YapSilentComposeService {
     var isAvailable: Bool { composer.isAvailable }
 
     /// The message. Without the model a Gist is its fragments as sentences, and a reply is empty;
-    /// `rejection` says why. Cancelling the task gives up on the model.
+    /// `rejection` says why. Under Privacy Lock both are empty. Cancelling the task gives up on the model.
     func compose(_ request: YapSilentComposeRequest) async -> YapDraftResult {
         let composer = composer
         return await composer.compose(request)
