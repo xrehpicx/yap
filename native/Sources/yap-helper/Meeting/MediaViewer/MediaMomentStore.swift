@@ -38,16 +38,55 @@ struct MediaSealedDetails: Codable, Equatable, Sendable {
     var redaction: MediaRedactionRecipe?
 }
 
+/// The sealed details of one version of a photo, with the envelope that opens them.
+struct MediaSealedVersion: Codable, Equatable, Sendable {
+    var envelope: AmbientVaultEnvelope
+    /// `MediaSealedDetails`, sealed.
+    var details: Data
+}
+
+/// The size and hash of a drawn placeholder: how a locked photo's own file is known to be one.
+struct MediaPlaceholderMark: Codable, Equatable, Sendable {
+    var bytes: Int
+    var sha256: Data
+
+    init(_ data: Data) {
+        bytes = data.count
+        sha256 = Data(SHA256.hash(data: data))
+    }
+
+    func matches(_ url: URL) -> Bool {
+        guard PhoneSyncFileStamp.of(url)?.size == Int64(bytes), let data = MediaImages.read(url) else { return false }
+        return MediaPlaceholderMark(data) == self
+    }
+}
+
 /// `.<ID>.vault.json`: what opens `.<ID>.yapenc`. Everything readable in it is safe to read.
 struct MediaVaultFile: Codable, Equatable, Sendable {
     var version = 1
     var envelope: AmbientVaultEnvelope
     /// `MediaSealedDetails`, sealed.
     var details: Data
-    /// The colours of the placeholder.
+    /// What the placeholder is drawn from: colours, and the shape of the picture.
     var palette: [String]
+    var shape: CGSize
+    var placeholder: MediaPlaceholderMark
     /// What every version of an edited iPhone photo shares, so a new version is locked too.
     var momentId: String?
+    /// That something was covered before it was locked. Where is in `details`.
+    var isRedacted: Bool
+    /// The sealed details of earlier versions that were redacted when they were locked. A new
+    /// version arrives while they cannot be read, so they come along sealed, and what they
+    /// covered is covered in this one as soon as it is unlocked.
+    var earlier: [MediaSealedVersion] = []
+    /// The attachment this one was locked in place of, for a lock that was cut short before that
+    /// one was removed.
+    var replaces: String?
+
+    /// What a newer version has to take over from this one.
+    var redactedVersions: [MediaSealedVersion] {
+        earlier + (isRedacted ? [MediaSealedVersion(envelope: envelope, details: details)] : [])
+    }
 }
 
 /// A locked photo or clip open in memory for one look. Dropping it is all it takes to lock it
@@ -107,10 +146,21 @@ struct MediaMomentFiles: Equatable, Sendable {
     var vault: URL { beside(".vault.json") }
     var sidecar: URL { directory.appendingPathComponent("\(id).json", isDirectory: false) }
 
-    /// Anything at all under the vault file's name counts: in doubt it is locked.
-    var isLocked: Bool {
+    private static func exists(_ url: URL) -> Bool {
         var info = stat()
-        return lstat(vault.path, &info) == 0
+        return lstat(url.path, &info) == 0
+    }
+
+    /// Anything at all under the vault file's name counts: in doubt it is locked.
+    var isLocked: Bool { Self.exists(vault) }
+
+    /// A redaction, readable or not.
+    var hasRecipe: Bool { Self.exists(recipe) }
+    var hasOriginal: Bool { Self.exists(original) }
+
+    /// Whether the photo described by `<ID>.json` is locked.
+    static func isLocked(sidecar: URL) -> Bool {
+        MediaMomentFiles(id: sidecar.deletingPathExtension().lastPathComponent, media: sidecar).isLocked
     }
 
     func loadRecipe() -> MediaRedactionRecipe? {
@@ -128,10 +178,52 @@ struct MediaMomentFiles: Equatable, Sendable {
         unlink(recipe.path)
     }
 
+    /// Takes a lock off a picture whose own file holds it again. The vault file goes first: while
+    /// it is there the picture's own file counts as a placeholder, and may be drawn over.
     func removeSeal() {
-        // The sealed picture first: without it the vault file opens nothing, and still says locked.
-        unlink(sealed.path)
         unlink(vault.path)
+        unlink(sealed.path)
+    }
+
+    // MARK: What belongs to which photo
+
+    /// The photo a hidden file is kept for: `.<ID>.original`, and a half-written
+    /// `..<ID>.original.<x>.tmp`. `viewerOnly` leaves out what the endpoint itself was writing.
+    private static func owner(ofHidden name: String, viewerOnly: Bool) -> String? {
+        guard name.hasPrefix(".") else { return nil }
+        let visible = name.drop { $0 == "." }
+        let id = String(visible.prefix(36)), rest = visible.dropFirst(36)
+        guard PhoneSyncMedia.canonicalID(id) == id, rest.hasPrefix(".") else { return nil }
+        return !viewerOnly || suffixes.contains(where: rest.hasPrefix) ? id : nil
+    }
+
+    /// Every photo in `directory` that has something of the viewer's kept beside it.
+    static func owners(in directory: URL) -> Set<String> {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return Set(names.compactMap { owner(ofHidden: $0, viewerOnly: true) })
+    }
+
+    /// Deletes all that is hidden beside photo `id`. `keepingSeal` leaves the sealed copy and its
+    /// vault file, which nobody can read, for after the photo itself is gone.
+    static func removeHidden(of id: String, in directory: URL, keepingSeal: Bool = false) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where owner(ofHidden: name, viewerOnly: false) == id {
+            if keepingSeal, name.hasSuffix(".yapenc") || name.hasSuffix(".vault.json") { continue }
+            unlink(directory.appendingPathComponent(name, isDirectory: false).path)
+        }
+    }
+
+    /// Deletes what is kept beside photos that are gone, wherever a removal was cut short. With
+    /// `PhoneSyncMediaFiles.sidecarLock` held: everything here is written with it held.
+    static func removeOrphans(in root: URL) {
+        guard !TestDataGuard.refusesToTouch(root) else { return }
+        for day in PhoneSyncMediaFiles.dayFolders(in: root) {
+            let directory = root.appendingPathComponent(day, isDirectory: true)
+            for id in owners(in: directory) where !exists(directory.appendingPathComponent("\(id).json")) {
+                removeHidden(of: id, in: directory)
+                rmdir(directory.path)
+            }
+        }
     }
 }
 
@@ -277,7 +369,7 @@ enum MediaMomentStore {
             let words = environment.words(image)
             try PhoneSyncMediaFiles.withSidecarLock {
                 let old = try record(of: files)
-                recipe.momentId = old.momentId ?? old.id
+                recipe.momentId = PhoneSyncMediaRevisions.moment(of: old)
                 // Changing a redaction starts from all this Mac can read, or a word that is no
                 // longer covered would never come back.
                 let base = earlier == nil ? old.ocrText : words.flatMap(MediaRedactionText.text)
@@ -313,7 +405,14 @@ enum MediaMomentStore {
         _ item: MediaViewerItem, environment: MediaMomentEnvironment = MediaMomentEnvironment()
     ) throws -> String {
         let files = try checked(item)
-        guard !files.isLocked else { return files.id }
+        guard !files.isLocked else {
+            if case .photo = item.content {
+                _ = PhoneSyncMediaFiles.withSidecarLock {
+                    finishLock(of: files.id, in: files.directory, environment: environment)
+                }
+            }
+            return files.id
+        }
         guard environment.backend.isAvailable else { throw AmbientVaultError.secureEnclaveUnavailable }
         let recipe = files.loadRecipe()
         guard let shown = MediaImages.read(files.media),
@@ -322,60 +421,129 @@ enum MediaMomentStore {
         // The colours come from what may be seen of it, and never from what was covered.
         let face = item.isClip ? MediaImages.firstFrame(of: files.media) : MediaImages.decode(shown, maxPixels: 320)
         let palette = MediaLockPlaceholder.palette(of: face)
-        let shape = face.map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 4, height: 3)
+        let shape = face.map { CGSize(width: $0.width, height: $0.height) } ?? MediaLockPlaceholder.defaultShape
         var details = MediaSealedDetails(
             fileExtension: recipe?.originalExtension ?? files.media.pathExtension, isClip: item.isClip, redaction: recipe)
-
-        func placeholder(_ ext: String) throws -> Data {
-            guard let drawn = MediaLockPlaceholder.draw(palette: palette, shape: shape),
-                  let data = MediaImages.encode(drawn, as: ext)?.data
-            else { throw MediaMomentError.writeFailed }
-            return data
-        }
-        func seal(into files: MediaMomentFiles, momentId: String?) throws {
-            let key = SymmetricKey(size: .bits256)
-            let (keyId, publicKey) = try environment.backend.ensurePublicKey()
-            let envelope = try AmbientVaultCrypto.wrapDEK(key, for: publicKey, keyId: keyId, sessionId: files.id)
-            let sealed = try AmbientVaultCrypto.sealPayload(original, using: key, sessionId: files.id, fileName: "media")
-            let vault = MediaVaultFile(
-                envelope: envelope,
-                details: try AmbientVaultCrypto.sealPayload(
-                    encoded(details), using: key, sessionId: files.id, fileName: "details"),
-                palette: palette, momentId: momentId)
-            guard write(sealed, to: files.sealed),
-                  let back = PhoneSyncFileStamp.read(files.sealed, limit: .max),
-                  try AmbientVaultCrypto.openPayload(back, using: key, sessionId: files.id, fileName: "media") == original,
-                  write(try encoded(vault), to: files.vault), files.loadVault() == vault
-            else { throw MediaMomentError.writeFailed }
-        }
 
         switch item.content {
         case .attachment(let attachment):
             details.displayName = attachment.displayName
+            let cover = try placeholder(palette: palette, shape: shape, as: "jpg")
             return try replace(
-                attachment, with: placeholder("jpg"), ext: "jpg", name: item.isClip ? "Locked clip" : "Locked photo"
-            ) { try seal(into: $0, momentId: nil) }
+                attachment, with: cover, ext: "jpg", name: item.isClip ? "Locked clip" : "Locked photo"
+            ) { files in
+                var seal = try makeSeal(
+                    of: original, details: details, id: files.id, palette: palette, shape: shape, placeholder: cover,
+                    environment: environment)
+                seal.vault.replaces = attachment.id
+                try install(seal, beside: files)
+            }
         case .photo:
-            let cover = try placeholder(files.media.pathExtension)
+            let cover = try placeholder(palette: palette, shape: shape, as: files.media.pathExtension)
             try PhoneSyncMediaFiles.withSidecarLock {
                 let old = try record(of: files)
                 details.caption = old.caption
                 details.ocrText = old.ocrText
-                do { try seal(into: files, momentId: old.momentId ?? old.id) } catch {
+                var seal = try makeSeal(
+                    of: original, details: details, id: files.id, palette: palette, shape: shape, placeholder: cover,
+                    environment: environment)
+                seal.vault.momentId = PhoneSyncMediaRevisions.moment(of: old)
+                // From here on it is locked, whatever its own file still holds: everything that
+                // shows it draws the placeholder, and a lock cut short is finished by the sweep.
+                do { try install(seal, beside: files) } catch {
                     files.removeSeal()
                     throw error
                 }
-                var next = old
-                next.caption = nil
-                next.ocrText = nil
-                next.bytes = cover.count
-                next.dayCoverFileName = nil
-                try commit(next, picture: cover, over: old, files: files) { files.removeSeal() }
+                try commit(emptied(old, bytes: cover.count), picture: cover, over: old, files: files) { files.removeSeal() }
                 files.removeRedaction()
                 withdrawCover(old, environment: environment)
             }
             return files.id
         }
+    }
+
+    private static func placeholder(palette: [String], shape: CGSize, as ext: String) throws -> Data {
+        guard let drawn = MediaLockPlaceholder.draw(palette: palette, shape: shape),
+              let data = MediaImages.encode(drawn, as: ext)?.data
+        else { throw MediaMomentError.writeFailed }
+        return data
+    }
+
+    /// `record` as it is kept beside a placeholder: with nothing of what the picture held.
+    private static func emptied(_ record: PhoneSyncMediaRecord, bytes: Int) -> PhoneSyncMediaRecord {
+        var next = record
+        next.caption = nil
+        next.ocrText = nil
+        next.bytes = bytes
+        next.dayCoverFileName = nil
+        return next
+    }
+
+    private struct Seal {
+        var sealed: Data
+        var vault: MediaVaultFile
+    }
+
+    /// Seals `original` and `details` under a key of their own, and opens the picture again to be
+    /// sure of it. Writes nothing.
+    private static func makeSeal(
+        of original: Data, details: MediaSealedDetails, id: String, palette: [String], shape: CGSize, placeholder: Data,
+        environment: MediaMomentEnvironment
+    ) throws -> Seal {
+        guard environment.backend.isAvailable else { throw AmbientVaultError.secureEnclaveUnavailable }
+        let key = SymmetricKey(size: .bits256)
+        let (keyId, publicKey) = try environment.backend.ensurePublicKey()
+        let envelope = try AmbientVaultCrypto.wrapDEK(key, for: publicKey, keyId: keyId, sessionId: id)
+        let sealed = try AmbientVaultCrypto.sealPayload(original, using: key, sessionId: id, fileName: "media")
+        guard try AmbientVaultCrypto.openPayload(sealed, using: key, sessionId: id, fileName: "media") == original else {
+            throw MediaMomentError.writeFailed
+        }
+        return Seal(sealed: sealed, vault: MediaVaultFile(
+            envelope: envelope,
+            details: try AmbientVaultCrypto.sealPayload(encoded(details), using: key, sessionId: id, fileName: "details"),
+            palette: palette, shape: shape, placeholder: MediaPlaceholderMark(placeholder),
+            isRedacted: details.redaction != nil))
+    }
+
+    /// Writes the sealed copy, reads it back, and only then the vault file that says it is locked.
+    private static func install(
+        _ seal: Seal, beside files: MediaMomentFiles, write: (Data, URL) -> Bool = { PhoneSyncMediaFiles.write($0, to: $1) }
+    ) throws {
+        guard write(seal.sealed, files.sealed), PhoneSyncFileStamp.read(files.sealed, limit: .max) == seal.sealed,
+              write(try encoded(seal.vault), files.vault), files.loadVault() == seal.vault
+        else { throw MediaMomentError.writeFailed }
+    }
+
+    /// Finishes a lock that was cut short: the picture's own file becomes the placeholder, and its
+    /// words, its original and the day cover made from it go. True when it changed anything. With
+    /// the sidecar lock held, so that a lock or an unlock under way is never taken for one.
+    private static func finishLock(of id: String, in directory: URL, environment: MediaMomentEnvironment) -> Bool {
+        let sidecar = directory.appendingPathComponent("\(id).json", isDirectory: false)
+        guard let raw = PhoneSyncMediaFiles.recordAsWritten(at: sidecar), raw.id == id,
+              raw.fileName == "\(id).jpg" || raw.fileName == "\(id).png"
+        else { return false }
+        let files = MediaMomentFiles(id: id, media: directory.appendingPathComponent(raw.fileName, isDirectory: false))
+        // Without the sealed copy its own file may be all there is of it.
+        guard var vault = files.loadVault(), PhoneSyncFileStamp.of(files.sealed) != nil else { return false }
+        let isDrawn = vault.placeholder.matches(files.media)
+        guard !isDrawn || raw != emptied(raw, bytes: vault.placeholder.bytes) || files.hasOriginal || files.hasRecipe else {
+            return false
+        }
+        do {
+            if !isDrawn {
+                let cover = try placeholder(palette: vault.palette, shape: vault.shape, as: files.media.pathExtension)
+                if MediaPlaceholderMark(cover) != vault.placeholder {
+                    vault.placeholder = MediaPlaceholderMark(cover)
+                    guard write(try encoded(vault), to: files.vault) else { return false }
+                }
+                guard write(cover, to: files.media) else { return false }
+            }
+        } catch { return false }
+        guard save(emptied(raw, bytes: vault.placeholder.bytes), to: files) else { return false }
+        files.removeRedaction()
+        withdrawCover(raw, environment: environment)
+        Log.info("media: finished a lock that was cut short")
+        return true
     }
 
     /// Opens a locked photo or clip in memory for one look. Asks for Touch ID every time.
@@ -391,11 +559,39 @@ enum MediaMomentStore {
         let data = try AmbientVaultCrypto.openPayload(sealed, using: key, sessionId: files.id, fileName: "media")
         let details = try AmbientVaultCrypto.openPayload(
             vault.details, using: key, sessionId: files.id, fileName: "details")
-        guard let decoded = try? JSONDecoder().decode(MediaSealedDetails.self, from: details) else {
+        guard var decoded = try? JSONDecoder().decode(MediaSealedDetails.self, from: details) else {
             throw AmbientVaultError.decryptionFailed
+        }
+        // What was covered in the versions before this one. When that cannot be read, neither is
+        // this one shown: it holds what they covered.
+        var covered: [CGRect] = []
+        for version in vault.earlier {
+            let key = try environment.backend.unwrapDEK(
+                envelope: version.envelope, reason: reason, allowAuthReuseSeconds: earlierReuseSeconds)
+            let opened = try AmbientVaultCrypto.openPayload(
+                version.details, using: key, sessionId: version.envelope.sessionId, fileName: "details")
+            guard let earlier = try? JSONDecoder().decode(MediaSealedDetails.self, from: opened),
+                  let recipe = earlier.redaction
+            else { throw AmbientVaultError.decryptionFailed }
+            covered += recipe.rects
+        }
+        if !covered.isEmpty {
+            var recipe = decoded.redaction
+                ?? MediaRedactionRecipe(rects: [], originalExtension: decoded.fileExtension, momentId: vault.momentId)
+            recipe.rects += covered.filter { !recipe.rects.contains($0) }
+            decoded.redaction = recipe
+            // Its words were sealed as the iPhone sent them, with nobody able to say which to leave out.
+            if decoded.ocrText != nil {
+                let words = MediaImages.decode(data, maxPixels: MediaImages.fullPixels).flatMap(environment.words)
+                decoded.ocrText = MediaRedactionText.stripped(decoded.ocrText, words: words, rects: recipe.rects)
+            }
         }
         return UnlockedMediaMoment(itemID: item.id, data: data, details: decoded)
     }
+
+    /// The earlier versions of a photo are opened with the same touch as the photo, where macOS
+    /// allows it.
+    private static let earlierReuseSeconds: TimeInterval = 10
 
     /// Puts an unlocked photo or clip back as it was before it was locked, still redacted if it
     /// was. The sealed copy goes last. Returns the identifier it is kept under now.
@@ -443,67 +639,149 @@ enum MediaMomentStore {
         }
     }
 
-    // MARK: After Forget, and after an edit on the iPhone
+    // MARK: A newer version from the iPhone
 
-    /// Deals with what the viewer kept beside photos that are gone (`SyncedMedia`): forgotten,
-    /// taken back, or replaced by a newer version from the iPhone. The newer version of a
-    /// redacted or locked photo is redacted or locked in the same way, for it arrives whole; the
-    /// leftovers of any other are deleted. Returns whether any photo that is shown changed.
+    /// How the earlier versions of a photo were protected.
+    struct Inherited: Equatable, Sendable {
+        /// What was covered in versions that are not locked.
+        var rects: [CGRect] = []
+        /// The vault file of a locked version, for its colours.
+        var vault: MediaVaultFile?
+        /// What was covered in versions that are locked, still sealed.
+        var sealed: [MediaSealedVersion] = []
+    }
+
+    /// A newer version of a protected photo, ready to be kept: protected before any of it is
+    /// written where it could be seen.
+    struct Arrival: Sendable {
+        let inherited: Inherited
+        /// What its own file is to hold: the redacted copy, or a placeholder.
+        let picture: Data
+        let caption: String?
+        let ocrText: String?
+        fileprivate let hidden: @Sendable (MediaMomentFiles, (Data, URL) -> Bool) throws -> Void
+
+        /// Writes what is kept beside it. Before its sidecar, and with the sidecar lock held.
+        func install(beside files: MediaMomentFiles, write: (Data, URL) -> Bool) -> Bool {
+            (try? hidden(files, write)) != nil
+        }
+    }
+
+    /// What protects the versions kept of the photo `moment`, other than `id`. Nil when nothing
+    /// does. Throws when one is protected in a way that cannot be read: then nobody can say what
+    /// a newer version may show. Whichever iPhone sent them: this only ever hides more.
+    static func inherited(moment: String, except id: String, root: URL) throws -> Inherited? {
+        var found = Inherited()
+        for day in PhoneSyncMediaFiles.dayFolders(in: root).sorted() {
+            let directory = root.appendingPathComponent(day, isDirectory: true)
+            for other in MediaMomentFiles.owners(in: directory).sorted() where other != id {
+                let files = MediaMomentFiles(id: other, media: directory.appendingPathComponent("\(other).jpg"))
+                let vault = files.loadVault(), recipe = files.loadRecipe()
+                let kept = PhoneSyncMediaFiles.record(inSidecar: "\(other).json", of: directory)
+                guard (kept.map(PhoneSyncMediaRevisions.moment(of:)) ?? vault?.momentId ?? recipe?.momentId) == moment else {
+                    continue
+                }
+                if files.isLocked {
+                    guard let vault else { throw MediaMomentError.unreadable }
+                    found.vault = vault
+                    found.sealed += vault.redactedVersions
+                }
+                if files.hasRecipe {
+                    guard let recipe else { throw MediaMomentError.unreadable }
+                    found.rects += recipe.rects
+                }
+            }
+        }
+        return found == Inherited() ? nil : found
+    }
+
+    /// Whether `inherited` is still what protects that photo: it may have been redacted, locked or
+    /// unlocked while its newer version was being worked on.
+    static func isStill(_ inherited: Inherited?, moment: String, except id: String, root: URL) -> Bool {
+        do { return try self.inherited(moment: moment, except: id, root: root) == inherited } catch { return false }
+    }
+
+    /// Redacts or locks a newer version of a photo as the earlier ones were, in memory. Throws when
+    /// it cannot, and then the newer version must not be kept.
+    static func protect(
+        _ photo: Data, id: String, fileExtension ext: String, moment: String, caption: String?, ocrText: String?,
+        as inherited: Inherited, environment: MediaMomentEnvironment
+    ) throws -> Arrival {
+        let recipe = inherited.rects.isEmpty
+            ? nil : MediaRedactionRecipe(rects: inherited.rects, originalExtension: ext, momentId: moment)
+        var read = ocrText
+        var flat: CGImage?
+        if let recipe {
+            guard let image = MediaImages.decode(photo, maxPixels: MediaImages.fullPixels),
+                  let covered = MediaRedactionRenderer.flatten(image, rects: recipe.rects)
+            else { throw MediaMomentError.unreadable }
+            flat = covered
+            if read != nil {
+                read = PhoneSyncMedia.text(
+                    MediaRedactionText.stripped(read, words: environment.words(image), rects: recipe.rects),
+                    limit: PhoneSyncMedia.ocrLength)
+            }
+        }
+        guard let vault = inherited.vault else {
+            guard let recipe, let flat, let copy = MediaImages.encode(flat, as: ext), copy.ext == ext else {
+                throw MediaMomentError.unreadable
+            }
+            let kept = try encoded(recipe)
+            return Arrival(inherited: inherited, picture: copy.data, caption: caption, ocrText: read) { files, write in
+                guard write(photo, files.original), write(kept, files.recipe) else { throw MediaMomentError.writeFailed }
+            }
+        }
+        // The colours stay those of the version before: they were chosen from what it still showed.
+        let shape = PhoneSyncMedia.pixelSize(of: photo).map { CGSize(width: $0.width, height: $0.height) } ?? vault.shape
+        let cover = try placeholder(palette: vault.palette, shape: shape, as: ext)
+        var seal = try makeSeal(
+            of: photo,
+            details: MediaSealedDetails(
+                fileExtension: ext, isClip: false, caption: caption, ocrText: read, redaction: recipe),
+            id: id, palette: vault.palette, shape: shape, placeholder: cover, environment: environment)
+        seal.vault.momentId = moment
+        seal.vault.earlier = inherited.sealed
+        return Arrival(inherited: inherited, picture: cover, caption: nil, ocrText: nil) { [seal] files, write in
+            try install(seal, beside: files, write: write)
+        }
+    }
+
+    // MARK: After an interruption
+
+    /// Puts right what a crash left in `SyncedMedia`: a lock that was not finished is, and what
+    /// was kept beside a photo that is gone goes. Forget and every other removal delete that
+    /// themselves (`PhoneSyncMediaFiles.remove`). Returns whether a photo that is shown changed.
     @discardableResult
     static func sweepSyncedMedia(
         root: URL = PhoneSyncMedia.rootDirectory, environment: MediaMomentEnvironment = MediaMomentEnvironment()
     ) -> Bool {
         guard !TestDataGuard.refusesToTouch(root) else { return false }
-        var changed = false
-        var kept: [String: AmbientSyncedPhoto]?
-        for day in PhoneSyncMediaFiles.dayFolders(in: root) {
-            let directory = root.appendingPathComponent(day, isDirectory: true)
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-            var orphans = Set<String>()
-            for name in names where name.hasPrefix(".") {
-                guard let suffix = MediaMomentFiles.suffixes.first(where: name.hasSuffix) else { continue }
-                let id = String(name.dropFirst().dropLast(suffix.count))
-                if PhoneSyncMedia.canonicalID(id) == id, !names.contains("\(id).json") { orphans.insert(id) }
-            }
-            for id in orphans.sorted() {
-                let files = MediaMomentFiles(id: id, media: directory.appendingPathComponent("\(id).jpg"))
-                // Looked at again: it may have been read halfway through a save.
-                guard PhoneSyncFileStamp.of(files.sidecar) == nil else { continue }
-                let recipe = files.loadRecipe(), vault = files.loadVault()
-                if let moment = vault?.momentId ?? recipe?.momentId {
-                    if kept == nil { kept = newestByMoment(root: root) }
-                    if let successor = kept?[moment] {
-                        let item = MediaViewerItem(successor)
-                        do {
-                            if vault != nil { try lock(item, environment: environment) } else if let recipe {
-                                try redact(item, rects: recipe.rects, environment: environment)
-                            }
-                            changed = true
-                            // Agents may have been told of it whole.
-                            if let session = successor.sessionId {
-                                AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: session)
-                            }
-                        } catch {
-                            // Left where it is, so that the next sweep tries again.
-                            Log.info("media: a newer version could not be protected (code=\(AmbientVault.failureCode(error)))")
-                            continue
-                        }
-                    }
+        return PhoneSyncMediaFiles.withSidecarLock {
+            MediaMomentFiles.removeOrphans(in: root)
+            var changed = false
+            for day in PhoneSyncMediaFiles.dayFolders(in: root) {
+                let directory = root.appendingPathComponent(day, isDirectory: true)
+                for id in MediaMomentFiles.owners(in: directory) {
+                    if finishLock(of: id, in: directory, environment: environment) { changed = true }
                 }
-                files.removeRedaction()
-                files.removeSeal()
-                rmdir(directory.path)
             }
+            return changed
         }
-        return changed
     }
 
-    private static func newestByMoment(root: URL) -> [String: AmbientSyncedPhoto] {
-        var photos: [String: AmbientSyncedPhoto] = [:]
-        for (record, directory) in AmbientTimelineStore.newestSyncedRecords(root: root) {
-            if let photo = AmbientTimelineStore.syncedPhoto(record, in: directory) { photos[record.momentId ?? record.id] = photo }
+    /// The same for what was attached on this Mac: one that was sealed under a new name, and not
+    /// removed under its old one before Yap stopped, is removed. Returns whether any was.
+    static func finishAttachmentLocks(root: URL = AmbientLocalAttachmentStore.rootDirectory) -> Bool {
+        guard !TestDataGuard.refusesToTouch(root) else { return false }
+        var changed = false
+        for record in AmbientLocalAttachmentStore.records(in: root) {
+            let files = MediaMomentFiles(id: record.id, media: root.appendingPathComponent("\(record.id).\(record.fileExtension)"))
+            guard let old = files.loadVault()?.replaces, old != record.id, PhoneSyncFileStamp.of(files.sealed) != nil else {
+                continue
+            }
+            if AmbientLocalAttachmentStore.remove(id: old, root: root) { changed = true }
         }
-        return photos
+        return changed
     }
 }
 
@@ -518,9 +796,19 @@ extension Notification.Name {
 /// other, and a lock. Drawn from the colours alone. There is no picture in it, blurred or not.
 enum MediaLockPlaceholder {
     static let longestSide: CGFloat = 960
+    static let defaultShape = CGSize(width: 4, height: 3)
+    private static let defaultPalette = ["#3A3F4B", "#262A33", "#565C6B"]
+
+    /// The placeholder of a locked photo or clip, drawn from what its vault file says. Its own file
+    /// is never read for it: a lock that was cut short may have left the picture there.
+    static func draw(for files: MediaMomentFiles) -> CGImage? {
+        let vault = files.loadVault()
+        return draw(palette: vault?.palette ?? defaultPalette, shape: vault?.shape ?? defaultShape)
+            ?? draw(palette: defaultPalette, shape: defaultShape)
+    }
 
     static func palette(of image: CGImage?) -> [String] {
-        guard let image, let colors = CoverColorPalette.extract(from: image) else { return ["#3A3F4B", "#262A33", "#565C6B"] }
+        guard let image, let colors = CoverColorPalette.extract(from: image) else { return defaultPalette }
         return [colors.dominant, colors.secondary, colors.accent].map(\.hex)
     }
 

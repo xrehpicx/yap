@@ -75,6 +75,14 @@ enum MediaImages {
         return image
     }
 
+    /// The placeholder of a locked one, drawn from its vault file and never read from its own.
+    static func placeholder(_ item: MediaViewerItem) async -> NSImage? {
+        let files = MediaMomentFiles(item)
+        return await Task.detached(priority: .userInitiated) {
+            MediaLockPlaceholder.draw(for: files).map(Decoded.init(image:))
+        }.value.map { nsImage($0.image) }
+    }
+
     /// Reads and decodes off the calling thread.
     static func decoded(_ bytes: @escaping @Sendable () -> Data?, maxPixels: Int) async -> CGImage? {
         let result = await Task.detached(priority: .userInitiated) { () -> Decoded? in
@@ -90,6 +98,24 @@ enum MediaImages {
         case .photo(let photo): AmbientPhotoImageCache.evict([photo])
         case .attachment(let attachment): AmbientAttachmentThumbnailCache.evict([attachment])
         }
+    }
+
+    /// Drops `item`, and lets nothing decode it again until `release`: it is being locked or
+    /// redacted, and its file is not yet what may be shown.
+    static func withhold(_ item: MediaViewerItem) {
+        evict(item)
+        if case .photo(let photo) = item.content { AmbientPhotoImageCache.withhold(photo) }
+    }
+
+    static func release(_ item: MediaViewerItem) {
+        evict(item)
+        if case .photo(let photo) = item.content { AmbientPhotoImageCache.release(photo) }
+    }
+
+    /// The viewer closed: nothing it decoded at its own size is kept.
+    static func evictLarge() {
+        cache.removeAllObjects()
+        AmbientPhotoImageCache.evictLarge()
     }
 
     /// The first frame of a clip, for its colours.

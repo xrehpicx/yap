@@ -55,6 +55,16 @@ final class MediaClipPlayback: ObservableObject {
 
     func pause() { player?.pause() }
 
+    var isPlaying: Bool { player.map { $0.timeControlStatus != .paused } ?? false }
+
+    /// Space: plays or pauses. One that has ended starts again.
+    func togglePlayback() {
+        guard let player else { return }
+        if isPlaying { return player.pause() }
+        let now = player.currentTime().seconds
+        if duration > 0, now.isFinite, now >= duration - 0.05 { play(from: 0) } else { player.play() }
+    }
+
     func close() {
         loading?.cancel()
         if let observer { player?.removeTimeObserver(observer) }

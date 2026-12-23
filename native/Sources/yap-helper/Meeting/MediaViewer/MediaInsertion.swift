@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 // MARK: - "Insert in Notes": putting words back where the user was typing
 
@@ -15,8 +16,18 @@ struct MediaInsertionSignals: Equatable {
     var elementAlive = false
     /// It is still the field that app would type into.
     var stillFocused = false
+    /// A password field, or secure keyboard entry is on for it.
     var isSecure = false
     var isWritable = false
+    /// How words would get there. Nil when there is no way that reaches that field and no other.
+    var route: Route?
+
+    enum Route: Equatable {
+        /// Through accessibility, whatever has the keyboard.
+        case accessibility
+        /// A paste sent to that app's process alone, which has to be in front already.
+        case paste
+    }
 }
 
 enum MediaInsertionVerdict: Equatable {
@@ -27,7 +38,7 @@ enum MediaInsertionVerdict: Equatable {
     /// button is never one that does nothing.
     static func evaluate(_ signals: MediaInsertionSignals) -> MediaInsertionVerdict {
         guard signals.accessibilityTrusted, signals.appRunning, !signals.isPasswordManager,
-              signals.elementAlive, signals.stillFocused, !signals.isSecure, signals.isWritable,
+              signals.elementAlive, signals.stillFocused, !signals.isSecure, signals.isWritable, signals.route != nil,
               let name = signals.appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty
         else { return .copy }
         return .insert(appName: name)
@@ -95,27 +106,62 @@ final class MediaInsertionTarget {
         described.selectedTextSettable = Self.isSettable(element, kAXSelectedTextAttribute)
         described.selectedTextRangeSettable = Self.isSettable(element, kAXSelectedTextRangeAttribute)
         described.inWebEngine = ScreenContext.isElectronOrChromium(app)
+        var pids = [pid], owner: pid_t = 0
+        if AXUIElementGetPid(element, &owner) == .success, owner != pid { pids.append(owner) }
+        described.secureInput = Self.isSecureInput(
+            for: pids, session: CGSessionCopyCurrentDictionary() as? [String: Any], enabled: IsSecureEventInputEnabled())
         signals.isSecure = PhoneSyncPasteTarget.isSecure(described)
         signals.isWritable = PhoneSyncPasteTarget.isEditableInput(described)
         if let focused = Inserter.captureFocusedElement(for: pid, timeout: Self.timeout) {
             signals.stillFocused = CFEqual(focused, element)
         }
+        // Chromium and Electron fields say they took text they did not, so those are pasted into.
+        if !described.inWebEngine, described.selectedTextSettable {
+            signals.route = .accessibility
+        } else if signals.stillFocused, described.selectedTextRangeSettable, hasTheKeyboard() {
+            signals.route = .paste
+        }
         return signals
+    }
+
+    /// Whether secure keyboard entry is on for any of `pids`. A process known to hold it that is
+    /// not one of them says nothing about the field; one that is not known might be.
+    nonisolated static func isSecureInput(for pids: [pid_t], session: [String: Any]?, enabled: Bool) -> Bool {
+        guard enabled else { return false }
+        guard session?["kCGSSessionSecureInputPID"] is NSNumber else { return true }
+        return PhoneSyncPasteTarget.holdsSecureInput(pids, session: session, secureInputEnabled: enabled)
+    }
+
+    /// Whether what is typed goes to the field, but for this viewer: its app is in front, and the
+    /// element with the focus on this Mac, asked afresh, is the field or the viewer itself. Yap
+    /// never brings the app to the front to make it so.
+    private func hasTheKeyboard() -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, Self.timeout)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return false }
+        let focused = value as! AXUIElement
+        if CFEqual(focused, element) { return true }
+        var owner: pid_t = 0
+        return AXUIElementGetPid(focused, &owner) == .success && owner == getpid()
     }
 
     func verdict() -> MediaInsertionVerdict { MediaInsertionVerdict.evaluate(signals()) }
 
-    /// Types `text` at the caret that was there when the viewer opened. Checked again first.
+    /// Types `text` at the caret that was there when the viewer opened. Everything is checked again
+    /// first. False when nothing was typed, or nobody can say that it was.
     ///
-    /// A native field takes it through accessibility, and the app it is in stays where it is.
-    /// Chromium and Electron fields say they took text they did not, so for those the app comes
-    /// to the front and Yap's own paste is used. False when nothing was typed.
-    func insert(_ text: String, config: Config) async -> Bool {
-        guard !text.isEmpty, case .insert = verdict() else { return false }
-        let app = NSRunningApplication(processIdentifier: pid)
-        let web = app.map(ScreenContext.isElectronOrChromium) ?? false
-        if !web, Self.isSettable(element, kAXSelectedTextAttribute) {
-            restoreCaret()
+    /// Neither way brings the app to the front or types into whatever has the keyboard. A native
+    /// field takes the text through accessibility. For any other the paste goes to its own process,
+    /// after the caret has been read back where it belongs.
+    func insert(_ text: String) async -> Bool {
+        let now = signals()
+        guard !text.isEmpty, case .insert = MediaInsertionVerdict.evaluate(now) else { return false }
+        restoreCaret()
+        guard now.route == .paste else {
             let before = Self.selectedRange(of: element)
             guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success
             else { return false }
@@ -123,18 +169,33 @@ final class MediaInsertionTarget {
             let after = Self.selectedRange(of: element)
             range = after
             guard let before, let after else { return true }
-            return after.location != before.location || after.length != before.length
+            return !Self.isSame(before, after)
         }
-        guard let app else { return false }
-        app.activate()
-        for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+        guard let wanted = range else { return false }
+        for _ in 0..<5 where !isCaret(at: wanted) { try? await Task.sleep(nanoseconds: 20_000_000) }
+        guard Inserter.pasteLiveSelection(text, pid: pid, verified: { mayPaste(at: wanted) }) else { return false }
+        for wait: UInt64 in [20, 40, 80, 160, 300] {
+            try? await Task.sleep(nanoseconds: wait * 1_000_000)
+            guard let after = Self.selectedRange(of: element), !Self.isSame(wanted, after) else { continue }
+            range = after
+            return true
         }
-        // Whatever has the caret now gets the keystroke, so it has to be the same field still.
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, case .insert = verdict() else { return false }
-        restoreCaret()
-        return PhoneSyncPasteTarget.insert(text, config: config)
+        return false
     }
+
+    /// The last look before a paste is sent: the same field, in front, not secure, and its caret
+    /// where the words belong.
+    private func mayPaste(at wanted: CFRange) -> Bool {
+        let now = signals()
+        guard case .insert = MediaInsertionVerdict.evaluate(now), now.route == .paste else { return false }
+        return isCaret(at: wanted)
+    }
+
+    private func isCaret(at wanted: CFRange) -> Bool {
+        Self.selectedRange(of: element).map { Self.isSame($0, wanted) } ?? false
+    }
+
+    private static func isSame(_ a: CFRange, _ b: CFRange) -> Bool { a.location == b.location && a.length == b.length }
 
     private func restoreCaret() {
         guard var range, Self.isSettable(element, kAXSelectedTextRangeAttribute),

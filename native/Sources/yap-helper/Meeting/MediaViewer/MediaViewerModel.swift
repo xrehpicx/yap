@@ -108,7 +108,6 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         successor = nil
         verdict = insertion?.verdict() ?? .copy
         chromeVisible = true
-        MediaStaging.keep()
         load()
         noteActivity()
     }
@@ -127,14 +126,16 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
 
     /// The lists changed: something arrived, was locked away, forgotten or redacted.
     func itemsChanged() {
-        guard store != nil, item != nil else { return }
+        guard store != nil, let open = item else { return }
         let outcome = strip.reconcile(with: visibleItems, successor: successor)
         switch outcome {
         case .unchanged: break
         case .reload:
             successor = nil
             load()
-        case .gone: onClose?()
+        case .gone:
+            MediaImages.evict(open)
+            onClose?()
         }
     }
 
@@ -162,7 +163,15 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         audio = nil
     }
 
-    /// The viewer closed.
+    /// The Ambient moment that was unlocked is locked again: nothing of the open day stays decoded,
+    /// at any size, and nothing staged stays on disk.
+    func ambientLocked() {
+        let items = strip.items
+        close()
+        items.forEach(MediaImages.evict)
+    }
+
+    /// The viewer closed. What it decoded and what it staged for sharing go now, not later.
     func close() {
         releaseCurrent()
         strip = MediaFilmstrip()
@@ -171,7 +180,8 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         idleWork?.cancel()
         toastWork?.cancel()
         toast = nil
-        MediaStaging.removeSoon()
+        MediaImages.evictLarge()
+        MediaStaging.removeAll()
     }
 
     private func start(_ body: @escaping @MainActor (_ isCurrent: @MainActor () -> Bool) async -> Void) {
@@ -199,7 +209,7 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
             guard let self, isCurrent() else { return }
             self.isRedacted = status.redacted
             guard !status.locked else {
-                let placeholder = await MediaImages.display(item)
+                let placeholder = await MediaImages.placeholder(item)
                 guard isCurrent() else { return }
                 self.image = placeholder
                 self.phase = .locked
@@ -275,6 +285,15 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
             if let context, context.sessionId == doc?.id, self.unlockedSession == nil { return }
             self.transcript = context
         }
+    }
+
+    /// A clip is open, or on its way: Space is its play button.
+    var isShowingClip: Bool { clip != nil || item?.isClip == true }
+
+    func togglePlayback() {
+        audio?.pause()
+        playingLine = nil
+        clip?.togglePlayback()
     }
 
     /// Goes to a line: in the clip when it was said during it, else in the session's own audio.
@@ -432,13 +451,13 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
     /// Inserts the selected words when that is still possible at this very moment, else copies.
     func insertOrCopy() {
         refreshVerdict()
-        guard verdict.inserts(selectedText), case .insert(let name) = verdict, let insertion, let store else {
+        guard verdict.inserts(selectedText), case .insert(let name) = verdict, let insertion else {
             copy()
             return
         }
         let text = selectedText
         Task { [weak self] in
-            let done = await insertion.insert(text, config: store.config)
+            let done = await insertion.insert(text)
             guard let self else { return }
             if done {
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
@@ -514,14 +533,17 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         let name = exportName
         let inMemory = unlocked != nil
         start { [weak self, weak view] isCurrent in
+            let picture = item.isClip ? nil : await self?.exportPicture()
+            // Asked before anything is written: closed, locked or moved on meanwhile, nothing is staged.
+            guard isCurrent(), let view else { return }
             var shared: Any?
             if item.isClip {
                 shared = MediaStaging.stage(copyOf: item.fileURL, name: name)
-            } else if let picture = await self?.exportPicture() {
+            } else if let picture {
                 // One that is locked on disk is handed over from memory, and never written.
                 shared = inMemory ? MediaImages.nsImage(picture) : MediaStaging.stage(picture, name: name)
             }
-            guard isCurrent(), let view, let shared else { return }
+            guard let shared else { return }
             NSSharingServicePicker(items: [shared]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
         }
     }
@@ -625,7 +647,6 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
         guard let item, canLock else { return }
         MediaStaging.removeAll()
         releaseCurrent()
-        MediaImages.evict(item)
         phase = .loading
         change(item, done: MediaLockCopy.status(lockKey), symbol: "lock.fill") {
             try MediaMomentStore.lock(item, environment: $0)
@@ -695,12 +716,13 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
     ) {
         isBusy = true
         let environment = environment
+        MediaImages.withhold(item)
         // Not one of `work`: once begun it ends, and the lists are read again, whatever is opened
         // or closed meanwhile.
         let store = store
         Task { [weak self, weak store] in
             let result = await Task.detached(priority: .userInitiated) { Result { try body(environment) } }.value
-            MediaImages.evict(item)
+            MediaImages.release(item)
             MediaStaging.removeAll()
             // What agents were told of this moment's photos may name what has just been covered.
             if case .success = result, let session = item.ambientSessionId {
@@ -740,14 +762,12 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
 // MARK: - Files on their way to another app
 
 /// Copies made for the share sheet, which needs a file. Kept in a folder only this user can open,
-/// and removed when their photo is locked or redacted, or a while after the viewer closes: another
-/// app may still be reading one when it does.
+/// and removed the moment their photo is locked or redacted or the viewer closes.
 enum MediaStaging {
     static var root: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("yap-share-\(getpid())", isDirectory: true)
+        FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)\(getpid())", isDirectory: true)
     }
-    private static let keepSeconds: TimeInterval = 5 * 60
-    @MainActor private static var removal: DispatchWorkItem?
+    private static let prefix = "yap-share-"
 
     private static func place(_ name: String, ext: String) -> URL? {
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -772,15 +792,13 @@ enum MediaStaging {
 
     static func removeAll() { try? FileManager.default.removeItem(at: root) }
 
-    /// The viewer is open again: what is staged may be shared yet.
-    @MainActor
-    static func keep() { removal?.cancel() }
-
-    @MainActor
-    static func removeSoon() {
-        removal?.cancel()
-        let work = DispatchWorkItem { removeAll() }
-        removal = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + keepSeconds, execute: work)
+    /// Removes what a Yap that is not running any more left staged.
+    static func removeLeftovers() {
+        let folder = FileManager.default.temporaryDirectory
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(prefix) {
+            guard let pid = pid_t(name.dropFirst(prefix.count)), pid > 0, pid != getpid(), kill(pid, 0) != 0, errno == ESRCH
+            else { continue }
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name, isDirectory: true))
+        }
     }
 }

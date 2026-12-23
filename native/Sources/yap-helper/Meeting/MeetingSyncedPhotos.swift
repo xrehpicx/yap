@@ -14,10 +14,9 @@ enum MeetingSyncedPhotos {
     ///
     /// As careful as the Ambient loader: only what the endpoint wrote, the newest version of an
     /// edited photo, never through a link. A `dayCover` is a picture chosen for a day, not a
-    /// meeting's. Changes no photo but one: the new version of a photo that was redacted or locked
-    /// arrives whole, and is redacted or locked before it is returned
-    /// (`MediaMomentStore.sweepSyncedMedia`), which also clears what the viewer kept beside
-    /// photos that are gone.
+    /// meeting's. A photo that was redacted or locked is already so in the folder, and so is a newer
+    /// version of it. All that is changed here is what a crash left behind: a lock that was not
+    /// finished, and what was kept beside a photo that is gone (`MediaMomentStore.sweepSyncedMedia`).
     ///
     /// The Ambient Vault still decides what is Ambient's. While it is locked an `ambientPhoto`
     /// is not returned even when it was kept with a meeting, and neither is anything kept with
@@ -77,10 +76,8 @@ enum MeetingSyncedPhotos {
         environment.root = mediaRoot
         environment.meetingsRoot = meetingsRoot
         environment.homeCovers = homeCovers
-        let pruned = PhoneSyncMediaFiles.pruneMeeting(id: id, environment: environment)
         // A redacted photo's original, and a locked one's sealed copy, go with the photo.
-        MediaMomentStore.sweepSyncedMedia(root: mediaRoot)
-        return pruned
+        return PhoneSyncMediaFiles.pruneMeeting(id: id, environment: environment)
     }
 
     /// `1 photo from iPhone`, `3 photos from iPhone`.

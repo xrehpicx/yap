@@ -185,6 +185,7 @@ struct MediaFilmstrip: Equatable {
 /// What a key does in the viewer.
 enum MediaViewerCommand: Equatable {
     case close
+    case playPause
     case previous
     case next
     case copy
@@ -206,8 +207,9 @@ enum MediaViewerCommand: Equatable {
     }
 
     /// `characters` are the key's own, without modifiers. Nil for a key the viewer leaves alone.
+    /// Space closes a photo, as it opened it, and plays or pauses a clip: Escape and ⌘W close both.
     static func command(
-        keyCode: UInt16, characters: String, modifiers: Modifiers, redacting: Bool
+        keyCode: UInt16, characters: String, modifiers: Modifiers, redacting: Bool, isClip: Bool = false
     ) -> MediaViewerCommand? {
         if modifiers.contains(.option) || modifiers.contains(.control) { return nil }
         if modifiers.contains(.command) {
@@ -222,7 +224,7 @@ enum MediaViewerCommand: Equatable {
             }
         }
         switch keyCode {
-        case 49: return redacting ? nil : .close  // Space
+        case 49: return redacting ? nil : (isClip ? .playPause : .close)  // Space
         case 53: return redacting ? .leaveRedaction : .close  // Escape
         case 123: return redacting ? nil : .previous
         case 124: return redacting ? nil : .next

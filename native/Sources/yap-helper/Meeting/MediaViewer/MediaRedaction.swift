@@ -145,13 +145,17 @@ struct MediaRecognizedWord: Equatable, Sendable {
 }
 
 enum MediaRedactionText {
-    /// Whether a rectangle covers enough of `word` that it must not be told anywhere.
+    /// Less than this of the picture is arithmetic, not an overlap: edges that only meet.
+    private static let noise: CGFloat = 1e-6
+
+    /// Whether a rectangle covers any of `word`, which then must not be told anywhere: the rest of
+    /// a long number would give away most of it. A word with no size of its own is covered by
+    /// whatever reaches it.
     static func isCovered(_ word: MediaRecognizedWord, by rects: [CGRect]) -> Bool {
-        let area = word.box.width * word.box.height
-        guard area > 0 else { return false }
+        let hasSize = word.box.width > noise && word.box.height > noise
         return rects.contains { rect in
             let overlap = rect.intersection(word.box)
-            return !overlap.isNull && (overlap.width * overlap.height) / area > 0.1
+            return !overlap.isNull && (!hasSize || (overlap.width > noise && overlap.height > noise))
         }
     }
 

@@ -555,8 +555,9 @@ enum AmbientLocalAttachmentStore {
         var removed = false
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         for name in names {
-            let visible = name.hasPrefix(".") ? String(name.dropFirst()) : name
-            // `<id>.<ext>`, `<id>.meta.json`, and their `.partial` leftovers: nothing else.
+            let visible = String(name.drop { $0 == "." })
+            // `<id>.<ext>`, `<id>.meta.json`, what the media viewer hides beside them, and what any
+            // of them left half-written: nothing else.
             guard visible.hasPrefix(id + "."), !visible.contains("/") else { continue }
             let url = root.appendingPathComponent(name, isDirectory: false)
             var info = stat()

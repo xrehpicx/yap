@@ -53,6 +53,9 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
     private var subscriptions: Set<AnyCancellable> = []
     private let previousApp = MediaPreviousApp()
     private weak var unlockedSession: UnlockedAmbientSession?
+    /// Remembered by itself: the session may be gone by the time its lock is told of here.
+    private var hasUnlockedSession = false
+    private var tidied = false
     private var onClose: (() -> Void)?
     /// The photo a page asked for, while the viewer is open because of it.
     private var openedFor: String?
@@ -71,15 +74,28 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
     func use(_ store: AppStore) {
         self.store = store
         previousApp.start()
+        guard !tidied else { return }
+        tidied = true
+        // What a crash left: copies staged for sharing, and an attachment that was being locked.
+        Task { [weak store] in
+            let changed = await Task.detached(priority: .utility) {
+                MediaStaging.removeLeftovers()
+                return MediaMomentStore.finishAttachmentLocks()
+            }.value
+            if changed { store?.attachments.reload() }
+        }
     }
 
     /// The Ambient moment unlocked right now, or none. One that is locked again takes the viewer
     /// with it, and everything it had decoded.
     func setUnlocked(_ session: UnlockedAmbientSession?) {
-        let locked = unlockedSession != nil && session == nil
+        let locked = hasUnlockedSession && session == nil
+        hasUnlockedSession = session != nil
         unlockedSession = session
         model?.unlockedSession = session
-        if locked { close() }
+        guard locked else { return }
+        model?.ambientLocked()
+        close()
     }
 
     /// Opens `item`. `onClose` runs once, when the viewer closes or is opened for something else.
@@ -197,6 +213,8 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
 
     private func handle(_ event: NSEvent) -> Bool {
         guard let model else { return false }
+        // Held down, Space would close what it has only just opened, or play and pause by turns.
+        if event.keyCode == 49, event.isARepeat, model.draft == nil { return true }
         var modifiers: MediaViewerCommand.Modifiers = []
         if event.modifierFlags.contains(.command) { modifiers.insert(.command) }
         if event.modifierFlags.contains(.shift) { modifiers.insert(.shift) }
@@ -204,7 +222,7 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
         if event.modifierFlags.contains(.control) { modifiers.insert(.control) }
         guard let command = MediaViewerCommand.command(
             keyCode: event.keyCode, characters: event.charactersIgnoringModifiers ?? "", modifiers: modifiers,
-            redacting: model.draft != nil)
+            redacting: model.draft != nil, isClip: model.isShowingClip)
         else { return false }
         // Words selected in the side rail are copied from there.
         if command == .copy, let text = panel?.firstResponder as? NSText, text.selectedRange.length > 0 { return false }
@@ -215,6 +233,7 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
     private func perform(_ command: MediaViewerCommand, on model: MediaViewerModel) {
         switch command {
         case .close: close()
+        case .playPause: model.togglePlayback()
         case .previous: model.step(by: -1)
         case .next: model.step(by: 1)
         case .copy: model.copy()

@@ -210,6 +210,13 @@ final class MediaViewerTests: XCTestCase {
         func command(_ code: UInt16, _ text: String = "", _ modifiers: MediaViewerCommand.Modifiers = [], redacting: Bool = false)
             -> MediaViewerCommand?
         { MediaViewerCommand.command(keyCode: code, characters: text, modifiers: modifiers, redacting: redacting) }
+        func onClip(_ code: UInt16, _ text: String = "", _ modifiers: MediaViewerCommand.Modifiers = []) -> MediaViewerCommand? {
+            MediaViewerCommand.command(keyCode: code, characters: text, modifiers: modifiers, redacting: false, isClip: true)
+        }
+        XCTAssertEqual(onClip(49), .playPause, "Space is a clip's play button")
+        XCTAssertEqual(onClip(53), .close)
+        XCTAssertEqual(onClip(13, "w", .command), .close)
+        XCTAssertEqual(onClip(124), .next)
         XCTAssertEqual(command(49), .close)
         XCTAssertEqual(command(53), .close)
         XCTAssertEqual(command(123), .previous)
@@ -491,7 +498,21 @@ final class MediaViewerTests: XCTestCase {
     func testAWordOnlyPartlyCoveredCountsAsCovered() {
         let word = MediaRecognizedWord(text: "secret", box: CGRect(x: 0.2, y: 0.2, width: 0.2, height: 0.1), line: 0)
         XCTAssertTrue(MediaRedactionText.isCovered(word, by: [CGRect(x: 0.35, y: 0.2, width: 0.3, height: 0.1)]))
-        XCTAssertFalse(MediaRedactionText.isCovered(word, by: [CGRect(x: 0.399, y: 0.2, width: 0.3, height: 0.1)]))
+        XCTAssertTrue(MediaRedactionText.isCovered(word, by: [CGRect(x: 0.399, y: 0.2, width: 0.3, height: 0.1)]), "however little")
+        XCTAssertTrue(MediaRedactionText.isCovered(word, by: [CGRect(x: 0.2, y: 0.299, width: 0.01, height: 0.1)]))
+        XCTAssertFalse(MediaRedactionText.isCovered(word, by: [CGRect(x: 0.4, y: 0.2, width: 0.3, height: 0.1)]), "side by side")
+        XCTAssertFalse(MediaRedactionText.isCovered(word, by: []))
+        let flat = MediaRecognizedWord(text: "x", box: CGRect(x: 0.3, y: 0.3, width: 0, height: 0.1), line: 0)
+        XCTAssertTrue(MediaRedactionText.isCovered(flat, by: [CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.3)]), "in doubt it is")
+        // The end of a long number under a box takes all of the number with it.
+        let account = words([
+            ("Account", CGRect(x: 0.05, y: 0.1, width: 0.1, height: 0.05)),
+            ("DE89370400440532013000", CGRect(x: 0.2, y: 0.1, width: 0.6, height: 0.05)),
+        ])
+        XCTAssertEqual(
+            MediaRedactionText.stripped(
+                "Account DE89370400440532013000", words: account, rects: [CGRect(x: 0.77, y: 0.09, width: 0.1, height: 0.07)]),
+            "Account")
     }
 
     // MARK: - Redaction: on disk
@@ -706,40 +727,426 @@ final class MediaViewerTests: XCTestCase {
 
     // MARK: - After Forget, and after an edit on the iPhone
 
-    func testWhatIsKeptBesideAForgottenPhotoGoesWithIt() throws {
-        let item = try writePhoto()
-        let kept = MediaMomentFiles(item)
-        try MediaMomentStore.redact(item, rects: [MediaRedactionGeometry.unit], environment: environment())
-        XCTAssertFalse(MediaMomentStore.sweepSyncedMedia(root: media, environment: environment()))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: kept.original.path), "a photo that is there keeps its original")
-        unlink(kept.media.path)
-        unlink(kept.sidecar.path)
-        _ = MeetingSyncedPhotos.load(root: media, meetingsRoot: meetings, ambientVaultLocked: false, calendar: calendar)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: kept.directory.path), "nor is its empty day left")
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    private func syncEnvironment(_ protection: MediaMomentEnvironment) -> PhoneSyncMediaEnvironment {
+        var environment = PhoneSyncMediaEnvironment()
+        environment.root = media
+        environment.meetingsRoot = meetings
+        environment.homeCovers = tmp.appendingPathComponent("covers", isDirectory: true)
+        environment.ambientVaultLocked = false
+        environment.calendar = calendar
+        environment.protection = protection
+        return environment
     }
 
-    func testANewVersionFromTheIPhoneIsRedactedOrLockedAsTheOldOneWas() throws {
+    func testForgetTakesTheHiddenOriginalWithItAtOnce() throws {
+        for locks in [false, true] {
+            let item = try writePhoto(ocr: "Pin")
+            let kept = MediaMomentFiles(item)
+            let env = environment()
+            try MediaMomentStore.redact(item, rects: [MediaRedactionGeometry.unit], environment: env)
+            if locks { try MediaMomentStore.lock(MediaViewerItem(try reread(item)), environment: env) }
+            XCTAssertFalse(MediaMomentStore.sweepSyncedMedia(root: media, environment: env))
+            XCTAssertEqual(exists(kept.original), !locks, "a photo that is there keeps its original")
+            // A write that was cut short, and an original whose photo went before Yap was stopped.
+            let torn = kept.directory.appendingPathComponent("..\(kept.id).original.\(UUID().uuidString).tmp")
+            let lost = kept.directory.appendingPathComponent(".\(UUID().uuidString).original")
+            for url in [torn, lost] { try Data("whole".utf8).write(to: url) }
+
+            // Forget by itself: no list is read again, and nothing is swept.
+            let gone = AmbientTimelineStore.forgetMoment(
+                id: "amb-1", span: t0.addingTimeInterval(-5)...t0.addingTimeInterval(5), root: meetings,
+                loopsURL: tmp.appendingPathComponent("loops.json"), cuesURL: tmp.appendingPathComponent("cues.json"),
+                mediaRoot: media, homeCovers: tmp.appendingPathComponent("covers"), attachmentsRoot: files)
+            XCTAssertEqual(gone.media.removedCount, 1)
+            XCTAssertFalse(exists(kept.directory), "nothing is left, nor is its empty day: \(names(in: kept.directory))")
+        }
+        // The iPhone takes it back.
+        let item = try writePhoto()
+        try MediaMomentStore.redact(item, rects: [MediaRedactionGeometry.unit], environment: environment())
+        let kept = MediaMomentFiles(item)
+        let taken = PhoneSyncMediaFiles.takeBack(id: kept.id, deviceId: "IPHONE-1", environment: syncEnvironment(environment()))
+        XCTAssertEqual(taken.removed.count, 1)
+        XCTAssertFalse(exists(kept.directory))
+    }
+
+    func testForgettingAnAttachmentLeavesNothingHalfWritten() throws {
+        let png = try XCTUnwrap(PhoneSyncMediaImage.encoded(picture(), as: .png))
+        let first = try AmbientLocalAttachmentStore.ingest(
+            data: png, fileExtension: "png", as: .cameraPhoto, target: .ambient(sessionId: nil), capturedAt: t0, root: files)
+        let id = try MediaMomentStore.redact(
+            try XCTUnwrap(MediaViewerItem(first)), rects: [MediaRedactionGeometry.unit], environment: environment())
+        try png.write(to: files.appendingPathComponent("..\(id).original.\(UUID().uuidString).tmp"))
+        XCTAssertEqual(AmbientLocalAttachmentStore.prune(since: t0.addingTimeInterval(-1), root: files), 1)
+        XCTAssertEqual(names(in: files), [])
+    }
+
+    // MARK: A newer version from the iPhone
+
+    private final class Written: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [(url: URL, data: Data)] = []
+        func add(_ data: Data, _ url: URL) { lock.withLock { all.append((url, data)) } }
+        var files: [(url: URL, data: Data)] { lock.withLock { all } }
+    }
+
+    /// Sends a photo to the real endpoint, as an iPhone does.
+    private func send(
+        moment: String, caption: String = "Edited", ocr: String = "Pin 9876", cover: Bool = false,
+        _ environment: PhoneSyncMediaEnvironment
+    ) async throws -> (id: String, status: Int) {
+        let id = UUID().uuidString
+        let body = try JSONSerialization.data(withJSONObject: [
+            "id": id, "momentId": moment, "capturedAt": iso(t0), "dateKey": day, "kind": "whiteboard", "caption": caption,
+            "ocrText": ocr, "useAsDayCover": cover, "mimeType": "image/jpeg",
+            "imageBase64": try XCTUnwrap(PhoneSyncMediaImage.encoded(picture(), as: .jpeg, quality: 1)).base64EncodedString(),
+        ] as [String: Any])
+        let store = PhoneSyncMediaStore()
+        store.environment = { environment }
+        let response = await store.respond(
+            to: PhoneSyncHTTPRequest(method: "POST", path: "/v1/media", headers: [:], body: body),
+            device: PhoneSyncDevice(deviceId: "IPHONE-1", deviceName: "iPhone", tokenHash: "", pairedAt: 0),
+            now: t0.addingTimeInterval(60))
+        return (id, response.status)
+    }
+
+    private func arrived(_ id: String) throws -> MediaViewerItem {
+        let directory = media.appendingPathComponent(day, isDirectory: true)
+        let record = try XCTUnwrap(PhoneSyncMediaFiles.record(inSidecar: "\(id).json", of: directory))
+        return MediaViewerItem(try XCTUnwrap(AmbientTimelineStore.syncedPhoto(record, in: directory)))
+    }
+
+    private let leftHalf = CGRect(x: 0, y: 0, width: 0.5, height: 1)
+    private var pin: [MediaRecognizedWord] {
+        words([("9876", CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1)), ("Pin", CGRect(x: 0.7, y: 0.1, width: 0.1, height: 0.1))])
+    }
+
+    func testANewVersionFromTheIPhoneIsProtectedBeforeAnyOfItCanBeSeen() async throws {
         for locks in [false, true] {
             let moment = UUID().uuidString
             let old = try writePhoto(momentId: moment)
-            let env = environment()
+            let env = environment(pin)
             if locks { try MediaMomentStore.lock(old, environment: env) } else {
-                try MediaMomentStore.redact(old, rects: [CGRect(x: 0, y: 0, width: 0.5, height: 1)], environment: env)
+                try MediaMomentStore.redact(old, rects: [leftHalf], environment: env)
             }
-            // Edited on the iPhone: it arrives whole, and the endpoint removes the old one.
-            let new = try writePhoto(momentId: moment, caption: "Edited", receivedAt: t0.addingTimeInterval(60))
-            let kept = MediaMomentFiles(old)
-            unlink(kept.media.path)
-            unlink(kept.sidecar.path)
-            XCTAssertTrue(MediaMomentStore.sweepSyncedMedia(root: media, environment: env))
-            let next = MediaMomentFiles(new)
+            let written = Written()
+            var sync = syncEnvironment(env)
+            sync.write = { data, url in
+                written.add(data, url)
+                return PhoneSyncMediaFiles.write(data, to: url)
+            }
+            let told = expectation(description: "told of the version that went, and of this one")
+            told.expectedFulfillmentCount = 2
+            let root = media, name = day
+            sync.mediaChanged = { record in
+                // Whoever is told reads it protected already: Ambient, meetings, recent.md, search.
+                if record.caption == "Edited" { XCTAssertFalse(locks) }
+                XCTAssertNil(record.ocrText?.range(of: "9876"))
+                let shown = AmbientTimelineStore.loadSyncedPhotos(root: root, ambientVaultLocked: false)
+                XCTAssertEqual(shown.count, 1, name)
+                XCTAssertFalse(shown.contains { $0.matches("9876") })
+                told.fulfill()
+            }
+            let sent = try await send(moment: moment, cover: true, sync)
+            XCTAssertEqual(sent.status, 200)
+            await fulfillment(of: [told], timeout: 10)
+
+            // Not one file anybody reads ever held it whole, not even for a moment.
+            for (url, data) in written.files where !url.lastPathComponent.hasPrefix(".") {
+                if url.pathExtension == "json" {
+                    let text = String(decoding: data, as: UTF8.self)
+                    XCTAssertFalse(text.contains("9876"), url.lastPathComponent)
+                    XCTAssertEqual(text.contains("Edited"), !locks)
+                } else {
+                    let image = try XCTUnwrap(MediaImages.decode(data, maxPixels: 4_000))
+                    if locks { XCTAssertEqual(max(image.width, image.height), Int(MediaLockPlaceholder.longestSide)) } else {
+                        XCTAssertLessThan(try rgb(image, 40, 50).max() ?? 255, 12)
+                    }
+                }
+            }
+            XCTAssertFalse(exists(sync.homeCovers), "nor is a day cover painted from it")
+            let next = MediaMomentFiles(try arrived(sent.id))
             XCTAssertEqual(next.isLocked, locks)
-            if !locks {
-                let shown = try XCTUnwrap(MediaImages.decode(try Data(contentsOf: next.media), maxPixels: 4_000))
-                XCTAssertLessThan(try rgb(shown, 40, 50).max() ?? 255, 12)
+            XCTAssertEqual(try arrived(sent.id).storedText, locks ? "" : "Pin")
+            XCTAssertFalse(names(in: next.directory).contains { $0.contains(MediaMomentFiles(old).id) }, "the old one is gone whole")
+            if locks {
+                let open = try MediaMomentStore.unlock(try arrived(sent.id), reason: "", environment: env)
+                XCTAssertEqual(open.details.caption, "Edited")
+                XCTAssertEqual(open.details.ocrText, "Pin 9876", "it was locked, and nothing in it covered")
             }
-            XCTAssertFalse(names(in: kept.directory).contains { $0.contains(kept.id) })
+            try FileManager.default.removeItem(at: media)
         }
+    }
+
+    func testANewVersionThatCannotBeProtectedIsNotKept() async throws {
+        let moment = UUID().uuidString
+        let old = try writePhoto(momentId: moment)
+        try MediaMomentStore.lock(old, environment: environment())
+        let before = names(in: MediaMomentFiles(old).directory)
+        let noKey = try await send(moment: moment, syncEnvironment(environment(backend: NoKeyBackend())))
+        XCTAssertEqual(noKey.status, 500, "the iPhone sends it again later")
+        XCTAssertEqual(names(in: MediaMomentFiles(old).directory), before)
+
+        // The disk fills up halfway through.
+        var full = syncEnvironment(environment())
+        full.write = { data, url in url.lastPathComponent.hasSuffix(".vault.json") ? false : PhoneSyncMediaFiles.write(data, to: url) }
+        let torn = try await send(moment: moment, full)
+        XCTAssertEqual(torn.status, 500)
+        XCTAssertEqual(names(in: MediaMomentFiles(old).directory), before)
+
+        // A redaction nobody can read says nothing of what a newer version may show.
+        try FileManager.default.removeItem(at: media)
+        let other = try writePhoto(momentId: moment)
+        try MediaMomentStore.redact(other, rects: [leftHalf], environment: environment())
+        try Data("{".utf8).write(to: MediaMomentFiles(other).recipe)
+        let unknown = try await send(moment: moment, syncEnvironment(environment()))
+        XCTAssertEqual(unknown.status, 500)
+        XCTAssertFalse(names(in: MediaMomentFiles(other).directory).contains { $0.contains(unknown.id) })
+    }
+
+    func testAPhotoLockedWhileItsNewVersionArrivesIsNotShown() async throws {
+        let moment = UUID().uuidString
+        let old = try writePhoto(momentId: moment)
+        let backend = SoftwareVaultBackend()
+        let quiet = environment(pin, backend: backend)
+        try MediaMomentStore.redact(old, rects: [leftHalf], environment: quiet)
+        let redacted = MediaViewerItem(try reread(old))
+        var busy = quiet
+        let words = pin
+        busy.words = { _ in
+            // The user locks it while the newer version is being read.
+            _ = try? MediaMomentStore.lock(redacted, environment: quiet)
+            return words
+        }
+        let sent = try await send(moment: moment, syncEnvironment(busy))
+        XCTAssertEqual(sent.status, 503)
+        XCTAssertFalse(names(in: MediaMomentFiles(old).directory).contains { $0.contains(sent.id) })
+        let again = try await send(moment: moment, syncEnvironment(quiet))
+        XCTAssertEqual(again.status, 200)
+        XCTAssertTrue(MediaMomentFiles(try arrived(again.id)).isLocked)
+    }
+
+    func testWhatWasCoveredStaysCoveredThroughALockAndEditsOnTheIPhone() async throws {
+        let moment = UUID().uuidString
+        var reuse: [TimeInterval] = []
+        let backend = SoftwareVaultBackend(onAuthorize: { reuse.append($1) })
+        let env = environment(pin, backend: backend)
+        let old = try writePhoto(momentId: moment, ocr: "Pin 9876")
+        try MediaMomentStore.redact(old, rects: [leftHalf], environment: env)
+        try MediaMomentStore.lock(MediaViewerItem(try reread(old)), environment: env)
+
+        // Edited twice while nobody can read what was covered.
+        for _ in 0..<2 {
+            let sent = try await send(moment: moment, syncEnvironment(env))
+            XCTAssertEqual(sent.status, 200)
+            XCTAssertEqual(reuse, [], "an iPhone sending a photo never asks for Touch ID")
+            let item = try arrived(sent.id)
+            let vault = try XCTUnwrap(MediaMomentFiles(item).loadVault())
+            XCTAssertEqual(vault.earlier.count, 1)
+            XCTAssertFalse(String(decoding: try Data(contentsOf: MediaMomentFiles(item).vault), as: UTF8.self).contains("rects"))
+        }
+        let id = try XCTUnwrap(names(in: MediaMomentFiles(old).directory).first { $0.hasSuffix(".json") && !$0.hasPrefix(".") })
+        let item = try arrived(String(id.dropLast(5)))
+        let open = try MediaMomentStore.unlock(item, reason: "", environment: env)
+        XCTAssertEqual(reuse, [0, 10])
+        XCTAssertEqual(open.details.redaction?.rects, [leftHalf])
+        XCTAssertEqual(open.details.ocrText, "Pin")
+        let shown = try XCTUnwrap(open.picture(maxPixels: 4_000))
+        XCTAssertEqual(try rgb(shown, 40, 50), [0, 0, 0])
+        XCTAssertGreaterThan(try rgb(shown, 150, 50)[2], 180)
+
+        // Unreadable words fail closed, and so does an earlier version that will not open.
+        XCTAssertNil(try MediaMomentStore.unlock(item, reason: "", environment: environment(nil, backend: backend)).details.ocrText)
+        let files = MediaMomentFiles(item)
+        var broken = try XCTUnwrap(files.loadVault())
+        let whole = broken
+        let sealed = try XCTUnwrap(broken.earlier.first)
+        broken.earlier = [MediaSealedVersion(envelope: sealed.envelope, details: Data("x".utf8))]
+        try JSONEncoder().encode(broken).write(to: files.vault)
+        XCTAssertThrowsError(try MediaMomentStore.unlock(item, reason: "", environment: env))
+        try JSONEncoder().encode(whole).write(to: files.vault)
+
+        // Without its lock it is a redacted photo, with its own recipe.
+        try MediaMomentStore.removeLock(item, unlocked: open)
+        XCTAssertEqual(files.loadRecipe()?.rects, [leftHalf])
+        XCTAssertEqual(files.loadRecipe()?.momentId, moment)
+        XCTAssertEqual(try reread(item).ocrText, "Pin")
+        let image = try XCTUnwrap(MediaImages.decode(try Data(contentsOf: files.media), maxPixels: 4_000))
+        XCTAssertLessThan(try rgb(image, 40, 50).max() ?? 255, 12)
+    }
+
+    // MARK: A lock that was cut short
+
+    @MainActor
+    func testALockCutShortShowsThePlaceholderAndIsFinished() async throws {
+        let item = try writePhoto(ocr: "Pin 9876")
+        let kept = MediaMomentFiles(item)
+        let whole = try Data(contentsOf: kept.media), said = try Data(contentsOf: kept.sidecar)
+        let env = environment()
+        try MediaMomentStore.lock(item, environment: env)
+        let drawn = try Data(contentsOf: kept.media)
+        // As a crash right after the vault file was written leaves it.
+        XCTAssertTrue(PhoneSyncMediaFiles.write(whole, to: kept.media))
+        XCTAssertTrue(PhoneSyncMediaFiles.write(said, to: kept.sidecar))
+        XCTAssertTrue(PhoneSyncMediaFiles.write(whole, to: kept.original))
+
+        let photo = try reread(item)
+        XCTAssertNil(photo.caption)
+        XCTAssertNil(photo.ocrText)
+        let raw = try JSONDecoder().decode(PhoneSyncMediaRecord.self, from: said)
+        XCTAssertNil(AmbientTimelineStore.syncedPhoto(raw, in: kept.directory)?.ocrText)
+        XCTAssertEqual(
+            PhoneSyncMediaRecap.turns(root: media, windowSeconds: 600, now: t0, ambientLocked: false, meetingsRoot: meetings), [])
+        let shown = try XCTUnwrap(AmbientPhotoImageCache.shown(photo, maxPixels: AmbientPhotoImageCache.thumbnailPixels))
+        XCTAssertEqual(max(shown.width, shown.height), Int(MediaLockPlaceholder.longestSide), "drawn, not read")
+        let model = MediaViewerModel(store: nil, lockKey: .touchID)
+        model.environment = env
+        model.open(MediaViewerItem(photo), among: [MediaViewerItem(photo)])
+        try await until("it is locked") { model.phase == .locked }
+        XCTAssertEqual(model.image?.size.width, MediaLockPlaceholder.longestSide)
+        model.close()
+
+        XCTAssertTrue(MediaMomentStore.sweepSyncedMedia(root: media, environment: env))
+        XCTAssertEqual(try Data(contentsOf: kept.media), drawn)
+        XCTAssertFalse(exists(kept.original))
+        XCTAssertFalse(String(decoding: try Data(contentsOf: kept.sidecar), as: UTF8.self).contains("9876"))
+        XCTAssertFalse(MediaMomentStore.sweepSyncedMedia(root: media, environment: env), "there is nothing left to do")
+        XCTAssertEqual(try MediaMomentStore.unlock(item, reason: "", environment: env).data, whole)
+
+        // Without a sealed copy its own file may be the only one: it is not drawn over, nor shown.
+        XCTAssertTrue(PhoneSyncMediaFiles.write(whole, to: kept.media))
+        unlink(kept.sealed.path)
+        XCTAssertFalse(MediaMomentStore.sweepSyncedMedia(root: media, environment: env))
+        XCTAssertEqual(try Data(contentsOf: kept.media), whole)
+        XCTAssertEqual(AmbientPhotoImageCache.shown(photo, maxPixels: 320)?.width, Int(MediaLockPlaceholder.longestSide))
+    }
+
+    func testAnAttachmentLeftBehindByALockCutShortGoes() throws {
+        let png = try XCTUnwrap(PhoneSyncMediaImage.encoded(picture(), as: .png))
+        let first = try AmbientLocalAttachmentStore.ingest(
+            data: png, fileExtension: "png", as: .cameraPhoto, target: .ambient(sessionId: nil), capturedAt: t0, root: files)
+        let beside = try names(in: files).map { ($0, try Data(contentsOf: files.appendingPathComponent($0))) }
+        let id = try MediaMomentStore.lock(try XCTUnwrap(MediaViewerItem(first)), environment: environment())
+        XCTAssertFalse(MediaMomentStore.finishAttachmentLocks(root: files))
+        for (name, data) in beside { try data.write(to: files.appendingPathComponent(name)) }
+        XCTAssertTrue(MediaMomentStore.finishAttachmentLocks(root: files))
+        XCTAssertFalse(names(in: files).contains { $0.contains(first.id) })
+        XCTAssertNotNil(try attachment(id))
+    }
+
+    // MARK: - What stays decoded, and what is staged
+
+    @MainActor
+    func testClosingAndRelockingLeaveNothingDecodedOrStaged() async throws {
+        let item = try writePhoto()
+        guard case .photo(let photo) = item.content else { return XCTFail("a photo") }
+        for relocks in [false, true] {
+            let model = MediaViewerModel(store: nil, lockKey: .touchID)
+            model.open(item, among: [item])
+            try await until("the picture shows") { model.phase == .ready }
+            let small = await AmbientPhotoImageCache.image(for: photo, maxPixels: AmbientPhotoImageCache.thumbnailPixels)
+            XCTAssertNotNil(small)
+            XCTAssertNotNil(AmbientPhotoImageCache.cached(photo, maxPixels: AmbientPhotoImageCache.lightboxPixels))
+            let staged = try XCTUnwrap(MediaStaging.stage(try picture(), name: "Photo"))
+            if relocks { model.ambientLocked() } else { model.close() }
+            XCTAssertNil(AmbientPhotoImageCache.cached(photo, maxPixels: AmbientPhotoImageCache.lightboxPixels))
+            XCTAssertEqual(
+                AmbientPhotoImageCache.cached(photo, maxPixels: AmbientPhotoImageCache.thumbnailPixels) == nil, relocks)
+            XCTAssertFalse(exists(staged), "now, and not minutes later")
+        }
+    }
+
+    @MainActor
+    func testMovingOnOrClosingWhileAPictureIsBeingStagedStagesNothing() async throws {
+        let item = try writePhoto(), other = try writePhoto()
+        let model = MediaViewerModel(store: nil, lockKey: .touchID)
+        model.open(item, among: [item, other])
+        try await until("the picture shows") { model.phase == .ready }
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        model.share(from: view)
+        model.step(by: model.strip.canStepForward ? 1 : -1)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertFalse(exists(MediaStaging.root), "neither the one that was left nor the one that is open now")
+        model.share(from: view)
+        model.close()
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertFalse(exists(MediaStaging.root))
+
+        // A clip is copied as it is, with no decoding that would have stopped it.
+        let film = try AmbientLocalAttachmentStore.ingest(
+            fileAt: try await movie(), as: .cameraVideo, target: .ambient(sessionId: nil), capturedAt: t0, root: files)
+        let clip = try XCTUnwrap(MediaViewerItem(film))
+        model.open(clip, among: [clip])
+        try await until("the clip shows") { model.phase == .ready }
+        model.share(from: view)
+        model.close()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(exists(MediaStaging.root))
+    }
+
+    func testOnlyWhatAYapThatIsGoneStagedIsLeftOver() throws {
+        let folder = FileManager.default.temporaryDirectory
+        let dead = folder.appendingPathComponent("yap-share-2147483646", isDirectory: true)
+        let alive = folder.appendingPathComponent("yap-share-\(getppid())", isDirectory: true)
+        for url in [dead, alive] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        defer { try? FileManager.default.removeItem(at: alive) }
+        MediaStaging.removeLeftovers()
+        XCTAssertFalse(exists(dead))
+        XCTAssertTrue(exists(alive))
+    }
+
+    /// `image` as a JPEG of exactly `bytes` bytes: what follows the end of a JPEG is ignored.
+    private func jpeg(_ image: CGImage, bytes: Int) throws -> Data {
+        var data = try XCTUnwrap(PhoneSyncMediaImage.encoded(image, as: .jpeg, quality: 1))
+        XCTAssertLessThanOrEqual(data.count, bytes)
+        data.append(Data(count: bytes - data.count))
+        return data
+    }
+
+    @MainActor
+    func testAReplacementOfTheSameSizeIsNeverDrawnWithTheOldPicture() async throws {
+        let item = try writePhoto()
+        let kept = MediaMomentFiles(item)
+        var record = try XCTUnwrap(PhoneSyncMediaFiles.record(inSidecar: "\(kept.id).json", of: kept.directory))
+        record.bytes = 60_000
+        let plain = try picture()
+        let covered = try XCTUnwrap(MediaRedactionRenderer.flatten(plain, rects: [MediaRedactionGeometry.unit]))
+        XCTAssertTrue(PhoneSyncMediaFiles.write(try jpeg(plain, bytes: 60_000), to: kept.media))
+        let old = try XCTUnwrap(AmbientTimelineStore.syncedPhoto(record, in: kept.directory))
+        let size = AmbientPhotoImageCache.thumbnailPixels
+        let before = await AmbientPhotoImageCache.image(for: old, maxPixels: size)
+        XCTAssertNotNil(before)
+
+        XCTAssertTrue(PhoneSyncMediaFiles.write(try jpeg(covered, bytes: 60_000), to: kept.media))
+        let new = try XCTUnwrap(AmbientTimelineStore.syncedPhoto(record, in: kept.directory))
+        XCTAssertEqual(new.bytes, old.bytes)
+        XCTAssertNotEqual(new, old, "so the lists publish it")
+        XCTAssertNotEqual(AmbientPhotoImageCache.revision(new), AmbientPhotoImageCache.revision(old))
+        XCTAssertNil(AmbientPhotoImageCache.cached(new, maxPixels: size), "the old picture is not taken for the new one")
+        let after = await AmbientPhotoImageCache.image(for: new, maxPixels: size)
+        let image = try XCTUnwrap(after?.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertLessThan(try rgb(image, 40, 50).max() ?? 255, 12)
+
+        // Locked, with nothing else about it changed.
+        try JSONEncoder().encode(["x": 1]).write(to: kept.vault)
+        XCTAssertNotEqual(
+            AmbientPhotoImageCache.revision(try XCTUnwrap(AmbientTimelineStore.syncedPhoto(record, in: kept.directory))),
+            AmbientPhotoImageCache.revision(new))
+        unlink(kept.vault.path)
+
+        // While it is being locked or redacted nothing decodes it.
+        let told = expectation(forNotification: AmbientPhotoImageCache.withdrawn, object: nil) {
+            ($0.object as? Set<String>) == [new.id]
+        }
+        AmbientPhotoImageCache.withhold(new)
+        await fulfillment(of: [told], timeout: 5)
+        let withheld = await AmbientPhotoImageCache.image(for: new, maxPixels: size)
+        XCTAssertNil(withheld)
+        AmbientPhotoImageCache.release(new)
+        let back = await AmbientPhotoImageCache.image(for: new, maxPixels: size)
+        XCTAssertNotNil(back)
+        AmbientPhotoImageCache.evict([new, old])
     }
 
     // MARK: - What was said around it
@@ -831,7 +1238,10 @@ final class MediaViewerTests: XCTestCase {
     func testWordsAreInsertedOnlyWhereTheyCertainlyMay() {
         let good = MediaInsertionSignals(
             accessibilityTrusted: true, appName: "Notes", appRunning: true, isPasswordManager: false, elementAlive: true,
-            stillFocused: true, isSecure: false, isWritable: true)
+            stillFocused: true, isSecure: false, isWritable: true, route: .accessibility)
+        var pasted = good
+        pasted.route = .paste
+        XCTAssertEqual(MediaInsertionVerdict.evaluate(pasted), .insert(appName: "Notes"))
         XCTAssertEqual(MediaInsertionVerdict.evaluate(good), .insert(appName: "Notes"))
         XCTAssertEqual(MediaInsertionVerdict.evaluate(good).title(selection: "42"), "Insert in Notes")
         XCTAssertEqual(MediaInsertionVerdict.evaluate(good).title(selection: ""), "Copy", "nothing is selected")
@@ -843,6 +1253,7 @@ final class MediaViewerTests: XCTestCase {
             ("no name", { $0.appName = " " }), ("password manager", { $0.isPasswordManager = true }),
             ("window closed", { $0.elementAlive = false }), ("another field", { $0.stillFocused = false }),
             ("password field", { $0.isSecure = true }), ("read only", { $0.isWritable = false }),
+            ("no way there without taking the focus", { $0.route = nil }),
         ]
         for (name, fault) in faults {
             var signals = good
@@ -850,6 +1261,32 @@ final class MediaViewerTests: XCTestCase {
             XCTAssertEqual(MediaInsertionVerdict.evaluate(signals), .copy, name)
         }
         XCTAssertEqual(MediaInsertionVerdict.evaluate(MediaInsertionSignals()), .copy, "nothing known")
+    }
+
+    func testSecureKeyboardEntryCountsForTheFieldItIsOnFor() {
+        let held: [String: Any] = ["kCGSSessionSecureInputPID": NSNumber(value: 42)]
+        XCTAssertTrue(MediaInsertionTarget.isSecureInput(for: [42], session: held, enabled: true))
+        XCTAssertTrue(MediaInsertionTarget.isSecureInput(for: [7, 42], session: held, enabled: true), "the process its field is in")
+        XCTAssertFalse(MediaInsertionTarget.isSecureInput(for: [7], session: held, enabled: true), "left on by another app")
+        XCTAssertFalse(MediaInsertionTarget.isSecureInput(for: [42], session: held, enabled: false))
+        XCTAssertTrue(MediaInsertionTarget.isSecureInput(for: [7], session: [:], enabled: true), "nobody says who holds it")
+        XCTAssertTrue(MediaInsertionTarget.isSecureInput(for: [7], session: nil, enabled: true))
+        var element = PhoneSyncPasteElement()
+        element.role = "AXTextField"
+        element.secureInput = true
+        XCTAssertTrue(PhoneSyncPasteTarget.isSecure(element))
+    }
+
+    /// Insert may not take the focus, nor type into whatever has the keyboard.
+    func testInsertNeverBringsAnAppForwardOrTypesEverywhere() throws {
+        let source = try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("../../Sources/yap-helper/Meeting/MediaViewer/MediaInsertion.swift").standardized,
+            encoding: .utf8)
+        for call in [".activate(", "Inserter.deliver", "PhoneSyncPasteTarget.insert", "cghidEventTap", "NSPasteboard"] {
+            XCTAssertFalse(source.contains(call), call)
+        }
+        XCTAssertTrue(source.contains("Inserter.pasteLiveSelection(text, pid: pid, verified:"))
     }
 
     // MARK: - Clips
@@ -897,6 +1334,11 @@ final class MediaViewerTests: XCTestCase {
             try await until("its length is known") { playback.duration > 0 || playback.failed }
             XCTAssertFalse(playback.failed)
             XCTAssertEqual(playback.duration, 2, accuracy: 0.2)
+            XCTAssertFalse(playback.isPlaying)
+            playback.togglePlayback()
+            XCTAssertTrue(playback.isPlaying)
+            playback.togglePlayback()
+            XCTAssertFalse(playback.isPlaying)
             playback.close()
             XCTAssertNil(playback.player)
         }
@@ -921,6 +1363,12 @@ final class MediaViewerTests: XCTestCase {
         XCTAssertEqual(model.transcript?.lines.map(\.text), ["before", "during"])
         XCTAssertFalse(model.canRedact)
         let clip = try XCTUnwrap(model.clip)
+        XCTAssertTrue(model.isShowingClip)
+        model.togglePlayback()
+        XCTAssertTrue(clip.isPlaying)
+        model.togglePlayback()
+        XCTAssertFalse(clip.isPlaying)
+        XCTAssertNotNil(model.item, "and it stays open")
         model.play(try XCTUnwrap(model.transcript?.lines.last))
         try await until("the clip went there") { clip.time >= 0.45 }
         XCTAssertNil(model.playingLine, "the clip plays, and not the meeting's audio as well")
