@@ -77,7 +77,8 @@ struct YapHardwareSetRow: View {
     var body: some View {
         let state = model.settingsState
         let set = state.hardwareSet
-        // Only what the app and the keyboard really follow.
+        // Only what this row names. Of the feel the keyboard reads its strength, which has a row of
+        // its own in Keyboard Haptics.
         let detached = state.overrides.detachedPieces.filter { $0 != .feel }
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {

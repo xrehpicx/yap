@@ -5063,6 +5063,8 @@ final class YapAppModel: ObservableObject {
     /// "Reset Keyboard Settings": every keyboard setting back to its default.
     func resetKeyboardPreferences() {
         adoptKeyboardPreferences(keyboardPreferences.resettingSettings())
+        // Saved beside them, and no less one of the keyboard's settings.
+        changeSettings { $0.resetHapticStrength() }
     }
 
     private func adoptKeyboardPreferences(_ next: YapKeyboardPreferences) {

@@ -32,6 +32,16 @@ final class YapSettingsSearchTests: XCTestCase {
             "thin client": "mac.compute.streaming",
             "bottom dock": "keyboard.blendDock",
             "haptics": "keyboard.haptics",
+            "theme haptics": "keyboard.hapticTexture",
+            "match theme haptics": "keyboard.hapticTexture",
+            "crisp glass": "keyboard.hapticTexture",
+            "swipe haptic": "keyboard.swipeHaptics",
+            "swipe haptics": "keyboard.swipeHaptics",
+            "click haptic": "keyboard.clickHaptics",
+            "haptic sharpness": "keyboard.hapticSharpness",
+            "haptic strength": "keyboard.feel.haptic",
+            "word commit": "keyboard.wordCommit",
+            "cadence": "keyboard.swipeCadence",
             "whats new": "about.whatsNew",
             "reset keyboard settings": "keyboard.resetSettings"
         ]
@@ -179,7 +189,7 @@ final class YapSettingsSearchTests: XCTestCase {
         XCTAssertEqual(Set(ids), Set(YapSettingsCatalog.targets.keys))
 
         let files: [YapSettingsScreen: String] = [
-            .hub: "SettingsTabView", .keyboard: "KeyboardSettingsView", .dictation: "DictationSettingsView",
+            .hub: "SettingsTabView", .keyboard: "KeyboardSettingsView", .keyboardHaptics: "KeyboardHapticsCustomizerView", .dictation: "DictationSettingsView",
             .ambient: "AmbientSettingsView", .alerts: "SettingsDetailViews", .vibes: "VibesSettingsView",
             .compute: "ComputeSettingsView", .privacy: "PrivacySettingsView",
             .keyboardStudio: "YapKeyboardStudioView", .studioKeycaps: "YapStudioCraftView", .studioCanvas: "YapStudioCraftView",

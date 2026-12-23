@@ -11,9 +11,13 @@ public final class YapAudibleInputView: UIInputView, UIInputViewAudioFeedback {
 
 /// Key clicks and haptics for the whole keyboard.
 ///
-/// Three generators are made once and kept warm. Nothing here allocates on a key press:
-/// a generator made in the tap path arrives late, after the finger has already felt
-/// nothing.
+/// The generators are made once and kept warm, never in the tap path: one made there arrives
+/// late, after the finger has already felt nothing.
+///
+/// What a key press and a swipe feel like is `felt`: the theme's own feel, or the user's
+/// (`YapKeyboardTheme.resolvedHaptics`). `typist` plays it on Core Haptics while there is an
+/// engine, and on a generator whenever there is none. Neither is ever waited for. What was
+/// typed is not known here, and nothing here is logged.
 ///
 /// Every haptic asks `settings` for what is really felt (`effectiveKeyPressHaptics`,
 /// `effectiveModifierHaptics`, `effectiveTrackpadHaptics`), never for a kind's own switch:
@@ -29,7 +33,12 @@ public final class YapKeyboardFeedbackController {
         didSet {
             if settings.customization.switchVoice != oldValue.customization.switchVoice { voiceDidChange() }
             if hasSpoken { speaker.settingsDidChange() }
+            resolve()
         }
+    }
+    /// Haptic Strength, which is kept beside the settings.
+    var hapticProfile = YapKeyboardHapticProfile.defaultProfile {
+        didSet { if hapticProfile != oldValue { resolve() } }
     }
     /// What Yap has the microphone for just now. The keys' own voices are not heard over it.
     public var conditions = YapKeySoundGate.Conditions()
@@ -48,6 +57,23 @@ public final class YapKeyboardFeedbackController {
     private let light = UIImpactFeedbackGenerator(style: .light)
     private let medium = UIImpactFeedbackGenerator(style: .medium)
     private let selection = UISelectionFeedbackGenerator()
+    /// The other styles, each made the first time a feel asks for it.
+    private var impacts: [YapKeyboardHapticStyle: UIImpactFeedbackGenerator] = [:]
+
+    /// What keys and swipes feel like now, with every switch counted.
+    private(set) var felt: YapResolvedKeyboardHaptics
+    private var ticker: YapSwipeHapticTicker
+    private var release = YapKeyUpHapticGate()
+    /// Settings → Battery. Asked as the keyboard warms up: it may change at any time.
+    var isLowPowerMode: () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private lazy var typist = YapTypingHapticPlayer(
+        makeEngine: { YapCoreHapticsEngine() },
+        fallback: { [weak self] in self?.strike($0) },
+        now: { ProcessInfo.processInfo.systemUptime },
+        after: { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(work) }
+        }
+    )
     /// Says the three words. It has a haptic engine only while it says one, and none is made
     /// before the first.
     private lazy var speaker = YapTactileSpeaker(
@@ -68,11 +94,64 @@ public final class YapKeyboardFeedbackController {
     private var lastRepeatClickAt: TimeInterval = -.infinity
     private var lastSweepClickAt: TimeInterval = -.infinity
     private var prepareScheduled = false
+    /// The keyboard went away. What a last touch asked for is not warmed up any more.
+    private var isAtRest = false
 
     public init(settings: YapKeyboardRuntimeSettings = .default) {
         self.settings = settings
+        felt = YapKeyboardTheme.resolvedHaptics(for: settings.themeID, settings: settings)
+        ticker = YapSwipeHapticTicker(spec: felt.swipe)
         voiceDidChange()
     }
+
+    // MARK: How it feels
+
+    private func resolve() {
+        let next = YapKeyboardTheme.resolvedHaptics(
+            for: settings.themeID, settings: settings, profile: hapticProfile,
+            conditions: YapHapticConditions(supportsCoreHaptics: typist.supportsHaptics, isLowPowerMode: isLowPowerMode())
+        )
+        guard next != felt else { return }
+        felt = next
+        if next.feelsSwipe { ticker.spec = next.swipe } else { ticker.cancelled() }
+        if next.route != .coreHaptics { typist.rest() }
+    }
+
+    private func feel(_ tap: YapHapticTap?) {
+        guard let tap else { return }
+        onFeel?(tap)
+        if felt.route == .coreHaptics { typist.play(tap) } else { strike(tap) }
+    }
+
+    /// Plays a tap on UIKit's generators.
+    private func strike(_ tap: YapHapticTap) {
+        // One that failed in the engine comes back a moment later. Haptics may be off by then.
+        guard felt.route != .silent else { return }
+        guard let generator = impact(tap.fallbackStyle) else { return selection.selectionChanged() }
+        generator.impactOccurred(intensity: CGFloat(tap.fallbackIntensity))
+    }
+
+    /// `nil` for a selection tick, which is another kind of generator.
+    private func impact(_ style: YapKeyboardHapticStyle) -> UIImpactFeedbackGenerator? {
+        let made: UIImpactFeedbackGenerator.FeedbackStyle
+        switch style {
+        case .selection: return nil
+        case .light: return light
+        case .medium: return medium
+        case .soft: made = .soft
+        case .rigid: made = .rigid
+        case .heavy: made = .heavy
+        }
+        if let generator = impacts[style] { return generator }
+        let generator = UIImpactFeedbackGenerator(style: made)
+        impacts[style] = generator
+        return generator
+    }
+
+    /// Whether a haptic engine is held for typing just now. For the tests.
+    var holdsTypingEngine: Bool { typist.holdsEngine }
+    /// Hears of each tap of a key or a swipe as it is played. For the tests.
+    var onFeel: ((YapHapticTap) -> Void)?
 
     private var voice: YapKeySwitchVoiceConfig { settings.customization.switchVoice }
 
@@ -91,9 +170,12 @@ public final class YapKeyboardFeedbackController {
 
     /// The keyboard is going away: no tick outlives it, and no sound is held.
     func rest() {
+        isAtRest = true
         deleteEnded()
         flow.reset()
         player?.release()
+        glideCancelled()
+        typist.rest()
         if hasSpoken { speaker.rest() }
     }
 
@@ -101,9 +183,14 @@ public final class YapKeyboardFeedbackController {
     /// cancelled, and before a burst such as the trackpad or a row of alternates.
     public func prepare() {
         player?.prepare(pack: voice.pack ?? soundPack, config: voice)
+        isAtRest = false
+        resolve()
+        if felt.route == .coreHaptics { typist.wake() }
         if settings.effectiveKeyPressHaptics || settings.effectiveModifierHaptics {
             light.prepare()
+            if let generator = impact(felt.click.fallbackStyle) { generator.prepare() } else { selection.prepare() }
         }
+        if felt.feelsSwipe { impact(felt.swipe.fallbackStyle)?.prepare() }
         if settings.effectiveTrackpadHaptics {
             medium.prepare()
             selection.prepare()
@@ -119,35 +206,26 @@ public final class YapKeyboardFeedbackController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.prepareScheduled = false
-            self.prepare()
+            if !self.isAtRest { self.prepare() }
         }
     }
 
-    /// A key went down: one click and one light tap.
+    /// A key went down: one click and one tap, as the theme or the user has it.
     ///
     /// - Parameters:
     ///   - x: where the key is across the deck, -1 to 1: a key on the left is heard there.
     ///   - radius: `UITouch.majorRadius`, which says something of how hard it was hit.
     ///   - isReturn: Return sounds longer than the other keys that do not type.
     public func keyDown(_ kind: YapKeyFeedbackKind, x: Double = 0, radius: CGFloat? = nil, isReturn: Bool = false) {
+        isAtRest = false
         if kind == .delete { deleteWentDownAt = ProcessInfo.processInfo.systemUptime }
         // Steady typing is felt and heard less and less, where the user asked for that.
         let level = voice.flowFade
             ? flow.keyPressed(at: ProcessInfo.processInfo.systemUptime, isCorrection: kind == .delete) : 1
         click(isReturn ? .return : Self.zone(of: kind), x: x, level: level)
-        let strike = voice.strikeProxy ? radius.map { YapStrikeProxy.intensity(majorRadius: Double($0)) } : nil
-        if strike != nil || level < 1 {
-            let isFelt = kind == .character || kind == .space
-                ? settings.effectiveKeyPressHaptics : settings.effectiveModifierHaptics
-            if isFelt { light.impactOccurred(intensity: CGFloat((strike ?? 1) * level)) }
-            return
-        }
-        switch kind {
-        case .character, .space:
-            if settings.effectiveKeyPressHaptics { light.impactOccurred() }
-        case .delete, .modifier:
-            if settings.effectiveModifierHaptics { light.impactOccurred() }
-        }
+        let force = voice.strikeProxy ? radius.map { YapStrikeProxy.intensity(majorRadius: Double($0)) } ?? 1 : 1
+        release.keyWentDown(at: ProcessInfo.processInfo.systemUptime)
+        feel(felt.keyDown(kind)?.scaled(by: force * level))
     }
 
     /// The key came up again: a quieter sound, where the keys have voices of their own.
@@ -155,6 +233,38 @@ public final class YapKeyboardFeedbackController {
         guard voice.playsUpStroke, isVoiceAudible else { return }
         player?.play(YapKeySwitchPlayer.Stroke(zone: YapKeyZone(role: role), stroke: .up, x: x, level: flow.level, take: nextTake()))
     }
+
+    /// The finger that pressed a key lifted: a small tick, where the feel has one.
+    func keyReleased(_ kind: YapKeyFeedbackKind) {
+        guard !isAtRest, felt.feelsKeyUp, release.allowsKeyUp(at: ProcessInfo.processInfo.systemUptime) else { return }
+        feel(felt.keyUp(kind)?.scaled(by: voice.flowFade ? flow.level : 1))
+    }
+
+    // MARK: Swipe typing
+
+    /// A finger turned out to be sliding from letter to letter.
+    ///
+    /// - Parameters:
+    ///   - key: the key it is over. Only ever compared with the next one.
+    ///   - time: when it was there, as its touch says.
+    func glideBegan(at point: CGPoint, over key: YapKeyID?, time: TimeInterval) {
+        guard felt.feelsSwipe else { return }
+        ticker.began(at: point, key: key, time: time, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func glideMoved(to point: CGPoint, over key: YapKeyID?, time: TimeInterval) {
+        guard ticker.isActive else { return }
+        feel(ticker.moved(to: point, key: key, time: time, now: ProcessInfo.processInfo.systemUptime))
+    }
+
+    /// The finger lifted and its word went in.
+    func glideCommitted() { feel(ticker.committed()) }
+
+    /// The swipe was cancelled, or was no word.
+    func glideCancelled() { ticker.cancelled() }
+
+    /// Whether a finger that slides is being followed.
+    var followsGlide: Bool { ticker.isActive }
 
     private static func zone(of kind: YapKeyFeedbackKind) -> YapKeyZone {
         switch kind {
@@ -230,6 +340,7 @@ public final class YapKeyboardFeedbackController {
         guard settings.effectiveTrackpadHaptics else { return }
         light.impactOccurred(intensity: 0.45)
         light.prepare()
+        ticker.gaveWay(at: ProcessInfo.processInfo.systemUptime)
     }
 
     /// Delete was let go of.

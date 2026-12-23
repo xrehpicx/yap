@@ -6,7 +6,7 @@ final class YapHapticProfileTests: XCTestCase {
     func testThereIsOneProfileUnderBothNames() {
         XCTAssertTrue(YapPowerPackHapticProfile.self == YapKeyboardHapticProfile.self)
         XCTAssertEqual(YapKeyboardHapticProfile.allCases.map(\.rawValue), ["off", "whisper", "crisp", "mechanical"])
-        XCTAssertEqual(YapKeyboardPowerPackPreferences.default.hapticProfile, YapKeyboardFeelTuning.balanced.hapticProfile)
+        XCTAssertEqual(YapKeyboardHapticProfile.defaultProfile, YapKeyboardFeelTuning.balanced.hapticProfile)
         for profile in YapKeyboardHapticProfile.allCases {
             XCTAssertEqual(profile.displayName, profile.title)
             XCTAssertNotNil(YapTellsHapticProfile(rawValue: profile.rawValue))

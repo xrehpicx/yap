@@ -572,7 +572,7 @@ final class YapSettingsRegistryTests: XCTestCase {
     func testResettingFineTuneKeepsThePreset() throws {
         var state = defaults
         state.selectFeel(.crisp)
-        state.feelTuning.hapticProfile = .soft
+        state.feelTuning.soundLevelTrim = -3
         state.keyboard.enableCapsLock = false
         XCTAssertNotNil(registry.reset(page: .keyboard, tier: .fineTune, in: &state, to: defaults))
         XCTAssertEqual(state.feelPreset, .crisp)

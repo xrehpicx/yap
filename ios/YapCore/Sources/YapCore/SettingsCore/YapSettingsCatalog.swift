@@ -22,7 +22,7 @@ public enum YapSettingsCatalog {
     /// Saved, but the keyboard does not read them yet, so a control for one would do nothing.
     /// Take an ID out of here when the keyboard starts to read it, and give it a row and a target.
     public static let notReadByTheKeyboard: Set<String> = [
-        "keyboard.feel", "keyboard.feel.haptic", "keyboard.feel.soundLevel", "keyboard.feel.keyPop",
+        "keyboard.feel", "keyboard.feel.soundLevel", "keyboard.feel.keyPop",
         "keyboard.autocorrect", "keyboard.autocorrect.aggressiveness",
         "keyboard.glideSensitivity", "keyboard.trailWidth"
     ]
@@ -132,6 +132,12 @@ public enum YapSettingsCatalog {
                .keyboard, .primary, \.keyboard.hapticModifiers),
         toggle("keyboard.haptics.trackpad", "Trackpad Haptics", ["vibration", "buzz"],
                .keyboard, .primary, \.keyboard.hapticTrackpad),
+        YapSetting(
+            id: "keyboard.hapticTexture", title: "Haptic Texture",
+            keywords: ["match theme", "theme haptics", "feel", "preset", "customize", "customise"]
+                + YapKeyboardHapticPreset.allCases.map(\.title),
+            page: .keyboard, keyPath: \State.keyboard.haptics
+        ).erased(),
         toggle("keyboard.callouts", "Key Press Popup Callouts", ["magnified", "preview"],
                .keyboard, .primary, \.keyboard.keyPressCallouts),
         toggle("keyboard.trackpad", "Spacebar Cursor Trackpad", ["caret", "move cursor"],
@@ -158,7 +164,8 @@ public enum YapSettingsCatalog {
     ]
 
     private static let keyboardFineTune: [AnyYapSetting<State>] = [
-        feel("keyboard.feel.haptic", "Haptic Strength", ["vibration", "buzz", "tap"], \.hapticProfile),
+        feel("keyboard.feel.haptic", "Haptic Strength", ["haptics", "vibration", "buzz", "tap", "stronger", "weaker"],
+             tier: .primary, \.hapticProfile),
         feel("keyboard.feel.soundLevel", "Key Sound Level", ["volume", "loudness", "click"], \.soundLevelTrim),
         feel("keyboard.feel.keyPop", "Key Pop Size", ["popup", "callout", "magnified", "scale"], \.keyPopScale),
         autocorrect("keyboard.autocorrect.aggressiveness", "Autocorrect Strength",
@@ -433,6 +440,22 @@ public enum YapSettingsCatalog {
               page: .lookAndFeel),
         .init(id: "keyboard.presets", title: "Keyboard Presets",
               keywords: ["preset", "custom"] + YapKeyboardPreset.allCases.map(\.displayName), page: .keyboard),
+        // Parts of "Haptic Texture", which is one value.
+        .init(id: "keyboard.clickHaptics", title: "Click Typing Haptics",
+              keywords: ["haptic", "tap", "key press", "intensity", "strength", "thock"], page: .keyboard),
+        .init(id: "keyboard.hapticSharpness", title: "Haptic Sharpness",
+              keywords: ["haptics", "soft", "crisp", "thock", "click"], page: .keyboard),
+        .init(id: "keyboard.keyUpHaptics", title: "Key-Up Release",
+              keywords: ["haptic", "haptics", "lift", "return tick"], page: .keyboard),
+        .init(id: "keyboard.hapticWeight", title: "Function Key & Spacebar Weight",
+              keywords: ["haptic", "haptics", "accent", "return", "delete", "shift", "space bar"], page: .keyboard),
+        .init(id: "keyboard.swipeHaptics", title: "Swipe Typing Haptics",
+              keywords: ["haptic", "glide", "slide to type", "vibration", "buzz"] + YapSwipeHapticStyle.allCases.filter { $0 != .off }.map(\.title),
+              page: .keyboard),
+        .init(id: "keyboard.swipeCadence", title: "Key-Cross Cadence",
+              keywords: ["haptic", "haptics", "swipe", "glide", "sparse", "dense", "ticks"], page: .keyboard),
+        .init(id: "keyboard.wordCommit", title: "Word Commit Pop",
+              keywords: ["haptic", "haptics", "swipe", "glide", "snap", "lift"], page: .keyboard),
         .init(id: "keyboard.voiceBridge", title: "Voice Bridge",
               keywords: ["microphone", "dictation", "top bar", "background"], page: .keyboard),
         .init(id: "keyboard.resetSettings", title: "Reset Keyboard Settings", keywords: ["defaults", "restore"],
@@ -509,11 +532,11 @@ public enum YapSettingsCatalog {
 
     /// A value the feel preset decides: unchanged at what the chosen preset says.
     private static func feel<Value: Equatable>(
-        _ id: String, _ title: String, _ keywords: [String],
+        _ id: String, _ title: String, _ keywords: [String], tier: YapSettingTier = .fineTune,
         _ keyPath: WritableKeyPath<YapKeyboardFeelTuning, Value>
     ) -> AnyYapSetting<State> {
         YapSetting<State, Value>(
-            id: id, title: title, keywords: keywords, page: .keyboard, tier: .fineTune,
+            id: id, title: title, keywords: keywords, page: .keyboard, tier: tier,
             get: { $0.feelTuning[keyPath: keyPath] },
             set: { $0.feelTuning[keyPath: keyPath] = $1 },
             baseline: { current, _ in current.chosenFeelTuning[keyPath: keyPath] }

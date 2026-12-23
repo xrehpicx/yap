@@ -10,6 +10,7 @@ import YapCore
 ///   Ergonomics, Reed & Layouts   how much keyboard there is, and where its keys are
 ///   Command Bar & Gestures       the bar over the keys, and what a flick does
 ///   Sound, Context & Voice       switch voices, fields, and keys held while talking
+///   Keyboard Haptics             what a key and a swipe feel like, a page of Settings → Keyboard
 ///
 /// The pages are `YapSettingsScreen`s with no route of their own: search opens them by name.
 struct YapKeyboardStudioView: View {
@@ -61,6 +62,7 @@ private struct YapStudioFrontPage: View {
                     YapStudioVoiceView()
                 }
                 .yapSettingRow("studio_voice")
+                KeyboardHapticsRow()
             } footer: {
                 Text("Every change shows on the keyboard above right away. Press its keys to try them, or slide across them to see the swipe trail.")
             }

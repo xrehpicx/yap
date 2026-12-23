@@ -63,6 +63,8 @@ public final class YapKeyboardStudio: ObservableObject {
     // What was read from the shared store.
     public private(set) var showsNumberRow = false
     private(set) var savedEmail: String?
+    /// Haptic Strength.
+    private(set) var hapticProfile = YapKeyboardHapticProfile.defaultProfile
     private var book = YapFieldProfileBook()
     private var shortcut: YapKeyboardProfilePayload?
     private(set) var surroundings = YapKeyboardSurroundings()
@@ -112,6 +114,7 @@ public final class YapKeyboardStudio: ObservableObject {
         let wantsWear = tracksWear
         queue.async { [weak self] in
             let powerPack = store.loadKeyboardPowerPackPreferences()
+            let hapticProfile = store.loadHapticStrength()
             let book = store.loadFieldProfiles()
             let shortcut = store.loadKeyboardProfile()
             let surroundings = wantsSurroundings ? YapKeyboardSurroundings.read(from: store) : YapKeyboardSurroundings()
@@ -122,6 +125,7 @@ public final class YapKeyboardStudio: ObservableObject {
                     guard let self, self.reloads == asked else { return }
                     let hadNumberRow = self.showsNumberRow
                     self.adopt(powerPack)
+                    self.hapticProfile = hapticProfile
                     self.book = book
                     self.shortcut = shortcut
                     self.surroundings = surroundings

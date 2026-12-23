@@ -14,7 +14,7 @@ import YapCore
 ///                             behind a swipe, and what a blank keyboard shows
 ///   Preset                    six of the switches below, set together in one tap
 ///   Typing & Autocorrect      what happens to the letters as they are typed
-///   Touch, Sound & Feedback   clicks, haptics, and the gestures on the keys
+///   Touch, Sound & Feedback   clicks, haptics and how they feel, and the gestures on the keys
 ///   Voice & Layout            the voice bridge
 ///   Fine-Tune                 the finer points of all three, closed until asked for
 ///   Reset                     the keyboard's dictionary, and these settings
@@ -268,7 +268,7 @@ struct KeyboardSettingsView: View {
                 \.blendWithBottomDock, id: "blend_dock"
             )
         } footer: {
-            Text("A theme changes the color and shape of the keys. There are sixteen, each with a Light and a Dark. \(themeAppearanceNote)")
+            Text("A theme changes the color and shape of the keys. There are sixteen, each with a Light, a Dark and a feel of its own. \(themeAppearanceNote)")
         }
     }
 
@@ -386,6 +386,7 @@ struct KeyboardSettingsView: View {
                     "Trackpad Haptics", "While you move the cursor with the space bar",
                     \.hapticTrackpad, id: "haptic_trackpad", indented: true
                 )
+                KeyboardHapticsRow()
             }
             toggle(
                 "Key Press Popup Callouts", "Shows the letter in a bubble above your finger as you press it",
@@ -532,7 +533,7 @@ struct KeyboardSettingsView: View {
             Button("Reset Keyboard Settings", role: .destructive) {
                 isConfirmingSettingsReset = true
             }
-            .disabled(prefs.isAtDefaults)
+            .disabled(prefs.isAtDefaults && !model.settingsState.isHapticStrengthChanged)
             .yapSettingRow("keyboard_reset_settings")
             .confirmationDialog(
                 "Reset Keyboard Settings?",

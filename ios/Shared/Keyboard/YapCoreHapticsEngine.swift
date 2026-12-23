@@ -2,15 +2,16 @@ import CoreHaptics
 import os
 import YapCore
 
-/// Core Haptics for one word (`YapTactileSpeaker`), which makes it and lets go of it.
+/// Core Haptics for one word (`YapTactileSpeaker`) or a spell of typing
+/// (`YapTypingHapticPlayer`), which make one and let go of it.
 ///
 /// Making a `CHHapticEngine`, asking whether there can be one and starting it all wait for
-/// another process. A word is said from under a finger, so none of that is done on the main
+/// another process. All of it is played from under a finger, so none of that is done on the main
 /// thread: every call into Core Haptics is made on this engine's own queue, one after another.
 ///
 /// Haptics alone: it takes no part in what is heard, and asks for no audio session of the
 /// keyboard's. When the system stops or resets it, it is not started again but let go of, and
-/// the next word gets a new one.
+/// the next word, or the next key, gets a new one.
 @MainActor
 final class YapCoreHapticsEngine: YapTactileEngine {
     var onStop: (() -> Void)?
@@ -34,7 +35,7 @@ final class YapCoreHapticsEngine: YapTactileEngine {
     /// The engine, on its queue. It is let go of there too: the queue's last job holds this.
     private final class Work: @unchecked Sendable {
         private let queue = DispatchQueue(label: "app.yap.keyboard.haptics", qos: .userInteractive)
-        /// The word is over, or was never waited for. Set at once, from any thread, so that an
+        /// It was let go of, or was never waited for. Set at once, from any thread, so that an
         /// engine that was not made yet never is.
         private let isOver = OSAllocatedUnfairLock(initialState: false)
         /// Only on `queue`.

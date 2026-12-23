@@ -20,7 +20,8 @@ public enum YapTactileWord: String, CaseIterable, Sendable {
 
 /// Who plays something. Each one is there for when the one after it is not.
 public enum YapTactileRung: Int, Comparable, Sendable {
-    /// `UIDevice.playInputClick()`: ordinary keys, and never anything more.
+    /// `UIDevice.playInputClick()`: the click of an ordinary key, and never anything more. What
+    /// a key feels like is not said by a word: `YapTypingHapticPlayer` plays it.
     case inputClick
     /// UIKit's feedback generators.
     case feedbackGenerator

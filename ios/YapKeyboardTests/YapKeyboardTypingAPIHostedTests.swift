@@ -1730,4 +1730,183 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             XCTAssertFalse(feedback.holdsHapticEngine)
         }
     }
+
+    // MARK: - How Keys and Swipes Feel
+
+    /// A finger on the way through `word`, at the pace of one that swipes, some 500 points a
+    /// second. Ends still down.
+    private func swipe(_ host: Host, _ word: String) throws -> Finger {
+        let deck = host.surface.deck
+        let geometry = try XCTUnwrap(YapGlideKeyboardGeometry(snapshot: deck.snapshot))
+        let finger = Finger()
+        let letters = geometry.idealPath(for: word)
+        var path = Array(letters.prefix(1))
+        for (from, to) in zip(letters, letters.dropFirst()) {
+            let steps = max(1, Int(hypot(to.x - from.x, to.y - from.y) / 6))
+            path += (1...steps).map { step in
+                let share = CGFloat(step) / CGFloat(steps)
+                return CGPoint(x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share)
+            }
+        }
+        for (index, point) in path.enumerated() {
+            finger.point = point
+            finger.time = YapKeyboardTypingSession.now()
+            if index == 0 { deck.touchesBegan([finger], with: nil) } else { deck.touchesMoved([finger], with: nil) }
+            pump(0.012)
+        }
+        finger.time = YapKeyboardTypingSession.now()
+        return finger
+    }
+
+    private func feel(_ host: Host) -> () -> [YapHapticTap] {
+        final class Log { var taps: [YapHapticTap] = [] }
+        let log = Log()
+        host.session.feedback.onFeel = { log.taps.append($0) }
+        return {
+            defer { log.taps = [] }
+            return log.taps
+        }
+    }
+
+    func testAKeyIsFeltAsItsThemeGoingDownAndComingUp() throws {
+        let host = showKeyboard { $0.themeID = .bramsOrange }
+        let felt = feel(host), deck = host.surface.deck, theme = host.session.feedback.felt
+        XCTAssertEqual(theme.click, YapKeyboardTheme.haptics(for: .bramsOrange).click)
+        for (id, kind) in [(YapKeyID.space, YapKeyFeedbackKind.space), (.delete, .delete), (.shift, .modifier)] {
+            let key = try XCTUnwrap(deck.snapshot.key(id))
+            let finger = Finger()
+            finger.point = CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY)
+            finger.time = YapKeyboardTypingSession.now()
+            deck.touchesBegan([finger], with: nil)
+            XCTAssertEqual(felt(), [try XCTUnwrap(theme.keyDown(kind))], "\(kind)")
+            pump(0.06)
+            finger.time = YapKeyboardTypingSession.now()
+            deck.touchesEnded([finger], with: nil)
+            XCTAssertEqual(felt(), [try XCTUnwrap(theme.keyUp(kind))], "\(kind)")
+        }
+        // Another theme, and it is another key.
+        host.session.settings.themeID = .matchaBotanical
+        try tap(host, typing: "a")
+        XCTAssertEqual(felt(), [try XCTUnwrap(host.session.feedback.felt.keyDown(.character))])
+        XCTAssertNotEqual(host.session.feedback.felt.click, theme.click)
+        host.session.settings.hapticFeedbackEnabled = false
+        try tap(host, typing: "a ")
+        XCTAssertEqual(felt(), [])
+        XCTAssertFalse(host.session.feedback.holdsTypingEngine)
+    }
+
+    func testASwipeIsFeltOnTheWayAndOnceAsItsWordGoesIn() throws {
+        let host = showKeyboard { $0.themeID = .bramsOrange }
+        let felt = feel(host), deck = host.surface.deck, feedback = host.session.feedback
+        var finger = try swipe(host, "hello")
+        XCTAssertTrue(feedback.followsGlide)
+        let way = felt()
+        XCTAssertGreaterThan(way.count, 2, "the key it landed on, and some on the way")
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(felt().map(\.intensity), [feedback.felt.swipe.wordCommitIntensity])
+        XCTAssertFalse(feedback.followsGlide)
+        XCTAssertTrue(field.text.lowercased().contains("hello"), field.text)
+
+        // Cancelled, or the keyboard goes away: no word, and nothing more is felt.
+        finger = try swipe(host, "world")
+        _ = felt()
+        deck.touchesCancelled([finger], with: nil)
+        XCTAssertFalse(feedback.followsGlide)
+        XCTAssertEqual(felt(), [])
+
+        // Its own switch, and the keys are felt all the same.
+        host.session.settings.haptics.swipe.enabled = false
+        finger = try swipe(host, "world")
+        XCTAssertFalse(feedback.followsGlide)
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(felt(), [try XCTUnwrap(feedback.felt.keyDown(.character))], "the key it landed on")
+
+        // Turned off under a moving finger.
+        host.session.settings.haptics.swipe.enabled = true
+        finger = try swipe(host, "world")
+        XCTAssertTrue(feedback.followsGlide)
+        feedback.settings.hapticFeedbackEnabled = false
+        XCTAssertFalse(feedback.followsGlide)
+        feedback.settings.hapticFeedbackEnabled = true
+        _ = felt()
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(felt(), [])
+
+        finger = try swipe(host, "hello")
+        XCTAssertTrue(feedback.followsGlide)
+        host.controller.viewWillDisappear(false)
+        XCTAssertFalse(feedback.followsGlide)
+        XCTAssertFalse(feedback.holdsTypingEngine)
+    }
+
+    /// Haptic Strength is saved with the settings' tuning. The keyboard goes by it as it comes up,
+    /// and when it is changed while the keyboard is up.
+    func testHapticStrengthReachesTheKeyboard() throws {
+        var state = YapSettingsState(settings: store.loadSettings(), keyboard: .default, tuning: nil)
+        state.hapticStrength = .whisper
+        XCTAssertTrue(store.saveSettingsTuning(state.tuning))
+        let host = showKeyboard { $0.themeID = .bramsOrange }
+        let theme = YapKeyboardTheme.haptics(for: .bramsOrange).click.intensity
+        wait("the theme is turned down") { host.session.feedback.felt.click.intensity < theme }
+        let felt = feel(host)
+        try tap(host, typing: "a")
+        let tap = try XCTUnwrap(felt().first)
+        XCTAssertEqual(tap.intensity, theme * 0.7, accuracy: 0.001)
+
+        state.hapticStrength = .off
+        XCTAssertTrue(store.saveSettingsTuning(state.tuning))
+        host.session.studio.reload()
+        wait("and off") { host.session.feedback.felt.route == .silent }
+        try self.tap(host, typing: "a")
+        XCTAssertEqual(felt(), [])
+    }
+
+    // MARK: - The Pad in Keyboard Haptics
+
+    /// A swipe over the pad is the pad's: the way back to the last page waits for its finger to
+    /// lift, and for none that landed beside it.
+    func testTheWayBackWaitsForTheSwipesOfThePad() throws {
+        let page = UIViewController(), list = UIScrollView(), pad = YapSwipeKeepingView(), beside = UIView()
+        let navigation = UINavigationController(rootViewController: UIViewController())
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = navigation
+        window.isHidden = false
+        defer { window.isHidden = true }
+        navigation.pushViewController(page, animated: false)
+        list.frame = page.view.bounds
+        pad.frame = CGRect(x: 60, y: 120, width: 258, height: 172)
+        beside.frame = CGRect(x: 60, y: 400, width: 258, height: 172)
+        page.view.addSubview(list)
+        list.addSubview(pad)
+        list.addSubview(beside)
+        window.layoutIfNeeded()
+
+        var ways = [try XCTUnwrap(navigation.interactivePopGestureRecognizer), list.panGestureRecognizer]
+        if #available(iOS 26.0, *) { ways.append(try XCTUnwrap(navigation.interactiveContentPopGestureRecognizer)) }
+        let keeper = pad.keeper
+        XCTAssertTrue(pad.gestureRecognizers?.contains(keeper) == true)
+        XCTAssertTrue(keeper.delegate === pad)
+        for way in ways {
+            XCTAssertEqual(keeper.delegate?.gestureRecognizer?(keeper, shouldBeRequiredToFailBy: way), true, "\(way)")
+            XCTAssertFalse(pad.gestureRecognizerShouldBegin(way))
+            XCTAssertFalse(keeper.canBePrevented(by: way))
+            XCTAssertTrue(way.isEnabled, "it goes on working beside the pad")
+        }
+        // Neither a pan beside the pad nor a tap around it is held up.
+        let other = UIPanGestureRecognizer(), press = UITapGestureRecognizer()
+        beside.addGestureRecognizer(other)
+        page.view.addGestureRecognizer(press)
+        for one in [other, press] {
+            XCTAssertEqual(keeper.delegate?.gestureRecognizer?(keeper, shouldBeRequiredToFailBy: one), false)
+        }
+        // The pad still gets every touch, and at once.
+        XCTAssertFalse(keeper.cancelsTouchesInView || keeper.delaysTouchesBegan || keeper.delaysTouchesEnded)
+        XCTAssertTrue(pad.gestureRecognizerShouldBegin(keeper))
+        // It has the finger as it lands. One that only began to follow it later would be too late.
+        let finger = Finger()
+        keeper.touchesBegan([finger], with: UIEvent())
+        XCTAssertTrue(keeper.finger === finger)
+        keeper.reset()
+        XCTAssertNil(keeper.finger, "ready for the next one")
+    }
 }

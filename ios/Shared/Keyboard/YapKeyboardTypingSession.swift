@@ -1517,6 +1517,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         addressLexicon = nil
         resolveFieldProfile()
         syncSoundConditions()
+        feedback.hapticProfile = studio.hapticProfile
         // A change of settings has told the deck already.
         if movesKeys, settings == before { onFieldChange?(false) }
         if movesKeys { onLayoutOptionsChange?() }

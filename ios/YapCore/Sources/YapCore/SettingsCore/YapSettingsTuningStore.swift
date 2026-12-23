@@ -14,13 +14,21 @@ public extension YapSharedStore {
         return try? JSONDecoder().decode(YapSettingsTuning.self, from: data)
     }
 
-    /// Returns whether it was written.
+    /// Haptic Strength as Settings shows it, for the keyboard. Standard until any tuning was
+    /// saved, which is how the keyboard felt before there was a choice.
+    func loadHapticStrength() -> YapKeyboardHapticProfile {
+        guard let tuning = loadSettingsTuning() else { return .defaultProfile }
+        return YapSettingsState(settings: loadSettings(), keyboard: .default, tuning: tuning).hapticStrength
+    }
+
+    /// Tells the keyboard (`keyboardPreferencesChanged`), and returns whether it was written.
     @discardableResult
     func saveSettingsTuning(_ tuning: YapSettingsTuning) -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             try writeFile(encoder.encode(tuning), named: Self.settingsTuningFile)
+            postIfNotifying(.keyboardPreferencesChanged)
             return true
         } catch {
             return false

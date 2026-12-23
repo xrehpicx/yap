@@ -262,10 +262,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
     func testTheRuntimeSettingsStore31FieldsOneForEachSetting() {
         // What the struct stores, read off it and not off a list kept here: 31, no more, and
-        // the Customization Studio's one value after them.
+        // the Customization Studio's one value and the one for how keys feel after them.
         let fields = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
-        XCTAssertEqual(fields.last, "customization")
-        let stored = Array(fields.dropLast())
+        XCTAssertEqual(fields.suffix(2), ["customization", "haptics"])
+        let stored = Array(fields.dropLast(2))
         XCTAssertEqual(stored.count, 31)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
@@ -382,7 +382,9 @@ final class YapBuild8IntegrationTests: XCTestCase {
         for own in ["settings.keyPressHaptics", "settings.modifierHaptics", "settings.trackpadHaptics"] {
             XCTAssertFalse(feedback.contains(own), "\(own) skips the master switch")
         }
-        XCTAssertTrue(feedback.contains("if settings.effectiveKeyPressHaptics { light.impactOccurred() }"))
+        // A key press and a swipe are asked of what the three were resolved to, with the theme.
+        XCTAssertTrue(feedback.contains("feel(felt.keyDown(kind)?.scaled(by: force * level))"))
+        XCTAssertTrue(feedback.contains("let next = YapKeyboardTheme.resolvedHaptics("))
         XCTAssertTrue(feedback.contains("if settings.effectiveModifierHaptics { light.impactOccurred() }"))
         XCTAssertTrue(feedback.contains("if settings.effectiveTrackpadHaptics { medium.impactOccurred() }"))
         XCTAssertTrue(feedback.contains("guard settings.effectiveTrackpadHaptics, now - lastSelectionAt >= Self.selectionInterval else { return }"))

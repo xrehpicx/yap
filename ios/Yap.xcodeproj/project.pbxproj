@@ -37,6 +37,8 @@
 		DC12B2000000000000000001 /* YapAmbientDeckDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */; };
 		BE9691A724AF88D18A2EBC23 /* KeyboardSandboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */; };
 		DBB100000000000000000011 /* KeyboardThemePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBB100000000000000000001 /* KeyboardThemePickerView.swift */; };
+		D9C1A7E40000000000000011 /* KeyboardHapticsCustomizerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9C1A7E40000000000000001 /* KeyboardHapticsCustomizerView.swift */; };
+		D9C1A7E40000000000000012 /* YapSwipeKeepingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9C1A7E40000000000000002 /* YapSwipeKeepingView.swift */; };
 		D57D10000000000000000011 /* YapKeyboardStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D57D10000000000000000001 /* YapKeyboardStudioView.swift */; };
 		D57D10000000000000000012 /* YapKeyboardStudioPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = D57D10000000000000000002 /* YapKeyboardStudioPreview.swift */; };
 		D57D10000000000000000013 /* YapStudioCraftView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D57D10000000000000000003 /* YapStudioCraftView.swift */; };
@@ -416,6 +418,8 @@
 		DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapAmbientDeckDeviceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapAmbientDeckDeviceTests.swift"; sourceTree = "<group>"; };
 		15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardSandboxView.swift"; path = "Yap/Views/KeyboardSandboxView.swift"; sourceTree = "<group>"; };
 		DBB100000000000000000001 /* KeyboardThemePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardThemePickerView.swift"; path = "Yap/Views/KeyboardThemePickerView.swift"; sourceTree = "<group>"; };
+		D9C1A7E40000000000000001 /* KeyboardHapticsCustomizerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardHapticsCustomizerView.swift"; path = "Yap/Views/KeyboardHapticsCustomizerView.swift"; sourceTree = "<group>"; };
+		D9C1A7E40000000000000002 /* YapSwipeKeepingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSwipeKeepingView.swift"; path = "Yap/Views/YapSwipeKeepingView.swift"; sourceTree = "<group>"; };
 		D57D10000000000000000001 /* YapKeyboardStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardStudioView.swift"; path = "Yap/Views/YapKeyboardStudioView.swift"; sourceTree = "<group>"; };
 		D57D10000000000000000002 /* YapKeyboardStudioPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardStudioPreview.swift"; path = "Yap/Views/YapKeyboardStudioPreview.swift"; sourceTree = "<group>"; };
 		D57D10000000000000000003 /* YapStudioCraftView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapStudioCraftView.swift"; path = "Yap/Views/YapStudioCraftView.swift"; sourceTree = "<group>"; };
@@ -765,6 +769,8 @@
 				DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */,
 				15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */,
 				DBB100000000000000000001 /* KeyboardThemePickerView.swift */,
+				D9C1A7E40000000000000001 /* KeyboardHapticsCustomizerView.swift */,
+				D9C1A7E40000000000000002 /* YapSwipeKeepingView.swift */,
 				D57D10000000000000000001 /* YapKeyboardStudioView.swift */,
 				D57D10000000000000000002 /* YapKeyboardStudioPreview.swift */,
 				D57D10000000000000000003 /* YapStudioCraftView.swift */,
@@ -1375,6 +1381,8 @@
 				DA10A2000000000000000003 /* YapMeetingCoverRenderer.swift in Sources */,
 				BE9691A724AF88D18A2EBC23 /* KeyboardSandboxView.swift in Sources */,
 				DBB100000000000000000011 /* KeyboardThemePickerView.swift in Sources */,
+				D9C1A7E40000000000000011 /* KeyboardHapticsCustomizerView.swift in Sources */,
+				D9C1A7E40000000000000012 /* YapSwipeKeepingView.swift in Sources */,
 				D57D10000000000000000011 /* YapKeyboardStudioView.swift in Sources */,
 				D57D10000000000000000012 /* YapKeyboardStudioPreview.swift in Sources */,
 				D57D10000000000000000013 /* YapStudioCraftView.swift in Sources */,

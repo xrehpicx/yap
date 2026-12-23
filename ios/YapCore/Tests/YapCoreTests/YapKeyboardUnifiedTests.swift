@@ -293,8 +293,8 @@ final class YapKeyboardUnifiedTests: XCTestCase {
         XCTAssertEqual(runtime.themeID, .blank)
         XCTAssertEqual(runtime.themeAppearance, .dark)
         XCTAssertEqual(
-            Mirror(reflecting: runtime).children.count, YapKeyboardPreferences.userConfigurableCount + 1,
-            "one field for each setting, and the Customization Studio's one value"
+            Mirror(reflecting: runtime).children.count, YapKeyboardPreferences.userConfigurableCount + 2,
+            "one field for each setting, the Customization Studio's one value and the one for how keys feel"
         )
 
         // A change of theme while the keyboard is up is a change to its settings and to
