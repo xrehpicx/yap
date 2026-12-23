@@ -97,6 +97,8 @@ final class YapSyncManager: ObservableObject {
     /// Set when a cover could not be fetched because the Mac is out of reach, so a page of
     /// covers does not wait for the same timeout a dozen times over.
     private var artworkUnreachableUntil: Date?
+    /// Privacy Lock, once the app has said (`setPrivacyLocked`).
+    private var isPrivacyLocked: Bool?
 
     /// A backlog of log lines is sent in at most this many extra requests after a sync.
     private static let maxLogBacklogUploads = 4
@@ -115,7 +117,7 @@ final class YapSyncManager: ObservableObject {
     /// not there, so "Copied to Clipboard" should not be kept waiting for long.
     private static let pasteBudgetWhenUnreachable: TimeInterval = 1.2
     /// Covers fetched ahead for each of the newest days and meetings.
-    private static let artworkPrefetchPerList = 6
+    private static let artworkPrefetchPerList = 12
     private static let artworkPrefetchConcurrency = 4
     private static let artworkUnreachablePause: TimeInterval = 30
 
@@ -1054,10 +1056,16 @@ final class YapSyncManager: ObservableObject {
 
         artworkUnreachableUntil = nil
         store.saveVibesSnapshot(snapshot)
+        // Under Privacy Lock nothing made from Ambient Listening is kept or fetched ahead. The
+        // cache knows which covers those are before anything shows these Vibes.
+        let sealing = sealArtwork(of: snapshot)
         if snapshot != macVibes {
             macVibes = snapshot
         }
-        let covers = await prefetchArtwork(for: snapshot, policy: reason == .userRefresh ? .revalidate : .ifStale)
+        await sealing.value
+        await artwork.purge(keeping: snapshot.referencedArtworkIDs())
+        let shown = hidesPrivateArtwork ? YapLocalVibesBuilder.redacted(snapshot) : snapshot
+        let covers = await prefetchArtwork(for: shown, policy: reason == .userRefresh ? .revalidate : .ifStale)
         // Counts only: never a title, a caption or a summary.
         yapLog(.sync, "vibes.sync", [
             "days": snapshot.days.count,
@@ -1069,6 +1077,7 @@ final class YapSyncManager: ObservableObject {
             "artworkCached": covers.cached,
             "artworkDownloaded": covers.downloaded,
             "artworkNotModified": covers.notModified,
+            "artworkGone": covers.gone,
             "artworkFailed": covers.failed,
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
         ])
@@ -1087,8 +1096,36 @@ final class YapSyncManager: ObservableObject {
 
     // MARK: - Cover Art
 
+    /// Privacy Lock was switched, or was on when Yap was opened. The covers it hides leave
+    /// this iPhone at once, the widgets' copies with them. Switched off, the ones for the
+    /// first screen are fetched again; the others are when they are looked at.
+    func setPrivacyLocked(_ isLocked: Bool) {
+        let wasLocked = isPrivacyLocked == true
+        isPrivacyLocked = isLocked
+        sealArtwork(of: macVibes)
+        guard wasLocked, !isLocked, let macVibes, state.isPaired else { return }
+        Task { _ = await prefetchArtwork(for: macVibes, policy: .ifStale) }
+    }
+
+    /// What the app was told, or what is saved: a lock that could not be saved yet counts.
+    private var hidesPrivateArtwork: Bool {
+        isPrivacyLocked ?? store.loadPrivacyLockEnabled()
+    }
+
+    /// With Privacy Lock on, has the cache keep nothing but the covers these Vibes say are not
+    /// made from Ambient moments, nor from the photos the lock keeps off a day. With no Vibes on
+    /// file nothing says what a cover that is still here was made from, and all of them go.
+    @discardableResult
+    private func sealArtwork(of snapshot: YapVibesSnapshot?) -> Task<Void, Never> {
+        guard hidesPrivateArtwork else { return artwork.seal(allowing: nil) }
+        return artwork.seal(allowing: snapshot?.artworkAllowedUnderPrivacyLock(
+            privateCoverArtworkIDs: store.privateCoverArtworkIDs(), privateCoverDays: store.privateCoverDays()
+        ) ?? [])
+    }
+
     /// Fetches one cover from the paired Mac, conditionally when `cachedEtag` is given.
-    /// `nil` when no address answered. Handed to `YapArtworkCache`, which decides when to ask.
+    /// `.gone` when the Mac has no such cover any more, and `nil` when no address answered.
+    /// Handed to `YapArtworkCache`, which decides when to ask.
     var artworkFetcher: YapArtworkCache.Fetcher {
         { [weak self] id, cachedEtag in
             await self?.fetchArtwork(id: id, cachedEtag: cachedEtag)
@@ -1104,7 +1141,8 @@ final class YapSyncManager: ObservableObject {
             } catch let error as YapPeerSyncError where Self.isConnectivity(error) {
                 continue
             } catch {
-                // The Mac answered and has no such cover (it changed, or was locked since).
+                // The Mac answered, and not about the cover (`.gone` is what says that it has
+                // none): what is cached stays.
                 return nil
             }
         }
@@ -1117,9 +1155,9 @@ final class YapSyncManager: ObservableObject {
     private func prefetchArtwork(
         for snapshot: YapVibesSnapshot,
         policy: YapArtworkCache.Policy
-    ) async -> (cached: Int, downloaded: Int, notModified: Int, failed: Int) {
+    ) async -> (cached: Int, downloaded: Int, notModified: Int, gone: Int, failed: Int) {
         let references = snapshot.artworkToPrefetch(perList: Self.artworkPrefetchPerList)
-        guard !references.isEmpty else { return (0, 0, 0, 0) }
+        guard !references.isEmpty else { return (0, 0, 0, 0, 0) }
         let cache = artwork
         let fetch = artworkFetcher
         let outcomes = await withTaskGroup(of: YapArtworkCache.Outcome.self) { group -> [YapArtworkCache.Outcome] in
@@ -1127,12 +1165,12 @@ final class YapSyncManager: ObservableObject {
             var waiting = references.makeIterator()
             for _ in 0..<Self.artworkPrefetchConcurrency {
                 guard let reference = waiting.next() else { break }
-                group.addTask { await cache.load(reference, policy: policy, fetch: fetch).1 }
+                group.addTask { await cache.prefetch(reference, policy: policy, fetch: fetch) }
             }
             for await outcome in group {
                 results.append(outcome)
                 if let reference = waiting.next() {
-                    group.addTask { await cache.load(reference, policy: policy, fetch: fetch).1 }
+                    group.addTask { await cache.prefetch(reference, policy: policy, fetch: fetch) }
                 }
             }
             return results
@@ -1140,7 +1178,7 @@ final class YapSyncManager: ObservableObject {
         func count(_ outcome: YapArtworkCache.Outcome) -> Int {
             outcomes.filter { $0 == outcome }.count
         }
-        return (count(.cached), count(.downloaded), count(.notModified), count(.failed))
+        return (count(.cached), count(.downloaded), count(.notModified), count(.gone), count(.failed))
     }
 
     private func record(failure message: String) {

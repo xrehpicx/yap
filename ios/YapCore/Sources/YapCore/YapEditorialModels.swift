@@ -331,6 +331,16 @@ public enum YapEditorialFormat {
         return rest == 0 ? "\(minutes / 60)h" : "\(minutes / 60)h \(rest)m"
     }
 
+    /// "48 sec", "12 min", "1 hr 5 min".
+    public static func duration(_ seconds: Double) -> String {
+        let whole = Int(max(0, seconds.isFinite ? seconds : 0).rounded())
+        if whole < 60 { return "\(whole) sec" }
+        let minutes = Int((Double(whole) / 60).rounded())
+        if minutes < 60 { return "\(minutes) min" }
+        let rest = minutes % 60
+        return rest == 0 ? "\(minutes / 60) hr" : "\(minutes / 60) hr \(rest) min"
+    }
+
     /// "0:50", "24:10", "1:02:30".
     public static func clock(_ seconds: Double) -> String {
         let whole = Int(min(max(seconds.isFinite ? seconds : 0, 0), YapPlaybackTimeline.longest).rounded(.down))

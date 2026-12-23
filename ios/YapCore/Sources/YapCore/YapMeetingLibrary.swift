@@ -333,6 +333,8 @@ public enum YapMeetingLibrary {
             }
         }
         var vibesByID: [String: YapVibesMeeting] = [:]
+        // Sealed here as well: the lock may get here before the Vibes that were built for it.
+        let vibes = privacyLockEnabled ? vibes.map(\.sealedIfAmbient) : vibes
         for meeting in vibes where vibesByID[meeting.id] == nil { vibesByID[meeting.id] = meeting }
 
         var entries: [YapMeetingLibraryEntry] = []

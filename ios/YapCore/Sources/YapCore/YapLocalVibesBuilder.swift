@@ -15,13 +15,17 @@ import Foundation
 //
 // With Privacy Lock on, nothing that was said is shown: meeting summaries and highlights are
 // removed, every meeting goes by when it was and not by its title, a day's cover made from a
-// photo with writing in it or of an Ambient moment is left out, and every Ambient moment heard
-// on this iPhone becomes a "Locked moment" with no moods, sounds or words, exactly as the Mac
-// lists a moment its Ambient Vault has sealed.
+// photo with writing in it, of an Ambient moment, or from what was overheard that day is left out
+// with its caption, and every Ambient moment, heard on this iPhone or sent by the Mac, becomes a
+// "Locked moment" with no moods, sounds, words, colors or cover, exactly as the Mac lists a moment
+// its Ambient Vault has sealed.
 
 public enum YapLocalVibesBuilder {
     public static let dayLimit = 30
+    /// The newest meetings and the newest Ambient moments are kept each on their own: a day
+    /// of Ambient Listening leaves dozens of moments, and must not push the meetings out.
     public static let meetingLimit = 30
+    public static let momentLimit = 30
     /// The most samples in one meeting's mood timeline.
     public static let timelineSamples = 24
     public static let soundsPerItem = 8
@@ -104,19 +108,21 @@ public enum YapLocalVibesBuilder {
 
     /// Removes what was said from a snapshot: every meeting's summary, highlights, caption and
     /// title. A title is hidden whoever gave it: the Mac's meetings do not say whether it was
-    /// typed or made from what was said. Moods and sounds stay; they say how a moment felt, not
-    /// what was in it.
+    /// typed or made from what was said. A meeting's moods and sounds stay; they say how it
+    /// felt, not what was in it. An Ambient moment is sealed altogether, the Mac's as well, and
+    /// so are the cover and the caption of a day that were made from such moments.
     public static func redacted(_ snapshot: YapVibesSnapshot) -> YapVibesSnapshot {
         var copy = snapshot
         copy.ambientLocked = true
         copy.meetings = copy.meetings.map { meeting in
-            var meeting = meeting
+            var meeting = meeting.sealedIfAmbient
             meeting.title = meeting.neutralTitle
             meeting.summary = nil
             meeting.highlights = []
             meeting.caption = nil
             return meeting
         }
+        copy.days = copy.days.map(\.sealingCover)
         return copy
     }
 
@@ -142,10 +148,7 @@ public enum YapLocalVibesBuilder {
         days.sort { $0.date > $1.date }
         days = Array(days.prefix(dayLimit))
 
-        let dated = ((mac?.meetings ?? []) + local.meetings).map { ($0.createdDate ?? .distantPast, $0) }
-        let meetings = Array(
-            dated.sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1.id < $1.1.id }.map(\.1).prefix(meetingLimit)
-        )
+        let meetings = newest((mac?.meetings ?? []) + local.meetings)
 
         let dayByKey = Dictionary(days.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
         let macDaily = Dictionary(
@@ -184,6 +187,23 @@ public enum YapLocalVibesBuilder {
             meetings: meetings,
             trends: YapVibesTrends(last7Days: week, last30Days: month, daily: daily)
         )
+    }
+
+    /// The newest `meetingLimit` meetings and the newest `momentLimit` Ambient moments, in
+    /// one list, newest first.
+    static func newest(_ all: [YapVibesMeeting]) -> [YapVibesMeeting] {
+        let dated: [(date: Date, meeting: YapVibesMeeting)] = all.map { ($0.createdDate ?? .distantPast, $0) }
+        let sorted = dated.sorted { $0.date != $1.date ? $0.date > $1.date : $0.meeting.id < $1.meeting.id }
+        var meetings = 0
+        var moments = 0
+        return sorted.map(\.meeting).filter { meeting in
+            if meeting.isAmbient {
+                moments += 1
+                return moments <= momentLimit
+            }
+            meetings += 1
+            return meetings <= meetingLimit
+        }
     }
 
     /// What this iPhone heard on a day the Mac also has, added to the Mac's day. The Mac's

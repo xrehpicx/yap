@@ -3609,6 +3609,57 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertTrue(PhoneSyncVibesEnvironment().ambientVaultLocked)
     }
 
+    func testPhoneSyncVibesListsMeetingsAndAmbientMomentsEachOnTheirOwnCount() async throws {
+        let environment = vibesEnvironment("busy")
+        let root = environment.meetingsRoot
+        // A morning of Ambient Listening after a month of meetings: 40 newer moments, 35 meetings.
+        for index in 0..<40 {
+            let moment = try writeVibeSession(
+                id: String(format: "amb-%02d", index), title: "Moment \(index)", startedSecondsAgo: 60 + Double(index) * 60,
+                isAmbient: true, turns: [(false, "Something overheard", "happy")], in: root)
+            if index == 0 || index == 35 {
+                try write(try png(), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: moment))
+            }
+        }
+        for index in 0..<35 {
+            let meeting = try writeVibeSession(
+                id: String(format: "mtg-%02d", index), title: "Meeting \(index)", startedSecondsAgo: 86400 + Double(index) * 3600,
+                turns: [(true, "Let's begin", "neutral")], in: root)
+            if index == 29 || index == 30 {
+                try write(try png(), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: meeting))
+            }
+        }
+        let store = PhoneSyncVibesStore()
+        let manifest = await store.manifest(environment: environment, macName: "Mac", now: t0)
+        XCTAssertEqual(manifest.meetings.filter(\.isAmbient).map(\.id), (0..<30).map { String(format: "amb-%02d", $0) })
+        XCTAssertEqual(manifest.meetings.filter { !$0.isAmbient }.map(\.id), (0..<30).map { String(format: "mtg-%02d", $0) })
+        XCTAssertEqual(manifest.meetings.map(\.createdAt), manifest.meetings.map(\.createdAt).sorted(by: >), "one list, newest first")
+        // A cover is served for what is listed and for nothing further back.
+        for (id, status) in [("mtg-29", 200), ("mtg-30", 404), ("amb-00", 200), ("amb-35", 404)] {
+            let response = await store.artwork(
+                id: PhoneSyncArtwork.id(kind: "meeting", key: id), ifNoneMatch: nil, environment: environment, now: t0)
+            XCTAssertEqual(response.status, status, id)
+        }
+        XCTAssertNotNil(manifest.meetings.first { $0.id == "amb-00" }?.artworkId)
+
+        // With the vault on they are counted the same way, and none of them has a cover.
+        var vault = environment
+        vault.ambientVaultLocked = true
+        let locked = await store.manifest(environment: vault, macName: "Mac", now: t0)
+        XCTAssertEqual(locked.meetings.map(\.id), manifest.meetings.map(\.id))
+        for item in locked.meetings where item.isLocked {
+            XCTAssertNil(item.artworkId, item.id)
+            XCTAssertNil(item.artworkEtag, item.id)
+            XCTAssertNil(item.palette, item.id)
+            XCTAssertNil(item.caption, item.id)
+        }
+        XCTAssertEqual(locked.meetings.filter(\.isLocked).count, 30)
+        XCTAssertNotNil(locked.meetings.first { $0.id == "mtg-29" }?.artworkId)
+        let refused = await store.artwork(
+            id: PhoneSyncArtwork.id(kind: "meeting", key: "amb-00"), ifNoneMatch: nil, environment: vault, now: t0)
+        XCTAssertEqual(refused.status, 404)
+    }
+
     func testVibesAndArtworkNeedAPairedIPhoneAndRefuseBrowsers() async throws {
         let rig = makeRig()
         _ = try makeVibesFixture(rig.vibes.environment)

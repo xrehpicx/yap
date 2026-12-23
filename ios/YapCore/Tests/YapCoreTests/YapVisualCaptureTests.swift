@@ -1768,7 +1768,7 @@ final class YapVisualCaptureTests: XCTestCase {
                 generatedAt: YapVibesDates.iso(now), macName: "Studio", timeZone: "UTC",
                 days: [
                     YapVibesDay(date: today, title: "Today", artworkId: dayArtwork, artworkEtag: "e-1"),
-                    YapVibesDay(date: yesterday, title: "Yesterday", artworkId: String(repeating: "d5", count: 16)),
+                    YapVibesDay(date: yesterday, title: "Yesterday", artworkId: String(repeating: "d5", count: 16), artworkEtag: "d-1"),
                 ]
             )
         }

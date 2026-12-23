@@ -1648,7 +1648,8 @@ public final class YapPeerSyncClient: Sendable {
     }
 
     /// `GET /v1/artwork/<id>`. With `cachedEtag` the request is conditional, and a cover that
-    /// has not changed comes back as `.notModified` with no bytes.
+    /// has not changed comes back as `.notModified` with no bytes. `.gone` is the Mac saying
+    /// that it has no such cover; a Mac that cannot be reached throws.
     public func artwork(
         _ endpoint: YapSyncEndpoint,
         token: String,
@@ -1661,6 +1662,9 @@ public final class YapPeerSyncClient: Sendable {
         let response = try await transport.send(request, to: endpoint, timeout: timeout)
         if response.status == 304 {
             return .notModified
+        }
+        if response.status == 404 || response.status == 410 {
+            return .gone
         }
         try Self.check(response)
         guard response.status == 200, !response.body.isEmpty, response.body.count <= YapArtwork.maxBytes else {

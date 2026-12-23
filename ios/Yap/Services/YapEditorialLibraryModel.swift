@@ -17,11 +17,15 @@ final class YapEditorialLibraryModel: ObservableObject {
     /// What the Ambient search found by its meaning, under what it found by its words. Worked
     /// out when either is different, like the rows, and only read while the tab is drawn.
     @Published private(set) var relatedMoments: [YapRelatedMoment] = []
+    /// The covers composed for days that have no painted one and no photo, by `yyyy-MM-dd`.
+    @Published private(set) var dayCovers: [String: YapMeetingCover] = [:]
 
     /// Search by meaning, for both tabs. It has what they list, and nothing under Privacy Lock.
     private let semantics = YapSemanticSearchModel.shared
     private var subscriptions = Set<AnyCancellable>()
     private let covers = YapMeetingArtworkGenerator.shared
+    /// `entries` by id. Every row and every page looks one up while it is drawn.
+    private var entriesByID: [String: YapMeetingLibraryEntry] = [:]
     /// The entries as their sources give them, before their covers are worked out.
     private var uncovered: [YapMeetingLibraryEntry] = []
     private var coverChoices: [String: YapMeetingCoverChoice] = [:]
@@ -29,12 +33,14 @@ final class YapEditorialLibraryModel: ObservableObject {
     private var isPrivacyLocked = false
     /// The covers being composed right now, by meeting and recipe.
     private var composing = Set<String>()
-    /// Which meetings get a cover composed for them: the newest, and the ones whose
-    /// page was opened. Never all of them.
+    /// Which meetings get a cover composed for them: the newest, the ones whose page was
+    /// opened, and the Ambient moments a list shows. Never all of them.
     private var schedule = YapMeetingCoverSchedule()
+    /// The days of Vibes, as they are now.
+    private var days: [YapVibesDay] = []
 
     func entry(_ id: String) -> YapMeetingLibraryEntry? {
-        entries.first { $0.id == id }
+        entriesByID[id]
     }
 
     /// Follows the app model from now on. The values come from the publishers, not from
@@ -73,9 +79,19 @@ final class YapEditorialLibraryModel: ObservableObject {
                 )
                 self.semantics.update(.meetings, local.3 ? [] : self.uncovered.compactMap(YapSemanticDocument.init(meeting:)))
                 self.coverChoices = local.2.covers
-                self.isPrivacyLocked = local.3
+                self.setPrivacyLocked(local.3)
                 self.photosByMeeting = Dictionary(grouping: photos) { $0.meetingId ?? UUID() }
                 self.resolveCovers()
+            }
+            .store(in: &subscriptions)
+
+        app.vibes.$snapshot.map(\.days).removeDuplicates()
+            .combineLatest(privacyLock)
+            .sink { [weak self] days, isLocked in
+                guard let self else { return }
+                self.days = days
+                self.setPrivacyLocked(isLocked)
+                self.resolveDayCovers()
             }
             .store(in: &subscriptions)
 
@@ -150,21 +166,30 @@ final class YapEditorialLibraryModel: ObservableObject {
     /// The covers composed are kept hold of on disk, so none of them is found missing
     /// on the next pass, which comes after every cover that is finished.
     ///
-    /// Privacy Lock hides the photos, so a photo chosen as a cover is not shown while it
-    /// is on. It also takes the moods out of what a cover is composed from: a cover made
-    /// before the lock was switched on stays up as it is, and none is composed again
-    /// just because of the lock.
+    /// With Privacy Lock on no entry shows a cover, only the lock, and nothing composed is kept
+    /// (`setPrivacyLocked`). Once it is off the covers are composed again.
+    ///
+    /// A moment the Mac's vault has locked is sealed as well: the cover composed for it goes
+    /// in this same pass, its file and its picture in memory.
     private func resolveCovers() {
         var resolved = uncovered
         for index in resolved.indices {
             let entry = resolved[index]
-            let photos = isPrivacyLocked ? [] : (entry.uuid.flatMap { photosByMeeting[$0] } ?? [])
-            resolved[index].cover = YapMeetingCover.resolve(entry: entry, choice: coverChoices[entry.id], photos: photos)
+            resolved[index].cover = YapMeetingCover.resolve(
+                entry: entry, choice: coverChoices[entry.id], photos: entry.uuid.flatMap { photosByMeeting[$0] } ?? [],
+                privacyLockEnabled: isPrivacyLocked
+            )
+        }
+        for entry in resolved where entry.cover.source == .hidden {
+            removeCover(ofSealed: entry.id)
         }
         // There are a great many Ambient moments, and on the timeline each wears a
-        // gradient: one gets a cover when its page is opened, and not before.
+        // gradient: one gets a cover when a list shows it or its page is opened, and not
+        // before.
+        let composable = Set(resolved.filter { $0.cover.source == .generated }.map(\.id))
         let wanted = schedule.wanted(
-            newestFirst: resolved.filter { $0.cover.source == .generated && !$0.isAmbient }.map(\.id)
+            newestFirst: resolved.filter { $0.cover.source == .generated && !$0.isAmbient }.map(\.id),
+            moments: schedule.listedMoments.filter(composable.contains)
         )
         covers.keep(wanted)
         let isWanted = Set(wanted)
@@ -175,8 +200,7 @@ final class YapEditorialLibraryModel: ObservableObject {
             // A meeting whose transcript has left the timeline has nothing to be
             // composed from again: the cover it has is the cover it keeps. So does an
             // older meeting nobody is looking at, until its page is opened.
-            let keepsStored = isPrivacyLocked || (entry.session != nil && !entry.hasTranscript)
-                || (!entry.isAmbient && !isWanted.contains(entry.id))
+            let keepsStored = (entry.session != nil && !entry.hasTranscript) || !isWanted.contains(entry.id)
             if let stored, stored.variant == cover.variant, stored.signature == cover.signature || keepsStored {
                 cover.signature = stored.signature
                 cover.palette = stored.palette
@@ -191,8 +215,40 @@ final class YapEditorialLibraryModel: ObservableObject {
             resolved[index].cover = cover
         }
         if resolved != entries {
+            entriesByID = Dictionary(resolved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             entries = resolved
         }
+    }
+
+    /// Privacy Lock was switched on, or was on when Yap was opened: every cover composed here
+    /// goes in this same turn, the files, the decoded pictures, and the ones still being
+    /// drawn. None is composed while it is on, so once is enough.
+    private func setPrivacyLocked(_ isLocked: Bool) {
+        guard isLocked != isPrivacyLocked else { return }
+        isPrivacyLocked = isLocked
+        guard isLocked else { return }
+        composing.removeAll()
+        covers.removeAll()
+    }
+
+    /// Takes away what was composed for an entry nothing may be shown of: now, and also when
+    /// it is still being drawn. Asked again on every pass, it finds nothing to do.
+    private func removeCover(ofSealed id: String) {
+        let drawing = composing.filter { $0.hasPrefix("\(id)|") }
+        guard covers.storedCover(for: id) != nil || !drawing.isEmpty else { return }
+        composing.subtract(drawing)
+        covers.remove(meetingID: id)
+    }
+
+    /// A list shows these entries, in this order. The Ambient moments among them that have no
+    /// painted cover get one of their own; a meeting has one coming already.
+    func showCovers(forListed ids: [String]) {
+        let moments = ids.filter { id in
+            guard let entry = entriesByID[id] else { return false }
+            return entry.isAmbient && (entry.cover.source == .pending || entry.cover.source == .generated)
+        }
+        guard schedule.list(moments: moments) else { return }
+        resolveCovers()
     }
 
     /// A meeting's page was opened, or a moment's: it gets its cover now if it has none.
@@ -222,10 +278,79 @@ final class YapEditorialLibraryModel: ObservableObject {
                 // Asked for again only if something about the meeting changes.
                 self.composing.remove(key)
             } else if !covers.isCurrent(token, for: entry.id) {
-                // Not a failure: the meeting was deleted. One that comes back under
-                // the same name is composed for like any other.
+                // Not a failure: the meeting was deleted, or sealed. One that is there
+                // again, unlocked meanwhile, is composed for like any other.
                 self.composing.remove(key)
+                self.resolveCovers()
             }
+        }
+    }
+
+    // MARK: - Covers Of Days
+
+    /// These days are on a page. The ones with no painted cover and no photo, which is every
+    /// day of an iPhone without a Mac, get a cover composed from how the day went.
+    func showDayCovers(for days: [YapVibesDay]) {
+        guard schedule.show(days: days.filter(Self.takesComposedCover).map(\.date)) else { return }
+        resolveDayCovers()
+    }
+
+    private static func takesComposedCover(_ day: YapVibesDay) -> Bool {
+        day.artworkId == nil && day.localCoverFilename == nil && !day.hidesCover
+    }
+
+    /// The days last shown get one, as many as there is room for beside the meetings, and
+    /// those are kept hold of on disk: none is found missing because of another.
+    ///
+    /// A day's cover is made from what Vibes says of the day now. While its next one is being
+    /// drawn the one before stays up. With Privacy Lock on there is none.
+    private func resolveDayCovers() {
+        var resolved: [String: YapMeetingCover] = [:]
+        let composable = isPrivacyLocked ? [] : days.filter(Self.takesComposedCover)
+        let shown = Set(schedule.shownDays)
+        covers.keep(days: composable.filter { shown.contains($0.date) }.map { YapMeetingCoverFingerprint(day: $0).meetingID })
+        for day in days where day.hidesCover && !isPrivacyLocked {
+            let id = YapMeetingCoverFingerprint(day: day).meetingID
+            if covers.storedCover(for: id) != nil { covers.remove(meetingID: id) }
+        }
+        for day in composable {
+            let fingerprint = YapMeetingCoverFingerprint(day: day)
+            let id = fingerprint.meetingID
+            let signature = YapMeetingCoverArt.signature(for: fingerprint)
+            let stored = covers.storedCover(for: id)
+            var cover = YapMeetingCover(
+                source: .generated, signature: signature,
+                palette: YapMeetingCoverArt.palette(for: fingerprint).vibesPalette
+            )
+            if let stored {
+                cover.signature = stored.signature
+                cover.palette = stored.palette
+                cover.localCoverURL = covers.coverURL(for: id)
+            }
+            resolved[day.date] = cover
+            if stored?.signature != signature, shown.contains(day.date) {
+                composeDay(fingerprint, signature: signature)
+            }
+        }
+        if resolved != dayCovers {
+            dayCovers = resolved
+        }
+    }
+
+    private func composeDay(_ fingerprint: YapMeetingCoverFingerprint, signature: String) {
+        let id = fingerprint.meetingID
+        let key = "\(id)|\(signature)"
+        guard composing.insert(key).inserted else { return }
+        let covers = self.covers
+        let token = covers.token(for: id)
+        let usesGPU = UIApplication.shared.applicationState == .active
+        Task { @MainActor [weak self] in
+            let made = await covers.cover(for: fingerprint, variant: 0, usesGPU: usesGPU, token: token)
+            guard let self else { return }
+            // One that could not be drawn is not tried again until the day changes.
+            guard made != nil || !covers.isCurrent(token, for: id) else { return }
+            self.composing.remove(key)
+            self.resolveDayCovers()
         }
     }
 }

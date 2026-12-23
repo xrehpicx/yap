@@ -2400,23 +2400,23 @@ final class YapWidgetFoundationTests: XCTestCase {
     func testTheArtworkCacheCopiesCoversForTheWidgetsAndClearsThem() throws {
         let cache = code(try source("Yap/Services/YapArtworkCache.swift"))
         // A cover that was downloaded is copied; one that was read has its copy seen to.
-        let download = block(in: cache, from: "private func download(_ id: String, fetch: Fetcher) async -> (UIImage?, Outcome) {")
-        XCTAssertTrue(download.contains("mirrorForWidgets(data, id: id)"))
+        let download = block(in: cache, from: "private func download(_ reference: YapArtworkReference, fetch: Fetcher) async -> (UIImage?, Outcome) {")
+        XCTAssertTrue(download.contains("if !mirrorForWidgets(data, id: id) { removeWidgetCopy(id) }"))
         XCTAssertTrue(block(in: cache, from: "private func loadFromDisk(_ id: String) -> UIImage? {")
             .contains("refreshWidgetCopy(of: id, data: data)"))
         // Read from memory as much as from its file: a cover that stayed decoded had its
         // copy neither marked as used nor made again once it was gone.
-        let cached = block(in: cache, from: "func cachedImage(for id: String) -> UIImage? {")
-        let inMemory = block(in: cached, from: "if let image = memory.image(id) {")
+        let cached = block(in: cache, from: "func cachedImage(for reference: YapArtworkReference) -> UIImage? {")
+        let inMemory = block(in: cached, from: "if let image = memory.image(reference) {")
         let seenTo = try XCTUnwrap(inMemory.range(of: "refreshWidgetCopy(of: id, decoded: image)"))
         let handedBack = try XCTUnwrap(inMemory.range(of: "return image"))
         XCTAssertLessThan(seenTo.lowerBound, handedBack.lowerBound)
         XCTAssertTrue(cached.contains("return loadFromDisk(id)"))
         // Every way a cover is handed out goes through one of the two.
-        XCTAssertEqual(cache.components(separatedBy: "memory.image(id)").count - 1, 2)
-        XCTAssertTrue(block(in: cache, from: "nonisolated func memoryImage(for id: String) -> UIImage? {").contains("memory.image(id)"))
-        XCTAssertTrue(download.contains("if let image = cachedImage(for: id) {\n                return (image, .notModified)"))
-        XCTAssertTrue(cache.contains("if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id) {"))
+        XCTAssertEqual(cache.components(separatedBy: "memory.image(reference)").count - 1, 2)
+        XCTAssertTrue(block(in: cache, from: "nonisolated func memoryImage(for reference: YapArtworkReference) -> UIImage? {").contains("memory.image(reference)"))
+        XCTAssertTrue(download.contains("if let image = cachedImage(for: reference) {\n                return (image, .notModified)"))
+        XCTAssertTrue(cache.contains("if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: reference) {"))
 
         // Before a copy is written, the ones the widgets draw are marked as used, so they
         // are never the ones that make room for it.
@@ -2466,7 +2466,8 @@ final class YapWidgetFoundationTests: XCTestCase {
         // Unpairing takes the copies with the covers.
         let removeAll = block(in: cache, from: "func removeAll() {\n        generation += 1")
         XCTAssertTrue(removeAll.contains("widgetStore.clearWidgetArtwork()"))
-        XCTAssertTrue(block(in: cache, from: "private func removeFiles(_ id: String) {")
+        XCTAssertTrue(block(in: cache, from: "private func removeFiles(_ id: String) {").contains("removeWidgetCopy(id)"))
+        XCTAssertTrue(block(in: cache, from: "private func removeWidgetCopy(_ id: String) {")
             .contains("widgetStore.removeWidgetArtwork(id: id)"))
         XCTAssertTrue(block(in: cache, from: "func purgePrivateWidgetArtwork() {")
             .contains("widgetStore.purgePrivateWidgetArtwork()"))

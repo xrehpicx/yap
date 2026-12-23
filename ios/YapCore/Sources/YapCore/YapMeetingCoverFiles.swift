@@ -13,29 +13,36 @@ import Foundation
 /// - whoever wants a cover takes the token when it decides to (`token(for:)`), not when
 ///   the drawing gets its turn. A cover decided on before the meeting was deleted is too
 ///   late however long it took to get here;
-/// - a cover is written only while the token it was asked for under still holds, and the
-///   look at the token and the writing of the files are one step that `remove` waits for;
+/// - a cover is written only while the token it was asked for under still holds. The look
+///   at the token and everything that touches the disk for it, from making the directory to
+///   the last file, are one step that `remove` waits for: once a removal has returned, not
+///   a byte of a cover asked for before it reaches the disk, under any name;
 /// - a drawing that is still waiting its turn when its meeting goes never starts.
 ///
 /// A cover asked for after a removal has a new token, and is drawn and kept.
 ///
-/// `remove` is called on the main thread, so what it can wait for is small: a look at a
-/// token and a rename, or the removal of one cover. The picture is written under another
-/// name before that, in the same directory, and is never written while a removal could
-/// be waiting: if it cannot be put in place with a rename there is no cover. The
-/// directory is gone through with nothing held at all.
+/// `remove` is called on the main thread, so what it can wait for is small: one picture of
+/// at most `maxPictureBytes` or so being written, or the removal of one cover. The picture
+/// is drawn before that, and is written under another name in the same directory: if it
+/// cannot be put in place with a rename there is no cover. The directory is gone through
+/// with nothing held at all.
 ///
-/// The directory is kept under `maxImages` covers and `maxBytes`. The covers named to
-/// `keep` are never the ones that go: whoever composes covers unasked names the ones it
-/// wants there, so that none of them is found missing and composed again
-/// (`YapMeetingCoverSchedule`).
+/// The directory never holds more than `maxImages` covers or `maxBytes` once a cover has
+/// been made. The covers named to `keep` are the last ones to go: whoever composes covers
+/// unasked names the ones it wants there, and names no more than there is room for, so that
+/// none of them is found missing and composed again (`YapMeetingCoverSchedule`).
 public actor YapMeetingCoverFiles {
     public static let directoryName = "meeting-covers"
-    public static let maxImages = 160
-    public static let maxBytes = 60 * 1024 * 1024
-    /// How many covers `keep` holds on to at most: half of what there is room for, so
-    /// there is always something else to remove.
-    public static let maxKept = maxImages / 2
+    /// The same room the Mac's covers have (`YapArtworkCache`).
+    public static let maxImages = 96
+    public static let maxBytes = 48 * 1024 * 1024
+    /// What a picture should take at most, so that `maxImages` of them fit in `maxBytes` with
+    /// their lines, and the ones kept hold of never push each other out.
+    public static let maxPictureBytes = maxBytes / maxImages - 1024
+    /// How many covers of meetings `keep` holds on to at most, and how many of days
+    /// `keep(days:)` does. Together they fit, so none of them ever makes room for another.
+    public static let maxKept = 80
+    public static let maxKeptDays = maxImages - maxKept
     /// What a picture is called until it is put in place: `<meeting>-<uuid>.part`, next
     /// to where it goes, so putting it there never crosses a volume.
     static let stagedExtension = "part"
@@ -47,12 +54,16 @@ public actor YapMeetingCoverFiles {
     private nonisolated let imageLimit: Int
     private nonisolated let byteLimit: Int
     private nonisolated let ledger = Ledger()
-    /// Held while the files of one cover are put in place or removed, so the two never
-    /// overlap. Never held while the directory is read, or a picture written.
+    /// Held while the files of one cover are written or removed, so the two never overlap.
+    /// Never held while the directory is read, or a picture drawn.
     private nonisolated let disk = NSLock()
     /// For the tests: called when the directory has been read and before anything is
     /// removed from it.
     private nonisolated let pruneScanned: (@Sendable () -> Void)?
+    /// For the tests: called when a cover is drawn and about to be written, with nothing held.
+    private nonisolated let willWrite: (@Sendable () -> Void)?
+    /// Writes a picture under the name it has until it is put in place.
+    private nonisolated let stage: @Sendable (Data, URL) throws -> Void
     /// Puts a written picture in place: `rename`, except in the tests. Zero when it did.
     private nonisolated let place: @Sendable (String, String) -> Int32
     private var flights: [String: Flight] = [:]
@@ -83,14 +94,20 @@ public actor YapMeetingCoverFiles {
         private var epoch = 0
         private var generations: [String: Int] = [:]
         private var records: [String: String?] = [:]
-        private var kept = Set<String>()
+        private var kept: [String] = []
+        private var keptDays: [String] = []
 
-        func keep(_ names: Set<String>) {
+        func keep(_ names: [String]) {
             lock.withLock { kept = names }
         }
 
-        func keptNames() -> Set<String> {
-            lock.withLock { kept }
+        func keepDays(_ names: [String]) {
+            lock.withLock { keptDays = names }
+        }
+
+        /// The most wanted first: the meetings and moments, then the days.
+        func keptNames() -> [String] {
+            lock.withLock { kept + keptDays }
         }
 
         func token(_ name: String) -> Token {
@@ -165,22 +182,28 @@ public actor YapMeetingCoverFiles {
         imageLimit = Self.maxImages
         byteLimit = Self.maxBytes
         pruneScanned = nil
+        willWrite = nil
+        stage = { try $0.write(to: $1) }
         place = { rename($0, $1) }
     }
 
-    /// For the tests: a directory with less room, a look at the pruning, and a picture
-    /// that cannot be put in place.
+    /// For the tests: a directory with less room, a look at the pruning and at the writing,
+    /// and a picture that cannot be put in place.
     init(
         directory: URL,
         maxImages: Int = YapMeetingCoverFiles.maxImages,
         maxBytes: Int = YapMeetingCoverFiles.maxBytes,
         pruneScanned: (@Sendable () -> Void)? = nil,
+        willWrite: (@Sendable () -> Void)? = nil,
+        stage: (@Sendable (Data, URL) throws -> Void)? = nil,
         place: (@Sendable (String, String) -> Int32)? = nil
     ) {
         self.directory = directory
         imageLimit = max(1, maxImages)
         byteLimit = max(1, maxBytes)
         self.pruneScanned = pruneScanned
+        self.willWrite = willWrite
+        self.stage = stage ?? { try $0.write(to: $1) }
         self.place = place ?? { rename($0, $1) }
     }
 
@@ -308,29 +331,31 @@ public actor YapMeetingCoverFiles {
     }
 
     /// Writes a cover's two files, unless its meeting's cover was removed after `token`
-    /// was taken. `remove` waits for the last step of this, and this for `remove`: a
-    /// cover is either put in place and then removed, or not put in place.
+    /// was taken. `remove` waits for this, and this for `remove`: a cover is either written
+    /// and then removed, or nothing of it is written, not the directory either.
     private nonisolated func write(_ data: Data, record: String, name: String, token: Token) -> URL? {
-        guard ledger.isCurrent(token, name) else { return nil }
-        let fileManager = FileManager.default
-        // The picture is the large part, and is written under another name first, in the
-        // directory it is for: putting it in place is then a rename within one volume,
-        // which is all `remove` can find itself behind. A picture that cannot be written
-        // there, or cannot be put in place, is no cover. It is never written with `disk`
-        // held.
-        let staged = directory.appendingPathComponent(
-            "\(name)-\(UUID().uuidString).\(Self.stagedExtension)", isDirectory: false
-        )
-        // Whatever comes of it: in place it is no longer under this name.
-        defer { try? fileManager.removeItem(at: staged) }
-        do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: staged)
-        } catch {
-            return nil
-        }
+        // One that has no room at all would have to go again at once.
+        guard data.count <= byteLimit else { return nil }
+        willWrite?()
         return disk.withLock {
+            // Before anything is on disk. A look at the token before `disk` was held would say
+            // nothing: a removal can come in between, and has then gone through already.
             guard ledger.isCurrent(token, name) else { return nil }
+            let fileManager = FileManager.default
+            // Written under another name first, in the directory it is for: putting it in
+            // place is then a rename within one volume, and nobody reads half a picture. One
+            // that cannot be written there, or cannot be put in place, is no cover.
+            let staged = directory.appendingPathComponent(
+                "\(name)-\(UUID().uuidString).\(Self.stagedExtension)", isDirectory: false
+            )
+            // Whatever comes of it: in place it is no longer under this name.
+            defer { try? fileManager.removeItem(at: staged) }
+            do {
+                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+                try stage(data, staged)
+            } catch {
+                return nil
+            }
             let url = directory.appendingPathComponent(name + ".jpg", isDirectory: false)
             let line = directory.appendingPathComponent(name + ".sig", isDirectory: false)
             // Over the cover that was there, in one step. If that fails, the cover that
@@ -352,11 +377,17 @@ public actor YapMeetingCoverFiles {
 
     // MARK: - Kept
 
-    /// The covers that stay however full the directory is, the most wanted first: the
-    /// ones composed unasked. This takes the place of what was named before. No more
-    /// than `maxKept` of them are held on to.
+    /// The covers that are the last to make room, the most wanted first: the ones composed
+    /// unasked. This takes the place of what was named before. No more than `maxKept` of
+    /// them are held on to.
     public nonisolated func keep(_ meetingIDs: [String]) {
-        ledger.keep(Set(meetingIDs.prefix(Self.maxKept).map(Self.fileName(for:))))
+        ledger.keep(meetingIDs.prefix(Self.maxKept).map(Self.fileName(for:)))
+    }
+
+    /// The same for the covers of days, beside the ones of meetings: no more than
+    /// `maxKeptDays`.
+    public nonisolated func keep(days ids: [String]) {
+        ledger.keepDays(ids.prefix(Self.maxKeptDays).map(Self.fileName(for:)))
     }
 
     // MARK: - Removing
@@ -403,8 +434,9 @@ public actor YapMeetingCoverFiles {
         return files.filter { $0.hasSuffix(".jpg") }.count
     }
 
-    /// Removes the covers made longest ago until at most `maxImages` and `maxBytes` are
-    /// left. The one that was just made always stays, and so do the ones named to `keep`.
+    /// Removes covers until at most `maxImages` and `maxBytes` are left, whichever they are.
+    /// The one that was just made has the first place, then the ones named to `keep`, the
+    /// most wanted first, and then the others, the ones made last first.
     ///
     /// The directory is read with nothing held: `remove` never waits for that. Each
     /// cover that goes is removed in a step of its own.
@@ -415,6 +447,7 @@ public actor YapMeetingCoverFiles {
             at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
         ) else { return }
         var covers: [(name: String, used: Date, bytes: Int)] = []
+        var lines: [String: Int] = [:]
         var strays: [URL] = []
         for file in files {
             let name = file.deletingPathExtension().lastPathComponent
@@ -423,6 +456,7 @@ public actor YapMeetingCoverFiles {
                 let values = try? file.resourceValues(forKeys: Set(keys))
                 covers.append((name, values?.contentModificationDate ?? .distantPast, values?.fileSize ?? 0))
             case "sig":
+                lines[name] = (try? file.resourceValues(forKeys: Set(keys)))?.fileSize ?? 0
                 // A signature with no picture says nothing. Looked at again when it goes.
                 strays.append(file)
             case Self.stagedExtension:
@@ -446,18 +480,25 @@ public actor YapMeetingCoverFiles {
                 }
             }
         }
+        // A cover is its picture and its line.
+        for index in covers.indices { covers[index].bytes += lines[covers[index].name] ?? 0 }
         guard covers.count > imageLimit || covers.reduce(0, { $0 + $1.bytes }) > byteLimit else { return }
-        let kept = ledger.keptNames().union([made])
-        // The kept ones have their place first; the rest fill what room is left, the
-        // newest first.
+        let rank = Dictionary(
+            ([made] + ledger.keptNames()).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        // A picture that takes more than its share, from a build that let it, is held on to no
+        // longer: it goes before the others do, and is composed again smaller. The ones that
+        // stay in their share all fit, so none of them goes, is missed, and comes back.
+        func place(_ cover: (name: String, used: Date, bytes: Int)) -> Int {
+            cover.name == made || cover.bytes <= Self.maxPictureBytes + 1024 ? rank[cover.name] ?? .max : .max
+        }
+        covers.sort {
+            let (first, second) = (place($0), place($1))
+            return first != second ? first < second : $0.used > $1.used
+        }
         var count = 0
         var bytes = 0
-        for cover in covers where kept.contains(cover.name) {
-            count += 1
-            bytes += cover.bytes
-        }
-        covers.sort { $0.used > $1.used }
-        for cover in covers where !kept.contains(cover.name) {
+        for cover in covers {
             if count < imageLimit && bytes + cover.bytes <= byteLimit {
                 count += 1
                 bytes += cover.bytes
@@ -481,17 +522,27 @@ public actor YapMeetingCoverFiles {
 ///
 /// - the newest `newestLimit` meetings that take one, which is what a list shows first;
 /// - the meetings whose page was opened, the last `openedLimit` of them: an older
-///   meeting gets its cover when it is looked at.
+///   meeting gets its cover when it is looked at;
+/// - the Ambient moments a list shows with a cover, the last `momentLimit` of them. There
+///   are a great many moments, and most are only ever drawn on the timeline, without one;
+/// - the days a page shows that have neither a photo nor a painted cover, the last `dayLimit`
+///   of them.
 ///
-/// That is fewer than the directory keeps hold of (`YapMeetingCoverFiles.keep`), so a
-/// cover composed for one of them stays, and is not composed twice. A cover that is on
+/// Together that is exactly what the directory keeps hold of (`YapMeetingCoverFiles.keep`),
+/// so a cover composed for one of them stays, and is not composed twice. A cover that is on
 /// disk already is shown whether its meeting is one of these or not.
 public struct YapMeetingCoverSchedule: Equatable, Sendable {
     public static let newestLimit = 40
     public static let openedLimit = 16
+    public static let momentLimit = 24
+    public static let dayLimit = YapMeetingCoverFiles.maxKeptDays
 
     /// The pages opened, the last one first.
     public private(set) var opened: [String] = []
+    /// The Ambient moments a list shows, the ones it showed last first.
+    public private(set) var listedMoments: [String] = []
+    /// The days a page shows (`yyyy-MM-dd`), the ones it showed last first.
+    public private(set) var shownDays: [String] = []
 
     public init() {}
 
@@ -507,13 +558,40 @@ public struct YapMeetingCoverSchedule: Equatable, Sendable {
         return true
     }
 
-    /// The meetings a cover is composed for, the most wanted first: never more than
-    /// `newestLimit + openedLimit`, however many meetings there are.
+    /// A list shows these Ambient moments, in this order. `true` when that changes which
+    /// covers are wanted: a row that comes back into view asks for nothing.
+    @discardableResult
+    public mutating func list(moments ids: [String]) -> Bool {
+        var known = Set(listedMoments)
+        // No further down than there is room for: with the thirtieth moment of a list let in,
+        // showing that list twice would push its first ones out.
+        let new = ids.prefix(Self.momentLimit).filter { known.insert($0).inserted }
+        guard !new.isEmpty else { return false }
+        listedMoments = Array((new + listedMoments).prefix(Self.momentLimit))
+        return true
+    }
+
+    /// These days are on screen. They are the last ones to lose their place, the ones that
+    /// were there already as well. `true` when that changes which covers are wanted.
+    @discardableResult
+    public mutating func show(days: [String]) -> Bool {
+        let before = Set(shownDays)
+        var seen = Set<String>()
+        shownDays = Array((days + shownDays).filter { seen.insert($0).inserted }.prefix(Self.dayLimit))
+        return Set(shownDays) != before
+    }
+
+    /// The meetings and moments a cover is composed for, the most wanted first: never more
+    /// than `newestLimit + momentLimit + openedLimit`, however many there are.
     ///
-    /// - Parameter candidates: the meetings that take a composed cover and get one
-    ///   without being opened, the newest first.
-    public func wanted(newestFirst candidates: [String]) -> [String] {
+    /// - Parameters:
+    ///   - candidates: the meetings that take a composed cover and get one without being
+    ///     opened, the newest first.
+    ///   - moments: the listed Ambient moments (`listedMoments`) that take one.
+    public func wanted(newestFirst candidates: [String], moments: [String] = []) -> [String] {
         var seen = Set(opened)
-        return opened + candidates.prefix(Self.newestLimit).filter { seen.insert($0).inserted }
+        return opened
+            + candidates.prefix(Self.newestLimit).filter { seen.insert($0).inserted }
+            + moments.prefix(Self.momentLimit).filter { seen.insert($0).inserted }
     }
 }

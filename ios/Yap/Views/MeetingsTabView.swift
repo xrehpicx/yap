@@ -159,9 +159,9 @@ private struct MeetingsLibraryView: View {
                     }
                 }
                 .padding(.horizontal, YapEditorialPalette.margin)
-                .padding(.bottom, 32)
             }
         }
+        .yapFloatingBarClearance()
         .coordinateSpace(.named(Self.page))
         .task { await model.nameRecentMeetings() }
         .onChange(of: query) { _, words in semantics.search(.meetings, for: words) }

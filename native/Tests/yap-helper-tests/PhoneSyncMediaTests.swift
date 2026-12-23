@@ -2187,6 +2187,7 @@ final class PhoneSyncMediaTests: XCTestCase {
         XCTAssertEqual(day?.artworkId, artworkId)
         XCTAssertEqual(day?.artworkEtag, etag)
         XCTAssertEqual(day?.caption, "Dinner with the team")
+        XCTAssertEqual(day?.artworkSource, "ambient", "the iPhone's own Privacy Lock goes by this")
         XCTAssertNotNil(day?.palette)
         let shown = try await get(rig, "/v1/artwork/\(artworkId)", token: token)
         XCTAssertEqual(shown.status, 200)

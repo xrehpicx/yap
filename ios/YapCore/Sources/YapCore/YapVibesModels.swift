@@ -298,11 +298,14 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
     public var palette: YapVibesPalette?
     public var artworkId: String?
     public var artworkEtag: String?
-    /// `home` or `ambient`: which of the day's two covers the artwork is.
+    /// `ambient` when the artwork was made from what was overheard, `home` when it was not.
     public var artworkSource: String?
     /// A photo taken on this iPhone and chosen as the day's cover: its file in
     /// `visual-moments/`. Set by `YapLocalVibesBuilder` and never read from the Mac.
     public var localCoverFilename: String?
+    /// Privacy Lock leaves this day no cover to show: a lock is drawn where one would be. Set
+    /// by `sealingCover`.
+    public var isCoverSealed = false
 
     public var id: String { date }
 
@@ -384,10 +387,64 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
         localCoverFilename = c.yapString(.localCoverFilename).flatMap {
             YapVisualMoment.isValidImageFilename($0) ? $0 : nil
         }
+        isCoverSealed = c.yapBool(.isCoverSealed) ?? false
     }
 
     public var vibeMood: YapVibeMood? {
         YapVibeMood(wire: dominantMood)
+    }
+
+    /// All there was that day is locked moments: there is nothing to make a cover from, and
+    /// none is shown.
+    public var isSealed: Bool {
+        lockedCount > 0 && turnCount == 0 && dictationCount == 0 && meetingCount == 0 && ambientCount == 0
+            && artworkId == nil && localCoverFilename == nil
+    }
+
+    /// No cover is drawn for this day, only the lock.
+    public var hidesCover: Bool {
+        isSealed || isCoverSealed
+    }
+
+    /// The Mac made this day's cover, and the line under it, from what was overheard: from the
+    /// day's Ambient moments, or a photo taken in one. One it says nothing about is taken for
+    /// one of those on a day that had any.
+    public var hasAmbientCover: Bool {
+        guard artworkId != nil || caption != nil || artworkSource != nil else { return false }
+        switch artworkSource {
+        case "home": return false
+        case "ambient": return true
+        default: return ambientCount > 0 || lockedCount > 0
+        }
+    }
+
+    /// The day without the cover the Mac made from Ambient Listening: nothing of its caption or
+    /// of its colors either, whatever else is on the day. A photo is put on it after this, with
+    /// its own colors or with none (`YapLocalVibesBuilder.applyingDayCovers`).
+    public var withoutAmbientCover: YapVibesDay {
+        guard hasAmbientCover else { return self }
+        var day = self
+        day.artworkId = nil
+        day.artworkEtag = nil
+        day.artworkSource = nil
+        day.caption = nil
+        day.palette = nil
+        return day
+    }
+
+    /// The day as Privacy Lock lists it: with no cover made from Ambient Listening, and the
+    /// lock in place of any cover that would be composed.
+    ///
+    /// The Mac calls a day's cover the same whatever it was made from, and only its version
+    /// tells one from the other. A cover with no version could be either, and is not shown.
+    public var sealingCover: YapVibesDay {
+        var day = withoutAmbientCover
+        if day.artworkEtag == nil {
+            day.artworkId = nil
+            day.artworkSource = nil
+        }
+        day.isCoverSealed = day.artworkId == nil && day.localCoverFilename == nil
+        return day
     }
 }
 
@@ -428,6 +485,16 @@ public struct YapVibesMeeting: Codable, Equatable, Sendable, Identifiable {
         if isLocked { return Self.lockedTitle }
         if isAmbient { return "Ambient Moment" }
         return createdDate.map { YapMeetingTitle.placeholder(for: $0) } ?? "Meeting"
+    }
+
+    /// An Ambient moment as it is listed while Privacy Lock is on: when it was and how long,
+    /// and nothing else. A meeting is itself.
+    public var sealedIfAmbient: YapVibesMeeting {
+        guard isAmbient else { return self }
+        return YapVibesMeeting(
+            id: id, title: Self.lockedTitle, createdAt: createdAt, date: date,
+            durationSeconds: durationSeconds, isAmbient: true, isLocked: true
+        )
     }
 
     public init(
@@ -685,7 +752,7 @@ public struct YapVibesSnapshot: Codable, Equatable, Sendable {
     public var persona: YapVibesPersona?
     /// Newest first, at most 30, days with nothing in them left out.
     public var days: [YapVibesDay]
-    /// Newest first, at most 30.
+    /// Newest first: at most 30 meetings, and at most 30 Ambient moments among them.
     public var meetings: [YapVibesMeeting]
     public var trends: YapVibesTrends
 
@@ -745,6 +812,47 @@ public struct YapVibesSnapshot: Codable, Equatable, Sendable {
         meetings.filter { $0.date == date }
     }
 
+    /// Every cover this snapshot names, and the version of it. A locked moment has none,
+    /// whatever it says.
+    public func referencedArtwork() -> Set<YapArtworkReference> {
+        var named = days.map { ($0.artworkId, $0.artworkEtag) }
+            + meetings.filter { !$0.isLocked }.map { ($0.artworkId, $0.artworkEtag) }
+        named.append((persona?.artworkId, persona?.artworkEtag))
+        return Set(named.compactMap { id, etag in
+            id.flatMap { YapArtwork.isValidID($0) ? YapArtworkReference(id: $0, etag: etag) : nil }
+        })
+    }
+
+    /// The ids of those. A cover the last snapshot of the Mac does not name is not kept on
+    /// this iPhone.
+    public func referencedArtworkIDs() -> Set<String> {
+        Set(referencedArtwork().map(\.id))
+    }
+
+    /// The covers of this snapshot that Privacy Lock leaves, by version. Everything else is
+    /// hidden: the covers of Ambient moments, those of days that were made from Ambient
+    /// Listening, and those the Mac made, or may have made, from a photo the lock hides
+    /// (`YapSharedStore.privateCoverArtworkIDs`, `privateCoverDays`). Said this way round, a
+    /// cover nothing is known about is one that is hidden.
+    public func artworkAllowedUnderPrivacyLock(
+        privateCoverArtworkIDs: Set<String> = [], privateCoverDays: [YapPrivateCoverDay] = []
+    ) -> Set<YapArtworkReference> {
+        var calendar = Calendar.current
+        if let zone = TimeZone(identifier: timeZone) { calendar.timeZone = zone }
+        let left = YapLocalVibesBuilder.redacted(YapLocalVibesBuilder.applyingDayCovers(
+            to: self, moments: [], privacyLockEnabled: true, privateCoverArtworkIDs: privateCoverArtworkIDs,
+            privateCoverDays: privateCoverDays, calendar: calendar
+        ))
+        return left.referencedArtwork().filter { !privateCoverArtworkIDs.contains($0.id) }
+    }
+
+    /// The covers Today's Vibe draws, and the only ones the widgets get a copy of: the
+    /// persona's and the newest days'. Never a meeting's or a moment's.
+    public func widgetArtworkIDs() -> Set<String> {
+        let ids = [persona?.artworkId] + days.prefix(YapVibesWidgetSnapshot.recentDayLimit).map(\.artworkId)
+        return Set(ids.compactMap { $0 }.filter(YapArtwork.isValidID))
+    }
+
     /// The covers worth having before they are asked for: the persona's, then the newest
     /// days' and meetings', each id once.
     public func artworkToPrefetch(perList limit: Int = 6) -> [YapArtworkReference] {
@@ -772,6 +880,18 @@ public struct YapArtworkReference: Equatable, Hashable, Sendable {
         self.id = id
         self.etag = etag
     }
+
+    /// Whether this says which version of the cover it means. One that does not could mean any,
+    /// a cover made from Ambient Listening among them, and so stands for none.
+    public var namesAVersion: Bool {
+        etag.map(YapArtwork.isValidEtag) ?? false
+    }
+
+    /// Whether a picture of this version is the very one named here. Never when either side has
+    /// no version: a missing one is not a match for anything, another missing one included.
+    public func names(version: String?) -> Bool {
+        namesAVersion && version == etag
+    }
 }
 
 /// What `GET /v1/artwork/<id>` answered.
@@ -780,6 +900,9 @@ public enum YapArtworkResponse: Equatable, Sendable {
     case notModified
     /// `200`: the image, and the validator to send next time.
     case image(Data, etag: String?)
+    /// `404` or `410`: the Mac was asked and has no such cover any more. It was deleted, or
+    /// what it was painted from has been locked since. Not the same as a Mac out of reach.
+    case gone
 }
 
 public enum YapArtwork {

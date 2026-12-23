@@ -239,6 +239,11 @@ final class YapMeetingArtworkGenerator: Sendable {
         files.keep(meetingIDs)
     }
 
+    /// The same for the covers of days.
+    func keep(days ids: [String]) {
+        files.keep(days: ids)
+    }
+
     // MARK: - Removing
 
     /// The meeting was deleted: its cover goes with it, now. One that is being drawn for
@@ -248,6 +253,7 @@ final class YapMeetingArtworkGenerator: Sendable {
         decoded.removeImages()
     }
 
+    /// Every cover, now. None that was asked for before this is kept when it is done.
     func removeAll() {
         files.removeAll()
         decoded.removeImages()

@@ -7,7 +7,10 @@ import UniformTypeIdentifiers
 
 enum PhoneSyncVibesLimits {
     static let days = 30
+    /// The newest meetings and the newest Ambient moments are listed each on their own count, so
+    /// a day of Ambient Listening never pushes the meetings off the list.
     static let meetings = 30
+    static let moments = 30
     /// The most samples in one meeting's mood timeline.
     static let timelineSamples = 24
     static let soundsPerItem = 8
@@ -116,7 +119,9 @@ struct PhoneSyncVibeDay: Codable, Equatable, Sendable {
     var palette: PhoneSyncVibePalette?
     var artworkId: String?
     var artworkEtag: String?
-    /// `home` or `ambient`: which of the day's two covers the artwork is.
+    /// `ambient` for a cover made from what was overheard: the day's Ambient cover, or a photo
+    /// an iPhone took in an Ambient moment. `home` for any other. Privacy Lock on the iPhone
+    /// hides the first kind.
     var artworkSource: String?
 }
 
@@ -197,7 +202,7 @@ struct PhoneSyncVibesManifest: Codable, Equatable, Sendable {
     var persona: PhoneSyncVibePersona?
     /// Newest first, days with nothing in them left out.
     var days: [PhoneSyncVibeDay]
-    /// Newest first.
+    /// Newest first: at most 30 meetings, and at most 30 Ambient moments among them.
     var meetings: [PhoneSyncVibeMeeting]
     var trends: PhoneSyncVibeTrends
 }
@@ -1067,7 +1072,16 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
         }
 
         let all = sessions(environment)
-        let listed = Array(all.prefix(PhoneSyncVibesLimits.meetings))
+        var meetingCount = 0
+        var momentCount = 0
+        let listed = all.filter { session in
+            if session.isAmbient {
+                momentCount += 1
+                return momentCount <= PhoneSyncVibesLimits.moments
+            }
+            meetingCount += 1
+            return meetingCount <= PhoneSyncVibesLimits.meetings
+        }
         var digestOf: [String: PhoneSyncSessionDigest] = [:]
         var partial = false
         if detailed {
@@ -1142,6 +1156,7 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
                 date: session.day, durationSeconds: PhoneSyncVibes.rounded(max(0, session.summary.durationSeconds), places: 1),
                 isAmbient: session.isAmbient, isLocked: session.locked, moods: [], moodTimeline: [], sounds: [],
                 speakerCount: 0, turnCount: 0, wordCount: 0, speakingSeconds: 0, listeningSeconds: 0, highlights: [])
+            // Locked: nothing more is said about it, and no cover is attached or registered to be served.
             guard !session.locked else { return item }
             let title = PhoneSyncVibes.line(session.summary.title, limit: 200)
             item.title = title.isEmpty ? (session.isAmbient ? "Ambient moment" : "Untitled meeting") : title
@@ -1254,7 +1269,7 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
                     kind: "day", key: key, file: file,
                     ambientSources: session.map { [environment.meetingsRoot.appendingPathComponent($0, isDirectory: true)] } ?? [])
                 caption = entry.captionLine
-                day.artworkSource = "home"
+                day.artworkSource = entry.fromAmbient == true ? "ambient" : "home"
             }
             let ambientShown = environment.ambientArtwork && !environment.ambientVaultLocked && tally.locked == 0
                 && !tally.ambientSources.isEmpty
