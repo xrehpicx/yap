@@ -186,6 +186,173 @@ final class SilentEyesFreeBurstTests: XCTestCase {
         XCTAssertTrue(guarding.protects("teh"))
     }
 
+    // MARK: - Privacy Lock
+
+    /// A store of the test's own, with Privacy Lock saved as it says.
+    private func makeStore(locked: Bool?) throws -> YapSharedStore {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("burst-\(UUID().uuidString)", isDirectory: true)
+        let suite = "burst.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        if let locked { lock(store, locked) }
+        return store
+    }
+
+    private func lock(_ store: YapSharedStore, _ isLocked: Bool) {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isLocked)))
+    }
+
+    /// Says what it is told to, and does something while it reads.
+    private final class Decoder: YapSentenceDecoding, @unchecked Sendable {
+        var asked = 0
+        var whileReading: () -> Void = {}
+        func decode(_ lattice: YapSentenceLattice, in context: YapSilentContext) -> YapSilentDecoding? {
+            asked += 1
+            whileReading()
+            return YapSilentDecoding(text: "the", words: [.init("the", typed: lattice.source, confidence: 1)])
+        }
+    }
+
+    private func type(_ text: String, into run: YapBurstRun) {
+        var field = ""
+        for letter in text {
+            field.append(letter)
+            run.typed(String(letter), at: geometry.center(of: letter), before: field)
+        }
+    }
+
+    /// - Returns: what came of it, and the edits that went in.
+    private func write(_ run: YapBurstRun, _ before: String, _ decoder: Decoder) -> (YapBurstRun.Outcome, [String]) {
+        var edits: [String] = [], prepared = 0
+        let outcome = run.write(before: before, gate: .closed, decoder: decoder) {
+            prepared += 1
+            return $0 ?? YapBurstReader(geometry: geometry)
+        } apply: {
+            edits.append($0.inserted)
+            return true
+        }
+        XCTAssertEqual(prepared, decoder.asked, "the user's words are asked for to read a sentence, and for nothing else")
+        return (outcome, edits)
+    }
+
+    private func gate(locked: Bool) -> YapSilentGate {
+        var config = YapSilentTypingConfig.default
+        config.burst = true
+        return YapSilentGate(config: config, isSensitiveField: false, isPrivacyLocked: locked, hasFullAccess: true)
+    }
+
+    private func assertNothingIsLeft(of run: YapBurstRun, _ name: String = "", line: UInt = #line) {
+        XCTAssertFalse(run.isOn, name, line: line)
+        XCTAssertTrue(run.sentence.isEmpty, name, line: line)
+        XCTAssertNil(run.reader, name, line: line)
+        XCTAssertNil(run.latch.deadline, name, line: line)
+    }
+
+    func testBurstRunsWithTheLockOff() throws {
+        let run = YapBurstRun(store: try makeStore(locked: false)), decoder = Decoder()
+        XCTAssertTrue(run.mayBegin)
+        XCTAssertTrue(run.begin(at: 1))
+        XCTAssertEqual(run.tokenGuard(for: gate(locked: false))?.protects("teh"), true)
+        type("thr", into: run)
+        let (outcome, edits) = write(run, "thr", decoder)
+        XCTAssertEqual(outcome, .wrote(doubts: 0))
+        XCTAssertEqual(edits, ["the"])
+        XCTAssertTrue(run.isOn, "it goes on with the next sentence")
+        XCTAssertTrue(run.sentence.isEmpty)
+    }
+
+    func testBurstDoesNotBeginUnderPrivacyLock() throws {
+        let decoder = Decoder()
+        let runs = [
+            ("on", YapBurstRun(store: try makeStore(locked: true))),
+            ("never saved", YapBurstRun(store: try makeStore(locked: nil))),
+            ("no store", YapBurstRun(store: nil))
+        ]
+        for (name, run) in runs {
+            XCTAssertFalse(run.mayBegin, name)
+            XCTAssertFalse(run.begin(at: 1), name)
+            type("thr", into: run)
+            assertNothingIsLeft(of: run, name)
+            let (outcome, edits) = write(run, "thr", decoder)
+            XCTAssertEqual(outcome, .nothing, name)
+            XCTAssertEqual(edits, [], name)
+        }
+        XCTAssertEqual(decoder.asked, 0)
+
+        // Nor where the settings cannot be read, or their two copies do not agree.
+        let store = try makeStore(locked: false), run = YapBurstRun(store: store)
+        let file = store.containerURL.appendingPathComponent(YapDrawerSharedFiles.settingsName)
+        let off = try Data(contentsOf: file)
+        lock(store, true)
+        try off.write(to: file)
+        XCTAssertFalse(run.begin(at: 1), "the copy says on")
+        lock(store, false)
+        XCTAssertTrue(run.begin(at: 1))
+        try Data("{".utf8).write(to: file)
+        XCTAssertFalse(run.begin(at: 1), "a file that cannot be read")
+        assertNothingIsLeft(of: run)
+    }
+
+    /// The keyboard hears of the lock, and Burst with it.
+    func testTheLockEndsBurstAtOnce() throws {
+        let store = try makeStore(locked: false), run = YapBurstRun(store: store), decoder = Decoder()
+        XCTAssertTrue(run.begin(at: 1))
+        let guarding = try XCTUnwrap(run.tokenGuard(for: gate(locked: false)))
+        type("thr", into: run)
+        XCTAssertEqual(run.sentence.raw, "thr")
+        lock(store, true)
+        XCTAssertNil(run.tokenGuard(for: gate(locked: true)))
+        assertNothingIsLeft(of: run)
+        XCTAssertFalse(guarding.protects("teh"), "autocorrect has its words back")
+        // A key that was on its way, and the lock going off again, bring nothing back.
+        type("thr", into: run)
+        lock(store, false)
+        XCTAssertEqual(write(run, "thr", decoder).0, .nothing)
+        XCTAssertEqual(decoder.asked, 0)
+        assertNothingIsLeft(of: run)
+    }
+
+    /// Nobody told the keyboard. It finds out before it reads a sentence.
+    func testNothingIsReadUnderPrivacyLock() throws {
+        let store = try makeStore(locked: false), decoder = Decoder()
+        let file = store.containerURL.appendingPathComponent(YapDrawerSharedFiles.settingsName)
+        let changes: [(String, () throws -> Void)] = [
+            ("on", { self.lock(store, true) }),
+            ("on for a moment", { self.lock(store, true); self.lock(store, false) }),
+            ("cannot be read", { try Data("{".utf8).write(to: file) }),
+            ("gone", { try FileManager.default.removeItem(at: file) })
+        ]
+        for (name, change) in changes {
+            lock(store, false)
+            let run = YapBurstRun(store: store)
+            XCTAssertTrue(run.begin(at: 1), name)
+            type("thr", into: run)
+            try change()
+            let (outcome, edits) = write(run, "thr", decoder)
+            XCTAssertEqual(outcome, .locked, name)
+            XCTAssertEqual(edits, [], name)
+            assertNothingIsLeft(of: run, name)
+        }
+        XCTAssertEqual(decoder.asked, 0)
+    }
+
+    /// The lock goes on while the decoder is at work: what it found does not go in.
+    func testNothingGoesInUnderPrivacyLock() throws {
+        let store = try makeStore(locked: false), run = YapBurstRun(store: store), decoder = Decoder()
+        XCTAssertTrue(run.begin(at: 1))
+        type("thr", into: run)
+        decoder.whileReading = { self.lock(store, true) }
+        let (outcome, edits) = write(run, "thr", decoder)
+        XCTAssertEqual(decoder.asked, 1)
+        XCTAssertEqual(outcome, .locked)
+        XCTAssertEqual(edits, [])
+        assertNothingIsLeft(of: run)
+    }
+
     // MARK: - On Reed
 
     private func touch(_ id: UInt64, _ phase: YapSilentTouch.Phase, _ x: CGFloat, _ time: TimeInterval, y: CGFloat = 70) -> YapSilentTouch {

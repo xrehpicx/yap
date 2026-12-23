@@ -31,6 +31,7 @@ final class YapEyesFreeLane: YapSilentLane {
     init(host: YapSilentTypingCoordinator) {
         self.host = host
         pocketStore = host.store.map { YapPocketStore(store: $0) }
+        burst = YapBurstRun(store: host.store)
         // However the pad closes, what was copied goes with it.
         panelSink = host.$panel.sink { [weak self] panel in
             if panel != .replyPad { self?.reply.reset() }
@@ -46,10 +47,14 @@ final class YapEyesFreeLane: YapSilentLane {
     private var wantsLook = true
 
     var watchesText: Bool { wantsLook || !pocket.matcher.isEmpty || showsReplyChip || lastUsed != nil }
-    var capturesKeys: Bool { latch.isOn }
+    var capturesKeys: Bool { burst.isOn }
 
     func tokenGuard(for gate: YapSilentGate) -> (any YapSilentTokenGuard)? {
-        gate.allows(YapSilentFeature.burst) ? burstGuard : nil
+        let guarding = burst.tokenGuard(for: gate)
+        // Privacy Lock went on. `forget()` is only called where that closes something of the suite,
+        // and by the spine's gate it does not close Burst.
+        if gate.isPrivacyLocked || (!burst.isOn && host.mode == .burst) { dropBurst() }
+        return guarding
     }
 
     func offers(_ action: YapGestureAction, gate: YapSilentGate) -> Bool {
@@ -66,7 +71,9 @@ final class YapEyesFreeLane: YapSilentLane {
     func answer(to action: YapGestureAction, in context: YapSilentContext) -> YapSilentAnswer {
         switch action {
         case .pocket: return pocket.matcher.isEmpty ? .pass : .start
-        case .burst, .replyPad: return .start
+        // While it is on the gesture ends it, whatever the lock says.
+        case .burst: return burst.isOn || (!context.gate.isPrivacyLocked && burst.mayBegin) ? .start : .pass
+        case .replyPad: return .start
         default: return .pass
         }
     }
@@ -74,7 +81,7 @@ final class YapEyesFreeLane: YapSilentLane {
     func start(_ action: YapGestureAction, in context: YapSilentContext) {
         switch action {
         case .pocket: host.show(.pocket)
-        case .burst: toggleBurst()
+        case .burst: toggleBurst(gate: context.gate)
         case .replyPad: openReplyPad(gate: context.gate)
         default: break
         }
@@ -94,7 +101,7 @@ final class YapEyesFreeLane: YapSilentLane {
 
     func editWasUndone(_ edit: YapSilentEdit) {
         cancelTicks()
-        sentence.reset()
+        burst.dropSentence()
         // It was not used after all.
         guard edit.source == .pocket, let draft = lastUsed, let pocketStore else { return }
         lastUsed = nil
@@ -117,9 +124,7 @@ final class YapEyesFreeLane: YapSilentLane {
         showsReplyChip = false
         pocket.matcher = YapPocketMatcher()
         reply.reset()
-        endBurst()
-        strip.forget()
-        stripWork?.cancel()
+        dropBurst()
     }
 
     // MARK: - Pocket Drafts
@@ -177,7 +182,7 @@ final class YapEyesFreeLane: YapSilentLane {
     }
 
     private func syncPocketChips(_ before: String) {
-        let found = pocket.matcher.isEmpty || latch.isOn
+        let found = pocket.matcher.isEmpty || burst.isOn
             ? [] : YapPocketMatcher.typedPrefix(before: before).map(pocket.matcher.matches(for:)) ?? []
         guard found != shownDrafts else { return }
         shownDrafts = found
@@ -239,7 +244,7 @@ final class YapEyesFreeLane: YapSilentLane {
             guard UIPasteboard.general.hasStrings, UIPasteboard.general.changeCount != answered else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.place == asked, self.textBefore.isEmpty, !self.latch.isOn else { return }
+                    guard let self, self.place == asked, self.textBefore.isEmpty, !self.burst.isOn else { return }
                     self.showsReplyChip = true
                     self.host.setChips([
                         .init(id: "reply.copied", title: "Reply", symbol: "arrowshape.turn.up.left", action: .replyPad) { [weak self] in
@@ -304,11 +309,9 @@ final class YapEyesFreeLane: YapSilentLane {
 
     /// Set by the overlay, which is there while Burst is on.
     weak var overlay: YapBurstOverlayView?
-    private var latch = YapBurstLatch()
-    private var sentence = YapBurstSentence()
-    private let burstGuard = YapBurstTokenGuard()
-    private var reader: YapBurstReader?
-    /// What `reader` was made for. `nil` for a deck it can only go by the keys of.
+    /// Runs only while Privacy Lock is known to be off, and asks that itself.
+    private let burst: YapBurstRun
+    /// What its reader was made for. `nil` for a deck it can only go by the keys of.
     private var readerGeometry: YapReedGeometry?
     /// The deck itself took letters away since the last key.
     private var mayBeShorter = false
@@ -316,21 +319,22 @@ final class YapEyesFreeLane: YapSilentLane {
     private var ticks: Task<Void, Never>?
 
     /// The deck has said that the gesture was made. On, or off again.
-    private func toggleBurst() {
-        guard !latch.isOn else {
+    private func toggleBurst(gate: YapSilentGate) {
+        guard !burst.isOn else {
             writeSentence()
             return endBurst(tells: true)
         }
+        guard !gate.isPrivacyLocked else {
+            session?.feedback.refused()
+            return
+        }
         // Words Reed has not written yet go in first.
         if let reed = session?.reed, reed.isComposing { reed.choose(0) }
-        _ = latch.toggle(at: YapKeyboardTypingSession.now())
-        burstGuard.isOn = true
-        host.latch(.burst)
-        guard host.mode == .burst else {
+        if burst.begin(at: YapKeyboardTypingSession.now()) { host.latch(.burst) }
+        guard burst.isOn, host.mode == .burst else {
             session?.feedback.refused()
             return endBurst()
         }
-        sentence.reset()
         syncPocketChips("")
         if showsReplyChip { hideReplyChip() }
         let epoch = YapGlideLexicon.cacheEpoch
@@ -343,26 +347,34 @@ final class YapEyesFreeLane: YapSilentLane {
         idle?.cancel()
         idle = nil
         if !tells { cancelTicks() }
-        guard latch.isOn else { return }
-        latch.end()
-        burstGuard.isOn = false
-        sentence.reset()
-        reader = nil
+        burst.forget()
         readerGeometry = nil
         mayBeShorter = false
+        // It may have ended by itself already, and the mode may be another lane's.
+        guard host.mode == .burst else { return }
         host.latch(nil)
         if tells { UIAccessibility.post(notification: .announcement, argument: "Blind Burst Off") }
+    }
+
+    /// It ends here and now, with the fingers that are down and what the bar shows of it.
+    private func dropBurst() {
+        endBurst()
+        strip.forget()
+        stripWork?.cancel()
+        if host.receipt?.source == .burst { host.closeReceipt() }
     }
 
     private func waitForIdle() {
         idle?.cancel()
         idle = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let deadline = self?.latch.deadline else { return }
+                guard let deadline = self?.burst.latch.deadline else { return }
                 try? await Task.sleep(for: .seconds(max(deadline - YapKeyboardTypingSession.now(), 0.01)))
                 guard !Task.isCancelled, let self else { return }
-                guard self.latch.isIdle(at: YapKeyboardTypingSession.now()) else { continue }
+                guard self.burst.latch.isIdle(at: YapKeyboardTypingSession.now()) else { continue }
                 self.writeSentence()
+                // Privacy Lock ended it, and that was said.
+                guard self.burst.isOn else { return }
                 // The same thunk that began it: nobody is looking.
                 self.session?.feedback.gestureRecognized()
                 return self.endBurst(tells: true)
@@ -373,18 +385,18 @@ final class YapEyesFreeLane: YapSilentLane {
     /// The keys go into the text as they are hit, and the sentence follows them there. Delete and
     /// Return stay the deck's: a held Delete goes on, and one takes a whole sentence back.
     func keyTyped(_ stroke: YapSilentKeystroke) -> Bool {
-        guard latch.isOn, let session else { return false }
+        guard burst.isOn, let session else { return false }
         cancelTicks()
-        latch.keyTyped(at: YapKeyboardTypingSession.now())
+        burst.keyPressed(at: YapKeyboardTypingSession.now())
         catchUpWithDelete()
         switch stroke.key {
         case .text(let text):
             session.character(text, isShiftChord: false, now: stroke.time)
-            sentence.typed(text, at: stroke.point, before: textBefore)
+            burst.typed(text, at: stroke.point, before: textBefore)
             overlay?.landed(at: stroke.point)
         case .space:
             session.space(now: stroke.time)
-            sentence.typed(" ", at: nil, before: textBefore)
+            burst.typed(" ", at: nil, before: textBefore)
         case .delete:
             mayBeShorter = true
             return false
@@ -395,48 +407,55 @@ final class YapEyesFreeLane: YapSilentLane {
             let sends = YapReturnSlide.newline(returnKeyType: field.returnKeyType, keyboardType: field.keyboardType) != "\n"
             return writeSentence() && sends
         }
-        if sentence.isFinished { writeSentence() }
+        if burst.isFinished { writeSentence() }
         return true
     }
 
     private func catchUpWithDelete() {
         guard mayBeShorter else { return }
         mayBeShorter = false
-        sentence.shortened(before: textBefore)
+        burst.shortened(before: textBefore)
     }
 
     /// Puts what was meant in the place of what was hit, and says how many words of it may be wrong.
+    /// Under Privacy Lock it does neither, and Burst is over.
     ///
-    /// - Returns: whether there was anything to change.
+    /// - Returns: whether to look at it before it is sent: something was changed, or it stays as it
+    ///   was hit for the lock.
     @discardableResult
     private func writeSentence() -> Bool {
+        guard let session else { return false }
         catchUpWithDelete()
-        defer { sentence.reset() }
-        let raw = sentence.raw, before = textBefore
-        guard sentence.hasLetters, before.hasSuffix(raw), let session else { return false }
-        prepareReader(session)
-        let earlier = before.dropLast(raw.count).split(whereSeparator: \.isWhitespace).last.map(String.init)
-        guard let lattice = reader?.lattice(for: sentence, previousWord: earlier) else { return false }
         // None of what the lock hides is any of the decoder's business.
-        let context = YapSilentContext(before: before, gate: host.keyGate)
-        guard let decoding = decoder.decode(lattice, in: context), decoding.text != raw else {
-            told(doubts: YapBurstReader.doubts(in: lattice))
-            return false
+        let outcome = burst.write(before: textBefore, gate: host.keyGate, decoder: decoder) {
+            reader(for: session, $0)
+        } apply: {
+            host.apply($0)
         }
-        let doubts = YapBurstReader.doubts(in: decoding)
-        let edit = YapSilentEdit(source: .burst, replacing: raw, with: decoding.text, words: decoding.words, doubts: doubts)
-        guard host.apply(edit) else { return false }
-        session.feedback.say(.committed)
-        told(doubts: doubts.count)
-        return true
+        switch outcome {
+        case .nothing: return false
+        case .asTyped(let doubts):
+            told(doubts: doubts)
+            return false
+        case .wrote(let doubts):
+            session.feedback.say(.committed)
+            told(doubts: doubts)
+            return true
+        case .locked:
+            // The same thunk that began it: nobody is looking.
+            session.feedback.gestureRecognized()
+            endBurst(tells: true)
+            dropBurst()
+            return true
+        }
     }
 
-    private func prepareReader(_ session: YapKeyboardTypingSession) {
+    private func reader(for session: YapKeyboardTypingSession, _ current: YapBurstReader?) -> YapBurstReader {
         let geometry = session.isReed ? session.reed.layout?.geometry : overlay?.deckSnapshot.flatMap(YapReedGeometry.deck)
-        guard reader == nil || readerGeometry != geometry else { return }
+        if let current, readerGeometry == geometry { return current }
         let terms = session.coordinator.corrector.vocabularyTerms, model = session.recentWriting
         readerGeometry = geometry
-        reader = geometry.map { YapBurstReader(geometry: $0, terms: terms, model: model) }
+        return geometry.map { YapBurstReader(geometry: $0, terms: terms, model: model) }
             ?? YapBurstReader(keys: session.coordinator.letterKeys, terms: terms, model: model)
     }
 
@@ -472,17 +491,19 @@ final class YapEyesFreeLane: YapSilentLane {
         guard let session, let layout = session.reed.layout else { return false }
         // The bar over the strip is Reed's, and so are the numbers.
         if touch.phase == .began, !layout.stripTouchFrame.contains(touch.point) || session.reed.state?.layer != .letters { return false }
-        let step = strip.touched(touch, isLatched: latch.isOn) { self.holdIsBurst(session) }
+        let step = strip.touched(touch, isLatched: burst.isOn) { self.holdIsBurst(session) }
         carryOut(step.effects, in: session)
         scheduleHold()
         return step.keeps
     }
 
-    /// Two fingers held are Burst's here: it is on in Settings, and the user has not mapped them.
+    /// Two fingers held are Burst's here: it is on in Settings, the user has not mapped them, and
+    /// Privacy Lock is off. The disk is asked for that last, and only for two that land together.
     private func holdIsBurst(_ session: YapKeyboardTypingSession) -> Bool {
         let customization = session.settings.customization
         return host.keyGate.allows(YapSilentFeature.burst)
             && YapGestureResolver.owner(of: .twoFingerHold, map: customization.gestures, silent: customization.silent) == .burst
+            && (burst.isOn || (!session.isPrivacyLocked && burst.mayBegin))
     }
 
     private func carryOut(_ effects: [YapBurstStripRecognizer.Effect], in session: YapKeyboardTypingSession) {
