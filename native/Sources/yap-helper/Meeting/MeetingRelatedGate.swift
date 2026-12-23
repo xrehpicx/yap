@@ -79,12 +79,21 @@ struct MeetingRelatedSearch: Sendable {
         let live = Dictionary(
             sessions.lazy.filter { ids.contains($0.id) }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let current = Set(index.current(found.map(\.hit), ticket: ticket).map(\.documentID))
-        return MeetingRelatedResults(found: found.filter { one in
+        var evicted: [String] = []
+        let admitted = found.filter { one in
             guard let record = live[one.record.id], current.contains(record.id), allows(record, now) else { return false }
-            // One look at the folder of each: there are a dozen at most.
-            return MeetingSemanticSearch.text(of: record) == MeetingSemanticSearch.text(of: one.record)
-                && MeetingSemanticSearch.isReadable(record)
-        }, generation: now.generation)
+            // One look at the folder of each: there are a dozen at most. If it was sealed,
+            // deleted, or edited on disk since background search, evict its vectors immediately so
+            // neither this ticket nor any cached vector survives.
+            guard MeetingSemanticSearch.text(of: record) == MeetingSemanticSearch.text(of: one.record),
+                  MeetingSemanticSearch.isReadable(record) else {
+                evicted.append(record.id)
+                return false
+            }
+            return true
+        }
+        if !evicted.isEmpty { index.evict(evicted) }
+        return MeetingRelatedResults(found: admitted, generation: now.generation)
     }
 }
 

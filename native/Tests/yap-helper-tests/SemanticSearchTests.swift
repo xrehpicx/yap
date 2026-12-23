@@ -268,14 +268,36 @@ final class SemanticSearchTests: XCTestCase {
         XCTAssertEqual(shown(Array(records.dropFirst())), [], "deleted")
         XCTAssertEqual(shown([record("money", records[0].searchIndexText, encrypted: true)]), [], "sealed")
         XCTAssertEqual(shown([record("money", "The puppy is in the park.")]), [], "edited")
+        XCTAssertFalse(index.documentIDs.contains("money"), "edited text evicts cached vectors")
+
+        // Seal on disk between background search and UI admission: evicts vectors and invalidates
+        // the old ticket permanently, even if the folder is later restored.
+        let sealedSearch = try self.search(gate, index)
+        let sealedFound = sealedSearch.find("budget deadline", in: records, besides: [])
+        XCTAssertTrue(index.documentIDs.contains("money"))
         try seal("money")
-        XCTAssertEqual(shown(records), [], "sealed on disk only")
+        XCTAssertEqual(sealedSearch.admit(sealedFound, gate: gate, sessions: records)?.shown(gate).map(\.record.id), [], "sealed on disk only")
+        XCTAssertFalse(index.documentIDs.contains("money"), "external seal evicts cached vectors")
         try FileManager.default.removeItem(at: root.appendingPathComponent("money"))
-        XCTAssertEqual(shown(records), [], "gone on disk only")
         library = [record("money", records[0].searchIndexText)] + records.dropFirst()
-        XCTAssertEqual(shown(library), ["money"])
+        XCTAssertEqual(sealedSearch.admit(sealedFound, gate: gate, sessions: library)?.shown(gate).map(\.record.id), [], "old ticket stays invalid after restoration")
+
+        // Delete on disk between background search and UI admission: same eviction + ticket invalidation.
+        let goneSearch = try self.search(gate, index)
+        let goneFound = goneSearch.find("budget deadline", in: library, besides: [])
+        XCTAssertTrue(index.documentIDs.contains("money"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("money"))
+        XCTAssertEqual(goneSearch.admit(goneFound, gate: gate, sessions: library)?.shown(gate).map(\.record.id), [], "gone on disk only")
+        XCTAssertFalse(index.documentIDs.contains("money"), "external deletion evicts cached vectors")
+        library = [record("money", records[0].searchIndexText)] + records.dropFirst()
+        XCTAssertEqual(goneSearch.admit(goneFound, gate: gate, sessions: library)?.shown(gate).map(\.record.id), [], "old ticket stays invalid after recreation")
+
+        // A fresh search after restoration finds it again, and explicit eviction still clears it.
+        let freshSearch = try self.search(gate, index)
+        let freshFound = freshSearch.find("budget deadline", in: library, besides: [])
+        XCTAssertEqual(freshSearch.admit(freshFound, gate: gate, sessions: library)?.shown(gate).map(\.record.id), ["money"])
         index.evict(["money"])
-        XCTAssertEqual(shown(library), [], "evicted")
+        XCTAssertEqual(freshSearch.admit(freshFound, gate: gate, sessions: library)?.shown(gate).map(\.record.id), [], "evicted")
     }
 
     /// Between the click and the seal the list of sessions and the disk are as they were.
