@@ -41,7 +41,7 @@ final class YapGlideCapitalsTests: XCTestCase {
             XCTAssertTrue(YapGlideLexicon.shouldKeepUserTerm(term), term)
             XCTAssertTrue(YapGlideLexicon.shouldKeepUserTerm(term, against: .english), term)
         }
-        for term in ["Test", "Top", "Apple", "Best", "Golf", "User", "Buy", "A"] {
+        for term in ["Test", "TEST", "Top", "TOP", "Home", "HOME", "Apple", "Best", "Golf", "User", "Buy", "A"] {
             XCTAssertFalse(YapGlideLexicon.shouldKeepUserTerm(term), term)
             XCTAssertFalse(YapGlideLexicon.shouldKeepUserTerm(term, against: .english), term)
         }
@@ -143,6 +143,23 @@ final class YapGlideCapitalsTests: XCTestCase {
         let decoder = YapGlideDecoder.personal(terms: ["Test", "Top"], model: model)
         XCTAssertEqual(swiped("test", after: "this is a", with: decoder), "this is a test")
         XCTAssertEqual(swiped("top", after: "rendered on", with: decoder), "rendered on top")
+        let rig = YapGestureRig(text: "this is a ")
+        rig.coordinator.personalModel = model
+        XCTAssertEqual(rig.coordinator.refreshQuickType().primary?.text, "test")
+    }
+
+    func testAllCapsEverydayContactOrLearnedWordDoesNotShoutTest() {
+        let shoutingEntries = ["TEST", "TEST USER", "TOP", "API", "NASA"]
+            .map { YapSupplementaryLexiconEntry(userInput: $0, documentText: $0) }
+        let engine = YapKeyboardCorrectorEngine(spellChecker: MockSpellChecker(), lexicon: shoutingEntries)
+        XCTAssertEqual(Set(engine.vocabularyTerms), ["API", "NASA"])
+        let model = YapPersonalKeyboardModel(storageURL: nil)
+        for _ in 0..<4 {
+            model.recordWord("a", isSensitiveField: false)
+            model.recordWord("TEST", previous: "a", beforePrevious: "is", isSensitiveField: false)
+        }
+        let decoder = YapGlideDecoder.personal(terms: engine.vocabularyTerms + ["TEST"], model: model)
+        XCTAssertEqual(swiped("test", after: "this is a", with: decoder), "this is a test")
         let rig = YapGestureRig(text: "this is a ")
         rig.coordinator.personalModel = model
         XCTAssertEqual(rig.coordinator.refreshQuickType().primary?.text, "test")

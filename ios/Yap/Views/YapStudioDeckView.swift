@@ -439,7 +439,7 @@ private struct YapStudioCommandBarPage: View {
             .yapSettingRow("studio_modules")
 
             YapStudioStrip(
-                title: "Waveform Instrument", note: "The meter that moves with your voice while you dictate", options: YapWaveformInstrument.orNone,
+                title: "Waveform Instrument", note: "Replaces the bar's live audio bars (and the Voice-Only pad's meter) while you are actively dictating. Hidden at rest.", options: YapWaveformInstrument.orNone,
                 selection: session.binding(\.commandBar.waveform, showing: .voice), tile: CGSize(width: 104, height: 52),
                 name: { $0?.studioTitle ?? "Waveform" }
             ) { instrument in

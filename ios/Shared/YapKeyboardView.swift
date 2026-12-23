@@ -989,9 +989,10 @@ public struct YapKeyboardView: View {
         return across > 28 && across > upright * 1.4
     }
 
-    /// One sentence at a time, whole: the way back to words, the sentence, and the next one.
+    /// One sentence at a time, whole: clean exit back to words, a single-line centered sentence
+    /// pill (with Ambient badge when heard), and a compact next-sentence button.
     private var sentenceBar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             sentenceModePill
             if let sentence = typing.currentSentence {
                 sentencePill(sentence)
@@ -1000,7 +1001,7 @@ public struct YapKeyboardView: View {
                 noSentences
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 4)
         .frame(height: barHeight)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("yap_keyboard_sentence_bar")
@@ -1011,11 +1012,16 @@ public struct YapKeyboardView: View {
             typing.feedback.tap()
             typing.toggleSentenceMode()
         } label: {
-            Image(systemName: "sparkles")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(palette.functionKeyLabel)
-                .frame(width: 32, height: candidateCapsuleHeight)
-                .background(Capsule().fill(palette.functionKey))
+            Text("ABC")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.secondaryLabel)
+                .padding(.horizontal, 8)
+                .frame(height: candidateCapsuleHeight)
+                .background(
+                    Capsule()
+                        .fill(palette.functionKey)
+                        .overlay(Capsule().strokeBorder(palette.divider, lineWidth: 0.5))
+                )
                 .frame(height: barHeight)
                 .contentShape(Rectangle())
         }
@@ -1034,7 +1040,7 @@ public struct YapKeyboardView: View {
                     // Heard or dictated lately, and not something the user has typed.
                     Image(systemName: "waveform")
                         .font(.system(size: 10, weight: .semibold))
-                        .opacity(0.7)
+                        .foregroundStyle(YapTheme.accent)
                 }
                 sentenceText(sentence.text)
             }
@@ -1042,7 +1048,11 @@ public struct YapKeyboardView: View {
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity)
             .frame(height: candidateCapsuleHeight)
-            .background(Capsule().fill(palette.activeCandidateFill))
+            .background(
+                Capsule()
+                    .fill(palette.activeCandidateFill)
+                    .overlay(Capsule().strokeBorder(palette.divider, lineWidth: 0.5))
+            )
             .frame(height: barHeight)
             .contentShape(Rectangle())
         }
@@ -1053,18 +1063,14 @@ public struct YapKeyboardView: View {
         .accessibilityIdentifier("yap_keyboard_sentence")
     }
 
-    /// On one line where it fits, and on two small ones where the bar is tall enough for them.
+    /// Clean single-line centered sentence text that scales gently before truncating.
     private func sentenceText(_ text: String) -> some View {
-        ViewThatFits(in: .horizontal) {
-            Text(text)
-                .font(.system(size: 15))
-                .lineLimit(1)
-            Text(text)
-                .font(.system(size: 12))
-                .lineLimit(candidateCapsuleHeight >= 32 ? 2 : 1)
-                .minimumScaleFactor(0.85)
-                .truncationMode(.tail)
-        }
+        Text(text)
+            .font(.system(size: 14, weight: .medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .truncationMode(.tail)
+            .multilineTextAlignment(.center)
     }
 
     private var nextSentenceButton: some View {
@@ -1072,11 +1078,22 @@ public struct YapKeyboardView: View {
             typing.cycleSentenceCandidate()
             typing.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
         } label: {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(palette.secondaryLabel)
-                .frame(width: 30, height: barHeight)
-                .contentShape(Rectangle())
+            HStack(spacing: 2) {
+                Text("\(typing.sentenceIndex + 1)/\(typing.sentenceCandidates.count)")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            .foregroundStyle(palette.secondaryLabel)
+            .padding(.horizontal, 8)
+            .frame(height: candidateCapsuleHeight)
+            .background(
+                Capsule()
+                    .fill(palette.functionKey)
+                    .overlay(Capsule().strokeBorder(palette.divider, lineWidth: 0.5))
+            )
+            .frame(height: barHeight)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Next Sentence")
@@ -1222,6 +1239,7 @@ public struct YapKeyboardView: View {
     /// for the microphone.
     private var needsWholeBar: Bool {
         barMode != .standard || takeover != nil || macChip != nil || hasPassingStatus || typing.quickType.isPinned
+            || (typing.isSentenceMode && offersSentences)
     }
 
     /// A note, or a dictation that is being written out: it goes again by itself. That Full

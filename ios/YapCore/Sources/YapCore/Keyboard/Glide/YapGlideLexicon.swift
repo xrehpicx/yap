@@ -185,21 +185,32 @@ public final class YapGlideLexicon: @unchecked Sendable {
         return false
     }
 
+    /// Everyday-spelled acronyms that stay uppercase even when they also appear lowercase in
+    /// the English word list (for example, `api`, `asap`, `fyi`, `lol`).
+    private static let keptUppercaseAcronyms: Set<String> = [
+        "API", "ASAP", "FYI", "LOL", "OMG", "FAQ", "DIY", "VIP", "SSH", "CLI",
+        "SDK", "GPU", "CPU", "LLM", "RGB", "FPS", "DNS", "VPN", "URL", "SQL",
+        "PDF", "HTML", "CSS", "JSON", "YAML", "HTTP", "HTTPS", "UTC", "PST",
+        "EST", "GMT", "ADHD", "STEM", "NASA"
+    ]
+
     /// Whether a word of the user's own (part of a contact's name, a learned term) may be
-    /// typed the way they write it. Not when it is an everyday word with nothing but a first
-    /// capital: a contact called "Test User" or "Top Golf" says nothing about how "test" and
-    /// "top" are written in a sentence.
+    /// typed the way they write it. Not when it is an everyday word with a first capital
+    /// ("Test", "Top") or shouted in all caps ("TEST", "HOME"): a contact called "TEST" or
+    /// "Test User" says nothing about how "test" is written in a sentence.
     ///
-    /// Capitals inside a word (`iPhone`, `OpenAI`) and capitals throughout (`API`) are the
-    /// word's own, and so is the first one of a name that is no everyday word (`Raj`).
+    /// Capitals inside a word (`iPhone`, `OpenAI`), genuine acronyms (`API`, `NASA`, `SQL`),
+    /// and the first capital of a name that is no everyday word (`Raj`) are kept.
     ///
     /// - Parameter language: The lexicon that says what is an everyday word. `nil` is
     ///   English, asked without reading `english` into memory: this is also called where the
     ///   list has been let go.
     public static func shouldKeepUserTerm(_ term: String, against language: YapGlideLexicon? = nil) -> Bool {
-        guard YapKeyboardCorrectorEngine.casePattern(of: term) == .title else { return true }
+        let pattern = YapKeyboardCorrectorEngine.casePattern(of: term)
+        guard pattern == .title || pattern == .upper else { return true }
         // The initial in "John A. Smith" is not how the article is written.
         if term == "A" { return false }
+        if pattern == .upper, keptUppercaseAcronyms.contains(term) { return true }
         return !(language?.isCommonLowercaseWord(term) ?? YapEverydayWords.contains(term))
     }
 

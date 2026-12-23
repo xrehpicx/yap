@@ -2484,7 +2484,9 @@ public final class YapTypingSessionCoordinator {
     private func perform(_ undo: PendingUndo, now: TimeInterval) -> YapTypingResult.Event {
         switch undo {
         case .glide(let record):
-            let count = record.inserted.count
+            // Keep any leading space that was auto-inserted before the swiped word so the
+            // user can immediately type or swipe the next word without re-adding a space.
+            let count = record.word.count
             let basis = settled
             for _ in 0..<count {
                 bridge.deleteBackward()
@@ -2499,7 +2501,7 @@ public final class YapTypingSessionCoordinator {
             let others = record.candidates.filter { $0 != record.word }
             if !others.isEmpty {
                 undoneGlide = UndoneGlide(
-                    prefix: record.prefix,
+                    prefix: "",
                     candidates: others,
                     documentID: record.documentID,
                     cursorToken: record.cursorToken,
@@ -2507,7 +2509,7 @@ public final class YapTypingSessionCoordinator {
                 )
             }
             learner.swipeUndone()
-            lastRemoved = record.inserted
+            lastRemoved = record.word
             return .undidGlide
         case .smartDash(let dash):
             replace(deleting: dash.deleteCount, inserting: dash.restoredText, now: now)

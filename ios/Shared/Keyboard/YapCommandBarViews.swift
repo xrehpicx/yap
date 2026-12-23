@@ -469,6 +469,7 @@ struct YapBarChips: View {
                 }
                 .padding(.horizontal, 8)
             }
+            .yapWithoutScrollEdgeEffect()
             if let onClose {
                 Button {
                     feedback.tap()
@@ -541,6 +542,7 @@ struct YapProofStripView: View {
                         reader.scrollTo(count - 1, anchor: .trailing)
                     }
                 }
+                .yapWithoutScrollEdgeEffect()
                 .offset(x: min(pull.width, 0) * 0.3, y: max(pull.height, 0) * 0.3)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 10)
@@ -616,5 +618,22 @@ extension YapSelectionPill {
         case .cleanLinks: return "link"
         case .speakEdit: return "mic"
         }
+    }
+}
+
+extension View {
+    /// Prevents iOS 26+ Liquid Glass scroll-edge blur from covering compact horizontal strips
+    /// inside the keyboard accessory bar (44 pt tall).
+    @ViewBuilder
+    func yapWithoutScrollEdgeEffect() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectHidden(true, for: .all)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }

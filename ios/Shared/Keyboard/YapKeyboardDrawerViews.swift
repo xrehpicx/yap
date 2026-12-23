@@ -365,6 +365,7 @@ private struct YapKaomojiDrawer: View {
                 }
                 .padding(.horizontal, 8)
             }
+            .yapWithoutScrollEdgeEffect()
             ScrollView {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: model.glyphGroup.isKaomoji ? 104 : 48), spacing: 6)], spacing: 6
