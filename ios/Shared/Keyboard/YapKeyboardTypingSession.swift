@@ -248,6 +248,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private let sentenceQueue = DispatchQueue(label: "app.yap.keyboard.sentences.load", qos: .userInitiated)
     /// Goes up with each load, so that the answer of an older one is dropped.
     private var sentenceLoads = 0
+    /// Monotonic uptime of the last sentence/Ambient store read, so rapid field switches do not
+    /// repeatedly decode multi-megabyte JSON files inside the keyboard extension's memory ceiling.
+    private var lastSentenceLoadAt: TimeInterval = -.infinity
+    private static let sentenceReloadMinimumInterval: TimeInterval = 30
     /// What `sentenceCandidates` was worked out for.
     private var sentencePlace: SentencePlace?
 
@@ -273,7 +277,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             syncFaultLines()
             // On, the bar is back to words at once. Off, what was saved is read again.
             refreshSentences(always: true)
-            if !newValue { loadSentences() }
+            if !newValue { loadSentences(force: true) }
             if newValue {
                 studio.forgetPrivateContent()
                 reed.forgetWhatWasSaid()
@@ -787,8 +791,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
     }
 
     /// Reads the sentences learned before and what Ambient has, off the main thread.
-    private func loadSentences() {
+    private func loadSentences(force: Bool = false) {
         guard let sentenceStore, !isPrivacyLocked else { return }
+        let now = Self.now()
+        if !force, now - lastSentenceLoadAt < Self.sentenceReloadMinimumInterval { return }
+        lastSentenceLoadAt = now
         sentenceLoads += 1
         let load = sentenceLoads, engine = sentenceEngine
         sentenceQueue.async { [weak self] in
@@ -998,7 +1005,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         if sentenceEngine.isLearningEnabled != learns {
             sentenceEngine.isLearningEnabled = learns
             if learns, isDeckActive, sentenceEngine.useAmbientContextForPredictions {
-                loadSentences()
+                loadSentences(force: true)
             } else {
                 refreshSentences(always: true)
             }
@@ -1086,7 +1093,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         syncGlideMemory()
         if sentenceEngine.useAmbientContextForPredictions != settings.useAmbientContextForPredictions {
             sentenceEngine.useAmbientContextForPredictions = settings.useAmbientContextForPredictions
-            if settings.useAmbientContextForPredictions, isDeckActive { loadSentences() }
+            if settings.useAmbientContextForPredictions, isDeckActive { loadSentences(force: true) }
         }
         refreshSentences(always: true)
     }

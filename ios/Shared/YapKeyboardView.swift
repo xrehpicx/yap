@@ -1012,7 +1012,7 @@ public struct YapKeyboardView: View {
             typing.feedback.tap()
             typing.toggleSentenceMode()
         } label: {
-            Text("ABC")
+            Text("Words")
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.secondaryLabel)
                 .padding(.horizontal, 8)
