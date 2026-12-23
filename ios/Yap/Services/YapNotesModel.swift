@@ -88,6 +88,7 @@ final class YapNotesModel: ObservableObject {
         guard locked != isPrivacyLocked else { return }
         isPrivacyLocked = locked
         guard locked else {
+            writer.unseal()
             if isWanted { open() }
             return
         }
@@ -100,7 +101,7 @@ final class YapNotesModel: ObservableObject {
         page.dictation = nil
         page.message = nil
         publish()
-        writer.saveNow(changes)
+        writer.seal(changes)
         showUnsaved()
     }
 
@@ -108,6 +109,38 @@ final class YapNotesModel: ObservableObject {
         if notes != desk.notes { notes = desk.notes }
         if isSealed != desk.isSealed { isSealed = desk.isSealed }
         if cleanSheetID != desk.clean.id { cleanSheetID = desk.clean.id }
+    }
+
+    /// Yap Keyboard may have written in the notes. What was typed here is saved first, and then
+    /// they are as the file has them. Nothing is read that nobody has looked at yet.
+    func refresh() {
+        guard !isPrivacyLocked, !desk.isSealed else { return }
+        flush()
+        guard let stored = try? writer.load() else { return }
+        let changed = desk.refresh(stored)
+        if let id = page.editing?.id, changed.contains(id) { page.editing = desk.editing(id) }
+        publish()
+        endLostDictation()
+    }
+
+    /// Something is about to be said for a note from Yap Keyboard. `nil` under Privacy Lock.
+    func listen(for id: UUID) -> YapNoteSpeech? {
+        isPrivacyLocked ? nil : writer.listen(for: id)
+    }
+
+    /// Writes down what was said for a note from Yap Keyboard. It may be any note, or a new one,
+    /// and nobody need have looked at the notes. Returns what kept it out of the file, or `nil`.
+    ///
+    /// It goes into the file first, where Privacy Lock is asked, and only from there onto the
+    /// desk: what a desk holds is saved even as the lock seals it, and this must not be. Nor may it
+    /// be when the lock has been on since `listen`, and is off again.
+    func add(_ text: String, for speech: YapNoteSpeech) -> YapNotesStoreError? {
+        guard !isPrivacyLocked else { return .privacyLocked }
+        flush()
+        let error = writer.add(text, for: speech)
+        if error == nil { refresh() }
+        showUnsaved()
+        return error
     }
 
     // MARK: - The Page
@@ -144,11 +177,14 @@ final class YapNotesModel: ObservableObject {
         desk.keep(id)
         page.editing = desk.editing(id)
         if desk.hasChanges { saveSoon() }
-        if page.dictation != nil, page.editing?.isSpeaking == false {
-            page.dictation = nil
-            onDictationLost?()
-        }
+        endLostDictation()
         return page.editing
+    }
+
+    private func endLostDictation() {
+        guard page.dictation != nil, page.editing?.isSpeaking == false else { return }
+        page.dictation = nil
+        onDictationLost?()
     }
 
     // MARK: - The Wall

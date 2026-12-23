@@ -41,7 +41,7 @@ final class YapEmojiRibbonHold: NSObject, UIGestureRecognizerDelegate {
     func takes(_ point: CGPoint) -> Bool {
         let key = session.barEmojiFrame
         return !key.isNull && key.contains(point) && session.field.allowsDrawers && session.drawers.open == nil
-            && !session.isSearchingEmoji
+            && !session.isTypingElsewhere
     }
 
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {

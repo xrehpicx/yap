@@ -334,6 +334,8 @@ final class YapAppModel: ObservableObject {
         var isIsland: Bool = false
         /// The note it is spoken into. Its words go there and nowhere else.
         var note: YapNoteDictation?
+        /// The same, asked for on Yap Keyboard's note card: the words go in when they are done.
+        var keyboardNote: YapNoteSpeech?
         /// When the microphone closed; `nil` while it is recording.
         var endedAt: Date?
 
@@ -383,6 +385,9 @@ final class YapAppModel: ObservableObject {
     private var context: DictationContext?
     /// The dictation whose text is still going through the pipeline, and the work doing it.
     private var finishing: FinishingDictation?
+    /// All those for Yap Keyboard's note card that are being cleaned up. `finishing` only knows the
+    /// last dictation, and Privacy Lock calls off every one of these.
+    private var keyboardNoteTasks: [UUID: Task<Void, Never>] = [:]
     /// Those that Raise to Talk started. Kept here and not on the Dictation page, which may be
     /// gone before their words are in.
     private var raisedDictations = YapRaisedDictations()
@@ -720,6 +725,8 @@ final class YapAppModel: ObservableObject {
             "ambient": isAmbientListening
         ])
         reloadFromStore()
+        // Yap may have been suspended while its keyboard wrote in them.
+        notes.refresh()
         reviveMicrophoneIfLost()
         sync.requestAutoSync(after: 0.4)
         // What the paired Macs are doing right now: their card, and their Live Activity.
@@ -1297,8 +1304,11 @@ final class YapAppModel: ObservableObject {
         autoStops: Bool = true,
         startedAt: Date? = nil,
         touchDownUptime: TimeInterval? = nil,
-        note: YapNoteDictation? = nil
+        note: YapNoteDictation? = nil,
+        keyboardNote: YapNoteSpeech? = nil
     ) {
+        // What is said into a note is in that note and nowhere else.
+        let isForNote = note != nil || keyboardNote != nil
         if isDictating {
             // The same keyboard request arriving twice (URL plus Darwin command) is one dictation.
             if let requestId, context?.requestId == requestId { return }
@@ -1320,7 +1330,8 @@ final class YapAppModel: ObservableObject {
             isSandbox: isSandbox,
             onSandboxResult: onSandboxResult,
             isIsland: isIsland,
-            note: note
+            note: note,
+            keyboardNote: keyboardNote
         )
         finishCountdown = nil
         dictationStartWasHeard = false
@@ -1341,7 +1352,7 @@ final class YapAppModel: ObservableObject {
         // none of that is waited for when they stop. Not while a paired Mac is taking the
         // dictation as a stream and "Skip Eager iPhone Model Load" is on: the Mac cleans
         // it up, and these are loaded only if it lets go.
-        if note != nil {
+        if isForNote {
             // Never on a Mac: this iPhone will be the one to clean it up.
             YapNeuralPipeline.prewarmForDictation(settings: settings)
         } else if sync.skipsEagerLocalModelLoad {
@@ -1392,7 +1403,7 @@ final class YapAppModel: ObservableObject {
             livePartials: !isIsland,
             // What is said into a note stays on this iPhone, whatever Settings → Compute says.
             // Audio that was on its way to a Mac would still get there after Privacy Lock came on.
-            usesPairedMac: note == nil,
+            usesPairedMac: !isForNote,
             touchDownUptime: touchDownUptime,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
@@ -1570,6 +1581,7 @@ final class YapAppModel: ObservableObject {
             let translated = await translation.translateDictation(result.text)
             result.text = translated.text
             guard let self else { return }
+            self.keyboardNoteTasks[id] = nil
             if self.finishing?.id == id {
                 self.finishing = nil
                 self.isPolishingDictation = false
@@ -1588,6 +1600,7 @@ final class YapAppModel: ObservableObject {
                 self.dictationStatusBanner = notice
             }
         }
+        if context.keyboardNote != nil { keyboardNoteTasks[id] = task }
         finishing = FinishingDictation(
             id: id,
             context: context,
@@ -1674,6 +1687,11 @@ final class YapAppModel: ObservableObject {
             return
         }
 
+        if let speech = context.keyboardNote {
+            deliverToKeyboardNote(context.textForDelivery(formatted), speech: speech, requestId: context.requestId)
+            return
+        }
+
         // A keyboard request that has since been replaced by another is not answered: the
         // keyboard is waiting on the new one.
         let keyboardIsWaiting = context.requestId != nil
@@ -1752,6 +1770,27 @@ final class YapAppModel: ObservableObject {
 
         YapHaptics.success()
         sync.requestAutoSync()
+    }
+
+    /// What was said on Yap Keyboard's note card goes in the note. The keyboard is told that it is
+    /// there, and not what it says.
+    private func deliverToKeyboardNote(_ text: String, speech: YapNoteSpeech, requestId: UUID?) {
+        let isWaiting = requestId != nil && (context?.requestId == nil || context?.requestId == requestId)
+        // Asked of the store: the lock may have come on without Yap having heard yet.
+        guard !text.isEmpty, !settings.privacyLockEnabled, !store.loadPrivacyLockEnabled() else {
+            if isWaiting { publishSession(status: .idle, requestId: requestId) }
+            return
+        }
+        let error = notes.add(text, for: speech)
+        yapLog(.app, "keyboard.note", ["request": requestId, "saved": error == nil])
+        guard isWaiting else { return }
+        switch error {
+        case nil: publishSession(status: .completed, requestId: requestId)
+        // It came on just now, or since this was begun, and what was said is gone.
+        case .privacyLocked?: publishSession(status: .idle, requestId: requestId)
+        case .storage?: publishSession(status: .error, requestId: requestId, error: "Couldn’t save the note")
+        }
+        extendVoiceBridge()
     }
 
     private func failDictation(_ message: String) {
@@ -2455,6 +2494,17 @@ final class YapAppModel: ObservableObject {
             notes.hear(finishing.context.textForDelivery(finishing.rawText), in: note)
         }
         discardFinishingDictation { $0.note != nil }
+    }
+
+    /// The same for what is said on Yap Keyboard's note card, for when Privacy Lock comes on.
+    /// Nothing of it is in the note yet, and nothing of it gets there.
+    private func cancelKeyboardNoteDictation() {
+        if isDictating, context?.keyboardNote != nil {
+            cancelDictation()
+        }
+        discardFinishingDictation { $0.keyboardNote != nil }
+        keyboardNoteTasks.values.forEach { $0.cancel() }
+        keyboardNoteTasks = [:]
     }
 
     // MARK: - Warm Voice Bridge
@@ -4887,6 +4937,7 @@ final class YapAppModel: ObservableObject {
         // the lock is saved first.
         if settings.privacyLockEnabled {
             cancelNoteDictation()
+            cancelKeyboardNoteDictation()
         }
         notes.setPrivacyLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
@@ -5115,6 +5166,8 @@ final class YapAppModel: ObservableObject {
         // Settings → Keyboard was saved, here or by another process: the sandbox follows
         // what the shared store says, exactly as the keyboard extension does.
         observe(.keyboardPreferencesChanged) { $0.adoptStoredKeyboardPreferences() }
+        // Yap Keyboard wrote in the notes.
+        observe(.notesChanged) { $0.notes.refresh() }
     }
 
     /// The shared container was written to, by this app or another process.
@@ -5140,11 +5193,19 @@ final class YapAppModel: ObservableObject {
                 yapLog(.app, "keyboard.command_stale", ["request": command.requestId])
                 return
             }
+            let speech = command.noteID.flatMap { notes.listen(for: $0) }
+            guard command.noteID == nil || (speech != nil && !settings.privacyLockEnabled) else {
+                if let requestId = command.requestId {
+                    publishSession(status: .error, requestId: requestId, error: "Notes are locked")
+                }
+                return
+            }
             startDictation(
                 source: .keyboard,
                 requestId: command.requestId ?? UUID(),
                 trigger: command.trigger ?? .tap,
-                touchDownUptime: command.touchDownUptime
+                touchDownUptime: command.touchDownUptime,
+                keyboardNote: speech
             )
         case .stopDictation:
             if isDictating, command.requestId == nil || command.requestId == context?.requestId {

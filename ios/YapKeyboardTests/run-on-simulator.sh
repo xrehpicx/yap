@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Runs YapKeyboardHostedLayoutTests, YapKeyboardStudioHostedTests and
-# YapKeyboardTypingAPIHostedTests: Yap Keyboard's real controller, laid out the way the
+# Runs YapKeyboardHostedLayoutTests, YapKeyboardStudioHostedTests, YapKeyboardNoteHostedTests
+# and YapKeyboardTypingAPIHostedTests: Yap Keyboard's real controller, laid out the way the
 # keyboard's host lays it out, on an iOS Simulator.
 #
 #   ios/YapKeyboardTests/run-on-simulator.sh <derived-data> [<simulator-udid>]
@@ -65,6 +65,8 @@ sources=(
   Shared/Keyboard/YapEmojiRibbonView.swift
   Shared/Keyboard/YapEmojiSearchViews.swift
   Shared/Keyboard/YapEmojiPickerView.swift
+  Shared/Keyboard/YapNoteBridge.swift
+  Shared/Keyboard/YapNoteCardView.swift
   YapKeyboard/KeyboardViewController.swift
 )
 
@@ -105,6 +107,7 @@ xcrun --sdk iphonesimulator swiftc \
   "$ios/YapKeyboardTests/YapKeyboardHostedLayoutTests.swift" \
   "$ios/YapKeyboardTests/YapKeyboardStudioHostedTests.swift" \
   "$ios/YapKeyboardTests/YapKeyboardTypingAPIHostedTests.swift" \
+  "$ios/YapKeyboardTests/YapKeyboardNoteHostedTests.swift" \
   "${sources[@]/#/$ios/}" \
   "$products/YapCore.o"
 codesign --force --sign - "$bundle" 2>/dev/null

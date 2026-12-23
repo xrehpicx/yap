@@ -96,6 +96,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var onHeartbeat: (() -> Void)?
     /// Yap changed its store: there may be something new from the Mac.
     var onStoreUpdated: (() -> Void)?
+    /// Which note is spoken into from now on. `nil` when none is any more.
+    var onNoteDictation: ((UUID?) -> Void)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
     var openHostApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     var openSystemSettings: (() -> Void)?
@@ -267,6 +269,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
            Date().timeIntervalSince1970 - saved.startedAt < Self.requestLifetime {
             // The keyboard process was recreated while Yap was in front: pick the session back up.
             activeRequest = saved
+            onNoteDictation?(saved.noteID)
         }
         refreshSession()
         warmthTimer?.invalidate()
@@ -751,7 +754,18 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
-    private func start(trigger: YapDictationTrigger) {
+    /// The microphone on the note card: speaks into that note, or finishes it. Yap writes what it
+    /// hears in the note itself. Nothing of it is typed, copied or put in Yap's history.
+    func dictateNote(_ id: UUID) {
+        if activeRequest?.noteID == id {
+            if phase.isListening { finish() }
+            return
+        }
+        guard activeRequest == nil, !phase.isBusy else { return flash("Finish dictating first") }
+        start(trigger: .tap, noteID: id)
+    }
+
+    private func start(trigger: YapDictationTrigger, noteID: UUID? = nil) {
         // Without Full Access it says so instead, and starts nothing.
         guard !hasFullAccess || isInOrdinaryField else {
             log("start.refused", ["trigger": trigger.rawValue])
@@ -770,19 +784,22 @@ final class KeyboardExtensionViewModel: ObservableObject {
             openSystemSettings?()
 
         case .startWarm:
-            let request = YapKeyboardPendingRequest(trigger: trigger, anchor: currentAnchor?())
+            let request = YapKeyboardPendingRequest(trigger: trigger, anchor: currentAnchor?(), noteID: noteID)
             begin(request)
             stopTimingSend()
             store.postKeyboardCommand(YapKeyboardCommand(
                 action: .startDictation,
                 payload: "keyboard",
                 requestId: request.id,
-                trigger: trigger
+                trigger: trigger,
+                noteID: noteID
             ))
-            // Yap has been asked to listen: nothing waits for these.
-            checkPrivacyLockForSend()
-            checkFieldForSend()
-            sendTracker.dictationStarted(at: startedAt)
+            // Yap has been asked to listen: nothing waits for these. A note is not sent.
+            if noteID == nil {
+                checkPrivacyLockForSend()
+                checkFieldForSend()
+                sendTracker.dictationStarted(at: startedAt)
+            }
             armWatchdog(after: YapBridgeTiming.wakeAckTimeout) { model in
                 // Yap stopped answering even though its heartbeat looked fresh.
                 model.log("start.timeout", ["request": request.id])
@@ -886,6 +903,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         pendingText = nil
         showsResultActions = false
         offersUndoFirst = false
+        // Before the phase: the card stays where it is for this one.
+        onNoteDictation?(request.noteID)
         phase = .connecting
     }
 
@@ -949,6 +968,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func abandonRequest() {
         endInk()
         activeRequest = nil
+        onNoteDictation?(nil)
         store.clearPendingKeyboardRequest()
         liveText = ""
         audioLevel = 0
@@ -960,7 +980,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// right here. One that was started by a trip to Yap has its field looked at first.
     private func ink(_ text: String, for request: YapKeyboardPendingRequest) {
         guard isVisible, isOnScreen, knowsPrivacyLock, !text.isEmpty, inkLeft == nil,
-              request.wake == nil, request.isLipReading != true, isInOrdinaryField,
+              request.wake == nil, request.isLipReading != true, request.noteID == nil, isInOrdinaryField,
               // It was asked for in an ordinary field too. One an older build saved does not say.
               let anchor = request.anchor, anchor.sensitivity == .ordinary,
               // Every time: the cursor may have gone to another field since the last words.
@@ -995,6 +1015,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// has become one. Words in it that could still change go, and so does what waited behind
     /// Insert and Discard.
     func enteredRestrictedField() {
+        // Notes are shut here, and the microphone was open for one. What was said before is still
+        // for that note, and Yap puts it there. Nothing of it stays on the bar.
+        if activeRequest?.noteID != nil {
+            liveText = ""
+            if phase.isListening { finish() } else if phase == .connecting { cancel() }
+        }
         if inkRequest != nil {
             discardInk?()
             inkRequest = nil
@@ -1136,6 +1162,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
             guard isVisible, isOnScreen, knowsPrivacyLock else { return }
             watchdog?.cancel()
             let text = session.finalText ?? ""
+            if request.noteID != nil {
+                // Yap has written it down.
+                abandonRequest()
+                refreshIdlePhase()
+                return flash("Added to the note")
+            }
             if !text.isEmpty, session.finalTextId != lastHandledFinalId {
                 lastHandledFinalId = session.finalTextId
                 place(text, for: request, completedAt: session.updatedAt)
@@ -1932,7 +1964,8 @@ final class KeyboardViewController: UIInputViewController {
                 self?.drawerOpen = drawerOpen
                 self?.updateHeight(animated: true)
             },
-            onLipRead: { [weak self] in self?.viewModel.openLipReading() }
+            onLipRead: { [weak self] in self?.viewModel.openLipReading() },
+            onDictateNote: { [weak self] id in self?.viewModel.dictateNote(id) }
         )
 
         // The keyboard's settings: Settings → Keyboard, read from the shared store and
@@ -1968,6 +2001,7 @@ final class KeyboardViewController: UIInputViewController {
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
         }
+        connectNotes(typing)
         viewModel.onOwnCopy = { [weak typing] in typing?.incoming.noteOwnCopy() }
         connectInk(typing)
         typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
@@ -2060,6 +2094,16 @@ final class KeyboardViewController: UIInputViewController {
             self.fieldIsNow(self.currentField())
         }
         return incoming
+    }
+
+    /// The note card, to the microphone and to the field it must not be seen over.
+    private func connectNotes(_ typing: YapKeyboardTypingSession) {
+        viewModel.onNoteDictation = { [weak typing] id in typing?.drawers.notes.setDictating(id) }
+        // Not every app says at once that its field has become another, a password's maybe.
+        typing.drawers.notes.lookAgain = { [weak self] in
+            guard let self, self.viewModel.isVisible else { return }
+            self.fieldIsNow(self.currentField())
+        }
     }
 
     /// The words of a dictation, in the field while it is taken.

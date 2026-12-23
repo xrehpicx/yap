@@ -897,6 +897,6 @@ final class YapBuild7IntegrationTests: XCTestCase {
         // The app's own dictations do not ask for it to be switched off, but for those into a note.
         let bridge = try appSource("Yap/Services/YapDictationBridge.swift")
         XCTAssertEqual(bridge.components(separatedBy: "usesPairedMac").count - 1, 1)
-        XCTAssertTrue(bridge.contains("usesPairedMac: note == nil,"))
+        XCTAssertTrue(bridge.contains("usesPairedMac: !isForNote,"))
     }
 }

@@ -263,8 +263,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             safeAreaRight: landscape ? safeAreaInsets.right : 0,
             keyboardType: field.keyboardType,
             layer: nil,
-            // Return takes the best of what a search finds.
-            returnKeyType: session.isSearchingEmoji ? .done : field.returnKeyType,
+            // Return takes the best of what a search finds, and in a note begins the next line.
+            returnKeyType: session.isSearchingEmoji ? .done : session.isJotting ? .next : field.returnKeyType,
             returnKeyEnabled: session.isReturnEnabled,
             showsGlobe: field.showsGlobe,
             showsMic: field.showsMic,
@@ -549,8 +549,8 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     private func noteKey(_ id: YapKeyID) {
-        // Which keys an emoji was looked for with is nobody's to count.
-        guard isStudied, !session.isSearchingEmoji, let key = arbiter.snapshot.key(id) else { return }
+        // Which keys an emoji was looked for with, or a note written, is nobody's to count.
+        guard isStudied, !session.isTypingElsewhere, let key = arbiter.snapshot.key(id) else { return }
         session.studio.noteKey(key)
     }
 
@@ -1004,7 +1004,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         }
         canvas?.noteKeystroke(at: now)
         noteKey(commit.key)
-        if isStudied, !session.isSearchingEmoji, session.studio.underControl(text) { return }
+        if isStudied, !session.isTypingElsewhere, session.studio.underControl(text) { return }
         session.character(text, isShiftChord: commit.isShiftChord, now: now)
     }
 

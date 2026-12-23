@@ -694,7 +694,7 @@ final class YapKeyboardCustomizationTests: XCTestCase {
         XCTAssertEqual(tabs.tabs(isPrivacyLocked: false), YapKeyboardDrawer.allCases)
         tabs.move(.stickers, to: 0)
         tabs.setHidden(true, .emoji)
-        XCTAssertEqual(tabs.tabs(isPrivacyLocked: false), [.stickers, .kaomoji, .clipboard])
+        XCTAssertEqual(tabs.tabs(isPrivacyLocked: false), [.stickers, .kaomoji, .clipboard, .notes])
         XCTAssertEqual(tabs.tabs(isPrivacyLocked: true), [.kaomoji])
         tabs.setHidden(true, .kaomoji)
         XCTAssertEqual(tabs.tabs(isPrivacyLocked: true).count, 1, "never none")

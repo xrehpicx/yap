@@ -172,7 +172,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             guard voicePhase != oldValue else { return }
             if voicePhase == .connecting { studio.dictationBegan() }
             // What is said goes into the text, and so do the keys again.
-            if voicePhase.isCapturing { endEmojiSearch() }
+            if voicePhase.isCapturing { endTypingElsewhere() }
             syncSoundConditions()
             onVoicePhaseChange?()
         }
@@ -204,6 +204,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// Between the typing engine and the field: where the keys type when an emoji is looked for.
     private let searchBridge: YapEmojiSearchBridge
     private var searchEnd: AnyCancellable?
+    /// The same for a line that is written for a note.
+    private let noteBridge: YapNoteBridge
+    private var jottingEnd: AnyCancellable?
     /// "Continue from Mac" in the bar.
     public let macDraft: YapContinueFromMacModel
     /// What was copied, or was sent here from Yap. It has one place on the bar with the draft
@@ -411,7 +414,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
         let taped = YapTapingBridge(bridge)
         let searchBridge = YapEmojiSearchBridge(taped)
         self.searchBridge = searchBridge
-        self.bridge = searchBridge
+        let noteBridge = YapNoteBridge(searchBridge)
+        self.noteBridge = noteBridge
+        self.bridge = noteBridge
         self.reed = YapReedController(store: keepsakes)
         self.studio = YapKeyboardStudio(store: keepsakes, bridge: taped)
         self.checker = checker
@@ -433,7 +438,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.fieldPlan = plan
         let traits = plan.applied(to: Self.effectiveTraits(field.traits, settings: settings))
         self.coordinator = YapTypingSessionCoordinator(
-            bridge: searchBridge,
+            bridge: noteBridge,
             spellChecker: checker,
             traits: traits,
             language: language,
@@ -462,6 +467,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
         // However it ends: a drawer opens, the keyboard goes, or the letters do.
         searchEnd = self.drawers.$searchQuery.filter { $0 == nil }
             .sink { [weak self] _ in self?.emojiSearchEnded() }
+        noteBridge.onChange = { [weak self] before, after in self?.drawers.notes.type(before: before, after: after) }
+        noteBridge.onReturn = { [weak self] in self?.drawers.notes.nextLine() }
+        // The same: the card is back, the keyboard goes, or Privacy Lock comes on.
+        jottingEnd = self.drawers.notes.$draft.filter { $0 == nil }
+            .sink { [weak self] _ in self?.jottingEnded() }
+        self.drawers.setField(field.sensitivity)
         // However it closes, and at once when Privacy Lock goes on.
         self.drawers.$open.removeDuplicates().filter { $0 != .stickers }
             .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
@@ -541,7 +552,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     @discardableResult
     func character(_ base: String, isShiftChord: Bool, now: TimeInterval) -> YapTypingResult {
-        if !isSearchingEmoji { studio.openNote() }
+        if !isTypingElsewhere { studio.openNote() }
         return finish(coordinator.handleCharacter(base, now: now, isShiftChord: isShiftChord), now: now)
     }
 
@@ -564,6 +575,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             }
             return finish(coordinator.handleHostCallback(now: now), now: now, isLocalEdit: false)
         }
+        if isJotting { return returnInJotting(now: now) }
         // In a list of notes Return begins the next one.
         if studio.returnInNotes() { return finish(coordinator.handleHostCallback(now: now), now: now, isLocalEdit: false) }
         return finish(coordinator.handleReturn(now: now), now: now)
@@ -726,6 +738,76 @@ public final class YapKeyboardTypingSession: ObservableObject {
         requestedGeneration = nil
     }
 
+    // MARK: Writing in a Note
+
+    /// The letter keys write a line for a note, and nothing into the text.
+    public var isJotting: Bool { noteBridge.isWriting }
+
+    /// Whether there are letter keys to write one with.
+    public var canJot: Bool { isDeckActive && !isReed && drawers.offersNotes }
+
+    /// The letters type somewhere other than the field: an emoji is looked for, or a line goes in
+    /// a note. Nothing the keyboard does for the text in the field is done for that.
+    public var isTypingElsewhere: Bool { isSearchingEmoji || isJotting }
+
+    /// They type into the text again. What was written for a note is in it.
+    public func endTypingElsewhere() {
+        endEmojiSearch()
+        if isJotting { drawers.close() }
+    }
+
+    /// From the note card back to the letters, which write in the note from here on.
+    public func beginJotting() {
+        guard canJot, !isTypingElsewhere, drawers.open == .notes else { return }
+        leaveInk()
+        drawers.beginJotting()
+        guard drawers.notes.draft != nil else { return }
+        isSentenceMode = false
+        noteBridge.begin()
+        // A document of its own. The last field's words are learned as such, and then there is
+        // nobody to learn: what is written in a note is in the note and nowhere else.
+        let now = Self.now()
+        let result = coordinator.handleDocumentChanged(traits: traitsInField(field.traits), now: now)
+        coordinator.personalModel = nil
+        coordinator.sentenceEngine = nil
+        onFieldChange?(false)
+        finish(result, now: now, isLocalEdit: false)
+    }
+
+    /// The line is written down, and the note is there again.
+    public func endJotting() {
+        if isJotting { drawers.endJotting() }
+    }
+
+    private func jottingEnded() {
+        guard isJotting else { return }
+        noteBridge.end()
+        let now = Self.now()
+        let result = coordinator.handleDocumentChanged(traits: traitsInField(field.traits), now: now)
+        learnAgain()
+        onFieldChange?(false)
+        finish(result, now: now, isLocalEdit: false)
+    }
+
+    /// Only once the typing engine has let go of what was written in the note.
+    private func learnAgain() {
+        coordinator.personalModel = recentWriting
+        coordinator.sentenceEngine = sentenceEngine
+    }
+
+    /// Return writes the line down and begins the next one. With nothing on it, that was all.
+    private func returnInJotting(now: TimeInterval) -> YapTypingResult {
+        guard drawers.notes.draft?.isBlank == false else {
+            endJotting()
+            return finish(coordinator.handleHostCallback(now: now), now: now, isLocalEdit: false)
+        }
+        // By way of the typing engine: the last word is put right as in any other text.
+        finish(coordinator.handleReturn(now: now), now: now)
+        return finish(
+            coordinator.handleDocumentChanged(traits: traitsInField(field.traits), now: now), now: now, isLocalEdit: false
+        )
+    }
+
     /// An emoji off the ribbon, or one that was found: into the text, whatever the keys type into.
     func typeEmoji(_ emoji: YapEmoji) {
         guard field.allowsDrawers else { return }
@@ -738,7 +820,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func toggleDrawer() {
         drawers.toggle()
         // The one used last may have been put away in the Studio since.
-        let tabs = settings.customization.commandBar.drawerTabs.tabs(isPrivacyLocked: drawers.isPrivacyLocked)
+        let tabs = drawers.tabs(settings.customization.commandBar.drawerTabs)
         if let open = drawers.open, !tabs.contains(open), let first = tabs.first { drawers.show(first) }
     }
 
@@ -1038,6 +1120,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private func traitsInField(_ traits: YapTextFieldTraits) -> YapTextFieldTraits {
         // The keys are not in the field while they look for an emoji.
         if isSearchingEmoji { return YapEmojiSearchBridge.traits }
+        if isJotting { return Self.effectiveTraits(YapNoteBridge.traits, settings: settings) }
         return fieldPlan.applied(to: Self.effectiveTraits(traits, settings: settings))
     }
 
@@ -1241,7 +1324,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func end() {
         // The words that are in the field stay there.
         leaveInk()
-        endEmojiSearch()
+        endTypingElsewhere()
         newestGeneration.invalidate()
         requestedGeneration = nil
         displayedGeneration = nil
@@ -1517,6 +1600,16 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private func update(field newField: YapKeyboardFieldContext, forceNewDocument: Bool) {
         let now = Self.now()
         let wasSearching = isSearchingEmoji
+        let wasJotting = isJotting
+        if wasJotting {
+            // The app's own changes to its field are no business of a note's.
+            if !forceNewDocument, newField == field, noteBridge.fieldIdentifier == lastDocumentID { return }
+            // First of all: what the field is by now is not read as if it were the last one.
+            noteBridge.end()
+        }
+        // The line is written down, and where notes may not be, it waits.
+        drawers.setField(newField.sensitivity)
+        if wasJotting { drawers.close() }
         if wasSearching {
             // The app's answer to an emoji that went in is no reason to stop looking for the next.
             if !forceNewDocument, newField == field, searchBridge.fieldIdentifier == lastDocumentID { return }
@@ -1524,7 +1617,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             drawers.close()
         }
         let documentID = bridge.documentIdentifier
-        let documentChanged = forceNewDocument || wasSearching || documentID != lastDocumentID
+        let documentChanged = forceNewDocument || wasSearching || wasJotting || documentID != lastDocumentID
         lastDocumentID = documentID
         let fieldChanged = newField != field
         if fieldChanged { field = newField }
@@ -1548,6 +1641,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         if documentChanged {
             result = coordinator.handleDocumentChanged(traits: traits, now: now)
             if wasSearching { handBackLexicons() }
+            if wasJotting { learnAgain() }
         } else {
             if traits != coordinator.traits {
                 coordinator.handleTraitsChanged(traits, now: now)
@@ -1573,7 +1667,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         refreshQuickType()
         refreshSentences()
         studio.textDidChange(result, isLocalEdit: isLocalEdit, now: now)
-        if isLocalEdit, !isSearchingEmoji, result.events.contains(where: Self.changesText) {
+        if isLocalEdit, !isTypingElsewhere, result.events.contains(where: Self.changesText) {
             macDraft.passOver()
             incoming.stepBack()
             onLocalEdit?()

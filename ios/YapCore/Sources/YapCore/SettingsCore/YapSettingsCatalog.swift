@@ -214,7 +214,7 @@ public enum YapSettingsCatalog {
         studio("waveform", "Waveform Instrument", ["vu needle", "led ladder", "dot matrix", "oscilloscope", "platter", "meter"], \.commandBar.waveform),
         studio("breathingBar", "Breathing Bar", ["slim", "shrink", "command bar"], \.commandBar.breathes),
         studio("selectionPills", "Selection Pills", ["cut", "copy", "bold", "selected text", "command bar"], \.commandBar.selectionPills),
-        studio("drawerTabs", "Drawer Tabs", ["emoji", "kaomoji", "clipboard", "stickers", "order"], \.commandBar.drawerTabs),
+        studio("drawerTabs", "Drawer Tabs", ["emoji", "kaomoji", "clipboard", "notes", "stickers", "order"], \.commandBar.drawerTabs),
         studio("gestureMap", "Gesture Map", ["flick", "two-finger", "undo", "redo", "sentence", "power gestures"], \.gestures),
         studio("spaceLeader", "Space-Leader Chords", ["macro", "hold space", "shortcut", "email", "address"], \.spaceLeader),
 

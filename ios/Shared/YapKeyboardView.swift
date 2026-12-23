@@ -287,6 +287,8 @@ public struct YapKeyboardActions {
     public var onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)?
     /// The lip-reading tile in the drawers: the host opens it in Yap. `nil` hides the tile.
     public var onLipRead: (() -> Void)?
+    /// The microphone on the note card: speaks into that note, or finishes it. `nil` hides it.
+    public var onDictateNote: ((UUID) -> Void)?
 
     public init(
         onVoiceTap: @escaping () -> Void,
@@ -307,8 +309,10 @@ public struct YapKeyboardActions {
         onInsertPunctuation: ((String) -> Void)? = nil,
         onNextKeyboard: (() -> Void)? = nil,
         onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)? = nil,
-        onLipRead: (() -> Void)? = nil
+        onLipRead: (() -> Void)? = nil,
+        onDictateNote: ((UUID) -> Void)? = nil
     ) {
+        self.onDictateNote = onDictateNote
         self.onVoiceTap = onVoiceTap
         self.onVoiceHoldBegan = onVoiceHoldBegan
         self.onVoiceHoldEnded = onVoiceHoldEnded
@@ -559,7 +563,7 @@ private struct YapLiveDot: View {
 ///                                recording strip meanwhile.
 ///
 /// On both, the small key at the start of the bar opens a drawer in the keys' place: emoji,
-/// kaomoji, the clipboard or stickers (`YapKeyboardDrawerPanel`).
+/// kaomoji, the clipboard, notes or stickers (`YapKeyboardDrawerPanel`).
 ///
 /// The two share a `YapKeyboardTypingSession`: this view shows its QuickType slots.
 public struct YapKeyboardView: View {
@@ -598,7 +602,7 @@ public struct YapKeyboardView: View {
 
     /// The typing the letter keys do, and the QuickType bar that goes with it.
     @ObservedObject private var typing: YapKeyboardTypingSession
-    /// Emoji, kaomoji, the clipboard and stickers: the drawers that take the keys' place.
+    /// Emoji, kaomoji, the clipboard, notes and stickers: the drawers that take the keys' place.
     @ObservedObject private var drawers: YapKeyboardDrawerModel
     @ObservedObject private var macDraft: YapContinueFromMacModel
     /// What was copied, or was sent here from Yap.
@@ -808,7 +812,10 @@ public struct YapKeyboardView: View {
                     onSearch: typing.canSearchEmoji ? { typing.beginEmojiSearch() } : nil,
                     onDelete: actions.onDeleteBackward,
                     onDeleteWord: actions.onDeleteWord,
-                    onLipRead: actions.onLipRead
+                    onLipRead: actions.onLipRead,
+                    onJot: typing.canJot ? { typing.beginJotting() } : nil,
+                    onDictateNote: actions.onDictateNote,
+                    liveText: liveText
                 )
                 .padding(.leading, isQwerty ? typing.barInsets.left : 0)
                 .padding(.trailing, isQwerty ? typing.barInsets.right : 0)
@@ -864,7 +871,8 @@ public struct YapKeyboardView: View {
                 drawer = nil
             }
             // Over the letters the bar says all there is to say, and the drawer may stay.
-            if newPhase.isListening, !isQwerty { drawers.close() }
+            // Nor does a note that is spoken into go: it is on the card.
+            if newPhase.isListening, !isQwerty, drawers.notes.dictating == nil { drawers.close() }
         }
         .onChange(of: defaultCatchUpWindow) { _, window in
             // Switched in Yap while the keyboard was open.
@@ -942,6 +950,11 @@ public struct YapKeyboardView: View {
     private var accessoryBar: some View {
         if isQwerty, drawers.searchQuery != nil {
             YapEmojiSearchBar(model: drawers, palette: palette, feedback: typing.feedback) { typing.typeEmoji($0) }
+                .padding(.leading, typing.barInsets.left)
+                .padding(.trailing, typing.barInsets.right)
+                .frame(height: barHeight)
+        } else if isQwerty, drawers.isJotting {
+            YapNoteJotBar(model: drawers.notes, palette: palette, feedback: typing.feedback) { typing.endJotting() }
                 .padding(.leading, typing.barInsets.left)
                 .padding(.trailing, typing.barInsets.right)
                 .frame(height: barHeight)
@@ -1428,12 +1441,12 @@ public struct YapKeyboardView: View {
 
     /// The drawers' tabs as the user arranged them.
     private var drawerTabs: [YapKeyboardDrawer] {
-        customization.commandBar.drawerTabs.tabs(isPrivacyLocked: drawers.isPrivacyLocked)
+        drawers.tabs(customization.commandBar.drawerTabs)
     }
 
     // MARK: The Drawers' Key
 
-    /// One small key at the start of the bar for all four drawers, so that the suggestions
+    /// One small key at the start of the bar for all the drawers, so that the suggestions
     /// keep their room and the microphone its end. It makes way while a dictation is taken.
     @ViewBuilder
     private var drawerKey: some View {
@@ -1458,7 +1471,7 @@ public struct YapKeyboardView: View {
             .onDisappear { typing.barEmojiFrame = .null }
             .accessibilityAction(named: "Remember for Fields Like This") { studio.toggle(.fieldProfile) }
             .padding(.leading, 4)
-            .accessibilityLabel(isOpen ? "Close Drawer" : "Emoji, Clipboard and Stickers")
+            .accessibilityLabel(isOpen ? "Close Drawer" : "Emoji, Clipboard, Notes and Stickers")
             .accessibilityAddTraits(isOpen ? .isSelected : [])
             .accessibilityIdentifier("yap_keyboard_drawer_toggle")
         }

@@ -1011,6 +1011,9 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
     /// every process. Nothing said before it is ever recovered. `nil` from a keyboard that
     /// does not send it, and the dictation then begins where the microphone does.
     public var touchDownUptime: TimeInterval?
+    /// The note the dictation is for. Yap writes it there itself, and hands no words back.
+    /// `nil` for one that is to be typed.
+    public var noteID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -1020,8 +1023,10 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
         timestamp: Date = Date(),
         requestId: UUID? = nil,
         trigger: YapDictationTrigger? = nil,
-        touchDownUptime: TimeInterval? = nil
+        touchDownUptime: TimeInterval? = nil,
+        noteID: UUID? = nil
     ) {
+        self.noteID = noteID
         self.id = id
         self.action = action
         self.payload = payload
@@ -1205,6 +1210,9 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
     /// The words are to come from Silent Lip-Reading in Yap, not from the microphone. `nil`
     /// for a dictation.
     public var isLipReading: Bool?
+    /// The note it is spoken into, from the keyboard's note card. None of it is typed. `nil` for
+    /// a dictation into the field.
+    public var noteID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -1212,8 +1220,10 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
         trigger: YapDictationTrigger = .tap,
         anchor: YapDocumentAnchor? = nil,
         wake: YapWakeReturn? = nil,
-        isLipReading: Bool? = nil
+        isLipReading: Bool? = nil,
+        noteID: UUID? = nil
     ) {
+        self.noteID = noteID
         self.isLipReading = isLipReading
         self.id = id
         self.startedAt = startedAt.timeIntervalSince1970
