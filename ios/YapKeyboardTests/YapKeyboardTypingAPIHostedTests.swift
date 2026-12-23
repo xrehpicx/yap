@@ -146,12 +146,12 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             root.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         }
 
-        func layOut() {
+        func layOut(width: CGFloat = 402) {
             let height = controller.view.constraints.first {
                 $0.firstItem === controller.view && $0.firstAttribute == .height && $0.priority == UILayoutPriority(999)
             }?.constant ?? 0
             for _ in 0..<2 {
-                container.frame = CGRect(x: 0, y: 0, width: 402, height: height)
+                container.frame = CGRect(x: 0, y: 0, width: width, height: height)
                 container.setNeedsLayout()
                 container.layoutIfNeeded()
             }
@@ -1331,12 +1331,324 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), written)
     }
 
+    // MARK: - The Emoji Drawer
+
+    private func views<View: UIView>(_ type: View.Type, in view: UIView) -> [View] {
+        (view as? View).map { [$0] } ?? view.subviews.flatMap { views(type, in: $0) }
+    }
+
+    private func openEmoji(_ host: Host, storage: Bool = true) throws -> YapEmojiPickerView {
+        host.session.drawers.hasStorage = storage
+        host.session.drawers.show(.emoji)
+        pump(0.1)
+        host.layOut()
+        pump(0.1)
+        return try XCTUnwrap(views(YapEmojiPickerView.self, in: host.container).last)
+    }
+
+    /// The middle of an emoji, in the picker's points.
+    private func place(_ picker: YapEmojiPickerView, _ section: Int, _ item: Int) throws -> CGPoint {
+        let cell = try XCTUnwrap(picker.grid.cellForItem(at: IndexPath(item: item, section: section)), "\(section) \(item)")
+        return picker.grid.convert(CGPoint(x: cell.frame.midX, y: cell.frame.midY), to: picker)
+    }
+
+    private func go(_ picker: YapEmojiPickerView, to section: Int) {
+        let finger = Finger()
+        finger.point = CGPoint(x: picker.bar.bounds.width - 1, y: 15)
+        _ = picker.bar.beginTracking(finger, with: nil)
+        finger.point.x = picker.bar.bounds.width * (CGFloat(section) + 0.5) / 10
+        _ = picker.bar.continueTracking(finger, with: nil)
+        picker.bar.endTracking(finger, with: nil)
+        pump(0.1)
+        picker.grid.layoutIfNeeded()
+        XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: section).minY, accuracy: 0.5)
+    }
+
+    private func pick(_ picker: YapEmojiPickerView, _ section: Int, _ item: Int) {
+        picker.landed(at: .zero)
+        picker.grid.collectionView(picker.grid, didSelectItemAt: IndexPath(item: item, section: section))
+    }
+
+    func testTheEmojiDrawerIsOnePageThatOpensOnTheUsersOwn() throws {
+        for text in ["🍕", "🐙", "👍🏿"] { try YapEmojiRecentsStore(store: store).record(text) }
+        try YapEmojiFavouritesStore(store: store).setPinned(true, "🎈")
+        let host = showKeyboard(), drawers = host.session.drawers
+        let height = host.container.bounds.height
+        let picker = try openEmoji(host), grid = picker.grid
+        XCTAssertEqual(host.container.bounds.height, height, "no taller than the keys")
+        wait("they are read") { grid.shelf.emoji.count == 4 }
+        XCTAssertEqual(grid.shelf.emoji.map(\.character), ["🎈", "👍", "🐙", "🍕"])
+        XCTAssertEqual(picker.bar.category, .recents)
+        XCTAssertEqual(grid.contentOffset.y, 0)
+        XCTAssertEqual(grid.numberOfSections, 10)
+        XCTAssertEqual((0..<10).reduce(0) { $0 + grid.numberOfItems(inSection: $1) }, YapEmojiCatalog.shared.all.count + 4)
+        XCTAssertFalse(grid.isPrefetchingEnabled)
+        XCTAssertLessThan(grid.visibleCells.count, 60, "only what is on screen has a cell")
+        try save(picture: host, "emoji-recent")
+
+        // What is picked goes in, and nothing moves.
+        pick(picker, 0, 3)
+        pump(0.1)
+        XCTAssertEqual(field.text, "🍕")
+        XCTAssertEqual(grid.shelf.emoji.map(\.character), ["🎈", "👍", "🐙", "🍕"])
+        XCTAssertEqual(drawers.recents.recent.first, "🍕")
+
+        // Scrolled on, the tabs follow; and with the pizza in its new place nothing jumped.
+        let smileys = grid.metrics.header(of: 1).minY
+        grid.contentOffset.y = smileys + 60
+        XCTAssertEqual(picker.bar.category, .smileys)
+        XCTAssertEqual(drawers.emojiCategory, .smileys)
+        pump(0.1)
+        XCTAssertEqual(grid.shelf.emoji.map(\.character), ["🎈", "🍕", "👍", "🐙"])
+        XCTAssertEqual(grid.contentOffset.y, smileys + 60)
+        // Enough of them for another row over it: what is looked at stays in its place.
+        let shown = try place(picker, 1, 16)
+        for item in 0..<8 { pick(picker, 1, item) }
+        pump(0.1)
+        XCTAssertEqual(grid.shelf.emoji.count, 12)
+        XCTAssertEqual(try place(picker, 1, 16), shown)
+        XCTAssertEqual(grid.contentOffset.y, smileys + 60 + 44)
+        XCTAssertEqual(picker.bar.category, .smileys)
+        // To the very end.
+        grid.contentOffset.y = grid.contentSize.height - grid.bounds.height
+        XCTAssertEqual(picker.bar.category, .flags)
+    }
+
+    func testTheTabsGoToTheirSectionsAndAFingerGoesThroughThem() throws {
+        let host = showKeyboard(), picker = try openEmoji(host), grid = picker.grid, bar = picker.bar
+        pump(0.1)
+        XCTAssertEqual(bar.category, .smileys, "there is nothing of the user's yet")
+        XCTAssertGreaterThanOrEqual(bar.bounds.width / 10, 36, "room for ten")
+        func finger(on section: Int) -> Finger {
+            let finger = Finger()
+            finger.point = CGPoint(x: bar.bounds.width * (CGFloat(section) + 0.5) / 10, y: 15)
+            return finger
+        }
+        // A tap goes there, all the way in the end.
+        let food = finger(on: 4)
+        XCTAssertTrue(bar.beginTracking(food, with: nil))
+        bar.endTracking(food, with: nil)
+        XCTAssertEqual(bar.category, .food)
+        XCTAssertEqual(host.session.drawers.emojiCategory, .food)
+        // Nothing animates in a process without an app: it has come to a screen before it, and
+        // the rest is done by hand.
+        let goal = grid.metrics.header(of: 4).minY
+        XCTAssertLessThanOrEqual(abs(grid.contentOffset.y - goal), grid.bounds.height)
+        grid.contentOffset.y = goal - 30
+        XCTAssertEqual(bar.category, .food, "what it passes does not count")
+        grid.contentOffset.y = goal
+        grid.scrollViewDidEndScrollingAnimation(grid)
+        pump(0.1)
+        XCTAssertEqual(bar.category, .food)
+        try save(picture: host, "emoji-food")
+        // A finger that slides goes through them, at once.
+        let sliding = finger(on: 4)
+        XCTAssertTrue(bar.beginTracking(sliding, with: nil))
+        for section in 5..<10 {
+            sliding.point = finger(on: section).point
+            XCTAssertTrue(bar.continueTracking(sliding, with: nil))
+            XCTAssertEqual(bar.category, YapEmojiCategory.allCases[section])
+            XCTAssertEqual(grid.contentOffset.y, grid.metrics.header(of: section).minY, accuracy: 0.5)
+            grid.layoutIfNeeded()
+            XCTAssertNotNil(grid.cellForItem(at: IndexPath(item: 0, section: section)))
+        }
+        sliding.point.x = -30
+        XCTAssertTrue(bar.continueTracking(sliding, with: nil))
+        XCTAssertEqual(bar.category, .recents, "past the end is the last one there")
+        XCTAssertEqual(grid.contentOffset.y, 0)
+        bar.endTracking(sliding, with: nil)
+        // Every tab says what it is.
+        let labels = bar.subviews.filter(\.isAccessibilityElement).compactMap(\.accessibilityLabel)
+        XCTAssertEqual(labels, YapEmojiCategory.allCases.map(\.title))
+        // From the pill to the letters.
+        XCTAssertEqual(picker.pill.accessibilityIdentifier, "yap_keyboard_emoji_search_begin")
+        XCTAssertFalse(picker.pill.isHidden)
+        picker.pill.sendActions(for: .touchUpInside)
+        XCTAssertTrue(host.session.isSearchingEmoji)
+        XCTAssertNil(host.session.drawers.open)
+    }
+
+    func testALongPressOffersTonesAndAPinAndTheFingerMaySlideToThem() throws {
+        let host = showKeyboard(), picker = try openEmoji(host), grid = picker.grid, drawers = host.session.drawers
+        pump(0.1)
+        go(picker, to: 2)
+        let wave = try place(picker, 2, 0)
+        picker.landed(at: wave)
+        picker.holdBegan(at: wave)
+        picker.holdEnded(at: wave)
+        var popover = try XCTUnwrap(picker.popover, "it stays, to be tapped")
+        XCTAssertTrue(picker.bounds.contains(popover.frame))
+        XCTAssertEqual(popover.emoji.character, "👋")
+        pump(0.3)
+        try save(picture: host, "emoji-popover")
+        func button(_ label: String) -> UIButton? {
+            views(UIButton.self, in: popover).first { $0.accessibilityLabel == label }
+        }
+        XCTAssertEqual(views(UIButton.self, in: popover).count, 7)
+        // A tone that is tapped goes in, and stays with that emoji.
+        button("Waving hand, Medium")?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(field.text, "👋🏽")
+        XCTAssertNil(picker.popover)
+        wait("it is kept") { YapEmojiRecentsStore(store: self.store).load().emojiSkinTones == ["👋": .medium] }
+        pump(0.1)
+        XCTAssertEqual((grid.cellForItem(at: IndexPath(item: 0, section: 2)) as? YapEmojiCell)?.label.text, "👋🏽")
+
+        // The finger that opened it slides to another and lets go.
+        func hold(_ point: CGPoint) throws {
+            picker.landed(at: point)
+            picker.holdBegan(at: point)
+            popover = try XCTUnwrap(picker.popover)
+        }
+        func middle(_ view: UIView) -> CGPoint { view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: picker) }
+        let other = try place(picker, 2, 1)
+        try hold(other)
+        let dark = middle(try XCTUnwrap(button("Raised back of hand, Dark")))
+        picker.holdMoved(to: dark)
+        XCTAssertEqual(popover.target, .tone(.dark))
+        picker.holdEnded(at: dark)
+        XCTAssertEqual(field.text, "👋🏽🤚🏿")
+        XCTAssertEqual(drawers.text(for: try XCTUnwrap(YapEmojiCatalog.shared.emoji(for: "👋"))), "👋🏽", "it kept its own")
+        // One that slides away means neither.
+        try hold(other)
+        picker.holdMoved(to: CGPoint(x: other.x, y: picker.bounds.maxY + 60))
+        picker.holdEnded(at: CGPoint(x: other.x, y: picker.bounds.maxY + 60))
+        XCTAssertNil(picker.popover)
+
+        // The pin.
+        try hold(wave)
+        picker.holdEnded(at: wave)
+        button("Pin")?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(drawers.favourites.pinned, ["👋"])
+        wait("it goes by itself") { picker.popover == nil }
+        wait("the ribbon has it too") { YapEmojiFavouritesStore(store: self.store).load().pinned == ["👋"] }
+        XCTAssertEqual(field.text, "👋🏽🤚🏿", "nothing was typed")
+
+        // A finger beside it puts it away and picks nothing; the next one picks again.
+        try hold(wave)
+        XCTAssertNotNil(button("Unpin"))
+        picker.holdEnded(at: wave)
+        picker.landed(at: CGPoint(x: 4, y: picker.bounds.maxY - 4))
+        XCTAssertNil(picker.popover)
+        XCTAssertFalse(grid.collectionView(grid, shouldHighlightItemAt: IndexPath(item: 3, section: 2)))
+        picker.landed(at: other)
+        XCTAssertTrue(grid.collectionView(grid, shouldHighlightItemAt: IndexPath(item: 3, section: 2)))
+        // So does scrolling, and so does Privacy Lock.
+        try hold(wave)
+        grid.scrollViewWillBeginDragging(grid)
+        XCTAssertNil(picker.popover)
+        try hold(wave)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        host.session.isPrivacyLocked = true
+        pump(0.1)
+        XCTAssertNil(picker.popover)
+        XCTAssertEqual(grid.shelf.emoji.map(\.character), YapEmojiFavourites.starters)
+        XCTAssertFalse(grid.shelf.isOwn)
+        go(picker, to: 2)
+        try hold(try place(picker, 2, 0))
+        XCTAssertNil(button("Pin"), "there is nothing to pin under it")
+        XCTAssertEqual(views(UIButton.self, in: popover).count, 6)
+        // And with the drawer it goes.
+        drawers.close()
+        pump(0.5)
+        XCTAssertNil(picker.popover)
+    }
+
+    func testAnEmojiOnTheEdgesOfferIsAllInsideTheDrawer() throws {
+        let host = showKeyboard(), picker = try openEmoji(host)
+        go(picker, to: 2)
+        for path in picker.grid.indexPathsForVisibleItems {
+            let point = try place(picker, path.section, path.item)
+            guard picker.grid.frame.contains(point) else { continue }
+            picker.landed(at: point)
+            picker.holdBegan(at: point)
+            let popover = try XCTUnwrap(picker.popover)
+            XCTAssertTrue(picker.bounds.contains(popover.frame), "\(path): \(popover.frame)")
+            picker.dismiss(isAnimated: false)
+        }
+    }
+
+    func testTheEmojiDrawerFitsAnIPhoneOnItsSideAndNoFullAccess() throws {
+        // On a view of its own: the host has no size class of an iPhone on its side.
+        let picker = YapEmojiPickerView()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 760, height: 300))
+        window.isHidden = false
+        window.addSubview(picker)
+        let look = YapEmojiPickerLook(
+            label: .black, secondaryLabel: .darkGray, pill: .lightGray, pillLabel: .black, plate: .white, plateLabel: .black,
+            panel: .white, accent: .systemOrange
+        )
+        let model = YapKeyboardDrawerModel(store: nil)
+        model.show(.emoji)
+        let shelf = model.emojiShelf
+        for (canSearch, isCompact, size) in [
+            (true, true, CGSize(width: 750, height: 128)), (true, true, CGSize(width: 480, height: 110)),
+            (false, true, CGSize(width: 750, height: 128)), (true, false, CGSize(width: 320, height: 170)),
+            (false, false, CGSize(width: 402, height: 180))
+        ] {
+            picker.frame = CGRect(origin: .zero, size: size)
+            picker.show(YapEmojiPickerView.Content(
+                shelf: shelf, tones: YapEmojiSkinTones(), pinned: [], canPin: true, isPrivacyLocked: false, category: .people,
+                jump: Int(size.width + size.height), isJumpAnimated: false, canSearch: canSearch, isCompact: isCompact, look: look
+            ))
+            picker.layoutIfNeeded()
+            picker.grid.layoutIfNeeded()
+            let label = "\(canSearch) \(isCompact) \(size)"
+            let parts = [picker.bar.frame, picker.grid.frame] + (canSearch ? [picker.pill.frame] : [])
+            for part in parts { XCTAssertTrue(picker.bounds.contains(part), "\(label): \(part)") }
+            XCTAssertFalse(picker.bar.frame.intersects(picker.grid.frame), label)
+            if canSearch { XCTAssertFalse(picker.pill.frame.intersects(picker.bar.frame), label) }
+            XCTAssertEqual(picker.pill.isHidden, !canSearch, label)
+            XCTAssertGreaterThanOrEqual(picker.grid.frame.height, isCompact ? 76 : 88, "\(label): two rows")
+            XCTAssertGreaterThanOrEqual(picker.bar.bounds.width / 10, 30, label)
+            XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: 2).minY, accuracy: 0.5, label)
+            let point = try place(picker, 2, 0)
+            picker.landed(at: point)
+            picker.holdBegan(at: point)
+            XCTAssertTrue(picker.bounds.contains(try XCTUnwrap(picker.popover).frame), label)
+            if let folder = ProcessInfo.processInfo.environment["YAP_KEYBOARD_TESTS_PICTURES"], !folder.isEmpty {
+                pump(0.2)
+                let image = UIGraphicsImageRenderer(size: size).image { context in
+                    UIColor(white: 0.85, alpha: 1).setFill()
+                    context.fill(picker.bounds)
+                    picker.layer.render(in: context.cgContext)
+                }
+                try image.pngData()?.write(
+                    to: URL(fileURLWithPath: folder).appendingPathComponent("emoji-fit-\(canSearch)-\(Int(size.width)).png")
+                )
+            }
+            picker.dismiss(isAnimated: false)
+        }
+        // It is turned, and turned back: the same section is at the top.
+        for size in [CGSize(width: 750, height: 128), CGSize(width: 402, height: 180)] {
+            picker.frame = CGRect(origin: .zero, size: size)
+            picker.layoutIfNeeded()
+            picker.grid.layoutIfNeeded()
+            XCTAssertEqual(picker.bar.category, .people)
+            XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: 2).minY, accuracy: 0.5, "\(size)")
+        }
+
+        // Without Full Access what is picked is there for as long as the keyboard is.
+        let host = showKeyboard(), open = try openEmoji(host, storage: false)
+        XCTAssertEqual(open.bar.category, .smileys)
+        pick(open, 1, 0)
+        host.session.drawers.close()
+        pump(0.5)
+        let again = try openEmoji(host, storage: false)
+        XCTAssertEqual(again.bar.category, .recents)
+        XCTAssertEqual(again.grid.shelf.emoji.map(\.character), ["😀"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeFolder.appendingPathComponent("KeyboardDrawers/emoji-recents.json").path))
+    }
+
     /// "Reset Keyboard Dictionary", on a keyboard that is up and on one that was not.
     func testResettingTheDictionaryForgetsPinnedAndUsedEmoji() throws {
-        let kept = YapEmojiFavouritesStore(store: store)
+        let kept = YapEmojiFavouritesStore(store: store), recents = YapEmojiRecentsStore(store: store)
+        var isForgotten: Bool {
+            kept.load() == YapEmojiFavourites() && recents.load().entries.isEmpty && recents.load().emojiSkinTones.isEmpty
+        }
         func keepSome() throws {
             try kept.record("🍕")
             try kept.setPinned(true, "🎈")
+            try recents.record("👍🏿", tone: .dark)
             XCTAssertEqual(kept.load().pinned, ["🎈"])
         }
         let session = showKeyboard().session
@@ -1347,12 +1659,13 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         wait("they are read") { session.drawers.favourites.pinned == ["🎈"] }
         session.forgetLearning()
         XCTAssertEqual(session.drawers.favourites, YapEmojiFavourites())
-        wait("they are off the disk") { kept.load() == YapEmojiFavourites() }
+        XCTAssertTrue(session.drawers.recents.entries.isEmpty)
+        wait("they are off the disk") { isForgotten }
 
         try keepSome()
         let missed = store.loadKeyboardPreferences().dictionaryResetGeneration + 1_000
         session.honorReset(generation: missed)
-        wait("and for a reset it had missed") { kept.load() == YapEmojiFavourites() }
+        wait("and for a reset it had missed") { isForgotten }
         // Which it acts on once.
         try keepSome()
         session.honorReset(generation: missed)

@@ -89,7 +89,7 @@ final class YapEmojiRibbonHold: NSObject, UIGestureRecognizerDelegate {
         view = made
         if surface.subviews.last !== made { surface.addSubview(made) }
         made.onPin = { [weak self] emoji, isPinned in self?.pin(emoji, isPinned) }
-        made.begin(ribbon, tone: session.drawers.recents.preferredSkinTone, look: YapEmojiRibbonView.Look(palette()), at: time)
+        made.begin(ribbon, tones: session.drawers.skinTones, look: YapEmojiRibbonView.Look(palette()), at: time)
         session.feedback.ribbonOpened()
     }
 
@@ -161,7 +161,7 @@ final class YapEmojiRibbonView: UIView {
     /// `nil` once the finger has lifted and all of it is gone again.
     private(set) var ribbon: YapEmojiRibbon?
     private(set) var isHeld = false
-    private var tone = YapEmojiSkinTone.standard
+    private var tones = YapEmojiSkinTones()
     private var look: Look?
     private var beganAt: TimeInterval = 0
     /// When it was let go of, and the one that is on its way into the text.
@@ -197,9 +197,9 @@ final class YapEmojiRibbonView: UIView {
 
     // MARK: What it is told
 
-    func begin(_ ribbon: YapEmojiRibbon, tone: YapEmojiSkinTone, look: Look, at time: TimeInterval) {
+    func begin(_ ribbon: YapEmojiRibbon, tones: YapEmojiSkinTones, look: Look, at time: TimeInterval) {
         self.ribbon = ribbon
-        self.tone = tone
+        self.tones = tones
         self.look = look
         isHeld = true
         beganAt = time
@@ -337,7 +337,7 @@ final class YapEmojiRibbonView: UIView {
             context.setAlpha(alpha)
             if let emoji = ribbon.emoji[place] {
                 if near > 0.3 { context.setShadow(offset: CGSize(width: 0, height: 3), blur: 8, color: UIColor.black.withAlphaComponent(0.34 * near).cgColor) }
-                let text = emoji.applying(tone) as NSString, look = [NSAttributedString.Key.font: Self.font]
+                let text = tones.text(for: emoji) as NSString, look = [NSAttributedString.Key.font: Self.font]
                 let box = text.size(withAttributes: look)
                 text.draw(at: CGPoint(x: -box.width / 2, y: -box.height / 2), withAttributes: look)
                 context.setShadow(offset: .zero, blur: 0, color: nil)

@@ -8,7 +8,7 @@ import YapCore
 // what may be shown is `YapKeyboardDrawerModel`'s; this draws it in the theme's colors.
 //
 // A keyboard extension is ended by the system at a few tens of megabytes, so nothing here is
-// made before its drawer opens, one tab of emoji is up at a time in cells that are used
+// made before its drawer opens, only the emoji on screen have a cell, and those are used
 // again, and pictures are decoded small, a few at a time, and go with the drawer.
 
 /// What takes the keys' place while a drawer is open.
@@ -166,7 +166,8 @@ private struct YapDrawerMessage: View {
 
 // MARK: - Emoji
 
-private struct YapEmojiDrawer: View {
+/// Every emoji there is. `YapEmojiPickerView` draws all of it; this hands it what the model has.
+private struct YapEmojiDrawer: UIViewRepresentable {
     @ObservedObject var model: YapKeyboardDrawerModel
     let palette: YapKeyboardPalette
     let feedback: YapKeyboardFeedbackController
@@ -174,165 +175,37 @@ private struct YapEmojiDrawer: View {
     let onInsert: (String) -> Void
     let onSearch: (() -> Void)?
 
-    /// Held down: its skin tones are offered.
-    @State private var toning: YapEmoji?
+    func makeUIView(context: Context) -> YapEmojiPickerView { YapEmojiPickerView() }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                if let onSearch {
-                    YapDrawerTab(symbolName: "magnifyingglass", title: "Search Emoji", isOn: false, height: 28, palette: palette) {
-                        feedback.tap()
-                        toning = nil
-                        onSearch()
-                    }
-                    .accessibilityIdentifier("yap_keyboard_emoji_search_begin")
-                }
-                ForEach(model.emojiCategories) { category in
-                    YapDrawerTab(
-                        symbolName: category.symbolName, title: category.title, isOn: model.emojiCategory == category,
-                        height: 28, palette: palette
-                    ) {
-                        feedback.tap()
-                        toning = nil
-                        model.select(category)
-                    }
-                }
-            }
-            .padding(.horizontal, 6)
-            YapEmojiGrid(
-                emoji: model.shownEmoji,
-                tone: model.recents.preferredSkinTone,
-                scrollKey: model.emojiCategory.rawValue,
-                side: isCompact ? 38 : 44
-            ) { emoji in
-                toning = nil
-                feedback.keyDown(.character)
-                let text = model.text(for: emoji)
-                onInsert(text)
-                model.picked(text)
-            } onHold: { emoji in
-                guard emoji.supportsSkinTones else { return }
-                feedback.holdBegan()
-                toning = emoji
+    func updateUIView(_ view: YapEmojiPickerView, context: Context) {
+        view.onSearch = onSearch
+        view.onPick = { [model, onInsert] emoji, tone in
+            let text = tone.map(emoji.applying) ?? model.text(for: emoji)
+            onInsert(text)
+            model.picked(text, tone: tone)
+        }
+        view.onCategory = { [model] in model.nowShowing($0) }
+        view.onPin = { [model] emoji, isPinned in model.setPinned(isPinned, emoji) }
+        view.onFeel = { [feedback] feel in
+            switch feel {
+            case .key: feedback.keyDown(.character)
+            case .tap: feedback.tap()
+            case .tick: feedback.selectionChanged(now: YapKeyboardTypingSession.now())
+            case .hold: feedback.holdBegan()
+            case .pin(let isPinned): feedback.pinChanged(isPinned)
             }
         }
-        .overlay(alignment: .top) {
-            if let toning { tones(of: toning) }
-        }
-    }
-
-    private func tones(of emoji: YapEmoji) -> some View {
-        HStack(spacing: 2) {
-            ForEach(YapEmojiSkinTone.allCases) { tone in
-                Button {
-                    feedback.keyDown(.character)
-                    let text = emoji.applying(tone)
-                    onInsert(text)
-                    model.picked(text, tone: tone)
-                    toning = nil
-                } label: {
-                    Text(emoji.applying(tone))
-                        .font(.system(size: 28))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(emoji.name), \(tone.title)")
-            }
-        }
-        .padding(.horizontal, 6)
-        .background {
-            // Solid whatever the theme: the emoji under it must not show through.
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(palette.backdrop)
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-        }
-        .padding(.top, 30)
-        .accessibilityIdentifier("yap_keyboard_skin_tones")
-    }
-}
-
-/// One tab of emoji. A `UICollectionView`: its cells are used again as it scrolls, where a
-/// SwiftUI grid keeps a view, and the glyph drawn for it, for every emoji it has passed.
-private struct YapEmojiGrid: UIViewRepresentable {
-    let emoji: [YapEmoji]
-    let tone: YapEmojiSkinTone
-    /// Changes with the tab: the grid starts at its top again.
-    let scrollKey: String
-    let side: CGFloat
-    let onPick: (YapEmoji) -> Void
-    let onHold: (YapEmoji) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeUIView(context: Context) -> UICollectionView {
-        let layout = UICollectionViewFlowLayout()
-        layout.minimumInteritemSpacing = 0
-        layout.minimumLineSpacing = 0
-        layout.sectionInset = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
-        let view = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        view.backgroundColor = .clear
-        view.showsVerticalScrollIndicator = false
-        view.isPrefetchingEnabled = false
-        view.register(YapEmojiCell.self, forCellWithReuseIdentifier: YapEmojiCell.reuseID)
-        view.dataSource = context.coordinator
-        view.delegate = context.coordinator
-        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
-        hold.minimumPressDuration = 0.35
-        view.addGestureRecognizer(hold)
-        view.accessibilityIdentifier = "yap_keyboard_emoji_grid"
-        return view
-    }
-
-    func updateUIView(_ view: UICollectionView, context: Context) {
-        let old = context.coordinator.parent
-        context.coordinator.parent = self
-        guard old.emoji != emoji || old.tone != tone || old.side != side || old.scrollKey != scrollKey else { return }
-        view.collectionViewLayout.invalidateLayout()
-        view.reloadData()
-        if old.scrollKey != scrollKey { view.setContentOffset(.zero, animated: false) }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
-        var parent: YapEmojiGrid
-
-        init(_ parent: YapEmojiGrid) { self.parent = parent }
-
-        func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-            parent.emoji.count
-        }
-
-        func collectionView(_ view: UICollectionView, cellForItemAt path: IndexPath) -> UICollectionViewCell {
-            let cell = view.dequeueReusableCell(withReuseIdentifier: YapEmojiCell.reuseID, for: path)
-            if let cell = cell as? YapEmojiCell, parent.emoji.indices.contains(path.item) {
-                cell.show(parent.emoji[path.item], tone: parent.tone, pointSize: parent.side * 0.68)
-            }
-            return cell
-        }
-
-        func collectionView(
-            _ view: UICollectionView, layout: UICollectionViewLayout, sizeForItemAt path: IndexPath
-        ) -> CGSize {
-            // As many as fit at about this size, and the row filled to both ends.
-            let width = max(view.bounds.width - 12, parent.side)
-            let columns = max((width / parent.side).rounded(.down), 1)
-            return CGSize(width: (width / columns * 100).rounded(.down) / 100, height: parent.side)
-        }
-
-        func collectionView(_ view: UICollectionView, didSelectItemAt path: IndexPath) {
-            view.deselectItem(at: path, animated: false)
-            guard parent.emoji.indices.contains(path.item) else { return }
-            parent.onPick(parent.emoji[path.item])
-        }
-
-        @objc func held(_ press: UILongPressGestureRecognizer) {
-            guard press.state == .began, let view = press.view as? UICollectionView,
-                  let path = view.indexPathForItem(at: press.location(in: view)),
-                  parent.emoji.indices.contains(path.item) else { return }
-            parent.onHold(parent.emoji[path.item])
-        }
+        view.show(YapEmojiPickerView.Content(
+            shelf: model.emojiShelf, tones: model.skinTones, pinned: Set(model.favourites.pinned),
+            canPin: model.canPinEmoji, isPrivacyLocked: model.isPrivacyLocked, category: model.emojiCategory,
+            jump: model.emojiJump, isJumpAnimated: model.hasChosenCategory, canSearch: onSearch != nil, isCompact: isCompact,
+            look: YapEmojiPickerLook(
+                label: UIColor(palette.label), secondaryLabel: UIColor(palette.secondaryLabel),
+                pill: UIColor(palette.functionKey), pillLabel: UIColor(palette.functionKeyLabel),
+                plate: UIColor(palette.activeCandidateFill), plateLabel: UIColor(palette.activeCandidateLabel),
+                panel: UIColor(palette.backdrop), accent: UIColor(YapTheme.accent)
+            )
+        ))
     }
 }
 
@@ -355,7 +228,7 @@ struct YapEmojiSearchBar: UIViewRepresentable {
             onPick(emoji)
         }
         view.show(
-            query: model.searchQuery ?? "", results: model.searchResults, tone: model.recents.preferredSkinTone,
+            query: model.searchQuery ?? "", results: model.searchResults, tones: model.skinTones,
             look: YapEmojiSearchBarView.Look(
                 pill: UIColor(palette.functionKey), label: UIColor(palette.functionKeyLabel),
                 secondaryLabel: UIColor(palette.secondaryLabel), caret: UIColor(YapTheme.accent)

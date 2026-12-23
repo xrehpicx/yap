@@ -122,7 +122,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         for (offset, emoji) in YapEmojiCatalog.shared.emoji(in: .food).prefix(50).enumerated() {
             try store.record(emoji.character, now: start.addingTimeInterval(Double(offset)))
         }
-        XCTAssertEqual(store.load().entries.count, 36)
+        XCTAssertEqual(store.load().entries.count, 48)
         try store.record("👍", now: start)
         try store.record("👍🏿", now: start)
         try store.record("my password", now: start)
@@ -131,10 +131,10 @@ final class YapKeyboardPowerPackTests: XCTestCase {
         XCTAssertFalse(recents.recent.contains("👍"))
         XCTAssertFalse(recents.recent.contains("my password"))
         XCTAssertTrue(["👍🏿", "🍕"].contains(try XCTUnwrap(recents.frequent.first)))
-        XCTAssertEqual(YapEmojiCatalog.shared.emoji(in: .recents, recents: recents).count, 36)
+        XCTAssertEqual(YapEmojiCatalog.shared.emoji(in: .recents, recents: recents).count, 48)
         try store.setPreferredSkinTone(.medium)
         XCTAssertEqual(try store.clear().entries, [])
-        XCTAssertEqual(store.load().preferredSkinTone, .medium)
+        XCTAssertEqual(store.load(), YapEmojiRecents(), "the skin tone goes with them")
     }
 
     func testKaomojiAndSymbols() {

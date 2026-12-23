@@ -671,6 +671,7 @@ final class YapKeyboardHandsTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
         for (file, function, call) in [
             ("Yap/Services/YapDictationBridge", "func resetKeyboardLearning()", "YapEmojiFavouritesStore(store: store).clear()"),
+            ("Yap/Services/YapDictationBridge", "func resetKeyboardLearning()", "YapEmojiRecentsStore(store: store).clear()"),
             ("Shared/Keyboard/YapKeyboardTypingSession", "func honorReset(", "drawers.forgetFavourites()"),
             ("Shared/Keyboard/YapKeyboardTypingSession", "func forgetLearning()", "drawers.forgetFavourites()")
         ] {
@@ -683,12 +684,12 @@ final class YapKeyboardHandsTests: XCTestCase {
 
     // MARK: - Sources
 
-    /// What the three views may be made of: an extension that links more is ended for it.
+    /// What the four views may be made of: an extension that links more is ended for it.
     func testTheViewsImportNothingButUIKitAndItsOwn() throws {
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let allowed: Set<String> = ["import UIKit", "import QuartzCore", "import CoreText", "import Foundation", "import YapCore"]
-        for name in ["YapMorphingWordView", "YapEmojiRibbonView", "YapEmojiSearchViews"] {
+        for name in ["YapMorphingWordView", "YapEmojiRibbonView", "YapEmojiSearchViews", "YapEmojiPickerView"] {
             let source = try String(contentsOf: ios.appendingPathComponent("Shared/Keyboard/\(name).swift"), encoding: .utf8)
             let imports = source.components(separatedBy: "\n").filter { $0.contains("import ") && !$0.hasPrefix("//") }
             XCTAssertTrue(Set(imports).isSubset(of: allowed), "\(name): \(imports)")
