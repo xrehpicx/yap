@@ -26,6 +26,8 @@ public final class YapKeyboardSurfaceController: UIViewController {
     private let tray = YapKeyboardTrayView()
     private let hosting: UIHostingController<AnyView>
     private var deckActivity: AnyCancellable?
+    private var burstActivity: AnyCancellable?
+    private var burst: YapBurstOverlayView?
     /// A finger held on the bar's emoji key: the favourites roll out over the bar.
     private(set) var ribbon: YapEmojiRibbonHold?
     private var ribbonLock: AnyCancellable?
@@ -82,7 +84,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
             layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         }
 
-        deck.isHidden = !session.isDeckActive || session.drawers.open != nil
+        deck.isHidden = !session.isDeckActive || session.drawers.open != nil || session.silent.panel != nil
         // On the bar's own layer, under the keys: a pull is a finger the bar's buttons let go of.
         pull.delegate = self
         pull.maximumNumberOfTouches = 1
@@ -92,14 +94,28 @@ public final class YapKeyboardSurfaceController: UIViewController {
         ribbonLock = session.drawers.$isPrivacyLocked.filter { $0 }.sink { [weak self] _ in self?.ribbon?.cancel() }
         session.reed.onPreview = { [weak self] target, progress, from in self?.preview(target, progress, from: from) }
         session.reed.onPreviewEnded = { [weak self] in self?.endPreview() }
+        burstActivity = session.silent.$mode.map { $0 == .burst }.removeDuplicates().dropFirst()
+            .sink { [weak self] isBursting in self?.setBursting(isBursting) }
         deckActivity = session.$isDeckActive
-            .combineLatest(session.drawers.$open)
-            .map { isActive, drawer in isActive && drawer == nil }
+            .combineLatest(session.drawers.$open, session.silent.$panel)
+            .map { isActive, drawer, panel in isActive && drawer == nil && panel == nil }
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] isActive in
                 self?.setDeckActive(isActive)
             }
+    }
+
+    /// Blind Burst has the keys, or gives them back.
+    private func setBursting(_ isBursting: Bool) {
+        burst?.removeFromSuperview()
+        burst = nil
+        guard isBursting else { return }
+        let made = YapBurstOverlayView()
+        fit(made, to: view.bounds)
+        made.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(made)
+        burst = made
     }
 
     /// The layers, bottom to top.
@@ -238,7 +254,7 @@ extension YapKeyboardSurfaceController: UIGestureRecognizerDelegate {
     public func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
         guard recognizer === pull else { return true }
         let reed = session.reed
-        guard reed.onTransition != nil, session.isDeckActive, session.drawers.open == nil, !session.voicePhase.isCapturing
+        guard reed.onTransition != nil, session.isDeckActive, session.drawers.open == nil, session.silent.panel == nil, !session.voicePhase.isCapturing
         else { return false }
         let point = pull.location(in: view), moved = pull.translation(in: view), speed = pull.velocity(in: view)
         let start = CGPoint(x: point.x - moved.x, y: point.y - moved.y)

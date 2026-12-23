@@ -18,6 +18,7 @@ public enum YapKeyboardGesture: String, CaseIterable, Codable, Identifiable, Sen
     case twoFingerTap
     case twoFingerDoubleTap
     case shiftFlickUp
+    case twoFingerHold
 
     public var id: String { rawValue }
 }
@@ -33,6 +34,12 @@ public enum YapGestureAction: String, CaseIterable, Codable, Identifiable, Senda
     case deleteSentence
     case restoreSentence
     case insertNewline
+    // Silent & Fast Typing. Each does something only while its feature is on.
+    case expand
+    case gist
+    case burst
+    case replyPad
+    case pocket
     /// The key does what it always did.
     case none
 
@@ -107,7 +114,7 @@ public enum YapGestureResolver {
     /// Two fingers this close together in time came down as one, and have to lift as soon.
     public static let twoFingerWindow: TimeInterval = 0.06
     public static let twoFingerTapDuration: TimeInterval = 0.25
-    static let tapSlop: CGFloat = 10
+    public static let tapSlop: CGFloat = 10
 
     /// The flick a finger that landed on `role` has made, `dx`, `dy` from there. `dy` grows
     /// downward. `nil` until it is one.
@@ -125,17 +132,63 @@ public enum YapGestureResolver {
         }
     }
 
+    /// Two fingers on letters that landed as one, and have both stayed where they were.
+    public static func twoFingerHold(
+        began first: TimeInterval, _ second: TimeInterval, now: TimeInterval, moved: CGFloat
+    ) -> YapKeyboardGesture? {
+        abs(first - second) <= twoFingerWindow && now - min(first, second) >= holdDuration && moved <= tapSlop
+            ? .twoFingerHold : nil
+    }
+
     /// Return, held where it was pressed.
     public static func hold(on role: YapKeyRole, for duration: TimeInterval, moved: CGFloat) -> YapKeyboardGesture? {
         role == .return && duration >= holdDuration && moved <= tapSlop ? .returnHold : nil
     }
 
+    /// What Silent & Fast Typing puts on a gesture the user has not mapped. Worked out from its
+    /// switches each time and never saved, so resetting either leaves nothing of it behind.
+    ///
+    /// Gist is on the slide up from Return, on holding Return where the slide has another job, and
+    /// on neither where both have.
+    public static func silentDefault(
+        for gesture: YapKeyboardGesture, map: YapGestureMapConfig, silent: YapSilentTypingConfig
+    ) -> YapGestureAction? {
+        guard map[gesture] == .none else { return nil }
+        switch gesture {
+        case .spaceUp: return silent.isOn(.expand) ? .expand : nil
+        case .returnSlideUp: return silent.isOn(.gist) ? .gist : nil
+        case .returnHold:
+            return silent.isOn(.gist) && map[.returnSlideUp] != .none && map[.returnSlideUp] != .gist ? .gist : nil
+        case .twoFingerHold: return silent.isOn(.burst) ? .burst : nil
+        case .spaceDown, .spaceDoubleTap, .deleteUp, .deleteDown, .twoFingerTap, .twoFingerDoubleTap, .shiftFlickUp:
+            return nil
+        }
+    }
+
+    /// Whose a gesture is: the user's own mapping first, then Silent & Fast Typing's, and
+    /// otherwise the key's.
+    public static func owner(
+        of gesture: YapKeyboardGesture, map: YapGestureMapConfig, silent: YapSilentTypingConfig?
+    ) -> YapGestureAction {
+        guard map[gesture] == .none else { return map[gesture] }
+        return silent.flatMap { silentDefault(for: gesture, map: map, silent: $0) } ?? .none
+    }
+
+    /// Whether Return is held to a tap: with Gist on it, a finger that slid some way and lifted
+    /// meant Gist, and the fragments are not to be sent for it.
+    public static func guardsReturn(map: YapGestureMapConfig, silent: YapSilentGate) -> Bool {
+        silent.allows(YapSilentFeature.gist)
+            && [.returnSlideUp, .returnHold].contains { owner(of: $0, map: map, silent: silent.config) == .gist }
+    }
+
     /// What `gesture` does here. `nil` when the key should go on as it always did: nothing is
     /// mapped, or what is has nothing to do or may not be done in this field.
+    ///
+    /// - Parameter silent: Silent & Fast Typing. Without it none of its actions is done.
     public static func action(
-        for gesture: YapKeyboardGesture, map: YapGestureMapConfig, context: YapGestureContext
+        for gesture: YapKeyboardGesture, map: YapGestureMapConfig, context: YapGestureContext, silent: YapSilentGate? = nil
     ) -> YapGestureAction? {
-        let action = map[gesture]
+        let action = owner(of: gesture, map: map, silent: silent?.config)
         switch action {
         case .none: return nil
         case .undo: return context.canUndo ? action : nil
@@ -148,6 +201,8 @@ public enum YapGestureResolver {
         case .deleteSentence: return context.isSensitiveField || context.hasSelection ? nil : action
         case .restoreSentence: return context.canRestoreSentence && !context.isSensitiveField ? action : nil
         case .dismiss, .insertNewline: return action
+        case .expand, .gist, .burst, .replyPad, .pocket:
+            return silent?.allows(action) == true && !context.isSensitiveField ? action : nil
         }
     }
 }

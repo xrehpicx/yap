@@ -485,12 +485,12 @@ final class YapStudioSession: ObservableObject {
     // MARK: Reset
 
     var isUntouched: Bool {
-        customization == .default && trail == .default && canvas == .clean && !showsNumberRow
+        customization.isStudioUntouched && trail == .default && canvas == .clean && !showsNumberRow
             && model.keyboardPreferences.holdSpaceLens && model.keyboardPreferences.dragAnimationStyle == nil
     }
 
     func reset() {
-        customization = .default
+        customization = customization.resettingStudio
         saveCustomization()
         trail = .default
         showsNumberRow = false
@@ -1138,6 +1138,7 @@ extension YapKeyboardGesture {
         case .twoFingerTap: return "Two-Finger Tap"
         case .twoFingerDoubleTap: return "Two-Finger Double-Tap"
         case .shiftFlickUp: return "Flick Up on Shift"
+        case .twoFingerHold: return "Two-Finger Hold"
         }
     }
 }
@@ -1155,6 +1156,11 @@ extension YapGestureAction {
         case .deleteSentence: return "Delete Sentence"
         case .restoreSentence: return "Restore Sentence"
         case .insertNewline: return "New Line"
+        case .expand: return "Expand Shorthand"
+        case .gist: return "Gist"
+        case .burst: return "Blind Burst"
+        case .replyPad: return "Reply Pad"
+        case .pocket: return "Pocket"
         case .none: return "As Usual"
         }
     }

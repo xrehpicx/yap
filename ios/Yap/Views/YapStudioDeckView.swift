@@ -690,10 +690,23 @@ private struct YapStudioGesturesPage: View {
         ("Space", [.spaceUp, .spaceDown, .spaceDoubleTap]),
         ("Delete", [.deleteUp, .deleteDown]),
         ("Return & Shift", [.returnHold, .returnSlideUp, .shiftFlickUp]),
-        ("Two Fingers", [.twoFingerTap, .twoFingerDoubleTap])
+        ("Two Fingers", [.twoFingerTap, .twoFingerDoubleTap, .twoFingerHold])
     ]
 
     private var map: YapGestureMapConfig { session.customization.gestures }
+
+    /// Those of Silent & Fast Typing only while they are on there, and one that is set already.
+    private func choices(for gesture: YapKeyboardGesture) -> [YapGestureAction] {
+        YapGestureAction.allCases.filter { action in
+            action.silentFeature.map { session.customization.silent.isOn($0) || map[gesture] == action } ?? true
+        }
+    }
+
+    /// What “As Usual” comes to where Silent & Fast Typing has the gesture.
+    private func note(for gesture: YapKeyboardGesture) -> String? {
+        YapGestureResolver.silentDefault(for: gesture, map: map, silent: session.customization.silent)
+            .map { "\($0.studioTitle), from Silent & Fast Typing" }
+    }
 
     var body: some View {
         YapStudioPage(title: "Gesture Map", session: session) {
@@ -711,10 +724,10 @@ private struct YapStudioGesturesPage: View {
             ForEach(Self.groups, id: \.title) { group in
                 Section(group.title) {
                     ForEach(group.gestures) { gesture in
-                        YapStudioPicker(gesture.studioTitle, YapGestureAction.allCases, selection: Binding(
+                        YapStudioPicker(gesture.studioTitle, choices(for: gesture), selection: Binding(
                             get: { map[gesture] },
                             set: { action in session.change { $0.gestures[gesture] = action } }
-                        ), name: \.studioTitle)
+                        ), note: note(for: gesture), name: \.studioTitle)
                     }
                 }
             }
@@ -844,6 +857,8 @@ extension YapCommandBarModule {
         case .toneDial: return "Drag to change how much a dictation is tidied"
         case .mathResult: return "Type a sum and tap its answer"
         case .clipboardPeek: return "Shows what you copied last. Tap to paste it."
+        case .pocket: return "Your Pocket drafts, while there are any. Needs Pocket Drafts on."
+        case .reply: return "Answers a message you copied. Needs the Reply Pad on."
         }
     }
 }

@@ -61,19 +61,29 @@ struct SetYapKeyboardProfileIntent: AppIntent {
     )
     var minutes: Int
 
+    @Parameter(
+        title: "Silent & Fast Typing",
+        description: "Turns it on or off while the profile is on. Left out, it stays as you have it. Privacy Lock and private fields still come first."
+    )
+    var silentTypingEnabled: Bool?
+
     static var parameterSummary: some ParameterSummary {
         Summary("Set Keyboard Profile to \(\.$profile)") {
             \.$minutes
+            \.$silentTypingEnabled
         }
     }
 
     func perform() async throws -> some IntentResult {
-        yapLog(.app, "intent.set_keyboard_profile", ["profile": profile.rawValue, "minutes": minutes])
+        yapLog(.app, "intent.set_keyboard_profile", [
+            "profile": profile.rawValue, "minutes": minutes, "silent": silentTypingEnabled
+        ])
         do {
             try YapKeyboardProfileOverrideStore().set(
                 YapKeyboardProfileOverride(
                     presetID: profile.presetID,
-                    expiresAt: YapKeyboardProfileOverride.expiration(afterMinutes: minutes)
+                    expiresAt: YapKeyboardProfileOverride.expiration(afterMinutes: minutes),
+                    silentTyping: silentTypingEnabled
                 ),
                 from: .shortcuts
             )
@@ -125,6 +135,9 @@ struct YapKeyboardFocusFilter: SetFocusFilterIntent {
     @Parameter(title: "Hush Key Sounds", default: false)
     var hushKeySounds: Bool
 
+    @Parameter(title: "Silent & Fast Typing", default: false)
+    var silentTypingEnabled: Bool
+
     /// What the filter is set to, under its name in the Focus's settings.
     var displayRepresentation: DisplayRepresentation {
         var parts: [String] = []
@@ -133,17 +146,18 @@ struct YapKeyboardFocusFilter: SetFocusFilterIntent {
             parts.append(YapKeyboardProfilePresetID.darkroomNight.displayName)
         }
         if hushKeySounds { parts.append("Key Sounds Hushed") }
+        if silentTypingEnabled { parts.append("Silent & Fast Typing") }
         let summary = parts.isEmpty ? "No Changes" : parts.joined(separator: ", ")
         return DisplayRepresentation(title: "Yap Keyboard", subtitle: "\(summary)")
     }
 
     func perform() async throws -> some IntentResult {
         yapLog(.app, "intent.focus_keyboard_profile", [
-            "profile": profile?.rawValue, "darkroom": darkroomEnabled, "hush": hushKeySounds
+            "profile": profile?.rawValue, "darkroom": darkroomEnabled, "hush": hushKeySounds, "silent": silentTypingEnabled
         ])
         let store = YapKeyboardProfileOverrideStore()
         do {
-            if profile == nil, !darkroomEnabled, !hushKeySounds {
+            if profile == nil, !darkroomEnabled, !hushKeySounds, !silentTypingEnabled {
                 try store.clear(.focusFilter)
             } else {
                 // A switch that is off leaves it to the profile: Silent Focus stays silent.
@@ -151,7 +165,8 @@ struct YapKeyboardFocusFilter: SetFocusFilterIntent {
                     YapKeyboardProfileOverride(
                         presetID: profile?.presetID ?? .default,
                         hushKeySounds: hushKeySounds ? true : nil,
-                        darkroomEnabled: darkroomEnabled ? true : nil
+                        darkroomEnabled: darkroomEnabled ? true : nil,
+                        silentTyping: silentTypingEnabled ? true : nil
                     ),
                     from: .focusFilter
                 )

@@ -22,6 +22,8 @@ public struct YapKeyboardCustomization: Codable, Equatable, Sendable {
     public var fields: YapFieldProfileConfig
     /// Voice and keys together.
     public var fusion: YapVoiceFusionConfig
+    /// Typing without talking and without looking. Not part of the studio, which leaves it alone.
+    public var silent: YapSilentTypingConfig
 
     public init(
         craft: YapKeycapCraftConfig = .default,
@@ -31,7 +33,8 @@ public struct YapKeyboardCustomization: Codable, Equatable, Sendable {
         spaceLeader: YapSpaceLeaderConfig = .default,
         switchVoice: YapKeySwitchVoiceConfig = .default,
         fields: YapFieldProfileConfig = .default,
-        fusion: YapVoiceFusionConfig = .default
+        fusion: YapVoiceFusionConfig = .default,
+        silent: YapSilentTypingConfig = .default
     ) {
         self.craft = craft
         self.layout = layout
@@ -41,10 +44,11 @@ public struct YapKeyboardCustomization: Codable, Equatable, Sendable {
         self.switchVoice = switchVoice
         self.fields = fields
         self.fusion = fusion
+        self.silent = silent
     }
 
     private enum CodingKeys: String, CodingKey {
-        case craft, layout, commandBar, gestures, spaceLeader, switchVoice, fields, fusion
+        case craft, layout, commandBar, gestures, spaceLeader, switchVoice, fields, fusion, silent
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +62,19 @@ public struct YapKeyboardCustomization: Codable, Equatable, Sendable {
         switchVoice = c.value(.switchVoice, or: d.switchVoice)
         fields = c.value(.fields, or: d.fields)
         fusion = c.value(.fusion, or: d.fusion)
+        silent = c.value(.silent, or: d.silent)
+    }
+
+    /// Nothing the studio itself sets has been changed.
+    public var isStudioUntouched: Bool {
+        var studio = self
+        studio.silent = Self.default.silent
+        return studio == Self.default
+    }
+
+    /// The studio put back as it came. Silent & Fast Typing has a page and a reset of its own.
+    public var resettingStudio: YapKeyboardCustomization {
+        YapKeyboardCustomization(silent: silent)
     }
 
     /// What `YapKeyLayoutRequest.options` is given: the layout, with the gap between keycaps

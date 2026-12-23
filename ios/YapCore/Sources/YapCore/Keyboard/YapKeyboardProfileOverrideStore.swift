@@ -59,6 +59,8 @@ public struct YapKeyboardProfileOverride: Codable, Equatable, Sendable {
     public var hushKeySounds: Bool?
     public var darkroomEnabled: Bool?
     public var preferReed: Bool?
+    /// Silent & Fast Typing, the whole of it, on or off. `nil` leaves it as the user has it.
+    public var silentTyping: Bool?
 
     public init(
         presetID: YapKeyboardProfilePresetID,
@@ -66,7 +68,8 @@ public struct YapKeyboardProfileOverride: Codable, Equatable, Sendable {
         expiresAt: Date? = nil,
         hushKeySounds: Bool? = nil,
         darkroomEnabled: Bool? = nil,
-        preferReed: Bool? = nil
+        preferReed: Bool? = nil,
+        silentTyping: Bool? = nil
     ) {
         self.presetID = presetID
         self.sourceLabel = sourceLabel
@@ -74,6 +77,7 @@ public struct YapKeyboardProfileOverride: Codable, Equatable, Sendable {
         self.hushKeySounds = hushKeySounds
         self.darkroomEnabled = darkroomEnabled
         self.preferReed = preferReed
+        self.silentTyping = silentTyping
     }
 
     /// `minutes` from `now`, and `nil`, which is until it is changed, for none.
@@ -83,6 +87,11 @@ public struct YapKeyboardProfileOverride: Codable, Equatable, Sendable {
 
     public func isExpired(now: Date = Date()) -> Bool {
         expiresAt.map { $0 <= now } ?? false
+    }
+
+    /// `config` while this override stands.
+    public func applied(to config: YapSilentTypingConfig) -> YapSilentTypingConfig {
+        silentTyping.map(config.switched(on:)) ?? config
     }
 
     public var effectiveHushKeySounds: Bool { hushKeySounds ?? presetID.hushesKeySounds }

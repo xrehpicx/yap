@@ -496,6 +496,9 @@ public struct YapKeyboardCorrectorEngine {
     public var offersInlineMath = false
     /// Where the letters are, for telling a slip onto the next key from another word.
     public var letterKeys = YapLetterKeyMap.qwerty
+    /// Words that are short for something, and so are not put right. The user's own text
+    /// replacements and names come before it.
+    public var tokenGuard: (any YapSilentTokenGuard)?
 
     private var lexiconBox: YapCorrectorLexiconBox = .empty
     private var sessionBox: YapCorrectorSessionBox = .empty
@@ -827,6 +830,8 @@ public struct YapKeyboardCorrectorEngine {
                 }
                 return nil
             }
+
+            if tokenGuard?.protects(text) == true { return nil }
 
             if let contraction = Self.contractions[key] {
                 return make(shaped(contraction), .contraction)

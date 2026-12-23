@@ -9,6 +9,12 @@ public struct YapFaultLineCandidate: Equatable, Sendable, YapRedactedDebugOutput
         case glide
         /// It was typed out of step with the words round it.
         case offRhythm
+        /// It was written out from something shorter.
+        case shorthand
+        /// It was typed without looking.
+        case burst
+        /// It was heard, or read off lips.
+        case heard
     }
 
     public static let maximumAlternates = 3

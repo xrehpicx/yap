@@ -605,6 +605,8 @@ public struct YapKeyboardView: View {
     @ObservedObject private var incoming: YapIncomingChipModel
     /// What the Customization Studio puts on the bar.
     @ObservedObject private var studio: YapKeyboardStudio
+    /// What Silent & Fast Typing puts on the bar and over the keys.
+    @ObservedObject private var silent: YapSilentTypingCoordinator
 
     @Environment(\.colorScheme) private var colorScheme
     /// Increase Contrast, in Settings → Accessibility → Display & Text Size.
@@ -669,6 +671,7 @@ public struct YapKeyboardView: View {
         self.macDraft = typing.macDraft
         self.incoming = typing.incoming
         self.studio = typing.studio
+        self.silent = typing.silent
         self.actions = actions
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)
     }
@@ -773,7 +776,7 @@ public struct YapKeyboardView: View {
 
     /// The letters are folded into Reed's strip. It has a bar of its own, drawn with it, and
     /// this view has the microphone in that and whatever Yap itself has to say.
-    private var isReed: Bool { typing.isReed && isQwerty && drawers.open == nil }
+    private var isReed: Bool { typing.isReed && isQwerty && drawers.open == nil && silent.panel == nil }
 
     /// A drawer is open. Only ever on the voice-only keyboard: over the letters there is
     /// nowhere for one to go without hiding them.
@@ -814,6 +817,11 @@ public struct YapKeyboardView: View {
                 .padding(.trailing, isQwerty ? typing.barInsets.right : 0)
                 .transition(.opacity)
                 if !isQwerty { utilityStrip }
+            } else if isQwerty, let panel = silent.panel {
+                YapSilentPanelView(panel: panel, silent: silent, palette: palette, feedback: typing.feedback)
+                    .padding(.leading, typing.barInsets.left)
+                    .padding(.trailing, typing.barInsets.right)
+                    .transition(.opacity)
             } else if isQwerty {
                 // The UIKit key deck is laid over this space and takes its touches. It is
                 // there the whole time, while dictating included.
@@ -953,6 +961,7 @@ public struct YapKeyboardView: View {
             HStack(spacing: 0) {
                 drawerKey
                 lamps
+                silentChips
                 tuckedChipKey
                 suggestionArea
                     .frame(maxWidth: .infinity)
@@ -982,6 +991,8 @@ public struct YapKeyboardView: View {
         Group {
             if let takeover {
                 takeoverBar(takeover)
+            } else if let receipt = shownReceipt {
+                YapSilentReceiptStrip(edit: receipt, silent: silent, palette: palette, height: barHeight)
             } else if let wideChip {
                 incomingBar(wideChip)
             } else if typing.isSentenceMode, offersSentences {
@@ -1004,7 +1015,19 @@ public struct YapKeyboardView: View {
     /// The bar has nothing to say of its own, and sentences may be offered in this field.
     private var offersSentences: Bool {
         guard typing.allowsSentenceMode, barMode == .standard, statusText.isEmpty else { return false }
-        return takeover == nil && wideChip == nil && !typing.quickType.isPinned
+        return takeover == nil && wideChip == nil && shownReceipt == nil && !typing.quickType.isPinned
+    }
+
+    /// What Silent & Fast Typing has just written, while the bar has nothing else to say.
+    private var shownReceipt: YapSilentEdit? {
+        isQwerty && barMode == .standard && statusText.isEmpty ? silent.receipt : nil
+    }
+
+    @ViewBuilder
+    private var silentChips: some View {
+        if barMode == .standard, takeover == nil, shownReceipt == nil {
+            YapSilentChipSlot(silent: silent, palette: palette, height: barHeight, feedback: typing.feedback)
+        }
     }
 
     private var sentenceSwipe: some Gesture {
@@ -1271,7 +1294,8 @@ public struct YapKeyboardView: View {
     /// Yap has something to say, or the typing engine does: it needs the whole of the bar but
     /// for the microphone.
     private var needsWholeBar: Bool {
-        barMode != .standard || takeover != nil || wideChip != nil || hasPassingStatus || typing.quickType.isPinned
+        barMode != .standard || takeover != nil || shownReceipt != nil || wideChip != nil || hasPassingStatus
+            || typing.quickType.isPinned
             || (typing.isSentenceMode && offersSentences)
     }
 
@@ -1288,7 +1312,8 @@ public struct YapKeyboardView: View {
             in: YapCommandBarLayout.Context(
                 allowsSuggestions: true, showsExtras: typing.settings.showToolbarExtras, isPrivacyLocked: privacyLockEnabled,
                 isSensitiveField: typing.policy.isRestricted, canUndo: studio.canUndo || studio.canRedo,
-                hasMathResult: studio.mathResult != nil, hasClipboard: studio.clipboardPeek != nil
+                hasMathResult: studio.mathResult != nil, hasClipboard: studio.clipboardPeek != nil,
+                offersPocket: silent.offers(.pocket), offersReply: silent.offers(.replyPad)
             ),
             size: size
         )
@@ -1300,6 +1325,7 @@ public struct YapKeyboardView: View {
         HStack(spacing: 0) {
             drawerKey
             lamps
+            silentChips
             tuckedChipKey
             GeometryReader { proxy in
                 ZStack(alignment: .topLeading) {
@@ -1344,6 +1370,10 @@ public struct YapKeyboardView: View {
             moduleChip("= \(studio.mathResult ?? "")", "Insert the Answer", identifier: "math") { studio.insertMathResult() }
         case .clipboardPeek:
             moduleChip(studio.clipboardPeek ?? "", "Insert What You Copied", identifier: "clipboard") { studio.insertPeek() }
+        case .pocket:
+            moduleButton("tray.and.arrow.up", "Pocket") { silent.perform(.pocket) }
+        case .reply:
+            moduleButton("arrowshape.turn.up.left", "Reply") { silent.perform(.replyPad) }
         }
     }
 
@@ -1697,6 +1727,8 @@ public struct YapKeyboardView: View {
                         )
                     } else {
                         Text(text)
+                            // Short for something, and left as it is for now.
+                            .underline(candidate.kind == .verbatim && typing.isProtectedToken(candidate.text), pattern: .dot)
                             .font(
                                 dress == .embossedLabelMaker
                                     ? .system(size: 13, weight: .bold, design: .monospaced) : .system(size: studio.isBarSlim ? 13 : 16)

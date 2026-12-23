@@ -65,6 +65,15 @@ sources=(
   Shared/Keyboard/YapEmojiRibbonView.swift
   Shared/Keyboard/YapEmojiSearchViews.swift
   Shared/Keyboard/YapEmojiPickerView.swift
+  Shared/Keyboard/YapSilentTypingCoordinator.swift
+  Shared/Keyboard/YapShorthandLane.swift
+  Shared/Keyboard/YapSilentReceiptStrip.swift
+  Shared/Keyboard/YapEyesFreeLane.swift
+  Shared/Keyboard/YapPocketChipViews.swift
+  Shared/Keyboard/YapReplyPadView.swift
+  Shared/Keyboard/YapBurstOverlayView.swift
+  Shared/Keyboard/YapSensorLane.swift
+  Shared/Keyboard/YapBackbeatSensor.swift
   YapKeyboard/KeyboardViewController.swift
 )
 

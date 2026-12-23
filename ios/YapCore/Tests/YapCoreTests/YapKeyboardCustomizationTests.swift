@@ -603,7 +603,8 @@ final class YapKeyboardCustomizationTests: XCTestCase {
 
     func testTheBarIsTheUsersToArrange() throws {
         var bar = YapCommandBarLayout()
-        let everything = YapCommandBarLayout.Context(canUndo: true, hasMathResult: true, hasClipboard: true)
+        let everything = YapCommandBarLayout.Context(
+            canUndo: true, hasMathResult: true, hasClipboard: true, offersPocket: true, offersReply: true)
         XCTAssertEqual(bar.visibleModules(in: everything), [.mic, .suggestions, .snippets, .catchUp], "as it always was")
         for module in YapCommandBarModule.allCases { bar.set(module, isOn: true) }
         bar.move(.toneDial, to: 0)
@@ -628,7 +629,7 @@ final class YapKeyboardCustomizationTests: XCTestCase {
         // A module this build has never heard of goes, and one that is missing is put last, off.
         let other = try JSONDecoder().decode(
             YapCommandBarLayout.self, from: Data(#"{"slots":[{"module":"hologram","isOn":true},{"module":"catchUp","isOn":true}]}"#.utf8))
-        XCTAssertEqual(other.slots.count, 9)
+        XCTAssertEqual(other.slots.count, 11)
         XCTAssertEqual(other.visibleModules(in: everything), [.catchUp])
     }
 
@@ -1295,7 +1296,8 @@ final class YapKeyboardCustomizationTests: XCTestCase {
                 darkroom: YapDarkroomSchedule(isEnabled: true, startMinute: 5), closesShutterWhenLocked: true),
             fusion: YapVoiceFusionConfig(
                 modifiers: YapVoiceModifierMap(isEnabled: true, [.code: .none]), speakToPick: true, tone: .bullets, blend: 0.4,
-                landing: .proofStrip, micCap: .warmthLampRing))
+                landing: .proofStrip, micCap: .warmthLampRing),
+            silent: YapSilentTypingConfig().switched(on: true))
     }
 
     func testTheWholeStudioIsSavedAndReadBack() throws {
