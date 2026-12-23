@@ -109,6 +109,7 @@ enum SyncLedgerError: LocalizedError, Equatable {
     case notPutBack([String])
     case unreadableVoices
     case unsaved
+    case leftovers
 
     var errorDescription: String? {
         switch self {
@@ -123,6 +124,7 @@ enum SyncLedgerError: LocalizedError, Equatable {
             "it could not be done in full, and \(items.joined(separator: ", ")) could not be put back either; decide about it again"
         case .unreadableVoices: "the Voice IDs on this Mac cannot be read, so nothing was changed"
         case .unsaved: "the sync ledger could not be written"
+        case .leftovers: "old copies in Sync History could not be deleted, so it stays closed until they can be"
         }
     }
 }
@@ -526,13 +528,13 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     /// the line is gone or cannot be read. Nothing would ever say that it is too old, or whose voice
     /// is in it. So does what a crash left half written.
     private func removeOrphans(keeping receipts: [SyncReceipt], in folder: Int32) throws {
-        guard let names = NoFollowFile.names(in: folder) else { throw SyncLedgerError.unsaved }
+        guard let names = NoFollowFile.names(in: folder) else { throw SyncLedgerError.leftovers }
         let kept = Set(receipts.map { Self.contentName($0.syncId) })
         var isDone = true
         for name in names where !kept.contains(name) && Self.isContent(name) {
             if !NoFollowFile.remove(name, in: folder) { isDone = false }
         }
-        guard isDone else { throw SyncLedgerError.unsaved }
+        guard isDone else { throw SyncLedgerError.leftovers }
     }
 
     /// Named by `contentName`, or by `NoFollowFile` while it is written. The caller has the lock, so
@@ -618,11 +620,16 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     }
 
     /// The syncs of the last thirty days, oldest first. Older ones are taken out of the ledger on
-    /// the way, with what is kept for no sync at all, and are not returned even when that fails.
+    /// the way, with what is kept for no sync at all.
+    ///
+    /// Throws while any such copy cannot be deleted: the ledger is not used on top of private things
+    /// nobody knows are there. Every use tries again.
     private func recent(in folder: Int32) throws -> [SyncReceipt] {
         let all = try replay(in: folder), recent = all.filter { !isExpired($0) }
+        // When this fails, a copy it did not get to is kept for none of `recent`, and is told of below.
+        // Lines alone that stay have nothing in them of what was synced, and are not returned.
         if recent.count != all.count { try? drop(Set(all.filter(isExpired).map(\.syncId)), in: folder) }
-        try? removeOrphans(keeping: recent, in: folder)
+        try removeOrphans(keeping: recent, in: folder)
         return recent
     }
 
@@ -650,10 +657,9 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     func forgetVoices(of sessions: Set<String>, stamp: String) throws {
         guard !sessions.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return }
         try locked { folder in
-            let recent = try recent(in: folder)
-            // Told of here, unlike there: voices would be left in them.
-            try removeOrphans(keeping: recent, in: folder)
-            for receipt in recent where receipt.items.contains(where: \.kind.isPerson) {
+            // One copy that cannot be deleted is no reason to leave voices in the others.
+            let cleaning = Result { try removeExpired(in: folder) }
+            for receipt in try replay(in: folder) where !isExpired(receipt) && receipt.items.contains(where: \.kind.isPerson) {
                 let before = content(of: receipt.syncId, in: folder)
                 var after = before
                 for item in receipt.items where item.kind.isPerson {
@@ -667,6 +673,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 guard NoFollowFile.replace(Self.contentName(receipt.syncId), in: folder, with: try Self.encoder.encode(after))
                 else { throw SyncLedgerError.unsaved }
             }
+            try cleaning.get()
         }
     }
 
@@ -695,7 +702,8 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     ///   - accepted: the user picked these items by hand. Without it, people and words from another
     ///     person's Mac are held.
     ///   - patience: how long to wait for another process that is using the ledger.
-    ///   - removingExpired: false leaves `removeExpiredContent` to the caller, who is in a hurry.
+    ///   - removingExpired: first, so that nothing is changed when it cannot be done. False leaves
+    ///     `removeExpiredContent` to the caller, who is in a hurry.
     ///   - applying: makes the change, once the receipt is written. Also called when there is nothing
     ///     to write one for. When it throws, the receipt goes too.
     @discardableResult
@@ -712,8 +720,8 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         return try locked(patience: patience) { folder in
             let held = peer.trust == .otherPeer && !accepted
             var fresh = items
+            let known = held || removingExpired ? try recent(in: folder) : []
             if held {
-                let known = try recent(in: folder)
                 let offered = Set(known.filter { $0.peer.id == peer.id }.flatMap(\.items).map { "\($0.id)|\($0.sourceHash)" })
                 fresh.removeAll { offered.contains("\($0.id)|\($0.sourceHash)") }
                 for i in fresh.indices { fresh[i].status = .needsReview }
@@ -751,16 +759,25 @@ final class SyncProvenanceLedger: @unchecked Sendable {
                 }
                 throw error
             }
-            if removingExpired { try? removeExpired(in: folder) }
             return receipt
         }
     }
 
     /// Deletes everything about syncs older than thirty days. Also done whenever the ledger is
     /// written or read.
-    func removeExpiredContent() {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return }
-        try? locked { try removeExpired(in: $0) }
+    ///
+    /// - Returns: false when something is left. It is then tried again at the next sync, whenever
+    ///   Sync History is opened, and every few hours.
+    @discardableResult
+    func removeExpiredContent() -> Bool {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return true }
+        do {
+            try locked { try removeExpired(in: $0) }
+            return true
+        } catch {
+            Log.info("sync history: old copies are still to be deleted (\(error.localizedDescription))")
+            return false
+        }
     }
 
     private func removeExpired(in folder: Int32) throws { _ = try recent(in: folder) }

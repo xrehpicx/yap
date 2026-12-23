@@ -446,6 +446,26 @@ final class AmbientVoiceTracesTests: XCTestCase {
         XCTAssertThrowsError(try result.get())
     }
 
+    func testNoAnswerLeavesWhenTheVaultShutsWhileVoicesAreTaken() async throws {
+        let (host, joiner) = try await connected(), root = root, card = review().outgoing[0]
+        let ledger = SyncProvenanceLedger.forMeetings(root), told = expectation(description: "told")
+        told.isInverted = true
+        // Shut from the moment the cards are in the ledger, and so not yet when they arrive.
+        let serving = Task {
+            try await VoiceprintSyncEngine.serve(
+                channel: host, peerName: "Ana’s Mac", root: root, idleTimeout: 5, isShut: { (try? ledger.history().isEmpty) == false }
+            ) { _ in told.fulfill() }
+        }
+        do {
+            let answer = try await VoiceprintSyncEngine.push([card], channel: joiner)
+            XCTFail("a locked Mac answered \(answer)")
+        } catch {}
+        let result = await serving.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? CollabError, .denied("People & Voices is locked.")) }
+        XCTAssertEqual(try ledger.history().map(\.status), [.needsReview], "it shut after they were taken")
+        await fulfillment(of: [told], timeout: 0.1)
+    }
+
     @MainActor
     func testRelockingClosesBothSidesAtOnceAndLeavesOtherConnectionsAlone() async throws {
         final class Line: CollabTransport, @unchecked Sendable {

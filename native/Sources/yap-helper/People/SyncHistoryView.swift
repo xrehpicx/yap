@@ -66,7 +66,7 @@ struct SyncHistorySheet: View {
     @ViewBuilder private var list: some View {
         if model.syncs.isEmpty {
             VStack(spacing: 6) {
-                Text("Nothing yet").font(.system(size: 13, weight: .semibold))
+                Text(model.isUnreadable ? "Can’t open Sync History" : "Nothing yet").font(.system(size: 13, weight: .semibold))
                 Text(model.problem ?? "When your iPhone or another Mac changes something here, it is listed here for 30 days, and can be taken back until then.")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 330)
             }

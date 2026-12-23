@@ -196,15 +196,52 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         let before = targets.readConfig()
         var after = before
         after.vocabulary.append("Yap")
-        XCTAssertThrowsError(try ledger.record(peer: phone, items: SyncLedgerDiff.config(from: before, to: after), protocolVersion: "1"))
+        XCTAssertThrowsError(try ledger.record(peer: phone, items: SyncLedgerDiff.config(from: before, to: after), protocolVersion: "1", removingExpired: false))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ledger.directory.path).filter { $0.contains("sync-") }, [])
+    }
+
+    /// A copy no receipt speaks of, which cannot be deleted though the ledger itself can be written.
+    func testWhileACopyForNoReceiptCannotBeDeletedTheLedgerStaysClosed() throws {
+        let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Yap"] }
+        let orphan = ledger.directory.appendingPathComponent("sync-\(UUID().uuidString.lowercased()).json")
+        try Data("Priya".utf8).write(to: orphan)
+        func setStuck(_ isStuck: Bool) { XCTAssertEqual(chflags(orphan.path, isStuck ? UInt32(UF_IMMUTABLE) : 0), 0) }
+        setStuck(true)
+        defer { if FileManager.default.fileExists(atPath: orphan.path) { setStuck(false) } }
+        let before = try onDisk(), config = targets.readConfig()
+
+        var applied = false
+        let items = SyncLedgerDiff.config(from: Config(), to: { var c = Config(); c.vocabulary = ["Lyla"]; return c }())
+        XCTAssertFalse(items.isEmpty)
+        let uses: [(String, () throws -> Void)] = [
+            ("read", { _ = try self.ledger.history() }), ("shown", { _ = try self.ledger.show(receipt.syncId) }),
+            ("reverted", { try self.ledger.revert(receipt.syncId, items: nil, targets: self.targets) }),
+            ("sealed", { try self.ledger.forgetVoices(of: ["amb-1"], stamp: "") }),
+            ("written", { try self.ledger.record(peer: self.phone, items: items, protocolVersion: "1") { applied = true } }),
+        ]
+        for (name, use) in uses {
+            XCTAssertThrowsError(try use(), name) { XCTAssertEqual($0 as? SyncLedgerError, .leftovers, name) }
+        }
+        XCTAssertFalse(ledger.removeExpiredContent())
+        // Nor was anything done on the way.
+        XCTAssertFalse(applied)
+        XCTAssertEqual(targets.readConfig(), config)
+        XCTAssertEqual(try onDisk(), before)
+        let offer = VoiceprintSyncEngine.receive([card("Sam", 1)], from: mac, accepted: true, root: root, ledger: ledger)
+        XCTAssertEqual(offer.skipped, ["Sam"])
+        XCTAssertTrue(people.isEmpty)
+
+        setStuck(false)
+        XCTAssertTrue(ledger.removeExpiredContent())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+        XCTAssertEqual(try ledger.history().map(\.syncId), [receipt.syncId])
     }
 
     func testReceiptsThatCannotBeDeletedYetAreNotShownAndGoLater() throws {
         let receipt = try syncConfig(from: phone) { $0.vocabulary = ["Yap"] }
         clock.now += 31 * 86_400
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ledger.directory.path)
-        XCTAssertEqual(try ledger.history(), [])
+        XCTAssertThrowsError(try ledger.history()) { XCTAssertEqual($0 as? SyncLedgerError, .leftovers) }
         XCTAssertNotNil(try onDisk()["\(receipt.syncId).json"])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ledger.directory.path)
         XCTAssertEqual(try ledger.history(), [])

@@ -481,6 +481,8 @@ final class SyncHistoryModel: ObservableObject {
     private let queue = DispatchQueue(label: "yap.sync-history", qos: .userInitiated)
     private var generation = 0
     private var isOpen = false
+    /// `problem` is that the ledger could not be read, and goes when it can be.
+    private(set) var isUnreadable = false
 
     init(ledger: SyncProvenanceLedger = SyncProvenanceLedger(), targets: SyncLedgerTargets = .files(), gate: PeoplePrivacyGate) {
         self.ledger = ledger
@@ -496,7 +498,7 @@ final class SyncHistoryModel: ObservableObject {
         generation &+= 1
         syncs = []
         asking = nil
-        problem = nil
+        (isUnreadable, problem) = (false, nil)
         isWorking = false
     }
 
@@ -524,9 +526,13 @@ final class SyncHistoryModel: ObservableObject {
         guard asked == generation, !gate.isShut else { return }
         switch read {
         case .success(let read):
+            if isUnreadable { (isUnreadable, problem) = (false, nil) }
             let syncs = SyncHistoryFormat.joined(read)
             if syncs != self.syncs { self.syncs = syncs }
-        case .failure(let error): problem = error.localizedDescription
+        case .failure(let error):
+            (isUnreadable, problem) = (true, error.localizedDescription)
+            // Nothing can be decided about them either.
+            syncs = []
         }
     }
 

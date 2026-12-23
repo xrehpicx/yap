@@ -91,6 +91,26 @@ final class SyncHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testItSaysThatAnOldCopyCannotBeDeletedAndOpensOnceItCan() async throws {
+        let receipt = try receive("Cheers, Raj")
+        let model = SyncHistoryModel(ledger: ledger, targets: targets, gate: PeoplePrivacyGate(isScreenLocked: false, observing: false))
+        await model.reloadNow()
+        XCTAssertEqual(model.syncs.map(\.syncId), [receipt.syncId])
+        let orphan = ledger.directory.appendingPathComponent("sync-orphan.json")
+        try Data("Priya".utf8).write(to: orphan)
+        XCTAssertEqual(chflags(orphan.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(orphan.path, 0) }
+        await model.reloadNow()
+        XCTAssertTrue(model.isUnreadable && model.syncs.isEmpty)
+        XCTAssertEqual(model.problem, SyncLedgerError.leftovers.localizedDescription)
+        XCTAssertEqual(chflags(orphan.path, 0), 0)
+        await model.reloadNow()
+        XCTAssertFalse(model.isUnreadable)
+        XCTAssertNil(model.problem)
+        XCTAssertEqual(model.syncs.map(\.syncId), [receipt.syncId])
+    }
+
+    @MainActor
     func testTheModelAsksAndALockEmptiesIt() async throws {
         config.snippets["sig"] = "Best, Raj"
         let receipt = try receive("Cheers, Raj")

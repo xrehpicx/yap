@@ -273,7 +273,8 @@ enum VoiceprintSyncEngine {
     /// Host side: answers list/push requests until the joiner finishes or disconnects.
     ///
     /// - Parameter isShut: whether People & Voices is locked here. Asked about every request, and
-    ///   once more before voices leave: a connection made while it was open stays only that long.
+    ///   once more before each answer leaves, as an answer has names in it too: a connection made
+    ///   while it was open stays only that long.
     static func serve(
         channel: CollabSecureChannel,
         peerName: String,
@@ -301,6 +302,8 @@ enum VoiceprintSyncEngine {
                 // Nobody on this Mac asked for them.
                 let result = receive(
                     cards, from: SyncPeer(id: peerId ?? "mac:\(peerName)", name: peerName, kind: .mac), accepted: false, root: root)
+                // It may have been locked meanwhile. What was held stays held, and nobody is told.
+                try await checkIsOpen()
                 try await channel.send(.voiceprintResponse(.pushResult(result)))
                 await onApplied?(result)
             case .voiceprintRequest(.finish):
