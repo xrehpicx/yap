@@ -3725,7 +3725,10 @@ final class AmbientRecordingController: @unchecked Sendable {
         // and the call still fails (a readable file that would not go).
         let key = io.vaultDEK ?? (AmbientVault.isSessionEncrypted(in: dir) ? nil : SymmetricKey(size: .bits256))
         do {
-            io.vaultDEK = try AmbientVault.sealSession(in: dir, doc: doc, existingDEK: key, backend: vaultBackend)
+            // Slides are caught in meetings alone (`MeetingCaptureSignal`), never in an episode. One that
+            // cannot be placed is another recording's, and no reason to lose this one.
+            io.vaultDEK = try AmbientVault.sealSession(
+                in: dir, doc: doc, existingDEK: key, backend: vaultBackend, cannotOwnSlides: true)
             io.holdsPreVaultTranscript = false
             return nil
         } catch {

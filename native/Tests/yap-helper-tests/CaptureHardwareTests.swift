@@ -544,6 +544,163 @@ final class CaptureHardwareTests: XCTestCase {
         XCTAssertNotNil(CaptureHardwarePack.message(swept))
     }
 
+    private func assertNotSealed(
+        _ live: MeetingCaptureSignal.Live, _ why: String, line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try sealSession(live, SoftwareVaultBackend()), why, line: line) {
+            XCTAssertEqual($0 as? AmbientLocalAttachmentError, .slideNotSealed, why, line: line)
+        }
+        XCTAssertFalse(AmbientVault.isSessionEncrypted(in: live.directory), why, line: line)
+    }
+
+    /// Astra P1: a sidecar nobody can read says nothing of whose picture is beside it.
+    func testASessionIsNotSealedBesideAPictureNobodyCanPlace() throws {
+        let live = try meeting("sealed-1")
+        let slide = try keep("Zanzibar merger", in: live)
+        let picture = try Data(contentsOf: slide.fileURL)
+        let sidecar = slidesRoot.appendingPathComponent("\(slide.id).meta.json")
+        let told = try Data(contentsOf: sidecar)
+
+        XCTAssertEqual(chmod(sidecar.path, 0), 0)
+        assertNotSealed(live, "a sidecar that may not be read")
+        XCTAssertEqual(chmod(sidecar.path, 0o600), 0)
+        for (damaged, why) in [(Data("{".utf8), "cut short"), (Data(), "empty"), (Data(repeating: 0x20, count: 70_000), "too long")] {
+            try damaged.write(to: sidecar)
+            assertNotSealed(live, why)
+        }
+        try FileManager.default.removeItem(at: sidecar)
+        assertNotSealed(live, "no sidecar at all")
+        XCTAssertEqual(try Data(contentsOf: slide.fileURL), picture, "it may be anybody's, so it stays")
+
+        // Told of under another extension, and a picture that is not even named by Yap.
+        let text = try XCTUnwrap(String(data: told, encoding: .utf8))
+        try Data(text.replacingOccurrences(of: #""fileExtension":"jpg""#, with: #""fileExtension":"png""#).utf8).write(to: sidecar)
+        assertNotSealed(live, "a picture its sidecar does not tell of")
+        try told.write(to: sidecar)
+        let loose = slidesRoot.appendingPathComponent("copy of a slide.jpeg")
+        try picture.write(to: loose)
+        assertNotSealed(live, "a picture named for nothing")
+        try FileManager.default.removeItem(at: loose)
+
+        // What was never an attachment, and what can be placed elsewhere, is in nobody's way.
+        try picture.write(to: slidesRoot.appendingPathComponent(".\(UUID().uuidString).partial"))
+        try Data("x".utf8).write(to: slidesRoot.appendingPathComponent("notes.txt"))
+        let other = try keep("Lunch menu", in: try meeting("open-1"))
+        try sealSession(live, SoftwareVaultBackend())
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: live.directory))
+        let all = try everything()
+        XCTAssertNil(all.range(of: Data("Zanzibar".utf8)))
+        XCTAssertNil(all.range(of: picture))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.fileURL.path))
+    }
+
+    /// The recorder deletes an episode it cannot seal, and an episode has no slides: somebody else's
+    /// stray picture must not cost one. A slide that is known to be its own still stops it.
+    func testALiveEpisodeIsNotLostToSomebodyElsesPicture() throws {
+        func sealEpisode(_ live: MeetingCaptureSignal.Live) throws {
+            try AmbientVault.sealSession(
+                in: live.directory, backend: SoftwareVaultBackend(), forgettingVoices: false, slidesRoot: slidesRoot,
+                cannotOwnSlides: true)
+        }
+        let live = try meeting("episode-1"), own = try meeting("episode-2")
+        let slide = try keep("Zanzibar merger", in: own)
+        let stray = slidesRoot.appendingPathComponent("\(UUID().uuidString).jpg")
+        try Data("x".utf8).write(to: stray)
+        assertNotSealed(live, "whoever could own it is not sealed")
+        try sealEpisode(live)
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: live.directory))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stray.path))
+        XCTAssertEqual(chmod(slide.fileURL.path, 0), 0)
+        XCTAssertThrowsError(try sealEpisode(own))
+        XCTAssertFalse(AmbientVault.isSessionEncrypted(in: own.directory))
+
+        // Only the live recorder says so, and only a meeting is told to the catcher.
+        let sources = "Meeting/"
+        XCTAssertTrue(try source(sources + "AmbientRecordingController.swift").contains("cannotOwnSlides: true"))
+        XCTAssertFalse(try source(sources + "AmbientRecordingController.swift").contains("MeetingCaptureSignal.shared"))
+        XCTAssertFalse(try source(sources + "AmbientTimelineView.swift").contains("cannotOwnSlides"))
+    }
+
+    func testASessionIsNotSealedWhenTheSlidesCannotBeListed() throws {
+        let live = try meeting("sealed-1")
+        try keep("Zanzibar merger", in: live)
+        XCTAssertEqual(chmod(slidesRoot.path, 0o300), 0)
+        defer { chmod(slidesRoot.path, 0o700) }
+        assertNotSealed(live, "a folder that cannot be listed")
+        XCTAssertEqual(sweep(SoftwareVaultBackend()), .init(), "nothing is sealed, so there is nothing to tell")
+        try seal(live)
+        let swept = sweep(SoftwareVaultBackend())
+        XCTAssertEqual(swept, .init(isUnread: true))
+        XCTAssertNotNil(CaptureHardwarePack.message(swept))
+        XCTAssertEqual(chmod(slidesRoot.path, 0o700), 0)
+        XCTAssertEqual(sweep(SoftwareVaultBackend()), .init(sealed: 1))
+        // No slide was ever caught: no folder, and nothing in the way.
+        try FileManager.default.removeItem(at: slidesRoot)
+        try sealSession(try meeting("sealed-2"), SoftwareVaultBackend())
+    }
+
+    /// At launch the same is told and not passed over, and not deleted: it may be an open meeting's.
+    func testTheSweepTellsOfPicturesNobodyCanPlace() throws {
+        let live = try meeting("sealed-1")
+        let slide = try keep("Zanzibar merger", in: live)
+        try Data("{".utf8).write(to: slidesRoot.appendingPathComponent("\(slide.id).meta.json"))
+        XCTAssertEqual(sweep(SoftwareVaultBackend()), .init())
+        try seal(live)
+        for _ in 0..<2 {
+            let swept = sweep(SoftwareVaultBackend())
+            XCTAssertEqual(swept, .init(unplaced: 1))
+            XCTAssertNotNil(CaptureHardwarePack.message(swept))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: slide.fileURL.path))
+    }
+
+    /// Astra P1: a picture that will not go keeps its sidecar, so trying again finds it again.
+    func testAPictureThatWillNotGoStopsEveryTry() throws {
+        let live = try meeting("sealed-1")
+        let slide = try keep("Zanzibar merger", in: live)
+        let picture = try Data(contentsOf: slide.fileURL)
+        let sidecar = slidesRoot.appendingPathComponent("\(slide.id).meta.json")
+        XCTAssertEqual(chflags(slide.fileURL.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(slide.fileURL.path, 0) }
+        for _ in 0..<3 {
+            assertNotSealed(live, "the picture is still there")
+            XCTAssertEqual(try Data(contentsOf: slide.fileURL), picture)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path), "it still says whose it is")
+            XCTAssertEqual(records().count, 2, "one sealed copy, however often it is tried")
+        }
+        XCTAssertFalse(AmbientLocalAttachmentStore.remove(id: slide.id, root: slidesRoot))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+
+        // The same at launch, with a key and without one.
+        try seal(live)
+        XCTAssertEqual(sweep(SoftwareVaultBackend()), .init(readable: 1))
+        XCTAssertEqual(sweep(NoSlideKey()), .init(readable: 1))
+        try FileManager.default.removeItem(at: AmbientVault.envelopeURL(in: live.directory))
+
+        // An older Yap took the sidecar and left the picture.
+        try FileManager.default.removeItem(at: sidecar)
+        assertNotSealed(live, "only the picture is left")
+        XCTAssertEqual(chflags(slide.fileURL.path, 0), 0)
+        try sealSession(live, SoftwareVaultBackend())
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: live.directory))
+        let all = try everything()
+        XCTAssertNil(all.range(of: picture))
+        XCTAssertNil(all.range(of: Data("Zanzibar".utf8)))
+        XCTAssertEqual(records().count, 1)
+    }
+
+    /// Being marked as locked is not enough: the picture must be the drawn one.
+    func testALockedSlideThatStillShowsItsPictureStopsTheSealing() throws {
+        let live = try meeting("sealed-1")
+        let slide = try keep("Zanzibar merger", in: live)
+        let vault = slidesRoot.appendingPathComponent(".\(slide.id).vault.json")
+        try Data("{}".utf8).write(to: vault)
+        assertNotSealed(live, "a lock nobody can read, beside the picture")
+        try FileManager.default.removeItem(at: vault)
+        try sealSession(live, SoftwareVaultBackend())
+        XCTAssertNil(try everything().range(of: Data("Zanzibar".utf8)))
+    }
+
     private struct NoSlideKey: AmbientVaultKeyBackend {
         var isHardwareBacked: Bool { false }
         var isAvailable: Bool { false }

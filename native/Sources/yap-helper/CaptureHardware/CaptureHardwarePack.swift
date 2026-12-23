@@ -44,6 +44,12 @@ final class CaptureHardwarePack: MacSystemPack {
         if swept.readable > 0 {
             return ("A locked recording has readable slides", "Yap could neither encrypt nor delete \(swept.readable) of them")
         }
+        if swept.isUnread {
+            return ("Slides of locked recordings were not checked", "Yap could not read its attachments folder")
+        }
+        if swept.unplaced > 0 {
+            return ("A locked recording may have readable slides", "Yap can’t tell whose \(swept.unplaced) of its attachments are")
+        }
         guard swept.removed > 0 else { return nil }
         return ("Slides of a locked recording were deleted", "Yap could not encrypt \(swept.removed) of them")
     }

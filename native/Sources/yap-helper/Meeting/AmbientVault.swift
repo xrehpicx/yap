@@ -621,6 +621,7 @@ enum AmbientVault {
     ///
     /// The slides caught during it are sealed as well, or it throws and the folder is not sealed.
     /// They are looked for in `slidesRoot`, by default only for a folder of this Mac's own meetings.
+    /// A picture there that cannot be placed stops it too, unless this recording `cannotOwnSlides`.
     ///
     /// - Parameter forgettingVoices: false leaves what it taught about voices to the caller, who
     ///   seals many and calls `AmbientVoiceTraces.sweep` after the last.
@@ -631,7 +632,8 @@ enum AmbientVault {
         existingDEK: SymmetricKey? = nil,
         backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared,
         forgettingVoices: Bool = true,
-        slidesRoot: URL? = nil
+        slidesRoot: URL? = nil,
+        cannotOwnSlides: Bool = false
     ) throws -> SymmetricKey {
         let folder = try SessionFolder(dir)
         let isInMeetings = dir.deletingLastPathComponent().standardizedFileURL == MeetingStore.rootDirectory.standardizedFileURL
@@ -680,7 +682,8 @@ enum AmbientVault {
             // With the envelope there no new slide is kept (`keepSlide`), and nothing readable has gone yet.
             if isNewlySealed, let slides = slidesRoot ?? (isInMeetings ? AmbientLocalAttachmentStore.rootDirectory : nil) {
                 try AmbientLocalAttachmentStore.sealSlides(
-                    of: [sessionId, dir.lastPathComponent], root: slides, backend: backend)
+                    of: [sessionId, dir.lastPathComponent], cannotOwnSlides: cannotOwnSlides, root: slides,
+                    backend: backend)
             }
             // Redacted summary.json: the timeline slot shows time & duration with zero leaked content.
             if let loadedDoc {
