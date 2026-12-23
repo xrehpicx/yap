@@ -487,14 +487,13 @@ final class YapCameraLensAndSyncTests: XCTestCase {
     }
 
     func testUndoStaysUpLongEnoughToReachAndAPhotoWaitsBeforeItGoes() {
-        XCTAssertEqual(YapCaptureUndo.savedDuration, 6)
+        XCTAssertEqual(YapCaptureUndo.savedDuration, 4)
         XCTAssertEqual(YapCaptureUndo.undoneDuration, 1.8)
-        XCTAssertEqual(YapCaptureUndo.savedDuration(voiceOverRunning: false), 6)
+        XCTAssertEqual(YapCaptureUndo.savedDuration(voiceOverRunning: false), 4)
         XCTAssertGreaterThan(YapCaptureUndo.savedDuration(voiceOverRunning: true), 6)
-        // A photo goes to the Mac two seconds after it was taken: an Undo before that
-        // has nothing to take back, and one after it still has four seconds to be tapped.
-        XCTAssertEqual(YapCaptureUndo.uploadDelay, 2)
-        XCTAssertLessThan(YapCaptureUndo.uploadDelay, YapCaptureUndo.savedDuration)
+        // A photo goes nowhere while the pill is up (`YapCaptureHold`), so Undo and Lock never
+        // have anything to take back.
+        XCTAssertGreaterThanOrEqual(YapCaptureUndo.uploadDelay, YapCaptureUndo.savedDuration)
     }
 
     // MARK: - How the Cameras Are Wired
@@ -614,16 +613,19 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertFalse(camera.contains("reviewID"))
 
         // Saved as the shutter is pressed, with where it went.
-        let save = block(in: camera, from: "private func save(_ photoData: Data) {")
-        XCTAssertTrue(save.contains("await visual.capture(photoData: photoData, kind: kind)"))
+        let save = block(in: camera, from: "private func save(_ photoData: Data, flattensPage: Bool) {")
+        XCTAssertTrue(save.contains("photoData: photoData, kind: kind, flattensPage: flattensPage, undoFor: seconds"))
         XCTAssertTrue(save.contains("visual.captureDestinationLabel(for: kind)"))
         XCTAssertTrue(save.contains(".saved(id: moment.id, destination: destination)"))
 
-        // The pill: thumbnail, "Saved", Undo.
+        // The pill: thumbnail, "Saved to Ambient", Undo, Lock.
         let pill = block(in: camera, from: "private struct YapCaptureUndoPill: View {")
         XCTAssertTrue(pill.contains("YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)"))
-        XCTAssertTrue(pill.contains("Text(\"Saved\")"))
-        XCTAssertTrue(pill.contains("Text(\"Undo\")"))
+        XCTAssertTrue(pill.contains("Text(\"Saved to \\(destination)\")"))
+        XCTAssertTrue(camera.contains("private static let ordinaryPlace = \"Ambient\""))
+        XCTAssertTrue(pill.contains("key(\"Undo\", filled: true)"))
+        XCTAssertTrue(pill.contains("key(\"Lock\", filled: false)"))
+        XCTAssertTrue(pill.contains(".accessibilityIdentifier(\"camera_lock_button\")"))
         XCTAssertTrue(pill.contains(".accessibilityIdentifier(\"camera_undo_button\")"))
         // Its thumbnail opens the photo, where the caption, the cover switch, the text
         // and Delete are.
@@ -690,7 +692,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         let takenBack = try XCTUnwrap(delete.range(of: "mediaSync.deleteRemote(moment: current)"))
         XCTAssertLessThan(removed.lowerBound, takenBack.lowerBound)
 
-        // A new photo goes after two seconds, read or not.
+        // A new photo goes after its wait, read or not, and not before its pill is gone.
         XCTAssertTrue(service.contains("static let uploadDelayAfterCapture: TimeInterval = YapCaptureUndo.uploadDelay"))
         XCTAssertEqual(
             service.components(separatedBy: "mediaSync.uploadPendingSoon(after: Self.uploadDelayAfterCapture, reason: .afterCapture)").count - 1,

@@ -81,11 +81,14 @@ public final class YapCameraLaunchRequests {
 
     private var handler: (() -> Void)?
     public private(set) var hasPendingRequest = false
+    /// The surface the last request was for.
+    public private(set) var requestedSurface: YapCameraSurface = .capture
 
     public init() {}
 
     /// Opens the camera now, or as soon as the app is ready to.
-    public func open() {
+    public func open(_ surface: YapCameraSurface = .capture) {
+        requestedSurface = surface
         if let handler {
             handler()
         } else {

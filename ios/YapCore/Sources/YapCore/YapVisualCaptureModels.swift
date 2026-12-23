@@ -97,6 +97,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var macReceipt: YapMediaReceipt?
     /// The clip, when this moment is a video. `imageFilename` is then its poster frame.
     public var video: YapVisualVideo?
+    /// The page found in the photo, and its other picture: the original of a flat page, or
+    /// the flat page of an original.
+    public var page: YapVisualPage?
+    /// The blocks painted over the photo. `imageFilename` has them in its pixels already.
+    public var redaction: YapRedactionRecipe?
+    /// What of this moment is in the vault: all of it when it is locked, the photo from
+    /// before the blocks when it is redacted.
+    public var protection: YapVisualProtection?
 
     public init(
         id: UUID = UUID(),
@@ -113,6 +121,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         syncedToMacAt: Date? = nil,
         macReceipt: YapMediaReceipt? = nil,
         video: YapVisualVideo? = nil,
+        page: YapVisualPage? = nil,
+        redaction: YapRedactionRecipe? = nil,
+        protection: YapVisualProtection? = nil,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -132,11 +143,15 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         self.syncedToMacAt = syncedToMacAt.map(YapMediaTimestamp.rounded)
         self.macReceipt = macReceipt
         self.video = video
+        self.page = page
+        self.redaction = redaction
+        self.protection = protection
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, capturedAt, kind, imageFilename, dateKey, meetingId, caption, ocrText, useAsDayCover
         case dominantPalette, uploadId, syncedToMacAt, macReceipt, video
+        case page, redaction, protection
     }
 
     /// A record with a field missing or unreadable keeps the rest.
@@ -166,6 +181,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         // A clip whose record names a file that is not a clip's is a photo: its poster.
         let clip = try? c.decodeIfPresent(YapVisualVideo.self, forKey: .video)
         video = clip.flatMap { YapVisualVideo.isValidFilename($0.filename) ? $0 : nil }
+        let found = try? c.decodeIfPresent(YapVisualPage.self, forKey: .page)
+        page = found.flatMap { Self.isValidImageFilename($0.otherFilename) ? $0 : nil }
+        redaction = try? c.decodeIfPresent(YapRedactionRecipe.self, forKey: .redaction)
+        if c.contains(.protection) {
+            // A lock that cannot be read is a lock: nothing of the moment is shown.
+            protection = (try? c.decodeIfPresent(YapVisualProtection.self, forKey: .protection))
+                ?? YapVisualProtection(isLocked: true)
+        }
     }
 
     /// The two times are written as `YapMediaTimestamp` writes them, with their milliseconds,
@@ -188,6 +211,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         try c.encodeIfPresent(syncedToMacAt.map(YapMediaTimestamp.string(from:)), forKey: .syncedToMacAt)
         try c.encodeIfPresent(macReceipt, forKey: .macReceipt)
         try c.encodeIfPresent(video, forKey: .video)
+        try c.encodeIfPresent(page, forKey: .page)
+        try c.encodeIfPresent(redaction, forKey: .redaction)
+        try c.encodeIfPresent(protection, forKey: .protection)
     }
 
     /// A video clip, not a photo.
@@ -195,11 +221,22 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         video != nil
     }
 
-    /// Whether this moment goes to the paired Mac. A photo does. A clip stays on this
-    /// iPhone: the Mac takes a JPEG of at most 2 MB (`POST /v1/media`), and a clip is
-    /// neither.
+    /// Locked with Face ID. Its photo, its clip and its words are in the vault, and the
+    /// record has none of them.
+    public var isLocked: Bool {
+        protection?.isLocked ?? false
+    }
+
+    /// Blocks were painted over it.
+    public var isRedacted: Bool {
+        redaction?.isEmpty == false
+    }
+
+    /// Whether this moment goes to the paired Mac. A photo does, unless it is locked. A clip
+    /// stays on this iPhone: the Mac takes a JPEG of at most 2 MB (`POST /v1/media`), and a
+    /// clip is neither.
     public var goesToMac: Bool {
-        !isVideo
+        !isVideo && !isLocked
     }
 
     /// The pill on it in the timeline: `Whiteboard`, or `Whiteboard Clip` for a video.
@@ -219,9 +256,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         return UUID(uuidString: String(filename.dropLast(4))) != nil
     }
 
-    /// Every file this moment has in `visual-moments/`: its photo or poster, and its clip.
+    /// Every file this moment has in `visual-moments/`: its photo or poster, its clip, the
+    /// other picture of its page, and what it has in the vault. A locked one has nothing outside
+    /// the vault, whatever its record still calls its clip; one whose lock could not be read
+    /// keeps every file there may be.
     public var filenames: [String] {
-        [imageFilename] + (video.map { [$0.filename] } ?? [])
+        if let protection, protection.isLocked, protection.photo != nil { return protection.filenames }
+        return [imageFilename] + (video.map { [$0.filename] } ?? []) + (page.map { [$0.otherFilename] } ?? [])
+            + (protection?.filenames ?? [])
     }
 
     /// The photos that were in `before` and are in `after` no longer: deleted, cleared, or
@@ -864,12 +906,19 @@ public extension YapSharedStore {
 
     /// Saves a photo and its record. The photo is written first, so a record never points at
     /// a file that is not there. Returns `false` when the photo could not be written.
+    ///
+    /// - Parameter otherJPEG: the other picture of its page (`YapVisualPage.otherFilename`).
     @discardableResult
-    func addVisualMoment(_ moment: YapVisualMoment, jpegData: Data) -> Bool {
+    func addVisualMoment(_ moment: YapVisualMoment, jpegData: Data, otherJPEG: Data? = nil) -> Bool {
         guard !jpegData.isEmpty, YapVisualMoment.isValidImageFilename(moment.imageFilename) else { return false }
+        var moment = moment
+        if otherJPEG?.isEmpty ?? true { moment.page = nil }
         do {
             let saved: Void? = try withSubfolder(Self.visualMomentsDirectoryName, creating: true) {
                 try $0.save(jpegData, as: moment.imageFilename, replacingLinks: true)
+                if let otherJPEG, let page = moment.page, YapVisualMoment.isValidImageFilename(page.otherFilename) {
+                    try $0.save(otherJPEG, as: page.otherFilename, replacingLinks: true)
+                }
             }
             guard saved != nil else { return false }
         } catch {
@@ -906,6 +955,13 @@ public extension YapSharedStore {
         let before = moment
         change(&moment)
         moment.settleCoverKind()
+        if moment.isLocked {
+            // Text that was still being read, or a caption still being said, as the lock went
+            // on. The record of a locked moment has no words in it, whoever writes to it.
+            moment.caption = nil
+            moment.ocrText = nil
+            moment.useAsDayCover = false
+        }
         guard moment != before else { return moment }
         if !keepsSyncState {
             moment.needsUploadAgain()
@@ -1178,9 +1234,10 @@ public extension YapSharedStore {
         for moment in ranked {
             // A photo, or a clip's poster, counts against the room photos have. The clip
             // itself has room of its own: one clip is larger than every photo together.
-            let size = sizes[moment.imageFilename] ?? 0
+            let clipFiles = Set([moment.video?.filename, moment.protection?.clip].compactMap { $0 })
+            let size = moment.filenames.filter { !clipFiles.contains($0) }.reduce(0) { $0 + (sizes[$1] ?? 0) }
             var fits = survivors.count < max(0, maxCount) && bytes + size <= max(0, maxBytes)
-            let clipSize = moment.video.map { sizes[$0.filename] ?? $0.byteCount } ?? 0
+            let clipSize = moment.video.map { video in clipFiles.compactMap { sizes[$0] }.max() ?? video.byteCount } ?? 0
             if moment.isVideo {
                 fits = fits && clips < max(0, maxVideoCount) && clipBytes + clipSize <= max(0, maxVideoBytes)
             }
@@ -1205,15 +1262,14 @@ public extension YapSharedStore {
         return removed.map(\.id)
     }
 
-    /// Deletes the moment's photo or poster, and its clip.
+    /// Deletes everything the moment has here, in the vault as well.
     private func removeVisualMomentImage(_ moment: YapVisualMoment) {
-        removeVisualMomentFiles(
-            [moment.imageFilename].filter(YapVisualMoment.isValidImageFilename)
-                + [moment.video?.filename].compactMap { $0 }.filter(YapVisualVideo.isValidFilename)
-        )
+        removeVisualMomentFiles(moment.filenames.filter {
+            YapVisualMoment.isValidImageFilename($0) || YapVisualVideo.isValidFilename($0) || YapVisualProtection.isValidFilename($0)
+        })
     }
 
-    private func removeVisualMomentFiles(_ names: [String]) {
+    internal func removeVisualMomentFiles(_ names: [String]) {
         guard !names.isEmpty else { return }
         _ = try? withSubfolder(Self.visualMomentsDirectoryName) { folder in
             for name in names { try? folder.removeAll(name) }
@@ -1318,8 +1374,13 @@ public extension YapLocalVibesBuilder {
         var copy = snapshot
         var lockedArtwork = Set<String>()
         var lockedDays = Set<String>()
+        // The Mac's cover of a day is still the photo as it was, until the Mac has dropped it or
+        // taken the one with blocks in its place.
+        for moment in moments where moment.isLocked || (moment.isRedacted && !moment.isSyncedToMac) {
+            if let artwork = moment.macReceipt?.coverArtworkId { lockedArtwork.insert(artwork) }
+        }
         if privacyLockEnabled {
-            lockedArtwork = privateCoverArtworkIDs
+            lockedArtwork.formUnion(privateCoverArtworkIDs)
             for day in privateCoverDays {
                 lockedDays.formUnion(day.dayKeys(calendar: calendar))
             }
@@ -1726,6 +1787,9 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
     public var caption: String?
     public var ocrText: String?
     public var useAsDayCover: Bool
+    /// The picture has blocks painted over it, and the text is what they leave. Only sent when
+    /// it is so. A locked photo has nothing to say here: it is not sent.
+    public var isRedacted: Bool?
     public var mimeType: String
     public var imageBase64: String
 
@@ -1744,6 +1808,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         caption: String? = nil,
         ocrText: String? = nil,
         useAsDayCover: Bool = false,
+        isRedacted: Bool? = nil,
         mimeType: String = YapMediaUploadRequest.jpegMimeType,
         imageBase64: String
     ) {
@@ -1755,6 +1820,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         self.caption = caption
         self.ocrText = ocrText
         self.useAsDayCover = useAsDayCover
+        self.isRedacted = isRedacted
         self.mimeType = mimeType
         self.imageBase64 = imageBase64
     }
@@ -1769,6 +1835,7 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
             caption: moment.trimmedCaption.map { String($0.prefix(Self.maxCaptionCharacters)) },
             ocrText: moment.trimmedOCRText.map { String($0.prefix(YapVisualOCRText.maxCharacters)) },
             useAsDayCover: moment.useAsDayCover,
+            isRedacted: moment.isRedacted ? true : nil,
             imageBase64: jpegData.base64EncodedString()
         )
     }

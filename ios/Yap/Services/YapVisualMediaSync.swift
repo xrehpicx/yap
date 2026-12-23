@@ -48,6 +48,9 @@ final class YapVisualMediaSync {
     var extraHost: () -> String = { "" }
     /// A photo was marked as sent, or the Mac said what it did with one.
     var onRecordsChanged: (() -> Void)?
+    /// The photos whose "Saved · Undo · Lock" is still up. None of them goes, whatever else
+    /// asks for a pass meanwhile: a sync that went through, the retry of another photo.
+    var captureHold: () -> YapCaptureHold = { YapCaptureHold() }
 
     private let store: YapSharedStore
     private let client: YapVisualMediaClient
@@ -155,6 +158,23 @@ final class YapVisualMediaSync {
             takeBackPending()
         }
         return sentElsewhere
+    }
+
+    /// `id` was locked or covered while it may be on its way: the upload is called off, and
+    /// what else was waiting goes after it. What the Mac got of it is taken back
+    /// (`deleteRemote`), which has been written down before this.
+    func callBack(_ id: UUID) {
+        guard inFlightUploadMomentID == id else { return }
+        uploadAgainWhenDone = true
+        running?.cancel()
+    }
+
+    /// What may go now. Not a photo whose pill is still up, and not one of which an earlier
+    /// version is still to be taken back: the Mac drops every version of it together.
+    private func sendable() -> [YapVisualMoment] {
+        let primary = store.loadSyncState().primaryMac?.id
+        let waiting = Set(store.loadPendingMediaRemovals().entries.filter { $0.macID == primary }.map(\.momentID))
+        return captureHold().sendable(store.pendingVisualMoments(), waitingRemovals: waiting)
     }
 
     // MARK: - Taking a Photo Back
@@ -272,6 +292,10 @@ final class YapVisualMediaSync {
             case .removed, .notFound:
                 removalRefusals = 0
                 removalsHeldUntil = nil
+                if attempt.idsLeft == 0 {
+                    // A photo that was covered is still here, and its new version may go now.
+                    uploadPendingSoon(after: 0.5, reason: .retry)
+                }
             case .refused:
                 removalRefusals += 1
                 removalsHeldUntil = Date().addingTimeInterval(
@@ -298,7 +322,7 @@ final class YapVisualMediaSync {
         // The pairing this pass belongs to. Unpairing while a photo is on its way moves on
         // to the next one, and the answer to that photo is then no longer taken.
         let pairing = planner.pairingGeneration
-        let batch = planner.batch(from: store.pendingVisualMoments(), privacyLockEnabled: false, now: Date())
+        let batch = planner.batch(from: sendable(), privacyLockEnabled: false, now: Date())
         guard !batch.isEmpty else {
             scheduleRetryIfNeeded()
             return
@@ -334,6 +358,8 @@ final class YapVisualMediaSync {
             // The answer to the photo before may have put this one off: the Mac's vault is
             // locked, and this is the vault's too.
             guard planner.isDue(moment, now: Date()) else { continue }
+            // Locked, covered or undone since the pass began: this version of it is not sent.
+            guard sendable().contains(where: { $0.id == moment.id && $0.uploadId == moment.uploadId }) else { continue }
             guard let jpeg = store.visualMomentImageData(for: moment), !jpeg.isEmpty else {
                 // A record without its photo: nothing to send.
                 planner.markUnsendable(moment)
@@ -400,7 +426,7 @@ final class YapVisualMediaSync {
         guard scheduled == nil else { return }
         let locked = isPrivacyLockEnabled()
         guard let delay = planner.retryDelay(
-            for: store.pendingVisualMoments(), privacyLockEnabled: locked, now: Date()
+            for: sendable(), privacyLockEnabled: locked, now: Date()
         ) else { return }
         uploadPendingSoon(after: delay, reason: .retry)
     }
