@@ -29,6 +29,11 @@ public final class YapBurstRun {
     private let generation: () -> UInt64?
     private var begunAt: UInt64?
 
+    /// Privacy Lock ended it with something typed that nobody has put right. The next Return is to be
+    /// kept from the app, which may send on it: the user has not seen that Burst is over. One Return,
+    /// and none once another key was pressed. It outlives `forget()`, and says nothing of the text.
+    public private(set) var holdsReturn = false
+
     /// - Parameter store: where Privacy Lock is saved. With none there is no telling, and it never begins.
     public convenience init(store: YapSharedStore?) {
         let lock = store.map(YapEyesFreeLock.init(store:))
@@ -49,6 +54,7 @@ public final class YapBurstRun {
     /// - Returns: whether it is on. Not under Privacy Lock, or where there is no telling.
     public func begin(at time: TimeInterval) -> Bool {
         forget()
+        holdsReturn = false
         guard let now = generation() else { return false }
         begunAt = now
         guarding.isOn = latch.toggle(at: time)
@@ -64,13 +70,49 @@ public final class YapBurstRun {
         reader = nil
     }
 
+    /// The field is another, the keyboard goes, or something may no longer be done in this one.
+    ///
+    /// - Parameters:
+    ///   - isSameField: it is still the field that Burst was begun in.
+    ///   - isPrivacyLocked: as the keyboard last heard. What is saved counts too.
+    public func leave(isSameField: Bool, isPrivacyLocked: Bool) {
+        if isOn, isSameField, isPrivacyLocked || generation() != begunAt { return endForLock() }
+        holdsReturn = false
+        forget()
+    }
+
+    /// A key was pressed that Burst does not type. Whatever it is, no Return is kept after it.
+    ///
+    /// - Returns: whether to keep this one from the app.
+    public func keeps(_ key: YapSilentKeystroke.Key) -> Bool {
+        defer { holdsReturn = false }
+        return holdsReturn && key == .return
+    }
+
+    /// `work` has everything forgotten for the lock that has just ended it: a Return that is to be
+    /// kept for that still is.
+    public func keepingReturn(_ work: () -> Void) {
+        let held = holdsReturn
+        work()
+        holdsReturn = held
+    }
+
+    private func endForLock() {
+        if isOn, sentence.raw.contains(where: { !$0.isWhitespace }) { holdsReturn = true }
+        forget()
+    }
+
     /// The sentence is no longer to be put right. It goes on with the next.
     public func dropSentence() { sentence.reset() }
 
     /// What keeps autocorrect off its words. The keyboard asks each time that what may be done has
     /// changed, so with Privacy Lock on in `gate` it ends here, at once.
     public func tokenGuard(for gate: YapSilentGate) -> (any YapSilentTokenGuard)? {
-        guard !gate.isPrivacyLocked, gate.allows(YapSilentFeature.burst) else {
+        guard !gate.isPrivacyLocked else {
+            endForLock()
+            return nil
+        }
+        guard gate.allows(YapSilentFeature.burst) else {
             forget()
             return nil
         }
@@ -121,7 +163,7 @@ public final class YapBurstRun {
     /// Off, and never on since it began. Otherwise it ends here.
     private func isStillOff() -> Bool {
         if let begunAt, generation() == begunAt { return true }
-        forget()
+        endForLock()
         return false
     }
 }

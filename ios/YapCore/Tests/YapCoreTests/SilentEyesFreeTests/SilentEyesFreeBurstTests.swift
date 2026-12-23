@@ -353,6 +353,103 @@ final class SilentEyesFreeBurstTests: XCTestCase {
         assertNothingIsLeft(of: run)
     }
 
+    // MARK: The Return after the lock
+
+    /// The keyboard hears of the lock, by either of the two ways it gets to Burst.
+    func testTheReturnAfterTheLockIsKeptOnce() throws {
+        let store = try makeStore(locked: false)
+        let ways: [(String, (YapBurstRun) -> Void)] = [
+            ("told", { _ = $0.tokenGuard(for: self.gate(locked: true)) }),
+            ("forgotten first", {
+                $0.leave(isSameField: true, isPrivacyLocked: true)
+                _ = $0.tokenGuard(for: self.gate(locked: true))
+            }),
+            ("forgotten, and only the disk knows", { $0.leave(isSameField: true, isPrivacyLocked: false) })
+        ]
+        for (name, hear) in ways {
+            lock(store, false)
+            let run = YapBurstRun(store: store)
+            XCTAssertTrue(run.begin(at: 1), name)
+            type("thr", into: run)
+            XCTAssertFalse(run.holdsReturn, name)
+            lock(store, true)
+            hear(run)
+            // As the lane lets go of it.
+            run.forget()
+            assertNothingIsLeft(of: run, name)
+            XCTAssertTrue(run.holdsReturn, name)
+            XCTAssertTrue(run.keeps(.return), "\(name): it does not send")
+            XCTAssertFalse(run.keeps(.return), "\(name): the second one does")
+        }
+    }
+
+    /// Nobody told the keyboard, and a sentence was to be read.
+    func testTheReturnAfterTheLockIsKeptWhenBurstFindsOut() throws {
+        let store = try makeStore(locked: false), run = YapBurstRun(store: store), decoder = Decoder()
+        XCTAssertTrue(run.begin(at: 1))
+        type("thr", into: run)
+        lock(store, true)
+        XCTAssertEqual(write(run, "thr", decoder).0, .locked)
+        run.keepingReturn { run.leave(isSameField: true, isPrivacyLocked: true) }
+        XCTAssertTrue(run.keeps(.return))
+        XCTAssertFalse(run.keeps(.return))
+    }
+
+    func testNoReturnIsKeptAfterAnythingElse() throws {
+        let store = try makeStore(locked: false)
+        func ended(typing text: String = "thr") -> YapBurstRun {
+            lock(store, false)
+            let run = YapBurstRun(store: store)
+            XCTAssertTrue(run.begin(at: 1))
+            type(text, into: run)
+            lock(store, true)
+            XCTAssertNil(run.tokenGuard(for: gate(locked: true)))
+            return run
+        }
+        for key in [YapSilentKeystroke.Key.text("a"), .space, .delete] {
+            let run = ended()
+            XCTAssertTrue(run.holdsReturn)
+            XCTAssertFalse(run.keeps(key), "it is typed")
+            XCTAssertFalse(run.keeps(.return), "\(key)")
+        }
+        // Another field, or the keyboard went.
+        for isSameField in [true, false] {
+            let run = ended()
+            run.leave(isSameField: isSameField, isPrivacyLocked: true)
+            XCTAssertFalse(run.keeps(.return))
+        }
+        // Burst again, with the lock off.
+        let again = ended()
+        lock(store, false)
+        XCTAssertTrue(again.begin(at: 2))
+        XCTAssertFalse(again.holdsReturn)
+        // Nothing was typed that anyone would have to look at.
+        XCTAssertFalse(ended(typing: "").holdsReturn)
+        XCTAssertFalse(ended(typing: " ").holdsReturn)
+    }
+
+    /// Whatever else ends Burst leaves Return alone.
+    func testNoReturnIsKeptWithTheLockOff() throws {
+        let store = try makeStore(locked: false)
+        var noBurst = gate(locked: false)
+        noBurst.config.burst = false
+        let ends: [(String, (YapBurstRun) -> Void)] = [
+            ("the gesture, or ten seconds", { $0.forget() }),
+            ("the field closed to it", { $0.leave(isSameField: true, isPrivacyLocked: false) }),
+            ("another field", { $0.leave(isSameField: false, isPrivacyLocked: false) }),
+            ("another field, and the lock", { $0.leave(isSameField: false, isPrivacyLocked: true) }),
+            ("switched off", { _ = $0.tokenGuard(for: noBurst) })
+        ]
+        for (name, end) in ends {
+            let run = YapBurstRun(store: store)
+            XCTAssertTrue(run.begin(at: 1), name)
+            type("thr", into: run)
+            end(run)
+            assertNothingIsLeft(of: run, name)
+            XCTAssertFalse(run.keeps(.return), name)
+        }
+    }
+
     // MARK: - On Reed
 
     private func touch(_ id: UInt64, _ phase: YapSilentTouch.Phase, _ x: CGFloat, _ time: TimeInterval, y: CGFloat = 70) -> YapSilentTouch {

@@ -47,9 +47,11 @@ final class YapEyesFreeLane: YapSilentLane {
     private var wantsLook = true
 
     var watchesText: Bool { wantsLook || !pocket.matcher.isEmpty || showsReplyChip || lastUsed != nil }
-    var capturesKeys: Bool { burst.isOn }
+    /// After Privacy Lock ended Burst it is the next key only, for that may be a Return.
+    var capturesKeys: Bool { burst.isOn || burst.holdsReturn }
 
     func tokenGuard(for gate: YapSilentGate) -> (any YapSilentTokenGuard)? {
+        if gate.isPrivacyLocked { catchUpWithDelete() }
         let guarding = burst.tokenGuard(for: gate)
         // Privacy Lock went on. `forget()` is only called where that closes something of the suite,
         // and by the spine's gate it does not close Burst.
@@ -71,8 +73,10 @@ final class YapEyesFreeLane: YapSilentLane {
     func answer(to action: YapGestureAction, in context: YapSilentContext) -> YapSilentAnswer {
         switch action {
         case .pocket: return pocket.matcher.isEmpty ? .pass : .start
-        // While it is on the gesture ends it, whatever the lock says.
-        case .burst: return burst.isOn || (!context.gate.isPrivacyLocked && burst.mayBegin) ? .start : .pass
+        // While it is on the gesture ends it, whatever the lock says. The lock may have done so just
+        // now: the two fingers were still meant for it, and do not type what is under them.
+        case .burst:
+            return burst.isOn || burst.holdsReturn || (!context.gate.isPrivacyLocked && burst.mayBegin) ? .start : .pass
         case .replyPad: return .start
         default: return .pass
         }
@@ -124,6 +128,11 @@ final class YapEyesFreeLane: YapSilentLane {
         showsReplyChip = false
         pocket.matcher = YapPocketMatcher()
         reply.reset()
+        // Privacy Lock closing the Pocket gets here before `tokenGuard(for:)` hears of it.
+        catchUpWithDelete()
+        burst.leave(
+            isSameField: burstField == session?.bridge.documentIdentifier, isPrivacyLocked: session?.isPrivacyLocked ?? true
+        )
         dropBurst()
     }
 
@@ -311,6 +320,8 @@ final class YapEyesFreeLane: YapSilentLane {
     weak var overlay: YapBurstOverlayView?
     /// Runs only while Privacy Lock is known to be off, and asks that itself.
     private let burst: YapBurstRun
+    /// Where it was begun.
+    private var burstField: String?
     /// What its reader was made for. `nil` for a deck it can only go by the keys of.
     private var readerGeometry: YapReedGeometry?
     /// The deck itself took letters away since the last key.
@@ -330,6 +341,7 @@ final class YapEyesFreeLane: YapSilentLane {
         }
         // Words Reed has not written yet go in first.
         if let reed = session?.reed, reed.isComposing { reed.choose(0) }
+        burstField = session?.bridge.documentIdentifier
         if burst.begin(at: YapKeyboardTypingSession.now()) { host.latch(.burst) }
         guard burst.isOn, host.mode == .burst else {
             session?.feedback.refused()
@@ -385,7 +397,12 @@ final class YapEyesFreeLane: YapSilentLane {
     /// The keys go into the text as they are hit, and the sentence follows them there. Delete and
     /// Return stay the deck's: a held Delete goes on, and one takes a whole sentence back.
     func keyTyped(_ stroke: YapSilentKeystroke) -> Bool {
-        guard burst.isOn, let session else { return false }
+        guard let session else { return false }
+        guard burst.isOn else {
+            guard keepsAfterLock(stroke.key) else { return false }
+            session.feedback.refused()
+            return true
+        }
         cancelTicks()
         burst.keyPressed(at: YapKeyboardTypingSession.now())
         catchUpWithDelete()
@@ -405,10 +422,21 @@ final class YapEyesFreeLane: YapSilentLane {
             // put right.
             let field = session.field
             let sends = YapReturnSlide.newline(returnKeyType: field.returnKeyType, keyboardType: field.keyboardType) != "\n"
-            return writeSentence() && sends
+            let wrote = writeSentence()
+            // The lock ended it on this very press. This is the Return to keep, and not the next.
+            return keepsAfterLock(.return) || (wrote && sends)
         }
         if burst.isFinished { writeSentence() }
         return true
+    }
+
+    /// Whether this is the Return right after Privacy Lock ended Burst. No key after this one is.
+    private func keepsAfterLock(_ key: YapSilentKeystroke.Key) -> Bool {
+        guard burst.holdsReturn else { return false }
+        let keeps = burst.keeps(key)
+        // Letters may be swiped again.
+        session?.silentLanesDidChange()
+        return keeps
     }
 
     private func catchUpWithDelete() {
@@ -446,6 +474,9 @@ final class YapEyesFreeLane: YapSilentLane {
             session.feedback.gestureRecognized()
             endBurst(tells: true)
             dropBurst()
+            // The keyboard may not have heard of the lock. It does now, and not later, when what is
+            // forgotten for it would be taken for another field.
+            burst.keepingReturn { host.syncTokenGuard() }
             return true
         }
     }
@@ -489,6 +520,8 @@ final class YapEyesFreeLane: YapSilentLane {
 
     func reedTouched(_ touch: YapSilentTouch) -> Bool {
         guard let session, let layout = session.reed.layout else { return false }
+        // Reed has no Return. What is typed on it is another key.
+        if touch.phase == .began, !burst.isOn { _ = keepsAfterLock(.text("")) }
         // The bar over the strip is Reed's, and so are the numbers.
         if touch.phase == .began, !layout.stripTouchFrame.contains(touch.point) || session.reed.state?.layer != .letters { return false }
         let step = strip.touched(touch, isLatched: burst.isOn) { self.holdIsBurst(session) }
