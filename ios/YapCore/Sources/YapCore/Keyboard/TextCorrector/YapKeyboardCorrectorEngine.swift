@@ -469,6 +469,20 @@ private final class YapCorrectorSessionBox: @unchecked Sendable {
     }
 }
 
+/// Immutable reference-counted container for the terms of the field the cursor is in.
+private final class YapCorrectorFieldBox: @unchecked Sendable {
+    static let empty = YapCorrectorFieldBox([])
+
+    /// The likeliest first, as they are written.
+    let terms: [String]
+    let byKey: [String: String]
+
+    init(_ terms: [String]) {
+        self.terms = terms
+        byKey = Dictionary(terms.map { (YapKeyboardEditDistance.normalized($0), $0) }, uniquingKeysWith: { first, _ in first })
+    }
+}
+
 public struct YapKeyboardCorrectorEngine {
     public var spellChecker: any YapSpellChecking
     public var language: String
@@ -485,6 +499,7 @@ public struct YapKeyboardCorrectorEngine {
 
     private var lexiconBox: YapCorrectorLexiconBox = .empty
     private var sessionBox: YapCorrectorSessionBox = .empty
+    private var fieldBox: YapCorrectorFieldBox = .empty
 
     /// Lowercased shortcut to expansion ("omw" to "On my way!").
     private var textReplacements: [String: String] { lexiconBox.textReplacements }
@@ -571,11 +586,19 @@ public struct YapKeyboardCorrectorEngine {
         )
     }
 
+    /// Replaces the terms of the field. They come first among what completes a word, keep their
+    /// capitals and are not put right.
+    public mutating func updateFieldTerms(_ terms: [String]) {
+        fieldBox = terms.isEmpty ? .empty : YapCorrectorFieldBox(terms.filter { !$0.isEmpty })
+    }
+
+    public var fieldTerms: [String] { fieldBox.terms }
+
     /// The names and terms the user's own vocabulary adds to the dictionary, each as it is
     /// written: contact names and the words Yap has learned. For the glide decoder. Everyday
     /// words are not among them, whoever is called by one.
     public var vocabularyTerms: [String] {
-        Array(lexiconBox.lexiconTerms.values) + Array(lexiconBox.learnedTerms.values)
+        Array(lexiconBox.lexiconTerms.values) + Array(lexiconBox.learnedTerms.values) + fieldBox.terms
     }
 
     /// Whether the QuickType queue's copy and this one share one set of tables: a copy of
@@ -629,7 +652,7 @@ public struct YapKeyboardCorrectorEngine {
     public func isKnownWord(_ word: String) -> Bool {
         let key = Self.normalized(word)
         guard !key.isEmpty else { return false }
-        if sessionSuppressed.contains(key) || lexiconTerms[key] != nil || learnedTerms[key] != nil
+        if sessionSuppressed.contains(key) || lexiconTerms[key] != nil || learnedTerms[key] != nil || fieldBox.byKey[key] != nil
             || textReplacements[key] != nil || personalModel?.isAllowlisted(key) == true {
             return true
         }
@@ -791,7 +814,7 @@ public struct YapKeyboardCorrectorEngine {
             if pattern == .upper, !isCapsContext { return nil }
             if text == "i" { return make("I", .standaloneI) }
 
-            if let canonical = learnedTerms[key] ?? lexiconTerms[key] {
+            if let canonical = fieldBox.byKey[key] ?? learnedTerms[key] ?? lexiconTerms[key] {
                 // A known term is never corrected to something else. Typed in lowercase, and
                 // not a word in its own right, it gets its capitals back.
                 if pattern == .lower, canonical != text, misspelled() {
@@ -855,7 +878,11 @@ public struct YapKeyboardCorrectorEngine {
             if let expansion = textReplacements[key] { add(expansion, .textReplacement) }
             if let ambiguous = Self.ambiguousContractions[key] { add(shaped(ambiguous), .contraction) }
             if let contraction = Self.contractions[key] { add(shaped(contraction), .contraction) }
-            if let canonical = learnedTerms[key] ?? lexiconTerms[key] { add(canonical, .learnedTerm) }
+            if let canonical = fieldBox.byKey[key] ?? learnedTerms[key] ?? lexiconTerms[key] { add(canonical, .learnedTerm) }
+            if !fieldBox.terms.isEmpty, text.count >= 2 {
+                let begun = fieldBox.terms.filter { $0.count > text.count && Self.normalized($0).hasPrefix(key) }
+                for term in begun.prefix(2) { add(pattern == .upper ? term.uppercased() : term, .learnedTerm) }
+            }
             if let rewrite = learnedRewrites[key] { add(rewrite, .learnedTerm) }
             if context.traits.spellCheckingEnabled, text.count >= 2, misspelled() {
                 for guess in guesses().sorted(by: { $0.score > $1.score }) {

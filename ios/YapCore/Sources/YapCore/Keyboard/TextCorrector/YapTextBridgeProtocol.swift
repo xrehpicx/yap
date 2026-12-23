@@ -223,6 +223,23 @@ public protocol YapTextInputBridge {
     func deleteBackward()
     /// Moves the cursor by UTF-16 code units, as `UITextDocumentProxy` does.
     func adjustTextPosition(byCharacterOffset offset: Int)
+    /// Text can be handed over as marked. Whether an app then does with it what it should is
+    /// another matter: `YapLiveInkEngine`.
+    var supportsMarkedText: Bool { get }
+    /// Puts provisional text at the cursor, in the place of what was marked before. The app
+    /// draws it, underlined as a rule.
+    ///
+    /// - Parameter selectedRange: within `markedText`, in UTF-16 code units.
+    func setMarkedText(_ markedText: String, selectedRange: NSRange)
+    /// What is marked stays, as ordinary text.
+    func unmarkText()
+}
+
+/// A field that knows nothing of marked text is never given any.
+public extension YapTextInputBridge {
+    var supportsMarkedText: Bool { false }
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+    func unmarkText() {}
 }
 
 /// A text field held in memory, with a cursor and an optional selection.
@@ -245,6 +262,8 @@ public final class YapInMemoryTextBridge: YapTextInputBridge {
     public private(set) var insertCallCount = 0
     public private(set) var deleteCallCount = 0
     public private(set) var adjustCallCount = 0
+    /// The end of `textBeforeCursor`, while it is marked. Empty when nothing is.
+    public private(set) var markedText = ""
 
     public init(
         text: String = "",
@@ -281,6 +300,7 @@ public final class YapInMemoryTextBridge: YapTextInputBridge {
         textBeforeCursor = String(text[..<index])
         selection = ""
         textAfterCursor = String(text[index...])
+        markedText = ""
     }
 
     /// Moves the cursor to a grapheme offset, as a tap in the field does.
@@ -317,6 +337,8 @@ public final class YapInMemoryTextBridge: YapTextInputBridge {
 
     public func insertText(_ text: String) {
         insertCallCount += 1
+        // As the system has it: what is typed over marked text takes its place.
+        removeMarkedText()
         if let maximumLength, self.text.count - selection.count + text.count > maximumLength {
             return
         }
@@ -330,11 +352,29 @@ public final class YapInMemoryTextBridge: YapTextInputBridge {
             selection = ""
         } else if !textBeforeCursor.isEmpty {
             textBeforeCursor.removeLast()
+            if !markedText.isEmpty { markedText.removeLast() }
         }
+    }
+
+    public var supportsMarkedText: Bool { true }
+
+    public func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+        removeMarkedText()
+        selection = ""
+        textBeforeCursor += markedText
+        self.markedText = markedText
+    }
+
+    public func unmarkText() { markedText = "" }
+
+    private func removeMarkedText() {
+        textBeforeCursor.removeLast(min(markedText.count, textBeforeCursor.count))
+        markedText = ""
     }
 
     public func adjustTextPosition(byCharacterOffset offset: Int) {
         adjustCallCount += 1
+        markedText = ""
         // A selection collapses to the end it is moving toward.
         if !selection.isEmpty {
             if offset >= 0 {

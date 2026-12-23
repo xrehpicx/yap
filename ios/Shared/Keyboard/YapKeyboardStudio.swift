@@ -62,7 +62,7 @@ public final class YapKeyboardStudio: ObservableObject {
 
     // What was read from the shared store.
     public private(set) var showsNumberRow = false
-    private var savedEmail: String?
+    private(set) var savedEmail: String?
     private var book = YapFieldProfileBook()
     private var shortcut: YapKeyboardProfilePayload?
     private(set) var surroundings = YapKeyboardSurroundings()
@@ -410,6 +410,7 @@ public final class YapKeyboardStudio: ObservableObject {
     /// Takes text out before the cursor and puts other text in, as one step.
     private func edit(deleting count: Int = 0, inserting text: String, as kind: YapTapeCheckpointKind? = nil) {
         guard let session, count > 0 || !text.isEmpty else { return }
+        session.leaveInk()
         for _ in 0..<count { tapeBridge.deleteBackward() }
         if !text.isEmpty { tapeBridge.insertText(text) }
         tapeBridge.settle()
@@ -522,6 +523,7 @@ public final class YapKeyboardStudio: ObservableObject {
             guard hasFullAccess, let selected = session.bridge.selectedText, !selected.isEmpty else { return }
             // The user pressed Copy: it goes wherever a copy goes.
             UIPasteboard.general.string = selected
+            session.incoming.noteOwnCopy()
             if pill == .cut { edit(deleting: 1, inserting: "") }
         case .speakEdit:
             // What is said takes the selection's place.
@@ -604,6 +606,7 @@ public final class YapKeyboardStudio: ObservableObject {
         default: return
         }
         guard offset != 0 else { return }
+        session.leaveInk()
         session.bridge.adjustTextPosition(byCharacterOffset: offset)
         session.noteExternalEdit()
     }
@@ -710,7 +713,10 @@ public final class YapKeyboardStudio: ObservableObject {
         if fusion.speakToPick, pick(text) { return .taken }
         var text = fusion.modifiers.apply(heldVoiceKeys, to: text)
         heldVoiceKeys = []
-        if let tone { text = Self.toned(text, tone) }
+        // A web address, code and the name of an account go in as they were said, unless the dial
+        // was turned right here.
+        let isRewritten = session?.fieldPlan.allowsDictationRewrite ?? true
+        if let tone, isRewritten || dialedTone != nil { text = Self.toned(text, tone) }
         guard fusion.landing == .proofStrip else { return .insert(text) }
         proof.land(text)
         return .taken
@@ -931,4 +937,12 @@ final class YapTapingBridge: YapTextInputBridge {
     func adjustTextPosition(byCharacterOffset offset: Int) {
         field.adjustTextPosition(byCharacterOffset: offset)
     }
+
+    // Not on the tape while it may still change: what stays of it is a dictation, and noted
+    // as one.
+    var supportsMarkedText: Bool { field.supportsMarkedText }
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+        field.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+    func unmarkText() { field.unmarkText() }
 }

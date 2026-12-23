@@ -1,6 +1,7 @@
 #!/bin/zsh
-# Runs YapKeyboardHostedLayoutTests and YapKeyboardStudioHostedTests: Yap Keyboard's real
-# controller, laid out the way the keyboard's host lays it out, on an iOS Simulator.
+# Runs YapKeyboardHostedLayoutTests, YapKeyboardStudioHostedTests and
+# YapKeyboardTypingAPIHostedTests: Yap Keyboard's real controller, laid out the way the
+# keyboard's host lays it out, on an iOS Simulator.
 #
 #   ios/YapKeyboardTests/run-on-simulator.sh <derived-data> [<simulator-udid>]
 #
@@ -25,7 +26,7 @@
 set -euo pipefail
 
 if (( $# < 1 )); then
-  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
   exit 64
 fi
 
@@ -58,12 +59,14 @@ sources=(
   Shared/Keyboard/YapCommandBarViews.swift
   Shared/Keyboard/YapKeycapCraftLayers.swift
   Shared/Keyboard/YapKeySwitchPlayer.swift
+  Shared/Keyboard/YapCoreHapticsEngine.swift
+  Shared/Keyboard/YapIncomingChipViews.swift
   YapKeyboard/KeyboardViewController.swift
 )
 
 if [[ ! -f "$products/YapCore.o" || ! -d "$products/YapCore.swiftmodule" ]]; then
   print -u2 "No YapCore in $products. Build the Yap scheme for the simulator first:"
-  sed -n '8,10p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '11,13p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 66
 fi
 
@@ -97,6 +100,7 @@ xcrun --sdk iphonesimulator swiftc \
   -emit-library -o "$bundle/YapKeyboardTests" \
   "$ios/YapKeyboardTests/YapKeyboardHostedLayoutTests.swift" \
   "$ios/YapKeyboardTests/YapKeyboardStudioHostedTests.swift" \
+  "$ios/YapKeyboardTests/YapKeyboardTypingAPIHostedTests.swift" \
   "${sources[@]/#/$ios/}" \
   "$products/YapCore.o"
 codesign --force --sign - "$bundle" 2>/dev/null

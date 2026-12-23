@@ -804,7 +804,9 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let strip = block(in: view, from: "private var recordingStrip: some View {")
         XCTAssertTrue(strip.contains("YapLiveDot(size: 8)"))
         XCTAssertTrue(strip.contains("YapWaveformView("))
-        XCTAssertTrue(strip.contains("Text(\"Release to insert\")"))
+        XCTAssertTrue(strip.contains("Text(releaseHint)"))
+        XCTAssertTrue(block(in: view, from: "private var releaseHint: String {")
+            .contains("throwsAway ? \"Release to discard\" : \"Release to insert\""))
         XCTAssertTrue(strip.contains("Text(\"Done\")"))
         XCTAssertTrue(strip.contains("cancelButton"))
         XCTAssertTrue(strip.contains("liveText"))
@@ -863,7 +865,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(listening.contains("YapWaveformView("))
         XCTAssertTrue(listening.contains("tint: YapTheme.accent,"))
         XCTAssertTrue(listening.contains("Text(liveText.isEmpty ? \"Listening…\" : YapLiveTranscriptTail.tail(of: liveText))"))
-        XCTAssertTrue(listening.contains("hold ? \"Release to insert\" : \"Tap to finish\""))
+        XCTAssertTrue(listening.contains("hold ? releaseHint : \"Tap to finish\""))
     }
 
     func testThePadShowsTheEndOfALongDictationFromAWholeWord() {

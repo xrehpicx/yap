@@ -145,8 +145,8 @@ public struct YapKeyboardSurroundings: Equatable, Sendable {
 
 // MARK: - What the Keyboard Remembers for Itself
 
-/// Two facts the keyboard keeps between one time it is up and the next, in its own defaults:
-/// a keyboard without Full Access can write nothing in the App Group. Neither says anything
+/// Three facts the keyboard keeps between one time it is up and the next, in its own defaults:
+/// a keyboard without Full Access can write nothing in the App Group. None says anything
 /// about what was typed.
 struct YapKeyboardMemory {
     private let defaults: UserDefaults
@@ -169,5 +169,15 @@ struct YapKeyboardMemory {
     var resetGeneration: Int {
         get { defaults.integer(forKey: prefix + "resetGeneration") }
         nonmutating set { defaults.set(newValue, forKey: prefix + "resetGeneration") }
+    }
+
+    /// Which copy on the clipboard was seen last, and whether it was answered. A number and a
+    /// time, and nothing of what was copied.
+    var clipboardRecord: YapIncomingClipboardRecord? {
+        get {
+            defaults.data(forKey: prefix + "clipboardRecord")
+                .flatMap { try? JSONDecoder().decode(YapIncomingClipboardRecord.self, from: $0) }
+        }
+        nonmutating set { defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: prefix + "clipboardRecord") }
     }
 }

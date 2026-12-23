@@ -72,6 +72,17 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var onKeyboardFilesChanged: (() -> Void)?
     /// A dictation is about to go in: the Studio may change it, hold it or have it pick a word.
     var dictationArrives: ((String) -> YapKeyboardStudio.Arrival)?
+    /// Puts the words heard so far in the field, where they may still change. Says whether they
+    /// are there. Where they are not they show on the bar alone, as they always have.
+    var stageInk: ((String) -> Bool)?
+    /// Looks at the field, and says what became of those words.
+    var inkState: (() -> InkState)?
+    /// The words that are in the field stay as they are.
+    var leaveInk: (() -> Void)?
+    /// They are taken out again.
+    var discardInk: (() -> Void)?
+    /// The keyboard put something on the clipboard.
+    var onOwnCopy: (() -> Void)?
     /// Every couple of seconds while the keyboard is up.
     var onHeartbeat: (() -> Void)?
     /// Yap changed its store: there may be something new from the Mac.
@@ -98,6 +109,19 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var idlePhaseGeneration: UInt64 = 0
     private var activeRequest: YapKeyboardPendingRequest?
     private var lastHandledFinalId: UUID?
+    enum InkState {
+        case none
+        case live
+        /// The app made a mess of them. Nothing may be put in there without asking.
+        case untidy
+    }
+
+    /// The dictation whose words are in the field while it is taken.
+    private var inkRequest: UUID?
+    /// What stayed in the field of that dictation when the user typed on, or left.
+    private var inkLeft: String?
+    /// What goes in now takes the place of those words.
+    private(set) var landsInk = false
     /// What waits behind Insert and Discard is in Yap's history. A lip-read sentence is not.
     private var pendingIsInHistory = true
     private var undo = YapKeyboardUndoStack()
@@ -798,6 +822,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func begin(_ request: YapKeyboardPendingRequest) {
+        endInk()
         activeRequest = request
         store.savePendingKeyboardRequest(request)
         liveText = ""
@@ -843,6 +868,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         log("cancel", ["request": request.id])
         stopTimingSend()
+        // The user threw it away, and saw it in the field: it goes there too.
+        if inkRequest != nil { discardInk?() }
         store.postKeyboardCommand(YapKeyboardCommand(
             action: .cancelDictation,
             payload: "keyboard",
@@ -854,10 +881,79 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func abandonRequest() {
+        endInk()
         activeRequest = nil
         store.clearPendingKeyboardRequest()
         liveText = ""
         audioLevel = 0
+    }
+
+    // MARK: - Live Ink
+
+    /// The words so far go in the field the dictation was asked for in, while it is being taken
+    /// right here. One that was started by a trip to Yap has its field looked at first.
+    private func ink(_ text: String, for request: YapKeyboardPendingRequest) {
+        guard isVisible, isOnScreen, !text.isEmpty, inkLeft == nil,
+              request.wake == nil, request.isLipReading != true else { return }
+        if inkRequest != request.id {
+            guard let document = request.anchor?.documentID, currentDocumentID?() == document else { return }
+        }
+        if stageInk?(text) == true { inkRequest = request.id }
+    }
+
+    /// The user typed, moved the cursor or put the keyboard away. What was in the field stayed,
+    /// and only what is not there yet may still go in.
+    func inkWasLeft(_ words: String) {
+        recordInsertion(words)
+        guard inkRequest != nil, var request = activeRequest, request.id == inkRequest else { return }
+        inkLeft = [inkLeft, words].compactMap { $0 }.joined(separator: " ")
+        // A keyboard that is started again knows nothing of these words: it has to ask.
+        request.anchor = nil
+        store.savePendingKeyboardRequest(request)
+    }
+
+    /// Whatever became of the dictation, words the user has seen are not taken away.
+    private func endInk() {
+        let hadInk = inkRequest != nil
+        inkRequest = nil
+        inkLeft = nil
+        if hadInk { leaveInk?() }
+    }
+
+    /// The end of a dictation the start of which is in the field already.
+    private func placeRest(
+        of text: String, after left: String, for request: YapKeyboardPendingRequest, completedAt: Date
+    ) {
+        let rest: String
+        switch YapLiveInkRest.rest(of: text, after: left) {
+        case .nothing:
+            log("deliver", ["request": request.id, "decision": "ink_left", "chars": 0])
+            lastResult = text
+            lastDeliveryAt = Date()
+            return
+        case .words(let words): rest = words
+        case .different:
+            // It was heard differently in the end. Both in one field would be a mess.
+            log("deliver", ["request": request.id, "decision": "ask", "reason": "ink_differs", "chars": text.count])
+            pendingText = text
+            pendingIsInHistory = true
+            showsResultActions = false
+            return
+        }
+        let decision = currentAnchor.map {
+            YapPendingDeliveryLogic.decide(anchor: request.anchor, current: $0(), completedAt: completedAt)
+        }
+        guard decision == .insert, case .insert(let words) = dictationArrives?(rest) ?? .insert(rest) else {
+            pendingText = rest
+            pendingIsInHistory = true
+            showsResultActions = false
+            return
+        }
+        log("deliver", ["request": request.id, "decision": "ink_rest", "chars": words.count])
+        let before = contextBeforeInput?() ?? ""
+        deliver((before.last?.isWhitespace ?? true ? "" : " ") + words)
+        // Copy is about all of it.
+        lastResult = text
     }
 
     /// Runs `onTimeout` unless the phase has moved on. The store is re-read first, so a reply
@@ -909,6 +1005,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             }
             phase = .listening(hold: request.trigger == .hold)
             liveText = session.partialText
+            ink(session.partialText, for: request)
             audioLevel = session.audioLevel
             watchdog?.cancel()
             watchdog = nil
@@ -931,6 +1028,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
             watchdog?.cancel()
             log("nothing_heard", ["request": request.id, "trigger": request.trigger.rawValue])
             let quiet = request.trigger == .autoListen
+            // Nobody asked for that one, and it was no speech after all: a word the room put in
+            // the field goes. One the user asked for stays, as they saw it.
+            if quiet, inkRequest == request.id { discardInk?() }
             abandonRequest()
             refreshIdlePhase()
             if !quiet {
@@ -996,6 +1096,29 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// cursor is certainly where the dictation was asked for; otherwise the bar shows
     /// "Dictation ready" with Insert and Discard. A reply must never land in another chat.
     private func place(_ text: String, for request: YapKeyboardPendingRequest, completedAt: Date) {
+        if inkRequest == request.id {
+            // What the app shows now, and not what it was handed.
+            let state = inkState?() ?? .none
+            if let inkLeft { return placeRest(of: text, after: inkLeft, for: request, completedAt: completedAt) }
+            switch state {
+            case .live:
+                // It is in the field it was asked for in, and the user has watched it there.
+                log("deliver", ["request": request.id, "decision": "ink", "chars": text.count])
+                landsInk = true
+                land(text)
+                landsInk = false
+                return
+            case .untidy:
+                log("deliver", ["request": request.id, "decision": "ask", "reason": "ink_untidy", "chars": text.count])
+                pendingText = text
+                pendingIsInHistory = true
+                showsResultActions = false
+                return
+            case .none:
+                // An app that cannot have marked text: it goes in as it always did.
+                inkRequest = nil
+            }
+        }
         let decision: YapPendingDeliveryDecision
         if let currentAnchor {
             decision = YapPendingDeliveryLogic.decide(
@@ -1073,6 +1196,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             // Nobody pressed Copy: it stays on this iPhone, and never replaces what was
             // just copied on a Mac nearby (Universal Clipboard). Copy still goes there.
             UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
+            onOwnCopy?()
             flash(inserted ? "Inserted · Copied" : "Copied", duration: offersUndo ? 6 : 1.4)
         } else if inserted {
             flash("Inserted", duration: offersUndo ? 6 : 1.4)
@@ -1105,6 +1229,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             return
         }
         UIPasteboard.general.string = lastResult
+        onOwnCopy?()
         flash("Copied", duration: 1.4)
     }
 
@@ -1438,6 +1563,20 @@ final class YapDocumentProxyBridge: YapTextInputBridge {
     func adjustTextPosition(byCharacterOffset offset: Int) {
         proxy?.adjustTextPosition(byCharacterOffset: offset)
     }
+
+    /// Every proxy takes it. What the app behind it makes of it is seen in what it shows after:
+    /// `YapLiveInkEngine`.
+    var supportsMarkedText: Bool { proxy != nil }
+
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+        guard isAttached else { return }
+        controller?.markFromKeys(markedText, selectedRange: selectedRange)
+    }
+
+    func unmarkText() {
+        guard isAttached else { return }
+        controller?.unmarkFromKeys()
+    }
 }
 
 /// The Yap keyboard extension. Stays light: it links only `YapCore`, never `FluidAudio`
@@ -1622,6 +1761,7 @@ final class KeyboardViewController: UIInputViewController {
             },
             onDeleteBackward: { [weak self] in
                 self?.viewModel.userTyped()
+                self?.typing?.leaveInk()
                 self?.viewModel.deletedForSend()
                 self?.textDocumentProxy.deleteBackward()
                 self?.viewModel.ownEditHappened()
@@ -1665,6 +1805,7 @@ final class KeyboardViewController: UIInputViewController {
             // opened, and the Mac's chip for the field to be known.
             drawers: YapKeyboardDrawerModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.drawers")),
             macDraft: YapContinueFromMacModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.mac")),
+            incoming: makeIncomingChips(),
             keepsakes: store
         )
         // From here on every change to them reaches the session as it is made.
@@ -1676,7 +1817,12 @@ final class KeyboardViewController: UIInputViewController {
         }
         typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
         viewModel.onPrivacyLockChanged = { [weak typing] isLocked in typing?.isPrivacyLocked = isLocked }
-        viewModel.onStoreUpdated = { [weak typing] in typing?.macDraft.refresh() }
+        viewModel.onStoreUpdated = { [weak typing] in
+            typing?.macDraft.refresh()
+            typing?.incoming.refresh()
+        }
+        viewModel.onOwnCopy = { [weak typing] in typing?.incoming.noteOwnCopy() }
+        connectInk(typing)
         typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
         // The microphone of a letter deck that has one of its own: Yap's is on the bar.
         typing.onMicTap = { [weak self] in self?.viewModel.voiceTapped() }
@@ -1753,6 +1899,29 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// What was copied, and what Yap sent here. Which copy was seen last is remembered in the
+    /// keyboard's own defaults, so that one that was answered is not offered again.
+    private func makeIncomingChips() -> YapIncomingChipModel {
+        let memory = YapKeyboardMemory(store: store)
+        return YapIncomingChipModel(
+            store: store, clipboard: YapSystemIncomingClipboard(), record: memory.clipboardRecord,
+            save: { memory.clipboardRecord = $0 }, worker: Self.keptRunning(on: "app.yap.keyboard.incoming")
+        )
+    }
+
+    /// The words of a dictation, in the field while it is taken.
+    private func connectInk(_ typing: YapKeyboardTypingSession) {
+        viewModel.stageInk = { [weak typing] text in typing?.stageInk(text) ?? false }
+        viewModel.inkState = { [weak typing] in
+            guard let typing else { return .none }
+            typing.checkInk()
+            return typing.isInkLive ? .live : typing.isInkUntidy ? .untidy : .none
+        }
+        viewModel.leaveInk = { [weak typing] in typing?.leaveInk() }
+        viewModel.discardInk = { [weak typing] in typing?.discardInk() }
+        typing.onInkLeft = { [weak self] words in self?.viewModel.inkWasLeft(words) }
+    }
+
     /// Reed and the Studio, to what only this controller can do for them.
     private func connectStudio(_ typing: YapKeyboardTypingSession) {
         let studio = typing.studio
@@ -1776,7 +1945,11 @@ final class KeyboardViewController: UIInputViewController {
         // Another row over the letters, or none: another height.
         typing.onLayoutOptionsChange = { [weak self] in self?.updateHeight(animated: false) }
         viewModel.onKeyboardFilesChanged = { [weak studio] in studio?.reload() }
-        viewModel.onHeartbeat = { [weak studio] in studio?.refreshSurroundings() }
+        viewModel.onHeartbeat = { [weak studio, weak typing] in
+            studio?.refreshSurroundings()
+            typing?.incoming.refreshClipboard()
+            typing?.refreshMeetingTerms()
+        }
         viewModel.dictationArrives = { [weak studio] text in studio?.receive(text) ?? .insert(text) }
         // "Reset Keyboard Dictionary" may have been used while no keyboard was up.
         typing.honorReset(generation: viewModel.keyboardPreferences.dictionaryResetGeneration)
@@ -1809,6 +1982,7 @@ final class KeyboardViewController: UIInputViewController {
         // the typing session starts on the field as it really is.
         documentBridge?.attach()
         typing?.drawers.hasStorage = fullAccess
+        typing?.incoming.hasFullAccess = fullAccess
         surface?.deck.hardwareStyle = viewModel.settings.hardwareDeckStyle
         typing?.feedback.soundPack = viewModel.settings.soundPack
         typing?.begin(field: currentField())
@@ -2037,13 +2211,24 @@ final class KeyboardViewController: UIInputViewController {
     /// each. It is one insertion either way, and Undo takes all of it back.
     private func land(_ text: String) {
         finishLanding()
+        if viewModel.landsInk, let typing, typing.isInkLive {
+            // It is there already, but for the last words and the commas.
+            viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
+            typing.landInk(text)
+            viewModel.recordInsertion(text)
+            typing.noteDictation(text)
+            typing.feedback.say(.committed)
+            return
+        }
         let style = typing?.settings.customization.fusion.landing ?? .allAtOnce
         let steps = style.steps(for: text, reducesMotion: UIAccessibility.isReduceMotionEnabled)
         guard steps.count > 1 else {
             insertTextTracked(text)
             typing?.noteDictation(text)
+            typing?.feedback.say(.committed)
             return
         }
+        typing?.leaveInk()
         viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
         let task = Task { @MainActor [weak self] in
             var last: TimeInterval = 0
@@ -2079,6 +2264,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Text that did not come from a key: a dictation, a snippet, Catch-Up, the voice
     /// deck's own Space and Return.
     private func insertTextTracked(_ text: String) {
+        typing?.leaveInk()
         viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
         textDocumentProxy.insertText(text)
         viewModel.recordInsertion(text)
@@ -2095,6 +2281,7 @@ final class KeyboardViewController: UIInputViewController {
     /// space a dictation left behind it moved to the far side.
     private func insertPunctuation(_ mark: String) {
         viewModel.userTyped()
+        typing?.leaveInk()
         let edit = YapQuickPunctuation.edit(
             for: mark, contextBefore: textDocumentProxy.documentContextBeforeInput
         )
@@ -2115,6 +2302,18 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.recordInsertion(text, checkUndo: !isQwerty)
     }
 
+    /// Provisional words, by way of the typing engine: nothing the user typed, and no send.
+    fileprivate func markFromKeys(_ text: String, selectedRange: NSRange) {
+        finishLanding()
+        textDocumentProxy.setMarkedText(text, selectedRange: selectedRange)
+        viewModel.ownEditHappened()
+    }
+
+    fileprivate func unmarkFromKeys() {
+        textDocumentProxy.unmarkText()
+        viewModel.ownEditHappened()
+    }
+
     /// The typing engine deleted one character: Delete, or part of a correction.
     fileprivate func deleteFromKeys() {
         finishLanding()
@@ -2125,6 +2324,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func deleteWordBackward() {
+        typing?.leaveInk()
         viewModel.deletedForSend()
         guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
             textDocumentProxy.deleteBackward()
@@ -2152,6 +2352,7 @@ final class KeyboardViewController: UIInputViewController {
     /// checked against what is in front of the cursor first: if the cursor moved, the text
     /// was edited or this is a different field, nothing is deleted.
     private func performUndo() {
+        typing?.leaveInk()
         guard let count = viewModel.popUndo() else {
             viewModel.flash("Nothing to undo here")
             return

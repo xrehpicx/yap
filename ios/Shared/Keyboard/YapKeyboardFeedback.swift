@@ -44,6 +44,17 @@ public final class YapKeyboardFeedbackController {
     private let light = UIImpactFeedbackGenerator(style: .light)
     private let medium = UIImpactFeedbackGenerator(style: .medium)
     private let selection = UISelectionFeedbackGenerator()
+    /// Says the three words. It has a haptic engine only while it says one, and none is made
+    /// before the first.
+    private lazy var speaker = YapTactileSpeaker(
+        supportsHaptics: YapCoreHapticsEngine.isSupported,
+        makeEngine: { YapCoreHapticsEngine() },
+        tap: { [weak self] in self?.play($0) },
+        after: { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(work) }
+        }
+    )
+    private var hasSpoken = false
     private var lastSelectionAt: TimeInterval = -.infinity
     private var lastRepeatClickAt: TimeInterval = -.infinity
     private var prepareScheduled = false
@@ -73,6 +84,7 @@ public final class YapKeyboardFeedbackController {
         deleteEnded()
         flow.reset()
         player?.release()
+        if hasSpoken { speaker.rest() }
     }
 
     /// Warms the generators. Call when the keyboard appears, after a finger lifts or is
@@ -144,6 +156,28 @@ public final class YapKeyboardFeedbackController {
     }
 
     // MARK: What the Studio adds
+
+    /// The words went in, were thrown away, or came from a picture. Felt where the keys with
+    /// a job of their own are, and never on a key press: those click, as they always have.
+    public func say(_ word: YapTactileWord) {
+        guard settings.effectiveModifierHaptics else { return }
+        hasSpoken = true
+        speaker.say(word)
+    }
+
+    /// Whether a haptic engine is held just now. For the tests.
+    var holdsHapticEngine: Bool { hasSpoken && speaker.holdsEngine }
+
+    private func play(_ tap: YapTactileTap) {
+        let intensity = CGFloat(tap.intensity)
+        switch tap.generator {
+        case .light: light.impactOccurred(intensity: intensity)
+        case .medium: medium.impactOccurred(intensity: intensity)
+        case .soft: UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: intensity)
+        case .rigid: UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: intensity)
+        case .selection: selection.selectionChanged()
+        }
+    }
 
     /// Reed was not sure of the word it put in: two quick taps, worth a glance at the bar.
     func confidenceTick() {

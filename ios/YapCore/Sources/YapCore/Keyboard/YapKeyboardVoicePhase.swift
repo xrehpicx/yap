@@ -175,6 +175,15 @@ public enum YapMicKeyGesture {
         }
     }
 
+    /// How far to the left a held microphone key is flicked to throw away what was said.
+    public static let discardDistance: Double = 44
+
+    /// Whether a finger that holds the key, and is this far from where it came down, throws the
+    /// dictation away when it lifts. To the left, and not up or down: sliding back takes it back.
+    public static func discards(dx: Double, dy: Double) -> Bool {
+        dx <= -discardDistance && abs(dx) > abs(dy) * 1.2
+    }
+
     /// The finger that was holding the key lifted.
     ///
     /// - Parameter startedByHold: the dictation in flight was started by this hold. A
