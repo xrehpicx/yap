@@ -41,6 +41,11 @@ struct YapApp: App {
                 model.sceneDidBecomeActive()
                 model.sync.resumeBrowsing()
             }
+            if phase != .active {
+                // What was typed in the last moment. Once the iPhone is locked, the notes'
+                // file cannot be opened.
+                model.notes.flush()
+            }
             if phase == .background {
                 model.sync.pauseBrowsing()
                 // The last moment before the phone may be locked: tell the locked camera

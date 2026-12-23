@@ -30,6 +30,18 @@ enum YapMeetingsRoute: Hashable {
     case live
     /// One meeting, by its id in the library.
     case meeting(String)
+    /// The wall of notes, opened from Dictation or by `yap://notes`.
+    case notes
+    /// One note, over the wall.
+    case note(UUID)
+
+    /// A page of Dictation's, and not of the meetings.
+    var isNotes: Bool {
+        switch self {
+        case .notes, .note: return true
+        case .live, .meeting: return false
+        }
+    }
 }
 
 /// A page of Settings that can be opened from outside it: by a link
@@ -295,6 +307,8 @@ final class YapAppModel: ObservableObject {
     let vibes = YapVibesModel()
     /// What the Meetings and Ambient tabs list; follows this model and `vibes`.
     let library = YapEditorialLibraryModel()
+    /// The notes, for the pages under Dictation. On this iPhone only.
+    let notes: YapNotesModel
     private let moodAnalyzer = YapMoodAnalyzer()
     /// Remembers when each Ambient Alert rule last fired.
     private var alertEngine = YapAmbientAlertEngine()
@@ -313,6 +327,8 @@ final class YapAppModel: ObservableObject {
         var onSandboxResult: ((String) -> Void)?
         /// Shown in the Dynamic Island instead of in Yap.
         var isIsland: Bool = false
+        /// The note it is spoken into. Its words go there and nowhere else.
+        var note: YapNoteDictation?
         /// When the microphone closed; `nil` while it is recording.
         var endedAt: Date?
 
@@ -461,6 +477,7 @@ final class YapAppModel: ObservableObject {
         self.modelStorage = YapModelStorageManager(speech: speechService, tasks: .shared)
         let loadedSettings = store.loadSettings()
         let loadedTurns = store.loadTurns()
+        self.notes = YapNotesModel(store: store, isPrivacyLocked: loadedSettings.privacyLockEnabled)
         self.settings = loadedSettings
         self.storedSettings = YapSettingsBaseline(loadedSettings)
         self.history = store.loadHistory()
@@ -526,6 +543,9 @@ final class YapAppModel: ObservableObject {
             .sink { [weak self] mode in
                 self?.meetingStem.setMode(mode)
             }
+        notes.onDictationLost = { [weak self] in
+            self?.cancelNoteDictation()
+        }
         speechService.onDictationHoldsMicrophone = { [weak self] holds in
             self?.meetingStem.setDictating(holds)
         }
@@ -1022,7 +1042,7 @@ final class YapAppModel: ObservableObject {
     // `yap://pause-dictation`, `yap://resume-dictation`, `yap://pause-session`,
     // `yap://resume-session`, `yap://live-session`. From a widget, besides those:
     // `yap://vibes`, `yap://history`, `yap://ambient` and `yap://compute`, which name a
-    // place in Yap (`YapWidgetLink.destination(for:)`).
+    // place in Yap (`YapWidgetLink.destination(for:)`). And `yap://notes`, the wall of notes.
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "yap" else { return }
@@ -1092,6 +1112,8 @@ final class YapAppModel: ObservableObject {
             // the meeting being recorded, when there is one.
             let page = url.pathComponents.first(where: { $0 != "/" })?.lowercased()
             showMeetingsTab(.meetings, route: page == "live" && activeMeeting != nil ? .live : nil)
+        case "notes":
+            openNotes()
         case "vibes", "history", "ambient", "compute":
             // From a widget: a place in Yap, and what to show there.
             if let destination = YapWidgetLink.destination(for: url) {
@@ -1159,6 +1181,15 @@ final class YapAppModel: ObservableObject {
         selectedTab = .meetings
         meetingsSegment = segment
         meetingsNavigation.show(route)
+    }
+
+    /// The wall of notes, over Dictation, whatever was open on the tab.
+    func openNotes() {
+        // Quick Catch-Up's sheet would be left covering it.
+        isShowingCatchUpSheet = false
+        // From the tab's top first, which also takes down a dictation that was opened there.
+        showMeetingsTab(.dictation)
+        meetingsNavigation.show(.notes)
     }
 
     /// Brings the Ambient tab forward from its top: a day's or a meeting's page that was
@@ -1240,12 +1271,16 @@ final class YapAppModel: ObservableObject {
         isIsland: Bool = false,
         autoStops: Bool = true,
         startedAt: Date? = nil,
-        touchDownUptime: TimeInterval? = nil
+        touchDownUptime: TimeInterval? = nil,
+        note: YapNoteDictation? = nil
     ) {
         if isDictating {
             // The same keyboard request arriving twice (URL plus Darwin command) is one dictation.
             if let requestId, context?.requestId == requestId { return }
             speechService.cancelDictation()
+            if let previous = context?.note {
+                notes.endDictation(previous)
+            }
             if let previous = context?.requestId {
                 publishSession(status: .idle, requestId: previous)
             }
@@ -1259,7 +1294,8 @@ final class YapAppModel: ObservableObject {
             startedAt: startedAt ?? Date(),
             isSandbox: isSandbox,
             onSandboxResult: onSandboxResult,
-            isIsland: isIsland
+            isIsland: isIsland,
+            note: note
         )
         finishCountdown = nil
         dictationStartWasHeard = false
@@ -1280,7 +1316,10 @@ final class YapAppModel: ObservableObject {
         // none of that is waited for when they stop. Not while a paired Mac is taking the
         // dictation as a stream and "Skip Eager iPhone Model Load" is on: the Mac cleans
         // it up, and these are loaded only if it lets go.
-        if sync.skipsEagerLocalModelLoad {
+        if note != nil {
+            // Never on a Mac: this iPhone will be the one to clean it up.
+            YapNeuralPipeline.prewarmForDictation(settings: settings)
+        } else if sync.skipsEagerLocalModelLoad {
             yapLog(.app, "neural.prewarm_skipped", ["why": "thin_client"])
         } else {
             YapNeuralPipeline.prewarmForDictation(settings: settings)
@@ -1326,6 +1365,9 @@ final class YapAppModel: ObservableObject {
             // waveform, and is transcribed once when it is stopped. In Yap and in Yap
             // Keyboard the words still appear as they are spoken.
             livePartials: !isIsland,
+            // What is said into a note stays on this iPhone, whatever Settings → Compute says.
+            // Audio that was on its way to a Mac would still get there after Privacy Lock came on.
+            usesPairedMac: note == nil,
             touchDownUptime: touchDownUptime,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
@@ -1361,6 +1403,11 @@ final class YapAppModel: ObservableObject {
                 if textChanged {
                     self.livePartialText = partial
                     self.dictationMoments.send(.heardSpeech)
+                    if let note = self.context?.note, !self.notes.hear(partial, in: note) {
+                        // Its place in the note is gone. Nothing is recorded for nowhere.
+                        self.cancelDictation()
+                        return
+                    }
                 }
                 self.audioLevel = level
                 if self.context?.isIsland == true {
@@ -1417,6 +1464,9 @@ final class YapAppModel: ObservableObject {
         yapLog(.app, "dictation.cancel", ["request": requestId])
         if context?.source == .actionButton {
             publishDictationActivity(false)
+        }
+        if let note = context?.note {
+            notes.endDictation(note)
         }
         context = nil
         showsReturnToAppHint = false
@@ -1553,6 +1603,9 @@ final class YapAppModel: ObservableObject {
         self.finishing = nil
         isPolishingDictation = false
         yapLog(.app, "dictation.discarded", ["source": finishing.context.source.rawValue])
+        if let note = finishing.context.note {
+            notes.endDictation(note)
+        }
         if let requestId = finishing.context.requestId {
             publishSession(status: .idle, requestId: requestId)
         }
@@ -1584,6 +1637,17 @@ final class YapAppModel: ObservableObject {
             "words": YapLiveActivityFormat.wordCount(formatted),
             "empty": formatted.isEmpty
         ])
+
+        // Spoken into a note: it is in the note and nowhere else. History is what the widgets
+        // show and what a Mac is sent, and a note is in neither.
+        if let note = context.note {
+            let isHeard = notes.hear(context.textForDelivery(formatted), in: note)
+            notes.endDictation(note, message: formatted.isEmpty ? "Nothing heard" : nil)
+            if isHeard, !formatted.isEmpty {
+                YapHaptics.success()
+            }
+            return
+        }
 
         // A keyboard request that has since been replaced by another is not answered: the
         // keyboard is waiting on the new one.
@@ -1677,7 +1741,11 @@ final class YapAppModel: ObservableObject {
         }
         audioLevel = 0
         livePartialText = ""
-        dictationStatusBanner = message
+        if let note = failed?.note {
+            notes.endDictation(note, message: message)
+        } else {
+            dictationStatusBanner = message
+        }
         yapLog(.app, "dictation.fail", ["source": failed?.source.rawValue, "request": failed?.requestId])
         if let requestId = failed?.requestId {
             publishSession(status: .error, requestId: requestId, error: message)
@@ -2322,6 +2390,46 @@ final class YapAppModel: ObservableObject {
 
     func sandboxStart(trigger: YapDictationTrigger, onResult: @escaping (String) -> Void) {
         startDictation(source: .keyboard, trigger: trigger, isSandbox: true, onSandboxResult: onResult)
+    }
+
+    // MARK: - Notes
+
+    /// The microphone on a note's page: starts a dictation into that note, or finishes the one
+    /// it has.
+    func toggleNoteDictation(_ id: UUID) {
+        if let note = notes.page.dictation, note.noteID == id {
+            // Already finished, it is being cleaned up: there is nothing to press for.
+            if isDictating, context?.note == note { stopDictation() }
+            return
+        }
+        guard !settings.privacyLockEnabled, let note = notes.beginDictation(in: id) else { return }
+        startDictation(source: .app, note: note)
+    }
+
+    /// The page of a note goes away, and its dictation with it.
+    func closeNote(_ id: UUID) {
+        cancelNoteDictation()
+        notes.closePage(id)
+    }
+
+    func deleteNote(_ id: UUID) {
+        if notes.page.dictation?.noteID == id {
+            cancelNoteDictation()
+        }
+        notes.remove(id)
+    }
+
+    /// Stops the dictation into a note, wherever it has got to. Any other goes on. What was
+    /// heard so far stays in the note: words that only wait to be cleaned up are put there as
+    /// they were said.
+    private func cancelNoteDictation() {
+        if isDictating, context?.note != nil {
+            cancelDictation()
+        }
+        if let finishing, let note = finishing.context.note {
+            notes.hear(finishing.context.textForDelivery(finishing.rawText), in: note)
+        }
+        discardFinishingDictation { $0.note != nil }
     }
 
     // MARK: - Warm Voice Bridge
@@ -4729,6 +4837,12 @@ final class YapAppModel: ObservableObject {
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
         // And every translation and subtitle, which are what was said in other words.
         YapOfflineTranslationService.shared.setPrivacyLocked(settings.privacyLockEnabled)
+        // Nothing more is taken into a note, and none stays open. What was typed and said before
+        // the lock is saved first.
+        if settings.privacyLockEnabled {
+            cancelNoteDictation()
+        }
+        notes.setPrivacyLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
         if settings.privacyLockEnabled {
             macTitleRequests.values.forEach { $0.cancel() }

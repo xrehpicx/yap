@@ -47,6 +47,13 @@ struct DictateContentView: View {
                 liveRow
             }
 
+            canvasRow(top: 4, bottom: 4) {
+                NotesEntryRow(notes: model.notes) {
+                    model.meetingsNavigation.path.append(.notes)
+                }
+                .accessibilityIdentifier("dictate_notes_row")
+            }
+
             recentSection
         }
         .listStyle(.plain)
