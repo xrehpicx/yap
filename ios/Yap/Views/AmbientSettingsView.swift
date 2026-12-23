@@ -2,8 +2,9 @@ import SwiftUI
 import YapCore
 
 /// Settings → Ambient & Meetings: the Catch-Up window and when Ambient Listening starts by
-/// itself, Privacy Lock, alerts, whether a meeting's audio is kept, and under Fine-Tune what
-/// happens after a call and what a paired Mac's session shows here.
+/// itself, Privacy Lock, alerts, whether a meeting's audio is kept, what a squeeze of an AirPods
+/// stem does, and under Fine-Tune what happens after a call and what a paired Mac's session
+/// shows here.
 struct AmbientSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -14,6 +15,7 @@ struct AmbientSettingsView: View {
             privacySection
             alertsSection
             meetingAudioSection
+            airPodsSection
             fineTuneSection
         }
         .yapSettingsPage()
@@ -112,6 +114,41 @@ struct AmbientSettingsView: View {
             Text("Lets a meeting be played back from its page. Audio stays on this iPhone, out of sync and backups, and is deleted with its meeting. Off, new meetings keep only their transcript.")
                 .accessibilityIdentifier("ambient_settings_keep_meeting_audio_footer")
         }
+    }
+
+    // MARK: - AirPods
+
+    /// Off, Yap does not listen for a squeeze at all. What one does is only asked once it is on.
+    private var airPodsSection: some View {
+        let pinch = model.settings.airPodsStemPinch
+        return Section {
+            Toggle(YapAirPodsStemPinchConfig.title, isOn: model.settingBinding(\.airPodsStemPinchEnabled))
+                .yapSettingRow("ambient_settings_stem_pinch")
+            if pinch.isEnabled {
+                Picker("Squeeze To", selection: Binding(
+                    get: { model.settings.airPodsStemPinchMode },
+                    set: { mode in
+                        guard model.settings.airPodsStemPinchMode != mode else { return }
+                        model.settings.airPodsStemPinchMode = mode
+                        model.saveSettings()
+                    }
+                )) {
+                    ForEach(YapAirPodsStemPinchMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .yapSettingRow("ambient_settings_stem_pinch_mode")
+            }
+        } header: {
+            Text("AirPods")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(YapAirPodsStemPinchConfig.explanation)
+                if pinch.isEnabled { Text(pinch.mode.explanation) }
+            }
+            .accessibilityIdentifier("ambient_settings_stem_pinch_footer")
+        }
+        .animation(.snappy(duration: 0.22), value: pinch.isEnabled)
     }
 
     // MARK: - Fine-Tune

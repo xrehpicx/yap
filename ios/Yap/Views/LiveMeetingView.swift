@@ -339,6 +339,10 @@ struct LiveMeetingView: View {
                 }
                 .accessibilityLabel("Meeting title")
                 .accessibilityIdentifier("meeting_title_button")
+            if !isTyping {
+                YapLiveMicButton(deck: deck, isHeld: model.isMeetingPaused, isMuted: model.isMeetingMicMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             // Only when it leaves this iPhone.
             if let mac = model.ambientStreamingMacName {
                 YapDeckLegend("Streaming to \(mac)", size: 13, color: deck.ink2, weight: .regular, fitted: true)
@@ -427,7 +431,7 @@ struct LiveMeetingView: View {
                                     lit: !model.isMeetingPaused
                                 )
                             }
-                            Text("\(Text(model.isMeetingPaused ? "Paused" : (turns.isEmpty ? "Listening. What's said shows up here." : "Listening")).foregroundStyle(deck.ink2))\(Text(model.isMeetingPaused ? "" : " ▍").foregroundStyle(YapDeckInk.orange))")
+                            Text("\(Text(model.isMeetingPaused ? (model.isMeetingMicMuted ? "Muted" : "Paused") : (turns.isEmpty ? "Listening. What's said shows up here." : "Listening")).foregroundStyle(deck.ink2))\(Text(model.isMeetingPaused ? "" : " ▍").foregroundStyle(YapDeckInk.orange))")
                                 .font(.yap(14.5, relativeTo: .subheadline, limit: 1.25))
                                 .fixedSize(horizontal: false, vertical: true)
                         }

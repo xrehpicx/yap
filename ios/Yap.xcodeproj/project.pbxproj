@@ -130,6 +130,7 @@
 		DC12A2000000000000000003 /* YapCameraDecks.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000003 /* YapCameraDecks.swift */; };
 		DC12A2000000000000000004 /* YapAmbientDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000004 /* YapAmbientDeckView.swift */; };
 		DC12A2000000000000000005 /* YapLiveMeetingDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000005 /* YapLiveMeetingDeck.swift */; };
+		A21D0A2000000000000000A2 /* YapLiveMicPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A21D0A1000000000000000A2 /* YapLiveMicPicker.swift */; };
 		DC13A2000000000000000001 /* YapMeetingsRecorderDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC13A1000000000000000001 /* YapMeetingsRecorderDeckView.swift */; };
 		DC12A2000000000000000006 /* YapPlaybackDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000006 /* YapPlaybackDeckView.swift */; };
 		DC12A2000000000000000007 /* YapDeckStylePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000007 /* YapDeckStylePicker.swift */; };
@@ -140,6 +141,7 @@
 		E3B13A200000000000000005 /* YapKnockToKeep.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000005 /* YapKnockToKeep.swift */; };
 		E3B13A200000000000000006 /* YapMacStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000006 /* YapMacStudio.swift */; };
 		DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000008 /* YapDeckMeter.swift */; };
+		A21D0A2000000000000000A1 /* YapLiveMicRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = A21D0A1000000000000000A1 /* YapLiveMicRoute.swift */; };
 		DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000009 /* YapMeetingAudio.swift */; };
 		DC12A200000000000000000A /* YapClipRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A100000000000000000A /* YapClipRecorder.swift */; };
 		C6A0A2000000000000000001 /* YapScreenAwakeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A0A1000000000000000001 /* YapScreenAwakeCoordinator.swift */; };
@@ -412,6 +414,7 @@
 		DC12A1000000000000000003 /* YapCameraDecks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraDecks.swift"; path = "Yap/Views/YapCameraDecks.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000004 /* YapAmbientDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapAmbientDeckView.swift"; path = "Yap/Views/YapAmbientDeckView.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000005 /* YapLiveMeetingDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveMeetingDeck.swift"; path = "Yap/Views/YapLiveMeetingDeck.swift"; sourceTree = "<group>"; };
+		A21D0A1000000000000000A2 /* YapLiveMicPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveMicPicker.swift"; path = "Yap/Views/YapLiveMicPicker.swift"; sourceTree = "<group>"; };
 		DC13A1000000000000000001 /* YapMeetingsRecorderDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingsRecorderDeckView.swift"; path = "Yap/Views/YapMeetingsRecorderDeckView.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000006 /* YapPlaybackDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPlaybackDeckView.swift"; path = "Yap/Views/YapPlaybackDeckView.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000007 /* YapDeckStylePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckStylePicker.swift"; path = "Yap/Views/YapDeckStylePicker.swift"; sourceTree = "<group>"; };
@@ -422,6 +425,7 @@
 		E3B13A100000000000000005 /* YapKnockToKeep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKnockToKeep.swift"; path = "Yap/Services/YapKnockToKeep.swift"; sourceTree = "<group>"; };
 		E3B13A100000000000000006 /* YapMacStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMacStudio.swift"; path = "Yap/Services/YapMacStudio.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000008 /* YapDeckMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckMeter.swift"; path = "Yap/Services/YapDeckMeter.swift"; sourceTree = "<group>"; };
+		A21D0A1000000000000000A1 /* YapLiveMicRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveMicRoute.swift"; path = "Yap/Services/YapLiveMicRoute.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000009 /* YapMeetingAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingAudio.swift"; path = "Yap/Services/YapMeetingAudio.swift"; sourceTree = "<group>"; };
 		DC12A100000000000000000A /* YapClipRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapClipRecorder.swift"; path = "Yap/Services/YapClipRecorder.swift"; sourceTree = "<group>"; };
 		C6A0A1000000000000000001 /* YapScreenAwakeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapScreenAwakeCoordinator.swift"; path = "Yap/Services/YapScreenAwakeCoordinator.swift"; sourceTree = "<group>"; };
@@ -671,6 +675,7 @@
 				DC12A1000000000000000003 /* YapCameraDecks.swift */,
 				DC12A1000000000000000004 /* YapAmbientDeckView.swift */,
 				DC12A1000000000000000005 /* YapLiveMeetingDeck.swift */,
+				A21D0A1000000000000000A2 /* YapLiveMicPicker.swift */,
 				DC13A1000000000000000001 /* YapMeetingsRecorderDeckView.swift */,
 				DC12A1000000000000000006 /* YapPlaybackDeckView.swift */,
 				DC12A1000000000000000007 /* YapDeckStylePicker.swift */,
@@ -681,6 +686,7 @@
 				E3B13A100000000000000005 /* YapKnockToKeep.swift */,
 				E3B13A100000000000000006 /* YapMacStudio.swift */,
 				DC12A1000000000000000008 /* YapDeckMeter.swift */,
+				A21D0A1000000000000000A1 /* YapLiveMicRoute.swift */,
 				DC12A1000000000000000009 /* YapMeetingAudio.swift */,
 				DC12A100000000000000000A /* YapClipRecorder.swift */,
 				C6A0A1000000000000000001 /* YapScreenAwakeCoordinator.swift */,
@@ -1182,6 +1188,7 @@
 				DC12A2000000000000000003 /* YapCameraDecks.swift in Sources */,
 				DC12A2000000000000000004 /* YapAmbientDeckView.swift in Sources */,
 				DC12A2000000000000000005 /* YapLiveMeetingDeck.swift in Sources */,
+				A21D0A2000000000000000A2 /* YapLiveMicPicker.swift in Sources */,
 				DC13A2000000000000000001 /* YapMeetingsRecorderDeckView.swift in Sources */,
 				DC12A2000000000000000006 /* YapPlaybackDeckView.swift in Sources */,
 				DC12A2000000000000000007 /* YapDeckStylePicker.swift in Sources */,
@@ -1192,6 +1199,7 @@
 				E3B13A200000000000000005 /* YapKnockToKeep.swift in Sources */,
 				E3B13A200000000000000006 /* YapMacStudio.swift in Sources */,
 				DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */,
+				A21D0A2000000000000000A1 /* YapLiveMicRoute.swift in Sources */,
 				DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */,
 				DC12A200000000000000000A /* YapClipRecorder.swift in Sources */,
 				C6A0A2000000000000000001 /* YapScreenAwakeCoordinator.swift in Sources */,

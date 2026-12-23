@@ -18,8 +18,8 @@ import YapCore
 //              (`YapMeetingPlaybackGate`).
 //   Lock Screen  `YapMeetingNowPlaying` puts what is playing there, and takes what is
 //              pressed there and on AirPods.
-//   Stem       `YapMeetingStem` makes a squeeze of an AirPods stem the Pause button of the
-//              meeting being recorded.
+//   Stem       `YapMeetingStem` makes a squeeze of an AirPods stem mute the meeting being
+//              recorded, or mark the moment. Only when "AirPods Stem Pinch" is on.
 //
 // The audio never leaves this iPhone. Nothing here logs a title, a file name or a word.
 
@@ -1071,47 +1071,124 @@ struct YapInputMute {
     )
 }
 
-/// Makes a squeeze of an AirPods stem the Pause button of the meeting being recorded, and
-/// Pause in Yap the same as that squeeze: AirPods, the deck and the Lock Screen all agree.
-/// `YapStemMute` says what follows from what.
+/// Makes a squeeze of an AirPods stem mute the meeting being recorded, which is its Pause, and
+/// Pause in Yap the same as that squeeze: AirPods, the deck and the Lock Screen all agree. Or
+/// makes it mark the moment. `YapStemMute` says what follows from what.
+///
+/// Off until `setMode` says otherwise. While it is off nothing is listened for, and iOS's input
+/// mute is neither read nor set: a squeeze is whatever iOS makes of it. Switched off, it tries
+/// once to lift the mute that is its own, and leaves alone one that is not.
+///
+/// While Privacy Lock is on, a squeeze changes nothing: the input mute is put back to what the
+/// meeting has, so a paused meeting stays muted.
 ///
 /// iOS may refuse to mute or unmute, as while the audio session changes hands. That is tried
 /// again a few times, and then whenever the audio session or the meeting changes, until it is
-/// done: also after the meeting, or the next dictation would hear nothing.
+/// done: also after the meeting, or the next dictation would hear nothing. Switching this off
+/// ends that too.
 @MainActor
 final class YapMeetingStem {
     /// The stem was squeezed: the meeting is to be paused, or to go on.
     var onPauseChange: (Bool) -> Void = { _ in }
+    /// The stem was squeezed to mark the moment.
+    var onMark: () -> Void = {}
 
-    private var state = YapStemMute()
+    private var state = YapStemMute() {
+        didSet {
+            // Here, so that nothing that ends the wait can leave its clock running.
+            guard state.isUnmuteHeld != oldValue.isUnmuteHeld else { return }
+            heldUnmute?.cancel()
+            heldUnmute = state.isUnmuteHeld ? unmuteLater() : nil
+        }
+    }
+    /// Resumes the meeting once no second squeeze can make a mark of the first.
+    private var heldUnmute: Task<Void, Never>?
     private let input: YapInputMute
     private let retryDelays: [TimeInterval]
+    private let heldUnmuteDelay: TimeInterval
+    private let uptime: () -> TimeInterval
     private var observers: [NSObjectProtocol] = []
     /// What the input mute is known to be as far as Yap set it, or found it as it wanted it.
-    /// `nil` before the first meeting. A squeeze that is not the meeting's to answer, during a
-    /// dictation, does not change it: Yap does not undo that one.
+    /// `nil` before the first meeting, and while this is off. A squeeze that is not the meeting's
+    /// to answer, during a dictation, does not change it: Yap does not undo that one.
     private(set) var appliedMuted: Bool?
+    /// The input is muted because of Yap: it said so, or took the squeeze that did it for its own.
+    /// Only such a mute is lifted when this is switched off.
+    private(set) var ownsInputMute = false
     var desiredMuted: Bool { state.wantsInputMuted }
     /// iOS has refused, and the input mute is not what it is to be.
     private var isOutOfStep: Bool { appliedMuted != nil && appliedMuted != desiredMuted }
     private var isApplying = false
     private var retry: Task<Void, Never>?
 
-    /// - Parameter retryDelays: how long to wait before each further try, in seconds.
-    init(input: YapInputMute = .application, retryDelays: [TimeInterval] = [0.1, 0.3, 1, 3]) {
+    /// - Parameters:
+    ///   - retryDelays: how long to wait before each further try, in seconds.
+    ///   - heldUnmuteDelay: how long a squeeze that is to unmute waits for a second one.
+    init(
+        input: YapInputMute = .application, retryDelays: [TimeInterval] = [0.1, 0.3, 1, 3],
+        heldUnmuteDelay: TimeInterval = YapStemPinchDetector.doublePinchWindow,
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.input = input
         self.retryDelays = retryDelays
+        self.heldUnmuteDelay = heldUnmuteDelay
+        self.uptime = uptime
     }
 
     deinit {
         retry?.cancel()
+        heldUnmute?.cancel()
         observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    /// "AirPods Stem Pinch" in Settings: what a squeeze does, or `nil` for nothing at all. Takes
+    /// effect at once, also in the middle of a meeting. A meeting that a squeeze has paused stays
+    /// paused when it is switched off: that is not a reason to start recording.
+    func setMode(_ mode: YapAirPodsStemPinchMode?) {
+        guard mode != state.mode else { return }
+        state.mode = mode
+        guard mode != nil else { return switchOff() }
+        guard state.isRecording || isOutOfStep else { return }
+        startObserving()
+        sync()
+    }
+
+    /// Nothing is listened for, waited for or tried again from here on. A mute of Yap's own is
+    /// lifted, in one try: if iOS refuses that, it stays. One that is not Yap's stays as well,
+    /// and iOS is not even asked about it.
+    private func switchOff() {
+        retry?.cancel()
+        retry = nil
+        stopObserving()
+        appliedMuted = nil
+        guard ownsInputMute else { return }
+        ownsInputMute = false
+        do {
+            try input.setMuted(false)
+        } catch {
+            yapLog(.audio, "stem.mute_refused", ["muted": false, "code": YapDiagnosticLog.code(for: error)])
+        }
+    }
+
+    private func unmuteLater() -> Task<Void, Never> {
+        Task { [weak self, heldUnmuteDelay] in
+            try? await Task.sleep(nanoseconds: UInt64(heldUnmuteDelay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.state.releaseHeldUnmute() else { return }
+            // Which comes back here with `setPaused`, and only that opens the input.
+            self.onPauseChange(false)
+        }
+    }
+
+    /// Privacy Lock was switched. While it is on, no squeeze pauses, resumes or marks a meeting.
+    func setPrivacyLocked(_ locked: Bool) {
+        state.isPrivacyLocked = locked
     }
 
     /// A meeting is being recorded, and is not paused.
     func begin() {
         state.isRecording = true
         state.isPaused = false
+        guard state.mode != nil || isOutOfStep else { return }
         startObserving()
         sync()
     }
@@ -1121,13 +1198,14 @@ final class YapMeetingStem {
         guard state.isRecording else { return }
         state.isRecording = false
         state.isPaused = false
+        guard state.mode != nil || isOutOfStep else { return }
         sync()
     }
 
     /// The meeting's Pause was switched, here or by the stem.
     func setPaused(_ paused: Bool) {
         state.isPaused = paused
-        guard state.isRecording else { return }
+        guard state.isRecording, state.mode != nil || isOutOfStep else { return }
         sync()
     }
 
@@ -1136,8 +1214,9 @@ final class YapMeetingStem {
         // A mute that iOS has refused to lift is not a squeeze.
         let wasOutOfStep = isOutOfStep
         state.isDictating = dictating
-        guard state.isRecording || wasOutOfStep else { return }
+        guard (state.isRecording && state.mode != nil) || wasOutOfStep else { return }
         if !dictating, !wasOutOfStep, state.pause(afterDictationWithInputMuted: input.isMuted()) {
+            ownsInputMute = true
             // Which comes back here with `setPaused`.
             onPauseChange(true)
             return
@@ -1146,7 +1225,7 @@ final class YapMeetingStem {
     }
 
     private func startObserving() {
-        guard observers.isEmpty else { return }
+        guard state.mode != nil, observers.isEmpty else { return }
         func on(_ name: Notification.Name, _ action: @escaping @MainActor (YapMeetingStem) -> Void) {
             observers.append(NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main
@@ -1173,6 +1252,11 @@ final class YapMeetingStem {
         // Yap's own change: `apply` knows how that went.
         guard !isApplying else { return }
         guard !isOutOfStep else {
+            if state.isUnmuteHeld, input.isMuted() {
+                // iOS refused to mute again after the first squeeze. The second one has done it.
+                ownsInputMute = true
+                if state.squeezeAgain(at: uptime()).marks { onMark() }
+            }
             // Either this has put it right, or it is a late notice of what was there before
             // iOS refused. The meeting's Pause is as the user left it in both cases.
             sync()
@@ -1180,8 +1264,25 @@ final class YapMeetingStem {
         }
         // As it is now, and not as the notice says: one that was on its way while Pause was
         // pressed again is out of date.
-        if let paused = state.pause(forInputMuted: input.isMuted()) {
+        let muted = input.isMuted()
+        let answer = state.squeeze(inputMuted: muted, at: uptime())
+        // Privacy Lock is on, or the meeting stays muted: for a mark, or until it is known whether
+        // there will be one.
+        let isUndone = answer.pause == nil && !state.isDictating && muted != desiredMuted
+        if answer.pause != nil || answer.marks || isUndone {
+            // Taken for Yap's, to act on or to undo.
+            ownsInputMute = muted
+        }
+        if state.mode?.mutes == false || isUndone {
+            // iOS has switched the mute for the squeeze. The meeting is as it was, and so is the
+            // mute.
+            sync()
+        }
+        if let paused = answer.pause {
             onPauseChange(paused)
+        }
+        if answer.marks {
+            onMark()
         }
     }
 
@@ -1199,6 +1300,8 @@ final class YapMeetingStem {
     }
 
     private func apply(triesLeft delays: ArraySlice<TimeInterval>) {
+        // Off: iOS is neither asked nor told.
+        guard state.mode != nil else { return }
         let wanted = desiredMuted
         if input.isMuted() != wanted {
             isApplying = true
@@ -1217,12 +1320,19 @@ final class YapMeetingStem {
                 }
                 return
             }
+            ownsInputMute = wanted
+        } else if !wanted {
+            ownsInputMute = false
         }
         appliedMuted = wanted
         if !state.isRecording {
             // Nothing is muted any more, and no meeting is there to be paused.
-            observers.forEach(NotificationCenter.default.removeObserver)
-            observers = []
+            stopObserving()
         }
+    }
+
+    private func stopObserving() {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
     }
 }

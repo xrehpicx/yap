@@ -887,6 +887,9 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         if !isConfigured {
             try session.setCategory(.playAndRecord, mode: .default, options: options)
         }
+        // The microphone picked on the deck, when that is one iOS has. Before the session is
+        // active, so that the engine starts on it and not once on each.
+        YapLiveMicRoute.applyPick(to: session)
         // Without this iOS mutes haptics for as long as the microphone is open.
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true, options: [])

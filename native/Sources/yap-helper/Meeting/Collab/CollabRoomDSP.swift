@@ -41,6 +41,13 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Muted by its user, as it was last left.
+    var isMuted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return muted
+    }
+
     /// A recording begins, unmuted. The gate outlives a recording: what the stem of this one says
     /// comes with the owner returned here, and whatever is still on its way from an earlier one
     /// is refused from now on.
@@ -73,6 +80,15 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         muteSequence = sequence
         changeMuted(on, now: now)
         return true
+    }
+
+    /// Whatever the recording of `owner` made before `sequence`, and has not brought here yet, is
+    /// refused from now on. The mic stays as it is.
+    func refuseMutes(before sequence: UInt64, owner: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == muteOwner else { return }
+        muteSequence = max(muteSequence, sequence)
     }
 
     /// Under the lock.

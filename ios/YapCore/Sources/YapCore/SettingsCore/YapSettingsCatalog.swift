@@ -340,6 +340,15 @@ public enum YapSettingsCatalog {
                .ambientAndMeetings, .primary, \.settings.keepMeetingAudio, resetsWithSection: false) {
             $0.settings.keepMeetingAudio ? nil : "Transcripts Only"
         },
+        toggle("meetings.stemPinch", YapAirPodsStemPinchConfig.title, ["airpods", "squeeze", "stem", "mute", "headphones"],
+               .ambientAndMeetings, .primary, \.settings.airPodsStemPinchEnabled) {
+            $0.settings.airPodsStemPinchEnabled ? "AirPods Pinch" : nil
+        },
+        YapSetting(
+            id: "meetings.stemPinchMode", title: "AirPods Squeeze Action",
+            keywords: ["pinch", "stem", "mute", "mark moment", "double"],
+            page: .ambientAndMeetings, keyPath: \State.settings.airPodsStemPinchMode
+        ).erased(),
         YapSetting(
             id: "ambient.alertSounds", title: "Alert Sounds",
             keywords: ["doorbell", "alarm", "baby", "categories"],

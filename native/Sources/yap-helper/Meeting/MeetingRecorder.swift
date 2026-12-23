@@ -1199,6 +1199,14 @@ final class MeetingRecorder: @unchecked Sendable {
     /// Set before `start` / `resume`.
     var isAutoMicSwitchEnabled = false
     private var autoMic: MeetingAutoMic?
+    private var _openMicID: AudioDeviceID?
+    private var _pickedMicID: AudioDeviceID?
+    /// The recording has opened a microphone. On the main thread.
+    var onMicOpened: (() -> Void)?
+    /// The microphone the recording listens through. `nil` while there is no recording.
+    var openMicID: AudioDeviceID? { lock.withLock { _isRecording ? _openMicID : nil } }
+    /// The one the user picked for this recording; `nil` when nobody has.
+    var pickedMicID: AudioDeviceID? { lock.withLock { _isRecording ? _pickedMicID : nil } }
     private var tapCaptureStorage: AnyObject? // CoreAudioProcessTapCapture on macOS 14.2+
     private var micWriter: ChannelWriter?
     private var sysWriter: ChannelWriter?
@@ -1831,11 +1839,39 @@ final class MeetingRecorder: @unchecked Sendable {
         }
     }
 
+    /// Moves the recording to a microphone the user picked, or with `nil` gives the choice back.
+    /// The session goes on: the capture opens the new one into the same ring, and the time that
+    /// takes is written down as silence (`padChannelGap`). Holds for this recording.
+    func selectMicrophone(_ id: AudioDeviceID?) {
+        lock.lock()
+        guard _isRecording else { return lock.unlock() }
+        _pickedMicID = id
+        let capture = micCapture
+        let mover = autoMic
+        lock.unlock()
+        if let mover {
+            mover.userPicked(id)
+        } else {
+            capture?.setPreferredInputDevice(id)
+        }
+    }
+
     /// What every meeting's microphone reports back. Returns what may move it, or nil when that is
     /// switched off; the caller keeps it alive.
     func connect(_ capture: MeetingMicCapture) -> MeetingAutoMic? {
         let mover = isAutoMicSwitchEnabled ? makeAutoMic(for: capture) : nil
         mover?.follow(capture)
+        lock.withLock {
+            _openMicID = nil
+            _pickedMicID = nil
+        }
+        let told = capture.onDeviceOpened
+        capture.onDeviceOpened = { [weak self] id in
+            told?(id)
+            guard let self else { return }
+            self.lock.withLock { self._openMicID = id }
+            DispatchQueue.main.async { [weak self] in self?.onMicOpened?() }
+        }
         capture.onRecovered = { [weak self] gapSec in
             self?.padChannelGap(channel: .mic, gapSeconds: gapSec)
         }

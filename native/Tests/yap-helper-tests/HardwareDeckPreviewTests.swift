@@ -314,6 +314,7 @@ final class HardwareDeckPreviewTests: XCTestCase {
                     isDropTargeted: dropTargeted, style: style))
         )
         store.selectedTab = .ambient
+        store.ambientMicPicker = micPicker()
         return store
     }
 
@@ -434,8 +435,35 @@ final class HardwareDeckPreviewTests: XCTestCase {
             ],
             images: ["CAM-M": webcam, "PDF-M": page])
         store.meetingDeckPreview = MeetingDeckPreview(micLevels: levels(240, seed: 11), callLevels: levels(240, seed: 6), style: style)
+        store.meetingMicPicker = micPicker()
         store.selectedTab = .home
         return store
+    }
+
+    /// Two microphones, the Mac's own in use.
+    @MainActor
+    private static func micPicker() -> LiveMicPickerModel {
+        let state = LiveMicPickerModel.State(
+            inputs: [
+                LiveMicInput(id: 1, uid: "mac", name: "MacBook Pro Microphone", kind: .builtIn),
+                LiveMicInput(id: 2, uid: "pods", name: "AirPods Pro", kind: .bluetooth),
+                LiveMicInput(id: 3, uid: "usb", name: "Shure MV7", kind: .wired),
+            ], currentID: 1, pickedID: nil)
+        let picker = LiveMicPickerModel(note: "For this recording, which goes on while you switch.", read: { state }, select: { _ in })
+        picker.applyPreview(state)
+        return picker
+    }
+
+    @MainActor
+    func testTheListOfMicrophonesIsDrawn() throws {
+        for dark in [true, false] {
+            let feed = DeckLevelFeed()
+            feed.applyPreview([0.2, 0.55])
+            let rep = try render(
+                LiveMicList(picker: Self.micPicker(), feed: feed).background(dark ? Color(white: 0.16) : .white),
+                size: CGSize(width: 290, height: 300), dark: dark, name: "live_mic_list_\(dark ? "dark" : "light")")
+            XCTAssertGreaterThan(variety(rep), 12)
+        }
     }
 
     @MainActor

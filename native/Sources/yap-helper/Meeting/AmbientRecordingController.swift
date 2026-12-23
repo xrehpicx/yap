@@ -208,6 +208,17 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// The microphone's level as Ambient hears it, `0...1`, falling to silence when nothing has
     /// been heard for a moment. Safe from any thread.
     var micLevel: Float { levelMeter.current() }
+
+    /// The microphone picked for Ambient on its deck, by its UID; `nil` for Automatic. It moves
+    /// there at once and goes on listening.
+    var pickedMicUID: String? { router.pickedUID }
+    func pickMicrophone(uid: String?) { router.pick(uid) }
+
+    /// The microphone Ambient listens through, or would. Asks CoreAudio: not on the main thread.
+    func resolvedMicID(in snapshot: AmbientAudioRouter.HardwareSnapshot) -> AudioDeviceID? {
+        guard case .capture(let id, _) = router.currentDecision() else { return nil }
+        return id ?? snapshot.defaultInput?.deviceID
+    }
     private let router = AmbientAudioRouter()
     private let micRing = SPSCFloatRingBuffer(minCapacity: 16_000 * 16)
     private let sysRing = SPSCFloatRingBuffer(minCapacity: 16_000 * 16)

@@ -1105,6 +1105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onPinAmbientNow = { [weak self] in self?.pinAmbientNow() }
         store.ambientMicLevelProvider = { [weak self] in self?.ambientController.micLevel ?? 0 }
+        setupMicPickers(store)
         store.onToggleQuickRecap = { [weak self] in self?.toggleQuickRecapFromHotkey() }
         store.onToggleQuickCapture = { [weak self] in
             guard let self, let store = self.store else { return }
@@ -1547,6 +1548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             configureLyla()
         }
         if persist { config.save() }
+        meetingController.setStemPinchMode(normalized.activeStemPinchMode)
         if previous.meetingReminderSync != normalized.meetingReminderSync { configureReminderSync() }
         if previous.hooksEnabled != normalized.hooksEnabled || previous.history != normalized.history {
             hookEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
@@ -4354,6 +4356,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if meetingController.isPaused {
                 return ("Meeting Paused · \(MeetingFormatting.clock(meetingController.elapsedSeconds))", .systemOrange)
             }
+            if meetingController.isCollabMuted {
+                return ("Meeting · Mic Muted · \(MeetingFormatting.clock(meetingController.elapsedSeconds))", .systemOrange)
+            }
             return ("Meeting · \(MeetingFormatting.clock(meetingController.elapsedSeconds))", .systemRed)
         }
         if meetingController.isFinalizing {
@@ -4993,7 +4998,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                              segments: meetingController.liveSegments, config: config)
     }
 
+    /// Where Ambient's microphone is remembered, by its UID. Not in the config file: it is a
+    /// device of this Mac, and nothing that is synced or shared.
+    private static let ambientMicKey = "yap.ambient.pickedMicUID"
+
+    /// The microphone buttons on the live decks. A meeting's choice holds for that recording,
+    /// Ambient's until the user goes back to Automatic.
+    private func setupMicPickers(_ store: AppStore) {
+        let meetings = meetingController
+        let ambient = ambientController
+        ambient.pickMicrophone(uid: UserDefaults.standard.string(forKey: Self.ambientMicKey))
+        store.meetingMicPicker = LiveMicPickerModel(
+            note: "For this recording, which goes on while you switch.",
+            read: { [weak meetings] in
+                let snapshot = AmbientAudioRouter.readHardwareSnapshot()
+                return .init(
+                    inputs: LiveMicInput.list(snapshot),
+                    currentID: meetings?.openMicID ?? snapshot.defaultInput?.deviceID, pickedID: meetings?.pickedMicID)
+            },
+            select: { [weak meetings] input in meetings?.selectMicrophone(input?.id) })
+        store.ambientMicPicker = LiveMicPickerModel(
+            note: "Ambient uses it whenever it is connected, until you choose Automatic.",
+            read: { [weak ambient] in
+                let snapshot = AmbientAudioRouter.readHardwareSnapshot()
+                let inputs = LiveMicInput.list(snapshot)
+                return .init(
+                    inputs: inputs, currentID: ambient?.resolvedMicID(in: snapshot),
+                    pickedID: ambient?.pickedMicUID.flatMap { uid in inputs.first { $0.uid == uid }?.id })
+            },
+            select: { [weak ambient] input in
+                UserDefaults.standard.set(input?.uid, forKey: Self.ambientMicKey)
+                ambient?.pickMicrophone(uid: input?.uid)
+            })
+        meetings.onMicOpened = { [weak store] in store?.meetingMicPicker?.refresh() }
+    }
+
     private func setupMeetingController() {
+        // Off unless it was switched on: without this macOS is never asked for a squeeze.
+        meetingController.setStemPinchMode(config.activeStemPinchMode)
+        meetingController.onStemMark = { [weak self] in self?.addMeetingMoment(openComposer: false) }
         meetingController.onStateChange = { [weak self] in
             guard let self else { return }
             self.refreshMeetingSearch()

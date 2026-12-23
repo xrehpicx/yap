@@ -58,6 +58,27 @@ final class AmbientAudioRouter: @unchecked Sendable {
     private var watchedBluetoothInput: AudioDeviceID?
     private var lastDecision: RouteDecision?
     private var pollTimer: DispatchSourceTimer?
+    private let pickLock = NSLock()
+    private var _pickedUID: String?
+
+    /// The microphone the user picked for Ambient on its deck, by its UID; `nil` for Automatic.
+    var pickedUID: String? { pickLock.withLock { _pickedUID } }
+
+    /// It is used from now on, for as long as it is connected.
+    func pick(_ uid: String?) {
+        pickLock.withLock { _pickedUID = uid }
+        queue.async { [weak self] in
+            guard let self, self.listeners != nil else { return }
+            self.evaluateLocked(forceEmit: false)
+        }
+    }
+
+    private func route(for snapshot: HardwareSnapshot) -> RouteDecision {
+        let picked = pickedUID.flatMap { uid in
+            snapshot.allInputs.first { LowLatencyAudioUnit.deviceUID(for: $0.deviceID) == uid }
+        }
+        return Self.resolveRoute(snapshot: snapshot, picked: picked)
+    }
 
     var onRouteChange: ((RouteDecision) -> Void)?
 
@@ -68,7 +89,12 @@ final class AmbientAudioRouter: @unchecked Sendable {
     }
 
     /// Pure, deterministic routing policy (unit-tested without touching CoreAudio hardware).
-    static func resolveRoute(snapshot: HardwareSnapshot) -> RouteDecision {
+    /// - Parameter picked: the microphone the user picked, when it is connected. It goes before
+    ///   everything else, AirPods too: somebody asked for it. Not the Mac's own under a closed lid.
+    static func resolveRoute(snapshot: HardwareSnapshot, picked: AudioInputDevice? = nil) -> RouteDecision {
+        if let picked, !(picked.isBuiltIn && snapshot.isClamshellClosed) {
+            return .capture(deviceID: picked.deviceID, reason: "Picked mic (\(picked.name))")
+        }
         guard let def = snapshot.defaultInput else {
             if let builtIn = snapshot.allInputs.first(where: { $0.isBuiltIn }), !snapshot.isClamshellClosed {
                 return .capture(deviceID: builtIn.deviceID, reason: "Built-in mic (no default input)")
@@ -105,7 +131,7 @@ final class AmbientAudioRouter: @unchecked Sendable {
     }
 
     func currentDecision() -> RouteDecision {
-        Self.resolveRoute(snapshot: Self.readHardwareSnapshot())
+        route(for: Self.readHardwareSnapshot())
     }
 
     func startMonitoring() {
@@ -174,7 +200,7 @@ final class AmbientAudioRouter: @unchecked Sendable {
             pollTimer?.cancel()
             pollTimer = nil
         }
-        let decision = Self.resolveRoute(snapshot: snap)
+        let decision = route(for: snap)
         if forceEmit || decision != lastDecision {
             lastDecision = decision
             let cb = onRouteChange

@@ -473,6 +473,8 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
     /// The Pause button was pressed. `isPaused` alone can also mean that iOS has taken
     /// the microphone for a call.
     public var pausedByUser: Bool
+    /// It was paused by a squeeze of an AirPods stem: the header says that Yap is muted.
+    public var isMicMuted: Bool
     /// The waveform strip of a dictation or a meeting; `nil` for everything else.
     public var waveform: YapWaveformBars?
     /// The pauses that are over, in seconds. The timer starts that much later.
@@ -502,6 +504,7 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         catchUpBullets: [String] = [],
         finishCountdown: Int? = nil,
         pausedByUser: Bool = false,
+        isMicMuted: Bool = false,
         waveform: YapWaveformBars? = nil,
         pausedDuration: TimeInterval = 0,
         frozenElapsed: Int? = nil,
@@ -522,6 +525,7 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         self.catchUpBullets = catchUpBullets
         self.finishCountdown = finishCountdown
         self.pausedByUser = pausedByUser
+        self.isMicMuted = isMicMuted
         self.waveform = waveform
         self.pausedDuration = pausedDuration
         self.frozenElapsed = frozenElapsed
@@ -570,6 +574,7 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
             catchUpBullets: shown?.bullets ?? [],
             finishCountdown: snapshot.mode == .dictating ? snapshot.finishCountdown : nil,
             pausedByUser: snapshot.pausedByUser,
+            isMicMuted: snapshot.isMicMuted,
             waveform: snapshot.mode.showsWaveform ? snapshot.waveform : nil,
             pausedDuration: snapshot.clock?.pausedTotal ?? 0,
             frozenElapsed: snapshot.clock?.frozenElapsed
@@ -649,6 +654,7 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
             catchUpBullets: try values.decodeIfPresent([String].self, forKey: .catchUpBullets) ?? [],
             finishCountdown: try values.decodeIfPresent(Int.self, forKey: .finishCountdown),
             pausedByUser: try values.decodeIfPresent(Bool.self, forKey: .pausedByUser) ?? false,
+            isMicMuted: try values.decodeIfPresent(Bool.self, forKey: .isMicMuted) ?? false,
             waveform: try values.decodeIfPresent(YapWaveformBars.self, forKey: .waveform),
             pausedDuration: try values.decodeIfPresent(TimeInterval.self, forKey: .pausedDuration) ?? 0,
             frozenElapsed: try values.decodeIfPresent(Int.self, forKey: .frozenElapsed),
@@ -738,7 +744,8 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
             return completion?.title ?? mode.displayName
         case .meeting:
             if isSavingMeeting { return "Saving Meeting…" }
-            return pausedByUser ? "Meeting Paused" : mode.displayName
+            guard pausedByUser else { return mode.displayName }
+            return isMicMuted ? "Mic Muted" : "Meeting Paused"
         case .ambient, .voiceBridge:
             return mode.displayName
         }

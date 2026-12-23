@@ -1658,6 +1658,31 @@ final class AutoMicSwitchEngineTests: XCTestCase {
         }
     }
 
+    /// The live mic picker on the deck: a pick is made at once, and not moved away from however
+    /// poor it sounds.
+    func testAMicrophoneTheUserPickedIsUsedAtOnceAndKept() {
+        let studio = MicDevice(id: 7, label: "Studio", kind: .wired)
+        let mac = MicDevice(id: 8, label: "Mac", kind: .builtIn)
+        let rig = Rig([studio, mac], defaultID: studio.id)
+        rig.mover.poll()
+        rig.mover.userPicked(mac.id)
+        rig.mover.waitUntilIdleForTesting()
+        XCTAssertEqual(rig.selected, [mac.id])
+        _ = rig.hear(noisyTalk(seconds: 60))
+        XCTAssertEqual(rig.selected, [mac.id])
+        XCTAssertEqual(rig.switched, [])
+
+        // Unplugged, the Mac's own input takes over.
+        rig.devices = [studio]
+        rig.wait(4)
+        XCTAssertEqual(rig.selected, [mac.id, nil])
+
+        rig.mover.userPicked(studio.id)
+        rig.mover.userPicked(nil)
+        rig.mover.waitUntilIdleForTesting()
+        XCTAssertEqual(rig.selected, [mac.id, nil, studio.id, nil], "Automatic gives the choice back")
+    }
+
     func testTheRecorderListensForAMicrophoneThatCannotBeOpened() {
         let recorder = MeetingRecorder()
         recorder.isAutoMicSwitchEnabled = true

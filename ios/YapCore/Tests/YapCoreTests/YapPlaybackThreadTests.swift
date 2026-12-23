@@ -1,8 +1,8 @@
 import XCTest
 @testable import YapCore
 
-/// Picking a meeting up again, settling a platter, the earpiece, the Lock Screen and the
-/// AirPods stem: everything `YapMeetingAudio.swift` asks YapCore about.
+/// Picking a meeting up again, settling a platter, the earpiece and the Lock Screen: what
+/// `YapMeetingAudio.swift` asks YapCore about playing one back.
 final class YapPlaybackThreadTests: XCTestCase {
     /// Turns at 0, 10, 22 and 40 seconds of a two minute meeting.
     private let turns = [(0.0, 9.0), (10, 20), (22, 38), (40, 52)].map {
@@ -235,38 +235,6 @@ final class YapPlaybackThreadTests: XCTestCase {
         let player = try source("Yap/Services/YapMeetingAudio.swift")
         XCTAssertTrue(player.contains("MPMediaItemPropertyTitle: YapNowPlaying.title,"))
         XCTAssertTrue(player.contains("guard player.acceptsRemoteCommands else {"))
-    }
-
-    // MARK: Stem
-
-    func testASqueezePausesTheMeetingAndASecondOneResumesIt() {
-        var stem = YapStemMute()
-        XCTAssertNil(stem.pause(forInputMuted: true), "nothing is being recorded")
-        stem.isRecording = true
-        XCTAssertFalse(stem.wantsInputMuted)
-        XCTAssertEqual(stem.pause(forInputMuted: true), true)
-        stem.isPaused = true
-        XCTAssertTrue(stem.wantsInputMuted)
-        XCTAssertNil(stem.pause(forInputMuted: true), "Yap's own mute coming back")
-        XCTAssertEqual(stem.pause(forInputMuted: false), false)
-    }
-
-    func testADictationDuringAPausedMeetingIsHeard() {
-        var stem = YapStemMute()
-        stem.isRecording = true
-        stem.isPaused = true
-        stem.isDictating = true
-        XCTAssertFalse(stem.wantsInputMuted)
-        XCTAssertNil(stem.pause(forInputMuted: false), "lifting the mute does not resume the meeting")
-        XCTAssertFalse(stem.pause(afterDictationWithInputMuted: false))
-        stem.isDictating = false
-        XCTAssertTrue(stem.wantsInputMuted)
-
-        stem.isPaused = false
-        XCTAssertTrue(stem.pause(afterDictationWithInputMuted: true), "squeezed while dictating")
-        stem.isRecording = false
-        XCTAssertFalse(stem.wantsInputMuted)
-        XCTAssertFalse(stem.pause(afterDictationWithInputMuted: true))
     }
 
     // MARK: Helpers

@@ -6,7 +6,6 @@ import Foundation
 //   Places       how far into each meeting the user got, kept between launches.
 //   Ear          when the iPhone may be held to the ear like a phone call.
 //   Now Playing  what the Lock Screen and AirPods are told, and whether they are obeyed.
-//   Stem         what a squeeze of an AirPods stem means while a meeting is recorded.
 //
 // Nothing here touches audio, a sensor or the Lock Screen: `YapMeetingAudio.swift` in the
 // app carries it out. YapCore is in the keyboard and the widgets too, which must not load
@@ -256,40 +255,5 @@ public struct YapNowPlaying: Equatable, Sendable {
     /// Whether a command from the Lock Screen or from AirPods is carried out.
     public static func accepts(isLocked: Bool, hasAudio: Bool) -> Bool {
         !isLocked && hasAudio
-    }
-}
-
-// MARK: - Stem
-
-/// Keeps a meeting's Pause button and iOS's own input mute, which a squeeze of an AirPods
-/// stem switches, saying the same thing.
-///
-/// iOS mutes the whole app, not one recording. A dictation during a paused meeting would hear
-/// nothing, so the mute is lifted for as long as the dictation has the microphone.
-public struct YapStemMute: Equatable, Sendable {
-    public var isRecording = false
-    public var isPaused = false
-    /// A dictation or a voice caption has the microphone.
-    public var isDictating = false
-
-    public init() {}
-
-    /// What the app's input mute is to be.
-    public var wantsInputMuted: Bool {
-        isRecording && isPaused && !isDictating
-    }
-
-    /// The input mute has been switched to `muted`, by a squeeze or by Yap itself. Returns
-    /// what the meeting's Pause is to be set to, or `nil` when it is not to be touched.
-    public func pause(forInputMuted muted: Bool) -> Bool? {
-        guard isRecording, !isDictating, muted != isPaused else { return nil }
-        return muted
-    }
-
-    /// A dictation has given the microphone back, with the input mute at `muted`. A squeeze
-    /// during it was not the dictation's to answer: the meeting is paused now, and does not
-    /// go on recording somebody who was told that they are muted.
-    public func pause(afterDictationWithInputMuted muted: Bool) -> Bool {
-        isRecording && !isPaused && muted
     }
 }

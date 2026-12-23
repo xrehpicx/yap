@@ -623,6 +623,11 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// unless it is switched off: a meeting is then kept as its transcript alone. The audio
     /// stays here: it is never synced or uploaded, and goes when the meeting is deleted.
     public var keepMeetingAudio: Bool
+    /// Let a squeeze of an AirPods stem do something in Yap while a meeting is recorded. Off
+    /// unless it is switched on: until then Yap does not listen for one.
+    public var airPodsStemPinchEnabled: Bool
+    /// What that squeeze does.
+    public var airPodsStemPinchMode: YapAirPodsStemPinchMode
     /// Play a sound when a dictation or a meeting starts and stops.
     public var soundEffectsEnabled: Bool
     /// Which sounds those are.
@@ -678,6 +683,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         moodAnalysisEnabled: Bool = true,
         hardwareDeckStyle: YapHardwareDeckStyle = .default,
         keepMeetingAudio: Bool = true,
+        airPodsStemPinchEnabled: Bool = false,
+        airPodsStemPinchMode: YapAirPodsStemPinchMode = .privacyMute,
         soundEffectsEnabled: Bool = true,
         soundPack: YapSoundPack = .default,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
@@ -712,6 +719,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.moodAnalysisEnabled = moodAnalysisEnabled
         self.hardwareDeckStyle = hardwareDeckStyle
         self.keepMeetingAudio = keepMeetingAudio
+        self.airPodsStemPinchEnabled = airPodsStemPinchEnabled
+        self.airPodsStemPinchMode = airPodsStemPinchMode
         self.soundEffectsEnabled = soundEffectsEnabled
         self.soundPack = soundPack
         self.vocabulary = vocabulary
@@ -768,6 +777,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         hardwareDeckStyle = (try? c.decodeIfPresent(YapHardwareDeckStyle.self, forKey: .hardwareDeckStyle))
             ?? d.hardwareDeckStyle
         keepMeetingAudio = flag(.keepMeetingAudio, d.keepMeetingAudio)
+        airPodsStemPinchEnabled = flag(.airPodsStemPinchEnabled, d.airPodsStemPinchEnabled)
+        airPodsStemPinchMode = (try? c.decodeIfPresent(YapAirPodsStemPinchMode.self, forKey: .airPodsStemPinchMode))
+            ?? d.airPodsStemPinchMode
         soundEffectsEnabled = flag(.soundEffectsEnabled, d.soundEffectsEnabled)
         soundPack = (try? c.decodeIfPresent(YapSoundPack.self, forKey: .soundPack)) ?? d.soundPack
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
@@ -776,6 +788,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
 
     public var activeVocabulary: [YapVocabularyEntry] {
         vocabulary.filter { !$0.isDeleted }
+    }
+
+    public var airPodsStemPinch: YapAirPodsStemPinchConfig {
+        YapAirPodsStemPinchConfig(isEnabled: airPodsStemPinchEnabled, mode: airPodsStemPinchMode)
     }
 
     /// Switches tier and the speech engine that goes with it.
