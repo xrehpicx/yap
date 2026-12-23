@@ -17,6 +17,9 @@ struct MeetingDeckContent: Equatable {
     var cameraSnaps = 0
     var screenGrabs = 0
     var files = 0
+    var slides = 0
+    /// A window is being watched for slides.
+    var isCatchingSlides = false
     /// What the stop key is called here: `Stop`, `Leave` or `End Room`.
     var stopLabel = "Stop"
     var stopHelp = "Stop recording"
@@ -41,6 +44,8 @@ struct MeetingDeckActions {
     var snap: () -> Void = {}
     var grabScreen: () -> Void = {}
     var chooseFiles: () -> Void = {}
+    /// Chooses a window to catch slides from, or stops. Without it there is no key.
+    var catchSlides: (() -> Void)? = nil
     var attach: ([URL]) -> Void = { _ in }
     /// The live mic picker. Without one there is no button for it.
     var mics: LiveMicPickerModel? = nil
@@ -162,7 +167,7 @@ struct MeetingHardwareDeck<Visuals: View>: View {
     }
 
     private var capture: [DeckKey] {
-        [
+        var keys = [
             DeckKey(
                 label: "Snap", spoken: Self.spoken("Snap a photo or clip", content.cameraSnaps, "snap", "snaps"),
                 symbol: "camera", help: "Open Quick Capture (⌥⌘C)", action: actions.snap),
@@ -175,6 +180,13 @@ struct MeetingHardwareDeck<Visuals: View>: View {
                 help: "Attach files, or drop them anywhere on the meeting",
                 action: actions.chooseFiles),
         ]
+        if let catchSlides = actions.catchSlides {
+            let label = content.isCatchingSlides ? "Stop catching slides" : "Catch slides from a window"
+            keys.append(DeckKey(
+                label: "Slides", spoken: Self.spoken(label, content.slides, "slide", "slides"),
+                symbol: "rectangle.on.rectangle", help: label, lit: content.isCatchingSlides, action: catchSlides))
+        }
+        return keys
     }
 
     @ViewBuilder private var keys: some View {
@@ -280,6 +292,7 @@ struct MeetingMonolithPlatter: View {
 struct LiveMeetingDeckColumn: View {
     @ObservedObject var store: AppStore
     @ObservedObject var attachments: LocalAttachmentsModel
+    @ObservedObject private var slides = SlideCatcher.shared
     let layout: DeckLayout
     let style: HardwareDeckStyle
     /// Chassis left bare at the top, where the window's traffic lights sit over the column.
@@ -307,6 +320,8 @@ struct LiveMeetingDeckColumn: View {
         content.cameraSnaps = mine.filter { $0.source == .cameraPhoto || $0.source == .cameraVideo }.count
         content.screenGrabs = mine.filter { $0.source == .screenGrab }.count
         content.files = mine.filter { $0.source == .droppedFile }.count
+        content.slides = mine.filter { $0.source == .slide }.count
+        content.isCatchingSlides = slides.phase == .catching
         let spoken = store.meetingLiveSegments.filter {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -341,6 +356,7 @@ struct LiveMeetingDeckColumn: View {
             snap: { store.onToggleQuickCapture?() },
             grabScreen: { store.grabScreenRegion() },
             chooseFiles: { store.chooseFilesToAttach() },
+            catchSlides: slides.isAvailable ? { slides.toggle() } : nil,
             attach: { urls in store.attachToLive(urls: urls) },
             mics: store.meetingMicPicker)
     }
@@ -450,6 +466,12 @@ struct MeetingDeckRail: View {
             key("camera", "Snap a photo or clip", action: actions.snap)
             key("rectangle.dashed", "Capture a region of the screen", action: actions.grabScreen)
             key("paperclip", "Attach files", action: actions.chooseFiles)
+            if let catchSlides = actions.catchSlides {
+                let name = content.isCatchingSlides ? "Stop catching slides" : "Catch slides from a window"
+                DeckRailKey(deck: deck, key: DeckKey(
+                    label: name, spoken: name, symbol: "rectangle.on.rectangle", help: name, lit: content.isCatchingSlides,
+                    action: catchSlides))
+            }
             Spacer(minLength: 0)
         }
         .padding(.vertical, 10)

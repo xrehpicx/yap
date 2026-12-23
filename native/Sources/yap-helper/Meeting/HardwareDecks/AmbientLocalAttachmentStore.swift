@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 // MARK: - Local attachments (files dropped on this Mac, camera snaps, screen grabs)
 
 /// A file dropped onto Ambient or a meeting on this Mac, a photo or clip taken with its camera,
-/// or a region of its screen. Kept on this Mac only, beside the Ambient data, and shown at the
+/// a region of its screen, or a slide caught during a meeting. Kept on this Mac only, beside the Ambient data, and shown at the
 /// time it was attached, next to the photos a paired iPhone sends.
 struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
     /// How it came to be attached.
@@ -13,6 +13,8 @@ struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
         case cameraPhoto
         case cameraVideo
         case screenGrab
+        /// A slide of a window the user chose, kept by itself (`SlideCatcher`).
+        case slide
     }
 
     /// What kind of thing it is, as far as drawing it goes.
@@ -60,6 +62,8 @@ struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
     /// Seconds on the meeting's clock, for a meeting's attachment.
     let timestampSeconds: Double?
     let fileURL: URL
+    /// What was read on a slide. Never written to a log.
+    var slideText: String? = nil
 
     var isMeetings: Bool { meetingId != nil }
 
@@ -68,6 +72,7 @@ struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
         case .cameraPhoto: return "camera"
         case .cameraVideo: return "video"
         case .screenGrab: return "rectangle.dashed"
+        case .slide: return "rectangle.on.rectangle"
         case .droppedFile:
             switch media {
             case .image: return "photo"
@@ -87,6 +92,7 @@ struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
         case .cameraPhoto: return "Camera snap"
         case .cameraVideo: return "Camera clip"
         case .screenGrab: return "Screen grab"
+        case .slide: return "Slide"
         case .droppedFile:
             switch media {
             case .image: return "Image"
@@ -107,7 +113,8 @@ struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
     /// Whether the name or the kind holds `lowercasedQuery`.
     func matches(_ lowercasedQuery: String) -> Bool {
         guard !lowercasedQuery.isEmpty else { return false }
-        return displayName.lowercased().contains(lowercasedQuery) || kindLabel.lowercased().contains(lowercasedQuery)
+        if displayName.lowercased().contains(lowercasedQuery) || kindLabel.lowercased().contains(lowercasedQuery) { return true }
+        return slideText?.lowercased().contains(lowercasedQuery) ?? false
     }
 
     /// `[File 2:00 PM] Q4-Roadmap.pdf`, for a copied transcript.
@@ -130,6 +137,8 @@ struct AmbientLocalAttachmentRecord: Codable, Equatable, Sendable {
     var sessionId: String?
     var meetingId: String?
     var timestampSeconds: Double?
+    /// What was read on a slide. It is kept here and nowhere else, so it goes when the slide does.
+    var slideText: String?
 }
 
 enum AmbientLocalAttachmentError: Error, Equatable, LocalizedError {
@@ -142,6 +151,10 @@ enum AmbientLocalAttachmentError: Error, Equatable, LocalizedError {
     case writeFailed
     /// A test that named no folder of its own asked to write into a real install.
     case refused
+    /// Something is locked, or the recording is sealed: nothing readable is kept.
+    case withheld
+    /// A slide could not be encrypted, or the readable one would not go.
+    case slideNotSealed
 
     var errorDescription: String? {
         switch self {
@@ -151,6 +164,8 @@ enum AmbientLocalAttachmentError: Error, Equatable, LocalizedError {
             return "That file is larger than \(AmbientLocalAttachmentStore.byteLabel(limit)), the most Yap attaches."
         case .storeUnavailable, .refused: return "Yap couldn’t reach its attachments folder."
         case .writeFailed: return "Yap couldn’t save that attachment."
+        case .withheld: return "Yap keeps nothing readable while this is locked."
+        case .slideNotSealed: return "A slide of this recording couldn’t be encrypted, so the recording wasn’t either."
         }
     }
 }
@@ -214,6 +229,8 @@ enum AmbientLocalAttachmentStore {
     private static let maxSidecarBytes = 64 * 1024
     private static let copyChunk = 1024 * 1024
     private static let lock = NSLock()
+    /// The attachments whose bytes are being written right now. With `lock` held.
+    nonisolated(unsafe) private static var writing: Set<String> = []
 
     /// Beside the rest of Ambient's own data (`ambient/cues.json`).
     static var rootDirectory: URL {
@@ -359,6 +376,7 @@ enum AmbientLocalAttachmentStore {
         target: AmbientLocalAttachment.Target,
         capturedAt: Date = Date(),
         displayName: String? = nil,
+        slideText: String? = nil,
         root: URL = rootDirectory,
         limit: Int = maxBytes
     ) throws -> AmbientLocalAttachment {
@@ -368,7 +386,8 @@ enum AmbientLocalAttachmentStore {
         let fallback = AmbientLocalAttachment.kindLabel(source: kind, media: media(forExtension: ext))
         let name = Self.displayName(displayName ?? "", fallback: fallback)
         return try write(
-            ext: ext, kind: kind, target: target, capturedAt: capturedAt, name: name, root: root, limit: limit
+            ext: ext, kind: kind, target: target, capturedAt: capturedAt, name: name, slideText: slideText, root: root,
+            limit: limit
         ) { output in
             try data.withUnsafeBytes { raw in
                 try writeAll(Array(raw.bindMemory(to: UInt8.self)), count: data.count, to: output)
@@ -388,12 +407,14 @@ enum AmbientLocalAttachmentStore {
 
     /// Writes one attachment: its bytes to a hidden temporary file that is then renamed into
     /// place, and its sidecar the same way. Nothing half-written is ever visible under its name.
+    /// The sidecar goes first: a file is never there without one that says whose it is.
     private static func write(
         ext: String,
         kind: AmbientLocalAttachment.Source,
         target: AmbientLocalAttachment.Target,
         capturedAt: Date,
         name: String,
+        slideText: String? = nil,
         root: URL,
         limit: Int,
         fill: (Int32) throws -> Int
@@ -403,6 +424,8 @@ enum AmbientLocalAttachmentStore {
         guard let final = fileURL(id: id, fileExtension: ext, root: root), let sidecar = sidecarURL(id: id, root: root)
         else { throw AmbientLocalAttachmentError.writeFailed }
         let partial = root.appendingPathComponent(".\(id).partial", isDirectory: false)
+        lock.withLock { _ = writing.insert(id) }
+        defer { lock.withLock { _ = writing.remove(id) } }
 
         let output = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard output >= 0 else { throw AmbientLocalAttachmentError.writeFailed }
@@ -416,11 +439,6 @@ enum AmbientLocalAttachmentStore {
             unlink(partial.path)
             throw error
         }
-        guard rename(partial.path, final.path) == 0 else {
-            unlink(partial.path)
-            throw AmbientLocalAttachmentError.writeFailed
-        }
-
         let record = AmbientLocalAttachmentRecord(
             id: id, source: kind.rawValue, media: media(forExtension: ext).rawValue, name: name, fileExtension: ext,
             bytes: bytes, capturedAt: ISO8601DateFormatter().string(from: capturedAt),
@@ -429,12 +447,18 @@ enum AmbientLocalAttachmentStore {
             timestampSeconds: {
                 if case .meeting(_, let seconds) = target, seconds.isFinite { return max(0, seconds) }
                 return nil
-            }())
-        do {
-            try writeSidecar(record, root: root)
-        } catch {
-            // No sidecar, no attachment: the file does not stay behind unnamed.
-            unlink(final.path)
+            }(),
+            slideText: slideText)
+        let isPlaced = lock.withLock { () -> Bool in
+            guard (try? writeSidecar(record, root: root)) != nil else { return false }
+            guard rename(partial.path, final.path) == 0 else {
+                unlink(sidecar.path)
+                return false
+            }
+            return true
+        }
+        guard isPlaced else {
+            unlink(partial.path)
             throw AmbientLocalAttachmentError.writeFailed
         }
         guard isInside(final, root: root), let attachment = attachment(record, root: root) else {
@@ -488,21 +512,114 @@ enum AmbientLocalAttachmentStore {
             bytes: Int(stamp.size), capturedAt: taken,
             sessionId: record.sessionId.flatMap(PhoneSyncMedia.sessionComponent),
             meetingId: record.meetingId.flatMap(PhoneSyncMedia.sessionComponent),
-            timestampSeconds: record.timestampSeconds, fileURL: url)
+            timestampSeconds: record.timestampSeconds, fileURL: url, slideText: record.slideText)
     }
 
     /// Every sidecar in `root` named for a canonical UUID and describing that same attachment.
     static func records(in root: URL) -> [AmbientLocalAttachmentRecord] {
         guard PhoneSyncFileStamp.isDirectory(root) else { return [] }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-        return names.compactMap { name -> AmbientLocalAttachmentRecord? in
-            guard let id = sidecarID(name),
-                  let data = PhoneSyncFileStamp.read(root.appendingPathComponent(name), limit: maxSidecarBytes),
-                  let record = try? JSONDecoder().decode(AmbientLocalAttachmentRecord.self, from: data),
-                  record.id == id, sanitizedExtension(record.fileExtension) == record.fileExtension
-            else { return nil }
-            return record
+        return names.compactMap { name in sidecarID(name).flatMap { record(id: $0, root: root) } }
+    }
+
+    private static func record(id: String, root: URL) -> AmbientLocalAttachmentRecord? {
+        guard let sidecar = sidecarURL(id: id, root: root),
+              let data = PhoneSyncFileStamp.read(sidecar, limit: maxSidecarBytes),
+              let record = try? JSONDecoder().decode(AmbientLocalAttachmentRecord.self, from: data),
+              record.id == id, sanitizedExtension(record.fileExtension) == record.fileExtension
+        else { return nil }
+        return record
+    }
+
+    /// All that is in the folder, for whoever must not miss anything readable in it.
+    struct Census {
+        var records: [AmbientLocalAttachmentRecord] = []
+        /// What may hold a picture or words and has no sidecar that can be read to say whose it is:
+        /// the UUID it is named for, or its whole name when it is not named for one.
+        var unplaced: Set<String> = []
+        /// The recordings that the sidecar of an unplaced one names all the same, by its name in
+        /// `unplaced`: it does not fit its picture, but it may well be a slide of theirs.
+        var claims: [String: Set<String>] = [:]
+
+        fileprivate mutating func leave(_ name: String, claimedBy sessions: Set<String>) {
+            unplaced.insert(name)
+            if !sessions.isEmpty { claims[name] = sessions }
         }
+    }
+
+    /// Reads the folder as `records` does, but passes over nothing in silence: it throws when the
+    /// folder cannot be listed, and names every picture and sidecar it cannot place. What a save
+    /// that was cut short left half-written is deleted: it never was an attachment.
+    static func census(in root: URL) throws -> Census {
+        lock.lock()
+        defer { lock.unlock() }
+        var census = Census()
+        var info = stat()
+        guard lstat(root.path, &info) == 0 else {
+            if errno == ENOENT { return census }
+            throw AmbientLocalAttachmentError.storeUnavailable
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR else { throw AmbientLocalAttachmentError.storeUnavailable }
+        var files: [String: [String]] = [:]
+        for name in try FileManager.default.contentsOfDirectory(atPath: root.path) {
+            let visible = String(name.drop { $0 == "." })
+            let id = String(visible.prefix(36))
+            guard PhoneSyncMedia.canonicalID(id) == id, visible.dropFirst(36).hasPrefix(".") else {
+                if holdsPicture(name) || visible.hasSuffix(sidecarSuffix) {
+                    census.leave(name, claimedBy: claims(in: [name], root: root))
+                }
+                continue
+            }
+            if name == ".\(id).partial" || name == ".\(id)\(sidecarSuffix).partial" {
+                // Being written: its owner looks again at what is sealed when it is there (`keepSlide`).
+                if writing.contains(id) { continue }
+                if unlink(root.appendingPathComponent(name, isDirectory: false).path) == 0 { continue }
+            }
+            files[id, default: []].append(name)
+        }
+        for (id, names) in files {
+            guard names.contains(id + sidecarSuffix) else {
+                if names.contains(where: holdsPicture) { census.leave(id, claimedBy: claims(in: names, root: root)) }
+                continue
+            }
+            guard let record = record(id: id, root: root) else {
+                census.leave(id, claimedBy: claims(in: names, root: root))
+                continue
+            }
+            // A picture under its name that is not the one it tells of.
+            let own = "\(id).\(record.fileExtension)"
+            let hasAnother = names.contains { name in !name.hasPrefix(".") && name != own && holdsPicture(name) }
+            if hasAnother {
+                census.leave(id, claimedBy: claims(in: names, root: root))
+            } else {
+                census.records.append(record)
+            }
+        }
+        return census
+    }
+
+    /// The recordings named by the sidecars among `names`, read for that alone and however little
+    /// else in them is right. One that says it is something else than a slide names none.
+    private static func claims(in names: [String], root: URL) -> Set<String> {
+        var sessions: Set<String> = []
+        for name in names where name.contains(sidecarSuffix) {
+            let url = root.appendingPathComponent(name, isDirectory: false)
+            guard let data = PhoneSyncFileStamp.read(url, limit: maxSidecarBytes),
+                  let told = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else { continue }
+            let source = (told["source"] as? String).flatMap(AmbientLocalAttachment.Source.init(rawValue:))
+            if let source, source != .slide { continue }
+            for key in ["meetingId", "sessionId"] {
+                if let session = told[key] as? String { sessions.insert(session) }
+            }
+        }
+        return sessions
+    }
+
+    /// Whether a file named `name` is a picture, or the hidden original or half-written copy of one.
+    private static func holdsPicture(_ name: String) -> Bool {
+        if name.hasPrefix("."), name.contains(".original") || name.hasSuffix(".partial") { return true }
+        return media(forExtension: (name as NSString).pathExtension) == .image
     }
 
     struct Loaded: Equatable, Sendable {
@@ -545,6 +662,8 @@ enum AmbientLocalAttachmentStore {
     // MARK: Remove
 
     /// Deletes one attachment: its file, its sidecar, and anything half-written under its name.
+    /// Everything readable goes first, then what is sealed, and the sidecar only once the rest is
+    /// seen to be gone: while anything is left, it says whose that is. Returns whether it is all gone.
     @discardableResult
     static func remove(id: String, root: URL = rootDirectory) -> Bool {
         guard !TestDataGuard.refusesToTouch(root), PhoneSyncMedia.canonicalID(id) == id,
@@ -552,17 +671,28 @@ enum AmbientLocalAttachmentStore {
         else { return false }
         lock.lock()
         defer { lock.unlock() }
-        var removed = false
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-        for name in names {
+        let all = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        // `<id>.<ext>`, `<id>.meta.json`, what the media viewer hides beside them, and what any
+        // of them left half-written: nothing else.
+        let names = all.filter { name in
             let visible = String(name.drop { $0 == "." })
-            // `<id>.<ext>`, `<id>.meta.json`, what the media viewer hides beside them, and what any
-            // of them left half-written: nothing else.
-            guard visible.hasPrefix(id + "."), !visible.contains("/") else { continue }
-            let url = root.appendingPathComponent(name, isDirectory: false)
-            var info = stat()
-            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT != S_IFDIR else { continue }
-            if unlink(url.path) == 0 { removed = true }
+            return visible.hasPrefix(id + ".") && !visible.contains("/")
+        }
+        let sealed: Set<String> = [".\(id).yapenc", ".\(id).vault.json"]
+        let sidecar = id + sidecarSuffix
+        let readable = names.filter { $0 != sidecar && !sealed.contains($0) }
+        let steps: [[String]] = [readable, names.filter(sealed.contains), names.filter { $0 == sidecar }]
+        var removed = false
+        for step in steps {
+            var isLeft = false
+            for name in step {
+                let path = root.appendingPathComponent(name, isDirectory: false).path
+                var info = stat()
+                guard lstat(path, &info) == 0, info.st_mode & S_IFMT != S_IFDIR else { continue }
+                if unlink(path) == 0 { removed = true }
+                if lstat(path, &info) == 0 { isLeft = true }
+            }
+            if isLeft { return false }
         }
         return removed
     }
@@ -573,16 +703,29 @@ enum AmbientLocalAttachmentStore {
     /// - Anything Ambient's attached at or after `cutoff` goes.
     /// - Anything Ambient's that names no moment, attached inside `span`, goes.
     ///
-    /// A meeting's attachment stays with its meeting. Returns how many were removed.
+    /// A meeting's attachment stays with its meeting, but for its slides: nobody attached those by
+    /// hand, so the ones caught at or after `cutoff` go too. `slidesSince` names another time for
+    /// them, or none. Returns how many were removed.
     @discardableResult
     static func prune(
-        sessionIds: Set<String> = [], since cutoff: Date? = nil, within span: ClosedRange<Date>? = nil,
-        root: URL = rootDirectory
+        sessionIds: Set<String> = [], since cutoff: Date? = nil, slidesSince: SlideCutoff = .sameAsTheRest,
+        within span: ClosedRange<Date>? = nil, root: URL = rootDirectory
     ) -> Int {
         guard !sessionIds.isEmpty || cutoff != nil || span != nil else { return 0 }
         guard !TestDataGuard.refusesToTouch(root) else { return 0 }
+        let slideCutoff: Date? = switch slidesSince {
+        case .sameAsTheRest: cutoff
+        case .at(let date): date
+        }
         var removed = 0
-        for record in records(in: root) where record.meetingId == nil {
+        for record in records(in: root) {
+            if let meeting = record.meetingId {
+                guard record.source == AmbientLocalAttachment.Source.slide.rawValue else { continue }
+                let caught = QuickRecapCollector.parseISO8601(record.capturedAt)
+                let isRecent = slideCutoff.map { since in caught.map { $0 >= since } ?? true } ?? false
+                if isRecent || sessionIds.contains(meeting), remove(id: record.id, root: root) { removed += 1 }
+                continue
+            }
             var gone = record.sessionId.map(sessionIds.contains) ?? false
             if !gone, let taken = QuickRecapCollector.parseISO8601(record.capturedAt) {
                 if let cutoff, taken >= cutoff { gone = true }
@@ -593,6 +736,13 @@ enum AmbientLocalAttachmentStore {
         // A count only: never a name.
         if removed > 0 { Log.info("attachments: forgot \(removed)") }
         return removed
+    }
+
+    /// From when on a meeting's slides are forgotten.
+    enum SlideCutoff: Equatable, Sendable {
+        case sameAsTheRest
+        /// Nil forgets none by their time.
+        case at(Date?)
     }
 
     /// Whether anything was attached to a meeting. One with a file attached is not an empty
@@ -640,7 +790,7 @@ enum AmbientLocalAttachmentStore {
     /// Everything Ambient's goes: the whole of Ambient's history was cleared.
     @discardableResult
     static func removeAllAmbient(root: URL = rootDirectory) -> Int {
-        prune(since: .distantPast, root: root)
+        prune(since: .distantPast, slidesSince: .at(nil), root: root)
     }
 
     /// Clears what an interrupted save left behind: a hidden half-written file, a file with no

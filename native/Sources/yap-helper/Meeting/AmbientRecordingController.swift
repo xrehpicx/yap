@@ -1506,9 +1506,10 @@ final class AmbientRecordingController: @unchecked Sendable {
                     media.removedCount += AmbientLocalAttachmentStore.prune(
                         within: AmbientTimelineStore.photoSpan(around: span), root: storage.attachmentsRoot)
                 }
-                // Files dropped, snapped or grabbed on this Mac in that time go as well.
+                // Files dropped, snapped or grabbed on this Mac in that time go as well, and any slides
+                // caught in it. Forgetting an episode names no time, and a meeting's slides are not in it.
                 media.removedCount += AmbientLocalAttachmentStore.prune(
-                    sessionIds: idsToScrub, since: mediaSince, root: storage.attachmentsRoot)
+                    sessionIds: idsToScrub, since: mediaSince, slidesSince: .at(cutoff), root: storage.attachmentsRoot)
                 // A commit that was already queued here may have rewritten recent.md.
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
@@ -2456,7 +2457,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func updateDemandGatedSystemTapLocked() {
         guard #available(macOS 14.2, *) else { return }
         let userExcluded = Set(config.ambientExcludedApps.filter { !$0.isEmpty })
-        let excluded = CoreAudioProcessTapCapture.excludedMediaBundleIDs.union(userExcluded)
+        let excluded = CoreAudioProcessTapCapture.excludedMediaBundleIDs
+            .union(AudioCaptureProfileResolver.withServices(userExcluded.sorted()))
         let otherAudioActive = CoreAudioProcessTapCapture.isAnyOtherProcessOutputtingAudio(excludingBundleIDs: excluded)
         otherAppOutputtingAudio = otherAudioActive
         if tapCaptureStorage != nil {
@@ -3723,7 +3725,10 @@ final class AmbientRecordingController: @unchecked Sendable {
         // and the call still fails (a readable file that would not go).
         let key = io.vaultDEK ?? (AmbientVault.isSessionEncrypted(in: dir) ? nil : SymmetricKey(size: .bits256))
         do {
-            io.vaultDEK = try AmbientVault.sealSession(in: dir, doc: doc, existingDEK: key, backend: vaultBackend)
+            // Slides are caught in meetings alone (`MeetingCaptureSignal`), never in an episode. One that
+            // cannot be placed is another recording's, and no reason to lose this one.
+            io.vaultDEK = try AmbientVault.sealSession(
+                in: dir, doc: doc, existingDEK: key, backend: vaultBackend, cannotOwnSlides: true)
             io.holdsPreVaultTranscript = false
             return nil
         } catch {
