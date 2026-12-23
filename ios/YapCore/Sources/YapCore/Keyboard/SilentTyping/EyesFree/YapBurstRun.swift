@@ -33,6 +33,10 @@ public final class YapBurstRun {
     /// kept from the app, which may send on it: the user has not seen that Burst is over. One Return,
     /// and none once another key was pressed. It outlives `forget()`, and says nothing of the text.
     public private(set) var holdsReturn = false
+    /// Privacy Lock ended it, and no key was pressed since. The gesture that would have ended it is still
+    /// meant for it, and types nothing of what is under the fingers. Unlike the Return this does not go
+    /// by what was typed: between two sentences there is nothing, and Burst was on all the same.
+    public private(set) var holdsGesture = false
 
     /// - Parameter store: where Privacy Lock is saved. With none there is no telling, and it never begins.
     public convenience init(store: YapSharedStore?) {
@@ -54,7 +58,7 @@ public final class YapBurstRun {
     /// - Returns: whether it is on. Not under Privacy Lock, or where there is no telling.
     public func begin(at time: TimeInterval) -> Bool {
         forget()
-        holdsReturn = false
+        holdsNothing()
         guard let now = generation() else { return false }
         begunAt = now
         guarding.isOn = latch.toggle(at: time)
@@ -77,28 +81,36 @@ public final class YapBurstRun {
     ///   - isPrivacyLocked: as the keyboard last heard. What is saved counts too.
     public func leave(isSameField: Bool, isPrivacyLocked: Bool) {
         if isOn, isSameField, isPrivacyLocked || generation() != begunAt { return endForLock() }
-        holdsReturn = false
+        holdsNothing()
         forget()
     }
 
-    /// A key was pressed that Burst does not type. Whatever it is, no Return is kept after it.
+    /// A key was pressed that Burst does not type. Whatever it is, nothing is kept after it.
     ///
     /// - Returns: whether to keep this one from the app.
     public func keeps(_ key: YapSilentKeystroke.Key) -> Bool {
-        defer { holdsReturn = false }
+        defer { holdsNothing() }
         return holdsReturn && key == .return
     }
 
-    /// `work` has everything forgotten for the lock that has just ended it: a Return that is to be
-    /// kept for that still is.
-    public func keepingReturn(_ work: () -> Void) {
-        let held = holdsReturn
+    /// `work` has everything forgotten for the lock that has just ended it: what is to be kept for that
+    /// still is.
+    public func keepingHeld(_ work: () -> Void) {
+        let held = (holdsReturn, holdsGesture)
         work()
-        holdsReturn = held
+        (holdsReturn, holdsGesture) = held
+    }
+
+    private func holdsNothing() {
+        holdsReturn = false
+        holdsGesture = false
     }
 
     private func endForLock() {
-        if isOn, sentence.raw.contains(where: { !$0.isWhitespace }) { holdsReturn = true }
+        if isOn {
+            holdsGesture = true
+            holdsReturn = sentence.raw.contains { !$0.isWhitespace }
+        }
         forget()
     }
 

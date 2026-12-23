@@ -390,7 +390,7 @@ final class SilentEyesFreeBurstTests: XCTestCase {
         type("thr", into: run)
         lock(store, true)
         XCTAssertEqual(write(run, "thr", decoder).0, .locked)
-        run.keepingReturn { run.leave(isSameField: true, isPrivacyLocked: true) }
+        run.keepingHeld { run.leave(isSameField: true, isPrivacyLocked: true) }
         XCTAssertTrue(run.keeps(.return))
         XCTAssertFalse(run.keeps(.return))
     }
@@ -428,7 +428,59 @@ final class SilentEyesFreeBurstTests: XCTestCase {
         XCTAssertFalse(ended(typing: " ").holdsReturn)
     }
 
-    /// Whatever else ends Burst leaves Return alone.
+    /// Right after a sentence there is nothing typed. The two fingers that would have ended Burst type
+    /// nothing all the same, however it came to hear of the lock, and Return is the app's.
+    func testTheClosingGestureAfterTheLockIsKeptBetweenSentences() throws {
+        let store = try makeStore(locked: false)
+        let ways: [(String, (YapBurstRun) -> Void)] = [
+            ("told", { _ = $0.tokenGuard(for: self.gate(locked: true)) }),
+            ("forgotten first", {
+                $0.leave(isSameField: true, isPrivacyLocked: true)
+                _ = $0.tokenGuard(for: self.gate(locked: true))
+            }),
+            ("by the gesture", { run in
+                XCTAssertEqual(self.write(run, "the ", Decoder()).0, .locked)
+                run.keepingHeld { run.leave(isSameField: true, isPrivacyLocked: true) }
+            })
+        ]
+        func ended(_ hear: (YapBurstRun) -> Void) -> YapBurstRun {
+            lock(store, false)
+            let run = YapBurstRun(store: store)
+            XCTAssertTrue(run.begin(at: 1))
+            type("thr", into: run)
+            XCTAssertEqual(write(run, "thr", Decoder()).0, .wrote(doubts: 0))
+            XCTAssertTrue(run.sentence.isEmpty)
+            XCTAssertFalse(run.holdsGesture)
+            lock(store, true)
+            hear(run)
+            // As the lane lets go of it.
+            run.forget()
+            return run
+        }
+        for (name, hear) in ways {
+            for key in [YapSilentKeystroke.Key.text("a"), .space, .delete, .return] {
+                let run = ended(hear)
+                assertNothingIsLeft(of: run, name)
+                XCTAssertTrue(run.holdsGesture, name)
+                XCTAssertFalse(run.holdsReturn, "\(name): there is nothing to look at")
+                XCTAssertFalse(run.keeps(key), "\(name): \(key) is the app's")
+                XCTAssertFalse(run.holdsGesture, "\(name): none after \(key)")
+            }
+            // Another field, or the keyboard went.
+            for isSameField in [true, false] {
+                let run = ended(hear)
+                run.leave(isSameField: isSameField, isPrivacyLocked: true)
+                XCTAssertFalse(run.holdsGesture, name)
+            }
+            // Burst again, with the lock off.
+            let again = ended(hear)
+            lock(store, false)
+            XCTAssertTrue(again.begin(at: 2), name)
+            XCTAssertFalse(again.holdsGesture, name)
+        }
+    }
+
+    /// Whatever else ends Burst leaves Return alone, and the gesture.
     func testNoReturnIsKeptWithTheLockOff() throws {
         let store = try makeStore(locked: false)
         var noBurst = gate(locked: false)
@@ -446,6 +498,7 @@ final class SilentEyesFreeBurstTests: XCTestCase {
             type("thr", into: run)
             end(run)
             assertNothingIsLeft(of: run, name)
+            XCTAssertFalse(run.holdsGesture, name)
             XCTAssertFalse(run.keeps(.return), name)
         }
     }

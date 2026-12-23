@@ -47,8 +47,9 @@ final class YapEyesFreeLane: YapSilentLane {
     private var wantsLook = true
 
     var watchesText: Bool { wantsLook || !pocket.matcher.isEmpty || showsReplyChip || lastUsed != nil }
-    /// After Privacy Lock ended Burst it is the next key only, for that may be a Return.
-    var capturesKeys: Bool { burst.isOn || burst.holdsReturn }
+    /// After Privacy Lock ended Burst it is the next key only: that may be a Return, and whatever it
+    /// is, two fingers held after it are no longer Burst's.
+    var capturesKeys: Bool { burst.isOn || burst.holdsGesture }
 
     func tokenGuard(for gate: YapSilentGate) -> (any YapSilentTokenGuard)? {
         if gate.isPrivacyLocked { catchUpWithDelete() }
@@ -76,7 +77,7 @@ final class YapEyesFreeLane: YapSilentLane {
         // While it is on the gesture ends it, whatever the lock says. The lock may have done so just
         // now: the two fingers were still meant for it, and do not type what is under them.
         case .burst:
-            return burst.isOn || burst.holdsReturn || (!context.gate.isPrivacyLocked && burst.mayBegin) ? .start : .pass
+            return burst.isOn || burst.holdsGesture || (!context.gate.isPrivacyLocked && burst.mayBegin) ? .start : .pass
         case .replyPad: return .start
         default: return .pass
         }
@@ -430,9 +431,10 @@ final class YapEyesFreeLane: YapSilentLane {
         return true
     }
 
-    /// Whether this is the Return right after Privacy Lock ended Burst. No key after this one is.
+    /// Whether this is the Return right after Privacy Lock ended Burst, with something typed in it. No
+    /// key after this one is, and no gesture is Burst's to end it.
     private func keepsAfterLock(_ key: YapSilentKeystroke.Key) -> Bool {
-        guard burst.holdsReturn else { return false }
+        guard burst.holdsGesture else { return false }
         let keeps = burst.keeps(key)
         // Letters may be swiped again.
         session?.silentLanesDidChange()
@@ -476,7 +478,7 @@ final class YapEyesFreeLane: YapSilentLane {
             dropBurst()
             // The keyboard may not have heard of the lock. It does now, and not later, when what is
             // forgotten for it would be taken for another field.
-            burst.keepingReturn { host.syncTokenGuard() }
+            burst.keepingHeld { host.syncTokenGuard() }
             return true
         }
     }
@@ -520,23 +522,27 @@ final class YapEyesFreeLane: YapSilentLane {
 
     func reedTouched(_ touch: YapSilentTouch) -> Bool {
         guard let session, let layout = session.reed.layout else { return false }
-        // Reed has no Return. What is typed on it is another key.
-        if touch.phase == .began, !burst.isOn { _ = keepsAfterLock(.text("")) }
         // The bar over the strip is Reed's, and so are the numbers.
-        if touch.phase == .began, !layout.stripTouchFrame.contains(touch.point) || session.reed.state?.layer != .letters { return false }
+        if touch.phase == .began, !layout.stripTouchFrame.contains(touch.point) || session.reed.state?.layer != .letters {
+            if !burst.isOn { _ = keepsAfterLock(.text("")) }
+            return false
+        }
         let step = strip.touched(touch, isLatched: burst.isOn) { self.holdIsBurst(session) }
+        // Reed has no Return: what is typed on it is another key. Only as it lifts is it known that a
+        // finger was not the first of the two that would have ended Burst.
+        if touch.phase == .ended, !step.keeps, !burst.isOn { _ = keepsAfterLock(.text("")) }
         carryOut(step.effects, in: session)
         scheduleHold()
         return step.keeps
     }
 
     /// Two fingers held are Burst's here: it is on in Settings, the user has not mapped them, and
-    /// Privacy Lock is off. The disk is asked for that last, and only for two that land together.
+    /// Privacy Lock is off, or has only just ended it. The disk is asked for that last, and only for two that land together.
     private func holdIsBurst(_ session: YapKeyboardTypingSession) -> Bool {
         let customization = session.settings.customization
         return host.keyGate.allows(YapSilentFeature.burst)
             && YapGestureResolver.owner(of: .twoFingerHold, map: customization.gestures, silent: customization.silent) == .burst
-            && (burst.isOn || (!session.isPrivacyLocked && burst.mayBegin))
+            && (burst.isOn || burst.holdsGesture || (!session.isPrivacyLocked && burst.mayBegin))
     }
 
     private func carryOut(_ effects: [YapBurstStripRecognizer.Effect], in session: YapKeyboardTypingSession) {
