@@ -175,6 +175,10 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// changed, so what a keyboard nobody customized saves is what it always was.
     public var customization: YapKeyboardCustomization
 
+    /// How the keys and a swipe feel: with the theme, or the user's own way. Like
+    /// `customization`, one value that is saved only once it was changed.
+    public var haptics: YapKeyboardHapticCustomization
+
     // MARK: - Dictionary Reset
 
     /// Goes up by one each time "Reset Keyboard Dictionary" is used. The keyboard keeps the
@@ -184,7 +188,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     public var dictionaryResetAt: Date?
 
     /// How many of the fields above are settings the user sees in Settings → Keyboard. The
-    /// studio's `customization` and the two that follow the dictionary reset are not.
+    /// studio's `customization`, `haptics` and the two that follow the dictionary reset are not.
     public static let userConfigurableCount = 31
 
     public init(
@@ -220,6 +224,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         blendWithBottomDock: Bool = true,
         glideTrailColor: YapGlideTrailColor = .themeAccent,
         customization: YapKeyboardCustomization = .default,
+        haptics: YapKeyboardHapticCustomization = .default,
         dictionaryResetGeneration: Int = 0,
         dictionaryResetAt: Date? = nil
     ) {
@@ -256,6 +261,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.blendWithBottomDock = blendWithBottomDock
         self.glideTrailColor = glideTrailColor
         self.customization = customization
+        self.haptics = haptics
         self.dictionaryResetGeneration = dictionaryResetGeneration
         self.dictionaryResetAt = dictionaryResetAt
     }
@@ -296,6 +302,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         case blendWithBottomDock
         case glideTrailColor
         case customization
+        case haptics
         case dictionaryResetGeneration
         case dictionaryResetAt
     }
@@ -334,6 +341,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         try c.encode(blendWithBottomDock, forKey: .blendWithBottomDock)
         try c.encode(glideTrailColor, forKey: .glideTrailColor)
         if customization != .default { try c.encode(customization, forKey: .customization) }
+        if haptics != .default { try c.encode(haptics, forKey: .haptics) }
         try c.encode(dictionaryResetGeneration, forKey: .dictionaryResetGeneration)
         try c.encodeIfPresent(dictionaryResetAt, forKey: .dictionaryResetAt)
     }
@@ -394,6 +402,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         glideTrailColor = (try? c.decodeIfPresent(YapGlideTrailColor.self, forKey: .glideTrailColor)) ?? d.glideTrailColor
         // Added after Build 13: the keyboard as it was for everyone who has not customized it.
         customization = (try? c.decodeIfPresent(YapKeyboardCustomization.self, forKey: .customization)) ?? d.customization
+        // Added after Build 19: the theme's own feel for everyone who has not set theirs.
+        haptics = (try? c.decodeIfPresent(YapKeyboardHapticCustomization.self, forKey: .haptics)) ?? d.haptics
         dictionaryResetGeneration = max(
             0,
             (try? c.decodeIfPresent(Int.self, forKey: .dictionaryResetGeneration)) ?? d.dictionaryResetGeneration

@@ -1730,4 +1730,112 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             XCTAssertFalse(feedback.holdsHapticEngine)
         }
     }
+
+    // MARK: - How Keys and Swipes Feel
+
+    /// A finger on the way through `word`, at the pace of one that swipes, some 500 points a
+    /// second. Ends still down.
+    private func swipe(_ host: Host, _ word: String) throws -> Finger {
+        let deck = host.surface.deck
+        let geometry = try XCTUnwrap(YapGlideKeyboardGeometry(snapshot: deck.snapshot))
+        let finger = Finger()
+        let letters = geometry.idealPath(for: word)
+        var path = Array(letters.prefix(1))
+        for (from, to) in zip(letters, letters.dropFirst()) {
+            let steps = max(1, Int(hypot(to.x - from.x, to.y - from.y) / 6))
+            path += (1...steps).map { step in
+                let share = CGFloat(step) / CGFloat(steps)
+                return CGPoint(x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share)
+            }
+        }
+        for (index, point) in path.enumerated() {
+            finger.point = point
+            finger.time = YapKeyboardTypingSession.now()
+            if index == 0 { deck.touchesBegan([finger], with: nil) } else { deck.touchesMoved([finger], with: nil) }
+            pump(0.012)
+        }
+        finger.time = YapKeyboardTypingSession.now()
+        return finger
+    }
+
+    private func feel(_ host: Host) -> () -> [YapHapticTap] {
+        final class Log { var taps: [YapHapticTap] = [] }
+        let log = Log()
+        host.session.feedback.onFeel = { log.taps.append($0) }
+        return {
+            defer { log.taps = [] }
+            return log.taps
+        }
+    }
+
+    func testAKeyIsFeltAsItsThemeGoingDownAndComingUp() throws {
+        let host = showKeyboard { $0.themeID = .bramsOrange }
+        let felt = feel(host), deck = host.surface.deck, theme = host.session.feedback.felt
+        XCTAssertEqual(theme.click, YapKeyboardTheme.haptics(for: .bramsOrange).click)
+        for (id, kind) in [(YapKeyID.space, YapKeyFeedbackKind.space), (.delete, .delete), (.shift, .modifier)] {
+            let key = try XCTUnwrap(deck.snapshot.key(id))
+            let finger = Finger()
+            finger.point = CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY)
+            finger.time = YapKeyboardTypingSession.now()
+            deck.touchesBegan([finger], with: nil)
+            XCTAssertEqual(felt(), [try XCTUnwrap(theme.keyDown(kind))], "\(kind)")
+            pump(0.06)
+            finger.time = YapKeyboardTypingSession.now()
+            deck.touchesEnded([finger], with: nil)
+            XCTAssertEqual(felt(), [try XCTUnwrap(theme.keyUp(kind))], "\(kind)")
+        }
+        // Another theme, and it is another key.
+        host.session.settings.themeID = .matchaBotanical
+        try tap(host, typing: "a")
+        XCTAssertEqual(felt(), [try XCTUnwrap(host.session.feedback.felt.keyDown(.character))])
+        XCTAssertNotEqual(host.session.feedback.felt.click, theme.click)
+        host.session.settings.hapticFeedbackEnabled = false
+        try tap(host, typing: "a ")
+        XCTAssertEqual(felt(), [])
+        XCTAssertFalse(host.session.feedback.holdsTypingEngine)
+    }
+
+    func testASwipeIsFeltOnTheWayAndOnceAsItsWordGoesIn() throws {
+        let host = showKeyboard { $0.themeID = .bramsOrange }
+        let felt = feel(host), deck = host.surface.deck, feedback = host.session.feedback
+        var finger = try swipe(host, "hello")
+        XCTAssertTrue(feedback.followsGlide)
+        let way = felt()
+        XCTAssertGreaterThan(way.count, 2, "the key it landed on, and some on the way")
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(felt().map(\.intensity), [feedback.felt.swipe.wordCommitIntensity])
+        XCTAssertFalse(feedback.followsGlide)
+        XCTAssertTrue(field.text.lowercased().contains("hello"), field.text)
+
+        // Cancelled, or the keyboard goes away: no word, and nothing more is felt.
+        finger = try swipe(host, "world")
+        _ = felt()
+        deck.touchesCancelled([finger], with: nil)
+        XCTAssertFalse(feedback.followsGlide)
+        XCTAssertEqual(felt(), [])
+
+        // Its own switch, and the keys are felt all the same.
+        host.session.settings.haptics.swipe.enabled = false
+        finger = try swipe(host, "world")
+        XCTAssertFalse(feedback.followsGlide)
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(felt(), [try XCTUnwrap(feedback.felt.keyDown(.character))], "the key it landed on")
+
+        // Turned off under a moving finger.
+        host.session.settings.haptics.swipe.enabled = true
+        finger = try swipe(host, "world")
+        XCTAssertTrue(feedback.followsGlide)
+        feedback.settings.hapticFeedbackEnabled = false
+        XCTAssertFalse(feedback.followsGlide)
+        feedback.settings.hapticFeedbackEnabled = true
+        _ = felt()
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(felt(), [])
+
+        finger = try swipe(host, "hello")
+        XCTAssertTrue(feedback.followsGlide)
+        host.controller.viewWillDisappear(false)
+        XCTAssertFalse(feedback.followsGlide)
+        XCTAssertFalse(feedback.holdsTypingEngine)
+    }
 }

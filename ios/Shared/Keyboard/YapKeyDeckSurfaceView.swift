@@ -548,6 +548,13 @@ public final class YapKeyDeckSurfaceView: UIView {
         if homing?.moved(over: key, at: now) == true { session.feedback.homingTick() }
     }
 
+    /// The key of a finger that only pressed it is felt coming up.
+    private func release(_ touchID: UInt64, prior: [YapActiveTouch]) {
+        guard let touch = prior.first(where: { $0.id == touchID }), !touch.cancelled,
+              let kind = touch.role.releaseFeedback else { return }
+        session.feedback.keyReleased(kind)
+    }
+
     private func noteKey(_ id: YapKeyID) {
         // Which keys an emoji was looked for with, or a note written, is nobody's to count.
         guard isStudied, !session.isTypingElsewhere, let key = arbiter.snapshot.key(id) else { return }
@@ -758,6 +765,7 @@ public final class YapKeyDeckSurfaceView: UIView {
                 let prior = arbiter.touches
                 let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
                 drag.moved(touchID, to: event.point, time: event.timestamp)
+                release(touchID, prior: prior)
                 if !studioFinishes(event, prior: prior) {
                     liftedTouchIDs.insert(touchID)
                     apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
@@ -776,6 +784,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             let prior = arbiter.touches
             let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
             drag.moved(touchID, to: event.point, time: event.timestamp)
+            release(touchID, prior: prior)
             if !studioFinishes(event, prior: prior) {
                 liftedTouchIDs.insert(touchID)
                 apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
@@ -910,19 +919,29 @@ public final class YapKeyDeckSurfaceView: UIView {
                 // After short memory let the word list go, it is read again while the
                 // finger is still travelling, not when it lifts.
                 session.glideBegan()
+                if let point = points.last {
+                    session.feedback.glideBegan(at: point, over: arbiter.snapshot.hitKey(at: point)?.id, time: now)
+                }
             case .glideMoved(_, let point):
                 overlay?.extendTrail(to: point, at: now)
                 home(at: point, now: now)
+                if session.feedback.followsGlide {
+                    session.feedback.glideMoved(to: point, over: arbiter.snapshot.hitKey(at: point)?.id, time: now)
+                }
             case .glideEnded(_, let points, let fallback):
                 overlay?.endTrail()
                 // The layout the finger drew on: a glide never changes the layer.
-                if !session.glide(points: points, snapshot: arbiter.snapshot, now: now), let fallback {
+                if session.glide(points: points, snapshot: arbiter.snapshot, now: now) {
+                    session.feedback.glideCommitted()
+                } else {
+                    session.feedback.glideCancelled()
                     // No word runs that way. The key the finger lifted on is typed, as a
                     // finger that slides onto a key and lifts has always typed it.
-                    type(fallback, now: now, prior: prior)
+                    if let fallback { type(fallback, now: now, prior: prior) }
                 }
             case .glideCancelled:
                 overlay?.endTrail()
+                session.feedback.glideCancelled()
             case .trackpadMoved(let touchID, let deltaX):
                 // The Lens has the finger itself, up and down as well as sideways.
                 guard trackpadIsLive, !drag.movesCursor else { break }
@@ -1234,6 +1253,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         voiceHolds.removeAll()
         homing?.lifted()
         session.feedback.deleteEnded()
+        session.feedback.glideCancelled()
         apply(arbiter.cancelAll(), now: now, prior: [])
         drag.cancel()
         touchIDs.removeAll()

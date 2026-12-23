@@ -143,6 +143,8 @@ struct SettingsTabView: View {
             LearnedCorrectionsView()
         case .snippets:
             SnippetsSettingsView()
+        case .keyboardHaptics:
+            KeyboardHapticsCustomizerView()
         case .keyboardStudio:
             YapKeyboardStudioView()
         case .studioKeycaps:

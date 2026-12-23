@@ -63,6 +63,8 @@ public final class YapKeyboardStudio: ObservableObject {
     // What was read from the shared store.
     public private(set) var showsNumberRow = false
     private(set) var savedEmail: String?
+    /// Haptic Strength.
+    private(set) var hapticProfile = YapKeyboardHapticProfile.defaultProfile
     private var book = YapFieldProfileBook()
     private var shortcut: YapKeyboardProfilePayload?
     private(set) var surroundings = YapKeyboardSurroundings()
@@ -98,6 +100,7 @@ public final class YapKeyboardStudio: ObservableObject {
     private func adopt(_ powerPack: YapKeyboardPowerPackPreferences) {
         showsNumberRow = powerPack.ergonomics.showsNumberRow
         savedEmail = powerPack.savedEmail
+        hapticProfile = powerPack.hapticProfile
     }
 
     /// Reads what the keyboard goes by beside its preferences, off the main thread: when it

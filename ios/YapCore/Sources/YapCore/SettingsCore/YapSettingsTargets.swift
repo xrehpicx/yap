@@ -27,6 +27,8 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
     case alerts
     case vocabulary
     case learnedCorrections
+    /// How the keys and a swipe feel.
+    case keyboardHaptics
     case snippets
     /// Keyboard Studio, and the pages in it.
     case keyboardStudio
@@ -40,7 +42,7 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
 
     public var hasRoute: Bool {
         switch self {
-        case .hub, .alerts, .vocabulary, .learnedCorrections, .snippets, .whatsNew, .setupGuide,
+        case .hub, .alerts, .vocabulary, .learnedCorrections, .snippets, .whatsNew, .setupGuide, .keyboardHaptics,
              .keyboardStudio, .studioKeycaps, .studioCanvas, .studioErgonomics, .studioCommandBar, .studioVoice:
             return false
         default: return true
@@ -87,6 +89,9 @@ public extension YapSettingsCatalog {
         let snaps = "Look & Snaps"
         func key(_ name: String, _ section: String?) -> YapSettingsTarget {
             YapSettingsTarget(.keyboard, "keyboard_pref_\(name)", section: section)
+        }
+        func feel(_ name: String) -> YapSettingsTarget {
+            YapSettingsTarget(.keyboardHaptics, "keyboard_haptics_\(name)", section: "Keyboard Haptics")
         }
         // The heading is the page in the Studio, which says more than the one on that page.
         func studio(_ screen: YapSettingsScreen, _ name: String) -> YapSettingsTarget {
@@ -197,6 +202,14 @@ public extension YapSettingsCatalog {
             "keyboard.haptics.keys": key("haptic_keys", touch),
             "keyboard.haptics.modifiers": key("haptic_modifiers", touch),
             "keyboard.haptics.trackpad": key("haptic_trackpad", touch),
+            "keyboard.hapticTexture": feel("preset"),
+            "keyboard.clickHaptics": feel("intensity"),
+            "keyboard.hapticSharpness": feel("sharpness"),
+            "keyboard.keyUpHaptics": feel("key_up"),
+            "keyboard.hapticWeight": feel("accent"),
+            "keyboard.swipeHaptics": feel("swipe"),
+            "keyboard.swipeCadence": feel("cadence"),
+            "keyboard.wordCommit": feel("word_commit"),
             "keyboard.callouts": key("callouts", touch),
             "keyboard.trackpad": key("trackpad", touch),
             "keyboard.gestures": key("gboard_gestures", touch),
