@@ -231,10 +231,10 @@ public struct YapMacParityAPI: Sendable {
         guard !mac.token.isEmpty else { return .failure(.unauthorized) }
         let ping = YapHTTPRequest(method: "GET", path: "/v1/ping")
         let transport = transport
-        let timeout = YapComputeTiming.probeTimeout
-        let connectTimeout = min(timeout, connectTimeout)
         for endpoint in Self.candidates(of: mac, preferring: preferred) {
             if Task.isCancelled { return .failure(.cancelled) }
+            let timeout = YapProximity.budget(YapComputeTiming.probeTimeout, reaching: [endpoint])
+            let connectTimeout = min(timeout, connectTimeout)
             let answer = await YapComputeOffloader.within(timeout) { () -> YapHTTPResponse? in
                 try? await transport.send(ping, to: endpoint, timeout: timeout, connectTimeout: connectTimeout)
             }
@@ -265,6 +265,7 @@ public struct YapMacParityAPI: Sendable {
         guard let request = Self.request(path, body: body, token: mac.token) else { return .failure(.invalidRequest) }
         if Task.isCancelled { return .failure(.cancelled) }
         let transport = transport
+        let timeout = YapProximity.walkBudget(timeout, trying: [endpoint], connectTimeout: connectTimeout)
         let connectTimeout = min(timeout, connectTimeout)
         let answer = await YapComputeOffloader.within(timeout) { () -> Result<YapHTTPResponse, YapMacParityFailure> in
             do {
@@ -380,6 +381,7 @@ public struct YapMacParityAPI: Sendable {
         let candidates = Self.candidates(of: mac, preferring: preferred)
         let transport = transport
         let connectTimeout = connectTimeout
+        let timeout = YapProximity.walkBudget(timeout, trying: candidates, connectTimeout: connectTimeout)
         typealias Exchanged = Result<(YapHTTPResponse, YapSyncEndpoint), YapMacParityFailure>
         let answer = await YapComputeOffloader.within(timeout) { () -> Exchanged in
             for endpoint in candidates {

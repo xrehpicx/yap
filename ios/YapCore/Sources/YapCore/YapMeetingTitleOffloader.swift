@@ -70,8 +70,8 @@ public struct YapMeetingTitleOffloader: Sendable {
 
             var endpoint = knownEndpoints[mac.id]
             if endpoint == nil, !unreachable.contains(mac.id) {
-                let reach = min(reachTimeout, remaining())
                 let candidates = mac.endpointCandidates()
+                let reach = min(YapProximity.budget(reachTimeout, reaching: candidates), remaining())
                 let found = await YapComputeOffloader.within(reach) {
                     await api.firstReachable(candidates, timeout: reach)?.endpoint
                 }

@@ -1020,7 +1020,7 @@ public struct YapSyncEndpoint: Codable, Equatable, Hashable, Sendable {
     public enum Kind: String, Codable, Sendable {
         /// A host name or IP address, for example a Tailscale MagicDNS name.
         case host
-        /// A Bonjour service found on the local network.
+        /// A Bonjour service found on the local network, or nearby without one.
         case bonjour
     }
 
@@ -1368,7 +1368,7 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
         case .notPaired:
             return "Pair with your Mac first."
         case .unreachable:
-            return "Couldn't reach your Mac. Check that Yap is open on it and both devices share a network."
+            return "Couldn't reach your Mac. Check that Yap is open on it, and that both are on the same network or close together with Wi-Fi and Bluetooth on."
         case .timedOut:
             return "Your Mac didn't answer in time."
         case .badResponse:
@@ -1388,12 +1388,52 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
+/// How long a Mac found by its Bonjour name is given to connect.
+///
+/// Such a Mac may be on the same network, and then it answers at once. It may also be beside
+/// this iPhone with no network between them (on a plane, or on a Wi-Fi that keeps its guests
+/// apart). The two then talk over Apple's peer-to-peer Wi-Fi, which takes a few seconds to come
+/// up when neither has used it for a while. A fixed address never goes that way, so nothing
+/// here changes how long one of those is waited for.
+public enum YapProximity {
+    /// The least a Bonjour connection is given to come up.
+    public static let connectFloor: TimeInterval = 4.0
+    /// A whole paste to a Mac that a moment ago answered at its Bonjour name: the connection
+    /// may have to come up again, and the Mac still has to answer.
+    public static let pasteBudget: TimeInterval = 5.0
+
+    /// How long `endpoint` gets to accept a connection, never more than `timeout`.
+    public static func connectTimeout(
+        _ requested: TimeInterval, to endpoint: YapSyncEndpoint, timeout: TimeInterval
+    ) -> TimeInterval {
+        min(timeout, endpoint.kind == .bonjour ? max(requested, connectFloor) : requested)
+    }
+
+    /// The time for asking all of `candidates` at once: `base`, or enough for a Bonjour name
+    /// among them. An address that answers sooner ends the wait, so only a Mac that is not
+    /// there takes this long.
+    public static func budget(_ base: TimeInterval, reaching candidates: [YapSyncEndpoint]) -> TimeInterval {
+        candidates.contains { $0.kind == .bonjour } ? max(base, connectFloor) : base
+    }
+
+    /// The time for trying `candidates` one after another. What a Bonjour name is given on top
+    /// of `connectTimeout` is added, so the addresses after it (Tailscale is the last of them)
+    /// have as long as they would have without it.
+    public static func walkBudget(
+        _ timeout: TimeInterval, trying candidates: [YapSyncEndpoint], connectTimeout: TimeInterval
+    ) -> TimeInterval {
+        guard candidates.contains(where: { $0.kind == .bonjour }) else { return timeout }
+        return timeout + max(0, connectFloor - min(timeout, connectTimeout))
+    }
+}
+
 /// Sends one request and returns one response. Replaceable in tests.
 public protocol YapSyncTransport: Sendable {
     func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse
 
     /// As above, but gives up with `.unreachable` when no connection is up after
     /// `connectTimeout`. `.timedOut` then always means the request was sent and went unanswered.
+    /// A Bonjour name may be given longer to connect: see `YapProximity`.
     func send(
         _ request: YapHTTPRequest,
         to endpoint: YapSyncEndpoint,
@@ -1582,6 +1622,10 @@ public final class YapPeerSyncClient: Sendable {
     public static let probeBudget: TimeInterval = 2.5
     /// A probe's answer is trusted for this long.
     public static let warmEndpointLifetime: TimeInterval = 90
+    /// The time for a paste whose probe was answered at `preferred`.
+    public static func pasteBudget(preferring preferred: YapSyncEndpoint?) -> TimeInterval {
+        preferred?.kind == .bonjour ? YapProximity.pasteBudget : pasteBudget
+    }
     /// How long the address that answered the probe gets, alone, before every other
     /// address is tried alongside it.
     public static let warmHeadStart: TimeInterval = 0.7
@@ -1801,6 +1845,15 @@ public final class YapNetworkTransport: YapSyncTransport {
         }
     }
 
+    /// Plain TCP. A Bonjour name may also be reached over Apple's peer-to-peer Wi-Fi, which is
+    /// up only while a connection that asked for it is. A fixed address, Tailscale's included,
+    /// is dialed exactly as it always was.
+    public static func parameters(for endpoint: YapSyncEndpoint) -> NWParameters {
+        let parameters = NWParameters.tcp
+        parameters.includePeerToPeer = endpoint.kind == .bonjour
+        return parameters
+    }
+
     public func send(
         _ request: YapHTTPRequest,
         to endpoint: YapSyncEndpoint,
@@ -1821,9 +1874,10 @@ public final class YapNetworkTransport: YapSyncTransport {
         let payload = request.serialized(hostHeader: endpoint.hostHeader)
         let exchange = Exchange(
             target: target,
+            parameters: Self.parameters(for: endpoint),
             payload: payload,
             timeout: timeout,
-            connectTimeout: min(timeout, connectTimeout)
+            connectTimeout: YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: timeout)
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1848,8 +1902,11 @@ public final class YapNetworkTransport: YapSyncTransport {
         /// The connection came up and the request was handed to it.
         private var didSend = false
 
-        init(target: NWEndpoint, payload: Data, timeout: TimeInterval, connectTimeout: TimeInterval) {
-            self.connection = NWConnection(to: target, using: .tcp)
+        init(
+            target: NWEndpoint, parameters: NWParameters, payload: Data,
+            timeout: TimeInterval, connectTimeout: TimeInterval
+        ) {
+            self.connection = NWConnection(to: target, using: parameters)
             self.payload = payload
             self.timeout = timeout
             self.connectTimeout = connectTimeout

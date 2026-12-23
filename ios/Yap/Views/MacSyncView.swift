@@ -2,7 +2,7 @@ import SwiftUI
 import YapCore
 
 /// Settings → Paired Computers & Sync: every paired Mac, which one is the Primary Sync & Auto-Paste Mac,
-/// and pairing another. With no Mac paired it finds one on Wi-Fi or by Tailscale host.
+/// and pairing another. With no Mac paired it finds one nearby or by Tailscale host.
 struct MacSyncView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -25,7 +25,7 @@ struct MacSyncView: View {
                 await sync.syncNow(full: true)
                 await sync.checkCompute()
             } else {
-                // Look again for Macs on this network.
+                // Look again for Macs nearby.
                 sync.stopBrowsing()
                 sync.startBrowsing()
             }
@@ -649,7 +649,7 @@ struct MacPairingTarget: Identifiable {
     var id: String { endpoint.displayName }
 }
 
-/// The two ways to find a Mac, as form sections: the ones on this Wi-Fi, and a Tailscale
+/// The two ways to find a Mac, as form sections: the ones nearby, and a Tailscale
 /// name or an address. Whichever answers is handed to `onFound` to be paired with its PIN.
 struct MacDiscoverySections: View {
     let onFound: (MacPairingTarget) -> Void
@@ -691,9 +691,9 @@ struct MacDiscoverySections: View {
                 }
             }
         } header: {
-            Text("On This Wi-Fi")
+            Text("Nearby")
         } footer: {
-            Text("On your Mac, open Yap → Settings → iPhone Sync and choose Pair iPhone to show a 6-digit PIN.")
+            Text("On your Mac, open Yap → Settings → iPhone Sync and choose Pair iPhone to show a 6-digit PIN. Your Mac doesn't have to be on the same Wi-Fi: close by, with Wi-Fi and Bluetooth on, is enough.")
         }
 
         Section {
@@ -726,7 +726,7 @@ struct MacDiscoverySections: View {
                 Text(connectError)
                     .foregroundStyle(YapTheme.danger)
             } else {
-                Text("Use this when your Mac isn't on the same Wi-Fi. Port \(String(YapPeerSyncConstants.defaultPort)) is used unless you add one, like host:5000.")
+                Text("Use this when your Mac isn't nearby. Port \(String(YapPeerSyncConstants.defaultPort)) is used unless you add one, like host:5000.")
             }
         }
     }

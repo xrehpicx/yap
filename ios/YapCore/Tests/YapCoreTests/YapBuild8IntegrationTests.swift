@@ -2351,7 +2351,9 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let line = block(in: tab, from: "private var streamingLine: String? {")
         XCTAssertTrue(line.contains("Streaming live audio straight to \\(mac) over your own network."))
         XCTAssertFalse(line.localizedCaseInsensitiveContains("encrypted"))
-        XCTAssertTrue(code(try source("YapCore/Sources/YapCore/YapPeerSync.swift")).contains("NWConnection(to: target, using: .tcp)"))
+        let transport = code(try source("YapCore/Sources/YapCore/YapPeerSync.swift"))
+        XCTAssertTrue(transport.contains("let parameters = NWParameters.tcp\n"))
+        XCTAssertTrue(transport.contains("NWConnection(to: target, using: parameters)"))
 
         // The sync manager decides from the two switches, and backs off a Mac that let go.
         let manager = code(try source("Yap/Services/YapSyncManager.swift"))

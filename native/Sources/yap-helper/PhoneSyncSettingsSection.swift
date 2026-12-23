@@ -144,8 +144,8 @@ struct PhoneSyncSettingsSection: View {
     /// The line under the addresses while a pairing code is showing.
     static func pairingHint(_ addresses: PhoneSyncNetwork.Addresses) -> String {
         addresses.tailscale == nil
-            ? "Your iPhone finds this Mac by itself on the same Wi-Fi."
-            : "Your iPhone finds this Mac by itself on the same Wi-Fi, and saves the Tailscale address for when you’re away."
+            ? "Your iPhone finds this Mac by itself on the same Wi-Fi, or close by without it."
+            : "Your iPhone finds this Mac by itself on the same Wi-Fi or close by without it, and saves the Tailscale address for when you’re away."
     }
 
     static func lastSynced(_ device: PhoneSyncDevice, now: Date) -> String {
@@ -209,7 +209,7 @@ private struct PhoneSyncPairingCard: View {
                 if let port = snapshot.port {
                     PhoneSyncAddressList(addresses: snapshot.addresses, port: port, alignment: .leading)
                     if snapshot.addresses.preferred == nil {
-                        Text("This Mac isn’t on a network yet.")
+                        Text("This Mac isn’t on a network. Keep your iPhone close, with Wi-Fi and Bluetooth on for both.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }

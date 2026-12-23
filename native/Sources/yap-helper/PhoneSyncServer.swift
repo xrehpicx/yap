@@ -11,7 +11,9 @@ enum PhoneSyncNetwork {
         /// This Mac's Tailscale address (`100.64.0.0/10`), when Tailscale is up.
         var tailscale: String?
 
-        var preferred: String? { lan.first ?? tailscale }
+        /// The one worth writing down. An address this Mac gave itself for want of a network
+        /// (`169.254.0.0/16`) is not: it lasts as long as the link it is on.
+        var preferred: String? { lan.first { !$0.hasPrefix("169.254.") } ?? tailscale }
     }
 
     /// The name in System Settings ▸ General ▸ Sharing.
@@ -178,8 +180,9 @@ enum PhoneSyncNetwork {
         return isTailscaleIPv4(octets)
     }
 
-    /// Whether a caller is on this Mac, the local network, or the tailnet. Anything routed in
-    /// from the wider internet is not.
+    /// Whether a caller is on this Mac, the local network, or the tailnet, or beside it over
+    /// peer-to-peer Wi-Fi, where both ends have link-local addresses. Anything routed in from
+    /// the wider internet is not. It says who may ask; the pairing says who is answered.
     static func isLocalPeer(_ host: NWEndpoint.Host) -> Bool {
         switch host {
         case .ipv4(let address):
@@ -193,7 +196,7 @@ enum PhoneSyncNetwork {
             let bytes = Array(address.rawValue)
             guard bytes.count == 16 else { return false }
             if address == .loopback { return true }
-            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }  // fe80::/10 link-local
+            if isLinkLocalIPv6(bytes) { return true }
             return (bytes[0] & 0xFE) == 0xFC  // fc00::/7 unique local (Tailscale's fd7a:…)
         case .name:
             return false
@@ -202,17 +205,26 @@ enum PhoneSyncNetwork {
         }
     }
 
+    /// `fe80::/10`: what Bonjour usually connects over, and peer-to-peer Wi-Fi always does.
+    private static func isLinkLocalIPv6(_ bytes: [UInt8]) -> Bool {
+        bytes.count == 16 && bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+    }
+
     /// The address to hand a newly paired iPhone, given the one it dialed. An IPv4 address it
-    /// reached is the best there is. Bonjour usually connects over IPv6 link-local, which is no
-    /// use once saved, so that becomes this Mac's Wi-Fi address (or Tailscale's, on the tailnet).
+    /// reached is the best there is. A link-local one is no use once saved, so that becomes this
+    /// Mac's Wi-Fi address (or Tailscale's, on the tailnet). With neither, this Mac is on no
+    /// network and there is nothing to save: nil, and the iPhone goes by the Bonjour name.
     static func pairingHost(dialed: NWEndpoint.Host?, addresses: Addresses) -> String? {
         guard let dialed else { return addresses.preferred }
         switch dialed {
         case .ipv4(let address):
+            let octets = Array(address.rawValue)
+            if octets[0] == 169, octets[1] == 254 { return addresses.preferred }
             return address == .loopback ? addresses.preferred ?? text(for: dialed) : text(for: dialed)
         case .ipv6(let address):
             if let mapped = address.asIPv4 { return pairingHost(dialed: .ipv4(mapped), addresses: addresses) }
             let bytes = Array(address.rawValue)
+            if isLinkLocalIPv6(bytes) { return addresses.preferred }
             let uniqueLocal = bytes.count == 16 && (bytes[0] & 0xFE) == 0xFC
             if uniqueLocal { return addresses.tailscale ?? addresses.preferred ?? text(for: dialed) }
             return addresses.preferred ?? text(for: dialed)
@@ -244,6 +256,8 @@ enum PhoneSyncNetwork {
 // MARK: - Server
 
 /// The iPhone Sync HTTP server: one `NWListener`, advertised over Bonjour as `_yap-sync._tcp`.
+/// It listens on peer-to-peer Wi-Fi too, so an iPhone beside this Mac finds it with no network
+/// between them. A caller from there is asked for all that any other is.
 /// Entirely event driven, so with no iPhone talking to it, it does nothing at all.
 final class YapPhoneSyncServer: @unchecked Sendable {
     struct Status: Equatable, Sendable {
@@ -252,6 +266,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         /// Bonjour is announcing the service (false when Local Network access is off).
         var advertising = false
         var error: String?
+        /// It can also be reached over peer-to-peer Wi-Fi, without a network.
+        var peerToPeer = false
     }
 
     static let maxConnections = 8
@@ -281,6 +297,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     private let engine: PhoneSyncEngine
     private let preferredPort: UInt16
     private let advertise: Bool
+    private let peerToPeer: Bool
     private let serviceName: String?
     private let requestTimeout: TimeInterval
     private let addresses: () -> PhoneSyncNetwork.Addresses
@@ -329,6 +346,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         engine: PhoneSyncEngine,
         preferredPort: UInt16 = PhoneSyncProtocol.defaultPort,
         advertise: Bool = true,
+        peerToPeer: Bool = true,
         serviceName: String? = nil,
         requestTimeout: TimeInterval = YapPhoneSyncServer.requestTimeout,
         addresses: @escaping () -> PhoneSyncNetwork.Addresses = PhoneSyncNetwork.addresses
@@ -336,6 +354,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         self.engine = engine
         self.preferredPort = preferredPort
         self.advertise = advertise
+        self.peerToPeer = peerToPeer
         self.serviceName = serviceName
         self.requestTimeout = requestTimeout
         self.addresses = addresses
@@ -363,7 +382,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             wanted = true
             // Turned off and straight back on: wait for the old listener to free the port, so
             // iPhone Sync comes back on the port it had.
-            if closing == nil { open(port: preferredPort, advertise: advertise) }
+            if closing == nil { openAsConfigured() }
         }
     }
 
@@ -377,7 +396,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 old.stateUpdateHandler = { [weak self, weak old] state in
                     guard case .cancelled = state, let self, let old, self.closing === old else { return }
                     self.closing = nil
-                    if self.wanted, self.listener == nil { self.open(port: self.preferredPort, advertise: self.advertise) }
+                    if self.wanted, self.listener == nil { self.openAsConfigured() }
                 }
                 old.cancel()
             }
@@ -388,10 +407,31 @@ final class YapPhoneSyncServer: @unchecked Sendable {
 
     // MARK: Listener
 
-    private func open(port: UInt16, advertise: Bool) {
-        guard wanted, listener == nil else { return }
+    static func listenerParameters(peerToPeer: Bool) -> NWParameters {
         let parameters = NWParameters.tcp
-        parameters.includePeerToPeer = false
+        parameters.includePeerToPeer = peerToPeer
+        return parameters
+    }
+
+    /// Whether a listener that did not come up is worth trying without peer-to-peer Wi-Fi: the
+    /// reason may be that this Mac does not allow it. Not for a port that is taken or Local
+    /// Network access that is off, which have answers of their own, nor for one still waiting
+    /// for a network: with none around, peer-to-peer is what is needed.
+    static func mayBePeerToPeer(_ error: NWError, failed: Bool) -> Bool {
+        switch error {
+        case .dns: return !CollabDiscovery.isPolicyDenied(error)
+        case .posix(let code): return failed && code != .EADDRINUSE
+        default: return failed
+        }
+    }
+
+    private func openAsConfigured() {
+        open(port: preferredPort, advertise: advertise, peerToPeer: peerToPeer)
+    }
+
+    private func open(port: UInt16, advertise: Bool, peerToPeer: Bool) {
+        guard wanted, listener == nil else { return }
+        let parameters = Self.listenerParameters(peerToPeer: peerToPeer)
         let listener: NWListener
         do {
             if port == 0 {
@@ -402,7 +442,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 listener = try NWListener(using: parameters)
             }
         } catch {
-            retry(afterFailureOn: port, advertise: advertise, error: error.localizedDescription)
+            if peerToPeer {
+                openWithoutPeerToPeer(port: port, advertise: advertise, error: error.localizedDescription)
+            } else {
+                retry(afterFailureOn: port, advertise: advertise, peerToPeer: false, error: error.localizedDescription)
+            }
             return
         }
         if advertise {
@@ -416,25 +460,40 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
+        // One that came up and failed later was allowed peer-to-peer, and is given it again.
+        var cameUp = false
         listener.stateUpdateHandler = { [weak self, weak listener] state in
             guard let self, let listener, self.listener === listener else { return }
             switch state {
             case .ready:
+                cameUp = true
                 let bound = listener.port?.rawValue
                 Log.info("phone sync: listening on port \(bound.map(String.init) ?? "?")\(advertise ? "" : " (not advertised)")")
-                self.publish(Status(isRunning: true, port: bound, advertising: advertise, error: nil))
+                self.publish(Status(
+                    isRunning: true, port: bound, advertising: advertise, error: nil, peerToPeer: peerToPeer))
             case .waiting(let error), .failed(let error):
                 var inUse = false
                 if case .posix(let code) = error { inUse = code == .EADDRINUSE }
-                if advertise, case .dns = error {
+                var failed = false
+                if case .failed = state { failed = true }
+                if peerToPeer, !cameUp, Self.mayBePeerToPeer(error, failed: failed) {
+                    self.replace(listener) { [weak self] in
+                        self?.openWithoutPeerToPeer(port: port, advertise: advertise, error: error.localizedDescription)
+                    }
+                } else if advertise, case .dns = error {
                     // Bonjour refused (Local Network access is off): still serve by address.
-                    self.replace(listener) { [weak self] in self?.open(port: port, advertise: false) }
+                    // Peer-to-peer has no use without a name to be found by.
+                    self.replace(listener) { [weak self] in
+                        self?.open(port: port, advertise: false, peerToPeer: false)
+                    }
                 } else if case .waiting = state, !inUse {
                     // Waiting on the network: the listener comes up by itself when it can.
                     self.publish(Status(isRunning: false, port: nil, advertising: false, error: error.localizedDescription))
                 } else {
                     self.replace(listener) { [weak self] in
-                        self?.retry(afterFailureOn: port, advertise: advertise, error: error.localizedDescription)
+                        self?.retry(
+                            afterFailureOn: port, advertise: advertise, peerToPeer: peerToPeer,
+                            error: error.localizedDescription)
                     }
                 }
             default:
@@ -454,11 +513,17 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         old.cancel()
     }
 
+    /// The same port over the network alone, as it was before peer-to-peer.
+    private func openWithoutPeerToPeer(port: UInt16, advertise: Bool, error: String) {
+        Log.info("phone sync: peer-to-peer Wi-Fi is unavailable (\(error)); using the network alone")
+        open(port: port, advertise: advertise, peerToPeer: false)
+    }
+
     /// The preferred port is taken: fall back to whichever port the system hands out.
-    private func retry(afterFailureOn port: UInt16, advertise: Bool, error: String) {
+    private func retry(afterFailureOn port: UInt16, advertise: Bool, peerToPeer: Bool, error: String) {
         if port != 0 {
             Log.info("phone sync: port \(port) is unavailable (\(error)); using another")
-            open(port: 0, advertise: advertise)
+            open(port: 0, advertise: advertise, peerToPeer: peerToPeer)
         } else {
             Log.info("phone sync: could not start (\(error))")
             publish(Status(isRunning: false, port: nil, advertising: false, error: error))

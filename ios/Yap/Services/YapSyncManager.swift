@@ -56,6 +56,8 @@ final class YapSyncManager: ObservableObject {
     private let client: YapPeerSyncClient
     private let tokens: YapSyncTokenStoring
     private var browser: NWBrowser?
+    /// Browsing stopped only because Yap went to the background.
+    private var resumesBrowsing = false
     private var pendingAutoSync: Task<Void, Never>?
     /// Settings the primary's away host could not be saved to: see `retryAwayHost`.
     private var awayHostRetry: Task<Void, Never>?
@@ -186,7 +188,12 @@ final class YapSyncManager: ObservableObject {
 
     // MARK: - Discovery
 
+    /// Looks for Macs on this network and, over peer-to-peer Wi-Fi, for ones nearby without
+    /// it. That has the radio changing channels for as long as it goes on, so it runs only
+    /// while a screen that shows what it finds is up. Nothing else needs it: a paired Mac is
+    /// connected to by name.
     func startBrowsing() {
+        resumesBrowsing = false
         guard browser == nil else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = true
@@ -228,18 +235,33 @@ final class YapSyncManager: ObservableObject {
     }
 
     func stopBrowsing() {
+        resumesBrowsing = false
         browser?.cancel()
         browser = nil
         isBrowsing = false
         discovered = []
     }
 
+    /// Yap went to the background with such a screen up. A recording can keep Yap running
+    /// there for hours, and nobody is looking.
+    func pauseBrowsing() {
+        guard browser != nil else { return }
+        stopBrowsing()
+        resumesBrowsing = true
+    }
+
+    /// Yap is in front again, and the screen is still up.
+    func resumeBrowsing() {
+        guard resumesBrowsing else { return }
+        startBrowsing()
+    }
+
     private static func describeBrowse(_ error: NWError) -> String {
         // -65570 is kDNSServiceErr_PolicyDenied: Local Network access was refused.
         if case .dns(let code) = error, code == -65570 {
-            return "Allow Local Network for Yap in Settings to find your Mac on Wi-Fi."
+            return "Allow Local Network for Yap in Settings to find your Mac nearby."
         }
-        return "Can't look for Macs on this network right now."
+        return "Can't look for Macs right now. Check that Wi-Fi is on."
     }
 
     // MARK: - Pairing
@@ -432,7 +454,10 @@ final class YapSyncManager: ObservableObject {
         let client = client
         let startedAt = Date()
         let task = Task { @MainActor [weak self] () -> YapSyncEndpoint? in
-            let reached = await client.fastestReachable(candidates: candidates)
+            let reached = await client.fastestReachable(
+                candidates: candidates,
+                budget: YapProximity.budget(YapPeerSyncClient.probeBudget, reaching: candidates)
+            )
             guard !Task.isCancelled, let self else { return reached }
             self.warmEndpoint = (reached, Date())
             // Which kind of address won and how fast. Never the address itself.
@@ -458,13 +483,13 @@ final class YapSyncManager: ObservableObject {
         guard let endpoint = warmEndpoint.endpoint else {
             return (nil, Self.pasteBudgetWhenUnreachable)
         }
-        return (endpoint, YapPeerSyncClient.pasteBudget)
+        return (endpoint, YapPeerSyncClient.pasteBudget(preferring: endpoint))
     }
 
     /// Sends one finished dictation to the paired Mac to be pasted into whatever field has
-    /// focus there (`POST /v1/paste`). Takes at most 2.2 seconds: the address the warm-up
-    /// found goes first, and every other known address is tried alongside it if it is
-    /// slow. The Mac pastes a given `id` once, however many addresses it arrives over.
+    /// focus there (`POST /v1/paste`). Takes at most 2.2 seconds, or 5 when the warm-up
+    /// found the Mac at its Bonjour name (`YapProximity`). The address it found goes first,
+    /// and every other known address is tried alongside it if it is slow. The Mac pastes a given `id` once, however many addresses it arrives over.
     ///
     /// Never throws and never records a sync error: away from the Mac this simply returns
     /// `.unreachable` and the text stays on the clipboard.

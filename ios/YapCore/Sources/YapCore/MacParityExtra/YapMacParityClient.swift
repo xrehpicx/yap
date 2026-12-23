@@ -191,8 +191,10 @@ public struct YapMacParityClient: Sendable {
         _ request: YapHTTPRequest, with mac: YapPairedMac, timeout: TimeInterval
     ) async throws -> YapHTTPResponse {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(Int((timeout * 1000).rounded())))
-        for address in mac.endpointCandidates() {
+        let candidates = mac.endpointCandidates()
+        let budget = YapProximity.walkBudget(timeout, trying: candidates, connectTimeout: connectTimeout)
+        let deadline = clock.now.advanced(by: .milliseconds(Int((budget * 1000).rounded())))
+        for address in candidates {
             try Task.checkCancellation()
             // Asked for every address: the lock may go on while an earlier one is being tried.
             try requireUnlocked()

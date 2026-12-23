@@ -656,7 +656,7 @@ private struct OnboardingMacStep: View {
         sync.pairedMacs
     }
 
-    /// Macs on this Wi-Fi that are not paired yet.
+    /// Macs nearby that are not paired yet.
     private var unpairedNearby: [YapDiscoveredMac] {
         sync.discovered.filter { found in
             !sync.state.macs.contains { $0.bonjourServiceName?.caseInsensitiveCompare(found.name) == .orderedSame }
@@ -737,7 +737,7 @@ private struct OnboardingMacStep: View {
 
     private var nearbyCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            OnboardingCard(title: macs.isEmpty ? "On This Wi-Fi" : "Pair Another Mac") {
+            OnboardingCard(title: macs.isEmpty ? "Nearby" : "Pair Another Mac") {
                 if unpairedNearby.isEmpty {
                     HStack(spacing: 12) {
                         if sync.browseError == nil {

@@ -504,7 +504,9 @@ public extension YapMacComputeAPI {
             result.failure = .unauthorized
             return result
         }
-        guard let reached = await firstReachable(mac.endpointCandidates(), timeout: reachTimeout) else {
+        let candidates = mac.endpointCandidates()
+        let reachTimeout = YapProximity.budget(reachTimeout, reaching: candidates)
+        guard let reached = await firstReachable(candidates, timeout: reachTimeout) else {
             result.failure = .unreachable
             return result
         }
@@ -768,8 +770,13 @@ public struct YapComputeOffloader: Sendable {
             if let known = knownEndpoints[mac.id] {
                 endpoint = known
             } else {
-                let reach = min(reachTimeout, remaining())
                 let candidates = mac.endpointCandidates()
+                // This iPhone can do the work, so a Mac that is not there is not waited for
+                // long; the check made while the user talked had time for one nearby without
+                // a network. With nothing to fall back on it is given that time here.
+                let patience = route.fallsBackToDevice
+                    ? reachTimeout : YapProximity.budget(reachTimeout, reaching: candidates)
+                let reach = min(patience, remaining())
                 let found = await Self.within(reach) {
                     await api.firstReachable(candidates, timeout: reach)
                 }

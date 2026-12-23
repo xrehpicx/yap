@@ -373,13 +373,22 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
                 port = endpoint.port
             }
         }
-        if let reported = Self.clean(reportedHost) {
+        // A Mac that is on no network reports no address: its Bonjour name is then the way to
+        // it. One that names the link it was reached over has said nothing that lasts.
+        if let reported = Self.clean(reportedHost), !Self.isLinkLocal(reported) {
             lastHost = reported
         }
         lastWorkingEndpoint = endpoint
         lastServerTime = 0
         lastPushedAt = nil
         lastSyncedAt = nil
+    }
+
+    /// `169.254.0.0/16` and `fe80::/10`: good on one link for as long as that link is up.
+    private static func isLinkLocal(_ host: String) -> Bool {
+        let host = host.lowercased()
+        if host.hasPrefix("169.254.") { return true }
+        return host.contains(":") && ["fe8", "fe9", "fea", "feb"].contains { host.hasPrefix($0) }
     }
 
     private static func clean(_ value: String?) -> String? {

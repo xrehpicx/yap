@@ -271,7 +271,8 @@ public struct YapRemoteMacAPI: Sendable {
         let candidates = candidates(for: mac)
         guard !candidates.isEmpty else { throw YapComputeFailure.unreachable }
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(Int((max(0, timeout) * 1000).rounded())))
+        let budget = YapProximity.walkBudget(max(0, timeout), trying: candidates, connectTimeout: connectTimeout)
+        let deadline = clock.now.advanced(by: .milliseconds(Int((budget * 1000).rounded())))
 
         for endpoint in candidates {
             try Task.checkCancellation()
