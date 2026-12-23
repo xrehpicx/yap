@@ -964,7 +964,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
         // A field the user asked Yap not to learn from teaches the swipes nothing either.
         let learns = profile.learning != .paused
         if recentWriting.isLearningEnabled != learns { recentWriting.isLearningEnabled = learns }
-        if sentenceEngine.isLearningEnabled != learns { sentenceEngine.isLearningEnabled = learns }
+        if sentenceEngine.isLearningEnabled != learns {
+            sentenceEngine.isLearningEnabled = learns
+            if learns, isDeckActive, sentenceEngine.useAmbientContextForPredictions {
+                loadSentences()
+            } else {
+                refreshSentences(always: true)
+            }
+        }
         return profile.applied(to: chosenSettings)
     }
 

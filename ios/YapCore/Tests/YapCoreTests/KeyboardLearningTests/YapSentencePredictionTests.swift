@@ -360,6 +360,37 @@ final class YapSentencePredictionTests: XCTestCase {
         XCTAssertTrue(found().contains("water the plants"))
     }
 
+    func testStaleMacTurnExcludedAfterLockedMomentFallsOutOfVibesWindow() throws {
+        func iso(_ minutesAgo: Double) -> String {
+            ISO8601DateFormatter().string(from: Date().addingTimeInterval(-minutesAgo * 60))
+        }
+        // 30 newer meetings push an older locked Mac moment out of `vibes.meetings`.
+        let newerMeetings: [[String: Any]] = (1...30).map { index in
+            [
+                "id": "m-\(index)", "title": "Recent \(index)", "createdAt": iso(Double(index * 10)),
+                "durationSeconds": 60, "isAmbient": true, "isLocked": false, "summary": "Routine update \(index)"
+            ]
+        }
+        let json: [String: Any] = [
+            "version": 1, "generatedAt": iso(0), "macName": "Mac", "timeZone": "UTC", "ambientLocked": false,
+            "days": [], "meetings": newerMeetings
+        ]
+        let snapshot = try JSONDecoder().decode(YapVibesSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+
+        let store = store()
+        store.saveTurns([
+            turn("We need to reveal the locked acquisition terms", minutesAgo: 600, origin: .mac),
+            turn("We need to paint the porch blue", minutesAgo: 10, origin: .mac),
+            turn("I need to water the plants", minutesAgo: 600)
+        ])
+        store.saveVibesSnapshot(snapshot)
+
+        let found = YapSentencePredictionEngine.extractAmbientPhrases(from: store).joined(separator: "\n")
+        XCTAssertFalse(found.contains("acquisition terms"), "older Mac turn outside Vibes window must not leak")
+        XCTAssertTrue(found.contains("porch blue"), "Mac turn inside an explicitly unlocked moment is still allowed")
+        XCTAssertTrue(found.contains("water the plants"), "local iPhone turn is unaffected")
+    }
+
     // MARK: Privacy
 
     func testPrivacyLockEmptiesItAndKeepsItEmpty() throws {
@@ -397,13 +428,22 @@ final class YapSentencePredictionTests: XCTestCase {
         XCTAssertFalse(engine.recordSentence("Open the vault at nine", isSensitiveField: true))
         engine.noteAccepted("and see how it looks", after: "test it ", isSensitiveField: true)
         engine.recordSentence("Water the ficus every morning")
+        engine.updateAmbientContext(snippets: [shipping])
+        XCTAssertEqual(engine.ambientCount, 1)
         XCTAssertEqual(own(engine, "water the ficus ", sensitive: true), [])
         engine.isLearningEnabled = false
+        XCTAssertEqual(engine.ambientCount, 0, "turning learning off clears held Ambient phrases")
         XCTAssertFalse(engine.recordSentence("Open the vault at nine"))
+        engine.updateAmbientContext(snippets: [shipping])
+        XCTAssertEqual(engine.ambientCount, 0, "Ambient snippets are ignored while learning is off")
         XCTAssertEqual(own(engine, "water the ficus "), [], "kept, and not handed out")
+        XCTAssertEqual(own(engine, "let's "), [], "Ambient is not offered while learning is off")
         engine.isLearningEnabled = true
         XCTAssertEqual(own(engine, "water the ficus ").count, 1)
         XCTAssertEqual(engine.learnedCount, 1)
+        engine.updateAmbientContext(snippets: [shipping])
+        XCTAssertEqual(engine.ambientCount, 1)
+        XCTAssertEqual(own(engine, "let's ").first?.source, .ambient)
     }
 
     // MARK: Disk

@@ -1844,9 +1844,9 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Runs work on the App Group's files one after another, off the main thread, and has iOS
     /// let each finish: it ends a keyboard it suspends while that holds a lock there.
-    private static func keptRunning(on label: String) -> YapKeyboardDrawerModel.Worker {
+    nonisolated private static func keptRunning(on label: String) -> YapKeyboardDrawerModel.Worker {
         let queue = DispatchQueue(label: label, qos: .userInitiated)
-        return { job in
+        return { @Sendable job in
             queue.async {
                 let done = DispatchSemaphore(value: 0)
                 ProcessInfo.processInfo.performExpiringActivity(withReason: "Keyboard drawer") { expired in

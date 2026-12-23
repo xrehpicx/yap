@@ -59,12 +59,17 @@ extension YapSentencePredictionEngine {
 
     private static func moments(_ files: YapDrawerSharedFiles, vibes: YapVibesSnapshot?, since: Date) -> [String] {
         let locked = lockedIntervals(vibes)
-        // Without the Mac's word on which of its moments are locked, none of them is used.
-        let allowsMac = vibes?.ambientLocked == false
+        // Without the Mac's word that a moment is unlocked, none of its turns is used — including
+        // older Mac turns whose lock record has fallen out of the 30-meeting Vibes snapshot.
+        let unlockedMac = unlockedMacIntervals(vibes)
         let all: [YapTranscriptTurn] = (try? files.turns()) ?? []
         let turns = all.filter { turn in
-            guard turn.source == .ambient, turn.timestamp >= since, allowsMac || turn.origin == nil else { return false }
-            return !locked.contains { $0.contains(turn.timestamp) }
+            guard turn.source == .ambient, turn.timestamp >= since else { return false }
+            guard !locked.contains(where: { $0.contains(turn.timestamp) }) else { return false }
+            if turn.origin != nil {
+                return unlockedMac.contains { $0.contains(turn.timestamp) }
+            }
+            return true
         }
         guard !turns.isEmpty else { return [] }
         let recent = Array(turns.sorted { $0.timestamp < $1.timestamp }.suffix(maximumAmbientTurns))
@@ -97,9 +102,19 @@ extension YapSentencePredictionEngine {
         }
     }
 
+    private static func unlockedMacIntervals(_ vibes: YapVibesSnapshot?) -> [ClosedRange<Date>] {
+        guard let vibes, !vibes.ambientLocked else { return [] }
+        return vibes.meetings.filter { $0.isAmbient && !$0.isLocked }.compactMap { moment in
+            guard let start = moment.createdDate else { return nil }
+            let length = moment.durationSeconds.isFinite ? min(max(moment.durationSeconds, 0), 86_400) : 0
+            // A minute either side: the two clocks need not agree.
+            return start.addingTimeInterval(-60)...start.addingTimeInterval(length + 60)
+        }
+    }
+
     /// Reads the store and takes over what is in it now. Off the main thread.
     public func refreshAmbientContext(from store: YapSharedStore) {
-        guard useAmbientContextForPredictions, !isPrivacyLocked else { return }
+        guard useAmbientContextForPredictions, isLearningEnabled, !isPrivacyLocked else { return }
         updateAmbientContext(snippets: Self.extractAmbientPhrases(from: store))
     }
 

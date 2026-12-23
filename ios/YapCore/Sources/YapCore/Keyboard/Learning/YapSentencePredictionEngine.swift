@@ -153,8 +153,9 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
 
     // MARK: - Privacy
 
-    /// The user's own switch. Off, no sentence is learned and none learned is offered. What is
-    /// already known stays until `resetAllLearnedData()`.
+    /// The user's own switch. Off, no sentence is learned and none learned or heard is offered.
+    /// What is already known stays until `resetAllLearnedData()`; Ambient's phrases are dropped
+    /// from memory until learning is turned back on and they are handed over again.
     public var isLearningEnabled: Bool {
         get { lock.withLock { learningEnabled } }
         set {
@@ -162,6 +163,7 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
                 guard learningEnabled != newValue else { return }
                 learningEnabled = newValue
                 currentEpoch += 1
+                if !newValue { ambient = [] }
             }
         }
     }
@@ -365,10 +367,10 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
 
     /// What was heard, dictated or left to be done lately, the newest or most pressing first:
     /// what `extractAmbientPhrases(from:)` returns. It takes the place of what was handed over
-    /// before, and is only ever held in memory. Ignored under Privacy Lock and with
-    /// `useAmbientContextForPredictions` off.
+    /// before, and is only ever held in memory. Ignored under Privacy Lock, with
+    /// `isLearningEnabled` off, and with `useAmbientContextForPredictions` off.
     public func updateAmbientContext(snippets: [String]) {
-        let epoch: Int? = lock.withLock { usesAmbient && !privacyLocked ? currentEpoch : nil }
+        let epoch: Int? = lock.withLock { usesAmbient && learningEnabled && !privacyLocked ? currentEpoch : nil }
         guard let epoch else { return }
         var found: [Ambient] = []
         var seen = Set<UInt64>()
@@ -382,7 +384,7 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
         let held = Array(found.prefix(Self.maximumAmbientPhrases))
         lock.withLock {
             // Whatever ended the epoch may have been there to have this forgotten.
-            guard currentEpoch == epoch, usesAmbient, !privacyLocked else { return }
+            guard currentEpoch == epoch, usesAmbient, learningEnabled, !privacyLocked else { return }
             ambient = held
         }
     }
@@ -447,11 +449,11 @@ public final class YapSentencePredictionEngine: @unchecked Sendable {
                     guard let candidate = Self.personal(entry, after: open, tail, contextKey: contextKey, at: time) else { continue }
                     found.append(candidate)
                 }
-            }
-            if usesAmbient {
-                for (place, entry) in ambient.enumerated() {
-                    guard let candidate = Self.heard(entry, at: place, of: ambient.count, after: open, tail) else { continue }
-                    found.append(candidate)
+                if usesAmbient {
+                    for (place, entry) in ambient.enumerated() {
+                        guard let candidate = Self.heard(entry, at: place, of: ambient.count, after: open, tail) else { continue }
+                        found.append(candidate)
+                    }
                 }
             }
         }
