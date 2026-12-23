@@ -210,6 +210,18 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 16,
+            date: "2026-12-23",
+            headline: "Hold-Space precision cursor canvas with four drag styles, a redesigned mobile Ambient console and journal, experimental silent lip-reading, and cleaner keyboard ergonomics.",
+            highlights: [
+                YapChangelogHighlight("Hold-Space Canvas and Drag Animations", "Hold Space to enter a precision cursor canvas with Loupe Lens, three speed Gears, Fault Lines that snap straight to doubtful words, and Grip editing, paired with Spool, Rule, Frost, and Beads drag styles in Keyboard Studio.", category: .keyboard),
+                YapChangelogHighlight("Redesigned Mobile Ambient Mode", "Ambient now splits cleanly into a compact live Console, a scannable Journal with day switching, and a thumb-reach hardware dock across all three deck housings.", category: .ambient),
+                YapChangelogHighlight("Experimental Silent Lip-Reading", "Try silent phrase recognition with an ARKit TrueDepth and Vision dual-engine benchmark, quick calibration, and direct delivery back to Yap Keyboard.", category: .dictation),
+                YapChangelogHighlight("Keyboard Polish and Memory Hardening", "Toggle the Emoji and Drawers key in Keyboard Studio, keep crisp unblurred top-row controls and cleaner Sentence Mode pills, avoid unwanted all-caps everyday glide words, and run lighter in the keyboard extension.", category: .keyboard)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 15,
             date: "2026-12-22",
             headline: "Yap Keyboard finishes whole sentences, suggests the next word right after a swipe, opens alternates on every letter, and lets you set how fast swipe delete goes.",
