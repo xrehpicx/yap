@@ -2470,10 +2470,14 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return written
     }
 
-    /// Throws, with nothing changed, when no receipt could be written for what would change.
+    /// Throws, with nothing changed, when no receipt could be written for what would change, or while
+    /// an old copy in Sync History cannot be deleted.
     private func sync(
         _ payload: YapSyncPayload, device: PhoneSyncDevice, connection: PhoneSyncConnectionInfo
     ) async throws -> YapSyncResponse {
+        // Also for a sync that turns out to change nothing, which `record` has no reason to look at.
+        try ledger.requireNoLeftovers()
+
         let now = host.now()
         let stamp = now.timeIntervalSince1970
 
@@ -2491,7 +2495,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         // First what would change, then its receipt, and only then the change itself.
         let shared: (
             config: Config, vocabulary: [YapSyncVocabularyEntry], snippets: [YapSyncSnippet],
-            learned: [PhoneSyncCorrectionHint]?, hasReceipt: Bool
+            learned: [PhoneSyncCorrectionHint]?
         ) =
             try await MainActor.run {
                 var config = host.readConfig()
@@ -2528,10 +2532,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
                         sources: Self.sources(payload.learnedCorrections ?? [], record: PhoneSyncCorrections.record))
                 }
                 if config.history { changes += newDictations }
-                let receipt = try ledger.record(
+                try ledger.record(
                     peer: SyncPeer(id: device.deviceId, name: device.deviceName, kind: .iPhone), items: changes,
                     direction: .bidirectional, protocolVersion: PhoneSyncProtocol.version, deviceId: macId,
-                    deviceName: macName, patience: 1, removingExpired: false)
+                    deviceName: macName, patience: 1)
                 if config != configBefore { host.applyConfig(config) }
                 if let learnedAfter, learnedAfter != learnedBefore { host.applyLearned(learnedAfter) }
                 self.state = state
@@ -2541,7 +2545,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 }
                 return (
                     config, state.vocabulary.records.map(PhoneSyncVocabulary.entry),
-                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned, receipt != nil
+                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned
                 )
             }
 
@@ -2553,8 +2557,6 @@ final class PhoneSyncEngine: @unchecked Sendable {
             outbound = PhoneSyncDictations.outbound(
                 from: history, since: payload.since, excludingDevice: device.deviceId)
         }
-
-        if shared.hasReceipt { ledger.removeExpiredContent() }
 
         let turns = await host.recentTurns(now)
         let name = PhoneSyncText.clean(payload.deviceName, limit: PhoneSyncLimits.deviceName)

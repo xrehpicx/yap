@@ -696,14 +696,13 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     /// that changed nothing is not news, and neither is a held change that was offered before.
     ///
     /// Call it before the change is made, and do not make the change when it throws: what has no
-    /// receipt cannot be taken back.
+    /// receipt cannot be taken back. It throws before anything is written while an old copy cannot be
+    /// deleted.
     ///
     /// - Parameters:
     ///   - accepted: the user picked these items by hand. Without it, people and words from another
     ///     person's Mac are held.
     ///   - patience: how long to wait for another process that is using the ledger.
-    ///   - removingExpired: first, so that nothing is changed when it cannot be done. False leaves
-    ///     `removeExpiredContent` to the caller, who is in a hurry.
     ///   - applying: makes the change, once the receipt is written. Also called when there is nothing
     ///     to write one for. When it throws, the receipt goes too.
     @discardableResult
@@ -711,7 +710,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         peer: SyncPeer, items: [SyncLedgerItem], direction: SyncReceipt.Direction = .inbound,
         protocolVersion: String, accepted: Bool = false, receivedItemIds: [String]? = nil,
         deviceId: String = PhoneSyncNetwork.macID, deviceName: String = PhoneSyncNetwork.macName,
-        patience: TimeInterval = 10, removingExpired: Bool = true, applying: () throws -> Void = {}
+        patience: TimeInterval = 10, applying: () throws -> Void = {}
     ) throws -> SyncReceipt? {
         guard !items.isEmpty else {
             try applying()
@@ -720,7 +719,7 @@ final class SyncProvenanceLedger: @unchecked Sendable {
         return try locked(patience: patience) { folder in
             let held = peer.trust == .otherPeer && !accepted
             var fresh = items
-            let known = held || removingExpired ? try recent(in: folder) : []
+            let known = try recent(in: folder)
             if held {
                 let offered = Set(known.filter { $0.peer.id == peer.id }.flatMap(\.items).map { "\($0.id)|\($0.sourceHash)" })
                 fresh.removeAll { offered.contains("\($0.id)|\($0.sourceHash)") }
@@ -770,14 +769,19 @@ final class SyncProvenanceLedger: @unchecked Sendable {
     ///   Sync History is opened, and every few hours.
     @discardableResult
     func removeExpiredContent() -> Bool {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return true }
         do {
-            try locked { try removeExpired(in: $0) }
+            try requireNoLeftovers()
             return true
         } catch {
             Log.info("sync history: old copies are still to be deleted (\(error.localizedDescription))")
             return false
         }
+    }
+
+    /// The same, for a caller that must not go on while something is left.
+    func requireNoLeftovers() throws {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        try locked { try removeExpired(in: $0) }
     }
 
     private func removeExpired(in folder: Int32) throws { _ = try recent(in: folder) }

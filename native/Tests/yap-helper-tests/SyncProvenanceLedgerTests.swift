@@ -190,13 +190,16 @@ final class SyncProvenanceLedgerTests: XCTestCase {
     }
 
     func testAReceiptThatCannotBeWrittenLeavesNoCopyBehind() throws {
+        // The ledger can be read and not written: the copy can be written, and its line cannot.
         try FileManager.default.createDirectory(at: ledger.directory, withIntermediateDirectories: true)
-        // A folder where the ledger should be: the copy can be written, and its line cannot.
-        try FileManager.default.createDirectory(at: ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName), withIntermediateDirectories: true)
+        try Data().write(to: ledgerFile)
+        setMode(0o400, ledgerFile)
         let before = targets.readConfig()
         var after = before
         after.vocabulary.append("Yap")
-        XCTAssertThrowsError(try ledger.record(peer: phone, items: SyncLedgerDiff.config(from: before, to: after), protocolVersion: "1", removingExpired: false))
+        XCTAssertThrowsError(try ledger.record(peer: phone, items: SyncLedgerDiff.config(from: before, to: after), protocolVersion: "1")) {
+            XCTAssertEqual($0 as? SyncLedgerError, .unsaved)
+        }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ledger.directory.path).filter { $0.contains("sync-") }, [])
     }
 
@@ -649,8 +652,9 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         let onlyWords: [String: Any] = [
             "deviceId": "IPHONE-1", "deviceName": "iPhone", "since": 0, "vocabulary": [], "snippets": [], "dictations": [dictation]]
         let (config, learned) = (app.config, app.learned)
-        try blockLedger(at: engine.ledger.directory)
-        for payload in [full, onlyWords] {
+        let nothing: [String: Any] = [
+            "deviceId": "IPHONE-1", "deviceName": "iPhone", "since": 0, "vocabulary": [], "snippets": [], "dictations": []]
+        func assertRefused(_ payload: [String: Any]) async throws {
             let refused = try await post("/v1/sync", payload, token: token)
             XCTAssertEqual(refused.status, 500)
             XCTAssertEqual(app.config, config)
@@ -659,11 +663,27 @@ final class SyncProvenanceLedgerTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: history.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: state.path))
         }
+        try blockLedger(at: engine.ledger.directory)
+        for payload in [full, onlyWords, nothing] { try await assertRefused(payload) }
 
-        // The iPhone sends the same again once the ledger is there, and nothing was lost.
-        try FileManager.default.removeItem(at: engine.ledger.directory)
+        // Nor while a copy that no receipt speaks of cannot be deleted, though one could be written.
+        let folder = engine.ledger.directory, orphan = folder.appendingPathComponent("sync-orphan.json")
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("Priya".utf8).write(to: orphan)
+        XCTAssertEqual(chflags(orphan.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = chflags(orphan.path, 0) }
+        for payload in [full, onlyWords, nothing] {
+            try await assertRefused(payload)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(SyncProvenanceLedger.fileName).path))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.contains("sync-") }, ["sync-orphan.json"])
+        }
+        XCTAssertEqual(chflags(orphan.path, 0), 0)
+
+        // The iPhone sends the same again once the copy can go, and nothing was lost.
         let accepted = try await post("/v1/sync", full, token: token)
         XCTAssertEqual(accepted.status, 200)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
         XCTAssertEqual(app.config.vocabulary, ["Alpha", "Yap"])
         XCTAssertEqual(app.learned.entries.count, 1)
         XCTAssertEqual(History.entries(limit: 10, from: history).map(\.text), ["hello"])
