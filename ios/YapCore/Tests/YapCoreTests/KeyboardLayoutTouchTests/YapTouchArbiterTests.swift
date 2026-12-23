@@ -992,7 +992,7 @@ final class YapTouchArbiterTests: XCTestCase {
 
     // MARK: - Slide retargeting
 
-    func testSlidingFromEToRTypesOnlyR() {
+    func testSlidingFromEToRTypesOnlyR() throws {
         var script = YapTouchScript()
         let r = script.snapshot.typing("r")
         script.down(1, "e", time: 0)
@@ -1004,8 +1004,8 @@ final class YapTouchArbiterTests: XCTestCase {
             .updateCallout(touchID: 1, geometry: YapKeyLayoutEngine.calloutGeometry(for: r, in: script.snapshot)!, label: "r")
         ])
         XCTAssertFalse(slide.hasClick)
-        // E's alternates never open: its timer went with it.
-        XCTAssertNil(script.arbiter.nextDeadline)
+        // E's alternates never open: its timer went with it. The one that runs is R's own.
+        XCTAssertEqual(try XCTUnwrap(script.arbiter.nextDeadline), 0.575, accuracy: 0.0001)
         XCTAssertEqual(script.tick(0.40), [])
 
         XCTAssertEqual(script.up(1, time: 0.45).committedText, "r")

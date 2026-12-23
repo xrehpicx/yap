@@ -48,6 +48,7 @@ final class YapTypingLearningTests: XCTestCase {
             coordinator.quickTypeMode = mode
             for _ in 0..<3 { harness.type("xylotest xylotext ") }
             swipe(["xylotest", "xylotext"], in: harness)
+            harness.backspace()
             let alternate = try XCTUnwrap(coordinator.pinnedQuickType?.primary)
             XCTAssertEqual(alternate.text, "xylotext")
             let text = harness.text
@@ -62,8 +63,7 @@ final class YapTypingLearningTests: XCTestCase {
             XCTAssertFalse(coordinator.publishQuickType(staleBar, forGeneration: generation), "worked out before the lock")
             XCTAssertFalse(coordinator.refreshQuickType().slots.contains { $0?.kind == .glide })
 
-            // The slot, and the very candidate that was on it.
-            XCTAssertFalse(coordinator.handleSuggestionTap(slot: 1, now: harness.now).contains(.glideReplaced))
+            // The very candidate that was on it, tapped by a finger already on its way.
             XCTAssertEqual(coordinator.handleSuggestionTap(alternate, now: harness.now).events, [.ignored])
             XCTAssertEqual(harness.text, text)
             model.isPrivacyLocked = false
@@ -72,6 +72,7 @@ final class YapTypingLearningTests: XCTestCase {
 
             // Swiping goes on as before, and its alternates can still be swapped in.
             swipe(["there", "three"], in: harness)
+            harness.backspace()
             XCTAssertEqual(coordinator.handleSuggestionTap(slot: 1, now: harness.now).events, [.glideReplaced])
             XCTAssertTrue(harness.text.hasSuffix(" three"))
         }
@@ -251,6 +252,7 @@ final class YapTypingLearningTests: XCTestCase {
         model.isPrivacyLocked = true
         swipe(["pit", "put", "pot"], in: session)
         model.isPrivacyLocked = false
+        session.backspace()
         session.suggestion(slot: 1)
         XCTAssertEqual(session.text, "we put")
         session.type(" it ")
@@ -390,6 +392,7 @@ final class YapTypingLearningTests: XCTestCase {
     func testPickingAnAlternateTeachesTheNextSwipe() {
         let harness = harness("we ")
         swipe(["pit", "put", "pot"], in: harness)
+        harness.backspace()
         harness.suggestion(slot: 1)
         XCTAssertEqual(harness.text, "we put")
         harness.type(" it ")
@@ -401,8 +404,12 @@ final class YapTypingLearningTests: XCTestCase {
     func testOnlyTheLastPickCounts() {
         let harness = harness("we ")
         swipe(["pit", "put", "pot"], in: harness)
+        harness.backspace()
         harness.suggestion(slot: 1)
-        harness.suggestion(slot: 2)
+        harness.backspace()
+        XCTAssertEqual(harness.coordinator.quickType.slots.compactMap { $0?.text }, ["pot"])
+        harness.suggestion(slot: 1)
+        XCTAssertEqual(harness.text, "we pot")
         harness.coordinator.handleDisappear()
         XCTAssertEqual(model.glideCorrections(forPredicted: ["pit", "put"]).map(\.intended), ["pot"])
     }

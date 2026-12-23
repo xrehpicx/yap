@@ -72,7 +72,8 @@ public struct YapReedGestureArbiter: Sendable {
     public static let verticalFlickDistance: CGFloat = 20
     /// How much further one way than the other a flick has to go.
     static let flickSlope: CGFloat = 1.2
-    /// Points of a slide to the left for each word after the first.
+    /// Points of a slide to the left for each word after the first, at a
+    /// `backspaceSwipeSensitivity` of 1.
     public static let sweepStep: CGFloat = 40
     static let sweepSlack = 0.3
     /// Points of a slide for each letter of the Loupe.
@@ -99,6 +100,15 @@ public struct YapReedGestureArbiter: Sendable {
     public var fullBarHeight: CGFloat
     /// The user's "." shortcut setting. The field's own policy still applies.
     public var periodShortcut: Bool
+    /// How little of a slide to the left each word takes: `YapKeyboardPreferences` has the
+    /// number the user set, from 0.4 to 2. The flick that takes the first word is as it is:
+    /// any shorter and it would be a tap.
+    public var backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity {
+        didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
+    }
+    public var effectiveSweepStep: CGFloat {
+        YapBackspaceSwipe.scaled(Self.sweepStep, by: backspaceSwipeSensitivity)
+    }
 
     private var allowsPeriod = true
     private var lastSpaceAt: TimeInterval?
@@ -332,8 +342,9 @@ public struct YapReedGestureArbiter: Sendable {
     private mutating func swept(to dx: CGFloat) -> [YapReedEffect] {
         guard case .sweep(var steps, var tookComposition)? = touch?.mode else { return [] }
         // The first word goes with the flick, and each one after it a step later.
+        let step = effectiveSweepStep
         let wanted = max(0, YapDragDetents.detent(
-            translation: Double(Self.sweepStep - Self.flickDistance - dx), step: Double(Self.sweepStep),
+            translation: Double(step - Self.flickDistance - dx), step: Double(step),
             slack: Self.sweepSlack, current: steps
         ))
         var effects: [YapReedEffect] = []

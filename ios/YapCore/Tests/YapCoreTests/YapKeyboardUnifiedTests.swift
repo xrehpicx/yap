@@ -191,13 +191,13 @@ final class YapKeyboardUnifiedTests: XCTestCase {
         XCTAssertTrue(coordinator.corrector.isSuppressed("teh"))
         now += 0.3
 
-        // A swiped word, with its alternates pinned to the bar.
+        // A swiped word, with its alternates kept for Backspace.
         coordinator.handleSpace(now: now)
         coordinator.handleHostCallback(now: now + 0.004)
         let glided = coordinator.handleGlide(candidates: ["there", "three", "these"], now: now + 0.1)
         XCTAssertEqual(glided.events, [.glideInserted])
-        XCTAssertNotNil(coordinator.pinnedQuickType)
-        XCTAssertFalse(coordinator.rememberedText.isEmpty)
+        XCTAssertNil(coordinator.pinnedQuickType)
+        XCTAssertTrue(coordinator.rememberedText.contains("three"))
         XCTAssertEqual(coordinator.lastKnownCharacterBeforeCursor, "e")
 
         // The same document, and the field is now a password field.
@@ -241,7 +241,7 @@ final class YapKeyboardUnifiedTests: XCTestCase {
     // MARK: - Settings
 
     func testTheFourNewSettingsSitSideBySide() throws {
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 27, "21, two from each of two branches, the dock switch and the trail's color")
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 29, "21, two from each of two branches, the dock switch, the trail's color and two of Build 15's")
         let defaults = YapKeyboardPreferences.default
         XCTAssertTrue(defaults.glideTyping)
         XCTAssertTrue(defaults.gboardGestures)

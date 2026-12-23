@@ -93,16 +93,33 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
 
     func testWordsPairsAndTriplesAreLearnedAndPredicted() {
         let model = makeModel()
-        teach("see you at Blue Bottle", to: model, times: 2)
+        teach("see you at Zoka Kowalski", to: model, times: 2)
         teach("meet me at the office", to: model, times: 3)
 
-        XCTAssertEqual(model.nextWords(after: "Blue"), ["Bottle"])
+        XCTAssertEqual(model.nextWords(after: "Zoka"), ["Kowalski"])
         // After "at" alone the commoner follower wins. After "you at" the triple does.
-        XCTAssertEqual(model.nextWords(after: "at"), ["the", "Blue"])
-        XCTAssertEqual(model.nextWords(after: "at", beforePrevious: "you"), ["Blue", "the"])
-        XCTAssertEqual(model.completions(for: "bo"), ["Bottle"])
-        XCTAssertEqual(model.completions(for: "BLU"), ["Blue"])
+        XCTAssertEqual(model.nextWords(after: "at"), ["the", "Zoka"])
+        XCTAssertEqual(model.nextWords(after: "at", beforePrevious: "you"), ["Zoka", "the"])
+        XCTAssertEqual(model.completions(for: "ko"), ["Kowalski"])
+        XCTAssertEqual(model.completions(for: "ZOK"), ["Zoka"])
         XCTAssertEqual(model.nextWords(after: "unheard"), [])
+    }
+
+    /// "Test" may have been filed with a capital that a swipe gave it. Nobody wants it back in
+    /// the middle of a sentence, and a name still has its own.
+    func testAnEverydayWordIsOfferedInLowercaseHoweverItWasFiled() {
+        let model = makeModel()
+        teach("this is a Test for Kowalski", to: model, times: 2)
+        teach("rendered on Top of the iPhone with Raj", to: model, times: 2)
+        XCTAssertEqual(model.nextWords(after: "a"), ["test"])
+        XCTAssertEqual(model.nextWords(after: "on"), ["top"])
+        XCTAssertEqual(model.completions(for: "te"), ["test"])
+        XCTAssertEqual(model.nextWords(after: "for"), ["Kowalski"])
+        XCTAssertEqual(model.nextWords(after: "the"), ["iPhone"])
+        XCTAssertEqual(model.nextWords(after: "with"), ["Raj"])
+        let words = model.frequentWords(limit: 20)
+        XCTAssertTrue(Set(words).isSuperset(of: ["test", "top", "Kowalski", "iPhone", "Raj"]), "\(words)")
+        XCTAssertFalse(words.contains("Test") || words.contains("Top"))
     }
 
     func testAWordTypedOnceIsNeverShownBack() {
@@ -740,14 +757,14 @@ final class YapPersonalKeyboardModelTests: XCTestCase {
     func testWhatWasLearnedSurvivesARestart() throws {
         let model = makeModel(stored: true)
         teach("see you at Zoë's", to: model, times: 2)
-        teach("see you at Blue Bottle", to: model, times: 3)
+        teach("see you at Zoka Kowalski", to: model, times: 3)
         teachEverything(model, isSensitiveField: false)
         XCTAssertTrue(try model.flush())
         XCTAssertFalse(try model.flush(), "nothing has changed since")
 
         let again = makeModel(stored: true)
         XCTAssertTrue(again.counts == model.counts)
-        XCTAssertEqual(again.nextWords(after: "at", beforePrevious: "you"), ["Blue", "Zoë's"])
+        XCTAssertEqual(again.nextWords(after: "at", beforePrevious: "you"), ["Zoka", "Zoë's"])
         XCTAssertEqual(again.thumbDrift, model.thumbDrift)
         XCTAssertEqual(again.allowlistedWords, ["teh"])
         XCTAssertEqual(again.emoji(after: "secret"), ["🔥"])

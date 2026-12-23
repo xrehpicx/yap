@@ -13,9 +13,9 @@ final class YapKeyboardGesturePreferencesTests: XCTestCase {
         XCTAssertTrue(YapKeyboardPreferences.default.gboardGestures)
         XCTAssertTrue(YapKeyboardRuntimeSettings.default.glideTyping)
         XCTAssertTrue(YapKeyboardRuntimeSettings.default.gboardGestures)
-        // The 21 of Build 10, these two, the theme, its appearance and its dock switch, and
-        // the color of the trail.
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 27)
+        // The 21 of Build 10, these two, the theme, its appearance and its dock switch, the
+        // color of the trail, how far a Delete swipe goes, and Ambient in the predictions.
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 29)
     }
 
     func testPreferencesSavedBeforeTheGesturesExistedHaveBothOn() throws {

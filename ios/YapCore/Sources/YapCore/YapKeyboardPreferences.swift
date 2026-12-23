@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Which keyboard Yap Keyboard is: chosen in Settings → Keyboard, never on the keyboard
@@ -53,6 +54,29 @@ public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Se
     public static let hasInKeyboardModeToggle = false
 }
 
+/// How far a finger slides left from Delete for each word, as the user has set it: one number
+/// for the full deck and for Reed.
+public enum YapBackspaceSwipe {
+    public static let defaultSensitivity = 1.0
+    public static let sensitivityRange: ClosedRange<Double> = 0.4...2.0
+
+    /// Brought into the range. What is not a number is the default.
+    public static func clamped(_ sensitivity: Double) -> Double {
+        guard sensitivity.isFinite else { return defaultSensitivity }
+        return min(max(sensitivity, sensitivityRange.lowerBound), sensitivityRange.upperBound)
+    }
+
+    /// `distance` as it is at this sensitivity: itself at 1, half of it at 2, and five thirds
+    /// at 0.5. It grows by less than it shrinks, or a word would take more room than there is
+    /// between Delete and the other side of an iPhone.
+    static func scaled(_ distance: CGFloat, by sensitivity: Double) -> CGFloat {
+        let sensitivity = clamped(sensitivity)
+        guard sensitivity < 1 else { return distance / CGFloat(sensitivity) }
+        let extra = (1 - sensitivity) * 4 / 3
+        return distance * CGFloat(1 + extra)
+    }
+}
+
 /// Everything about Yap Keyboard the user can set, kept in the shared store so the
 /// keyboard extension reads what the app wrote (`YapSharedStore+KeyboardPreferences.swift`).
 ///
@@ -79,6 +103,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     public var periodShortcut: Bool
     /// Nudge the edges between keys toward the letters likely to come next.
     public var adaptiveHitboxes: Bool
+    /// Finish sentences with what was heard in Ambient Listening and dictated lately.
+    public var useAmbientContextForPredictions: Bool
 
     // MARK: - Touch, Sound & Feedback
 
@@ -105,6 +131,11 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// Slide along the space bar to move the cursor, and left from Delete to take out
     /// whole words.
     public var gboardGestures: Bool
+    /// How little of a slide to the left from Delete takes out a word: 1 is Yap's own, under
+    /// it the finger goes further for each word, over it less far. From 0.4 to 2.
+    public var backspaceSwipeSensitivity: Double {
+        didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
+    }
 
     // MARK: - Voice & Layout
 
@@ -148,7 +179,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees in Settings → Keyboard. The
     /// studio's `customization` and the two that follow the dictionary reset are not.
-    public static let userConfigurableCount = 27
+    public static let userConfigurableCount = 29
 
     public init(
         autoCapitalization: Bool = true,
@@ -159,6 +190,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         smartPunctuation: Bool = true,
         periodShortcut: Bool = true,
         adaptiveHitboxes: Bool = true,
+        useAmbientContextForPredictions: Bool = true,
         keyboardClicks: Bool = true,
         hapticFeedbackEnabled: Bool = true,
         hapticKeyPress: Bool = true,
@@ -170,6 +202,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         slideChords: Bool = true,
         glideTyping: Bool = true,
         gboardGestures: Bool = true,
+        backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity,
         defaultDeckMode: YapKeyboardDeckMode = YapKeyboardDeckMode.defaultMode,
         autoListenOnKeyboardOpen: Bool = true,
         showToolbarExtras: Bool = true,
@@ -190,6 +223,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.smartPunctuation = smartPunctuation
         self.periodShortcut = periodShortcut
         self.adaptiveHitboxes = adaptiveHitboxes
+        self.useAmbientContextForPredictions = useAmbientContextForPredictions
         self.keyboardClicks = keyboardClicks
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.hapticKeyPress = hapticKeyPress
@@ -201,6 +235,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.slideChords = slideChords
         self.glideTyping = glideTyping
         self.gboardGestures = gboardGestures
+        // Observers do not run in an initializer.
+        self.backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity)
         self.defaultDeckMode = defaultDeckMode
         self.autoListenOnKeyboardOpen = autoListenOnKeyboardOpen
         self.showToolbarExtras = showToolbarExtras
@@ -223,6 +259,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         case smartPunctuation
         case periodShortcut
         case adaptiveHitboxes
+        case useAmbientContextForPredictions
         case keyboardClicks
         case hapticFeedbackEnabled
         case hapticKeyPress
@@ -234,6 +271,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         case slideChords
         case glideTyping
         case gboardGestures
+        case backspaceSwipeSensitivity
         case defaultDeckMode
         case autoListenOnKeyboardOpen
         case showToolbarExtras
@@ -257,6 +295,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         try c.encode(smartPunctuation, forKey: .smartPunctuation)
         try c.encode(periodShortcut, forKey: .periodShortcut)
         try c.encode(adaptiveHitboxes, forKey: .adaptiveHitboxes)
+        try c.encode(useAmbientContextForPredictions, forKey: .useAmbientContextForPredictions)
         try c.encode(keyboardClicks, forKey: .keyboardClicks)
         try c.encode(hapticFeedbackEnabled, forKey: .hapticFeedbackEnabled)
         try c.encode(hapticKeyPress, forKey: .hapticKeyPress)
@@ -268,6 +307,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         try c.encode(slideChords, forKey: .slideChords)
         try c.encode(glideTyping, forKey: .glideTyping)
         try c.encode(gboardGestures, forKey: .gboardGestures)
+        try c.encode(backspaceSwipeSensitivity, forKey: .backspaceSwipeSensitivity)
         try c.encode(defaultDeckMode, forKey: .defaultDeckMode)
         try c.encode(autoListenOnKeyboardOpen, forKey: .autoListenOnKeyboardOpen)
         try c.encode(showToolbarExtras, forKey: .showToolbarExtras)
@@ -311,6 +351,12 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         // Added after Build 10. Preferences saved before then have neither key: both are on.
         glideTyping = flag(.glideTyping, d.glideTyping)
         gboardGestures = flag(.gboardGestures, d.gboardGestures)
+        // Added after Build 14: the distance it always was, and Ambient's words where Ambient
+        // is used.
+        backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(
+            (try? c.decodeIfPresent(Double.self, forKey: .backspaceSwipeSensitivity)) ?? d.backspaceSwipeSensitivity
+        )
+        useAmbientContextForPredictions = flag(.useAmbientContextForPredictions, d.useAmbientContextForPredictions)
         // A deck this build does not know reads as the default one.
         defaultDeckMode = (try? c.decodeIfPresent(YapKeyboardDeckMode.self, forKey: .defaultDeckMode)) ?? d.defaultDeckMode
         autoListenOnKeyboardOpen = flag(.autoListenOnKeyboardOpen, d.autoListenOnKeyboardOpen)

@@ -158,7 +158,8 @@ public struct YapReedDecoder: Sendable {
     }
 
     /// A decoder for this user, as `YapGlideDecoder.personal` makes one: the language's words,
-    /// names and learned terms, and the words they type that the language's list lacks.
+    /// names and learned terms, and the words they type that the language's list lacks. A name
+    /// that is also an everyday word is left to the language's list, as it is there.
     public static func personal(
         geometry: YapReedGeometry,
         language: YapReedLexiconIndex = .english,
@@ -166,7 +167,7 @@ public struct YapReedDecoder: Sendable {
         model: YapPersonalKeyboardModel?,
         touchModel: YapReedTouchModel = .neutral
     ) -> YapReedDecoder {
-        var own = terms
+        var own = terms.filter { YapGlideLexicon.shouldKeepUserTerm($0) }
         for word in model?.frequentWords(limit: YapGlideDecoder.maximumPersonalWords) ?? [] where !language.contains(word) {
             own.append(word)
         }

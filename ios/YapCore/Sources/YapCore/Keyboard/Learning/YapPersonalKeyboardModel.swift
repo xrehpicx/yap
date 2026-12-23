@@ -16,7 +16,8 @@ public struct YapVocabularyTerm: Equatable, Hashable, Sendable {
 ///
 /// It keeps words, pairs and triples of words, which swiped words were corrected to what,
 /// where the thumbs land on each key, which autocorrections were refused, and which emoji
-/// follow which words. Sentences are not kept, and nothing here goes over the network.
+/// follow which words. Sentences are not kept here (`YapSentencePredictionEngine` keeps those),
+/// and nothing here goes over the network.
 ///
 /// **Privacy.** Every method that learns asks whether the field is sensitive, and does
 /// nothing if it is, if Privacy Lock is on, or if learning is switched off. Turning Privacy
@@ -387,9 +388,12 @@ public final class YapPersonalKeyboardModel: @unchecked Sendable {
     }
 
     /// A word as it is offered. The pronoun may have been filed in lowercase: it began a
-    /// sentence, where its capital says nothing.
+    /// sentence, where its capital says nothing. An everyday word may have been filed with a
+    /// capital that was not its own ("Test", from a swipe that was read as a contact's name),
+    /// and is offered in lowercase. Whoever types it puts back the capital a sentence asks for.
     private static func shown(_ word: String) -> String {
-        word == "i" || word.hasPrefix("i'") ? "I" + word.dropFirst() : word
+        if word == "i" || word.hasPrefix("i'") { return "I" + word.dropFirst() }
+        return YapGlideLexicon.shouldKeepUserTerm(word) ? word : word.lowercased()
     }
 
     private static func best(_ found: [(id: Int, score: Float)], limit: Int) -> [Int] {
@@ -864,7 +868,7 @@ extension YapPersonalKeyboardModel {
 
     /// For a folder that has just been made. Neither setting is worth losing a save over: each
     /// file is written with its own protection.
-    private static func setUpFolder(at url: URL) {
+    static func setUpFolder(at url: URL) {
         var folder = url
         try? FileManager.default.setAttributes(
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: folder.path

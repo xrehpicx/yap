@@ -482,30 +482,34 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
 
     func testTheUSEnglishAlternatesAreAllThere() {
         let expected: [String: String] = [
-            "a": "aàáâäæãåā", "c": "cçćč", "e": "eèéêëēėę", "i": "iîïíīįì", "l": "lł", "n": "nñń",
-            "o": "oôöòóœøōõ", "s": "sßśš", "u": "uûüùúū", "y": "yÿ", "z": "zžźż",
+            "a": "aàáâäæãåā", "c": "cçćč", "e": "eèéêëēėę", "i": "iîïíīįì8", "l": "lł", "n": "nñń",
+            "o": "oôöòóœøōõ", "s": "sßśš", "u": "uûüùúū7", "y": "yÿ6", "z": "zžźż",
+            // The keys without accents: the digit over the top row's, and a mark for the rest.
+            "q": "q1", "w": "w2", "r": "r4", "t": "t5", "p": "p0",
+            "d": "d$", "f": "f&", "g": "g-", "h": "h+", "j": "j(", "k": "k)",
+            "x": "x*", "v": "v:", "b": "b;", "m": "m?",
             "0": "0°", "-": "-–—•", "/": "/\\", "$": "$₽¥€¢£₩", "&": "&§",
-            "\"": "\"«»„“”", "'": "'`‘’", ".": ".…", "?": "?¿", "!": "!¡", "%": "%‰"
+            "\"": "\"«»„“”", "'": "'`‘’", ".": ".…", "?": "?¿", "!": "!¡", "%": "%‰",
+            ",": ",;", ":": ":;", ";": ";:", "(": "([{<", ")": ")]}>", "@": "@©®™"
         ]
         for (base, row) in expected {
             XCTAssertEqual(YapKeyAlternates.alternates(for: base).joined(), row, base)
         }
         XCTAssertEqual(YapKeyAlternates.alternates(for: ".com"), [".com", ".net", ".org", ".edu", ".us"])
-        XCTAssertEqual(YapKeyAlternates.alternates(for: "q"), [])
+        XCTAssertEqual(YapKeyAlternates.alternates(for: "1"), [])
 
         // Each one is on the key that types its base, on whichever layer that key lives.
         let letters = layout(390)
-        for base in ["a", "c", "e", "i", "l", "n", "o", "s", "u", "y", "z"] {
+        for base in "abcdefghijklmnopqrstuvwxyz".map(String.init) {
+            XCTAssertGreaterThan(YapKeyAlternates.alternates(for: base).count, 1, base)
+            XCTAssertEqual(YapKeyAlternates.alternates(for: base).first, base)
             let key = letters.typing(base)
             XCTAssertEqual(key.alternates.first, base)
             XCTAssertEqual(key.defaultAlternateIndex, 0)
             XCTAssertTrue(key.hasAlternates)
         }
-        for base in ["q", "w", "r", "t", "p", "d", "f", "g", "h", "j", "k", "x", "v", "b", "m"] {
-            XCTAssertFalse(letters.typing(base).hasAlternates, base)
-        }
         let numbers = layout(390, layer: .numbers)
-        for base in ["0", "-", "/", "$", "&", "\"", "'", ".", "?", "!"] {
+        for base in ["0", "-", "/", "$", "&", "\"", "'", ".", "?", "!", ",", ":", ";", "(", ")", "@"] {
             XCTAssertEqual(numbers.typing(base).alternates, YapKeyAlternates.alternates(for: base), base)
         }
         XCTAssertEqual(layout(390, layer: .symbols).typing("%").alternates, ["%", "‰"])
@@ -768,10 +772,10 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         }
         XCTAssertGreaterThan(centred, 600)
         // The rows that cannot be centred in portrait: nine cells or six domain cells on
-        // the 320 pt deck, and the keys at the very ends of the numbers layer's rows,
+        // the 320 pt deck, and the keys at the very ends of the top row and the numbers layer's,
         // whose cells are as wide as their key and stop at the side margin.
         let portrait = forced.filter { name in yapPortraitWidths.contains { name.hasPrefix("\(Int($0)) ") } }
-        let ends = yapPortraitWidths.flatMap { width in ["-", "0", "\""].map { "\(Int(width)) key:\($0)" } }
+        let ends = yapPortraitWidths.flatMap { width in ["q", "p", "-", "0", "\""].map { "\(Int(width)) key:\($0)" } }
         XCTAssertEqual(portrait, Set(["320 key:a", "320 key:o", "320 bottom:."] + ends))
     }
 
@@ -797,7 +801,8 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
 
     func testKeysWithoutAlternatesHaveNoRow() {
         let snapshot = layout(390)
-        XCTAssertNil(YapKeyLayoutEngine.alternateRibbonGeometry(for: snapshot.typing("q"), in: snapshot, shifted: false))
+        let numbers = layout(390, layer: .numbers)
+        XCTAssertNil(YapKeyLayoutEngine.alternateRibbonGeometry(for: numbers.typing("1"), in: numbers, shifted: false))
         XCTAssertNil(YapKeyLayoutEngine.alternateRibbonGeometry(for: snapshot.required(.space), in: snapshot, shifted: false))
         XCTAssertNil(YapKeyLayoutEngine.alternateRibbonGeometry(for: snapshot.required(.shift), in: snapshot, shifted: false))
     }

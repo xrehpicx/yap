@@ -527,8 +527,9 @@ public struct YapKeyboardCorrectorEngine {
             let output = entry.documentText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !input.isEmpty, !output.isEmpty else { continue }
             if Self.normalized(input) == Self.normalized(output) {
-                // A name: every word of it is vocabulary, with its own capitals.
-                for word in Self.words(in: output) {
+                // A name: every word of it is vocabulary, with its own capitals. All but the
+                // everyday ones: "Test User" does not make "test" a name.
+                for word in Self.words(in: output) where YapGlideLexicon.shouldKeepUserTerm(word) {
                     newLexiconTerms[Self.normalized(word)] = word
                 }
             } else if !input.contains(where: \.isWhitespace) {
@@ -552,7 +553,7 @@ public struct YapKeyboardCorrectorEngine {
             let intended = correction.intended.trimmingCharacters(in: .whitespacesAndNewlines)
             let heard = correction.heard.trimmingCharacters(in: .whitespacesAndNewlines)
             let intendedWords = Self.words(in: intended)
-            for word in intendedWords {
+            for word in intendedWords where YapGlideLexicon.shouldKeepUserTerm(word) {
                 newLearnedTerms[Self.normalized(word)] = word
             }
             let isSingleWordPair = intendedWords.count == 1 && Self.words(in: heard).count == 1
@@ -571,7 +572,8 @@ public struct YapKeyboardCorrectorEngine {
     }
 
     /// The names and terms the user's own vocabulary adds to the dictionary, each as it is
-    /// written: contact names and the words Yap has learned. For the glide decoder.
+    /// written: contact names and the words Yap has learned. For the glide decoder. Everyday
+    /// words are not among them, whoever is called by one.
     public var vocabularyTerms: [String] {
         Array(lexiconBox.lexiconTerms.values) + Array(lexiconBox.learnedTerms.values)
     }

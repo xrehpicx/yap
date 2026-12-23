@@ -170,6 +170,39 @@ public final class YapGlideLexicon: @unchecked Sendable {
         return false
     }
 
+    // MARK: Whose capitals count
+
+    /// Whether `word`, whatever its case, is one the lexicon writes in lowercase: `test`,
+    /// `top`, `mark`. Not `Monday`, `English`, `I'm` or `iPhone`, which have a capital there.
+    public func isCommonLowercaseWord(_ word: String) -> Bool {
+        let lowered = YapKeyboardEditDistance.normalized(word)
+        guard let path = Self.keyPath(of: lowered), path.count >= 2 else { return false }
+        let bucket = Int(path[0]) * 26 + Int(path[path.count - 1])
+        for item in bucketItems[Int(bucketStart[bucket])..<Int(bucketStart[bucket + 1])]
+        where words[Int(item)].lowercased() == lowered {
+            return !words[Int(item)].contains(where: \.isUppercase)
+        }
+        return false
+    }
+
+    /// Whether a word of the user's own (part of a contact's name, a learned term) may be
+    /// typed the way they write it. Not when it is an everyday word with nothing but a first
+    /// capital: a contact called "Test User" or "Top Golf" says nothing about how "test" and
+    /// "top" are written in a sentence.
+    ///
+    /// Capitals inside a word (`iPhone`, `OpenAI`) and capitals throughout (`API`) are the
+    /// word's own, and so is the first one of a name that is no everyday word (`Raj`).
+    ///
+    /// - Parameter language: The lexicon that says what is an everyday word. `nil` is
+    ///   English, asked without reading `english` into memory: this is also called where the
+    ///   list has been let go.
+    public static func shouldKeepUserTerm(_ term: String, against language: YapGlideLexicon? = nil) -> Bool {
+        guard YapKeyboardCorrectorEngine.casePattern(of: term) == .title else { return true }
+        // The initial in "John A. Smith" is not how the article is written.
+        if term == "A" { return false }
+        return !(language?.isCommonLowercaseWord(term) ?? YapEverydayWords.contains(term))
+    }
+
     // MARK: Parsing and keys
 
     /// Reads the tiers of `YapGlideWordList.source`: a `#rank` line, then its words. Under
@@ -225,5 +258,48 @@ public final class YapGlideLexicon: @unchecked Sendable {
         }
         guard path.count <= maximumKeys else { return nil }
         return path
+    }
+}
+
+/// Which words of `YapGlideWordList` are written in lowercase, and nothing else about them.
+///
+/// Kept apart from `YapGlideLexicon.english` because it is asked in places where that is not
+/// kept: when contact names arrive, and when a learned word is about to be offered. It is a
+/// sorted list of hashes, 200 KB, made on first use and not let go. There is nothing of the
+/// user's in it.
+enum YapEverydayWords {
+    static func contains(_ word: String) -> Bool {
+        let wanted = hash(YapKeyboardEditDistance.normalized(word).utf8)
+        var low = 0, high = hashes.count
+        while low < high {
+            let middle = (low + high) / 2
+            if hashes[middle] < wanted { low = middle + 1 } else { high = middle }
+        }
+        return low < hashes.count && hashes[low] == wanted
+    }
+
+    private static let hashes: [UInt64] = {
+        var found: [UInt64] = []
+        found.reserveCapacity(YapGlideWordList.wordCount)
+        var seen = Set<UInt64>(minimumCapacity: YapGlideWordList.wordCount)
+        let space = UInt8(ascii: " "), newline = UInt8(ascii: "\n")
+        for piece in YapGlideWordList.source.utf8.split(whereSeparator: { $0 == space || $0 == newline }) {
+            guard piece.first != UInt8(ascii: "#") else { continue }
+            let value = hash(piece)
+            // The first spelling of a word is the one that counts, as in the lexicon.
+            guard seen.insert(value).inserted, !piece.contains(where: { $0 >= 65 && $0 <= 90 }) else { continue }
+            found.append(value)
+        }
+        return found.sorted()
+    }()
+
+    /// FNV-1a over the letters in lowercase. The list is ASCII.
+    private static func hash<Bytes: Sequence>(_ bytes: Bytes) -> UInt64 where Bytes.Element == UInt8 {
+        var value: UInt64 = 0xCBF2_9CE4_8422_2325
+        for byte in bytes {
+            let lowered = byte >= 65 && byte <= 90 ? byte + 32 : byte
+            value = (value ^ UInt64(lowered)) &* 0x100_0000_01B3
+        }
+        return value
     }
 }

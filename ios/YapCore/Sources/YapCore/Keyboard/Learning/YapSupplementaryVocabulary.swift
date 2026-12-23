@@ -48,9 +48,10 @@ public struct YapSupplementaryVocabulary: Equatable, Sendable {
         self.shortcuts = shortcuts
     }
 
-    /// The names as words a glide can spell. `nil` when there are none.
+    /// The names as words a glide can spell. `nil` when there are none. A name that is also an
+    /// everyday word is left to the language's own list, which writes it in lowercase.
     public var glideLexicon: YapGlideLexicon? {
-        let lexicon = YapGlideLexicon(userWords: names)
+        let lexicon = YapGlideLexicon(userWords: names.filter { YapGlideLexicon.shouldKeepUserTerm($0) })
         return lexicon.count > 0 ? lexicon : nil
     }
 }
@@ -67,10 +68,13 @@ extension YapGlideDecoder {
     ///
     /// - Parameter terms: Names and terms as they are written, such as
     ///   `YapKeyboardCorrectorEngine.vocabularyTerms` or `YapSupplementaryVocabulary.names`.
+    ///   One that is an everyday word with a first capital is left out: at the rank a user's
+    ///   word is given, "Test" would come out of every swipe of "test".
     public static func personal(
         language: YapGlideLexicon = .english, terms: [String] = [], model: YapPersonalKeyboardModel?
     ) -> YapGlideDecoder {
-        var own = terms.map { (word: $0, rank: YapGlideLexicon.userWordRank) }
+        var own = terms.filter { YapGlideLexicon.shouldKeepUserTerm($0, against: language) }
+            .map { (word: $0, rank: YapGlideLexicon.userWordRank) }
         for word in model?.frequentWords(limit: maximumPersonalWords) ?? [] where !language.contains(word) {
             own.append((word, YapGlideLexicon.userWordRank))
         }

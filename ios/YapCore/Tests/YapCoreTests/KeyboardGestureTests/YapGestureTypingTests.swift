@@ -355,36 +355,128 @@ final class YapGestureTypingTests: XCTestCase {
         XCTAssertFalse(YapTypingSessionCoordinator.needsSpaceBeforeWord(after: "a\t"))
     }
 
-    func testTheBarOffersTheOtherWordsAndATapSwapsTheOneThatWentIn() {
+    func testTheBarGoesOnToTheNextWordAsSoonAsOneIsSwiped() {
+        for mode in [YapTypingSessionCoordinator.QuickTypeMode.inline, .deferred] {
+            let rig = YapGestureRig(text: "this is a")
+            let coordinator = rig.coordinator
+            coordinator.quickTypeMode = mode
+            let result = coordinator.handleGlide(candidates: ["lot", "loot", "lit"], now: 1)
+            XCTAssertEqual(rig.text, "this is a lot", "no space goes in for it")
+            XCTAssertNil(result.pinnedQuickType)
+            if mode == .deferred {
+                // As the keyboard asks for it: from another queue, with what is handed out.
+                let request = coordinator.quickTypeRequest!
+                XCTAssertTrue(coordinator.publishQuickType(
+                    coordinator.corrector.barState(in: request), forGeneration: coordinator.editGeneration
+                ))
+            }
+            let bar = coordinator.quickType
+            XCTAssertEqual(bar.slots.compactMap { $0?.kind }, [.nextWord, .nextWord, .nextWord])
+            XCTAssertEqual([bar.primary?.text, bar.secondary?.text, bar.verbatim?.text], ["of", "more", "to"])
+            XCTAssertFalse(bar.isPinned)
+            // Just what Space would have brought.
+            let spaced = YapGestureRig(text: "this is a lot ")
+            XCTAssertEqual(bar, spaced.bar)
+            XCTAssertEqual(rig.text, "this is a lot")
+        }
+    }
+
+    func testNextWordsCanBeTappedOneAfterAnotherStraightAfterASwipe() {
+        for mode in [YapTypingSessionCoordinator.QuickTypeMode.inline, .deferred] {
+            let rig = YapGestureRig(text: "this is a")
+            let coordinator = rig.coordinator
+            coordinator.quickTypeMode = mode
+            coordinator.handleGlide(candidates: ["lot", "loot"], now: 1)
+            coordinator.handleHostCallback(now: 1.01)
+            coordinator.refreshQuickType()
+            XCTAssertEqual(rig.tapBar(slot: 1, time: 2).events, [.suggestionAccepted])
+            XCTAssertEqual(rig.text, "this is a lot of ")
+            coordinator.refreshQuickType()
+            XCTAssertEqual(rig.tapBar(slot: 1, time: 3).events, [.suggestionAccepted])
+            XCTAssertEqual(rig.text, "this is a lot of the ")
+            // The swipe is long past: Delete is a Delete, and another swipe needs no space.
+            coordinator.handleGlide(candidates: ["day"], now: 4)
+            coordinator.handleHostCallback(now: 4.01)
+            XCTAssertEqual(rig.text, "this is a lot of the day")
+        }
+        // Yap's own space goes again where a mark follows.
+        let marked = YapGestureRig(text: "a")
+        marked.coordinator.handleGlide(candidates: ["lot"], now: 1)
+        marked.coordinator.handleHostCallback(now: 1.01)
+        marked.tapBar(slot: 2, time: 2)
+        XCTAssertEqual(marked.text, "a lot more ")
+        marked.tap(1, key: .layerToggle, time: 3)
+        marked.tap(1, ".", time: 3.2)
+        XCTAssertEqual(marked.text, "a lot more.")
+    }
+
+    func testBackspaceAfterASwipeOffersTheOtherWordsItCouldHaveBeen() {
+        for mode in [YapTypingSessionCoordinator.QuickTypeMode.inline, .deferred] {
+            let rig = YapGestureRig(text: "see you")
+            rig.coordinator.quickTypeMode = mode
+            rig.coordinator.handleGlide(candidates: ["tomorrow", "tomato", "to"], now: 1)
+            rig.coordinator.handleHostCallback(now: 1.01)
+            let undone = rig.coordinator.handleBackspaceDown(now: 2)
+            rig.coordinator.handleHostCallback(now: 2.01)
+            rig.coordinator.handleBackspaceUp(now: 2.05)
+            XCTAssertEqual(undone.events, [.undidGlide])
+            XCTAssertEqual(rig.text, "see you")
+            // At once, and without the one that was wrong. The likelier in the middle.
+            XCTAssertEqual(undone.pinnedQuickType?.slots.map { $0?.text }, [nil, "tomato", "to"])
+            XCTAssertEqual(undone.pinnedQuickType?.slots.compactMap { $0?.kind }, [.glide, .glide])
+            XCTAssertEqual(rig.bar, undone.pinnedQuickType)
+
+            XCTAssertEqual(rig.tapBar(slot: 1, time: 3).events, [.glideReplaced])
+            XCTAssertEqual(rig.text, "see you tomato", "with its space")
+            XCTAssertFalse(rig.bar.isPinned, "and on to the next word")
+            // It stands as the swiped word: Delete takes it out whole, and offers the last.
+            rig.tap(1, key: .delete, time: 4)
+            XCTAssertEqual(rig.text, "see you")
+            XCTAssertEqual(rig.bar.slots.compactMap { $0?.text }, ["to"])
+            rig.tap(1, key: .space, time: 5)
+            XCTAssertFalse(rig.bar.isPinned, "gone with the next key")
+            XCTAssertEqual(rig.text, "see you ")
+        }
+        // The capital a sentence begins with comes with each of them.
+        let start = YapGestureRig(text: "Done.")
+        start.coordinator.handleGlide(candidates: ["thanks", "thinks"], now: 1)
+        start.coordinator.handleHostCallback(now: 1.01)
+        start.tap(1, key: .delete, time: 2)
+        start.tapBar(slot: 1, time: 3)
+        XCTAssertEqual(start.text, "Done. Thinks")
+        // A swipe that could only have been one word leaves nothing to offer.
+        let only = YapGestureRig(text: "see")
+        only.coordinator.handleGlide(candidates: ["you"], now: 1)
+        only.coordinator.handleHostCallback(now: 1.01)
+        only.tap(1, key: .delete, time: 2)
+        XCTAssertFalse(only.bar.isPinned)
+        // The cursor went elsewhere.
+        let moved = YapGestureRig(text: "see")
+        moved.coordinator.handleGlide(candidates: ["there", "three"], now: 1)
+        moved.coordinator.handleHostCallback(now: 1.01)
+        moved.tap(1, key: .delete, time: 2)
+        let offer = moved.bar.primary!
+        moved.coordinator.handleCursorMoved(now: 3)
+        XCTAssertFalse(moved.bar.isPinned)
+        XCTAssertTrue(moved.coordinator.handleSuggestionTap(offer, now: 4).contains(.ignored))
+        XCTAssertEqual(moved.text, "see")
+    }
+
+    /// The bar does not show them, but a voice pick may still name one of a swipe's words.
+    func testAnotherReadingCanStillTakeTheSwipedWordsPlace() {
         let rig = YapGestureRig(text: "see you ")
-        rig.coordinator.quickTypeMode = .deferred
-        rig.coordinator.handleHostCallback(now: 0)
-        // Straight to the coordinator: these three are what a decoder might say.
-        let result = rig.coordinator.handleGlide(candidates: ["tomorrow", "tomato", "to"], now: 1)
+        rig.coordinator.handleGlide(candidates: ["tomorrow", "tomato", "to"], now: 1)
         rig.coordinator.handleHostCallback(now: 1.01)
-        XCTAssertEqual(result.events, [.glideInserted])
-        XCTAssertEqual(rig.text, "see you tomorrow")
-
-        // All three, at once: the one in the text first and marked, then the other two.
-        let pinned = try? XCTUnwrap(result.pinnedQuickType)
-        XCTAssertEqual(pinned?.slots.map { $0?.text }, ["tomorrow", "tomato", "to"])
-        XCTAssertEqual(pinned?.slots.map { $0?.kind }, [.glide, .glide, .glide])
-        XCTAssertEqual(pinned?.slots.map { $0?.willAutoApply }, [true, false, false])
-        XCTAssertEqual(rig.bar, pinned)
-        XCTAssertTrue(rig.bar.isPinned)
-
-        // Slot two: it takes the word's place, in place. No space is added or lost.
-        XCTAssertEqual(rig.tapBar(slot: 1, time: 2).events, [.glideReplaced])
+        func pick(_ word: String, at time: TimeInterval) -> [YapTypingResult.Event] {
+            let result = rig.coordinator.handleSuggestionTap(YapQuickTypeCandidate(text: word, kind: .glide), now: time)
+            rig.coordinator.handleHostCallback(now: time)
+            return result.events
+        }
+        XCTAssertEqual(pick("tomato", at: 2), [.glideReplaced])
         XCTAssertEqual(rig.text, "see you tomato")
-        XCTAssertEqual(rig.bar.slots.map { $0?.text }, ["tomorrow", "tomato", "to"], "the bar keeps its order")
-        XCTAssertEqual(rig.bar.slots.map { $0?.willAutoApply }, [false, true, false], "and marks the one in the text")
-        // Slot three, then back to the first.
-        XCTAssertEqual(rig.tapBar(slot: 2, time: 3).events, [.glideReplaced])
-        XCTAssertEqual(rig.text, "see you to")
-        XCTAssertEqual(rig.tapBar(slot: 0, time: 4).events, [.glideReplaced])
-        XCTAssertEqual(rig.text, "see you tomorrow")
-        // The one already there does nothing.
-        XCTAssertTrue(rig.tapBar(slot: 0, time: 5).contains(.ignored))
+        XCTAssertEqual(pick("tomato", at: 3), [.ignored], "the one already there does nothing")
+        XCTAssertEqual(pick("tomorrow", at: 4), [.glideReplaced])
+        XCTAssertEqual(pick("tornado", at: 5), [.ignored], "never one of them")
         XCTAssertEqual(rig.text, "see you tomorrow")
     }
 
@@ -393,11 +485,14 @@ final class YapGestureTypingTests: XCTestCase {
         rig.coordinator.handleGlide(candidates: ["tomorrow", "tomato"], now: 1)
         rig.coordinator.handleHostCallback(now: 1.01)
         XCTAssertEqual(rig.text, "see you tomorrow")
+        rig.tap(1, key: .delete, time: 1.5)
+        XCTAssertEqual(rig.text, "see you")
         rig.tapBar(slot: 1, time: 2)
         XCTAssertEqual(rig.text, "see you tomato")
         // Backspace still takes the whole of it out, space and all.
         rig.tap(1, key: .delete, time: 3)
         XCTAssertEqual(rig.text, "see you")
+        XCTAssertFalse(rig.bar.isPinned, "there is nothing left to offer")
     }
 
     func testBackspaceStraightAfterAGlideTakesTheWholeWordOut() {
@@ -410,10 +505,11 @@ final class YapGestureTypingTests: XCTestCase {
         XCTAssertEqual(rig.text, "thanks", "the word and the space that came with it")
         XCTAssertEqual(rig.bridge.deleteCallCount - deletesBefore, " tomorrow".count)
         rig.up(1, time: 2.05)
-        XCTAssertFalse(rig.bar.isPinned)
+        XCTAssertFalse(rig.bar.slots.contains { $0?.text == "tomorrow" })
         // The one after it is an ordinary Delete.
         rig.tap(1, key: .delete, time: 3)
         XCTAssertEqual(rig.text, "thank")
+        XCTAssertFalse(rig.bar.isPinned)
     }
 
     func testBackspaceTakesOutOnlyTheGlideItFollows() {
@@ -591,15 +687,17 @@ final class YapGestureTypingTests: XCTestCase {
         rig.slide(1, key: .delete, byX: -20, time: 0.1)
         rig.up(1, time: 0.2)
         XCTAssertNotNil(rig.bar.restoreCandidate)
-        // A glide is an edit: the pill goes and the alternates come.
+        // A glide is an edit: the pill goes and the next words come.
         rig.coordinator.handleGlide(candidates: ["there", "three"], now: 1)
         rig.coordinator.handleHostCallback(now: 1.01)
         XCTAssertEqual(rig.text, "one two there")
         XCTAssertNil(rig.bar.restoreCandidate)
-        XCTAssertEqual(rig.bar.slots.compactMap { $0?.kind }, [.glide, .glide])
-        // And a sweep after it: the alternates go and the pill comes.
+        XCTAssertEqual(rig.bar.slots.compactMap { $0?.kind }, [.nextWord, .nextWord, .nextWord])
+        // And a sweep after it: the alternates come with the first Delete, and the pill in
+        // their place.
         rig.down(1, key: .delete, time: 2)
         XCTAssertEqual(rig.text, "one two ", "Delete took the glided word out whole")
+        XCTAssertEqual(rig.bar.slots.compactMap { $0?.text }, ["three"])
         rig.slide(1, key: .delete, byX: -20, time: 2.1)
         XCTAssertEqual(rig.text, "one ")
         rig.up(1, time: 2.2)
@@ -644,18 +742,26 @@ extension YapGestureTypingTests {
         held.tick(0.9)
         XCTAssertLessThan(held.text.count, "correct hors".count)
 
-        // A swiped word, with the others the bar offers for it.
+        // A swiped word, with the others it could have been.
         let glided = YapGestureRig(text: "see")
         glided.coordinator.handleGlide(candidates: ["there", "three", "tree"], now: 1)
         glided.coordinator.handleHostCallback(now: 1.01)
         XCTAssertEqual(glided.text, "see there")
+
+        // The same taken back, with the others on the bar.
+        let undone = YapGestureRig(text: "see")
+        undone.coordinator.handleGlide(candidates: ["there", "three", "tree"], now: 1)
+        undone.coordinator.handleHostCallback(now: 1.01)
+        undone.tap(1, key: .delete, time: 1.5)
+        XCTAssertEqual(undone.text, "see")
 
         return [
             ("the Undo pill", pill, "two three"),
             ("a swipe in hand", sweeping, "two "),
             ("a tap on Delete", deleted, "2"),
             ("a held Delete", held, String("correct horse".dropFirst(held.text.count))),
-            ("a swiped word", glided, " there")
+            ("a swiped word", glided, " there"),
+            ("a swipe taken back", undone, "three")
         ]
     }
 
@@ -695,7 +801,7 @@ extension YapGestureTypingTests {
             XCTAssertTrue(rig.coordinator.rememberedText.contains(held), "\(name): \(rig.coordinator.rememberedText)")
             offered += offers(of: rig).count
         }
-        XCTAssertEqual(offered, 4, "the pill, and the three words of the swipe")
+        XCTAssertEqual(offered, 3, "the pill, and the two other words of the swipe")
     }
 
     func testNothingSweptDeletedOrSwipedIsHeldOnceTheFieldIsSecure() {
@@ -807,7 +913,7 @@ extension YapGestureTypingTests {
         glided.coordinator.handleHostCallback(now: 1.01)
         glided.tap(1, key: .delete, time: 2)
         XCTAssertEqual(glided.text, "see")
-        XCTAssertEqual(glided.coordinator.rememberedText, [" there"])
+        XCTAssertEqual(glided.coordinator.rememberedText.sorted(), [" there", "three"], "and the word it may have been")
         glided.tap(1, key: .space, time: 3)
         XCTAssertEqual(glided.coordinator.rememberedText, [])
 

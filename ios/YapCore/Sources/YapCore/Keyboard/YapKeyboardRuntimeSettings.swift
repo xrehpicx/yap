@@ -8,7 +8,7 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 27 settings in `YapKeyboardPreferences` has a field of its own here, and
+/// Each of the 29 settings in `YapKeyboardPreferences` has a field of its own here, and
 /// `init(preferences:)` copies it as it was set: nothing is folded into anything else. What
 /// the Customization Studio changes comes along whole, as `customization`. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
@@ -38,6 +38,9 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var doubleSpacePeriod: Bool
     /// Lean the edges between keys toward the letter likely to come next.
     public var adaptiveHitboxes: Bool
+    /// Finish sentences with what was heard and dictated lately:
+    /// `YapSentencePredictionEngine.useAmbientContextForPredictions`.
+    public var useAmbientContextForPredictions: Bool
 
     // MARK: Touch, sound and feedback
 
@@ -67,6 +70,11 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     /// Slide along Space to move the cursor at once, and left from Delete to take out
     /// whole words.
     public var gboardGestures: Bool
+    /// How little of a slide left from Delete takes out a word, from 0.4 to 2:
+    /// `YapTouchGestureOptions` and `YapReedGestureArbiter` have the same number.
+    public var backspaceSwipeSensitivity: Double {
+        didSet { backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity) }
+    }
 
     // MARK: Layout
 
@@ -106,6 +114,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         smartPunctuation: Bool = true,
         doubleSpacePeriod: Bool = true,
         adaptiveHitboxes: Bool = true,
+        useAmbientContextForPredictions: Bool = true,
         keyboardClicks: Bool = true,
         hapticFeedbackEnabled: Bool = true,
         keyPressHaptics: Bool = true,
@@ -117,6 +126,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         slideChords: Bool = true,
         glideTyping: Bool = true,
         gboardGestures: Bool = true,
+        backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity,
         autoReturnToLetters: Bool = true,
         defaultToABC: Bool = true,
         autoListenOnOpen: Bool = true,
@@ -135,6 +145,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.smartPunctuation = smartPunctuation
         self.doubleSpacePeriod = doubleSpacePeriod
         self.adaptiveHitboxes = adaptiveHitboxes
+        self.useAmbientContextForPredictions = useAmbientContextForPredictions
         self.keyboardClicks = keyboardClicks
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.keyPressHaptics = keyPressHaptics
@@ -146,6 +157,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.slideChords = slideChords
         self.glideTyping = glideTyping
         self.gboardGestures = gboardGestures
+        self.backspaceSwipeSensitivity = YapBackspaceSwipe.clamped(backspaceSwipeSensitivity)
         self.autoReturnToLetters = autoReturnToLetters
         self.defaultToABC = defaultToABC
         self.autoListenOnOpen = autoListenOnOpen
@@ -184,15 +196,16 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 27 settings into 27 fields.
+    /// one for one, 29 settings into 29 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
-    ///                             periodShortcut, adaptiveHitboxes
+    ///                             periodShortcut, adaptiveHitboxes,
+    ///                             useAmbientContextForPredictions
     ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled, hapticKeyPress,
     ///                             hapticModifiers, hapticTrackpad, keyPressCallouts,
     ///                             spacebarTrackpad, longPressAlternates, slideChords,
-    ///                             glideTyping, gboardGestures
+    ///                             glideTyping, gboardGestures, backspaceSwipeSensitivity
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
     ///   Theme                     themeID, themeAppearance, blendWithBottomDock,
@@ -211,6 +224,7 @@ public extension YapKeyboardRuntimeSettings {
             smartPunctuation: preferences.smartPunctuation,
             doubleSpacePeriod: preferences.periodShortcut,
             adaptiveHitboxes: preferences.adaptiveHitboxes,
+            useAmbientContextForPredictions: preferences.useAmbientContextForPredictions,
             keyboardClicks: preferences.keyboardClicks,
             hapticFeedbackEnabled: preferences.hapticFeedbackEnabled,
             keyPressHaptics: preferences.hapticKeyPress,
@@ -222,6 +236,7 @@ public extension YapKeyboardRuntimeSettings {
             slideChords: preferences.slideChords,
             glideTyping: preferences.glideTyping,
             gboardGestures: preferences.gboardGestures,
+            backspaceSwipeSensitivity: preferences.backspaceSwipeSensitivity,
             autoReturnToLetters: preferences.autoReturnToLetters,
             defaultToABC: preferences.defaultDeckMode == .abc,
             autoListenOnOpen: preferences.autoListenOnKeyboardOpen,

@@ -36,7 +36,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             prefs.keyboardClicks, prefs.hapticFeedbackEnabled, prefs.hapticKeyPress, prefs.hapticModifiers,
             prefs.hapticTrackpad, prefs.keyPressCallouts, prefs.spacebarTrackpad, prefs.longPressAlternates,
             prefs.slideChords, prefs.glideTyping, prefs.gboardGestures, prefs.showToolbarExtras,
-            prefs.autoReturnToLetters, prefs.blendWithBottomDock
+            prefs.autoReturnToLetters, prefs.blendWithBottomDock, prefs.useAmbientContextForPredictions
         ] {
             XCTAssertTrue(isOn)
         }
@@ -44,6 +44,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertEqual(prefs.themeID, .systemGlass)
         XCTAssertEqual(prefs.themeAppearance, .automatic)
         XCTAssertEqual(prefs.glideTrailColor, .themeAccent)
+        XCTAssertEqual(prefs.backspaceSwipeSensitivity, 1)
         XCTAssertEqual(
             prefs.autoListenOnKeyboardOpen, YapSettings().autoListenOnKeyboardAppear,
             "the same default as the setting it took over from"
@@ -60,10 +61,10 @@ final class YapBuild8SettingsTests: XCTestCase {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let settings: Set<String> = [
             "autoCapitalization", "autoCorrection", "checkSpelling", "predictiveTextBar", "enableCapsLock",
-            "smartPunctuation", "periodShortcut", "adaptiveHitboxes",
+            "smartPunctuation", "periodShortcut", "adaptiveHitboxes", "useAmbientContextForPredictions",
             "keyboardClicks", "hapticFeedbackEnabled", "hapticKeyPress", "hapticModifiers", "hapticTrackpad",
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
-            "glideTyping", "gboardGestures",
+            "glideTyping", "gboardGestures", "backspaceSwipeSensitivity",
             "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters",
             "themeID", "themeAppearance", "blendWithBottomDock", "glideTrailColor"
         ]
@@ -78,9 +79,11 @@ final class YapBuild8SettingsTests: XCTestCase {
         let changed = YapKeyboardPreferences(
             autoCapitalization: false, autoCorrection: false, checkSpelling: false, predictiveTextBar: false,
             enableCapsLock: false, smartPunctuation: false, periodShortcut: false, adaptiveHitboxes: false,
+            useAmbientContextForPredictions: false,
             keyboardClicks: false, hapticFeedbackEnabled: false, hapticKeyPress: false, hapticModifiers: false,
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
-            slideChords: false, glideTyping: false, gboardGestures: false, defaultDeckMode: .voice,
+            slideChords: false, glideTyping: false, gboardGestures: false,
+            backspaceSwipeSensitivity: 0.7, defaultDeckMode: .voice,
             autoListenOnKeyboardOpen: false, showToolbarExtras: false,
             autoReturnToLetters: false, themeID: .bramsOrange, themeAppearance: .light, blendWithBottomDock: false,
             dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)

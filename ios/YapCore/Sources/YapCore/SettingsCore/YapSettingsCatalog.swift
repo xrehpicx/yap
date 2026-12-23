@@ -133,7 +133,15 @@ public enum YapSettingsCatalog {
         toggle("keyboard.trackpad", "Spacebar Cursor Trackpad", ["caret", "move cursor"],
                .keyboard, .primary, \.keyboard.spacebarTrackpad),
         toggle("keyboard.gestures", "Spacebar Slide & Swipe Delete", ["gboard", "gesture"],
-               .keyboard, .primary, \.keyboard.gboardGestures)
+               .keyboard, .primary, \.keyboard.gboardGestures),
+        YapSetting(
+            id: "keyboard.backspaceSensitivity", title: "Swipe Delete Sensitivity",
+            keywords: ["backspace", "delete", "pull left", "swipe", "distance", "gentle", "sensitive", "words"],
+            page: .keyboard, keyPath: \State.keyboard.backspaceSwipeSensitivity
+        ).erased(),
+        toggle("keyboard.ambientPredictions", "Use Ambient Context for Predictions",
+               ["sentence", "suggestions", "dictations", "open loops", "memory", "personal"],
+               .keyboard, .primary, \.keyboard.useAmbientContextForPredictions)
     ]
 
     private static let keyboardFineTune: [AnyYapSetting<State>] = [

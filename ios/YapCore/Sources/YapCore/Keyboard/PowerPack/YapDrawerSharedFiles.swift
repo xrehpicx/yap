@@ -14,6 +14,9 @@ struct YapDrawerSharedFiles {
     static let settingsName = "yap.shared.settings.v1.json"
     static let historyName = "yap.shared.history.v1.json"
     static let syncStateName = "yap.shared.syncState.v1.json"
+    static let turnsName = "yap.shared.turns.v1.json"
+    static let bookmarksName = "yap.shared.bookmarks.v1.json"
+    static let vibesName = "yap.shared.vibes.v1.json"
 
     let store: YapSharedStore
 
@@ -49,6 +52,21 @@ struct YapDrawerSharedFiles {
     /// Empty when nothing was dictated yet.
     func history() throws -> [YapDictationItem] {
         try value([YapDictationItem].self, in: Self.historyName) ?? []
+    }
+
+    /// Everything heard in Ambient Listening and in meetings, as it is kept.
+    func turns() throws -> [YapTranscriptTurn] {
+        try value([YapTranscriptTurn].self, in: Self.turnsName) ?? []
+    }
+
+    func bookmarks() throws -> [YapMomentBookmark] {
+        try value([YapMomentBookmark].self, in: Self.bookmarksName) ?? []
+    }
+
+    /// The Vibes the paired Mac last sent, which say what of its is locked. `nil` when it has
+    /// sent none.
+    func vibes() throws -> YapVibesSnapshot? {
+        try value(YapVibesSnapshot.self, in: Self.vibesName)
     }
 
     /// Only a name to show, so `nil` when it cannot be read. `loadSyncState` would write a

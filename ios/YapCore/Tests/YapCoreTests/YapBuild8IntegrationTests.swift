@@ -148,7 +148,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         )
     }
 
-    // MARK: - Keyboard: All 26 Settings Reach the Keys
+    // MARK: - Keyboard: All 29 Settings Reach the Keys
 
     /// One row per setting on Settings → Keyboard: how it is changed, and the one field of
     /// the keyboard's runtime settings that has to move with it, and with nothing else.
@@ -166,6 +166,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("smartPunctuation", { $0.smartPunctuation = false }, [\Runtime.smartPunctuation]),
         ("periodShortcut", { $0.periodShortcut = false }, [\Runtime.doubleSpacePeriod]),
         ("adaptiveHitboxes", { $0.adaptiveHitboxes = false }, [\Runtime.adaptiveHitboxes]),
+        ("useAmbientContextForPredictions", { $0.useAmbientContextForPredictions = false },
+         [\Runtime.useAmbientContextForPredictions]),
         ("keyboardClicks", { $0.keyboardClicks = false }, [\Runtime.keyboardClicks]),
         // The master switch has a field of its own: the three under it stay as they were.
         ("hapticFeedbackEnabled", { $0.hapticFeedbackEnabled = false }, [\Runtime.hapticFeedbackEnabled]),
@@ -178,6 +180,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("slideChords", { $0.slideChords = false }, [\Runtime.slideChords]),
         ("glideTyping", { $0.glideTyping = false }, [\Runtime.glideTyping]),
         ("gboardGestures", { $0.gboardGestures = false }, [\Runtime.gboardGestures]),
+        ("backspaceSwipeSensitivity", { $0.backspaceSwipeSensitivity = 1.6 }, [\Runtime.backspaceSwipeSensitivity]),
         ("defaultDeckMode", { $0.defaultDeckMode = .voice }, [\Runtime.defaultToABC]),
         ("autoListenOnKeyboardOpen", { $0.autoListenOnKeyboardOpen = false }, [\Runtime.autoListenOnOpen]),
         ("showToolbarExtras", { $0.showToolbarExtras = false }, [\Runtime.showToolbarExtras]),
@@ -189,10 +192,11 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("glideTrailColor", { $0.glideTrailColor = .ocean }, [\Runtime.glideTrailColor])
     ]
 
-    /// Every stored field of the runtime settings, 27 of them, to see which a change moved.
+    /// Every stored field of the runtime settings, 29 of them, to see which a change moved.
     private static let runtimeFields: [PartialKeyPath<YapKeyboardRuntimeSettings>] = [
         \Runtime.autoCapitalization, \Runtime.autoCorrection, \Runtime.checkSpelling, \Runtime.predictiveBar,
         \Runtime.enableCapsLock, \Runtime.smartPunctuation, \Runtime.doubleSpacePeriod, \Runtime.adaptiveHitboxes,
+        \Runtime.useAmbientContextForPredictions, \Runtime.backspaceSwipeSensitivity,
         \Runtime.keyboardClicks, \Runtime.hapticFeedbackEnabled, \Runtime.keyPressHaptics, \Runtime.modifierHaptics,
         \Runtime.trackpadHaptics, \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates,
         \Runtime.slideChords, \Runtime.glideTyping, \Runtime.gboardGestures, \Runtime.autoReturnToLetters,
@@ -204,10 +208,11 @@ final class YapBuild8IntegrationTests: XCTestCase {
     /// reports them: a field added or dropped there shows up here without being listed.
     private static let storedRuntimeFieldNames = [
         "autoCapitalization", "autoCorrection", "checkSpelling", "predictiveBar", "enableCapsLock",
-        "smartPunctuation", "doubleSpacePeriod", "adaptiveHitboxes", "keyboardClicks", "hapticFeedbackEnabled",
+        "smartPunctuation", "doubleSpacePeriod", "adaptiveHitboxes", "useAmbientContextForPredictions",
+        "keyboardClicks", "hapticFeedbackEnabled",
         "keyPressHaptics", "modifierHaptics", "trackpadHaptics", "keyCallouts", "spacebarTrackpad",
-        "longPressAlternates", "slideChords", "glideTyping", "gboardGestures", "autoReturnToLetters",
-        "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance",
+        "longPressAlternates", "slideChords", "glideTyping", "gboardGestures", "backspaceSwipeSensitivity",
+        "autoReturnToLetters", "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance",
         "blendWithBottomDock", "glideTrailColor"
     ]
 
@@ -216,8 +221,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         to after: YapKeyboardRuntimeSettings
     ) -> Set<PartialKeyPath<YapKeyboardRuntimeSettings>> {
         Set(Self.runtimeFields.filter { field in
-            // Switches, and the three choices that are not: the theme, its appearance and
-            // the trail's color.
+            // Switches, and the four choices that are not: the theme, its appearance, the
+            // trail's color and how far a Delete swipe goes.
             (before[keyPath: field] as? AnyHashable) != (after[keyPath: field] as? AnyHashable)
         })
     }
@@ -229,10 +234,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(YapKeyboardRuntimeSettings.default.defaultToABC)
     }
 
-    func testEachOfThe27KeyboardSettingsMovesItsOwnRuntimeField() throws {
+    func testEachOfThe29KeyboardSettingsMovesItsOwnRuntimeField() throws {
         XCTAssertEqual(Self.keyboardSettings.count, YapKeyboardPreferences.userConfigurableCount)
-        XCTAssertEqual(Self.keyboardSettings.count, 27)
-        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 27)
+        XCTAssertEqual(Self.keyboardSettings.count, 29)
+        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 29)
 
         // The names are the keys the preferences are saved under: none is missing here.
         let data = try JSONEncoder().encode(YapKeyboardPreferences.default)
@@ -248,28 +253,28 @@ final class YapBuild8IntegrationTests: XCTestCase {
             XCTAssertEqual(moved(from: defaults, to: runtime), Set(setting.moved), setting.name)
         }
 
-        // Between them the 27 settings reach every field the keyboard reads.
+        // Between them the 29 settings reach every field the keyboard reads.
         XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)), Set(Self.runtimeFields))
     }
 
-    func testTheRuntimeSettingsStore27FieldsOneForEachSetting() {
-        // What the struct stores, read off it and not off a list kept here: 27, no more, and
+    func testTheRuntimeSettingsStore29FieldsOneForEachSetting() {
+        // What the struct stores, read off it and not off a list kept here: 29, no more, and
         // the Customization Studio's one value after them.
         let fields = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
         XCTAssertEqual(fields.last, "customization")
         let stored = Array(fields.dropLast())
-        XCTAssertEqual(stored.count, 27)
+        XCTAssertEqual(stored.count, 29)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
-        XCTAssertEqual(Self.runtimeFields.count, 27)
-        XCTAssertEqual(Set(Self.runtimeFields).count, 27)
+        XCTAssertEqual(Self.runtimeFields.count, 29)
+        XCTAssertEqual(Set(Self.runtimeFields).count, 29)
 
         // One setting, one field: every row names exactly one, and no two the same.
         XCTAssertTrue(Self.keyboardSettings.allSatisfy { $0.moved.count == 1 })
-        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 27)
+        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 29)
 
         // And each on its own, from a start where every other setting is already changed:
-        // putting one back moves its field back and leaves the other twenty-six where they are.
+        // putting one back moves its field back and leaves the other twenty-eight where they are.
         var everyChange = YapKeyboardPreferences.default
         for setting in Self.keyboardSettings {
             setting.change(&everyChange)
@@ -296,9 +301,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
             YapKeyboardRuntimeSettings(
                 autoCapitalization: false, autoCorrection: false, checkSpelling: false, predictiveBar: false,
                 enableCapsLock: false, smartPunctuation: false, doubleSpacePeriod: false, adaptiveHitboxes: false,
-                keyboardClicks: false, hapticFeedbackEnabled: false, keyPressHaptics: false, modifierHaptics: false,
+                useAmbientContextForPredictions: false, keyboardClicks: false, hapticFeedbackEnabled: false, keyPressHaptics: false, modifierHaptics: false,
                 trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
-                slideChords: false, glideTyping: false, gboardGestures: false, autoReturnToLetters: false,
+                slideChords: false, glideTyping: false, gboardGestures: false,
+                backspaceSwipeSensitivity: 1.6, autoReturnToLetters: false,
                 defaultToABC: false, autoListenOnOpen: false, showToolbarExtras: false,
                 themeID: .porcelainSculpt, themeAppearance: .dark, blendWithBottomDock: false,
                 glideTrailColor: .ocean
