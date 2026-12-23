@@ -27,7 +27,10 @@ final class SystemSurfacePack: MacSystemPack {
     func install(_ actions: MacSystemActions, config: Config) {
         let library = MeetingSurfaceLibrary()
         var spotlight: MeetingSpotlight?
-        if #available(macOS 15, *) { spotlight = MeetingSpotlight(library: library, index: SystemSpotlightIndex()) }
+        if #available(macOS 15, *) {
+            spotlight = MeetingSpotlight(
+                library: library, index: SystemSpotlightIndex(), marker: SpotlightClearMarker(SpotlightClearMarker.standard))
+        }
         let surfaces = MeetingSurfaces(
             library: library, folder: MeetingsFolder(library: library), spotlight: spotlight,
             privacy: actions.privacy, pass: actions.privacyPass)

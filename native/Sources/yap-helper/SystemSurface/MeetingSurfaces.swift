@@ -49,7 +49,7 @@ final class MeetingSurfaces: @unchecked Sendable {
         self.lookAgainAfter = lookAgainAfter
         self.privacy = privacy
         self.pass = pass
-        spotlight?.onLateWorkOver = { [weak self] in
+        spotlight?.onCleared = { [weak self] in
             guard let self else { return }
             self.order(self.spotlightSurface)
         }
@@ -59,10 +59,12 @@ final class MeetingSurfaces: @unchecked Sendable {
 
     /// Also when both are off: whatever an earlier run left is then taken away. Main thread.
     func apply(_ switches: Switches) {
-        let isOn = lock.withLock { () -> Bool in
+        let (isOn, isSpotlightOver) = lock.withLock { () -> (Bool, Bool) in
+            let isSpotlightOver = self.switches.spotlight && !switches.spotlight
             self.switches = switches
-            return !isStopped && (switches.folder || switches.spotlight)
+            return (!isStopped && (switches.folder || switches.spotlight), isSpotlightOver)
         }
+        if isSpotlightOver { spotlight?.willClear() }
         watch(isOn)
         libraryChanged()
     }
@@ -77,10 +79,12 @@ final class MeetingSurfaces: @unchecked Sendable {
     /// told again only of what is left. Any thread.
     func privacyClosed() {
         lock.withLock { spotlightMustForget = true }
+        if isOn(\.spotlight) { spotlight?.willClear() }
         libraryChanged()
     }
 
-    /// Ends what is under way, and gives what still has to go a moment to be gone. Main thread.
+    /// Ends what is under way, and gives what still has to go a moment to be gone. If Spotlight
+    /// needs longer, it goes on by itself, and at the next launch if need be. Main thread.
     func stop(patience: TimeInterval = 1) {
         lock.withLock { isStopped = true }
         watch(false)

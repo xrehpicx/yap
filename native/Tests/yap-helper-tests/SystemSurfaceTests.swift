@@ -323,6 +323,10 @@ final class SystemSurfaceTests: XCTestCase {
         private var log: [String] = []
         private var failing = false
         private var holding = false
+        private var failingClears = false
+        private var holdingClears = false
+        private var holdingNextClear = false
+        private var holdingOldClear = false
         var onAdd: (@Sendable () -> Void)?
 
         var titles: [String] { guarding.withLock { items.values.map(\.title).sorted() } }
@@ -335,6 +339,22 @@ final class SystemSurfaceTests: XCTestCase {
         var holdsAdds: Bool {
             get { guarding.withLock { holding } }
             set { guarding.withLock { holding = newValue } }
+        }
+
+        var failsClears: Bool {
+            get { guarding.withLock { failingClears } }
+            set { guarding.withLock { failingClears = newValue } }
+        }
+        /// The same for a clear.
+        var holdsClears: Bool {
+            get { guarding.withLock { holdingClears } }
+            set { guarding.withLock { holdingClears = newValue } }
+        }
+
+        /// The same for only the next clear, while those after it are quick.
+        var holdsOldClear: Bool {
+            get { guarding.withLock { holdingOldClear } }
+            set { guarding.withLock { (holdingOldClear, holdingNextClear) = (newValue, newValue) } }
         }
 
         private func act(_ call: String, _ change: (inout [String: MeetingCard]) -> Void) throws {
@@ -354,16 +374,37 @@ final class SystemSurfaceTests: XCTestCase {
             onAdd?()
         }
         func remove(_ ids: [String]) async throws { try act("remove") { items in ids.forEach { items[$0] = nil } } }
-        func removeAll() async throws { try act("clear") { $0 = [:] } }
+        func removeAll() async throws {
+            if guarding.withLock({ defer { holdingNextClear = false }; return holdingNextClear }) {
+                guarding.withLock { log.append("old clear") }
+                while holdsOldClear { try await Task.sleep(nanoseconds: 5_000_000) }
+            }
+            if failsClears || holdsClears {
+                guarding.withLock { log.append("stuck clear") }
+                if failsClears { throw CocoaError(.featureUnsupported) }
+                while holdsClears { try await Task.sleep(nanoseconds: 5_000_000) }
+            }
+            try act("clear") { $0 = [:] }
+        }
+    }
+
+    private var marker: URL { tmp.appendingPathComponent("support/spotlight-needs-clear") }
+    private var isMarked: Bool { files.fileExists(atPath: marker.path) }
+
+    /// As a launch makes one.
+    private func spotlight(_ index: StubIndex, patience: TimeInterval = 5, retryAfter: TimeInterval = 600) -> MeetingSpotlight {
+        MeetingSpotlight(
+            library: library, index: index, marker: SpotlightClearMarker(marker), patience: patience, retryAfter: retryAfter)
     }
 
     private func surfaces(
-        _ desk: Desk, _ index: StubIndex, lookAgainAfter: TimeInterval = 0.2, patience: TimeInterval = 5
+        _ desk: Desk, _ index: StubIndex, lookAgainAfter: TimeInterval = 0.2, patience: TimeInterval = 5,
+        retryAfter: TimeInterval = 600
     ) -> MeetingSurfaces {
         let actions = desk.actions(), library = library
         return MeetingSurfaces(
             library: library, folder: MeetingsFolder(library: library, url: home),
-            spotlight: MeetingSpotlight(library: library, index: index, patience: patience),
+            spotlight: spotlight(index, patience: patience, retryAfter: retryAfter),
             lookAgainAfter: lookAgainAfter, privacy: actions.privacy, pass: actions.privacyPass)
     }
 
@@ -420,7 +461,7 @@ final class SystemSurfaceTests: XCTestCase {
 
     func testNothingIsAddedToASpotlightThatCouldNotBeCleared() throws {
         try record("one")
-        let index = StubIndex(), spotlight = MeetingSpotlight(library: library, index: index, patience: 5)
+        let index = StubIndex(), spotlight = spotlight(index)
         index.fails = true
         XCTAssertFalse(spotlight.sync { true })
         XCTAssertEqual(index.calls, ["clear"])
@@ -440,7 +481,7 @@ final class SystemSurfaceTests: XCTestCase {
         let index = StubIndex(), desk = Desk()
         let pass = try XCTUnwrap(desk.actions().privacyPass())
         index.onAdd = { desk.epoch.advance() }
-        XCTAssertTrue(MeetingSpotlight(library: library, index: index, patience: 5).sync { pass.isValid })
+        XCTAssertTrue(spotlight(index).sync { pass.isValid })
         XCTAssertEqual(index.titles, [])
         XCTAssertEqual(index.calls.last, "clear")
     }
@@ -449,7 +490,7 @@ final class SystemSurfaceTests: XCTestCase {
     func testAnAddThatComesThroughAfterAClearIsClearedToo() throws {
         try record("one")
         let index = StubIndex()
-        var spotlight: MeetingSpotlight? = MeetingSpotlight(library: library, index: index, patience: 0.1)
+        var spotlight: MeetingSpotlight? = self.spotlight(index, patience: 0.1)
         index.holdsAdds = true
         XCTAssertEqual(spotlight?.sync { true }, false)
         XCTAssertEqual(spotlight?.clear(), false, "cleared, but not for good")
@@ -458,10 +499,10 @@ final class SystemSurfaceTests: XCTestCase {
         XCTAssertEqual(index.titles, [])
 
         let isOver = expectation(description: "over")
-        spotlight?.onLateWorkOver = { isOver.fulfill() }
+        spotlight?.onCleared = { isOver.fulfill() }
         index.holdsAdds = false
         wait(for: [isOver], timeout: 20)
-        spotlight?.onLateWorkOver = nil
+        spotlight?.onCleared = nil
         XCTAssertEqual(index.calls.suffix(2), ["add", "clear"])
         XCTAssertEqual(index.titles, [])
         XCTAssertEqual(spotlight?.sync { true }, true)
@@ -510,6 +551,130 @@ final class SystemSurfaceTests: XCTestCase {
         index.holdsAdds = false
         eventually("only what is left, without being asked") { index.titles == ["Budget"] }
         usleep(200_000)
+        XCTAssertEqual(index.titles, ["Budget"])
+    }
+
+    /// An add comes through behind a lock and after `stop`, and Spotlight cannot be cleared then.
+    /// Leaves a title in there, and everything of the run that did it gone but its line.
+    private func leaveSomething(in index: StubIndex, retryAfter: TimeInterval, _ breakClears: (StubIndex) -> Void) {
+        let desk = Desk(), surfaces = surfaces(desk, index, lookAgainAfter: 600, patience: 0.1, retryAfter: retryAfter)
+        index.holdsAdds = true
+        surfaces.apply(.init(spotlight: true))
+        eventually("under way") { index.calls.contains("held") }
+        desk.lock(\.privacyLocked)
+        surfaces.privacyClosed()
+        eventually("given up on and cleared") { index.calls.last == "clear" && index.calls.count > 2 }
+        surfaces.stop(patience: 5)
+        XCTAssertTrue(isMarked, "one is still out")
+        breakClears(index)
+        index.holdsAdds = false
+        eventually("came through, and the clear after it did not") { index.titles == ["Budget"] && index.calls.last == "stuck clear" }
+    }
+
+    private static let breaks: [(StubIndex) -> Void] = [{ $0.failsClears = true }, { $0.holdsClears = true }]
+
+    func testAFollowUpClearThatFailsAfterStopIsTriedUntilItIsDone() throws {
+        try record("one")
+        for breakClears in Self.breaks {
+            let index = StubIndex()
+            leaveSomething(in: index, retryAfter: 0.1, breakClears)
+            eventually("tried again and again") { index.calls.filter { $0 == "stuck clear" }.count > 3 }
+            XCTAssertTrue(isMarked)
+            index.failsClears = false
+            index.holdsClears = false
+            eventually("cleared, though nobody uses it any more") { index.titles.isEmpty && !isMarked }
+            usleep(300_000)
+            XCTAssertEqual(index.calls.filter { $0 == "add" }.count, 1)
+            XCTAssertFalse(isMarked)
+        }
+    }
+
+    /// The run before was over before it could try again.
+    func testWhatAnEarlierRunCouldNotClearIsClearedAtLaunch() throws {
+        try record("one")
+        var earlier: [StubIndex] = []
+        // Not sooner: an earlier run that is still there would take the mark away once it is through.
+        defer { earlier.forEach { $0.holdsClears = false } }
+        for breakClears in Self.breaks {
+            let before = StubIndex()
+            earlier.append(before)
+            leaveSomething(in: before, retryAfter: 600, breakClears)
+            XCTAssertEqual(try Data(contentsOf: marker), Data(), "nothing of a meeting")
+
+            // Still stuck at the next launch: nothing is added, and it stays noted.
+            let stuck = spotlight(before, patience: 0.1)
+            XCTAssertFalse(stuck.sync { true })
+            XCTAssertEqual(before.calls.filter { $0 == "add" }.count, 1)
+            XCTAssertTrue(isMarked)
+
+            // What that process had out is gone with it, so Spotlight is another one with the same in it.
+            let index = StubIndex()
+            let left = library.cards()
+            let isThere = expectation(description: "there")
+            Task {
+                try? await index.add(left)
+                isThere.fulfill()
+            }
+            wait(for: [isThere], timeout: 20)
+            XCTAssertEqual(index.titles, ["Budget"])
+            _ = spotlight(index)
+            eventually("cleared at launch, before anybody asks and with the switch off") { index.titles.isEmpty && !isMarked }
+            XCTAssertEqual(index.calls, ["add", "clear"])
+        }
+    }
+
+    func testAClearIsNotedFromTheMomentItIsDue() throws {
+        try record("one")
+        let desk = Desk(), index = StubIndex(), surfaces = surfaces(desk, index, lookAgainAfter: 600)
+        defer { surfaces.stop() }
+        surfaces.apply(.init(spotlight: true))
+        eventually("there, and nothing is due") { index.titles == ["Budget"] && !isMarked }
+        index.holdsClears = true
+        desk.lock(\.privacyLocked)
+        surfaces.privacyClosed()
+        XCTAssertTrue(isMarked, "before the call is over")
+        index.holdsClears = false
+        eventually("cleared") { index.titles.isEmpty && !isMarked }
+        desk.privacy = .open
+        surfaces.apply(.init(spotlight: true))
+        eventually("back") { index.titles == ["Budget"] && !isMarked }
+        index.holdsClears = true
+        surfaces.apply(.init())
+        XCTAssertTrue(isMarked)
+        index.holdsClears = false
+        eventually("off") { index.titles.isEmpty && !isMarked }
+    }
+
+    /// Or a Spotlight that always takes longer than Yap waits would be cleared for ever.
+    func testASlowClearIsAsGoodAsAQuickOne() throws {
+        try record("one")
+        let index = StubIndex(), spotlight = spotlight(index, patience: 0.1)
+        let isCleared = expectation(description: "cleared")
+        spotlight.onCleared = { isCleared.fulfill() }
+        index.holdsClears = true
+        XCTAssertFalse(spotlight.sync { true })
+        XCTAssertTrue(isMarked)
+        index.holdsClears = false
+        wait(for: [isCleared], timeout: 20)
+        XCTAssertEqual(index.calls, ["stuck clear", "clear"])
+        XCTAssertFalse(isMarked)
+        XCTAssertTrue(spotlight.sync { true })
+        XCTAssertEqual(index.titles, ["Budget"])
+    }
+
+    /// It could take away what is added after the clear that overtook it.
+    func testNothingIsSettledWhileAnOldClearIsStillOut() throws {
+        try record("one")
+        let index = StubIndex(), spotlight = spotlight(index, patience: 0.1)
+        index.holdsOldClear = true
+        XCTAssertFalse(spotlight.clear())
+        XCTAssertEqual(index.calls, ["old clear"])
+        XCTAssertFalse(spotlight.sync { true })
+        XCTAssertEqual(index.calls, ["old clear", "clear"], "cleared, but nothing is added yet")
+        XCTAssertTrue(isMarked)
+        index.holdsOldClear = false
+        eventually("settled by itself") { !isMarked }
+        XCTAssertTrue(spotlight.sync { true })
         XCTAssertEqual(index.titles, ["Budget"])
     }
 
