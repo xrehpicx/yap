@@ -1541,7 +1541,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         await stream.drain()
         let failure = await stream.failure
         XCTAssertEqual(failure, .busy)
-        // The stream was cancelled on the Mac, once, by its id.
+        // The stream was cancelled on the Mac, once, by its id. Nobody waits for that.
+        await stream.farewell?.value
         var cancelled = await mac.cancelled
         XCTAssertEqual(cancelled, ["dictation-2"])
 
@@ -1645,6 +1646,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         await stream.drain()
         let outcome = await stream.finish()
         XCTAssertEqual(outcome, .cancelled)
+        await stream.farewell?.value
         let cancelled = await mac.cancelled
         XCTAssertEqual(cancelled, ["dictation-4"])
         let chunks = await mac.chunks
@@ -1661,6 +1663,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(kept, spoken)
         let failure = await abandoned.failure
         XCTAssertEqual(failure, .timeout)
+        await abandoned.farewell?.value
         let dropped = await slow.cancelled
         XCTAssertEqual(dropped, ["dictation-5"])
     }
@@ -1826,6 +1829,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let utterance = audio(seconds: 3.2)
         await stream.append(utterance)
         let outcome = await stream.finish(applyPolish: false)
+        await stream.farewell?.value
         return (outcome, stream, utterance)
     }
 

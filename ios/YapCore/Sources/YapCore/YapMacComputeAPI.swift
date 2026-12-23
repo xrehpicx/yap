@@ -505,7 +505,6 @@ public extension YapMacComputeAPI {
             return result
         }
         let candidates = mac.endpointCandidates()
-        let reachTimeout = YapProximity.budget(reachTimeout, reaching: candidates)
         guard let reached = await firstReachable(candidates, timeout: reachTimeout) else {
             result.failure = .unreachable
             return result
@@ -831,7 +830,11 @@ public struct YapComputeOffloader: Sendable {
                 style: style
             )
             let token = mac.token
-            let connect = min(connectTimeout, time)
+            // One that answered just now is there. One from when the user began to talk, found by
+            // its Bonjour name, may have peer-to-peer Wi-Fi to bring up again. It comes out of
+            // this Mac's own time.
+            let connect = knownEndpoints[mac.id] == nil
+                ? min(connectTimeout, time) : YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: time)
             // The transport is told how long it has, and is cancelled when that has passed
             // whether or not it kept to it: the connection is closed, and nothing waits on
             // a Mac that has gone quiet.

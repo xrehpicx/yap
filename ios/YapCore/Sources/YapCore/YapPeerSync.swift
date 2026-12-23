@@ -11,7 +11,8 @@ import Security
 //   Discovery   Bonjour `_yap-sync._tcp`, or a manual Tailscale / LAN host (port 48391)
 //   Transport   HTTP/1.1 with JSON bodies over plain TCP
 //   GET  /v1/ping   → YapSyncPing
-//   POST /v1/pair   YapSyncPairRequest → YapSyncPairResponse (token goes to the Keychain)
+//   POST /v1/pair/challenge, /v1/pair/finish   pairing; see `PhoneSync/YapPhoneSyncPairV2.swift`
+//   POST /v1/pair   YapSyncPairRequest → YapSyncPairResponse, for a Mac from before those
 //   POST /v1/sync   YapSyncPayload, `Authorization: Bearer <token>` → YapSyncResponse
 //   POST /v1/paste  YapMacPasteRequest, `Authorization: Bearer <token>` → YapMacPasteResponse
 //   GET  /v1/vibes  `Authorization: Bearer <token>` → YapVibesSnapshot
@@ -98,6 +99,8 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
     public var tailscaleHost: String?
     /// The Mac's own id for itself. `nil` from a Mac that does not say.
     public var macId: String?
+    /// The Mac's lasting key. Only from pairing v2, and then the pairing is always encrypted.
+    public var macE2EEPubKey: Data?
 
     public init(
         token: String,
@@ -123,6 +126,7 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
         port = try c.decodeIfPresent(Int.self, forKey: .port)
         tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
         macId = try? c.decodeIfPresent(String.self, forKey: .macId)
+        macE2EEPubKey = try? c.decodeIfPresent(Data.self, forKey: .macE2EEPubKey)
     }
 }
 
@@ -1166,6 +1170,27 @@ public struct YapSyncState: Codable, Equatable, Sendable {
         self.autoFilledTailscaleHost = autoFilledTailscaleHost
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        endpoint = try c.decodeIfPresent(YapSyncEndpoint.self, forKey: .endpoint)
+        // Addresses that were good on one link, kept by an earlier build.
+        fallbackEndpoint = YapPairedMac.lasting(try c.decodeIfPresent(YapSyncEndpoint.self, forKey: .fallbackEndpoint))
+        lastWorkingEndpoint = YapPairedMac.lasting(
+            try c.decodeIfPresent(YapSyncEndpoint.self, forKey: .lastWorkingEndpoint))
+        macName = try c.decodeIfPresent(String.self, forKey: .macName)
+        isPaired = try c.decode(Bool.self, forKey: .isPaired)
+        lastSyncedAt = try c.decodeIfPresent(Double.self, forKey: .lastSyncedAt)
+        lastServerTime = try c.decode(Double.self, forKey: .lastServerTime)
+        lastPushedAt = try c.decodeIfPresent(Double.self, forKey: .lastPushedAt)
+        lastErrorMessage = try c.decodeIfPresent(String.self, forKey: .lastErrorMessage)
+        deletedDictationIds = try c.decode([UUID].self, forKey: .deletedDictationIds)
+        autoFilledTailscaleHost = try c.decodeIfPresent(String.self, forKey: .autoFilledTailscaleHost)
+        deletedTurnIds = try c.decodeIfPresent([UUID].self, forKey: .deletedTurnIds)
+        pairedMacs = try c.decodeIfPresent([YapPairedMac].self, forKey: .pairedMacs)
+        owesAwayHostToSettings = try c.decodeIfPresent(Bool.self, forKey: .owesAwayHostToSettings)
+    }
+
     public mutating func rememberDeletedDictation(_ id: UUID) {
         guard !deletedDictationIds.contains(id) else { return }
         deletedDictationIds.append(id)
@@ -1402,7 +1427,8 @@ public enum YapProximity {
     /// may have to come up again, and the Mac still has to answer.
     public static let pasteBudget: TimeInterval = 5.0
 
-    /// How long `endpoint` gets to accept a connection, never more than `timeout`.
+    /// How long `endpoint` gets to accept a connection when nothing is tried after it, never
+    /// more than `timeout`, which is all the time there is.
     public static func connectTimeout(
         _ requested: TimeInterval, to endpoint: YapSyncEndpoint, timeout: TimeInterval
     ) -> TimeInterval {
@@ -1411,19 +1437,80 @@ public enum YapProximity {
 
     /// The time for asking all of `candidates` at once: `base`, or enough for a Bonjour name
     /// among them. An address that answers sooner ends the wait, so only a Mac that is not
-    /// there takes this long.
+    /// there takes this long. For a check nobody waits for, or within a deadline of its own.
     public static func budget(_ base: TimeInterval, reaching candidates: [YapSyncEndpoint]) -> TimeInterval {
         candidates.contains { $0.kind == .bonjour } ? max(base, connectFloor) : base
     }
 
-    /// The time for trying `candidates` one after another. What a Bonjour name is given on top
-    /// of `connectTimeout` is added, so the addresses after it (Tailscale is the last of them)
-    /// have as long as they would have without it.
-    public static func walkBudget(
-        _ timeout: TimeInterval, trying candidates: [YapSyncEndpoint], connectTimeout: TimeInterval
-    ) -> TimeInterval {
-        guard candidates.contains(where: { $0.kind == .bonjour }) else { return timeout }
-        return timeout + max(0, connectFloor - min(timeout, connectTimeout))
+    /// `169.254.0.0/16` and `fe80::/10`: good on one link for as long as that link is up.
+    static func isLinkLocal(_ host: String) -> Bool {
+        let host = host.lowercased()
+        if host.hasPrefix("169.254.") { return true }
+        return host.contains(":") && ["fe8", "fe9", "fea", "feb"].contains { host.hasPrefix($0) }
+    }
+
+    enum WalkFailure: Error {
+        case outOfTime
+        case unreachable
+    }
+
+    /// Tries `candidates` one after another until one is not out of reach. All of it, however
+    /// many there are, is over when `timeout` is.
+    ///
+    /// Each gets `connectTimeout` to accept a connection, a Bonjour name too: were it given the
+    /// time peer-to-peer Wi-Fi takes to come up, Tailscale, which is tried after it, would have
+    /// none left. The last one has nothing after it, and gets that time. So does a Bonjour name
+    /// that was cut short, once the others have failed, with what is left by then.
+    static func walk<Answer>(
+        _ candidates: [YapSyncEndpoint],
+        timeout: TimeInterval,
+        connectTimeout: TimeInterval,
+        isUnreachable: (Error) -> Bool,
+        send: (_ endpoint: YapSyncEndpoint, _ timeout: TimeInterval, _ connectTimeout: TimeInterval) async throws -> Answer
+    ) async throws -> (answer: Answer, endpoint: YapSyncEndpoint) {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(max(0, timeout)))
+        func remaining() -> TimeInterval { clock.now.duration(to: deadline) / .seconds(1) }
+
+        var cutShort: [YapSyncEndpoint] = []
+        for (index, endpoint) in candidates.enumerated() {
+            try Task.checkCancellation()
+            let left = remaining()
+            // Spent on addresses that did not answer.
+            guard left > 0 else { throw WalkFailure.outOfTime }
+            let isLast = index == candidates.count - 1
+            let connect = isLast
+                ? Self.connectTimeout(connectTimeout, to: endpoint, timeout: left) : min(left, connectTimeout)
+            do {
+                return (try await send(endpoint, left, connect), endpoint)
+            } catch {
+                guard isUnreachable(error) else { throw error }
+                // One that failed sooner said why, and would again.
+                if !isLast, endpoint.kind == .bonjour, left - remaining() >= connect * 0.9 { cutShort.append(endpoint) }
+            }
+        }
+        for endpoint in cutShort {
+            try Task.checkCancellation()
+            let left = remaining()
+            guard left >= leastSecondTry else { break }
+            do {
+                return (try await send(endpoint, left, min(left, max(connectTimeout, connectFloor))), endpoint)
+            } catch {
+                guard isUnreachable(error) else { throw error }
+            }
+        }
+        throw WalkFailure.unreachable
+    }
+
+    /// With less than this left, a Mac that did not connect a moment ago is not tried again.
+    private static let leastSecondTry: TimeInterval = 1.0
+}
+
+public extension YapSyncEndpoint {
+    /// Reached over a link and not a network, or perhaps: a Mac found by its Bonjour name, or a
+    /// link-local address. Anyone close by can answer there, so nothing goes there in the clear.
+    var isNearby: Bool {
+        kind == .bonjour || YapProximity.isLinkLocal(name)
     }
 }
 
@@ -1433,7 +1520,6 @@ public protocol YapSyncTransport: Sendable {
 
     /// As above, but gives up with `.unreachable` when no connection is up after
     /// `connectTimeout`. `.timedOut` then always means the request was sent and went unanswered.
-    /// A Bonjour name may be given longer to connect: see `YapProximity`.
     func send(
         _ request: YapHTTPRequest,
         to endpoint: YapSyncEndpoint,
@@ -1454,8 +1540,8 @@ public extension YapSyncTransport {
 }
 
 public final class YapPeerSyncClient: Sendable {
-    private let transport: YapSyncTransport
-    private let timeout: TimeInterval
+    let transport: YapSyncTransport
+    let timeout: TimeInterval
 
     public init(transport: YapSyncTransport, timeout: TimeInterval = 8) {
         self.transport = transport
@@ -1480,28 +1566,6 @@ public final class YapPeerSyncClient: Sendable {
         }
         guard ping.isYap else { throw YapPeerSyncError.notYap }
         return ping
-    }
-
-    public func pair(
-        _ endpoint: YapSyncEndpoint,
-        pin: String,
-        deviceName: String,
-        deviceId: String
-    ) async throws -> YapSyncPairResponse {
-        let body = try JSONEncoder().encode(
-            YapSyncPairRequest(pin: pin, deviceName: deviceName, deviceId: deviceId)
-        )
-        let response = try await transport.send(
-            YapHTTPRequest(method: "POST", path: "/v1/pair", body: body),
-            to: endpoint,
-            timeout: timeout
-        )
-        try Self.check(response)
-        guard let paired = try? JSONDecoder().decode(YapSyncPairResponse.self, from: response.body),
-              !paired.token.isEmpty else {
-            throw YapPeerSyncError.badResponse
-        }
-        return paired
     }
 
     public func sync(
@@ -1877,7 +1941,7 @@ public final class YapNetworkTransport: YapSyncTransport {
             parameters: Self.parameters(for: endpoint),
             payload: payload,
             timeout: timeout,
-            connectTimeout: YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: timeout)
+            connectTimeout: connectTimeout
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

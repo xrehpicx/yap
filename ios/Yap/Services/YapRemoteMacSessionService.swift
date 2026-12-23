@@ -208,7 +208,16 @@ final class YapRemoteMacSessionService {
     private let api: YapRemoteMacAPI
     private let poller: YapRemoteMacSessionPoller
     private let activity = YapRemoteMacLiveActivityManager()
-    private var loop: Task<Void, Never>?
+    /// Every few seconds on screen; in the background only while a Mac's session is shown.
+    private lazy var loop = YapRemoteMacPollLoop(
+        isInBackground: { UIApplication.shared.applicationState == .background },
+        showsSession: { [weak self] in
+            guard let self else { return false }
+            return !self.sessions.isEmpty || self.activity.shownSessionID != nil
+        },
+        unansweredRounds: { [weak self] in self?.unansweredRounds ?? 0 },
+        round: { [weak self] in await self?.refresh() }
+    )
     private var isRefreshing = false
     private var refreshAgain = false
     /// The session whose activity shows Quick Catch-Up instead of the latest line.
@@ -230,11 +239,6 @@ final class YapRemoteMacSessionService {
 
     /// A Mac from before all this is asked again this much later, in case it was updated.
     private static let unsupportedPause: TimeInterval = 10 * 60
-    /// In the background (Ambient Listening keeps Yap running there) the Macs are asked
-    /// less often than while Yap is on screen.
-    private static let backgroundInterval: TimeInterval = 15
-    /// The longest wait between two rounds while nobody answers.
-    private static let unansweredInterval: TimeInterval = 60
 
     /// - Parameter api: the one `YapSyncManager` streams over, so where a Mac last
     ///   answered is known to both.
@@ -292,36 +296,16 @@ final class YapRemoteMacSessionService {
         activity.allowStartNow()
         // The Macs are listed before the first of them has answered.
         updateMacStatuses()
-        guard loop == nil else {
+        if loop.isRunning {
             refreshSoon()
-            return
-        }
-        loop = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.refresh()
-                let interval = self.pollInterval
-                try? await Task.sleep(for: .milliseconds(Int(interval * 1000)))
-            }
+        } else {
+            loop.start()
         }
     }
 
     /// No Mac is paired any more.
     func stop() {
-        loop?.cancel()
-        loop = nil
-    }
-
-    private var pollInterval: TimeInterval {
-        var interval = YapRemoteMacTiming.pollInterval(hasActiveSession: !sessions.isEmpty)
-        if UIApplication.shared.applicationState != .active {
-            interval = max(interval, Self.backgroundInterval)
-        }
-        // Twice as long for each round that went unanswered, up to a minute.
-        if unansweredRounds > 0 {
-            interval = min(Self.unansweredInterval, interval * pow(2, Double(min(unansweredRounds, 6))))
-        }
-        return interval
+        loop.stop()
     }
 
     private func refreshSoon() {
@@ -380,6 +364,8 @@ final class YapRemoteMacSessionService {
         adopt(result.sessions)
         updateMacStatuses()
         reconcile()
+        // A button pressed in the background may just have started one: it is followed too.
+        if !sessions.isEmpty { loop.start() }
     }
 
     /// The dismissals the poll just dropped, taken out of what is stored now. The switch

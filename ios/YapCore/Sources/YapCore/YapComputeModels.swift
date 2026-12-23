@@ -187,6 +187,11 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
     /// until they choose: its name decides then (`resolvedIconSymbolName`). It is this
     /// iPhone's own way of telling its Macs apart, and is never sent to the Mac.
     public var iconSymbolName: String?
+    /// Paired over v2: nothing is ever sent to this Mac but encrypted, and it is never paired
+    /// with again any other way.
+    public private(set) var e2eeRequired = false
+    /// The Mac's lasting key, as the pairing proved it.
+    public private(set) var macE2EEPubKey: Data?
 
     public init(
         id: UUID = UUID(),
@@ -237,6 +242,7 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         case id, macName, bonjourServiceName, bonjourDomain, lastHost, port, manualHost, manualPort
         case autoFilledTailscaleHost, pairedAt, lastSyncedAt, capabilities, isPrimarySync, computeEnabled
         case lastWorkingEndpoint, lastServerTime, lastPushedAt, remoteMacId, iconSymbolName
+        case e2eeRequired, macE2EEPubKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,7 +252,8 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         token = ""
         bonjourServiceName = try? c.decodeIfPresent(String.self, forKey: .bonjourServiceName)
         bonjourDomain = try? c.decodeIfPresent(String.self, forKey: .bonjourDomain)
-        lastHost = try? c.decodeIfPresent(String.self, forKey: .lastHost)
+        // One an earlier build kept is no use, and is waited for each time.
+        lastHost = (try? c.decodeIfPresent(String.self, forKey: .lastHost)).flatMap(Self.lasting)
         port = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? YapPeerSyncConstants.defaultPort
         manualHost = try? c.decodeIfPresent(String.self, forKey: .manualHost)
         manualPort = try? c.decodeIfPresent(Int.self, forKey: .manualPort)
@@ -258,13 +265,16 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         capabilities = try? c.decodeIfPresent(YapMacComputeCapabilities.self, forKey: .capabilities)
         isPrimarySync = (try? c.decodeIfPresent(Bool.self, forKey: .isPrimarySync)) ?? false
         computeEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .computeEnabled)) ?? true
-        lastWorkingEndpoint = try? c.decodeIfPresent(YapSyncEndpoint.self, forKey: .lastWorkingEndpoint)
+        lastWorkingEndpoint = (try? c.decodeIfPresent(YapSyncEndpoint.self, forKey: .lastWorkingEndpoint))
+            .flatMap(Self.lasting)
         lastServerTime = (try? c.decodeIfPresent(Double.self, forKey: .lastServerTime)) ?? 0
         lastPushedAt = try? c.decodeIfPresent(Double.self, forKey: .lastPushedAt)
         remoteMacId = try? c.decodeIfPresent(String.self, forKey: .remoteMacId)
         // A record from before the picker has none. One that names a symbol this build
         // does not offer reads as "not chosen" too, and the name decides.
         iconSymbolName = YapDeviceIconCatalog.validated(try? c.decodeIfPresent(String.self, forKey: .iconSymbolName))
+        macE2EEPubKey = try? c.decodeIfPresent(Data.self, forKey: .macE2EEPubKey)
+        e2eeRequired = (try? c.decodeIfPresent(Bool.self, forKey: .e2eeRequired)) ?? (macE2EEPubKey != nil)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -288,6 +298,14 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(lastPushedAt, forKey: .lastPushedAt)
         try c.encodeIfPresent(remoteMacId, forKey: .remoteMacId)
         try c.encodeIfPresent(iconSymbolName, forKey: .iconSymbolName)
+        if e2eeRequired { try c.encode(true, forKey: .e2eeRequired) }
+        try c.encodeIfPresent(macE2EEPubKey, forKey: .macE2EEPubKey)
+    }
+
+    /// This Mac was paired with over v2, and holds `key`. There is no way back from it.
+    public mutating func noteSealedPairing(key: Data) {
+        e2eeRequired = true
+        macE2EEPubKey = key
     }
 
     /// Takes the id a Mac gave for itself. Blank is no id; returns whether it changed.
@@ -374,21 +392,22 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
             }
         }
         // A Mac that is on no network reports no address: its Bonjour name is then the way to
-        // it. One that names the link it was reached over has said nothing that lasts.
-        if let reported = Self.clean(reportedHost), !Self.isLinkLocal(reported) {
-            lastHost = reported
-        }
-        lastWorkingEndpoint = endpoint
+        // it, and the address it had before is not. One that names the link it was reached over
+        // has said nothing that lasts.
+        lastHost = Self.lasting(Self.clean(reportedHost))
+        lastWorkingEndpoint = Self.lasting(endpoint)
         lastServerTime = 0
         lastPushedAt = nil
         lastSyncedAt = nil
     }
 
-    /// `169.254.0.0/16` and `fe80::/10`: good on one link for as long as that link is up.
-    private static func isLinkLocal(_ host: String) -> Bool {
-        let host = host.lowercased()
-        if host.hasPrefix("169.254.") { return true }
-        return host.contains(":") && ["fe8", "fe9", "fea", "feb"].contains { host.hasPrefix($0) }
+    /// `host`, unless it is only good for as long as one link is up.
+    static func lasting(_ host: String?) -> String? {
+        host.flatMap { YapProximity.isLinkLocal($0) ? nil : $0 }
+    }
+
+    static func lasting(_ endpoint: YapSyncEndpoint?) -> YapSyncEndpoint? {
+        endpoint.flatMap { $0.kind == .host && YapProximity.isLinkLocal($0.name) ? nil : $0 }
     }
 
     private static func clean(_ value: String?) -> String? {

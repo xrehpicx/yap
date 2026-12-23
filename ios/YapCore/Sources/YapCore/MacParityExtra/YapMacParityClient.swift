@@ -190,27 +190,23 @@ public struct YapMacParityClient: Sendable {
     private func exchange(
         _ request: YapHTTPRequest, with mac: YapPairedMac, timeout: TimeInterval
     ) async throws -> YapHTTPResponse {
-        let clock = ContinuousClock()
-        let candidates = mac.endpointCandidates()
-        let budget = YapProximity.walkBudget(timeout, trying: candidates, connectTimeout: connectTimeout)
-        let deadline = clock.now.advanced(by: .milliseconds(Int((budget * 1000).rounded())))
-        for address in candidates {
-            try Task.checkCancellation()
-            // Asked for every address: the lock may go on while an earlier one is being tried.
-            try requireUnlocked()
-            let left = clock.now.duration(to: deadline).components
-            let remaining = Double(left.seconds) + Double(left.attoseconds) / 1e18
-            guard remaining > 0 else { throw YapMacParityExtraFailure.timeout }
-            do {
-                return try await transport.send(
-                    request, to: address, timeout: remaining, connectTimeout: min(remaining, connectTimeout))
-            } catch {
-                if error is CancellationError { throw error }
-                let failure = YapMacParityExtraFailure(error)
-                guard failure == .unreachable else { throw failure }
-            }
+        do {
+            return try await YapProximity.walk(
+                mac.endpointCandidates(), timeout: timeout, connectTimeout: connectTimeout,
+                isUnreachable: { !($0 is CancellationError) && YapMacParityExtraFailure($0) == .unreachable }
+            ) { address, left, connect in
+                // Asked for every address: the lock may go on while an earlier one is being tried.
+                try requireUnlocked()
+                return try await transport.send(request, to: address, timeout: left, connectTimeout: connect)
+            }.answer
+        } catch YapProximity.WalkFailure.outOfTime {
+            throw YapMacParityExtraFailure.timeout
+        } catch YapProximity.WalkFailure.unreachable {
+            throw YapMacParityExtraFailure.unreachable
+        } catch {
+            if error is CancellationError || error is YapMacParityExtraFailure { throw error }
+            throw YapMacParityExtraFailure(error)
         }
-        throw YapMacParityExtraFailure.unreachable
     }
 }
 

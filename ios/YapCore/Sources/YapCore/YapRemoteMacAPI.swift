@@ -270,34 +270,31 @@ public struct YapRemoteMacAPI: Sendable {
         guard !mac.token.isEmpty else { throw YapComputeFailure.unauthorized }
         let candidates = candidates(for: mac)
         guard !candidates.isEmpty else { throw YapComputeFailure.unreachable }
-        let clock = ContinuousClock()
-        let budget = YapProximity.walkBudget(max(0, timeout), trying: candidates, connectTimeout: connectTimeout)
-        let deadline = clock.now.advanced(by: .milliseconds(Int((budget * 1000).rounded())))
-
-        for endpoint in candidates {
-            try Task.checkCancellation()
-            let left = clock.now.duration(to: deadline)
-            let remaining = Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18
-            // The time for this request is spent, on addresses that did not answer.
-            guard remaining > 0 else { throw YapComputeFailure.timeout }
-            do {
-                let response = try await transport.send(
-                    request,
-                    to: endpoint,
-                    timeout: remaining,
-                    connectTimeout: min(remaining, connectTimeout)
-                )
-                // It answered, even if only to say no: the address is good.
-                routes.remember(endpoint, for: mac.id)
-                return response
-            } catch {
-                if error is CancellationError { throw error }
-                let failure = YapMacComputeAPI.failure(for: error)
-                guard failure == .unreachable else { throw failure }
-                routes.forget(endpoint, for: mac.id)
+        do {
+            let reached = try await YapProximity.walk(
+                candidates, timeout: timeout, connectTimeout: connectTimeout,
+                isUnreachable: { !($0 is CancellationError) && YapMacComputeAPI.failure(for: $0) == .unreachable }
+            ) { endpoint, left, connect in
+                do {
+                    return try await transport.send(request, to: endpoint, timeout: left, connectTimeout: connect)
+                } catch {
+                    if !(error is CancellationError), YapMacComputeAPI.failure(for: error) == .unreachable {
+                        routes.forget(endpoint, for: mac.id)
+                    }
+                    throw error
+                }
             }
+            // It answered, even if only to say no: the address is good.
+            routes.remember(reached.endpoint, for: mac.id)
+            return reached.answer
+        } catch YapProximity.WalkFailure.outOfTime {
+            throw YapComputeFailure.timeout
+        } catch YapProximity.WalkFailure.unreachable {
+            throw YapComputeFailure.unreachable
+        } catch {
+            if error is CancellationError { throw error }
+            throw YapMacComputeAPI.failure(for: error)
         }
-        throw YapComputeFailure.unreachable
     }
 
     /// What a Mac answered, or the failure its status stands for. With `privacyLocked` a
@@ -647,6 +644,86 @@ public actor YapRemoteMacSessionPoller {
     public func reset() {
         lastSeen.removeAll()
         lastNote.removeAll()
+    }
+}
+
+/// Runs one round of asking after another, for as long as anyone could see what comes of it.
+///
+/// With Yap on screen that is always. In the background, where a recording can keep Yap running
+/// for hours, it is only while a Mac's session is shown: each round may bring peer-to-peer Wi-Fi
+/// up to look for a Mac by name, on this iPhone and on every Mac around. With nothing shown the
+/// loop ends there, and `start` when Yap comes forward begins it again.
+@MainActor
+public final class YapRemoteMacPollLoop {
+    /// In the background the Macs are asked less often than while Yap is on screen.
+    public static let backgroundInterval: TimeInterval = 15
+    /// The longest wait between two rounds while nobody answers.
+    public static let unansweredInterval: TimeInterval = 60
+
+    private let isInBackground: () -> Bool
+    private let showsSession: () -> Bool
+    private let unansweredRounds: () -> Int
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
+    private let round: () async -> Void
+    private var task: Task<Void, Never>?
+
+    /// - Parameters:
+    ///   - showsSession: a Mac's session is running, as far as is known, or is on the Lock Screen.
+    ///   - unansweredRounds: how many rounds in a row no Mac answered.
+    ///   - round: asks every Mac once.
+    public init(
+        isInBackground: @escaping () -> Bool,
+        showsSession: @escaping () -> Bool,
+        unansweredRounds: @escaping () -> Int,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        round: @escaping () async -> Void
+    ) {
+        self.isInBackground = isInBackground
+        self.showsSession = showsSession
+        self.unansweredRounds = unansweredRounds
+        self.sleep = sleep
+        self.round = round
+    }
+
+    public var isRunning: Bool { task != nil }
+
+    /// Begins with a round, now. Does nothing while it is running.
+    public func start() {
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard let interval = await self.next() else { break }
+                try? await self.sleep(interval)
+            }
+            // Not when it was stopped: another may have been started since.
+            if !Task.isCancelled { self?.task = nil }
+        }
+    }
+
+    public func stop() {
+        task?.cancel()
+        task = nil
+    }
+
+    /// One round, and how long to wait after it. `nil`: there is no point in asking.
+    private func next() async -> TimeInterval? {
+        guard Self.asks(isInBackground: isInBackground(), showsSession: showsSession()) else { return nil }
+        await round()
+        return Self.interval(
+            isInBackground: isInBackground(), showsSession: showsSession(), unansweredRounds: unansweredRounds())
+    }
+
+    public nonisolated static func asks(isInBackground: Bool, showsSession: Bool) -> Bool {
+        !isInBackground || showsSession
+    }
+
+    nonisolated static func interval(isInBackground: Bool, showsSession: Bool, unansweredRounds: Int) -> TimeInterval {
+        var interval = YapRemoteMacTiming.pollInterval(hasActiveSession: showsSession)
+        if isInBackground { interval = max(interval, backgroundInterval) }
+        // Twice as long for each round that went unanswered, up to a minute.
+        guard unansweredRounds > 0 else { return interval }
+        return min(unansweredInterval, interval * pow(2, Double(min(unansweredRounds, 6))))
     }
 }
 

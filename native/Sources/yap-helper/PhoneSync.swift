@@ -314,6 +314,8 @@ struct YapSyncPairResponse: Codable, Equatable, Sendable {
     /// What tells this Mac from another one with the same name. Left out by a Mac from before
     /// it said so.
     var macId: String?
+    /// This Mac's lasting key. Only in an answer to pairing v2, which is sealed.
+    var macE2EEPubKey: Data?
 }
 
 /// `POST /v1/logs` body: diagnostic lines from a paired iPhone, for `iphone.log`.
@@ -788,10 +790,19 @@ struct PhoneSyncPairingCode: Equatable, Sendable {
 
 /// The one pairing code that may be live: six digits, five minutes, one use, five tries.
 final class PhoneSyncPairing: @unchecked Sendable {
+    /// How many times pairing v2 may be started with one code. This Mac cannot see a PIN that
+    /// was mistyped there, only that nothing came of it, so there is room for some.
+    static let maxChallenges = 20
+    /// How many of those may be waiting to be finished. The oldest makes room.
+    static let maxSessions = 4
+
     private struct Active {
+        let id = UUID()
         let pin: String
         let expiresAt: Date
         var failures = 0
+        var challenges = 0
+        var sessions: [PhoneSyncPairV2.MacSession] = []
     }
 
     private let lock = NSLock()
@@ -829,17 +840,79 @@ final class PhoneSyncPairing: @unchecked Sendable {
 
     var isActive: Bool { current != nil }
 
+    /// The live code, for one try at pairing v2. Nil when there is none, or it was tried too often.
+    func beginChallenge() -> (id: UUID, pin: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var code = liveLocked() else { return nil }
+        code.challenges += 1
+        active = code.challenges > Self.maxChallenges ? nil : code
+        return active.map { ($0.id, $0.pin) }
+    }
+
+    /// False when the code ended while the session was being made.
+    func keep(_ session: PhoneSyncPairV2.MacSession, for id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var code = liveLocked(), code.id == id else { return false }
+        code.sessions = code.sessions.suffix(Self.maxSessions - 1) + [session]
+        active = code
+        return true
+    }
+
+    /// The session that `macNonce` names. It is gone after that: it can be finished once.
+    func takeSession(_ macNonce: Data) -> (id: UUID, session: PhoneSyncPairV2.MacSession)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var code = liveLocked(),
+              let index = code.sessions.firstIndex(where: { $0.response.macNonce == macNonce })
+        else { return nil }
+        let session = code.sessions.remove(at: index)
+        active = code
+        return (code.id, session)
+    }
+
+    /// Somebody finished a session of this code without knowing the PIN.
+    func noteFailure(of id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let code = liveLocked(), code.id == id else { return }
+        failLocked(code)
+    }
+
+    /// True once, for the code that is still on show.
+    func redeem(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let code = liveLocked(), code.id == id else { return false }
+        active = nil
+        return true
+    }
+
+    /// The live code was tried over pairing v2. What this Mac answers there is enough to work the
+    /// PIN out from, given time, so the PIN alone gets nobody in any more.
+    var isSpentOnV2: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (liveLocked()?.challenges ?? 0) > 0
+    }
+
+    private func failLocked(_ code: Active) {
+        var code = code
+        code.failures += 1
+        active = code.failures >= PhoneSyncProtocol.maxPinAttempts ? nil : code
+    }
+
     /// True once, for the right code. A wrong guess counts against the code; the fifth ends it.
     func redeem(_ candidate: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard var code = liveLocked() else { return false }
+        guard let code = liveLocked(), code.challenges == 0 else { return false }
         if PhoneSyncCrypto.constantTimeEquals(candidate, code.pin) {
             active = nil
             return true
         }
-        code.failures += 1
-        active = code.failures >= PhoneSyncProtocol.maxPinAttempts ? nil : code
+        failLocked(code)
         return false
     }
 
@@ -864,8 +937,11 @@ struct PhoneSyncDevice: Codable, Equatable, Identifiable, Sendable {
     var pairedAt: Double
     var lastSyncedAt: Double?
     /// The version of sealed sync this iPhone has used. From then on its token alone, sent in
-    /// the clear, gets nobody in. Nil for one that never has: Build 12 and before.
+    /// the clear, gets nobody in. Nil for one that never has: Build 12 and before. One paired
+    /// over v2 has it from the start.
     var e2eeVersion: Int?
+    /// The iPhone's lasting key, from pairing v2.
+    var publicKey: Data?
 
     var id: String { deviceId }
 }
@@ -915,14 +991,18 @@ final class PhoneSyncDeviceStore: @unchecked Sendable {
 
     /// Pairs a device and returns its new token. Pairing the same device again replaces its old
     /// token. Throws when that could not be saved, and then nothing has changed.
-    func pair(deviceId: String, deviceName: String, now: Date = Date()) throws -> String {
+    /// `sealedOnly`: nothing is ever taken from it in the clear.
+    func pair(
+        deviceId: String, deviceName: String, sealedOnly: Bool = false, publicKey: Data? = nil, now: Date = Date()
+    ) throws -> String {
         let token = PhoneSyncCrypto.makeToken()
         lock.lock()
         defer { lock.unlock() }
         var all = try loadLocked().filter { !PhoneSyncText.sameID($0.deviceId, deviceId) }
         all.append(PhoneSyncDevice(
             deviceId: deviceId, deviceName: deviceName, tokenHash: PhoneSyncCrypto.sha256Hex(token),
-            pairedAt: now.timeIntervalSince1970, lastSyncedAt: nil))
+            pairedAt: now.timeIntervalSince1970, lastSyncedAt: nil,
+            e2eeVersion: sealedOnly ? Int(PhoneSyncE2EE.version) : nil, publicKey: publicKey))
         if all.count > PhoneSyncProtocol.maxDevices {
             // Make room by dropping whichever device has been quiet the longest.
             all.sort { ($0.lastSyncedAt ?? $0.pairedAt) < ($1.lastSyncedAt ?? $1.pairedAt) }
@@ -1750,6 +1830,7 @@ struct PhoneSyncHTTPResponse: Equatable, Sendable {
         case 409: return "Conflict"
         case 411: return "Length Required"
         case 413: return "Content Too Large"
+        case 426: return "Upgrade Required"
         case 431: return "Request Header Fields Too Large"
         case 500: return "Internal Server Error"
         case 501: return "Not Implemented"
@@ -2008,6 +2089,11 @@ struct PhoneSyncConnectionInfo: Equatable, Sendable {
     var localHost: String?
     var port: UInt16
     var tailscaleHost: String?
+    /// Between two link-local addresses, as everything over peer-to-peer Wi-Fi is. Anyone close
+    /// by can be at the other end.
+    var isLinkLocal = false
+    /// Over peer-to-peer Wi-Fi, or a link that cannot be told from it: on no network they share.
+    var isPeerToPeer = false
 }
 
 /// Answers every endpoint. Knows nothing about sockets, so tests can drive it directly.
@@ -2054,6 +2140,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// Take nothing in the clear from any paired iPhone, not even one that has never sealed
         /// anything. Off, since Build 12 cannot.
         var requireEncryption = false
+        /// Whether an iPhone that knows the PIN may pair. Nil asks at this Mac, with the match
+        /// code the iPhone shows as well: see `PhoneSyncPairingApprovals`.
+        var approvePairing: (@Sendable (PhoneSyncPairingRequest) async -> Bool)?
     }
 
     let pairing: PhoneSyncPairing
@@ -2082,6 +2171,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let streams: PhoneSyncStreamStore
     /// Which sealed requests have been taken already. See `PhoneSyncE2EEEngine.swift`.
     let sealedWindow = PhoneSyncE2EE.ReplayWindow()
+    let approvals = PhoneSyncPairingApprovals()
+    let identity: PhoneSyncIdentity
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
     init(
@@ -2099,6 +2190,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         self.telemetry = telemetry
         self.pairing = pairing ?? PhoneSyncPairing(now: host.now)
         streams = PhoneSyncStreamStore(now: host.now)
+        identity = PhoneSyncIdentity(url: stateURL.deletingLastPathComponent().appendingPathComponent("phone-sync-identity"))
+        approvals.onChange = { [weak self] in self?.onChange?() }
     }
 
     var macName: String { PhoneSyncText.clean(host.macName(), limit: 64) }
@@ -2111,6 +2204,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         if Self.needsPairedDevice(request.path) || Self.isSealed(request), !devices.isReadable { return Self.devicesUnreadable }
         // Opened, answered by this same function, and the answer sealed.
         if Self.isSealed(request) { return await respondSealed(to: request, connection: connection) }
+        if connection.isPeerToPeer, request.openedFor == nil, Self.needsPairedDevice(request.path) {
+            return Self.needsEncryption
+        }
         switch request.path {
         case "/v1/ping":
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
@@ -2125,6 +2221,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case "/v1/pair":
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             return pair(request, connection: connection)
+        case PhoneSyncPairV2.challengePath:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            return pairChallenge(request)
+        case PhoneSyncPairV2.finishPath:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            return await pairFinish(request, connection: connection)
         case "/v1/sync":
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard let device = authenticate(request) else {
@@ -2271,9 +2373,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return devices.authenticate(token: token)
     }
 
+    /// Pairing as Build 12 and Android do it: the PIN and the token in the clear. For a network
+    /// they are both on, and never for whoever happens to be close by.
     private func pair(_ request: PhoneSyncHTTPRequest, connection: PhoneSyncConnectionInfo) -> PhoneSyncHTTPResponse {
+        guard !connection.isLinkLocal else { return Self.needsPairingV2 }
         let refusal = PhoneSyncHTTPResponse.error(403, "Invalid or expired pairing code")
         guard pairing.isActive else { return refusal }
+        guard !pairing.isSpentOnV2 else { return Self.codeSpentOnV2 }
         guard let body = try? JSONDecoder().decode(YapSyncPairRequest.self, from: request.body),
               let deviceId = PhoneSyncLimits.identifier(body.deviceId)
         else { return .error(400, "Invalid JSON body") }
@@ -2290,9 +2396,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
         }
         Log.info("phone sync: paired a new device")
         onChange?()
-        return .json(200, YapSyncPairResponse(
+        return .json(200, pairResponse(token: token, connection: connection))
+    }
+
+    func pairResponse(token: String, connection: PhoneSyncConnectionInfo) -> YapSyncPairResponse {
+        YapSyncPairResponse(
             token: token, macName: macName, host: connection.localHost ?? host.fallbackHost() ?? "",
-            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection), macId: macId))
+            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection), macId: macId)
     }
 
     /// The Tailscale address to report, and only ever a bare `100.64.0.0/10` address.

@@ -32,6 +32,10 @@ final class YapSyncManager: ObservableObject {
     @Published private(set) var discovered: [YapDiscoveredMac] = []
     @Published private(set) var isBrowsing = false
     @Published private(set) var browseError: String?
+    /// The four digits to compare with the ones on the Mac that is being paired with. Set until
+    /// `answerPairingMatch` is called or the pairing ends.
+    @Published private(set) var pairingMatchCode: String?
+    private var pairingMatchAnswer: YapOneAnswer<Bool>?
     /// The Vibes the paired Mac last sent. `nil` without a Mac, or before a first sync.
     @Published private(set) var macVibes: YapVibesSnapshot?
     @Published private(set) var isRefreshingVibes = false
@@ -142,6 +146,11 @@ final class YapSyncManager: ObservableObject {
         if let primary = loaded.primaryMac, primary.id == loaded.migratedMacID,
            tokens.loadToken(for: primary.id) == nil, let legacy = tokens.loadToken() {
             tokens.saveToken(legacy, for: primary.id)
+        }
+        // Pinned when it was made. Once more here, should the Keychain have lost only the pin: a
+        // Mac paired over v2 is never spoken to in the clear.
+        for mac in loaded.macs where mac.e2eeRequired {
+            if let token = tokens.loadToken(for: mac.id) { try? client.requireSealing(token: token) }
         }
         // A pairing without its Keychain token (restored backup, new phone) cannot sync.
         var cache: [UUID: String] = [:]
@@ -275,17 +284,28 @@ final class YapSyncManager: ObservableObject {
     /// paired after it is an additional Mac, there for compute until it is made the primary.
     /// Pairing again with a Mac that is already paired replaces its token and addresses.
     /// Returns the Mac's id.
+    ///
+    /// Midway `pairingMatchCode` is set, and nothing is kept or sent before
+    /// `answerPairingMatch(true)`.
     @discardableResult
     func pair(with endpoint: YapSyncEndpoint, pin: String) async throws -> UUID {
         let response = try await client.pair(
             endpoint,
             pin: pin,
             deviceName: deviceName,
-            deviceId: state.deviceId
+            deviceId: state.deviceId,
+            tokens: tokens,
+            // One that was paired with over v2 knows it, whatever answers there now.
+            allowsLegacy: !state.macs.contains { $0.e2eeRequired && $0.isReached(at: endpoint) },
+            confirm: { [weak self] code in await self?.confirmPairingMatch(code) ?? false }
         )
         var next = store.loadSyncState()
         next.reconcilePairedMacs()
         let existing = next.pairedMac(named: response.macName, pairedVia: endpoint)
+        guard response.macE2EEPubKey != nil || existing?.e2eeRequired != true else {
+            yapLog(.sync, "pair.downgrade_refused")
+            throw YapPeerSyncError.unauthenticatedRefusal
+        }
         var mac = existing ?? YapPairedMac(macName: response.macName)
         guard tokens.saveToken(response.token, for: mac.id) else {
             yapLog(.sync, "pair.keychain_failed")
@@ -299,6 +319,7 @@ final class YapSyncManager: ObservableObject {
             "tailscale": response.tailscaleHost != nil,
             "primary": becomesPrimary,
             "again": existing != nil,
+            "sealed": response.macE2EEPubKey != nil,
             "macs": next.macs.count + (existing == nil ? 1 : 0)
         ])
 
@@ -308,6 +329,7 @@ final class YapSyncManager: ObservableObject {
         mac.macName = response.macName
         // The Mac's own id for itself, as `/v1/remote/status` reports it too.
         mac.noteRemoteMacId(response.macId)
+        if let key = response.macE2EEPubKey { mac.noteSealedPairing(key: key) }
         mac.notePairing(via: endpoint, reportedHost: response.host, reportedPort: response.port)
         if !becomesPrimary {
             YapTailscaleAutoFill.apply(reported: response.tailscaleHost, port: response.port, mac: &mac)
@@ -353,6 +375,30 @@ final class YapSyncManager: ObservableObject {
             await self?.checkCompute(macID: macID)
         }
         return macID
+    }
+
+    /// Whether the Mac shows the same number as `pairingMatchCode`.
+    func answerPairingMatch(_ same: Bool) {
+        pairingMatchAnswer?.give(same)
+    }
+
+    /// Asks, and waits. No answer is a no, when the pairing ends first.
+    private func confirmPairingMatch(_ code: String) async -> Bool {
+        let answer = YapOneAnswer<Bool>()
+        pairingMatchAnswer?.give(false)
+        pairingMatchAnswer = answer
+        pairingMatchCode = code
+        defer {
+            if pairingMatchAnswer === answer {
+                pairingMatchAnswer = nil
+                pairingMatchCode = nil
+            }
+        }
+        return await withTaskCancellationHandler {
+            await answer.wait()
+        } onCancel: {
+            answer.give(false)
+        }
     }
 
     /// Forgets one paired Mac. When it was the Primary Sync Mac the next one takes over,

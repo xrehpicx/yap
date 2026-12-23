@@ -853,6 +853,8 @@ struct MacPinForm: View {
     @FocusState private var isPinFocused: Bool
     @State private var pin: String = ""
     @State private var isPairing = false
+    /// The number was the same here; the Mac may still be waiting for its own yes.
+    @State private var saysCodesMatch = false
     @State private var errorMessage: String?
     /// Counts the PINs that were refused; each one shakes the field once.
     @State private var refusals = 0
@@ -863,6 +865,9 @@ struct MacPinForm: View {
 
     var body: some View {
         Form {
+            if isPairing, let code = sync.pairingMatchCode {
+                matchSection(code)
+            }
             Section {
                 TextField("000000", text: $pin)
                     .keyboardType(.numberPad)
@@ -895,7 +900,9 @@ struct MacPinForm: View {
                         .foregroundStyle(YapTheme.danger)
                         .accessibilityIdentifier("mac_sync_pin_error")
                 } else if isPairing {
-                    Text("Pairing with \(target.macName)…")
+                    Text(
+                        saysCodesMatch
+                            ? "Choose Pair on \(target.macName) to finish." : "Pairing with \(target.macName)…")
                 } else if !target.pairingActive {
                     Text("On your Mac, open Yap → Settings → iPhone Sync and choose Pair iPhone to show the PIN.")
                 } else {
@@ -929,11 +936,45 @@ struct MacPinForm: View {
             // Otherwise the instructions under the field are what needs reading first.
             isPinFocused = target.pairingActive
         }
+        .onChange(of: sync.pairingMatchCode) { _, code in
+            guard isPairing, let code else { return }
+            // The number is what needs looking at now, not the number pad.
+            isPinFocused = false
+            AccessibilityNotification.Announcement(
+                "Does \(target.macName) show \(code.map(String.init).joined(separator: " "))?").post()
+        }
+        .onDisappear {
+            // Left with the question open: that is not a yes.
+            sync.answerPairingMatch(false)
+        }
+    }
+
+    /// The Mac shows the same four digits, unless somebody between the two is passing them on.
+    private func matchSection(_ code: String) -> some View {
+        Section {
+            Text(code)
+                .font(.system(size: 44, weight: .semibold, design: .monospaced))
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel(code.map(String.init).joined(separator: " "))
+                .accessibilityIdentifier("mac_sync_match_code")
+            Button("Same Number") {
+                saysCodesMatch = true
+                sync.answerPairingMatch(true)
+            }
+            .accessibilityIdentifier("mac_sync_match_yes")
+            Button("Different", role: .destructive) { sync.answerPairingMatch(false) }
+                .accessibilityIdentifier("mac_sync_match_no")
+        } header: {
+            Text("Does \(target.macName) show this number?")
+        } footer: {
+            Text("If it shows another number, or none, somebody nearby may be pretending to be your Mac.")
+        }
     }
 
     private func pair() {
         guard isPinComplete, !isPairing else { return }
         isPairing = true
+        saysCodesMatch = false
         errorMessage = nil
         let submitted = pin
         Task {
@@ -946,7 +987,7 @@ struct MacPinForm: View {
                 let wasRefused = error == .unauthorized
                 failed(
                     wasRefused
-                        ? "That PIN didn't match or has expired. Choose Pair iPhone on your Mac for a new one."
+                        ? "That PIN didn't match or has expired. Check it on your Mac, or choose Pair iPhone there for a new one."
                         : (error.errorDescription ?? "Pairing failed. Try again."),
                     clearsPin: wasRefused
                 )

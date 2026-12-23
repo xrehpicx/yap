@@ -43,7 +43,11 @@ struct PhoneSyncSettingsSection: View {
                 }
             }
 
-            if let code = snapshot.pairing, enabled {
+            if let request = snapshot.approval, enabled {
+                PhoneSyncApprovalCard(request: request) { model.onAnswerPairing?(request.id, $0) }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            } else if let code = snapshot.pairing, enabled {
                 PhoneSyncPairingCard(
                     code: code, snapshot: snapshot,
                     onCancel: { model.onCancelPairing?() },
@@ -64,7 +68,7 @@ struct PhoneSyncSettingsSection: View {
                 }
             }
 
-            if enabled, snapshot.pairing == nil, snapshot.isRunning, let port = snapshot.port,
+            if enabled, snapshot.pairing == nil, snapshot.approval == nil, snapshot.isRunning, let port = snapshot.port,
                snapshot.addresses.preferred != nil
             {
                 LabeledContent {
@@ -155,6 +159,43 @@ struct PhoneSyncSettingsSection: View {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
         return "Synced " + formatter.localizedString(for: Date(timeIntervalSince1970: stamp), relativeTo: now)
+    }
+}
+
+/// An iPhone that knows the PIN, and the four digits that say nobody is in between.
+private struct PhoneSyncApprovalCard: View {
+    let request: PhoneSyncPairingRequest
+    let onAnswer: (Bool) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Does \(request.deviceName) show this number?")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("If it shows another one, or you aren’t pairing an iPhone right now, choose Don’t Pair.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Text(request.matchCode)
+                    .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                    .tracking(2)
+                    .foregroundStyle(Palette.ink(scheme))
+                    .accessibilityLabel("Match code \(request.matchCode.map(String.init).joined(separator: " "))")
+                Spacer(minLength: 8)
+                Button("Don’t Pair") { onAnswer(false) }
+                    .buttonStyle(MatteButtonStyle())
+                Button("Pair") { onAnswer(true) }
+                    .buttonStyle(MatteButtonStyle(prominent: true))
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 }
 
