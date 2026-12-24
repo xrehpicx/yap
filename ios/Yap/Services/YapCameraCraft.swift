@@ -63,6 +63,12 @@ final class YapCameraCraft: ObservableObject {
         refreshStage()
     }
 
+    /// The camera is closed. Privacy Lock coming on later finds nothing in memory.
+    deinit {
+        loading?.cancel()
+        YapFilmRecipeStore.forgetDrawn()
+    }
+
     private var recipe: YapFilmRecipe? { store.armed(recipeID) }
 
     func choose(_ id: UUID?) {
@@ -70,10 +76,13 @@ final class YapCameraCraft: ObservableObject {
         refreshStage()
     }
 
-    /// Privacy Lock came on. What is chosen stays chosen.
+    /// Privacy Lock came on. What is chosen stays chosen, and nothing of its table is kept in memory.
     func close() {
         isOpen = false
         isShowingRecipes = false
+        loading?.cancel()
+        if stage != nil { stage = nil }
+        YapFilmRecipeStore.forgetDrawn()
     }
 
     /// - Parameter showsName: the name is asked for, and with it the saved settings whether it may be shown.
@@ -103,18 +112,21 @@ final class YapCameraCraft: ObservableObject {
         refreshStage()
     }
 
-    /// The table is read and set up off the main thread. The photo does not wait for this.
-    private func refreshStage() {
+    /// The table is read and set up off the main thread. The photo does not wait for this. Under Privacy
+    /// Lock there is none, and whoever starts the camera again asks for it again.
+    func refreshStage() {
         loading?.cancel()
-        guard let recipe else {
+        guard let recipe, store.isOpen() else {
             if stage != nil { stage = nil }
+            YapFilmRecipeStore.forgetDrawn()
             return
         }
         loading = Task { [weak self] in
             let grade = await Task.detached(priority: .userInitiated) { YapFilmRecipeStore.grade(recipe) }.value
-            guard !Task.isCancelled else { return }
-            let next = grade.map(YapFilmStage.init)
-            if self?.stage != next { self?.stage = next }
+            guard !Task.isCancelled, let self else { return }
+            // The lock can have come on while it was read.
+            let next = store.isOpen() ? grade.map(YapFilmStage.init) : nil
+            if stage != next { stage = next }
         }
     }
 }

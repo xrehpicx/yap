@@ -172,15 +172,26 @@ final class YapFilmRecipeStore: ObservableObject {
     // MARK: Drawing
 
     /// The last recipe that was drawn, as it was set. The viewfinder and the photo ask for the same one.
+    /// Under Privacy Lock nothing is read, and nothing is kept.
     private final class Drawn: @unchecked Sendable {
         private let lock = NSLock()
         private var table: (file: String, lut: YapCubeLUT)?
         private var last: (recipe: YapFilmRecipe, grade: YapFilmGrade)?
 
-        func grade(_ recipe: YapFilmRecipe, load: () -> YapCubeLUT?) -> YapFilmGrade? {
+        func forget() {
+            lock.withLock { (table, last) = (nil, nil) }
+        }
+
+        func grade(_ recipe: YapFilmRecipe, isOpen: () -> Bool, load: () -> YapCubeLUT?) -> YapFilmGrade? {
             lock.withLock {
+                guard isOpen() else { return nil }
                 if let last, last.recipe == recipe { return last.grade }
-                if table?.file != recipe.cubeFileName { table = load().map { (recipe.cubeFileName, $0) } }
+                if table?.file != recipe.cubeFileName {
+                    let read = load()
+                    // The lock can have come on meanwhile, and what was kept was forgotten before this.
+                    guard isOpen() else { return nil }
+                    table = read.map { (recipe.cubeFileName, $0) }
+                }
                 guard let table else { return nil }
                 let grade = recipe.grade(table.lut)
                 last = (recipe, grade)
@@ -191,10 +202,13 @@ final class YapFilmRecipeStore: ObservableObject {
 
     private nonisolated static let drawn = Drawn()
 
+    /// Privacy Lock came on.
+    nonisolated static func forgetDrawn() { drawn.forget() }
+
     /// `recipe` for the filter. Reads the table's file the first time: not on the main thread. `nil` when
-    /// that is gone.
+    /// that is gone, and under Privacy Lock.
     nonisolated static func grade(_ recipe: YapFilmRecipe) -> YapFilmGrade? {
-        drawn.grade(recipe) {
+        drawn.grade(recipe, isOpen: { YapFilmRecipeAccess.isOpen(.shared) }) {
             file(of: recipe).flatMap { bytes(of: $0, atMost: YapCubeLUT.maxStoredBytes) }.flatMap { YapCubeLUT(stored: $0) }
         }
     }

@@ -541,9 +541,59 @@ final class YapCameraOpticsTests: XCTestCase {
         assertInOrder([".onChange(of: isPrivacyLocked)", "isImporting = false"], in: views)
         // A touch that is refused also takes what is shown away.
         assertInOrder(["!store.isOpen()", "refreshPrivacyLock()", "return false"], in: try block("private func isOpenNow() -> Bool {", in: views))
+        assertInOrder(["Button(\"Delete\"", "guard isOpenNow() else { return }", "store.remove(recipe.id)"], in: views)
+        assertInOrder(
+            ["await store.bringIn(url)", "guard isOpenNow() else { return }", "problem = outcome.message"],
+            in: try block("private func bringIn(_ picked: Result<URL, Error>) {", in: views))
         for asks in ["private func startImport() {", "private func bringIn(_ picked: Result<URL, Error>) {", "private func saveDraft() {", "private func row("] {
             XCTAssertTrue(try block(asks, in: views).contains("isOpenNow()"), asks)
         }
+    }
+
+    func testTheLockTakesTheRecipeOutOfTheViewfinderAndOutOfMemory() throws {
+        let craft = try code("Yap/Services/YapCameraCraft.swift")
+        let close = try block("    func close() {", in: craft)
+        for part in ["loading?.cancel()", "stage = nil", "YapFilmRecipeStore.forgetDrawn()"] { XCTAssertTrue(close.contains(part), part) }
+        XCTAssertTrue(try block("    deinit {", in: craft).contains("YapFilmRecipeStore.forgetDrawn()"), "a closed camera leaves nothing for the lock to find")
+        // Before the table is read, and again before it is shown.
+        assertInOrder(
+            ["guard let recipe, store.isOpen() else {", "YapFilmRecipeStore.forgetDrawn()", "return", "YapFilmRecipeStore.grade(recipe)", "guard !Task.isCancelled", "store.isOpen() ?", "stage = next"],
+            in: try block("    func refreshStage() {", in: craft))
+        XCTAssertEqual(craft.components(separatedBy: "YapFilmRecipeStore.grade(").count - 1, 1)
+
+        let store = try code("Yap/Services/YapFilmRecipeStore.swift")
+        assertInOrder(
+            ["lock.withLock {", "guard isOpen() else { return nil }", "return last.grade", "let read = load()", "guard isOpen() else { return nil }", "table = read.map"],
+            in: try block("func grade(_ recipe: YapFilmRecipe, isOpen: () -> Bool,", in: store))
+        XCTAssertTrue(try block("func forget() {", in: store).contains("(table, last) = (nil, nil)"))
+
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        assertInOrder(
+            ["let stage = craft.stage, !isPrivacyLocked, craft.store.isOpen() else { return nil }", "return stage"],
+            in: try block("private var viewfinderStage: YapFilmStage? {", in: camera))
+        // Whatever starts the camera again brings the recipe back, and the lock going off does.
+        assertInOrder(
+            ["isLockedNow()", "guard !isHeldByPrivacyLock else { return }", "craft.refreshStage()", "camera.start()"],
+            in: try block("private func startCamera() {", in: camera))
+        XCTAssertTrue(try block("private func reopenAfterPrivacyLock() {", in: camera).contains("startCamera()"))
+        XCTAssertTrue(try block(".onChange(of: camera.lockRefusals) {", in: camera).contains("craft.close()"))
+        // The button neither opens anything nor says that something is on.
+        assertInOrder(
+            ["let isOn = !isPrivacyLocked && craft.state(", "guard !isLockedNow() else { return }", "craft.isOpen.toggle()", ".disabled(isPrivacyLocked)"],
+            in: try block("private var craftButton: some View {", in: camera))
+        XCTAssertEqual(camera.components(separatedBy: "craft.isOpen.toggle()").count - 1, 1)
+    }
+
+    func testAPhotoTheLockCameOnOverIsNotDeveloped() throws {
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        assertInOrder(
+            ["darkroom.async {", "guard YapSharedStore.shared.isPrivacyLockConfirmedOff() else {", "hand(over: nil)", "return", "YapFilmDeveloper.develop("],
+            in: try block("private func develop(", in: camera))
+        XCTAssertEqual(camera.components(separatedBy: "YapFilmDeveloper.develop(").count - 1, 1)
+        // One that will not come leaves nothing for the next.
+        assertInOrder(
+            ["takenID = nil", "taken = (nil, nil)", "order = nil", "guard let completion else { return }"],
+            in: try block("private func failPendingPhoto() {", in: camera))
     }
 
     func testNeitherANameNorAFileIsLogged() throws {
@@ -622,6 +672,21 @@ final class YapCameraOpticsTests: XCTestCase {
         let renderer = try code("Yap/Services/YapViewfinderRenderer.swift")
         XCTAssertFalse(renderer.contains("static let shared"))
         XCTAssertTrue(try block("static func dismantleUIView(", in: renderer).contains("tearDown()"))
+        // The right way up, and as large as what it is drawn into.
+        let draw = try block("private func draw(_ picture: CIImage", in: renderer)
+        assertInOrder(
+            ["drawable.texture.width", "CIRenderDestination(mtlTexture: drawable.texture", "destination.isFlipped = true", "destination.colorSpace = space",
+             "context.startTask(", "buffer.present(drawable)"], in: draw)
+        XCTAssertFalse(renderer.contains("context.render("))
+        // The layer's size is the main thread's.
+        XCTAssertFalse(draw.contains("drawableSize"))
+        XCTAssertEqual(renderer.components(separatedBy: "drawableSize = ").count - 1, 1)
+        assertInOrder(["DispatchQueue.main.async", "layer.drawableSize = size", "renderer?.place("], in: try block("    func settle() {", in: renderer))
+        // Frames lie as the sensor does, with whichever camera is connected.
+        assertInOrder(
+            ["defer { leaveFramesAsTheyLie() }", "guard !session.outputs.contains(output)"],
+            in: try block("func attach(to session: AVCaptureSession) {", in: camera))
+        XCTAssertTrue(try block("private func leaveFramesAsTheyLie() {", in: camera).contains("connection.videoRotationAngle = 0"))
         let tap = try code("Yap/Services/YapCameraFrameTap.swift")
         XCTAssertTrue(tap.contains("func listen(_ key: String, _ listener: Listener?)"))
     }

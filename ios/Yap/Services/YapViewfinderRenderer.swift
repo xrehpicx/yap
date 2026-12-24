@@ -19,11 +19,9 @@ protocol YapViewfinderStage: Sendable {
 final class YapViewfinderRenderer: @unchecked Sendable {
     /// How the system's own picture lies.
     struct Placement: Equatable {
-        /// In pixels.
-        var size = CGSize.zero
         /// Clockwise, in degrees.
-        var angle: CGFloat = 0
-        var isMirrored = false
+        var angle: CGFloat
+        var isMirrored: Bool
     }
 
     private let layer: CAMetalLayer
@@ -34,7 +32,7 @@ final class YapViewfinderRenderer: @unchecked Sendable {
 
     private let lock = NSLock()
     private var stage: YapViewfinderStage
-    private var placement = Placement()
+    private var placement: Placement?
     private var isDrawing = false
     private var isOver = false
 
@@ -55,7 +53,8 @@ final class YapViewfinderRenderer: @unchecked Sendable {
         lock.withLock { self.stage = stage }
     }
 
-    func place(_ placement: Placement) {
+    /// `nil` while there is no room for a picture. How large it is, the layer says.
+    func place(_ placement: Placement?) {
         lock.withLock { self.placement = placement }
     }
 
@@ -68,7 +67,7 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     func see(_ sample: CMSampleBuffer) {
         guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
         let job = lock.withLock { () -> (YapViewfinderStage, Placement)? in
-            guard !isOver, !isDrawing, placement.size.width >= 1, placement.size.height >= 1 else { return nil }
+            guard !isOver, !isDrawing, let placement else { return nil }
             isDrawing = true
             return (stage, placement)
         }
@@ -80,18 +79,22 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     }
 
     private func draw(_ picture: CIImage, _ placement: Placement) {
-        let turned = placed(picture, placement)
-        if layer.drawableSize != placement.size { layer.drawableSize = placement.size }
         guard let drawable = layer.nextDrawable(), let buffer = commands.makeCommandBuffer() else { return }
-        context.render(
-            turned, to: drawable.texture, commandBuffer: buffer, bounds: CGRect(origin: .zero, size: placement.size), colorSpace: space
-        )
+        // As large as this one is: the layer can have been given another size since.
+        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+        let destination = CIRenderDestination(mtlTexture: drawable.texture, commandBuffer: buffer)
+        // Core Image counts from the bottom, and the layer shows a texture's first row at the top.
+        destination.isFlipped = true
+        destination.colorSpace = space
+        guard (try? context.startTask(
+            toRender: placed(picture, placement, in: size), from: CGRect(origin: .zero, size: size), to: destination, at: .zero
+        )) != nil else { return }
         buffer.present(drawable)
         buffer.commit()
     }
 
     /// Upright, and as large as it takes to fill the layer, with the middle in the middle.
-    private func placed(_ picture: CIImage, _ placement: Placement) -> CIImage {
+    private func placed(_ picture: CIImage, _ placement: Placement, in size: CGSize) -> CIImage {
         var image = picture
         switch (Int(placement.angle.rounded()) % 360 + 360) % 360 {
         case 90: image = image.oriented(.right)
@@ -102,11 +105,11 @@ final class YapViewfinderRenderer: @unchecked Sendable {
         if placement.isMirrored { image = image.oriented(.upMirrored) }
         let from = image.extent
         guard from.width > 0, from.height > 0 else { return image }
-        let scale = max(placement.size.width / from.width, placement.size.height / from.height)
+        let scale = max(size.width / from.width, size.height / from.height)
         return image
             .transformed(by: CGAffineTransform(translationX: -from.midX, y: -from.midY))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            .transformed(by: CGAffineTransform(translationX: placement.size.width / 2, y: placement.size.height / 2))
+            .transformed(by: CGAffineTransform(translationX: size.width / 2, y: size.height / 2))
     }
 }
 
@@ -171,13 +174,17 @@ final class YapRenderedViewfinderUIView: UIView {
     /// The system's picture is turned in the same pass, before this or after it.
     func settle() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let (angle, isMirrored) = orientation()
+            guard let self, let layer = layer as? CAMetalLayer else { return }
             let scale = window?.screen.scale ?? traitCollection.displayScale
-            renderer?.place(.init(
-                size: CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded()),
-                angle: angle, isMirrored: isMirrored
-            ))
+            let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+            guard size.width >= 1, size.height >= 1 else {
+                renderer?.place(nil)
+                return
+            }
+            // Here and not as a frame is drawn: a layer is changed on the main thread.
+            if layer.drawableSize != size { layer.drawableSize = size }
+            let (angle, isMirrored) = orientation()
+            renderer?.place(.init(angle: angle, isMirrored: isMirrored))
         }
     }
 

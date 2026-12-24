@@ -1068,6 +1068,9 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     /// A photo the camera failed under will not come any more. On the session queue.
     private func failPendingPhoto() {
+        takenID = nil
+        taken = (nil, nil)
+        order = nil
         guard let completion else { return }
         self.completion = nil
         onAccepted = nil
@@ -1287,6 +1290,11 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             return
         }
         darkroom.async {
+            // The lock can have come on since the shutter. Then it is not developed, and not kept either.
+            guard YapSharedStore.shared.isPrivacyLockConfirmedOff() else {
+                hand(over: nil)
+                return
+            }
             hand(over: autoreleasepool { YapFilmDeveloper.develop(any, sensor: taken.sensor, order) } ?? any)
         }
     }
@@ -1324,6 +1332,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         onAccepted = nil
         develop(taken, order, completion)
         taken = (nil, nil)
+        order = nil
     }
 }
 
@@ -1391,6 +1400,8 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     /// Inside a configuration, on the session queue. A camera that will not give frames beside
     /// a movie is left as it is.
     func attach(to session: AVCaptureSession) {
+        // Each time: another camera comes with a connection of its own.
+        defer { leaveFramesAsTheyLie() }
         guard !session.outputs.contains(output) else { return }
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: queue)
@@ -1399,6 +1410,14 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         // No larger than the screen: a page is as easy to find, at a fraction of the work.
         output.automaticallyConfiguresOutputBufferDimensions = false
         output.deliversPreviewSizedOutputBuffers = true
+    }
+
+    /// The front camera of an iPad from 2024 on turns its frames by 180° unless it is told not to. The
+    /// page's corners and the drawn viewfinder both count on a frame that lies as the sensor does.
+    private func leaveFramesAsTheyLie() {
+        guard let connection = output.connection(with: .video), connection.videoRotationAngle != 0,
+              connection.isVideoRotationAngleSupported(0) else { return }
+        connection.videoRotationAngle = 0
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -1891,6 +1910,7 @@ struct YapCameraCaptureView: View {
         // have done already.
         .onChange(of: camera.lockRefusals) {
             camera.codes.purge()
+            craft.close()
             closeForPrivacyLock()
             reopenAfterPrivacyLock()
         }
@@ -1923,6 +1943,8 @@ struct YapCameraCaptureView: View {
     private func startCamera() {
         isHeldByPrivacyLock = isLockedNow()
         guard !isHeldByPrivacyLock else { return }
+        // The lock takes the recipe out of the viewfinder.
+        craft.refreshStage()
         camera.start()
     }
 
@@ -2244,8 +2266,10 @@ struct YapCameraCaptureView: View {
     /// page and a clip are not, and are shown as they will be.
     private var viewfinderStage: YapFilmStage? {
         guard !camera.isRecording, camera.pageOutline == nil, !isScanningPages, camera.isOperable,
-              !YapFilmRecipe.isBypassed(kind: visual.defaultKind, hasPage: false) else { return nil }
-        return craft.stage
+              !YapFilmRecipe.isBypassed(kind: visual.defaultKind, hasPage: false),
+              // The saved settings are read last, and only when there is something to draw.
+              let stage = craft.stage, !isPrivacyLocked, craft.store.isOpen() else { return nil }
+        return stage
     }
 
     @ViewBuilder
@@ -2269,10 +2293,12 @@ struct YapCameraCaptureView: View {
         YapFramelineViewport(width: Double(size.width), height: Double(size.height), isLandscape: size.width > size.height)
     }
 
-    /// The way to Natural, the shapes and the recipes, with a mark while one of them is on.
+    /// The way to Natural, the shapes and the recipes, with a mark while one of them is on. Under Privacy
+    /// Lock it does not say so.
     private var craftButton: some View {
-        let isOn = craft.state(showsName: false).isAnythingOn
+        let isOn = !isPrivacyLocked && craft.state(showsName: false).isAnythingOn
         return Button {
+            guard !isLockedNow() else { return }
             YapHaptics.light()
             isChoosingLook = false
             craft.isOpen.toggle()

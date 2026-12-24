@@ -120,7 +120,10 @@ struct YapFilmRecipePage: View {
                     row(recipe.name, isChosen: craft.recipeID == recipe.id.uuidString) { craft.choose(recipe.id) }
                         .accessibilityIdentifier("film_recipe_row")
                         .swipeActions {
-                            Button("Delete", role: .destructive) { store.remove(recipe.id) }
+                            Button("Delete", role: .destructive) {
+                                guard isOpenNow() else { return }
+                                store.remove(recipe.id)
+                            }
                         }
                 }
                 Button(action: startImport) {
@@ -228,8 +231,8 @@ struct YapFilmRecipePage: View {
         Task { @MainActor in
             let outcome = await store.bringIn(url)
             isReading = false
-            problem = outcome.message
             guard isOpenNow() else { return }
+            problem = outcome.message
             guard case .kept(let id) = outcome else {
                 if problem != nil { YapHaptics.warning() }
                 return
