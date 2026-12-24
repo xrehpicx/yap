@@ -752,7 +752,10 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             info.isSameNetwork = dialed.map { PhoneSyncNetwork.isSameNetwork($0, remote) } ?? false
         }
         // A whole take, a piece of a stream or the end of one: the recognizer or the LLM is asked.
-        let isCompute = PhoneSyncComputeRoute.isWork(request.path) || PhoneSyncParityExtraRoute.isServed(request.path)
+        let isCompute = PhoneSyncComputeRoute.isWork(request.path)
+            || PhoneSyncParityExtraRoute(rawValue: request.path).map {
+                PhoneSyncParityExtraRoute.served.contains($0) && $0.needsCompute
+            } == true
         // Watching or steering this Mac's session: someone is looking at an iPhone, waiting.
         let isRemote = PhoneSyncRemoteRoute.isRemote(request.path)
         // A catch-up recognizes what Ambient has not transcribed yet and then asks the LLM, so

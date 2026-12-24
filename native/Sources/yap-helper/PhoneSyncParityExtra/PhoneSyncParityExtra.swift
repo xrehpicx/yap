@@ -45,10 +45,10 @@ enum PhoneSyncParityExtraRoute: String, CaseIterable, Sendable {
         }
     }
 
-    /// What `PhoneSyncEngine` answers. Only what an iPhone asks for today, and only work on what
-    /// that iPhone sent: nothing here reads this Mac's archive, voiceprints or hooks. The others
-    /// answer 404 until there is something on the iPhone that uses them.
-    static let served: Set<PhoneSyncParityExtraRoute> = [.isolateVoice, .coverArt]
+    /// What `PhoneSyncEngine` answers. Only what an iPhone asks for today: studio compute on
+    /// what the iPhone sent (`.isolateVoice`, `.coverArt`) and E2EE voiceprint sync (`.voiceprints`).
+    /// The others answer 404 until there is something on the iPhone that uses them.
+    static let served: Set<PhoneSyncParityExtraRoute> = [.isolateVoice, .coverArt, .voiceprints]
 
     static func isServed(_ path: String) -> Bool { PhoneSyncParityExtraRoute(rawValue: path).map(served.contains) ?? false }
 

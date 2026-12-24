@@ -478,4 +478,40 @@ final class PassE3WiringTests: XCTestCase {
         XCTAssertEqual(rig.engine.bodyLimit(for: stranger), PhoneSyncProtocol.maxBodyBytes)
         XCTAssertEqual(rig.engine.refusalBeforeBody(for: stranger)?.status, 401)
     }
+
+    func testVoiceprintsSyncGoesThroughSealedEngineAndRespectsTheGate() async throws {
+        // Gated by default (closed): returns 403 even for a paired iPhone.
+        let closedRig = try rig(parity: PhoneSyncParityHost())
+        let closed = try await ask(closedRig, .voiceprints, Data(#"{"records":[]}"#.utf8))
+        XCTAssertEqual(closed.status, 403)
+
+        // Unpaired caller gets 401 and the default small body limit.
+        let stranger = PhoneSyncHTTPRequest(method: "POST", path: PhoneSyncParityExtraRoute.voiceprints.rawValue)
+        XCTAssertEqual(closedRig.engine.bodyLimit(for: stranger), PhoneSyncProtocol.maxBodyBytes)
+        XCTAssertEqual(closedRig.engine.refusalBeforeBody(for: stranger)?.status, 401)
+
+        // Open gate: sealed request succeeds with 200 and gets the 4 MB route body limit.
+        let meetingsRoot = tmp.appendingPathComponent("voiceprints-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: meetingsRoot, withIntermediateDirectories: true)
+        var parity = PhoneSyncParityHost()
+        parity.gate = { .open }
+        parity.log = { _ in }
+        parity.updateVoiceprints = { peer, merge in
+            try PhoneSyncVoiceprintLedger(root: meetingsRoot).update(from: peer, merge)
+        }
+        let openRig = try rig(parity: parity)
+        let paired = PhoneSyncHTTPRequest(
+            method: "POST",
+            path: PhoneSyncParityExtraRoute.voiceprints.rawValue,
+            headers: ["authorization": "Bearer \(openRig.token)"]
+        )
+        XCTAssertEqual(openRig.engine.bodyLimit(for: paired), PhoneSyncParityExtraRoute.voiceprints.maxBodyBytes)
+        XCTAssertEqual(PhoneSyncParityExtraRoute.voiceprints.maxBodyBytes, 4 * 1024 * 1024)
+
+        let ok = try await ask(openRig, .voiceprints, Data(#"{"records":[],"selfProfiles":true}"#.utf8))
+        XCTAssertEqual(ok.status, 200)
+        let reply = try JSONDecoder().decode(PhoneSyncVoiceprintsResponse.self, from: ok.body)
+        XCTAssertTrue(reply.records.isEmpty)
+        XCTAssertEqual(reply.selfProfiles, true)
+    }
 }
