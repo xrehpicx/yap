@@ -21,7 +21,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Read Aloud & LYLA
     case tts, lyla
     // iPhone & Nearby
-    case iphone, computeServers, nearby
+    case iphone, computeServers, nearby, spaces
     // Agents
     case ai, agentContext
     // Appearance & Sound
@@ -41,7 +41,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingSurfaces, .meetingAdvanced: return .meetings
         case .ambient, .subtitles, .trace, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
         case .tts, .lyla: return .voice
-        case .iphone, .computeServers, .nearby: return .devices
+        case .iphone, .computeServers, .nearby, .spaces: return .devices
         case .ai, .agentContext: return .agents
         case .hardwareDeck, .sounds, .homeHeader, .vibesLayout, .feedback: return .appearance
         case .storage, .model, .localllm, .imggen, .resources: return .models
@@ -209,6 +209,8 @@ enum MacSettingsCatalog {
         Entry("general-iphone-compute", .iphone, "Allow iPhone compute offload", "mac compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook"),
         Entry("compute-servers", .computeServers, "Linux compute servers", "linux server gpu nvidia docker self-hosted ollama vllm llama yap server compute offload pair pairing code titles briefs"),
         Entry("meetings-nearby", .nearby, "Nearby Yappers & Voice ID sync", "meetings nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms"),
+        Entry("spaces-host", .spaces, "Host Spaces & Dimensions", "host spaces dimensions ar room pins 3d scan splat share nearby group public"),
+        Entry("spaces-table", .spaces, "Table", "table session dinner together transcript nearby people chime who said what"),
         // Agents
         Entry("ai-skills", .ai, "Coding agents & Yap Skill", "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom advanced hooks"),
         Entry("ambient-agents", .agentContext, "Share rolling 15m context with coding agents", "ambient agent context recent.md coding agents claude codex share rolling 15 minutes"),

@@ -3094,6 +3094,18 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// settles it; one that fails, cannot be loaded or runs out of time hands on to the
     /// next (`YapTranscriptionChain`), so a model that is not there yet can never turn a
     /// dictation into "nothing heard".
+    /// What the owner of this iPhone said at a table: read by their own Mac when they use one for that, and here
+    /// otherwise.
+    func readAtTable(_ samples: [Float], preferred: YapSpeechEngine) async -> String? {
+        // Not while it is being found out whose beacon is near.
+        await ambientWindow.settled()
+        let seconds = Double(samples.count) / YapCaptureBox.sampleRate
+        if case .words(let words) = await transcribeOnPairedMac(YapUtterance(samples: samples, speechDuration: seconds), isMeeting: true) {
+            return words
+        }
+        return await readNote(samples, preferred: preferred)?.text
+    }
+
     /// A voice note that somebody sent, read on this iPhone and nowhere else. Nil when nothing was made out.
     func readNote(_ samples: [Float], preferred: YapSpeechEngine) async -> (text: String, engine: YapSpeechEngine)? {
         guard samples.count >= 1_600 else { return nil }

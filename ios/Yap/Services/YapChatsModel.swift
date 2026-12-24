@@ -9,6 +9,12 @@ enum YapChatsRoute: Hashable {
     case thread(String)
     case info(String)
     case codes(String)
+    /// Spaces nearby and those that are kept.
+    case spaces
+    /// One of them, by its id.
+    case space(String)
+    /// The table: begin one, sit down at one, or the one that is going on.
+    case table
 }
 
 /// Chats in the app: held to Privacy Lock, Ghost Mode and who may see this iPhone.
@@ -26,6 +32,8 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// "Not Now" on the card that asks for it: it is one row from then on.
     @Published private(set) var hasAnsweredNearby: Bool
     @Published private(set) var isGhost = false
+    /// Ghost Mode is about to go on: before the links go, and before anybody is told.
+    var willTurnGhost: () -> Void = {}
     /// Something from another tab, waiting for whom it is to go to.
     @Published var sharing: YapChatDraft?
     /// Something of one's own that is being made ready to go, and how far that is.
@@ -101,7 +109,10 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         // Before anything is started, and in the same turn as it changes.
         app.ghost.$state.sink { [weak self] state in
             guard let self else { return }
-            self.ghostMode.isOn = state.isOn(at: Date())
+            let isOn = state.isOn(at: Date())
+            // Off is for `refresh` to say: this person may be a ghost in My Yapper ID as well.
+            if isOn, !self.ghostMode.isOn { self.willTurnGhost() }
+            self.ghostMode.isOn = isOn
             self.refresh()
         }.store(in: &observations)
         // The contacts, and who may see this iPhone. Published before it is set, so a turn later.
@@ -162,7 +173,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     }
 
     /// The tab is in front.
-    func opened() {
+    func tabOpened() {
         wake()
         lyla.chat.open()
     }
@@ -285,7 +296,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// Her chat, from anywhere: with a question it is asked, and with a draft it waits in the field.
     func showLyla(asking question: String, draft: String) {
         guard !isLockedNow else { return }
-        opened()
+        tabOpened()
         show(YapLyla.id)
         if !question.isEmpty { lyla.chat.ask(question) } else if !draft.isEmpty { thread(YapLyla.card).draft = draft }
     }

@@ -340,6 +340,9 @@ enum YapMeshFrame: Equatable, Sendable {
     case parting(Data)
     /// These pieces of a large file, by their numbers.
     case pieceWant(Data, [UInt32])
+    /// For something else than chats that goes over the same link (`YapMeshAside`): which one, and what it says.
+    /// Never kept and never carried. A Yap from before there were any leaves it alone.
+    case aside(UInt8, Data)
     /// From a later Yap, or for something that this one does not do yet. Left alone.
     case unknown(UInt8)
 
@@ -373,6 +376,7 @@ enum YapMeshFrame: Equatable, Sendable {
         case .keyless: return 20
         case .parting: return 21
         case .pieceWant: return 22
+        case .aside: return 32
         case .unknown(let type): return type
         }
     }
@@ -419,6 +423,9 @@ enum YapMeshFrame: Equatable, Sendable {
             writer.number(index)
             writer.raw(piece)
         case .live(let live): writer.byte(live.rawValue)
+        case .aside(let topic, let data):
+            writer.byte(topic)
+            writer.raw(data)
         case .bye, .done, .unknown: break
         }
         return writer.data
@@ -490,6 +497,7 @@ enum YapMeshFrame: Equatable, Sendable {
             guard count <= Self.maxPieces else { throw YapMesh.Failure.tooLarge }
             self = .pieceWant(id, try (0..<count).map { _ in try reader.number() })
             try reader.end()
+        case 32: self = .aside(try reader.byte(), reader.remaining())
         default: self = .unknown(type)
         }
     }

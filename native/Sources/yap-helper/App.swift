@@ -783,6 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         ResourceUsageMonitor.shared.stop()
+        store?.spaces.stop()
         store?.mesh.stop()
         systemPacks.shutdown()
         fileTranscriber.cancel()
@@ -1081,6 +1082,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         // As during a dictation: what is said into a note is not a moment of Ambient.
         voice.holdsMicrophone = { [weak self] _ in self?.syncAmbientDictationFlag() }
+        let table = store.spaces.voice
+        table.obstacle = { [weak self, weak voice] in
+            if voice?.isRecording == true { return "A voice note is being recorded." }
+            return voice?.obstacle() ?? (self == nil ? "Yap isn’t ready to record yet." : nil)
+        }
+        table.holdsMicrophone = { [weak self] _ in self?.syncAmbientDictationFlag() }
+        store.spaces.follow { [weak voice] samples in await voice?.transcribe(samples)?.text }
+        // Opens nothing by itself: only a Mac that hosts has something to do before somebody looks.
+        store.spaces.settle()
     }
 
     /// `yap speakers`, `yap sync` and Sync History change files this app also keeps in memory.
@@ -3234,8 +3244,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var dictationNames = IsolatedName(vocabulary: [], commands: [])
 
     private func beginRecording(click: Bool = true) {
-        // Dictation wins over a voice note in progress.
+        // Dictation wins over a voice note in progress, and over a table, which goes on when it is over.
         store?.chats.voice.giveWay()
+        store?.spaces.voice.giveWay()
         let sendStart = DictationSendClock.now()
         // The previous paste's watch ends here: one last read, then learn from whatever was fixed.
         editObserver.flush(reason: .nextTake)
@@ -5735,6 +5746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func syncAmbientDictationFlag() {
         if !phase.isIdle { lylaAssistant?.reset() }
         let busy = !phase.isIdle || speaker.isSpeaking || readBackSpanStartUptime != nil || store?.chats.voice.isRecording == true
+            || store?.spaces.voice.isRecording == true
         if busy {
             ambientSearch?.reset()
             if config.meetingQuestionSearch != .off { meetingSearch.reset() }
@@ -5857,6 +5869,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private var ghost: GhostService?
 
+    /// This Mac takes down what its user says at a table.
+    private var isAtTable = false
+
     /// Before Ambient is switched on, so that nothing is recorded that Ghost Mode has no say in.
     @MainActor
     private func setupGhostMode() {
@@ -5867,11 +5882,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         self.ghost = ghost
         store?.ghost = ghost
         store?.mesh.follow(ghost)
+        ghost.onTable = { [weak self] cutoff in self?.store?.spaces.somebodyNearbyIsOut(cutoff != nil, since: cutoff ?? Date()) }
+        store?.spaces.table.onListening = { [weak self] isListening in
+            self?.isAtTable = isListening
+            // A turn later, when whatever changed is done changing.
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.ghostRecordingChanged() } }
+        }
     }
 
     @MainActor
     private func ghostRecordingChanged() {
-        ghost?.recordingChanged(ambient: ambientController.snapshot, isMeetingRecording: meetingController.isRecording)
+        ghost?.recordingChanged(
+            ambient: ambientController.snapshot, isMeetingRecording: meetingController.isRecording, isAtTable: isAtTable)
     }
 
     @objc private func setGhostModeFromMenu(_ sender: NSMenuItem) {
@@ -6481,6 +6503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hookDepth: Int = 0
     ) -> Result<String, Error> {
         store?.chats.voice.giveWay()
+        store?.spaces.voice.giveWay()
         // A meeting owns the microphone; an unfinished voice sample is dropped, never half-saved.
         if voiceSampleRecorder != nil {
             cancelVoiceSampleRecording(message: "Voice sample cancelled — a meeting started.")

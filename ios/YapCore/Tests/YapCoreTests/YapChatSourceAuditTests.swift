@@ -228,7 +228,7 @@ final class YapChatSourceAuditTests: XCTestCase {
         XCTAssertTrue(send.contains("guard !isLocked, let draft, !isSending else { return }"))
         XCTAssertTrue(try XCTUnwrap(send.components(separatedBy: "chats.send(ready, to: to)").first).contains("guard !isLocked, !isGone else {"))
         let camera = try code("ios/Yap/Views/YapCameraCaptureView.swift")
-        XCTAssertTrue(camera.contains("private var canSendTo: Bool { model.chats.isTabShown && !isPrivacyLocked }"))
+        XCTAssertTrue(camera.contains("private var canSendTo: Bool { model.chats.hasIdentity && !isPrivacyLocked }"))
         XCTAssertTrue(camera.contains("guard canSendTo, !isLockedNow(), let now = visual.moment(moment.id), !now.isLocked else { return }"))
     }
 

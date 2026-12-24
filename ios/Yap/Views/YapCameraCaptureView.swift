@@ -3219,7 +3219,7 @@ struct YapCameraCaptureView: View {
     }
 
     /// There is somebody to send it to, and nothing is locked.
-    private var canSendTo: Bool { model.chats.isTabShown && !isPrivacyLocked }
+    private var canSendTo: Bool { model.chats.hasIdentity && !isPrivacyLocked }
 
     /// The photo is as good as kept: Undo is over, and it goes wherever it is due.
     private func sendTo(_ moment: YapVisualMoment) {

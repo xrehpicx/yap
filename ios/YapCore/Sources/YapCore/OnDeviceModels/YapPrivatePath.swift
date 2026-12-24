@@ -141,7 +141,7 @@ package final class YapPrivateFolder {
     ///
     /// - Parameter protection: the least the file is to have. One that an earlier Yap wrote with less
     ///   is given it now. When that fails it is read all the same, and tried again the next time.
-    func read(_ name: String, protection: Protection? = nil) throws -> Data? {
+    package func read(_ name: String, protection: Protection? = nil) throws -> Data? {
         guard let opened = try openPlainFile(name) else { return nil }
         defer { close(opened) }
         let raised = protection.map { Self.raise(opened, to: $0) } ?? .notNeeded

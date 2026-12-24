@@ -213,6 +213,36 @@ public struct YapMeshConversation: Identifiable, Equatable, Sendable, YapperSecr
     public var card: YapperCard? { if case .person(let card) = address { return card } else { return nil } }
 }
 
+/// Something else than chats, over a link that is up: who said it is as sure as in a chat.
+public struct YapMeshAside: Sendable, YapperSecret {
+    /// The most of one. What is larger goes in pieces.
+    public static let maxBytes = 200_000
+    /// Whom it is for. 1 is the Table Session.
+    public let topic: UInt8
+    public let data: Data
+    public let from: YapMeshNear
+}
+
+/// A device that is linked now.
+public struct YapMeshNear: Equatable, Hashable, Sendable, YapperSecret {
+    public let identity: Data
+    public let device: Data
+    public let kind: YapperDeviceKind
+    /// Another device of one's own.
+    public let isOwn: Bool
+    /// At the same table and not a contact. There are no chats with them.
+    public let isGuest: Bool
+    public var yapperID: String { YapperID.id(of: identity) }
+
+    public init(identity: Data, device: Data, kind: YapperDeviceKind, isOwn: Bool, isGuest: Bool = false) {
+        self.identity = identity
+        self.device = device
+        self.kind = kind
+        self.isOwn = isOwn
+        self.isGuest = isGuest
+    }
+}
+
 /// What the engine is doing. Holds no name and no key.
 public struct YapMeshStatus: Equatable, Sendable {
     public enum Trouble: Equatable, Sendable {
@@ -229,6 +259,8 @@ public struct YapMeshStatus: Equatable, Sendable {
     /// The Yapper IDs of those who have a device linked now, and one's own if it is another device.
     public var linked: Set<String> = []
     public var linkedDevices: Set<Data> = []
+    /// Those devices, and at a table those of its guests, in one order.
+    public var near: [YapMeshNear] = []
     /// What contacts are doing in their chat with this person now, by their Yapper ID.
     public var live: [String: YapMeshLive] = [:]
     /// Contacts whose Yap has no version in common with this one.

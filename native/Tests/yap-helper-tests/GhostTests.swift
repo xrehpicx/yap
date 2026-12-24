@@ -481,6 +481,32 @@ final class GhostTests: XCTestCase {
         XCTAssertFalse(service.isTurningOn)
     }
 
+    /// Somebody nearby in Ghost Mode never stops a table: it is told, and goes on. Their beacon is looked for as long
+    /// as one is going on, also with nothing else being recorded.
+    @MainActor
+    func testATableSessionIsToldAndGoesOn() {
+        let controller = makeController(), radio = GhostFakeTransport(), visitor = GhostFakeTransport(), meeting = MeetingController()
+        let service = GhostService(
+            ambient: controller, meeting: meeting, transport: radio, tokenHashes: { [] }, file: tmp.appendingPathComponent("ghost.json"))
+        var told: [Date?] = []
+        service.onTable = { told.append($0) }
+        var quiet = controller.snapshot
+        quiet.isEnabled = false
+        service.recordingChanged(ambient: quiet, isMeetingRecording: false)
+        XCTAssertFalse(radio.isListening)
+        service.recordingChanged(ambient: quiet, isMeetingRecording: false, isAtTable: true)
+        XCTAssertTrue(radio.isListening)
+        let frame = GhostKeyring(tokenHashes: [String(repeating: "ab", count: 32)])
+        visitor.announce { frame.frame(isActive: true).data }
+        for _ in 0..<3 { visitor.serve.map { _ in radio.meet(visitor) } }
+        XCTAssertEqual(told.count, 1)
+        XCTAssertNotNil(told.first ?? nil, "from when on it counts")
+        XCTAssertFalse(meeting.isGhostPaused, "there is no meeting, and nothing is paused")
+        service.recordingChanged(ambient: quiet, isMeetingRecording: false)
+        XCTAssertFalse(radio.isListening)
+        XCTAssertNil(told.last ?? nil)
+    }
+
     /// Privacy Mute is read anew at the click, before the microphone has closed, and again however it
     /// went on or off.
     @MainActor

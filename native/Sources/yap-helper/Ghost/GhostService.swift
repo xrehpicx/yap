@@ -18,6 +18,10 @@ final class GhostService: ObservableObject {
     /// It was turned on, and macOS or Bluetooth has yet to answer.
     @Published private(set) var isTurningOn = false
 
+    /// A table at this Mac goes on while somebody nearby is in Ghost Mode, and is told, so that it is more careful
+    /// whose words it takes. With the moment from which on that counts, or nil once nobody is any more.
+    var onTable: (Date?) -> Void = { _ in } { didSet { capture.onTable = onTable } }
+
     private let transport: GhostTransport?
     private let session: GhostSession
     private let receiver: GhostReceiver
@@ -105,14 +109,14 @@ final class GhostService: ObservableObject {
     // MARK: - The Recording
 
     /// What is being recorded on this Mac changed. Beacons are only looked for while something is.
-    func recordingChanged(ambient: AmbientRecordingController.Snapshot, isMeetingRecording: Bool) {
+    func recordingChanged(ambient: AmbientRecordingController.Snapshot, isMeetingRecording: Bool, isAtTable: Bool = false) {
         // Also when it goes off by itself.
         if ambient.isPrivacyMuted != isPrivacyMuted {
             isPrivacyMuted = ambient.isPrivacyMuted
             refresh()
         }
         let isAmbientOn = ambient.isEnabled && !ambient.isPrivacyMuted && ambient.phase != .sleeping
-        let isCapturing = isAmbientOn || isMeetingRecording
+        let isCapturing = isAmbientOn || isMeetingRecording || isAtTable
         if isCapturing != self.isCapturing {
             self.isCapturing = isCapturing
             receiver.setCapturing(isCapturing)
@@ -123,6 +127,7 @@ final class GhostService: ObservableObject {
         if receiver.isPaused, isMeetingRecording, !capture.meeting.isGhostPaused {
             capture.meeting.dropWindow(from: Date())
         }
+        if receiver.isPaused, isAtTable { onTable(Date()) }
         publishPause()
         schedule()
     }
@@ -162,6 +167,7 @@ final class GhostService: ObservableObject {
     private final class Capture: GhostCapture {
         let ambient: AmbientRecordingController
         let meeting: MeetingController
+        var onTable: (Date?) -> Void = { _ in }
 
         init(ambient: AmbientRecordingController, meeting: MeetingController) {
             self.ambient = ambient
@@ -181,11 +187,13 @@ final class GhostService: ObservableObject {
         func dropWindow(from cutoff: Date) {
             ambient.dropWindow(from: cutoff)
             meeting.dropWindow(from: cutoff)
+            onTable(cutoff)
         }
 
         func endWindow() {
             ambient.endWindow()
             meeting.endWindow()
+            onTable(nil)
         }
     }
 }

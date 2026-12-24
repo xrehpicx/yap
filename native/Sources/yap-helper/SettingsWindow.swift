@@ -1004,6 +1004,8 @@ final class AppStore: ObservableObject {
     lazy var yapper = YapperDesk(gate: peopleVoices.gate)
     /// Chats with devices nearby. Shut until Privacy Mute can be asked (`MeshDesk.follow(mute:)`).
     lazy var mesh = MeshDesk(gate: peopleVoices.gate, yapper: yapper.model)
+    /// Spaces, their Dimensions and the table, behind the same lock as Chats.
+    lazy var spaces = SpacesDesk(mesh: mesh)
     /// What the Chats tab has open.
     lazy var chats: ChatsModel = {
         let chats = ChatsModel(desk: mesh)
@@ -6329,6 +6331,7 @@ private struct SettingsView: View {
         case .iphone: PhoneSyncSettingsSection(store: store)
         case .computeServers: ComputeServersSettingsSection()
         case .nearby: NearbySettingsSection(store: store)
+        case .spaces: SpacesSettingsSection(store: store)
         case .ai: AISettingsSection(store: store)
         case .agentContext: agentContextSection
         case .hardwareDeck: hardwareDeckSection

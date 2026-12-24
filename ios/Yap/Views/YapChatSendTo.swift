@@ -220,7 +220,7 @@ struct YapSendMeetingInChatButton: View {
     @EnvironmentObject private var model: YapAppModel
 
     var body: some View {
-        if model.chats.isTabShown, !model.settings.privacyLockEnabled, !entry.isLocked, !entry.isRecording, entry.hasTranscript || !entry.notes.isEmpty {
+        if model.chats.hasIdentity, !model.settings.privacyLockEnabled, !entry.isLocked, !entry.isRecording, entry.hasTranscript || !entry.notes.isEmpty {
             Button { model.chats.sharingMeeting = entry } label: { Label("Send in a Chat", systemImage: "bubble.left.and.bubble.right") }
                 .accessibilityIdentifier("send_meeting_in_chat")
         }

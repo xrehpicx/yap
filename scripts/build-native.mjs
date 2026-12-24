@@ -267,10 +267,10 @@ writeFileSync(
   <key>NSCalendarsWriteOnlyAccessUsageDescription</key><string>Yap adds a meeting's scheduled events to Calendar when you click Add to Calendar. Yap can only add events, it cannot read your calendar.</string>
   <key>NSRemindersUsageDescription</key><string>Yap adds selected meeting tasks to your default list. If enabled, Yap automatically adds your tasks and reads and updates completion for linked reminders. Your account may sync this list.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Yap captures system meeting audio alongside your microphone to separate you from remote speakers on this Mac.</string>
-  <key>NSLocalNetworkUsageDescription</key><string>Yap finds your other Macs running Yap nearby so you can sync Voice IDs and record one meeting with several microphones, end-to-end encrypted, syncs with Yap on your paired iPhone, and lets you chat directly with the devices of your contacts. Everything stays on your local network.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Yap finds your other Macs running Yap nearby so you can sync Voice IDs and record one meeting with several microphones, end-to-end encrypted, syncs with Yap on your paired iPhone, lets you chat directly with the devices of your contacts, and shares the Spaces you choose with people nearby. Everything stays on your local network.</string>
   <key>NSLocationUsageDescription</key><string>With Places on, Yap on a MacBook checks once where it is when it wakes or changes networks, so your Ambient timeline can say where a moment happened. Only the place's name is kept, never your position. If Neighbourhood Names is on, a position blurred to about a kilometre is sent to Apple Maps to look up the name.</string>
   <key>NSLocationWhenInUseUsageDescription</key><string>With Places on, Yap on a MacBook checks once where it is when it wakes or changes networks, so your Ambient timeline can say where a moment happened. Only the place's name is kept, never your position. If Neighbourhood Names is on, a position blurred to about a kilometre is sent to Apple Maps to look up the name.</string>
-  <key>NSBonjourServices</key><array><string>_yap-meeting._tcp</string><string>_yap-sync._tcp</string><string>_yap-mesh._tcp</string></array>
+  <key>NSBonjourServices</key><array><string>_yap-meeting._tcp</string><string>_yap-sync._tcp</string><string>_yap-mesh._tcp</string><string>_yap-space._tcp</string></array>
   <key>NSUserActivityTypes</key><array><string>com.yap-dictate.activity.meeting-playback</string></array>
 </dict>
 </plist>

@@ -552,6 +552,10 @@ final class YapAppModel: ObservableObject {
     let yapperSync: YapperAutoSync
     /// Chats with devices nearby. Opens nothing before somebody comes to the tab, or has left Nearby on.
     private(set) lazy var chats = YapChatsModel(app: self)
+    /// Spaces, their Dimensions and the table. Nothing is looked for before somebody opens them.
+    private(set) lazy var spaces = YapSpacesModel(app: self)
+    /// This iPhone takes down what its owner says at a table.
+    @Published var isAtTable = false
     /// The meetings a title is being worked out for.
     @Published private(set) var namingMeetingIDs: Set<UUID> = []
     /// Meetings Yap has tried to name by itself since it was opened. Once each.
@@ -3756,10 +3760,10 @@ final class YapAppModel: ObservableObject {
             self?.sync.settleTime = isWatching ? YapGhostQuarantine.settleTime : 0
             self?.speechService.keepsAmbientAudioForGhost = isWatching
         }
-        ghostObservation = Publishers.CombineLatest(
-            $isAmbientListening.removeDuplicates(), $activeMeeting.map { $0 != nil }.removeDuplicates()
+        ghostObservation = Publishers.CombineLatest3(
+            $isAmbientListening.removeDuplicates(), $activeMeeting.map { $0 != nil }.removeDuplicates(), $isAtTable.removeDuplicates()
         )
-        .map { $0 || $1 }
+        .map { $0 || $1 || $2 }
         .removeDuplicates()
         // A turn later, when whatever changed is done changing.
         .receive(on: DispatchQueue.main)
@@ -6111,6 +6115,8 @@ extension YapAppModel: YapGhostCapture {
     /// and nothing else: what was said before stays as it is, and so does everybody the user knows.
     func dropWindow(from cutoff: Date) {
         let now = Date()
+        // A table goes on for those who sit at it, and is only more careful whose words it takes.
+        if isAtTable { spaces.somebodyNearbyIsOut(true, since: cutoff) }
         isGhostPaused = true
         // Nothing more comes in, nor out of what came in since.
         let heard = Set(speechService.dropAmbientWindow(from: cutoff))
@@ -6138,6 +6144,7 @@ extension YapAppModel: YapGhostCapture {
 
     func endWindow() {
         let now = Date()
+        if isAtTable { spaces.somebodyNearbyIsOut(false, since: now) }
         speechService.endAmbientWindow()
         isGhostPaused = false
         holdMeetingClockForGhost(false, at: now)

@@ -77,6 +77,7 @@ struct YapChatListView: View {
                 if let problem = chats.problem { YapPeopleProblem(text: problem) }
                 trouble
                 if !isPicking {
+                    YapTogetherRow(spaces: model.spaces, session: model.spaces.table.session)
                     if chats.hasIdentity { nearby }
                     if chats.conversations.count > 12 {
                         TextField("Search names", text: $filter).textInputAutocapitalization(.never).autocorrectionDisabled()

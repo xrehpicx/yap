@@ -91,13 +91,14 @@
 	<array>
 		<string>_yap-sync._tcp</string>
 		<string>_yap-mesh._tcp</string>
+		<string>_yap-space._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Yap finds your Mac and your contacts on your local network or nearby, to sync and to chat directly between devices.</string>
+	<string>Yap finds your Mac and your contacts on your local network or nearby, to sync and to chat directly between devices. It also finds Spaces that people nearby share.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Yap reads the meetings about to start to show you a short brief before each one. Your calendar is read on this iPhone, is never changed, and never leaves it.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac. Silent Lip-Reading uses the front camera to follow your lips: that happens on this iPhone, and no picture or video of your face is saved or sent.</string>
+	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac. In Spaces the camera finds the room, so that pins stay where you put them: that happens on this iPhone. Silent Lip-Reading uses the front camera to follow your lips: that happens on this iPhone, and no picture or video of your face is saved or sent.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Yap adds the photos and clips you save to your photo library, and with Save Snaps to Photos turned on every snap you take. Yap never reads your library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

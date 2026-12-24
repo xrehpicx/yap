@@ -187,6 +187,7 @@ final class YapMeshLinkTests: XCTestCase {
             .delivered([YapMesh.randomBytes(16)]), .token(token), .unknown(40), .unknown(200),
             .blobWant(YapMesh.randomBytes(16), from: 8), .blob(YapMesh.randomBytes(16), 3, Data([1, 2])), .blob(YapMesh.randomBytes(16), 0, Data()),
             .blobHave([YapMesh.randomBytes(16)]), .lacking([YapMesh.randomBytes(16)]), .live(.typing),
+            .aside(1, Data([1, 2, 3])), .aside(9, Data()),
         ]
         for frame in frames { XCTAssertEqual(try YapMeshFrame(data: frame.data), frame) }
         XCTAssertThrowsError(try YapMeshFrame(data: Data()))

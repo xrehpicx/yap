@@ -506,6 +506,9 @@ final class YapMeshMailroom {
         return exchange
     }
 
+    /// The other side has shown who it is, and is no contact: nothing of it is written down.
+    func visit(_ peer: YapMeshPeer, over kind: YapMeshTransportKind) -> YapMeshExchange { YapMeshExchange(peer: peer, kind: kind, me: me) }
+
     /// Whatever there is to say now that has not been said over this link.
     func pump(_ exchange: YapMeshExchange) throws -> [YapMeshFrame] {
         guard !exchange.isOver else { return [] }
@@ -622,7 +625,7 @@ final class YapMeshMailroom {
                 exchange.tips = [:]
             case .parting(let data): answer.hasChanged = try takeParting(data, exchange)
             case .pieceWant(let id, let pieces): answer.frames = try handOver(id, pieces.map(Int.init), exchange)
-            case .token, .unknown: break
+            case .token, .aside, .unknown: break
             }
             guard !isLocked() else { throw YapMesh.Failure.locked }
             answer.arrived = arrivals
