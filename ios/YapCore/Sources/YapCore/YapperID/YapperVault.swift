@@ -335,8 +335,8 @@ public final class YapperVault: @unchecked Sendable {
     /// Takes a moment: not on the main thread.
     public func recoveryKit(passphrase: String) throws -> Data {
         let (root, share) = try lock.withLock { () -> (YapperRoot, YapperShare) in
-            let state = try state()
-            let root = try root(of: state.card)
+            let state = try self.state()
+            let root = try self.root(of: state.card)
             return (root, YapperShare(card: state.card!, moves: state.moves))
         }
         let kit = try YapperRecovery.seal(root, share, passphrase: passphrase)
@@ -353,8 +353,8 @@ public final class YapperVault: @unchecked Sendable {
 
     func bundle() throws -> YapperBundle {
         try lock.withLock {
-            let state = try state()
-            let root = try root(of: state.card)
+            let state = try self.state()
+            let root = try self.root(of: state.card)
             try requireUnlocked()
             return YapperBundle(seed: root.seedBytes, card: state.card!, moves: state.moves, book: state.book)
         }
