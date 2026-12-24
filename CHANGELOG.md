@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.93 · Dec 23, 2026
+
+- **Insane-Fast Global & All-Days Ambient Search (macOS + iOS):** Full-text FTS5 search across every day of Ambient Listening, meetings, dictations, photos, and notes with millisecond latency (⌘K global palette and ⌘F all-days Ambient search on Mac; dedicated search across tabs on iPhone), strict fail-closed Privacy Lock & screen-lock enforcement, and zero extension leaks.
+- **Ghost Mode Pack A — Anonymous Nearby "Don't Record Me" Signal Foundation (macOS + iOS):** Cryptographic anonymous Ghost Mode protocol (`YapGhostFrame`, `YapGhostSession`, `YapGhostSettler`) with 50-byte rotating zero-identity frames, hold-and-drop settle windows, fail-closed Privacy Lock enforcement, and cross-platform parity.
+- **Yap for iOS `0.1.87` (Build 23):**
+  - **20 Keyboard Themes, 8 Glide Trails & Per-Button Function Keys:** Twenty curated editorial keyboard themes, eight customizable glide trail styles in eight colors, and independent per-button styling for Space, Delete, and Return — all within strict keyboard extension memory limits.
+  - **Native iOS 26 Gallery, Photo & Video Viewer Overhaul:** Native UIKit zoomable media pager, unified All Photos grid, custom clip transport with audio-session arbitration, integrated Cut & Keep Stickers lifting, soft-delete Undo consistency, and frame-by-frame fail-closed Privacy Lock protection.
+  - **Spotlight, Deep Links, Sync History Unlock & Reply Pad Wiring:** On-device CoreSpotlight indexing for meetings, marks, and whiteboard/slide captures (strictly purged under Privacy Lock), `yap://meeting/<uuid>?t=<sec>` and `yap://moment/<uuid>` deep links, automatic Sync History refresh on unlock and post-sync, encrypted Reach selection transport, and refined Reply Pad topic extraction.
+
 ## 0.1.92 · Dec 23, 2026
 
 - **Yapper ID v1 Foundation & Per-Device Keys (macOS + iOS):** Cryptographic local-first identity (`YapperKeys`, `YapperCard`, `YapperRecovery`, `YapperHandoff`, `YapperPresence`, `YapperBook`) with printable Recovery Kits, sealed local handoff between your paired devices, anonymous rotating Ghost beacons, and strict fail-closed Privacy Lock enforcement.

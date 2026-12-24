@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 23,
+            date: "2026-12-23",
+            headline: "Global & All-Days Ambient Search, 20 Keyboard Themes with Glide Trails & Per-Button Function Keys, Native iOS 26 Gallery & Media Viewer, Ghost Mode Foundation, and Spotlight & Deep-Link Wiring.",
+            highlights: [
+                YapChangelogHighlight("Global & All-Days Ambient Search", "Search every day of Ambient Listening, meetings, photos, and notes in milliseconds with on-device FTS5 indexing and strict fail-closed Privacy Lock enforcement.", category: .ambient),
+                YapChangelogHighlight("20 Keyboard Themes, Glide Trails & Function Keys", "Pick from twenty curated keyboard themes, eight glide trail styles across eight colors, and per-button styling for Space, Delete, and Return.", category: .keyboard),
+                YapChangelogHighlight("Native iOS 26 Gallery & Media Viewer", "Browse an All Photos grid and swipe through a smooth native zoomable photo and clip viewer with integrated sticker lifting and instant Privacy Lock hiding.", category: .capture),
+                YapChangelogHighlight("Ghost Mode Foundation", "Adds the anonymous local-first Ghost Mode protocol foundation with rotating zero-identity frames and settle-window privacy protection.", category: .privacy),
+                YapChangelogHighlight("Spotlight, Deep Links & Sync History Refresh", "Find your meetings, marks, and whiteboards in Search when unlocked, jump straight to exact timestamps via links, and see Sync History refresh automatically on unlock.", category: .meetings)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 22,
             date: "2026-12-23",
             headline: "Yapper ID v1 Foundation with per-device keys, Top 5 Apple SDK Quick Wins (Nod to Keep, Keeper & Smudge Hint, Cut & Keep Stickers, Shelf Tags, Ask the Tape), and 60-minute Mac Voice Clean-Up with dual-attached photo privacy.",
