@@ -107,13 +107,9 @@ final class YapMacStudio: ObservableObject {
         task = Task {
             defer { working = nil }
             do {
-                let audio = await Task.detached(priority: .userInitiated) { () -> YapParityAudio? in
-                    // Weighed before it is read: a long meeting does not fit, and is not loaded to find out.
-                    let size = (try? stored.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? .max
-                    guard size <= YapParityAudio.maxBytes, let data = try? Data(contentsOf: stored.url) else { return nil }
-                    return YapParityAudio(data: data, format: .m4a)
+                let audio = try await Task.detached(priority: .userInitiated) {
+                    try YapParityAudio.contents(of: stored.url, format: .m4a)
                 }.value
-                guard let audio else { throw YapMacParityExtraFailure.tooLarge }
                 let voice = try await client.isolateVoice(audio, transcript: nil, on: mac)
                 guard !Task.isCancelled, app.privacyShutter.isOpen(for: ticket) else { return }
                 let file = FileManager.default.temporaryDirectory
@@ -127,16 +123,7 @@ final class YapMacStudio: ObservableObject {
     }
 
     private static func message(_ error: Error, _ mac: String) -> String {
-        switch error as? YapMacParityExtraFailure {
-        case .tooLarge: return "This recording is over 25 MB"
-        case .busy: return "\(mac) is busy"
-        case .unavailable: return "\(mac) doesn't have the model for this"
-        case .unsupported, .updateRequired(.mac): return "Update Yap on \(mac)"
-        case .updateRequired(.iPhone): return "Update Yap on this iPhone"
-        case .macLocked, .disabled, .notAllowed, .paused: return "\(mac) doesn't allow this right now"
-        case .privacyLocked: return "Privacy Lock is on"
-        default: return "Couldn't reach \(mac)"
-        }
+        (error as? YapMacParityExtraFailure ?? .unreachable).studioMessage(mac: mac)
     }
 }
 

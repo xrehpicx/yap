@@ -22,6 +22,22 @@ public struct YapParityAudio: Equatable, Sendable {
         self.data = data
         self.format = format
     }
+
+    /// The recording in `file`. Throws `tooLarge` past `maxBytes`, weighed before any of it is
+    /// read, and `invalid` for a file that is missing or is not a whole recording in `format`.
+    public static func contents(of file: URL, format: Format) throws -> YapParityAudio {
+        // A URL remembers a size it was asked for: this one is asked afresh.
+        var file = file
+        file.removeAllCachedResourceValues()
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            throw YapMacParityExtraFailure.invalid
+        }
+        guard size <= maxBytes else { throw YapMacParityExtraFailure.tooLarge }
+        guard let data = try? Data(contentsOf: file), let audio = YapParityAudio(data: data, format: format) else {
+            throw YapMacParityExtraFailure.invalid
+        }
+        return audio
+    }
 }
 
 /// Whether bytes are a whole audio file, from its structure and not from its first bytes alone.
@@ -241,22 +257,31 @@ struct YapIsolateVoiceResponse: Decodable {
 }
 
 public extension YapMacParityClient {
-    /// Has `mac` isolate the voices of a recording and transcribe it again.
+    /// Has `mac` isolate the voices of a recording and, when there is a `transcript` to compare
+    /// with, transcribe it again.
+    ///
+    /// A recording here is within the bytes a Mac takes, so with no transcript a Mac that calls
+    /// it too large means how long it runs: one from before `too_long` says so for that too.
     func isolateVoice(
         _ audio: YapParityAudio, transcript: String?, on mac: YapPairedMac
     ) async throws -> YapIsolatedVoice {
-        let answer: YapIsolateVoiceResponse = try await post(
-            .isolateVoice,
-            YapIsolateVoiceRequest(
-                requestId: UUID().uuidString, format: audio.format.rawValue,
-                audioBase64: audio.data.base64EncodedString(), transcript: transcript),
-            to: mac)
+        let answer: YapIsolateVoiceResponse
+        do {
+            answer = try await post(
+                .isolateVoice,
+                YapIsolateVoiceRequest(
+                    requestId: UUID().uuidString, format: audio.format.rawValue,
+                    audioBase64: audio.data.base64EncodedString(), transcript: transcript),
+                to: mac)
+        } catch YapMacParityExtraFailure.tooLarge where transcript == nil {
+            throw YapMacParityExtraFailure.tooLong
+        }
         guard let data = Data(base64Encoded: answer.audioBase64),
               let clean = YapParityAudio(data: data, format: answer.format)
         else { throw YapMacParityExtraFailure.badResponse }
         return YapIsolatedVoice(
-            audio: clean.data, format: clean.format, cleanedTranscript: answer.cleanedTranscript, diff: answer.diff,
-            snrImprovementDb: answer.snrImprovementDb, source: .mac(name: mac.macName))
+            audio: clean.data, format: clean.format, cleanedTranscript: transcript == nil ? nil : answer.cleanedTranscript,
+            diff: answer.diff, snrImprovementDb: answer.snrImprovementDb, source: .mac(name: mac.macName))
     }
 
     /// The same, or this iPhone's own way whenever the Mac is not to be asked or did not manage.

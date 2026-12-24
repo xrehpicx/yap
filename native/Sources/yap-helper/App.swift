@@ -2555,7 +2555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// Voice isolation and cover art for a paired iPhone. The gate is read afresh for every
-    /// request and again before its answer. No hook may be fired: there is no switch for that.
+    /// request and again before its answer. The Ambient Vault and Privacy Mute hold back what reads
+    /// this Mac's own (`worksOnlyOnWhatWasSent`), never work on what the iPhone itself sent. No
+    /// hook may be fired: there is no switch for that.
     private func phoneSyncParityHost() -> PhoneSyncParityHost {
         let ambient = ambientController
         return .live(

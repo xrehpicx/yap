@@ -63,9 +63,10 @@ enum PhoneSyncParityLive {
     /// The recording is read before the model is looked for, so a broken one is `invalid` on every
     /// Mac, and never `unavailable` on some.
     static func isolate(_ audio: PhoneSyncParityAudio) async throws -> PhoneSyncIsolatedVoice {
-        let samples = try samples(of: audio)
+        let samples = try samples(of: audio, maxSeconds: maxMeetingSeconds)
         guard MeetingVoiceIsolator.isModelCached else { throw PhoneSyncParityFailure.unavailable }
-        let clean = try await MeetingVoiceIsolator.shared.enhanceSamples(samples)
+        // An hour of it takes a while: a dictation that starts on this Mac stops it.
+        let clean = try await MeetingVoiceIsolator.shared.enhanceSamples(samples, stopsWhenCancelled: true)
         try Task.checkCancellation()
         guard clean.allSatisfy(\.isFinite) else { throw PhoneSyncParityFailure.unavailable }
         return PhoneSyncIsolatedVoice(
@@ -96,11 +97,12 @@ enum PhoneSyncParityLive {
         return try Data(contentsOf: file)
     }
 
-    /// The most of a meeting that is decoded for its mood: an hour is 230 MB of samples.
-    static let maxMoodSeconds: TimeInterval = 60 * 60
+    /// The longest meeting that is decoded, for its voices or its mood: an hour is 230 MB of
+    /// samples. A dictation's limit (`PhoneSyncAudioDecoder.maxSeconds`) is ten minutes.
+    static let maxMeetingSeconds: TimeInterval = 60 * 60
 
     static func mood(_ job: PhoneSyncMoodJob) async throws -> [PhoneSyncMoodRibbonPoint] {
-        let samples = try samples(of: job.audio, maxSeconds: maxMoodSeconds)
+        let samples = try samples(of: job.audio, maxSeconds: maxMeetingSeconds)
         guard MeetingEmotionAnalyzer.isModelCached else { throw PhoneSyncParityFailure.unavailable }
         let segments = job.turns.map {
             MeetingSegment(speakerId: "S1", start: $0.start, end: $0.end, text: "", channel: .mic)
@@ -179,7 +181,10 @@ enum PhoneSyncParityLive {
                 return moments
             },
             clean: { turns in
-                let context = MeetingVocabularyContext.loadFromDisk()
+                // Without the names of the people whose voices this Mac knows: this answers while the
+                // Ambient Vault is locked too, and those stay here.
+                let context = MeetingVocabularyContext.from(
+                    config: Config.load(), learned: LearnedStore.load(), enrolledSpeakers: [])
                 return turns.map { turn in
                     var turn = turn
                     turn.text = MeetingVocabularyCorrector.correctText(turn.text, context: context)

@@ -143,11 +143,13 @@ actor MeetingVoiceIsolator {
 
     /// Enhances 16 kHz mono `samples` (noise, reverb, and — with a far-end `reference` — echo
     /// removal) and returns a sample-aligned signal of the same length. Throws when the model is
-    /// not on disk and `allowDownload` is false.
+    /// not on disk and `allowDownload` is false, and with `stopsWhenCancelled` a `CancellationError`
+    /// within one block of the task being cancelled.
     func enhanceSamples(
         _ samples: [Float],
         reference: [Float]? = nil,
         allowDownload: Bool = false,
+        stopsWhenCancelled: Bool = false,
         progress: (@Sendable (Double, String) -> Void)? = nil,
         label: String = "Cleaning room audio…"
     ) async throws -> [Float] {
@@ -159,7 +161,8 @@ actor MeetingVoiceIsolator {
         defer { touchIdleEviction() }
         let ref = reference.map { pad($0, to: samples.count) }
         let out = try await enhanceStreaming(
-            manager: manager, mic: samples, reference: ref, progressRange: 0...1, label: label, progress: progress)
+            manager: manager, mic: samples, reference: ref, progressRange: 0...1, label: label,
+            stopsWhenCancelled: stopsWhenCancelled, progress: progress)
         return pad(out, to: samples.count)
     }
 
@@ -184,6 +187,7 @@ actor MeetingVoiceIsolator {
         reference: [Float]?,
         progressRange: ClosedRange<Double>,
         label: String,
+        stopsWhenCancelled: Bool = false,
         progress: (@Sendable (Double, String) -> Void)?
     ) async throws -> [Float] {
         guard !mic.isEmpty else { return [] }
@@ -197,6 +201,7 @@ actor MeetingVoiceIsolator {
         let total = mic.count
 
         while offset < total {
+            if stopsWhenCancelled { try Task.checkCancellation() }
             let end = min(total, offset + blockSamples)
             let count = end - offset
             let micBlock = Array(mic[offset..<end])

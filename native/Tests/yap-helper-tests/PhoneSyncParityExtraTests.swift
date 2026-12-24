@@ -227,21 +227,29 @@ final class PhoneSyncParityExtraTests: XCTestCase {
         XCTAssertFalse(PhoneSyncParityHandler.handles("/v1/sync"))
     }
 
-    func testEveryEndpointIsClosedByVaultPrivacyLockAndByDefault() async {
+    func testWhatReadsThisMacIsClosedByVaultAndPrivacyLockAndEverythingByDefault() async {
+        XCTAssertEqual(
+            PhoneSyncParityExtraRoute.allCases.filter { !$0.worksOnlyOnWhatWasSent },
+            [.search, .voiceprints, .fireHook, .agentPanels])
         for route in PhoneSyncParityExtraRoute.allCases {
             let touched = Box(false)
             var host = openHost()
             host.updateVoiceprints = { _, _ in touched.value = true; return [] }
             host.fireHook = { _ in touched.value = true; return PhoneSyncHookCounts() }
             host.search.meetings = { _ in touched.value = true; return [] }
+            host.panels.list = { _ in touched.value = true; return [] }
             for (gate, expected) in [
                 (PhoneSyncParityGate(computeEnabled: true, vaultLocked: true, privacyLocked: false, hooksPaused: false), "vault_locked"),
                 (PhoneSyncParityGate(computeEnabled: true, vaultLocked: false, privacyLocked: true, hooksPaused: false), "privacy_locked"),
             ] {
                 host.gate = { gate }
                 let response = await send(route, to: PhoneSyncParityHandler(host: host))
-                XCTAssertEqual(response.status, 403, route.rawValue)
-                XCTAssertEqual(code(response), expected)
+                if route.worksOnlyOnWhatWasSent {
+                    XCTAssertEqual(response.status, 200, "\(route.rawValue) \(expected)")
+                } else {
+                    XCTAssertEqual(response.status, 403, route.rawValue)
+                    XCTAssertEqual(code(response), expected)
+                }
             }
             XCTAssertFalse(touched.value)
             let unwired = await send(route, to: PhoneSyncParityHandler(host: PhoneSyncParityHost()))
@@ -263,17 +271,42 @@ final class PhoneSyncParityExtraTests: XCTestCase {
         }
     }
 
+    /// Both locks on leaves the iPhone's own work alone, and never the switch that allows it.
+    func testTheComputeSwitchStillClosesWorkOnWhatWasSent() async {
+        var host = openHost()
+        host.gate = {
+            PhoneSyncParityGate(computeEnabled: false, vaultLocked: true, privacyLocked: true, hooksPaused: true)
+        }
+        let handler = PhoneSyncParityHandler(host: host)
+        for route in PhoneSyncParityExtraRoute.allCases {
+            let response = await send(route, to: handler)
+            XCTAssertEqual(code(response), route.worksOnlyOnWhatWasSent ? "disabled" : "vault_locked", route.rawValue)
+        }
+    }
+
     func testAVaultThatLocksDuringTheWorkKeepsTheAnswer() async {
         let gate = Box(PhoneSyncParityGate.open)
         var host = openHost()
         host.gate = { gate.value }
-        host.transcribe = { _ in
+        host.search.meetings = { _ in
             gate.change { $0.vaultLocked = true }
-            return "the secret"
+            return [.init(
+                momentID: "s#1", sessionID: "s", source: .meeting, title: "the secret", snippet: "the secret", timestamp: 60,
+                offsetSeconds: 3, score: 0.5)]
         }
-        let response = await send(.isolateVoice, to: PhoneSyncParityHandler(host: host))
+        let response = await send(.search, to: PhoneSyncParityHandler(host: host))
         XCTAssertEqual(code(response), "vault_locked")
         XCTAssertFalse(String(decoding: response.body, as: UTF8.self).contains("secret"))
+
+        // The iPhone's own recording is nothing of the vault's, whenever it locks.
+        gate.value = .open
+        host.isolateVoice = { _ in
+            gate.change { $0.vaultLocked = true; $0.privacyLocked = true }
+            return PhoneSyncIsolatedVoice(
+                audio: Self.m4a, format: .m4a, samples: [0.1], audioSeconds: 1, snrBeforeDb: 1, snrAfterDb: 2)
+        }
+        let own = await send(.isolateVoice, to: PhoneSyncParityHandler(host: host))
+        XCTAssertEqual(own.status, 200)
     }
 
     func testBodiesOverTheLimitAreRefusedUnread() async {
@@ -425,6 +458,72 @@ final class PhoneSyncParityExtraTests: XCTestCase {
         XCTAssertEqual(answer.cleanedTranscript, "hello world")
         XCTAssertEqual(answer.diff, [.init(op: .equal, text: "hello"), .init(op: .delete, text: "word"), .init(op: .insert, text: "world")])
         XCTAssertEqual(answer.snrImprovementDb, 13.5)
+    }
+
+    func testWithNoTranscriptToCompareNoRecognizerIsAsked() async throws {
+        let asked = Box(0)
+        var host = openHost()
+        host.transcribe = { _ in
+            asked.change { $0 += 1 }
+            throw PhoneSyncParityFailure.unavailable
+        }
+        let handler = PhoneSyncParityHandler(host: host)
+        let body = ["format": "wav", "audioBase64": Self.wav.base64EncodedString()]
+        let answer: PhoneSyncIsolateVoiceResponse = try decode(await send(.isolateVoice, body, to: handler))
+        XCTAssertEqual(asked.value, 0)
+        XCTAssertEqual(Data(base64Encoded: answer.audioBase64), Self.m4a)
+        XCTAssertEqual(answer.cleanedTranscript, "", "there all the same: every iPhone reads the key")
+        XCTAssertEqual(answer.diff, [])
+        XCTAssertEqual(answer.snrImprovementDb, 13.5)
+
+        let compared = await send(.isolateVoice, to: handler)
+        XCTAssertEqual(code(compared), "unavailable", "one that sent its transcript is told it could not be compared")
+        XCTAssertEqual(asked.value, 1)
+    }
+
+    /// Eight kilohertz and eight bits keep a long recording small.
+    private static func silence(seconds: Int) throws -> PhoneSyncParityAudio {
+        let file = wavFile(rate: 8_000, bits: 8, samples: Data(repeating: 0x80, count: seconds * 8_000))
+        return try PhoneSyncParityAudio(format: "wav", base64: file.base64EncodedString())
+    }
+
+    func testAMeetingLongerThanADictationMayBeHasItsVoicesIsolated() async throws {
+        XCTAssertEqual(PhoneSyncParityLive.maxMeetingSeconds, 3_600)
+        // Ten minutes and a second is more than a dictation may be. It is read, and gets as far as
+        // the model, which may not be on this Mac.
+        let meeting = try Self.silence(seconds: 601)
+        XCTAssertThrowsError(try PhoneSyncParityLive.samples(of: meeting)) {
+            XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .tooLong)
+        }
+        XCTAssertEqual(
+            Double(try PhoneSyncParityLive.samples(of: meeting, maxSeconds: PhoneSyncParityLive.maxMeetingSeconds).count),
+            601 * 16_000, accuracy: 1_600)
+        if !MeetingVoiceIsolator.isModelCached {
+            do {
+                _ = try await PhoneSyncParityLive.isolate(meeting)
+                XCTFail("there is no model")
+            } catch {
+                XCTAssertEqual(error as? PhoneSyncParityFailure, .unavailable)
+            }
+        }
+    }
+
+    func testARecordingOverAnHourIsTooLongAndNotTooLarge() async throws {
+        // As an iPhone records one: compressed, and far under 25 MB.
+        let file = root.appendingPathComponent("long.m4a")
+        XCTAssertTrue(MeetingStorageTier.writeCompactAAC(
+            samples16k: [Float](repeating: 0, count: 3_602 * 16_000), to: file))
+        let meeting = try PhoneSyncParityAudio(format: "m4a", base64: Data(contentsOf: file).base64EncodedString())
+        var host = openHost()
+        host.isolateVoice = { _ in try await PhoneSyncParityLive.isolate(meeting) }
+        host.analyzeMood = { try await PhoneSyncParityLive.mood(.init(audio: meeting, turns: $0.turns)) }
+        let handler = PhoneSyncParityHandler(host: host)
+        for route in [PhoneSyncParityExtraRoute.isolateVoice, .moodRibbon] {
+            let response = await send(route, to: handler)
+            XCTAssertEqual(response.status, 413, route.rawValue)
+            XCTAssertEqual(code(response), "too_long", route.rawValue)
+        }
+        XCTAssertEqual(code(PhoneSyncParityFailure.tooLarge.response), "too_large")
     }
 
     func testAudioMustBeWhatItSaysAndWithinItsLimit() {

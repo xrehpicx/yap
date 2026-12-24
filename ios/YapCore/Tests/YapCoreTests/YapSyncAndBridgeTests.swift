@@ -96,7 +96,14 @@ final class YapSyncAndBridgeTests: XCTestCase {
         XCTAssertEqual(Set(wireSnippet.keys), ["id", "trigger", "expansion", "updatedAt", "deleted"])
         XCTAssertEqual(wireSnippet["deleted"] as? Bool, false)
 
-        let wireTurn = try XCTUnwrap((root["ambientTurns"] as? [[String: Any]])?.first)
+        // The key every Mac has been sent stays. What was heard here does not go with it.
+        XCTAssertEqual((root["ambientTurns"] as? [Any])?.count, 0)
+        let body = String(decoding: try JSONEncoder().encode(payload), as: UTF8.self)
+        XCTAssertFalse(body.contains("Lock the scope."))
+        XCTAssertFalse(body.contains("Maya"))
+
+        // A turn as it is on the wire, which is how the Mac's come.
+        let wireTurn = try jsonObject(try JSONEncoder().encode(YapSyncAmbientTurn(turn)))
         XCTAssertEqual(Set(wireTurn.keys), ["id", "speaker", "text", "timestamp", "source"])
         XCTAssertEqual(wireTurn["source"] as? String, "meeting")
         XCTAssertEqual(wireTurn["timestamp"] as? Double, 1_734_600_300)
@@ -335,7 +342,7 @@ final class YapSyncAndBridgeTests: XCTestCase {
         XCTAssertTrue(settings.activeSnippets.isEmpty)
     }
 
-    func testIncrementalPayloadSendsOnlyNewDictationsAndTurns() {
+    func testIncrementalPayloadSendsOnlyNewDictationsAndNeverTurns() {
         let snapshot = YapSyncSnapshot(
             history: [
                 YapDictationItem(id: idA, rawText: "old", formattedText: "Old.", createdAt: Date(timeIntervalSince1970: 100)),
@@ -350,7 +357,7 @@ final class YapSyncAndBridgeTests: XCTestCase {
         )
         let full = YapSyncMerger.makePayload(deviceId: "d", deviceName: "n", since: 0, snapshot: snapshot)
         XCTAssertEqual(full.dictations.count, 2)
-        XCTAssertEqual(full.ambientTurns.count, 2)
+        XCTAssertEqual(full.ambientTurns, [], "a Mac keeps no turns of an iPhone's")
 
         let incremental = YapSyncMerger.makePayload(
             deviceId: "d",
@@ -360,7 +367,7 @@ final class YapSyncAndBridgeTests: XCTestCase {
             changedAfter: Date(timeIntervalSince1970: 200)
         )
         XCTAssertEqual(incremental.dictations.map(\.id), [idB.uuidString])
-        XCTAssertEqual(incremental.ambientTurns.map(\.id), [idB.uuidString])
+        XCTAssertEqual(incremental.ambientTurns, [])
         XCTAssertEqual(incremental.vocabulary.count, YapSettings.defaultVocabulary.count, "vocabulary always goes in full")
         XCTAssertEqual(incremental.since, 250)
     }

@@ -900,7 +900,8 @@ enum PhoneSyncMediaFiles {
     ///
     /// A picture that belongs to a meeting and to Ambient is not removed while its meeting is
     /// still on this Mac: Ambient lets go of it (its sidecar no longer says it is Ambient's) and
-    /// the meeting keeps the file. An `ambientPhoto` is Ambient's by what it is, so it goes.
+    /// the meeting keeps the file. The day cover made from it was Ambient's, and is withdrawn. An
+    /// `ambientPhoto` is Ambient's by what it is, so it goes.
     ///
     /// A whiteboard that is only a meeting's and a picture chosen as a day's cover are neither,
     /// so they stay unless their own session is one being forgotten.
@@ -938,8 +939,18 @@ enum PhoneSyncMediaFiles {
                     var kept = record
                     kept.alsoAttachedToAmbient = nil
                     kept.ambientSessionId = nil
+                    if record.dayCoverFileName != nil {
+                        kept.dayCoverFileName = nil
+                        kept.useAsDayCover = false
+                    }
                     if rewrite(kept, in: directory) {
                         pruned.detachedCount += 1
+                        if let cover = record.dayCoverFileName,
+                           PhoneSyncMediaDayCover.withdraw(
+                               fileName: cover, dayKey: record.dateKey, environment: environment)
+                        {
+                            changedDays.insert(record.dateKey)
+                        }
                         continue
                     }
                     // It could not be made the meeting's alone. Forget is kept: it goes.
@@ -968,8 +979,8 @@ enum PhoneSyncMediaFiles {
     ///
     /// A picture that is Ambient's as well stays for Ambient: its sidecar now says it is kept
     /// with Ambient (with the moment it named, if any) and nothing of the meeting. The day cover
-    /// made from it is withdrawn either way: it was made as a meeting's, and a cover that says
-    /// so is one the Ambient Vault would not withhold.
+    /// made from it is withdrawn either way: it was made of the deleted meeting's photo, and one
+    /// an earlier build made does not say it is Ambient's, so the vault would not withhold it.
     @discardableResult
     static func pruneMeeting(id: String, environment: PhoneSyncMediaEnvironment) -> Pruned {
         guard PhoneSyncMedia.sessionComponent(id) != nil,
@@ -1906,9 +1917,12 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
                 cover = PhoneSyncMediaDayCover.apply(
                     image: upload.image, id: upload.id, dayKey: dateKey, caption: upload.caption,
                     capturedAt: upload.capturedAt,
-                    fromAmbient: upload.kind == .ambientPhoto || target.attachment == .ambient,
-                    // The moment the vault asks about: the Ambient one when the photo names one.
-                    ambientSessionId: target.ambientSessionId ?? target.sessionId, environment: environment, now: now)
+                    // A meeting's photo that is Ambient's as well makes an Ambient cover.
+                    fromAmbient: upload.kind == .ambientPhoto || target.attachment == .ambient || target.alsoAmbient,
+                    // The moment the vault asks about, or none until it has an identifier
+                    // (`setAmbientSession`): never the meeting the photo is kept with.
+                    ambientSessionId: target.ambientSession,
+                    environment: environment, now: now)
             }
             let fresh = snapshot.current()
             let current = PhoneSyncMediaTarget.resolve(upload, environment: fresh)

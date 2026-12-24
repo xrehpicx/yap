@@ -25,7 +25,8 @@ import Security
 //
 // All timestamps on the wire are seconds since 1970 as doubles. Merging is idempotent:
 // dictations and ambient turns are unioned by id; vocabulary, snippets and learned
-// corrections are last-write-wins by `updatedAt`, with `deleted` tombstones.
+// corrections are last-write-wins by `updatedAt`, with `deleted` tombstones. Ambient turns
+// go one way, from the Mac to this iPhone.
 
 public enum YapPeerSyncConstants {
     public static let bonjourServiceType = "_yap-sync._tcp"
@@ -351,6 +352,8 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
     public var dictations: [YapSyncDictation]
     public var vocabulary: [YapSyncVocabularyEntry]
     public var snippets: [YapSyncSnippet]
+    /// Always sent empty (`YapSyncMerger.makePayload`): a Mac keeps no turns of an iPhone's. The
+    /// key stays, as every Mac has been sent it.
     public var ambientTurns: [YapSyncAmbientTurn]
     /// New lines of the iPhone's diagnostic log (`YapDiagnosticLog`), oldest first. The Mac
     /// appends them to `~/Library/Logs/yap/iphone.log`. Events only, never anything said.
@@ -824,8 +827,9 @@ public enum YapSyncMerger {
     public static let turnLimit = 500
 
     /// Builds the `POST /v1/sync` body. With `changedAfter == nil` every local record is
-    /// sent (first sync and "Sync Now"); otherwise only dictations and turns created after
-    /// that moment. Vocabulary and snippets are small and always sent in full, tombstones included.
+    /// sent (first sync and "Sync Now"); otherwise only dictations created after that moment.
+    /// Vocabulary and snippets are small and always sent in full, tombstones included. The
+    /// snapshot's turns are left out: a Mac has nowhere to keep them.
     public static func makePayload(
         deviceId: String,
         deviceName: String,
@@ -838,10 +842,6 @@ public enum YapSyncMerger {
             guard let changedAfter else { return true }
             return item.createdAt > changedAfter
         }
-        let turns = snapshot.turns.filter { turn in
-            guard let changedAfter else { return true }
-            return turn.timestamp > changedAfter
-        }
         return YapSyncPayload(
             deviceId: deviceId,
             deviceName: deviceName,
@@ -849,7 +849,6 @@ public enum YapSyncMerger {
             dictations: dictations.map(YapSyncDictation.init),
             vocabulary: snapshot.vocabulary.map(YapSyncVocabularyEntry.init),
             snippets: snapshot.snippets.map(YapSyncSnippet.init),
-            ambientTurns: turns.map(YapSyncAmbientTurn.init),
             diagnosticLogs: diagnosticLogs,
             learnedCorrections: YapLearnedCorrections.outbound(snapshot.learned)
         )
