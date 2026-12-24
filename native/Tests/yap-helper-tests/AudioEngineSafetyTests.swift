@@ -182,20 +182,30 @@ final class AudioEngineSafetyTests: XCTestCase {
         XCTAssertTrue(seen.suffix(cap).allSatisfy { $0.engine?.isRunning == false })
     }
 
-    /// With the queue busy none has been stopped yet, and one that runs is not let go of.
-    func testAnEngineThatHasToGoEarlyIsStoppedFirst() throws {
+    /// With the queue busy none has been stopped yet, and one that runs is not let go of. It is stopped
+    /// on the queue, where it was in line, so a barrier from before it had to go still waits for that.
+    func testAnEngineThatHasToGoEarlyIsStoppedFirstAndInItsTurn() throws {
         let drain = AudioEngineRetirementDrain(label: "com.yap-dictate.test-busy", grace: 60, maxRetained: 1)
         let gate = DispatchSemaphore(value: 0)
         drain.scheduleCleanup { gate.wait() }
-        let (first, _) = try offlineEngine()
-        try safeStart(first)
-        drain.schedule(first)
-        XCTAssertTrue(first.isRunning)
-        drain.schedule(AVAudioEngine())
-        XCTAssertFalse(first.isRunning)
+        weak var retired: AVAudioEngine?
+        var wasRunningAtTheBarrier: Bool?
+        try autoreleasepool {
+            let (first, _) = try offlineEngine()
+            try safeStart(first)
+            retired = first
+            drain.schedule(first)
+            // Where the queue is when a barrier that was asked for now lets go.
+            drain.scheduleCleanup { wasRunningAtTheBarrier = retired?.isRunning ?? false }
+            drain.schedule(AVAudioEngine())
+            XCTAssertTrue(first.isRunning, "not stopped by whoever retires the next one")
+        }
+        XCTAssertEqual(retired?.isRunning, true, "kept until it is stopped")
         XCTAssertEqual(drain.retainedCount, 1)
         gate.signal()
         drain.waitForScheduledReleasesSync()
+        XCTAssertEqual(wasRunningAtTheBarrier, false)
+        XCTAssertNil(retired, "and then let go of, without a grace")
         XCTAssertEqual(drain.retainedCount, 1)
     }
 
@@ -222,6 +232,31 @@ final class AudioEngineSafetyTests: XCTestCase {
             await fulfillment(of: [gone], timeout: 10)
             XCTAssertEqual(drain.retainedCount, 0)
         }
+    }
+
+    /// Without a format there is nothing to play, and so no engine that somebody has to retire.
+    func testTheStreamPlayerMakesNoEngineForAFormatThatIsNone() throws {
+        let drain = AudioEngineRetirementDrain(label: "com.yap-dictate.test-no-format", grace: 60)
+        var made = 0
+        func make() throws -> AVAudioEngine {
+            made += 1
+            let engine = AVAudioEngine()
+            try engine.enableManualRenderingMode(.offline, format: format(24_000), maximumFrameCount: 1024)
+            return engine
+        }
+        for rate in [0, -24_000, Int.max] {
+            XCTAssertThrowsError(try PCMStreamPlayer(sampleRate: rate, engine: try! make(), drain: drain), "\(rate)") {
+                XCTAssertEqual(($0 as NSError).domain, "Speaker")
+            }
+        }
+        XCTAssertEqual(made, 0)
+        drain.waitForScheduledReleasesSync()
+        XCTAssertEqual(drain.retainedCount, 0)
+        // With one there is one engine, and it is retired.
+        _ = try PCMStreamPlayer(sampleRate: 24_000, engine: try! make(), drain: drain)
+        drain.waitForScheduledReleasesSync()
+        XCTAssertEqual(made, 1)
+        XCTAssertEqual(drain.retainedCount, 1)
     }
 
     /// Whoever makes an engine also retires it.

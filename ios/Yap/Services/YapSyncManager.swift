@@ -68,6 +68,8 @@ final class YapSyncManager: ObservableObject {
     private let versions: YapMacVersionCheck
     /// When the Mac was last asked, while the two cannot sync.
     private var versionCheckedAt: Date?
+    /// Goes up with every hold, so that a sync can tell one that came while it was under way.
+    private var holdCount = 0
     /// How long automatic syncs leave it alone after that. "Sync Now" asks at once.
     private static let heldCheckInterval: TimeInterval = 60
 
@@ -648,8 +650,13 @@ final class YapSyncManager: ObservableObject {
         }
         isSyncing = true
         activity = .syncing
+        let holdsBefore = holdCount
         defer {
             isSyncing = false
+            // However this sync ended, a hold that came during it and still stands is what is shown.
+            if holdCount != holdsBefore, let requirement = peerUpdateRequirement {
+                activity = .updateRequired(requirement)
+            }
             if syncAgainWhenDone {
                 syncAgainWhenDone = false
                 requestAutoSync(after: 0.5)
@@ -688,8 +695,10 @@ final class YapSyncManager: ObservableObject {
             var lastError: YapPeerSyncError = .unreachable("")
             var latency = 0
             var status = 0
+            var holdsWhenAsked = holdCount
             for candidate in candidates {
                 var attemptedAt = Date()
+                holdsWhenAsked = holdCount
                 do {
                     // Asked first, with nothing of the user's in it: an older Mac would take in what
                     // it is sent, and nobody would know what it made of it.
@@ -698,6 +707,11 @@ final class YapSyncManager: ObservableObject {
                         guard isStillPrimary(cursor.primaryMac) else { return }
                         if let requirement = versions.note(report?.peer, from: candidate, token: token) {
                             hold(for: requirement)
+                            return
+                        }
+                        // Something else was turned away while this was asked: nothing goes either.
+                        guard holdCount == holdsWhenAsked else {
+                            versions.forget(token: token)
                             return
                         }
                         attemptedAt = Date()
@@ -722,11 +736,17 @@ final class YapSyncManager: ObservableObject {
                         "code": error.diagnosticCode,
                         "ms": Int(Date().timeIntervalSince(attemptedAt) * 1000)
                     ])
+                    versions.forget(token: token)
                     lastError = error
                 }
             }
             guard let response, let reached else { throw lastError }
-            peerUpdateRequirement = nil
+            // A hold from after the Mac was asked is newer than what it said.
+            if holdCount == holdsWhenAsked {
+                peerUpdateRequirement = nil
+            } else {
+                versions.forget(token: token)
+            }
             // The lines count as delivered on a 200 and nothing else.
             if status == 200 {
                 diagnosticLog.markSynced(logs)
@@ -746,6 +766,8 @@ final class YapSyncManager: ObservableObject {
                 "got_learned": response.learnedCorrections?.count
             ])
             apply(response, builtAt: builtAt, reached: reached)
+            // Held meanwhile: nothing more goes there.
+            guard peerUpdateRequirement == nil else { return }
             if logs.hasMore, status == 200 {
                 await uploadLogBacklog(to: reached, token: token, deviceId: cursor.deviceId)
             }
@@ -758,6 +780,8 @@ final class YapSyncManager: ObservableObject {
                 await self?.flushResourceTelemetry(reason: .afterSync, preferred: reached)
             }
         } catch let error as YapPeerSyncError {
+            // It may be restarting as another Yap: photos and the rest ask it again first.
+            versions.forget(token: token)
             yapLog(.sync, "sync.failed", ["code": error.diagnosticCode, "full": full])
             if error == .unauthorized {
                 markNeedsPairing("Your Mac no longer recognises this iPhone. Pair again.")
@@ -767,6 +791,7 @@ final class YapSyncManager: ObservableObject {
                 record(failure: error.errorDescription ?? "Sync failed.")
             }
         } catch {
+            versions.forget(token: token)
             yapLog(.sync, "sync.failed", ["code": YapDiagnosticLog.code(for: error), "full": full])
             record(failure: "Sync failed.")
         }
@@ -779,14 +804,17 @@ final class YapSyncManager: ObservableObject {
             "side": requirement.side == .mac ? "mac" : "iphone", "remote_update": requirement.canTriggerRemoteUpdate
         ])
         versionCheckedAt = Date()
+        holdCount += 1
         peerUpdateRequirement = requirement
-        activity = .updateRequired(requirement)
+        // A sync under way shows it when it ends.
+        if !isSyncing { activity = .updateRequired(requirement) }
     }
 
     /// Something else that was to go to a Mac found that it cannot. About another Mac than the primary
-    /// that is for whoever asked it to tell, and a sync under way finds out for itself.
+    /// that is for whoever asked it to tell. A sync under way may have asked the Mac before it changed,
+    /// so it does not get to undo this.
     private func noteMismatch(_ requirement: YapPeerUpdateRequirement, token: String) {
-        guard !isSyncing, state.isPaired, token == primaryToken else { return }
+        guard state.isPaired, token == primaryToken else { return }
         hold(for: requirement)
     }
 

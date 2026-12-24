@@ -102,8 +102,9 @@ func safeStart(_ engine: AVAudioEngine) throws {
 /// a queue of its own (`AVAudioIOUnit::IOUnitPropertyListener`), and stopping is itself what makes a
 /// headset change route: one of those calls still on its way must find the engine there.
 ///
-/// At most `maxRetained` are kept: a route that changes over and over must not pile them up. One more
-/// than that lets go of the oldest there and then, which has had the longest of its grace.
+/// At most `maxRetained` are kept for that: a route that changes over and over must not pile them up.
+/// One more than that lets go of the oldest, which has had the longest of its grace. One the queue has
+/// not got to is still stopped there, in its turn, so that no barrier passes an engine that runs.
 ///
 /// Before retiring one, stop observing it, then remove its tap, and keep no reference to it.
 ///
@@ -116,7 +117,7 @@ final class AudioEngineRetirementDrain: @unchecked Sendable {
     static let defaultGrace: TimeInterval = 2
     static let defaultMaxRetained = 16
 
-    /// The only place that holds a retired engine. What is scheduled for later knows its `id`.
+    /// This and `evicted` are all that holds a retired engine. What is scheduled for later knows its `id`.
     private struct Retired {
         enum Phase { case waiting, stopping, stopped }
         let id: UInt64
@@ -131,6 +132,8 @@ final class AudioEngineRetirementDrain: @unchecked Sendable {
     private var scheduledReleaseCount = 0
     /// Oldest first.
     private var retired: [Retired] = []
+    /// Out of their grace before they were stopped. Each goes once its turn on the queue has done that.
+    private var evicted: [UInt64: AVAudioEngine] = [:]
     private var nextID: UInt64 = 0
 
     init(
@@ -143,27 +146,35 @@ final class AudioEngineRetirementDrain: @unchecked Sendable {
         self.maxRetained = max(1, maxRetained)
     }
 
-    /// How many engines are being kept.
+    /// How many engines are being kept for their grace.
     var retainedCount: Int { stateLock.withLock { retired.count } }
 
     func schedule(_ engine: AVAudioEngine) {
-        let (id, evicted) = stateLock.withLock { () -> (UInt64, Retired?) in
-            let oldest = retired.count >= maxRetained ? retired.removeFirst() : nil
+        // Handed out of the lock before it goes, as in `release`.
+        let last = stateLock.withLock { () -> Retired? in
+            var oldest = retired.count >= maxRetained ? retired.removeFirst() : nil
+            if let waiting = oldest, waiting.phase == .waiting {
+                evicted[waiting.id] = waiting.engine
+                oldest = nil
+            }
             nextID += 1
-            retired.append(Retired(id: nextID, engine: engine))
-            return (nextID, oldest)
+            let id = nextID
+            retired.append(Retired(id: id, engine: engine))
+            // In the same turn, so that whoever finds it here can count on its being stopped.
+            enqueueLocked { [self] in
+                stopRetired(id)
+                queue.asyncAfter(deadline: .now() + grace) { [self] in release(id) }
+            }
+            return oldest
         }
-        // The queue has not got to it: stopped here, since one that runs is not let go of.
-        if let evicted, evicted.phase == .waiting { Self.stop(evicted.engine) }
-        scheduleCleanup { [self] in
-            stopRetired(id)
-            queue.asyncAfter(deadline: .now() + grace) { [self] in release(id) }
-        }
+        withExtendedLifetime(last) {}
     }
 
     private func stopRetired(_ id: UInt64) {
         let engine = stateLock.withLock { () -> AVAudioEngine? in
-            guard let index = retired.firstIndex(where: { $0.id == id }) else { return nil }
+            guard let index = retired.firstIndex(where: { $0.id == id }) else {
+                return evicted.removeValue(forKey: id)
+            }
             retired[index].phase = .stopping
             return retired[index].engine
         }
@@ -195,13 +206,16 @@ final class AudioEngineRetirementDrain: @unchecked Sendable {
 
     /// Schedules an arbitrary teardown closure on the serial retirement queue (also used by tests).
     func scheduleCleanup(_ work: @escaping () -> Void) {
-        stateLock.lock()
+        stateLock.withLock { enqueueLocked(work) }
+    }
+
+    /// With `stateLock` held. `work` runs without it.
+    private func enqueueLocked(_ work: @escaping () -> Void) {
         scheduledReleaseCount += 1
         queue.async { [self] in
             work()
             self.completeScheduledRelease()
         }
-        stateLock.unlock()
     }
 
     /// Blocks only while an engine is still being stopped, preserving barrier ordering with zero queue

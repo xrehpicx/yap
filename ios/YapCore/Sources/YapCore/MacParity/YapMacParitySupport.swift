@@ -298,13 +298,17 @@ public struct YapMacParityAPI: Sendable {
     /// after it took the request, so no failure from it is read as "not sent". Find the
     /// address with `reach` first: one it did not find is not sent anything. Whatever goes wrong
     /// from here on is `.ambiguousDelivery`, except what is known to be from before anything was
-    /// sent (`.invalidRequest`, `.cancelled` and `.offline`) and what the Mac turned away for its
-    /// version.
+    /// sent (`.invalidRequest`, `.cancelled`, `.offline` and `.privacyLocked`) and what the Mac turned
+    /// away for its version.
+    ///
+    /// - Parameter privacy: asked right before it goes, in the task that sends it: the lock may have
+    ///   come on while that was waiting to run.
     func postOnce<Body: Encodable, Answer: Decodable>(
         _ path: String,
         body: Body,
         to mac: YapPairedMac,
         at endpoint: YapSyncEndpoint,
+        privacy: @escaping YapMacParityPrivacyCheck,
         timeout: TimeInterval,
         maxResponseBytes: Int,
         as type: Answer.Type
@@ -315,6 +319,7 @@ public struct YapMacParityAPI: Sendable {
         let transport = transport, versions = versions
         let connectTimeout = YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: timeout)
         let answer = await YapComputeOffloader.within(timeout) { () -> Result<YapHTTPResponse, YapMacParityFailure> in
+            if privacy().blocksOffload { return .failure(.privacyLocked) }
             do {
                 return .success(try await versions.deliver(
                     request, to: endpoint, token: mac.token, over: transport,

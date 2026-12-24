@@ -87,7 +87,9 @@ public final class YapMacVersionCheck: @unchecked Sendable {
         lock.withLock { verified = [:] }
     }
 
-    private func forget(token: String) {
+    /// About the Mac of `token`, at every address. For whoever sent it something without `send`, and
+    /// had that fail: it may be back as another Yap.
+    public func forget(token: String) {
         lock.withLock { verified = verified.filter { $0.key.token != token } }
     }
 

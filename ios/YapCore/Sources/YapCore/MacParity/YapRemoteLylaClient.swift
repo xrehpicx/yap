@@ -201,6 +201,7 @@ public actor YapRemoteLylaClient {
             body: YapLylaRequest(requestId: UUID(), command: command, confirmationToken: pending?.token),
             to: mac,
             at: endpoint,
+            privacy: privacy,
             timeout: Self.timeout,
             maxResponseBytes: Self.maxResponseBytes,
             as: YapLylaResponse.self

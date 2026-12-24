@@ -822,13 +822,18 @@ final class PCMStreamPlayer: @unchecked Sendable {
     private let group = DispatchGroup()
     private let drain: AudioEngineRetirementDrain
 
-    /// `engine` and `drain` are for tests, which make no sound.
+    /// `engine` and `drain` are for tests, which make no sound. The engine is made only once the format
+    /// is known to be one: from then on there is something to retire.
     init(
-        sampleRate: Int, engine: AVAudioEngine = AVAudioEngine(), drain: AudioEngineRetirementDrain = .shared
+        sampleRate: Int, engine makeEngine: @autoclosure () -> AVAudioEngine = AVAudioEngine(),
+        drain: AudioEngineRetirementDrain = .shared
     ) throws {
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1) else {
+        guard let rate = AudioNumber.sampleRate(Double(sampleRate)),
+            let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)
+        else {
             throw NSError(domain: "Speaker", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
         }
+        let engine = makeEngine()
         self.format = format
         self.drain = drain
         self.engine = engine

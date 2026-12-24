@@ -43,7 +43,13 @@ final class YapSyncManagerPairingTests: XCTestCase {
             set { lock.withLock { _answer = newValue } }
         }
         var syncs: [YapSyncPayload] { lock.withLock { _syncs } }
-        var onSync: @Sendable () -> Void = {}
+        var onSync: @Sendable () async -> Void = {}
+        /// Takes a sync, and is gone before it has answered.
+        var breaksOff: Bool {
+            get { lock.withLock { _breaksOff } }
+            set { lock.withLock { _breaksOff = newValue } }
+        }
+        private var _breaksOff = false
         private var _updates: [YapMacUpdateReport?] = []
         private var _refusal = Data()
         /// What it says about its version, one answer after another and then the last again. `nil` is
@@ -121,7 +127,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 frame.status = request.path == "/v1/sync" ? status : 404
                 if frame.status == 200 {
                     let payload = try JSONDecoder().decode(YapSyncPayload.self, from: opened.frame.body)
-                    onSync()
+                    await onSync()
+                    if breaksOff { throw YapPeerSyncError.timedOut }
                     var response = answer
                     response.serverTime = Date().timeIntervalSince1970
                     lock.withLock { _syncs.append(payload) }
@@ -405,6 +412,71 @@ final class YapSyncManagerPairingTests: XCTestCase {
         _ = await photos.upload(photo, candidates: [endpoint], token: token)
         await Task.yield()
         XCTAssertNil(manager.peerUpdateRequirement)
+    }
+
+    private func upload(_ versions: YapMacVersionCheck) async -> YapMediaUploadOutcome {
+        await YapVisualMediaClient(
+            transport: YapPhoneSyncE2EETransport(base: mac, pins: pins, identity: phone), versions: versions
+        ).upload(
+            YapMediaUploadRequest(moment: YapVisualMoment(capturedAt: Date(), kind: .whiteboard), jpegData: Data([1])),
+            candidates: [endpoint], token: token
+        ).outcome
+    }
+
+    /// The Mac said that it fits, and then broke off or answered with an error. It may be back as another Yap.
+    func testASyncThatFailsAfterTheMacWasAskedMeansAskingAgain() async throws {
+        for breaksOff in [true, false] {
+            let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+            let manager = launchStrict(versions)
+            mac.updates = [report(.idle, "0.1.90")]
+            (mac.breaksOff, mac.mood) = (false, .sealed(200))
+            await manager.syncNow(full: true)
+            XCTAssertTrue(versions.isVerified(endpoint, token: token))
+
+            if breaksOff { mac.breaksOff = true } else { mac.mood = .sealed(500) }
+            await manager.syncNow(full: true)
+            guard case .failed = manager.activity else { return XCTFail("\(manager.activity)") }
+            XCTAssertFalse(versions.isVerified(endpoint, token: token), "\(breaksOff)")
+
+            mac.updates = [report(.idle, "0.1.89", peer: YapSyncPeerInfo(role: .mac, syncCompatibilityVersion: 1))]
+            let outcome = await upload(versions)
+            XCTAssertEqual(outcome, .updateRequired)
+            XCTAssertFalse(paths().contains("/v1/media"))
+        }
+    }
+
+    /// The Mac is another Yap by the time a photo gets there, with a sync still out that asked before.
+    func testAHoldThatComesDuringASyncOutlivesIt() async throws {
+        for breaksOff in [true, false] {
+            let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+            let manager = launchStrict(versions)
+            let old = report(.idle, "0.1.89", peer: YapSyncPeerInfo(role: .mac, syncCompatibilityVersion: 1))
+            mac.updates = [report(.idle, "0.1.90")]
+            mac.breaksOff = breaksOff
+            mac.onSync = { @MainActor [mac] in
+                mac?.updates = [old]
+                versions.forgetAll()
+                let outcome = await self.upload(versions)
+                XCTAssertEqual(outcome, .updateRequired)
+                await self.settle { manager.peerUpdateRequirement != nil }
+            }
+            await manager.syncNow(full: true)
+            mac.onSync = {}
+            mac.breaksOff = false
+            let requirement = try XCTUnwrap(manager.peerUpdateRequirement, "\(breaksOff)")
+            XCTAssertEqual(requirement.side, .mac)
+            XCTAssertEqual(manager.activity, .updateRequired(requirement), "\(breaksOff)")
+            XCTAssertFalse(versions.isVerified(endpoint, token: token))
+
+            // Held for the syncs after it, until the Mac says that it has changed.
+            let asked = paths().count
+            await manager.syncNow(full: false)
+            XCTAssertEqual(paths().count, asked)
+            mac.updates = [report(.idle, "0.1.90")]
+            await manager.syncNow(full: true)
+            XCTAssertNil(manager.peerUpdateRequirement)
+            XCTAssertEqual(manager.activity, .idle)
+        }
     }
 
     func testTheMacIsUpdatedFromHereAndSyncingGoesOn() async throws {

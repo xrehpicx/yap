@@ -309,6 +309,25 @@ final class YapSyncVersionGateTests: XCTestCase {
         XCTAssertEqual(wire.payloads.count, sent)
     }
 
+    /// A sync does not go through `send`, and says itself that it failed.
+    func testASyncThatFailedMeansThatEverythingAsksAgain() async throws {
+        let wire = Wire(mac), check = strictCheck()
+        wire.answer = Self.saved
+        XCTAssertNil(check.note(mac, from: address, token: "t"))
+        XCTAssertNil(check.note(mac, from: away, token: "t"))
+        XCTAssertNil(check.note(mac, from: address, token: "other"))
+        check.forget(token: "t")
+        XCTAssertFalse(check.isVerified(address, token: "t"))
+        XCTAssertFalse(check.isVerified(away, token: "t"), "one Mac, whatever its address")
+        XCTAssertTrue(check.isVerified(address, token: "other"))
+        wire.peer = oldMac
+        let sent = await YapVisualMediaClient(transport: wire, versions: check).upload(photo, candidates: [address], token: "t")
+        XCTAssertEqual(sent.outcome, .updateRequired)
+        let words = await ask(wire, check)
+        XCTAssertEqual(words, .failure(.updateRequired(.mac)))
+        XCTAssertTrue(wire.payloads.isEmpty)
+    }
+
     private func failure(_ body: () async throws -> Void) async -> YapMacParityExtraFailure? {
         do {
             try await body()
@@ -439,6 +458,41 @@ final class YapSyncVersionGateTests: XCTestCase {
                 XCTAssertEqual(wire.paths, ["/v1/ping", "/v1/update/status"])
             }
         }
+    }
+
+    /// Between the last look at the lock and the sending there is a task that has to get its turn.
+    func testPrivacyLockComingOnBeforeACommandGetsItsTurnStopsIt() async throws {
+        final class Lock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var looks = 0
+            let opensFor: Int
+            init(opensFor: Int) { self.opensFor = opensFor }
+            func look() -> YapMacParityPrivacy {
+                lock.withLock {
+                    looks += 1
+                    return YapMacParityPrivacy(isLocked: looks > opensFor)
+                }
+            }
+        }
+        let target = studio
+        // Looked at when it is asked for, when the Mac was found, and when it goes.
+        for looks in 0...3 {
+            let wire = Wire(mac), lock = Lock(opensFor: looks)
+            wire.answer = { _ in YapHTTPResponse(status: 200, body: Data(#"{"status":"done","summary":"Opened Safari."}"#.utf8)) }
+            let lyla = YapRemoteLylaClient(
+                api: YapMacParityAPI(transport: wire, versions: strictCheck()), privacy: { lock.look() })
+            let state = await lyla.send("open Safari", to: target, fleet: fleet([target]))
+            XCTAssertEqual(state, looks < 3 ? .failed(.privacyLocked) : .done(summary: "Opened Safari."), "\(looks)")
+            XCTAssertEqual(wire.payloads.count, looks < 3 ? 0 : 1, "\(looks)")
+        }
+
+        let wire = Wire(mac), check = strictCheck()
+        XCTAssertNil(check.note(mac, from: address, token: "t"))
+        let answer = await YapMacParityAPI(transport: wire, versions: check).postOnce(
+            YapRemoteLylaClient.path, body: Something(), to: target, at: address,
+            privacy: { YapMacParityPrivacy(isLocked: true) }, timeout: 5, maxResponseBytes: 1_000, as: Something.self)
+        guard case .failure(.privacyLocked) = answer else { return XCTFail("\(answer)") }
+        XCTAssertTrue(wire.paths.isEmpty)
     }
 
     // MARK: Following an update
