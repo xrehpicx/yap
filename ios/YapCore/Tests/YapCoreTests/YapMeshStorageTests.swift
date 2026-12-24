@@ -64,7 +64,7 @@ final class YapMeshStorageTests: XCTestCase {
         let (a, _) = try pair()
         let db = a.room.store.db
         XCTAssertEqual(try db.first("PRAGMA journal_mode") { $0.text(0) }, "wal")
-        for (name, value) in [("secure_delete", 1), ("auto_vacuum", 2), ("foreign_keys", 1), ("synchronous", 1), ("temp_store", 2), ("user_version", 2)] {
+        for (name, value) in [("secure_delete", 1), ("auto_vacuum", 2), ("foreign_keys", 1), ("synchronous", 1), ("temp_store", 2), ("user_version", 3)] {
             XCTAssertEqual(try db.int("PRAGMA \(name)"), Int64(value), name)
         }
     }
@@ -145,7 +145,7 @@ final class YapMeshStorageTests: XCTestCase {
 
     func testAFileOfAnotherVersionIsNotOpened() throws {
         let (a, _) = try pair()
-        try a.room.store.db.execute("PRAGMA user_version = 3")
+        try a.room.store.db.execute("PRAGMA user_version = 4")
         a.room.store.close()
         XCTAssertMeshFailure(.unsupportedVersion, try open(a))
     }

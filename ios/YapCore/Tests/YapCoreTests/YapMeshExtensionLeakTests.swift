@@ -43,7 +43,7 @@ final class YapMeshExtensionLeakTests: XCTestCase {
         }
         // The app's own files of Chats are in the app and nowhere else.
         let files = try Self.chatFiles(root)
-        XCTAssertEqual(files.count, 18)
+        XCTAssertEqual(files.count, 23)
         for file in files.map({ $0.components(separatedBy: "/").last! }) {
             XCTAssertEqual(project.components(separatedBy: "/* \(file) in Sources */,").count - 1, 1, file)
         }

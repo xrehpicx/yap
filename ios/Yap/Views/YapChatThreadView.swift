@@ -37,15 +37,24 @@ struct YapChatThreadView: View {
     @AppStorage("yap.chats.unverified.small") private var isNoteSmall = false
 
     private static let end = "end"
-    private var id: String { thread.contact.yapperID }
-    private var contact: YapperContact? { chats.contact(id) }
-    private var name: String { contact?.name ?? thread.contact.name }
+    private var id: String { thread.address.key }
+    private var group: YapMeshGroup? { thread.group }
+    private var contact: YapperContact? { group == nil ? chats.contact(id) : nil }
+    private var name: String { group?.name ?? contact?.name ?? thread.contact.name }
+    /// Whoever wrote it, as the contacts know them.
+    private func author(_ message: YapMeshMessage) -> String { group == nil ? name : chats.contact(message.author)?.name ?? message.authorName }
     /// Something lies over the chat, and what comes in under it is not seen.
     private var isCovered: Bool { isAttaching || thread.sending != nil || details != nil || viewing != nil }
     private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
-        Group { if isLocked { YapChatsLockedView() } else { page } }
+        Group {
+            if isLocked { YapChatsLockedView() } else {
+                YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken) { page }.ignoresSafeArea(.container)
+                    // Also round the corners of the keyboard.
+                    .background { YapEditorialPalette.canvas.ignoresSafeArea() }
+            }
+        }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .tabBar)
             .toolbar { if !isLocked { bar } }
@@ -70,7 +79,7 @@ struct YapChatThreadView: View {
                         }
                         if thread.hasLoaded, thread.messages.isEmpty { empty }
                         ForEach(YapMeshRow.rows(thread.messages, firstNew: thread.firstNew)) { row($0, place.size, scroller) }
-                        if let live = chats.status.live[id] { typing(live) }
+                        if group == nil, let live = chats.status.live[id] { typing(live) }
                         Color.clear.frame(height: 1).id(Self.end).onAppear { arrivedAtEnd() }.onDisappear { isAtEnd = false }
                     }
                     .padding(.horizontal, 12)
@@ -104,14 +113,18 @@ struct YapChatThreadView: View {
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { thread.sending = nil } } }
             }
         }
-        .sheet(item: $details) { YapChatMessageInfo(message: $0, name: name) }
-        .fullScreenCover(item: $viewing) { YapChatPhotoViewer(message: $0, name: name, thread: thread, chats: chats) }
+        .sheet(item: $details) { YapChatMessageInfo(message: $0, name: author($0)) }
+        .fullScreenCover(item: $viewing) { message in
+            if case .media(let media) = message.body, media.attachment.kind.isFile {
+                YapChatFileViewer(message: message, name: author(message), thread: thread, chats: chats)
+            } else { YapChatPhotoViewer(message: message, name: author(message), thread: thread, chats: chats) }
+        }
         .confirmationDialog(
             asking.map(question) ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
             titleVisibility: .visible, presenting: asking, actions: answers
         ) { asked in
             if case .takeBack = asked {
-                Text("It will be removed from their devices when they’re next in reach. Yap can’t stop a screenshot.")
+                Text("It will be removed from their devices when they’re next in reach. A copy they were allowed to keep stays.")
             }
         }
     }
@@ -137,6 +150,12 @@ struct YapChatThreadView: View {
             .accessibilityLabel("New messages")
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("chat_new_line")
+        case .event(let message, let event):
+            Text(YapMeshWords.line(event, isMine: message.isMine, name: author(message)))
+                .font(.yap(13, relativeTo: .footnote, limit: 2.4)).foregroundStyle(event == .screenshotTaken ? YapEditorialPalette.ochre : Color.secondary)
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity).padding(.horizontal, 24).padding(.vertical, 8)
+                .accessibilityIdentifier("chat_event")
         case .message(let message, let isFirst, let isLast):
             bubble(message, isFirst, isLast, size, scroller).padding(.top, isFirst ? 8 : 2)
             if message.id == thread.messages.last?.id, thread.showsWaitingNote {
@@ -155,14 +174,14 @@ struct YapChatThreadView: View {
         let isGone = isRemoved(message)
         return YapChatSwipeToReply(isOn: !isGone, answer: { thread.answering = message }) {
             YapChatBubble(
-                message: message, name: name, isFirst: isFirst, isLast: isLast,
+                message: message, name: author(message), isFirst: isFirst, isLast: isLast,
                 maxWidth: typeSize.isAccessibilitySize ? size.width - 40 : YapChatMetrics.bubble(size), isFlashing: flashing == message.id,
                 thread: thread, chats: chats, player: player, onOpen: { viewing = $0 }, onQuote: { show($0, scroller) })
                 .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: YapChatMetrics.radius, style: .continuous))
-                .contextMenu { menu(message) }
+                .modifier(YapChatLift(isProtected: !thread.allowsScreenshots, line: YapMeshWords.time(message.date)) { menu(message) })
                 .onTapGesture(count: 2) { if !isGone { thread.react(message, "❤️") } }
         }
-        .modifier(YapChatSpoken(message: message, name: name, thread: thread, player: player, onOpen: { viewing = $0 }))
+        .modifier(YapChatSpoken(message: message, name: author(message), thread: thread, player: player, onOpen: { viewing = $0 }))
         .accessibilityActions { spokenActions(message) }
         .accessibilityIdentifier(message.isMine ? "chat_message_mine" : "chat_message_theirs")
     }
@@ -259,13 +278,18 @@ struct YapChatThreadView: View {
     }
 
     private var standing: (text: String, isNear: Bool) {
-        YapMeshWords.standing(
+        if let group {
+            let near = group.members.filter { $0.id != chats.myID && chats.isNear($0) }.count
+            if group.isOver { return ("You’re not in this group", false) }
+            return near > 0 ? ("\(near) of \(group.members.count - 1) nearby", true) : ("\(group.members.count) people", false)
+        }
+        return YapMeshWords.standing(
             of: id, name: name, status: chats.status, isNearbyOn: chats.isNearbyOn, isGhost: chats.isGhost,
             waitsOnOwnDevice: thread.waitsOnOwnDevice, lastLink: thread.lastLink)
     }
 
     @ViewBuilder private var note: some View {
-        if chats.status.wrongIdentity.contains(id) {
+        if let group { YapChatJoinBar(group: group, chats: chats) } else if chats.status.wrongIdentity.contains(id) {
             line("This isn’t the \(name) you added. Nothing was sent. Ask them in person.") { EmptyView() }
         } else if chats.status.needsUpdate.contains(id) {
             line("\(name)’s Yap is another version. Update Yap to keep chatting.") { EmptyView() }
@@ -295,7 +319,7 @@ struct YapChatThreadView: View {
 
     private var empty: some View {
         VStack(spacing: 10) {
-            YapChatAvatar(card: thread.contact, size: 72)
+            if let group { YapChatGroupAvatar(group: group, chats: chats, size: 72) } else { YapChatAvatar(card: thread.contact, size: 72) }
             Text(name).font(.yap(20, .bold, relativeTo: .title3, limit: 2.4))
             if let contact { Text(contact.trust.label).font(.yap(13, relativeTo: .footnote, limit: 2.4)).foregroundStyle(.secondary) }
             Text("Say something. It goes when you’re near each other.").font(.yap(15, relativeTo: .subheadline, limit: 2.6))
@@ -343,8 +367,18 @@ struct YapChatThreadView: View {
                 .padding(.trailing, 12)
                 .accessibilityLabel(cameMeanwhile > 0 ? "\(cameMeanwhile) new messages" : "To the latest message")
             }
+            if let part = chats.preparing {
+                HStack(spacing: 10) {
+                    ProgressView(value: part).progressViewStyle(.circular)
+                    Text("Getting it ready · \(YapMeshWords.percent(part))").font(.yap(13, .medium, relativeTo: .footnote, limit: 2.2))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8).yapChatGlass(in: Capsule(), isInteractive: false).accessibilityIdentifier("chat_preparing")
+            }
             if let problem = thread.problem { YapPeopleProblem(text: problem).padding(.horizontal, 16) }
-            if contact == nil {
+            if let group, group.isOver {
+                Text("You’re not in this group any more.").font(.yap(14, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 52).background(YapEditorialPalette.canvas)
+            } else if contact == nil, group == nil {
                 Text("\(name) isn’t in your contacts any more.").font(.yap(14, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 52).background(YapEditorialPalette.canvas)
             } else {
@@ -374,7 +408,7 @@ struct YapChatThreadView: View {
         if last.isMine || isAtEnd {
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { scroller.scrollTo(Self.end, anchor: .bottom) }
         } else { cameMeanwhile += thread.messages[(place + 1)...].filter { !$0.isMine }.count }
-        if !last.isMine { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: name)).post() }
+        if !last.isMine { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post() }
     }
 
     private func toEnd(_ scroller: ScrollViewProxy) {
@@ -389,6 +423,22 @@ struct YapChatThreadView: View {
             try? await Task.sleep(for: .seconds(0.9))
             withAnimation(.easeOut(duration: 0.3)) { if flashing == id { flashing = nil } }
         }
+    }
+}
+
+/// The menu of a message. What iOS lifts off the page for it is outside of the shield, so of a protected chat only the
+/// time is lifted.
+private struct YapChatLift<Items: View>: ViewModifier {
+    let isProtected: Bool
+    let line: String
+    @ViewBuilder let items: () -> Items
+
+    func body(content: Content) -> some View {
+        if isProtected {
+            content.contextMenu(menuItems: items) {
+                Label(line, systemImage: "bubble.left").font(.yap(15, .medium, relativeTo: .subheadline, limit: 2)).padding(.horizontal, 18).padding(.vertical, 12)
+            }
+        } else { content.contextMenu(menuItems: items) }
     }
 }
 

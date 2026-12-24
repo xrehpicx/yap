@@ -911,6 +911,8 @@ final class PhoneSyncModel: ObservableObject {
     var onAnswerPairing: ((UUID, Bool) -> Void)?
     var onUnpair: ((String) -> Void)?
     var onRefresh: (() -> Void)?
+    /// Keeps a photo that came in a chat, as one from a paired iPhone is kept. Whether it was.
+    var onKeepPhoto: ((Data) async -> Bool)?
 }
 
 /// Owns the engine and the server for the app. Main thread, except where noted.
@@ -929,6 +931,11 @@ final class PhoneSyncService {
         engine.onChange = { [weak self] in self?.refresh() }
         server.onStatus = { [weak self] _ in self?.refresh() }
         model.onStartPairing = { [weak self] in self?.startPairing() }
+        model.onKeepPhoto = { [engine] body in
+            let chats = PhoneSyncDevice(deviceId: "chats", deviceName: "Chats", tokenHash: "", pairedAt: 0)
+            let answer = await engine.media.respond(to: PhoneSyncHTTPRequest(method: "POST", path: "/v1/media", body: body), device: chats, now: Date())
+            return (try? JSONDecoder().decode(PhoneSyncMediaResponse.self, from: answer.body))?.saved == true
+        }
         model.onCancelPairing = { [weak self] in self?.cancelPairing() }
         model.onAnswerPairing = { [weak self] id, approved in self?.engine.approvals.answer(approved, to: id) }
         model.onUnpair = { [weak self] deviceId in self?.unpair(deviceId) }

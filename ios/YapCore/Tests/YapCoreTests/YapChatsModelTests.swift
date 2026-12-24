@@ -197,6 +197,7 @@ final class YapChatsModelTests: XCTestCase {
             switch row.content {
             case .day(let day): return day
             case .new: return "new"
+            case .event: return "event"
             case .message(let message, let isFirst, let isLast): return "\(message.id[0])\(isFirst ? "(" : "")\(isLast ? ")" : "")"
             }
         }

@@ -4,7 +4,8 @@ import UIKit
 import YapCore
 import YapMesh
 
-/// One chat on the screen of an iPhone: what `YapMeshThread` has of it, and what is about to go into it.
+/// One chat on the screen of an iPhone, of two people or of a group: what `YapMeshThread` has of it, and what is about
+/// to go into it.
 @MainActor
 final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// The photo, moment or clip that is being looked at before it goes.
@@ -22,9 +23,9 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     private var lastVoice: Task<Data?, Never>?
     private static let notedKey = "yap.chats.waiting.noted"
 
-    init(contact: YapperCard, chats: YapChatsModel, app: YapAppModel) {
+    init(contact: YapperCard, group: YapMeshGroup?, chats: YapChatsModel, app: YapAppModel) {
         self.app = app
-        super.init(contact: contact, chats: chats)
+        super.init(contact: contact, group: group, chats: chats)
         let lock = app.yapperLock
         recorder = YapMeshVoiceRecorder(
             microphone: chats.voice, isLocked: { lock.isLocked }, send: { [weak self] in self?.send(note: $0) },
@@ -32,7 +33,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         recorder.$phase.removeDuplicates().sink { [weak self] phase in
             guard let self else { return }
             self.objectWillChange.send()
-            self.chats?.engine.tell(phase == .held || phase == .locked ? .recording : .nothing, to: self.contact)
+            if let card = self.address.card { self.chats?.engine.tell(phase == .held || phase == .locked ? .recording : .nothing, to: card) }
             if phase == .held || phase == .locked { (self.chats as? YapChatsModel)?.player.stop() }
         }.store(in: &observations)
         recorder.$hint.compactMap { $0 }.sink { [weak self] in self?.show($0) }.store(in: &observations)
@@ -91,11 +92,11 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         outgoing.waveform = note.waveform
         outgoing.transcript = note.transcript
         outgoing.voices = 1
-        let engine = chats.engine, contact = contact, answered = answering
+        let engine = chats.engine, address = address, answered = answering
         answering = nil
         YapHaptics.light()
         lastVoice = Task { @MainActor [weak self] in
-            do { return try await engine.send(outgoing, to: contact, replyTo: answered?.id) } catch {
+            do { return try await engine.send(outgoing, to: address, replyTo: answered?.id) } catch {
                 if self?.chats?.isLocked == false { self?.problem = YapMeshWords.problem(error) }
                 return nil
             }
@@ -106,9 +107,9 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// They were not ready when the note went.
     private func send(words: YapMeshAttachment.Transcript) {
         guard let sent = lastVoice, let chats else { return }
-        let engine = chats.engine, contact = contact
+        let engine = chats.engine, address = address
         Task {
-            guard let id = await sent.value, let message = try? await engine.messages(with: contact, limit: 200).last(where: { $0.id == id })
+            guard let id = await sent.value, let message = try? await engine.messages(in: address, limit: 200).last(where: { $0.id == id })
             else { return }
             try? await engine.add(words, to: message)
         }
@@ -139,7 +140,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
             chats.player.toggle(
                 id, duration: media.attachment.duration, file: { try await engine.file(of: id) }, failed: { [weak self] in self?.show($0) })
             if !media.isPlayed { attempt { try await $0.markPlayed(id) } }
-        case .asks: attempt { try await $0.fetch(id) }
+        case .asks, .paused, .noRoom: attempt { try await $0.fetch(id) }
         case .coming, .waiting: show("It comes when you’re near each other.")
         }
     }
@@ -157,8 +158,10 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     func confirm(_ draft: YapChatDraft) {
         sending = nil
-        send(draft.outgoing)
-        (chats as? YapChatsModel)?.askToNotify()
+        guard let chats = chats as? YapChatsModel else { return }
+        chats.send(draft, to: [address], replyTo: answering?.id) { [weak self] in self?.problem = $0 }
+        answering = nil
+        chats.askToNotify()
     }
 
     func copy(_ message: YapMeshMessage) {

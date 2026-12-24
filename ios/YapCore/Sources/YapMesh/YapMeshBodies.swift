@@ -12,6 +12,8 @@ import YapCore
 //   revoke       the message (16)
 //   reaction     the message (16) ‖ an emoji, or nothing to take it back
 //   read         for each device of the other person: device (16) ‖ epoch (4) ‖ up to which number (4)
+//   event        what happened (1)
+//   manifest     `YapMeshManifest`
 //   private      the chat (16) ‖ what of it (1) ‖ which message (16) ‖ the value
 //
 // Delete and revoke name the message and not the attachment: a device that only ever sees the place of the
@@ -117,6 +119,10 @@ struct YapMeshPrivate: Equatable, Sendable, YapperSecret {
         case draft = 4
         /// The chat was deleted, up to here (`YapMeshReach`).
         case clear = 5
+        /// Said yes to a group, by the id of the group.
+        case join = 6
+        /// Read in a group, by its log, up to here. Between two people the other one is told as well.
+        case read = 7
     }
 
     static let nothing = Data(count: YapMeshOp.idBytes)
@@ -139,8 +145,21 @@ struct YapMeshPrivate: Equatable, Sendable, YapperSecret {
         key = Key(rawValue: try reader.byte())
         item = try reader.take(YapMeshOp.idBytes)
         value = reader.remaining()
-        if key == .clear { _ = try YapMeshReach(data: value) }
+        if key == .clear || key == .read { _ = try YapMeshReach(data: value) }
     }
 
     var body: Data { chat + [key?.rawValue ?? 0] + item + value }
+}
+
+/// Something that happened in a chat, signed by the device it happened on.
+enum YapMeshHappening: UInt8, Sendable {
+    case screenshotsAllowed = 1
+    case screenshotsOff = 2
+    case screenshotTaken = 3
+    /// Whoever wrote it has left the group.
+    case left = 4
+
+    var body: Data { Data([rawValue]) }
+    /// Nil for one of a later Yap.
+    init?(body: Data) { self.init(rawValue: body.first ?? 0) }
 }

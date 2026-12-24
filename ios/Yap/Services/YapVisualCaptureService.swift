@@ -556,6 +556,7 @@ final class YapVisualCaptureService: ObservableObject {
         look shutterLook: YapCaptureLook? = nil,
         capturedWhileLocked: Bool = false,
         isFromLibrary: Bool = false,
+        sharedBy: String? = nil,
         undoFor: TimeInterval? = nil
     ) async -> YapVisualMoment? {
         guard !isLockedNow() else { return nil }
@@ -603,7 +604,8 @@ final class YapVisualCaptureService: ObservableObject {
             // Asked again here: Privacy Lock may have come on while the photo was being prepared.
             look: look.look(under: lookPermit()),
             subject: subject,
-            capturedWhileLocked: capturedWhileLocked
+            capturedWhileLocked: capturedWhileLocked,
+            sharedBy: sharedBy
         )
         // Before it is in the store, where a pass that is running would find it.
         if let undoFor { holdCapture(moment.id, for: undoFor) }
@@ -891,6 +893,7 @@ final class YapVisualCaptureService: ObservableObject {
         meetingId recordedMeetingId: UUID? = nil,
         look shutterLook: YapCaptureLook? = nil,
         capturedWhileLocked: Bool = false,
+        sharedBy: String? = nil,
         permit: YapLookPermit?
     ) async -> YapVisualMoment? {
         let look = shutterLook ?? lookAtShutter()
@@ -943,7 +946,8 @@ final class YapVisualCaptureService: ObservableObject {
                     turns: app?.turns ?? [], from: clip.startedAt, seconds: prepared.durationSeconds
                 ))
             },
-            capturedWhileLocked: capturedWhileLocked
+            capturedWhileLocked: capturedWhileLocked,
+            sharedBy: sharedBy
         )
         guard store.addVisualMoment(moment, posterJPEG: prepared.poster.jpegData, movieAt: clip.url) else {
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store", "video": true])

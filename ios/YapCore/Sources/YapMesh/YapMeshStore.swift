@@ -9,7 +9,7 @@ import YapCore
 /// Keychain: the protection of the file covers a locked iPhone, and not a Mac or a copy.
 final class YapMeshStore {
     /// `PRAGMA user_version`. A file with another one is not opened, and left as it is.
-    static let schemaVersion: Int64 = 2
+    static let schemaVersion: Int64 = 3
     static let service = "com.yap-dictate.mesh"
     static let keyAccount = "db"
 
@@ -39,7 +39,7 @@ final class YapMeshStore {
 
     private func check(owner: Data, now: Date) throws {
         let version = try db.int("PRAGMA user_version")
-        if version < Self.schemaVersion {
+        if version < 2 {
             try db.transaction {
                 // Version 1 was only ever made by a Yap that was started to rehearse Chats, and what it
                 // signed cannot be read any more.
@@ -47,6 +47,7 @@ final class YapMeshStore {
                     $0.text(0)
                 }) { try db.execute("DROP TABLE \"\(table)\"") }
                 try db.execute(Self.schema)
+                try db.execute(Self.groups)
                 try setMeta("owner", owner)
                 // Numbers begin here: seconds since 2020. A device that lost its chats and kept its keys
                 // begins later, and does not use a number twice.
@@ -56,9 +57,11 @@ final class YapMeshStore {
             }
             return
         }
-        guard version == Self.schemaVersion else { throw YapMesh.Failure.unsupportedVersion }
+        guard version <= Self.schemaVersion else { throw YapMesh.Failure.unsupportedVersion }
         guard let known = try meta("owner") else { throw YapMesh.Failure.unreadable }
         guard known == owner else { throw YapMesh.Failure.notYours }
+        // The chats of a Yap from before there were groups go on as they are.
+        if version == 2 { try db.transaction { try db.execute(Self.groups) } }
     }
 
     func close() { db.close() }
@@ -133,6 +136,28 @@ final class YapMeshStore {
             op_id BLOB PRIMARY KEY, missing BLOB NOT NULL, content_sealed BLOB NOT NULL, added INTEGER NOT NULL);
         CREATE INDEX parked_missing ON parked(missing);
         PRAGMA user_version = 2;
+        """
+
+    /// What came with groups and with files of any size, on top of version 2.
+    ///
+    ///   ops.thread      which chat an op is shown in. A group has a log for each epoch, and one thread
+    ///   messages.log    the other way round: numbers of a device count within a log
+    static let groups = """
+        ALTER TABLE ops ADD COLUMN thread BLOB;
+        UPDATE ops SET thread = conversation;
+        ALTER TABLE messages ADD COLUMN log BLOB;
+        UPDATE messages SET log = conversation;
+        CREATE INDEX messages_log ON messages(log, author_device, seq);
+        ALTER TABLE conversations ADD COLUMN grp INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE conversations ADD COLUMN shots INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE conversations ADD COLUMN over INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE attachments ADD COLUMN large INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE attachments ADD COLUMN head INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE attachments ADD COLUMN bits BLOB;
+        CREATE TABLE logs (id BLOB PRIMARY KEY, grp BLOB NOT NULL, epoch INTEGER NOT NULL, manifest BLOB NOT NULL);
+        CREATE INDEX logs_of ON logs(grp, epoch);
+        CREATE TABLE sender_keys (log BLOB PRIMARY KEY, state_sealed BLOB NOT NULL);
+        PRAGMA user_version = 3;
         """
 
     // MARK: Small things
@@ -317,17 +342,72 @@ final class YapMeshStore {
 
     struct Chat {
         let id: Data
+        /// The identity key of the other person, or the id of a group.
         let peer: Data
-        let card: YapperCard
+        let card: YapperCard?
+        /// The latest there is of a group.
+        let manifest: YapMeshManifest?
+        /// The first epoch this person is not in any more. Zero for none.
+        let over: UInt32
+        var isOver: Bool { manifest.map { over > $0.epoch } ?? false }
+        var title: String { manifest?.name ?? card?.name ?? "" }
     }
 
     func chat(_ id: Data) throws -> Chat? {
-        try db.first("SELECT peer, card_sealed FROM conversations WHERE id = ?1", [.blob(id)]) { ($0.blob(0), $0.blob(1)) }.map {
-            Chat(id: id, peer: $0.0, card: try YapperCard(data: db.open($0.1, "conversations", id)))
+        try db.first("SELECT peer, card_sealed, grp, over FROM conversations WHERE id = ?1", [.blob(id)]) {
+            ($0.blob(0), $0.blob(1), $0.int(2) == 1, UInt32(clamping: $0.int(3)))
+        }.map { peer, sealed, isGroup, over in
+            let data = try db.open(sealed, "conversations", id)
+            return Chat(
+                id: id, peer: peer, card: isGroup ? nil : try YapperCard(data: data), manifest: isGroup ? try YapMeshManifest(data: data) : nil,
+                over: over)
         }
     }
 
-    func chatIDs() throws -> [Data] { try db.all("SELECT id FROM conversations ORDER BY id") { $0.blob(0) } }
+    /// Chats of two.
+    func chatIDs() throws -> [Data] { try db.all("SELECT id FROM conversations WHERE grp = 0 ORDER BY id") { $0.blob(0) } }
+    func groupIDs() throws -> [Data] { try db.all("SELECT id FROM conversations WHERE grp = 1 ORDER BY id") { $0.blob(0) } }
+
+    func save(group manifest: YapMeshManifest) throws {
+        try db.run(
+            """
+            INSERT INTO conversations (id, peer, card_sealed, grp) VALUES (?1, ?1, ?2, 1)
+            ON CONFLICT(id) DO UPDATE SET card_sealed = ?2
+            """, [.blob(manifest.group), db.seal(manifest.data, "conversations", manifest.group)])
+    }
+
+    struct Log {
+        let id: Data
+        let group: Data
+        let epoch: UInt32
+        /// The op with who is in it.
+        let manifest: Data
+    }
+
+    private static func log(_ row: YapMeshDatabase.Row) -> Log {
+        Log(id: row.blob(0), group: row.blob(1), epoch: UInt32(clamping: row.int(2)), manifest: row.blob(3))
+    }
+
+    func log(_ id: Data) throws -> Log? { try db.first("SELECT id, grp, epoch, manifest FROM logs WHERE id = ?1", [.blob(id)], Self.log) }
+    /// Of one group, the latest first.
+    func logs(of group: Data) throws -> [Log] {
+        try db.all("SELECT id, grp, epoch, manifest FROM logs WHERE grp = ?1 ORDER BY epoch DESC, id DESC", [.blob(group)], Self.log)
+    }
+
+    func manifest(_ log: Log) throws -> YapMeshManifest {
+        guard let (op, _) = try op(log.manifest), !op.isStripped else { throw YapMesh.Failure.unreadable }
+        return try YapMeshManifest(data: op.body)
+    }
+
+    /// Which chat something that was written into a log is shown in.
+    func thread(of log: Data) throws -> Data { try self.log(log)?.group ?? log }
+
+    /// Everybody who ever was in a group, by identity key.
+    func names(in group: Data) throws -> [Data: String] {
+        var names: [Data: String] = [:]
+        for log in try logs(of: group).reversed() { for member in try manifest(log).members { names[member.card.identityKey] = member.name } }
+        return names
+    }
 
     func save(chat id: Data, with card: YapperCard) throws {
         try db.run(
@@ -362,15 +442,33 @@ final class YapMeshStore {
             }
         }
         return try db.all(
-            "SELECT id, peer, card_sealed, last, sort_t, unread FROM conversations WHERE last IS NOT NULL ORDER BY sort_t DESC, id") { row in
-                (row.blob(0), row.blob(1), row.blob(2), row.blob(3), row.number(4), Int(row.int(5)))
-            }.map { id, peer, card, last, time, unread in
-                let card = try YapperCard(data: db.open(card, "conversations", id))
+            "SELECT id, last, sort_t, unread, shots FROM conversations WHERE last IS NOT NULL ORDER BY sort_t DESC, id") { row in
+                (row.blob(0), row.blob(1), row.number(2), Int(row.int(3)), row.int(4))
+            }.compactMap { id, last, time, unread, shots -> YapMeshConversation? in
+                guard let chat = try chat(id) else { return nil }
+                let group = try chat.manifest.map { try self.group($0, chat, me: me) }
                 return YapMeshConversation(
-                    id: id, peer: YapperID.id(of: peer), title: card.name, card: card, lastMessage: try message(last, me: me),
-                    unreadCount: unread, sortTime: time, isPinned: pinned.contains(id), isMuted: muted.contains(id), draft: drafts[id] ?? "")
+                    id: id, peer: group?.key ?? YapperID.id(of: chat.peer), title: chat.title,
+                    address: chat.card.map { .person($0) } ?? .group(id), group: group, allowsScreenshots: shots == 3,
+                    iAllowScreenshots: shots & 1 == 1,
+                    lastMessage: try message(last, me: me), unreadCount: unread, sortTime: time, isPinned: pinned.contains(id),
+                    isMuted: muted.contains(id), draft: drafts[id] ?? "")
             }.sorted { $0.isPinned && !$1.isPinned }
     }
+
+    func group(_ manifest: YapMeshManifest, _ chat: Chat, me: Data) throws -> YapMeshGroup {
+        YapMeshGroup(
+            id: chat.id, name: manifest.name, epoch: Int(manifest.epoch), admin: YapperID.id(of: manifest.admin), isAdmin: manifest.admin == me,
+            members: manifest.members, hasJoined: try hasJoined(chat, me: me), isOver: chat.isOver)
+    }
+
+    func hasJoined(_ chat: Chat, me: Data) throws -> Bool { try chat.manifest?.admin == me || value(chat.id, .join)?.value.first == 1 }
+    /// Whether they are allowed in a chat, and whether this person has said so. A chat there is none of allows none.
+    func screenshots(_ chat: Data) throws -> (allowed: Bool, mine: Bool) {
+        let shots = try db.int("SELECT shots FROM conversations WHERE id = ?1", [.blob(chat)])
+        return (shots == 3, shots & 1 == 1)
+    }
+    func allowsScreenshots(_ chat: Data) throws -> Bool { try screenshots(chat).allowed }
 
     // MARK: What is only for oneself
 
@@ -453,8 +551,30 @@ final class YapMeshStore {
             return .media(YapMeshMedia(
                 attachment: media.attachment, caption: media.caption, standing: standing.standing,
                 transcript: standing.transcript ?? media.attachment.transcript, isPlayed: standing.isPlayed || raw.isMine))
+        case Int64(YapMeshOpKind.event.rawValue):
+            switch YapMeshHappening(body: plain) {
+            case .screenshotsAllowed: return .event(.screenshotsAllowed)
+            case .screenshotsOff: return .event(.screenshotsOff)
+            case .screenshotTaken: return .event(.screenshotTaken)
+            case .left: return .event(.left)
+            case nil: return .unsupported
+            }
+        case Int64(YapMeshOpKind.manifest.rawValue): return .event(try event(YapMeshManifest(data: plain), isMine: raw.isMine))
         default: return .unsupported
         }
+    }
+
+    /// What the admin did, told by what it was before.
+    private func event(_ manifest: YapMeshManifest, isMine: Bool) throws -> YapMeshEvent {
+        guard manifest.epoch > 1 else { return isMine ? .groupMade(manifest.name) : .groupJoined(manifest.name) }
+        guard let log = try log(manifest.before) else { return .groupJoined(manifest.name) }
+        let before = try self.manifest(log)
+        let gone = before.members.filter { manifest.member($0.card.identityKey) == nil }
+        let new = manifest.members.filter { before.member($0.card.identityKey) == nil }
+        if manifest.members.count == 1, !gone.isEmpty { return .groupEnded }
+        if !gone.isEmpty { return .groupRemoved(gone.map(\.name)) }
+        if !new.isEmpty { return .groupAdded(new.map(\.name), sharesHistory: new.allSatisfy { $0.since == 1 }) }
+        return .groupRenamed(manifest.name)
     }
 
     private func standing(of message: Data) throws -> (standing: YapMeshMedia.Standing, transcript: YapMeshAttachment.Transcript?, isPlayed: Bool)? {
@@ -463,14 +583,19 @@ final class YapMeshStore {
                 (row.int(0), row.int(1), row.int(2), row.int(3), row.int(4), row.isNull(5) ? nil : row.blob(5), row.int(6) == 1)
             }.map { bytes, pieces, have, wanted, kind, sealed, isPlayed in
                 let standing: YapMeshMedia.Standing
-                if have >= pieces { standing = .here } else if !YapMeshMailroom.isFetched(bytes: Int(bytes), kind: kind, wanted: wanted) {
+                if have >= pieces { standing = .here } else if wanted == YapMeshMailroom.pausedMark {
+                    standing = .paused(Double(have) / Double(pieces))
+                } else if wanted == YapMeshMailroom.noRoomMark {
+                    standing = .noRoom(bytes * (pieces - have) / pieces)
+                } else if !YapMeshMailroom.isFetched(bytes: Int(bytes), kind: kind, wanted: wanted) {
                     standing = .asks
                 } else { standing = have > 0 ? .coming(Double(have) / Double(pieces)) : .waiting }
                 return (standing, try sealed.map { try .init(data: db.open($0, "attachments", message)) }, isPlayed)
             }
     }
 
-    private func message(_ raw: Raw, me: Data) throws -> YapMeshMessage {
+    /// `names`: of those in a group.
+    private func message(_ raw: Raw, me: Data, names: [Data: String]) throws -> YapMeshMessage {
         var message = YapMeshMessage(
             id: raw.id, conversation: raw.conversation, author: YapperID.id(of: raw.author), authorDevice: raw.device, isMine: raw.isMine,
             time: raw.time, body: try body(raw), quote: nil, state: raw.isMine ? raw.state : nil, editedAt: raw.editedAt,
@@ -483,24 +608,29 @@ final class YapMeshStore {
                     emoji: String(decoding: try db.open($0.1, "reactions", raw.id + $0.0), as: UTF8.self)) }
             if let reply = raw.replyTo {
                 let quoted = try db.first("SELECT \(Self.columns) FROM messages WHERE id = ?1 AND conversation = ?2 AND hidden = 0", [.blob(reply), .blob(raw.conversation)], Raw.init)
-                message.quote = YapMeshQuote(id: reply, isMine: quoted?.isMine == true, body: try quoted.map { try body($0) })
+                message.quote = YapMeshQuote(
+                    id: reply, isMine: quoted?.isMine == true, authorName: quoted.flatMap { names[$0.author] } ?? "", body: try quoted.map { try body($0) })
             }
         }
+        message.authorName = names[raw.author] ?? ""
         return message
     }
 
     func message(_ id: Data, me: Data) throws -> YapMeshMessage? {
-        try db.first("SELECT \(Self.columns) FROM messages WHERE id = ?1 AND hidden = 0", [.blob(id)], Raw.init).map { try message($0, me: me) }
+        try db.first("SELECT \(Self.columns) FROM messages WHERE id = ?1 AND hidden = 0", [.blob(id)], Raw.init).map {
+            try message($0, me: me, names: names(in: $0.conversation))
+        }
     }
 
     /// The last `limit` of a chat, the oldest first.
     func messages(_ conversation: Data, me: Data, limit: Int, onlyMedia: Bool = false) throws -> [YapMeshMessage] {
-        try db.all(
+        let names = try names(in: conversation)
+        return try db.all(
             """
             SELECT \(Self.columns) FROM messages WHERE conversation = ?1 AND hidden = 0
                 \(onlyMedia ? "AND kind = \(YapMeshOpKind.media.rawValue) AND removed = 0" : "")
             ORDER BY t DESC, depth DESC, author_device DESC, seq DESC, id DESC LIMIT ?2
-            """, [.blob(conversation), .int(Int64(limit))], Raw.init).reversed().map { try message($0, me: me) }
+            """, [.blob(conversation), .int(Int64(limit))], Raw.init).reversed().map { try message($0, me: me, names: names) }
     }
 
     /// Devices of somebody that are in use, and when each last had a link to this one.

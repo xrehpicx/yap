@@ -167,6 +167,11 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     // MARK: People
 
     func contact(_ id: String) -> YapperContact? { yapper.snapshot.book.contact(id) }
+    var myID: String? { yapper.snapshot.card?.yapperID }
+    func group(_ id: String) -> YapMeshGroup? { YapMeshGroup.isKey(id) ? conversation(id)?.group : nil }
+    /// The name in the contacts, before the one they gave themselves in a group.
+    func name(_ member: YapMeshMember) -> String { contact(member.id)?.name ?? member.name }
+    func isNear(_ member: YapMeshMember) -> Bool { status.linked.contains(member.id) }
     func card(_ id: String) -> YapperCard? { contact(id)?.card ?? conversation(id)?.card }
 
     func messages(with contact: YapperCard) async throws -> [YapMeshMessage] {

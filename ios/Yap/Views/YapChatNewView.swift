@@ -16,6 +16,8 @@ struct YapChatNewView: View {
             List {
                 Group {
                     Button { isSwapping = true } label: { row("Scan a Code", "qrcode.viewfinder") }.accessibilityIdentifier("chat_new_scan")
+                    NavigationLink { YapChatNewGroupView(chats: chats, yapper: yapper) { dismiss() } } label: { row("New Group", "person.3") }
+                        .accessibilityIdentifier("chat_new_group")
                     Button { model.openSettings(.yapperID); dismiss() } label: { row("My Yapper ID and Contacts", "person.crop.circle") }
                     ForEach(chats.sortedContacts(yapper.snapshot.book)) { contact in
                         Button { chosen(contact.id) } label: { YapChatContactRow(contact: contact, isNearby: chats.status.linked.contains(contact.id)) }

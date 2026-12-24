@@ -221,7 +221,8 @@ final class YapMeshHandshake {
 /// Seals what goes over a link. A frame that is longer than one Noise message goes in several.
 struct YapMeshLinkCipher: YapperSecret {
     static let chunk = 60_000
-    static let maxFrame = 256 * 1_024
+    /// Room for the largest piece of a file.
+    static let maxFrame = 1_024 * 1_024 + 1_024
     static let rekeyCount: UInt64 = 1 << 20
     static let rekeyInterval: TimeInterval = 900
     private static let more: UInt8 = 1
@@ -325,10 +326,25 @@ enum YapMeshFrame: Equatable, Sendable {
     case lacking([Data])
     /// What somebody is doing in a chat now. Never kept and never carried.
     case live(YapMeshLive)
+    /// One hash for every log of a group that the two share.
+    case tips([YapMeshTip])
+    /// How far this side has the logs whose hashes were not the same.
+    case groupKnown([YapMeshKnown])
+    /// A sender key, sealed for this one device.
+    case groupKey(Data)
+    /// An op of a group, sealed with a sender key.
+    case post(Data)
+    /// The key of a post is not here.
+    case keyless(Data)
+    /// The other person was taken out of a group.
+    case parting(Data)
+    /// These pieces of a large file, by their numbers.
+    case pieceWant(Data, [UInt32])
     /// From a later Yap, or for something that this one does not do yet. Left alone.
     case unknown(UInt8)
 
     static let maxIDs = 1_000
+    static let maxPieces = 64
     static let nobody = Data(count: YapMesh.keyBytes)
 
     private var type: UInt8 {
@@ -348,6 +364,13 @@ enum YapMeshFrame: Equatable, Sendable {
         case .live: return 8
         case .blobHave: return 14
         case .lacking: return 15
+        case .tips: return 16
+        case .groupKnown: return 17
+        case .groupKey: return 18
+        case .post: return 19
+        case .keyless: return 20
+        case .parting: return 21
+        case .pieceWant: return 22
         case .unknown(let type): return type
         }
     }
@@ -356,7 +379,7 @@ enum YapMeshFrame: Equatable, Sendable {
         var writer = YapMeshWriter()
         writer.byte(type)
         switch self {
-        case .roster(let data), .token(let data): writer.raw(data)
+        case .roster(let data), .token(let data), .groupKey(let data), .post(let data), .keyless(let data), .parting(let data): writer.raw(data)
         case .offer(let ids), .want(let ids), .delivered(let ids), .blobHave(let ids), .lacking(let ids):
             writer.number(UInt16(ids.count))
             ids.forEach { writer.raw($0) }
@@ -367,7 +390,16 @@ enum YapMeshFrame: Equatable, Sendable {
             writer.byte(slip.kind.rawValue)
             writer.raw(slip.toward)
             writer.raw(slip.data)
-        case .known(let chats):
+        case .tips(let tips):
+            for tip in tips {
+                writer.raw(tip.log)
+                writer.raw(tip.hash)
+            }
+        case .pieceWant(let id, let pieces):
+            writer.raw(id)
+            writer.number(UInt16(pieces.count))
+            pieces.forEach { writer.number($0) }
+        case .known(let chats), .groupKnown(let chats):
             for chat in chats {
                 writer.raw(chat.conversation)
                 writer.number(UInt16(chat.streams.count))
@@ -399,7 +431,8 @@ enum YapMeshFrame: Equatable, Sendable {
             try reader.end()
             return ids
         }
-        switch try reader.byte() {
+        let type = try reader.byte()
+        switch type {
         case 1: self = .roster(reader.remaining())
         case 2: self = .offer(try ids(YapMeshEnvelope.idBytes))
         case 3: self = .want(try ids(YapMeshEnvelope.idBytes))
@@ -409,7 +442,7 @@ enum YapMeshFrame: Equatable, Sendable {
             self = kind.map { .slip(YapMeshSlip(kind: $0, toward: toward, data: reader.remaining())) } ?? .unknown(5)
         case 9: self = .bye
         case 10: self = .done
-        case 11:
+        case 11, 17:
             var chats: [YapMeshKnown] = []
             while !reader.isAtEnd {
                 var chat = YapMeshKnown(conversation: try reader.take(16), streams: [:])
@@ -421,7 +454,7 @@ enum YapMeshFrame: Equatable, Sendable {
                 }
                 chats.append(chat)
             }
-            self = .known(chats)
+            self = type == 11 ? .known(chats) : .groupKnown(chats)
         case 12: self = .delivered(try ids(YapMeshOp.idBytes))
         case 13:
             self = .token(try reader.take(YapMeshHello.tokenBytes))
@@ -431,12 +464,30 @@ enum YapMeshFrame: Equatable, Sendable {
             try reader.end()
         case 7:
             let id = try reader.take(YapMeshOp.idBytes), index: UInt32 = try reader.number()
-            guard reader.left <= YapMeshBlob.sealedBytes else { throw YapMesh.Failure.tooLarge }
+            guard reader.left <= YapMeshBlob.maxPiece + 16 else { throw YapMesh.Failure.tooLarge }
             self = .blob(id, index, reader.remaining())
         case 8: self = YapMeshLive(rawValue: try reader.byte()).map { .live($0) } ?? .unknown(8)
         case 14: self = .blobHave(try ids(YapMeshOp.idBytes))
         case 15: self = .lacking(try ids(YapMeshOp.idBytes))
-        case let type: self = .unknown(type)
+        case 16:
+            var tips: [YapMeshTip] = []
+            while !reader.isAtEnd {
+                guard tips.count < Self.maxIDs else { throw YapMesh.Failure.tooLarge }
+                tips.append(YapMeshTip(log: try reader.take(16), hash: try reader.take(16)))
+            }
+            self = .tips(tips)
+        case 18: self = .groupKey(reader.remaining())
+        case 19: self = .post(reader.remaining())
+        case 20:
+            self = .keyless(try reader.take(YapMeshSenderKey.idBytes))
+            try reader.end()
+        case 21: self = .parting(reader.remaining())
+        case 22:
+            let id = try reader.take(YapMeshOp.idBytes), count: UInt16 = try reader.number()
+            guard count <= Self.maxPieces else { throw YapMesh.Failure.tooLarge }
+            self = .pieceWant(id, try (0..<count).map { _ in try reader.number() })
+            try reader.end()
+        default: self = .unknown(type)
         }
     }
 }

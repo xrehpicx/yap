@@ -9,7 +9,7 @@ struct YapChatAttachSheet: View {
     let chosen: (YapChatDraft) -> Void
 
     private enum Source: String, CaseIterable, Identifiable {
-        case photos = "Photos", camera = "Camera", moments = "Moments", meetings = "Meetings"
+        case photos = "Photos", camera = "Camera", moments = "Moments", meetings = "Meetings", files = "Files"
         var id: String { rawValue }
         var symbol: String {
             switch self {
@@ -17,6 +17,7 @@ struct YapChatAttachSheet: View {
             case .camera: return "camera"
             case .moments: return "waveform"
             case .meetings: return "person.2.wave.2"
+            case .files: return "folder"
             }
         }
     }
@@ -30,6 +31,7 @@ struct YapChatAttachSheet: View {
     @State private var cameraOpened: Date?
     @State private var isWorking = false
     @State private var problem: String?
+    @State private var isChoosingFile = false
 
     var body: some View {
         NavigationStack {
@@ -45,6 +47,7 @@ struct YapChatAttachSheet: View {
                     case .camera: camera
                     case .moments: moments
                     case .meetings: meetings
+                    case .files: files
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -72,8 +75,8 @@ struct YapChatAttachSheet: View {
         .onChange(of: visual.isCameraPresented) { _, isOpen in
             guard !isOpen, let opened = cameraOpened else { return }
             cameraOpened = nil
-            if let taken = visual.moments.filter({ $0.capturedAt >= opened && !$0.isVideo }).max(by: { $0.capturedAt < $1.capturedAt }) {
-                make { await $0.draft(visual: taken) }
+            if let taken = visual.moments.filter({ $0.capturedAt >= opened }).max(by: { $0.capturedAt < $1.capturedAt }) {
+                make { taken.isVideo ? await $0.draft(clip: taken) : await $0.draft(visual: taken) }
             }
         }
     }
@@ -111,10 +114,24 @@ struct YapChatAttachSheet: View {
         .padding(.vertical, 8)
     }
 
+    private var files: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "doc").font(.system(size: 34, weight: .light)).accessibilityHidden(true)
+            Text("Any file, of any size. It stays on this iPhone, and they get it from here while you’re near each other.")
+                .font(.yap(15, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button("Choose a File") { isChoosingFile = true }.buttonStyle(YapMatteButtonStyle(height: 44)).accessibilityIdentifier("chat_choose_file")
+        }
+        .padding(24)
+        .fileImporter(isPresented: $isChoosingFile, allowedContentTypes: [.item]) { result in
+            guard case .success(let url) = result else { return }
+            make { await $0.draft(file: url) }
+        }
+    }
+
     private var camera: some View {
         VStack(spacing: 14) {
             Image(systemName: "camera").font(.system(size: 34, weight: .light)).accessibilityHidden(true)
-            Text("Take a photo with Yap’s camera. It’s kept in Ambient too.").font(.yap(15, relativeTo: .subheadline, limit: 2.4))
+            Text("Take a photo or a clip with Yap’s camera. It’s kept in Ambient too.").font(.yap(15, relativeTo: .subheadline, limit: 2.4))
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
             Button("Open Camera") {
                 cameraOpened = Date()

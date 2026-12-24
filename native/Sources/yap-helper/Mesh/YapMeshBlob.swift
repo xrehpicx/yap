@@ -13,6 +13,8 @@ import YapCore
 enum YapMeshBlob {
     static let pieceBytes = 65_536
     static let sealedBytes = pieceBytes + 16
+    /// Of a file of any size: large enough to go fast, and small enough to be in memory.
+    static let maxPiece = 1_024 * 1_024
 
     static func pieces(_ bytes: Int) -> Int { (bytes + pieceBytes - 1) / pieceBytes }
 
@@ -54,7 +56,7 @@ enum YapMeshBlob {
     /// Throws `.notAuthentic` for a piece that was changed, or that belongs somewhere else.
     static func open(_ sealed: Data, _ index: Int, of attachment: YapMeshAttachment) throws -> Data {
         let sealed = sealed.bytes, count = attachment.pieces
-        let length = index == count - 1 ? attachment.bytes - (count - 1) * pieceBytes : pieceBytes
+        let length = index == count - 1 ? attachment.bytes - (count - 1) * attachment.pieceBytes : attachment.pieceBytes
         guard (0..<count).contains(index), sealed.count == length + 16,
               let box = try? ChaChaPoly.SealedBox(nonce: nonce(index), ciphertext: sealed.dropLast(16), tag: sealed.suffix(16)),
               let plain = try? ChaChaPoly.open(
@@ -109,12 +111,12 @@ final class YapMeshBlobs {
         // A Mac's disk may have no protection classes, or refuse one.
     }
 
-    func write(_ sealed: Data, _ index: Int, _ name: Data, isLast: Bool) throws {
+    func write(_ sealed: Data, _ index: Int, _ name: Data, pieceBytes: Int = YapMeshBlob.pieceBytes, isLast: Bool) throws {
         try open(name, creating: true) { file in
             var done = 0
             try sealed.withUnsafeBytes { bytes in
                 while done < bytes.count {
-                    done += try Self.call { pwrite(file, bytes.baseAddress! + done, bytes.count - done, off_t(index * YapMeshBlob.sealedBytes + done)) }
+                    done += try Self.call { pwrite(file, bytes.baseAddress! + done, bytes.count - done, off_t(index * (pieceBytes + 16) + done)) }
                 }
             }
             // The store is about to say that all of it is here.
@@ -123,12 +125,16 @@ final class YapMeshBlobs {
     }
 
     /// Nil when it is not all there.
-    func read(_ index: Int, _ length: Int, _ name: Data) throws -> Data? {
+    func read(_ index: Int, _ name: Data, _ attachment: YapMeshAttachment) throws -> Data? {
+        try read(Self.length(index, attachment), at: index * (attachment.pieceBytes + 16), name)
+    }
+
+    private func read(_ length: Int, at start: Int, _ name: Data) throws -> Data? {
         try open(name, creating: false) { file -> Data? in
             var data = Data(count: length), done = 0
             try data.withUnsafeMutableBytes { bytes in
                 while done < length {
-                    let count = try Self.call { pread(file, bytes.baseAddress! + done, length - done, off_t(index * YapMeshBlob.sealedBytes + done)) }
+                    let count = try Self.call { pread(file, bytes.baseAddress! + done, length - done, off_t(start + done)) }
                     if count == 0 { break }
                     done += count
                 }
@@ -140,14 +146,42 @@ final class YapMeshBlobs {
     func digest(_ name: Data, _ attachment: YapMeshAttachment) throws -> Data? {
         var hash = SHA256()
         for index in 0..<attachment.pieces {
-            guard let piece = try read(index, Self.length(index, attachment), name) else { return nil }
+            // Of a large one the seals of its pieces: each stands for all of its piece, which was looked at as it came.
+            let length = Self.length(index, attachment), start = index * (attachment.pieceBytes + 16)
+            guard let piece = try attachment.isLarge ? read(16, at: start + length - 16, name) : read(length, at: start, name) else { return nil }
             hash.update(data: piece)
         }
         return Data(hash.finalize())
     }
 
     static func length(_ index: Int, _ attachment: YapMeshAttachment) -> Int {
-        index == attachment.pieces - 1 ? attachment.bytes - index * YapMeshBlob.pieceBytes + 16 : YapMeshBlob.sealedBytes
+        index == attachment.pieces - 1 ? attachment.bytes - index * attachment.pieceBytes + 16 : attachment.pieceBytes + 16
+    }
+
+    /// A file that was sealed before its message had an id.
+    func rename(_ name: Data, _ new: Data) throws {
+        guard let from = try path(name, creating: true), let to = try path(new, creating: true), Darwin.rename(from, to) == 0
+        else { throw YapMesh.Failure.unreadable }
+    }
+
+    /// Another one with the same in it, which takes no room of its own where the disk can do that.
+    func copy(_ name: Data, _ new: Data) throws {
+        guard let from = try path(name, creating: true), let to = try path(new, creating: true) else { throw YapMesh.Failure.unreadable }
+        if clonefile(from, to, UInt32(CLONE_NOFOLLOW)) != 0 {
+            unlink(to)
+            guard copyfile(from, to, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_EXCL | COPYFILE_NOFOLLOW)) == 0 else { throw YapMesh.Failure.unreadable }
+        }
+        // Closed like the first one, whatever became of its attributes.
+        _ = try open(new, creating: true) { try Self.protect($0) }
+    }
+
+    /// What is free on the disk they are on. Asked of the disk itself: what the system calls free for something
+    /// important reads as nothing on some Macs.
+    func freeSpace() -> Int64? {
+        guard let folder = (try? folder.blobs(creating: true)) ?? nil else { return nil }
+        var info = statfs()
+        guard statfs(folder.path, &info) == 0 else { return nil }
+        return Int64(clamping: UInt64(info.f_bavail) * UInt64(info.f_bsize))
     }
 
     func remove(_ name: Data) {
@@ -162,5 +196,44 @@ final class YapMeshBlobs {
         for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !kept.contains(name) {
             unlink(folder.appendingPathComponent(name).path)
         }
+    }
+}
+
+/// Which pieces of a file are here, a bit for each. They come in any order, and what is missing is fetched whenever
+/// a device of the sender is near.
+struct YapMeshPieces: Equatable, Sendable {
+    let count: Int
+    private(set) var bits: Data
+
+    init(count: Int, bits: Data? = nil) {
+        self.count = count
+        let length = (count + 7) / 8
+        self.bits = bits?.count == length ? bits!.bytes : Data(count: length)
+    }
+
+    subscript(index: Int) -> Bool {
+        get { bits[index / 8] & (0x80 >> UInt8(index % 8)) != 0 }
+        set {
+            if newValue { bits[index / 8] |= 0x80 >> UInt8(index % 8) } else { bits[index / 8] &= ~(0x80 >> UInt8(index % 8)) }
+        }
+    }
+
+    /// The first ones that are not here, below `limit`.
+    func missing(_ most: Int, below limit: Int) -> [Int] {
+        var found: [Int] = [], index = 0
+        while index < min(count, limit), found.count < most {
+            // Eight at once: a file of a terabyte has a million of them.
+            if index % 8 == 0, bits[index / 8] == 0xFF { index += 8 } else {
+                if !self[index] { found.append(index) }
+                index += 1
+            }
+        }
+        return found
+    }
+
+    static func all(_ count: Int) -> YapMeshPieces {
+        var pieces = YapMeshPieces(count: count)
+        for index in 0..<count { pieces[index] = true }
+        return pieces
     }
 }

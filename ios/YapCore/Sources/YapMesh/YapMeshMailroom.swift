@@ -19,12 +19,31 @@ final class YapMeshExchange {
     fileprivate var hasToldKnown = false
     /// Ops that came over this link since it was last said what is known here.
     fileprivate var arrived = 0
-    fileprivate var isOver = false
+    fileprivate(set) var isOver = false
+
+    // Groups, see YapMeshGossip.swift.
+
+    /// The hash that was told last of each log.
+    var tips: [Data: Data] = [:]
+    /// What was said of how far this side is, and to what. Said once for each: not again to the same, and again as
+    /// soon as the other side has something else.
+    var knownTold: Set<Data> = []
+
+    func tells(_ known: YapMeshKnown, to theirs: Data) -> Bool {
+        knownTold.insert(YapMesh.hash("told", YapMeshFrame.groupKnown([known]).data, theirs)).inserted
+    }
+    /// Ops of groups that went over this link, whichever way. None goes twice.
+    var handed: Set<Data> = []
+    /// Sender keys of the other device, and those of this one that it was told.
+    var keys: [Data: YapMeshSenderKey] = [:]
+    var keysTold: Set<Data> = []
+    var partings: Set<Data> = []
+    var lackingTold: Set<Data> = []
 
     // Files, see YapMeshCourier.swift.
 
     /// The one that was asked for and is not all here yet.
-    var asked: (message: Data, attachment: YapMeshAttachment, until: Int)?
+    var asked: (message: Data, attachment: YapMeshAttachment, pieces: Set<Int>)?
     /// Those that the other side does not have, or not as they should be.
     var lacks: Set<Data> = []
     /// Those that were asked for and are not here either, and from which piece on.
@@ -79,6 +98,10 @@ final class YapMeshMailroom {
         /// Of files that others sent.
         var cache = 512 * 1_024 * 1_024
         var pinned = 5
+        /// Ops of groups that go at once.
+        var posts = 200
+        /// What is always left free on the disk.
+        var reserve: Int64 = 500_000_000
     }
 
     private static let offerBytes = 1_024 * 1_024
@@ -89,8 +112,12 @@ final class YapMeshMailroom {
     var limits = Limits()
     /// Privacy Lock, asked last before anything that was said or came is kept. Then nothing of it is.
     var isLocked: () -> Bool = { false }
+    /// Bytes that are free where the files are. Nil when it cannot be told.
+    var freeSpace: () -> Int64? = { nil }
     private(set) var roster: YapMeshRoster
-    private var contacts: [Data: YapperCard] = [:]
+    private(set) var contacts: [Data: YapperCard] = [:]
+    /// Those in a group with this person who are no contacts of theirs. Only of groups they said yes to.
+    private(set) var companions: [Data: YapperCard] = [:]
     let now: () -> Date
     var db: YapMeshDatabase { store.db }
     var me: Data { keys.card.identityKey }
@@ -118,6 +145,7 @@ final class YapMeshMailroom {
         }
         setContacts(contacts)
         try change { try keep(roster) }
+        try findCompanions()
         // Before anything of it is read: also what ran out while Privacy Lock was on.
         try expire()
         store.blobs.sweep(keeping: Set(try store.db.all("SELECT message FROM attachments WHERE have > 0") { $0.blob(0) }))
@@ -141,9 +169,23 @@ final class YapMeshMailroom {
     func setContacts(_ cards: [YapperCard]) {
         contacts = Dictionary(cards.map { ($0.identityKey, $0) }) { a, b in a.revision >= b.revision ? a : b }
         contacts[me] = nil
+        try? findCompanions()
     }
 
     func isContact(_ identity: Data) -> Bool { contacts[identity] != nil }
+    /// Somebody there may be a link with.
+    func isKnown(_ identity: Data) -> Bool { contacts[identity] != nil || companions[identity] != nil }
+
+    func findCompanions() throws {
+        var found: [Data: YapperCard] = [:]
+        for id in try store.groupIDs() {
+            guard let chat = try store.chat(id), let manifest = chat.manifest, !chat.isOver, try store.hasJoined(chat, me: me) else { continue }
+            for member in manifest.members where member.card.identityKey != me && contacts[member.card.identityKey] == nil {
+                found[member.card.identityKey] = member.card
+            }
+        }
+        companions = found
+    }
 
     /// Another device of one's own has taken this one off the list.
     var isRemoved: Bool { roster.entry(keys.deviceID)?.state != .inUse }
@@ -158,7 +200,7 @@ final class YapMeshMailroom {
     }
 
     /// Puts together what is known of a device and what is said of it now.
-    private func learn(_ entry: YapMeshRoster.Entry, of identity: Data) throws {
+    func learn(_ entry: YapMeshRoster.Entry, of identity: Data) throws {
         let known = try store.device(entry.device)
         // A device id is random. Somebody else's is not taken over.
         if let known, known.identity != identity { return }
@@ -168,7 +210,7 @@ final class YapMeshMailroom {
         guard merged.state == .removed else { return }
         // What it wrote after it was removed counts for nothing, also when it came before the news did.
         for (id, conversation, target) in try db.all(
-            "SELECT id, conversation, target FROM ops WHERE author_device = ?1 AND hlc > ?2 AND struck = 0",
+            "SELECT id, thread, target FROM ops WHERE author_device = ?1 AND hlc > ?2 AND struck = 0",
             [.blob(entry.device), .number(merged.since)], { ($0.blob(0), $0.blob(1), $0.isNull(2) ? nil : $0.blob(2)) }) {
             try db.run("UPDATE ops SET struck = 1 WHERE id = ?1", [.blob(id)])
             try db.run("UPDATE messages SET hidden = 1 WHERE id = ?1", [.blob(id)])
@@ -179,6 +221,8 @@ final class YapMeshMailroom {
         // And nothing more goes to it.
         try db.run("UPDATE envelopes SET bytes = NULL WHERE for_device = ?1", [.blob(entry.device)])
         try db.run("DELETE FROM sessions WHERE device = ?1", [.blob(entry.device)])
+        // It had the keys of this one. From now on there are others.
+        try db.run("DELETE FROM sender_keys")
     }
 
     /// A signed list of somebody's devices, from themselves or from another device of one's own.
@@ -187,7 +231,7 @@ final class YapMeshMailroom {
             guard let merged = try roster.merging(theirs.entries, keys: keys, now: now()) else { return }
             try keep(merged)
             roster = merged
-        } else if isContact(theirs.identityKey) {
+        } else if isKnown(theirs.identityKey) {
             let kept = try store.roster(of: theirs.identityKey)
             for entry in theirs.entries { try learn(entry, of: theirs.identityKey) }
             if theirs.revision > kept?.revision ?? 0 { try store.save(theirs) }
@@ -231,7 +275,10 @@ final class YapMeshMailroom {
 
     /// A message to somebody. `body` is only made once there is room for it.
     func say(_ kind: YapMeshOpKind, to identity: Data, body: () throws -> Data, kept: (Data) throws -> Void = { _ in }) throws -> Data {
-        guard let card = contacts[identity] else { throw YapMesh.Failure.notAContact }
+        guard let card = contacts[identity] else {
+            guard try store.chat(identity)?.manifest != nil else { throw YapMesh.Failure.notAContact }
+            return try say(kind, inGroup: identity, body: body, kept: kept)
+        }
         let conversation = YapMesh.conversation(me, identity)
         return try change {
             guard try db.int(
@@ -252,11 +299,18 @@ final class YapMeshMailroom {
     /// - Parameter peer: nil for what only one's own devices are told.
     @discardableResult
     func write(_ kind: YapMeshOpKind, in conversation: Data, _ body: Data, with peer: YapperCard?) throws -> Data {
+        let op = try add(kind, in: conversation, body)
+        for device in try (peer.map { try reachable($0.identityKey) } ?? []) + reachable(me) { try seal(op, keys.certificate, peer: peer, to: device) }
+        return op.id
+    }
+
+    /// An op of this device in a log, sealed for nobody yet. What is for a group goes from hand to hand.
+    func add(_ kind: YapMeshOpKind, in conversation: Data, _ body: Data) throws -> YapMeshOp {
         // One's own last op is always among them, or before one of them.
         let heads = try store.heads(conversation), own = heads.first { $0.device == keys.deviceID }
         let prev = ([own].compactMap { $0 } + heads.filter { $0.id != own?.id }).prefix(YapMeshOp.maxPrev).map(\.id)
         let standing = try prev.compactMap { try store.standing($0) }
-        let latest = try db.int("SELECT MAX(t) FROM ops WHERE conversation = ?1", [.blob(conversation)])
+        let latest = try db.int("SELECT MAX(t) FROM ops WHERE thread = ?1", [.blob(store.thread(of: conversation))])
         let epoch = try store.epoch()
         let number = try store.count(YapMeshKnown.Stream(device: keys.deviceID, epoch: UInt32(epoch >> 32)), in: conversation)
         let op = try YapMeshOp(
@@ -264,8 +318,7 @@ final class YapMeshMailroom {
             hlc: YapMeshClock.next(after: latest > 0 ? UInt64(latest) : nil, now: now()),
             depth: YapMeshClock.depth(after: standing.map(\.depth)), prev: prev, body: body, keys: keys)
         try insert(op, by: me, keys.certificate, standing: standing)
-        for device in try (peer.map { try reachable($0.identityKey) } ?? []) + reachable(me) { try seal(op, keys.certificate, peer: peer, to: device) }
-        return op.id
+        return op
     }
 
     /// Puts an op into an envelope for one device. In a transaction.
@@ -305,26 +358,28 @@ final class YapMeshMailroom {
     }
 
     /// `t` is worked out here, from the op and from what it came after, and from nothing else.
-    private func insert(
-        _ op: YapMeshOp, by author: Data, _ certificate: YapperDeviceCert, standing: [(time: UInt64, depth: UInt64)]
+    ///
+    /// - Parameter isCut: written after its author was taken out of the group. It has its place, and says nothing.
+    func insert(
+        _ op: YapMeshOp, by author: Data, _ certificate: YapperDeviceCert, standing: [(time: UInt64, depth: UInt64)], isCut: Bool = false
     ) throws {
         let id = op.id, time = YapMeshClock.time(hlc: op.hlc, after: standing.map(\.time))
         let device = try store.device(op.author)?.entry
-        let isStruck = device.map { $0.state == .removed && op.hlc > $0.since } ?? false
+        let isStruck = isCut || (device.map { $0.state == .removed && op.hlc > $0.since } ?? false), thread = try store.thread(of: op.conversation)
         try db.run(
-            "INSERT INTO ops VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13)",
+            "INSERT INTO ops VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14)",
             [.blob(id), .blob(op.conversation), .blob(op.author), .number(op.seq), .number(op.hlc), .number(op.depth),
              .number(time), .int(Int64(op.kind.rawValue)), db.seal(op.data, "ops", id), .blob(certificate.data),
-             .int(isStruck ? 1 : 0), .int(Self.stripped(op.content)), target(op).map { .blob($0) } ?? .null])
+             .int(isStruck ? 1 : 0), .int(Self.stripped(op.content)), target(op).map { .blob($0) } ?? .null, .blob(thread)])
         for prev in op.prev { try db.run("UPDATE ops SET head = 0 WHERE id = ?1", [.blob(prev)]) }
         if !op.kind.isQuiet {
             try db.run(
                 """
-                INSERT INTO messages (id, conversation, author, author_device, seq, t, depth, mine, kind, hidden)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                INSERT INTO messages (id, conversation, author, author_device, seq, t, depth, mine, kind, hidden, log)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 """,
-                [.blob(id), .blob(op.conversation), .blob(author), .blob(op.author), .number(op.seq), .number(time),
-                 .number(op.depth), .int(author == me ? 1 : 0), .int(Int64(op.kind.rawValue)), .int(isStruck ? 1 : 0)])
+                [.blob(id), .blob(thread), .blob(author), .blob(op.author), .number(op.seq), .number(time),
+                 .number(op.depth), .int(author == me ? 1 : 0), .int(Int64(op.kind.rawValue)), .int(isStruck ? 1 : 0), .blob(op.conversation)])
             try show(op, by: author, isStruck: isStruck)
         } else if !isStruck { try takeEffect(op, by: author, time: time) }
     }
@@ -345,7 +400,7 @@ final class YapMeshMailroom {
         }
         // Without anybody else it is what only one's own devices tell each other.
         guard op.conversation == peer.map({ YapMesh.conversation(me, $0.identityKey) }) ?? privateLog,
-              (op.kind == .privateState) == (peer == nil)
+              (op.kind == .privateState) == (peer == nil), op.kind != .manifest
         else { throw YapMesh.Failure.notAuthentic }
         guard let author = [peer?.identityKey, me].compactMap({ $0 }).first(where: { YapMeshRoster.isAuthentic(content.author, $0) }),
               op.isSigned(by: content.author)
@@ -356,6 +411,18 @@ final class YapMeshMailroom {
         }
         try checkBody(op, by: author)
 
+        guard let standing = try standing(of: content, from: sealer) else { return false }
+        if let peer, try store.chat(op.conversation) == nil {
+            try store.save(chat: op.conversation, with: contacts[peer.identityKey] ?? peer)
+        }
+        try insert(op, by: author, content.author, standing: standing)
+        if sealer == me { forgetOld(op) }
+        return true
+    }
+
+    /// Where an op stands. Nil when it waits for what came before it.
+    func standing(of content: YapMeshContent, from sealer: Data) throws -> [(time: UInt64, depth: UInt64)]? {
+        let op = content.op
         var standing: [(time: UInt64, depth: UInt64)] = []
         for prev in op.prev {
             guard let found = try store.standing(prev) else {
@@ -366,7 +433,7 @@ final class YapMeshMailroom {
                 try db.run(
                     "DELETE FROM parked WHERE rowid IN (SELECT rowid FROM parked ORDER BY added DESC, rowid DESC LIMIT -1 OFFSET ?1)",
                     [.int(Int64(limits.parked))])
-                return false
+                return nil
             }
             standing.append(found)
         }
@@ -375,12 +442,7 @@ final class YapMeshMailroom {
         guard op.depth == YapMeshClock.depth(after: standing.map(\.depth)),
               try store.count(op.stream, in: op.conversation) == Int64(op.number) - 1
         else { throw YapMesh.Failure.notAuthentic }
-        if let peer, try store.chat(op.conversation) == nil {
-            try store.save(chat: op.conversation, with: contacts[peer.identityKey] ?? peer)
-        }
-        try insert(op, by: author, content.author, standing: standing)
-        if sealer == me { forgetOld(op) }
-        return true
+        return standing
     }
 
     /// This device is catching up with another one of the same person, where it may have been seen long ago.
@@ -396,6 +458,7 @@ final class YapMeshMailroom {
             for (waiting, sealed) in try db.all(
                 "SELECT op_id, content_sealed FROM parked WHERE missing = ?1", [.blob(id)], { ($0.blob(0), $0.blob(1)) }) {
                 let parked = try YapMeshParked(data: db.open(sealed, "parked", waiting))
+                guard try store.log(parked.content.op.conversation) == nil else { continue }
                 try db.run("DELETE FROM parked WHERE op_id = ?1", [.blob(waiting)])
                 // One that is not what it says is dropped, and what waits for it waits on.
                 if (try? db.attempt { try apply(parked.content, from: parked.sealer) }) == true {
@@ -425,7 +488,7 @@ final class YapMeshMailroom {
         guard !exchange.isOver else { return [] }
         var frames: [YapMeshFrame] = []
         for (identity, signed) in try exchange.isOwn ? store.rosters() : [(me, roster.data)]
-        where exchange.told[identity] != signed && (identity == me || isContact(identity)) {
+        where exchange.told[identity] != signed && (identity == me || isKnown(identity)) {
             exchange.told[identity] = signed
             frames.append(.roster(signed))
         }
@@ -444,6 +507,7 @@ final class YapMeshMailroom {
             exchange.offered.formUnion(ids)
             frames.append(.offer(ids))
         }
+        frames += try gossip(exchange)
         // What is said goes first, and then the files.
         frames += try askForFiles(exchange)
         return frames
@@ -521,8 +585,20 @@ final class YapMeshMailroom {
             case .blobHave(let ids):
                 exchange.lacks.subtract(ids)
                 answer.frames = try askForFiles(exchange)
-            case .lacking(let ids): answer.hasChanged = try giveBack(ids, exchange)
+            case .lacking(let ids):
+                answer.hasChanged = try giveBack(ids, exchange)
+                answer.frames = try repost(ids, exchange)
             case .live(let live): if !exchange.isOwn { answer.live = live }
+            case .tips(let tips): (answer.frames, answer.hasChanged) = try compare(tips, exchange)
+            case .groupKnown(let known): (answer.frames, answer.hasChanged) = try pass(known, exchange)
+            case .groupKey(let data): try takeKey(data, exchange)
+            case .post(let data): (answer.frames, answer.hasChanged) = try takePost(data, exchange)
+            case .keyless(let id):
+                exchange.keysTold.remove(id)
+                exchange.handed = []
+                exchange.tips = [:]
+            case .parting(let data): answer.hasChanged = try takeParting(data, exchange)
+            case .pieceWant(let id, let pieces): answer.frames = try handOver(id, pieces.map(Int.init), exchange)
             case .token, .unknown: break
             }
             guard !isLocked() else { throw YapMesh.Failure.locked }
@@ -550,6 +626,7 @@ final class YapMeshMailroom {
 
     func shared(with exchange: YapMeshExchange) throws -> [Data] {
         if exchange.isOwn { return try store.chatIDs() + [privateLog] }
+        guard isContact(exchange.identity) else { return [] }
         // Also when there is none here yet: that is what a new device has to say.
         return [YapMesh.conversation(me, exchange.identity)]
     }
@@ -803,7 +880,7 @@ final class YapMeshMailroom {
         try seal(op, author, peer: chat?.card, to: device)
     }
 
-    private func setDelivered(
+    func setDelivered(
         _ which: String, _ values: [YapMeshDatabase.Value], _ kind: YapMeshTransportKind, _ at: Date
     ) throws -> Bool {
         let next = values.count + 1
@@ -833,7 +910,7 @@ final class YapMeshMailroom {
 }
 
 /// An op that came before what it was written after.
-private struct YapMeshParked {
+struct YapMeshParked {
     let content: YapMeshContent
     let sealer: Data
 

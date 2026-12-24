@@ -139,7 +139,14 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     @Published public var problem: String?
     @Published public private(set) var devices: [YapMeshDevice] = []
 
-    public let contact: YapperCard
+    public let address: YapMeshAddress
+    /// Nil for a chat of two.
+    @Published public private(set) var group: YapMeshGroup?
+    /// Off until the store says otherwise: nothing is shown unprotected while it is asked.
+    @Published public private(set) var allowsScreenshots = false
+    @Published public private(set) var iAllowScreenshots = false
+    /// Of a chat of two. Of a group whoever is its admin, or this person until that is known.
+    public private(set) var contact: YapperCard
     public private(set) weak var chats: YapMeshChats?
     public var hasMore: Bool { messages.count >= limit }
     public var lastLink: Date? { devices.compactMap(\.lastLink).max() }
@@ -157,8 +164,11 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     private var saving: DispatchWorkItem?
     private var beforeEditing = ""
 
-    public init(contact: YapperCard, chats: YapMeshChats) {
+    /// - Parameter group: when it is the chat of one. `contact` is its admin then.
+    public init(contact: YapperCard, group: YapMeshGroup? = nil, chats: YapMeshChats) {
         self.contact = contact
+        self.group = group
+        address = group.map { .group($0.id) } ?? .person(contact)
         self.chats = chats
         chats.add(self)
     }
@@ -180,6 +190,8 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         isFilling = false
         hasDraft = false
         hasLoaded = false
+        allowsScreenshots = false
+        iAllowScreenshots = false
         limit = Self.page
     }
 
@@ -192,14 +204,23 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
             return
         }
         isReloading = true
-        let turn = turn, limit = limit, engine = chats.engine, contact = contact, needsDraft = !hasDraft
+        let turn = turn, limit = limit, engine = chats.engine, address = address, needsDraft = !hasDraft
         Task { @MainActor [weak self] in
-            let read = try? await engine.messages(with: contact, limit: limit)
-            let devices = try? await engine.devices(of: contact)
-            let draft = needsDraft ? try? await engine.draft(for: contact) : nil
+            let read = try? await engine.messages(in: address, limit: limit)
+            var devices: [YapMeshDevice]?
+            if let card = address.card { devices = try? await engine.devices(of: card) }
+            let draft = needsDraft ? try? await engine.draft(for: address) : nil
+            let shots = try? await engine.allowsScreenshots(in: address)
             guard let self else { return }
             self.isReloading = false
-            if self.turn == turn, self.chats?.isLocked == false, let read { self.show(read, devices ?? [], draft) }
+            if self.turn == turn, self.chats?.isLocked == false, let read {
+                if self.allowsScreenshots != shots?.allowed ?? false { self.allowsScreenshots = shots?.allowed ?? false }
+                if self.iAllowScreenshots != shots?.mine ?? false { self.iAllowScreenshots = shots?.mine ?? false }
+                if case .group(let id) = address, let group = self.chats?.conversations.first(where: { $0.id == id })?.group, group != self.group {
+                    self.group = group
+                }
+                self.show(read, devices ?? [], draft)
+            }
             if self.isStale {
                 self.isStale = false
                 self.reload()
@@ -236,22 +257,22 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     public func setSeen(_ seen: Bool) {
         guard seen != isSeen else { return }
         isSeen = seen
-        chats?.notices?.open = seen ? contact.yapperID : nil
+        chats?.notices?.open = seen ? address.key : nil
         if seen {
             reload()
             markRead()
         } else {
             firstNew = nil
             keepDraft(isDone: true)
-            chats?.engine.tell(.nothing, to: contact)
+            if let card = address.card { chats?.engine.tell(.nothing, to: card) }
         }
     }
 
     private func markRead() {
         guard isSeen, let chats, !chats.isLocked, messages.contains(where: \.isUnread) else { return }
         if let id = messages.first?.conversation { chats.notices?.seen(id) }
-        let engine = chats.engine, contact = contact
-        Task { try? await engine.markRead(contact) }
+        let engine = chats.engine, address = address
+        Task { try? await engine.markRead(address) }
     }
 
     // MARK: Writing
@@ -262,7 +283,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         guard !isFilling, let chats, !chats.isLocked else { return }
         hasDraft = true
         problem = nil
-        chats.engine.tell(canSend ? .typing : .nothing, to: contact)
+        if let card = address.card { chats.engine.tell(canSend ? .typing : .nothing, to: card) }
         guard editing == nil else { return }
         saving?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.keepDraft(isDone: false) }
@@ -274,14 +295,14 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         saving?.cancel()
         saving = nil
         guard let chats, !chats.isLocked, hasDraft else { return }
-        let engine = chats.engine, contact = contact, text = editing == nil ? draft : beforeEditing
-        Task { try? await engine.keepDraft(text, for: contact, isDone: isDone) }
+        let engine = chats.engine, address = address, text = editing == nil ? draft : beforeEditing
+        Task { try? await engine.keepDraft(text, for: address, isDone: isDone) }
     }
 
     /// The words go out of the field at once, and come back when they could not be kept.
     public func send() {
         guard canSend, let chats, !chats.isLocked else { return }
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines), answered = answering, changed = editing, contact = contact, turn = turn
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines), answered = answering, changed = editing, address = address, turn = turn
         saving?.cancel()
         isFilling = true
         draft = editing == nil ? "" : beforeEditing
@@ -292,13 +313,13 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         problem = nil
         keepDraft(isDone: false)
         let engine = chats.engine
-        engine.tell(.nothing, to: contact)
+        if let card = address.card { engine.tell(.nothing, to: card) }
         Task { @MainActor [weak self] in
             do {
                 if let changed {
                     if case .text(text) = changed.body { return }
                     try await engine.edit(changed.id, text)
-                } else { try await engine.send(text, to: contact, replyTo: answered?.id) }
+                } else { try await engine.send(text, to: address, replyTo: answered?.id) }
             } catch {
                 guard let self, self.turn == turn, self.chats?.isLocked == false else { return }
                 if self.draft.isEmpty {
@@ -356,8 +377,23 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     }
 
     public func send(_ outgoing: YapMeshOutgoing) {
-        let contact = contact, answered = answering
+        let address = address, answered = answering
         answering = nil
-        attempt { try await $0.send(outgoing, to: contact, replyTo: answered?.id) }
+        attempt { try await $0.send(outgoing, to: address, replyTo: answered?.id) }
     }
+
+    public func allowScreenshots(_ isAllowed: Bool) {
+        let address = address
+        attempt { try await $0.allowScreenshots(isAllowed, in: address) }
+    }
+
+    /// With this chat in front. Everybody in it is told.
+    public func screenshotTaken() {
+        guard isSeen, !allowsScreenshots, let chats, !chats.isLocked else { return }
+        let engine = chats.engine, address = address
+        Task { try? await engine.tellOfScreenshot(in: address) }
+    }
+
+    /// Whoever wrote it, by name.
+    public func name(of message: YapMeshMessage, _ other: String) -> String { message.authorName.isEmpty ? other : message.authorName }
 }

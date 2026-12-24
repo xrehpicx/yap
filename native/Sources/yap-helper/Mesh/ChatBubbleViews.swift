@@ -106,6 +106,7 @@ struct ChatBubble: View {
 
     var body: some View {
         VStack(alignment: isMine ? .trailing : .leading, spacing: 3) {
+            if isFirst, !isMine, !message.authorName.isEmpty { Text(name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.leading, 10) }
             content.foregroundStyle(ink)
                 .background(shape.fill(isRemoved ? Surface.stage(scheme) : isMine ? ChatInk.mine(scheme) : Surface.card(scheme)))
                 .clipShape(shape)
@@ -124,7 +125,14 @@ struct ChatBubble: View {
                     .overlay(alignment: .bottomTrailing) { footer }
             }
         case .media(let media):
-            if media.attachment.kind == .photo { photo(media) } else { padded { sound(media) } }
+            if media.attachment.kind == .photo { photo(media) } else if media.attachment.kind.isFile {
+                padded {
+                    ChatFileCard(message: message, media: media, name: name, ink: ink, quiet: quiet, thread: thread, model: model, onOpen: onOpen)
+                    strip(media)
+                }
+                .frame(width: min(maxWidth, 310))
+            } else { padded { sound(media) } }
+        case .event(let event): padded { stub(YapMeshWords.line(event, isMine: isMine, name: name)) }
         case .removed(let why, let kind):
             padded { stub(YapMeshWords.stub(why, kind, isMine: isMine, name: name)) }
         case .unsupported: padded { stub("Update Yap to see this.") }
@@ -147,12 +155,14 @@ struct ChatBubble: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
     }
 
+    private func other(_ quote: YapMeshQuote) -> String { quote.authorName.isEmpty ? name : quote.authorName }
+
     private func quoted(_ quote: YapMeshQuote) -> some View {
         HStack(spacing: 6) {
             Rectangle().fill(quote.isMine ? ink : YapperCard.tint(thread.contact.color)).frame(width: 2)
             VStack(alignment: .leading, spacing: 1) {
-                Text(quote.isMine ? "You" : name).font(.system(size: 11, weight: .semibold))
-                Text(quote.body.map { YapMeshWords.line($0, isMine: quote.isMine, name: name).text } ?? "Message not available")
+                Text(quote.isMine ? "You" : other(quote)).font(.system(size: 11, weight: .semibold))
+                Text(quote.body.map { YapMeshWords.line($0, isMine: quote.isMine, name: other(quote)).text } ?? "Message not available")
                     .font(.system(size: 11)).foregroundStyle(quiet).lineLimit(1)
             }
         }
@@ -269,6 +279,13 @@ struct ChatBubble: View {
             .buttonStyle(.plain)
             VStack(alignment: .leading, spacing: 5) {
                 if !media.caption.isEmpty { Text(media.caption).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true) }
+                if media.standing == .here, MeshKeeper.mayKeep(message) != nil {
+                    HStack(spacing: 6) {
+                        Button("Add to My Ambient") { model.addToAmbient(message, from: name) }
+                        Button("Download…") { model.download(message) }
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                }
                 strip(media)
             }
             .padding(.horizontal, 10).padding(.vertical, 6)

@@ -2712,6 +2712,10 @@ struct HomeNotetakerView: View {
                     }
 
                     let stamp = MeetingFormatting.shortDateTime(doc.createdAt)
+                    if let sharedBy = doc.sharedBy {
+                        Label("Shared by \(sharedBy)", systemImage: "person.crop.circle.badge.checkmark").font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.74)).padding(.top, 7)
+                    }
                     Text(
                         (stamp.isEmpty ? "" : "\(stamp) · ")
                             + "\(MeetingFormatting.clock(doc.metrics.durationSeconds)) · "

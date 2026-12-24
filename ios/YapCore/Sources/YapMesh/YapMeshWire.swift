@@ -47,6 +47,11 @@ public enum YapMesh {
         case tooManyPinned
         /// It was deleted, taken back, or its time is over.
         case gone
+        /// There is not enough room on the disk.
+        case noRoom
+        /// The person was taken out of the group, or left it.
+        case notInGroup
+        case tooManyMembers
         /// Not all of the file is on this device.
         case notHere
         case closed

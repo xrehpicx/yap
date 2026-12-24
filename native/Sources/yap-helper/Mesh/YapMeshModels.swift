@@ -81,6 +81,10 @@ public struct YapMeshMedia: Equatable, Sendable, YapperSecret {
         case coming(Double)
         /// It is fetched once a device that has it is near.
         case waiting
+        /// Somebody stopped it on its way: how much of it is here.
+        case paused(Double)
+        /// There is no room for it here. How much is needed, in bytes.
+        case noRoom(Int64)
         /// It is large, or was let go of to make room: only fetched when it is asked for.
         case asks
     }
@@ -94,6 +98,22 @@ public struct YapMeshMedia: Equatable, Sendable, YapperSecret {
     public var isPlayed: Bool
 }
 
+/// What a chat tells in a line of its own.
+public enum YapMeshEvent: Equatable, Sendable {
+    case screenshotsAllowed
+    case screenshotsOff
+    case screenshotTaken
+    case left
+    case groupMade(String)
+    /// Whoever sees it was put into it by the author.
+    case groupJoined(String)
+    case groupRenamed(String)
+    /// By name.
+    case groupAdded([String], sharesHistory: Bool)
+    case groupRemoved([String])
+    case groupEnded
+}
+
 public struct YapMeshReaction: Equatable, Sendable, YapperSecret {
     /// A Yapper ID.
     public let author: String
@@ -105,6 +125,7 @@ public struct YapMeshReaction: Equatable, Sendable, YapperSecret {
 public struct YapMeshQuote: Equatable, Sendable, YapperSecret {
     public let id: Data
     public let isMine: Bool
+    public var authorName = ""
     /// Nil when it is not there any more.
     public let body: YapMeshMessage.Body?
 }
@@ -115,6 +136,8 @@ public struct YapMeshMessage: Identifiable, Equatable, Sendable, YapperSecret {
         case media(YapMeshMedia)
         /// What it was, if it was not text.
         case removed(YapMeshRemoval, YapMeshAttachment.Kind?)
+        /// Something that happened in the chat, told in a line of its own.
+        case event(YapMeshEvent)
         /// Something this Yap does not know, from a newer one.
         case unsupported
     }
@@ -124,6 +147,8 @@ public struct YapMeshMessage: Identifiable, Equatable, Sendable, YapperSecret {
     public let conversation: Data
     /// A Yapper ID.
     public let author: String
+    /// As the group knows them. Empty between two people, where the chat says it.
+    public var authorName = ""
     public let authorDevice: Data
     public let isMine: Bool
     /// `t`: see `YapMeshClock`.
@@ -142,9 +167,11 @@ public struct YapMeshMessage: Identifiable, Equatable, Sendable, YapperSecret {
 /// A message that has just come, for a notification.
 public struct YapMeshArrival: Equatable, Sendable, YapperSecret {
     public let message: YapMeshMessage
-    /// The Yapper ID of the other person.
+    /// The Yapper ID of the other person, or `YapMeshGroup.key`.
     public let peer: String
     public let title: String
+    /// Who in the group. Nil between two people.
+    public var author: String?
     public let isMuted: Bool
 }
 
@@ -158,16 +185,26 @@ public struct YapMeshDevice: Identifiable, Equatable, Sendable, YapperSecret {
 
 public struct YapMeshConversation: Identifiable, Equatable, Sendable, YapperSecret {
     public let id: Data
-    /// The Yapper ID of the other person.
+    /// The Yapper ID of the other person, or `YapMeshGroup.key`.
     public let peer: String
     public var title: String
-    public var card: YapperCard
+    public var address: YapMeshAddress
+    /// Nil between two people.
+    public var group: YapMeshGroup?
+    /// Off for every chat. Between two people both have to allow them, in a group its admin does, and it is told
+    /// in the chat.
+    public var allowsScreenshots = false
+    /// What this person said of it.
+    public var iAllowScreenshots = false
     public var lastMessage: YapMeshMessage?
     public var unreadCount: Int
     public var sortTime: UInt64
     public var isPinned = false
     public var isMuted = false
     public var draft = ""
+
+    /// Of the other person. Nil for a group.
+    public var card: YapperCard? { if case .person(let card) = address { return card } else { return nil } }
 }
 
 /// What the engine is doing. Holds no name and no key.

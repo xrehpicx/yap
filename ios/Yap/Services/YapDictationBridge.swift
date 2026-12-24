@@ -4201,6 +4201,7 @@ final class YapAppModel: ObservableObject {
         // Its audio, out of any player that has it open and then off the disk.
         YapMeetingPlaybackGate.shared.unloadAll()
         deleteTurns(turns.filter { $0.sessionId == uuid })
+        YapEditorialLibraryModel.keptMeetings.remove(uuid)
         YapMeetingAudioRecorder.shared.remove(meeting: uuid)
         store.forgetPlaybackPlace(of: uuid)
         // And the cover composed for it, last and at once: by now nothing lists the
