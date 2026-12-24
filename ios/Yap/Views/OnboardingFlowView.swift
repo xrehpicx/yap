@@ -110,7 +110,11 @@ struct OnboardingFlowView: View {
             yapperPhotoWork?.cancel()
             if step == .yapper { step = .triggers }
         }
-        .onDisappear { yapperPhotoWork?.cancel() }
+        .onDisappear {
+            yapperPhotoWork?.cancel()
+            // A photo that was picked and never saved is not kept for the next page that edits the card.
+            model.yapper.dropDraft()
+        }
         .onAppear {
             isUpgrade = !isRerun && model.store.isExistingUserForOnboarding
             hidesYapper = model.yapperLock.isLocked || model.settings.privacyLockEnabled

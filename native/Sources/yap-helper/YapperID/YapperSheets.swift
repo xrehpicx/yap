@@ -254,6 +254,7 @@ struct YapperKitSheet: View {
                 HStack(spacing: 8) {
                     Button("Save or Print the Kit…") { save(kit) }.buttonStyle(MatteButtonStyle(prominent: true))
                     Button("Copy as Text") {
+                        guard !yapper.isLocked else { return }
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(YapperRecovery.text(kit), forType: .string)
                     }
@@ -461,10 +462,11 @@ struct YapperContactPage: View {
                         YapperHint("Says whose voice in your meetings this is. It syncs to your own devices, sealed, and to nobody else.")
                     }
                     Spacer(minLength: 8)
-                    // The one that is suggested shows as chosen, and is not theirs until Link is clicked.
-                    Picker("Person", selection: Binding(get: { linked?.id ?? suggested?.id }, set: link)) {
+                    // Nobody until the user says who: the one that is suggested is offered below, and can be
+                    // chosen here. Only those with a voice, and the one that is linked whatever it has.
+                    Picker("Person", selection: Binding(get: { linked?.id }, set: link)) {
                         Text("Nobody").tag(String?.none)
-                        ForEach(people) { Text($0.name).tag(String?.some($0.id)) }
+                        ForEach(people.filter { $0.entry.hasVoiceprint || $0.id == linked?.id }) { Text($0.name).tag(String?.some($0.id)) }
                     }
                     .labelsHidden()
                     .fixedSize()

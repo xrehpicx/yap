@@ -488,6 +488,79 @@ final class YapperVoiceLinkTests: XCTestCase {
         XCTAssertTrue(model.isRead)
     }
 
+    /// A vault that was read and cannot be read any more: nothing of what it said before is kept, so that
+    /// nobody is shown, linked or told by it.
+    func testAVaultThatCannotBeReadAnyMoreLeavesNothingBehind() throws {
+        let secrets = YapperMemorySecrets()
+        let vault = YapperVault(secrets: secrets, file: MemoryFile(), kind: .iPhone, isLocked: { false })
+        try vault.create(name: "Raj")
+        let maya = try person("Maya Rao")
+        _ = try vault.take(maya.share, trust: .scannedInPerson)
+        try vault.changeBook { try $0.setVoice([voice], maya.card.yapperID) }
+        let model = YapperModel(vault: vault)
+        var edits = 0
+        model.onEdited = { edits += 1 }
+        model.setLocked(false)
+        model.reload()
+        XCTAssertTrue(model.isRead)
+        XCTAssertEqual(model.snapshot.card?.name, "Raj")
+        XCTAssertEqual(model.snapshot.book.contact(maya.card.yapperID)?.voice?.ids, [voice])
+        model.draftNoPhoto()
+        XCTAssertNotNil(model.draft)
+        let round = model.pictureRound
+
+        // The Keychain does not answer, as before the first unlock, and nothing is in memory.
+        vault.releaseMemory()
+        secrets.fail(with: YapperKeychain.Failure(status: -25308))
+        model.reload()
+        XCTAssertFalse(model.isLocked, "it is not the lock")
+        XCTAssertFalse(model.isRead)
+        XCTAssertEqual(model.snapshot, YapperSnapshot(), "what was read before is not what the vault says now")
+        XCTAssertNil(model.snapshot.card)
+        XCTAssertTrue(model.snapshot.book.contacts.isEmpty)
+        XCTAssertNil(model.draft)
+        XCTAssertGreaterThan(model.pictureRound, round, "a photo that is being read is for nobody")
+        XCTAssertNotNil(model.problem)
+        // A change that cannot be made tells nobody that something changed.
+        XCTAssertNil(model.attempt { try $0.changeBook { try $0.setVoice([], maya.card.yapperID) } })
+        XCTAssertEqual(edits, 0)
+        XCTAssertFalse(model.isRead)
+
+        secrets.fail(with: nil)
+        model.reload()
+        XCTAssertTrue(model.isRead)
+        XCTAssertEqual(model.snapshot.card?.name, "Raj")
+        XCTAssertEqual(model.snapshot.book.contact(maya.card.yapperID)?.voice?.ids, [voice], "and nothing was lost of it")
+    }
+
+    /// The app is in no test target. A link is made by a tap and by nothing that is only suggested, it is
+    /// brought in step only with a vault that was read, and it does not outlive a voice that is forgotten.
+    func testALinkIsOnlyWhatTheUserSaidAndGoesWithTheVoice() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        func text(_ path: String) throws -> String { try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8) }
+        let people = try text("ios/Yap/Services/YapPeopleModel.swift")
+        XCTAssertTrue(people.contains("guard !isLocked, !yapper.isLocked, yapper.isRead, yapper.snapshot.card != nil else { return }"))
+        let mac = try text("native/Sources/yap-helper/YapperID/YapperMac.swift")
+        XCTAssertTrue(mac.contains("guard !model.isLocked, model.isRead, model.snapshot.card != nil,"))
+        // "Nobody" shows until somebody is linked: a suggestion that showed as chosen could not be chosen.
+        let sheets = try text("ios/Yap/Views/YapYapperSheets.swift"), macSheets = try text("native/Sources/yap-helper/YapperID/YapperSheets.swift")
+        XCTAssertTrue(sheets.contains("Binding(get: { linked?.id }, set: { id in link(contact, to: id) })"))
+        XCTAssertTrue(macSheets.contains("Binding(get: { linked?.id }, set: link)"))
+        for source in [sheets, macSheets] { XCTAssertFalse(source.contains("linked?.id ?? suggested?.id")) }
+        XCTAssertTrue(macSheets.contains("ForEach(people.filter { $0.entry.hasVoiceprint || $0.id == linked?.id })"))
+        // Forgetting a voice takes the link out of the book first, on both.
+        let hub = try text("native/Sources/yap-helper/People/PeopleHubView.swift")
+        let forget = try XCTUnwrap(hub.components(separatedBy: "Button(\"Forget \\(person.name)\", role: .destructive) {").last?.components(separatedBy: "onBack()").first)
+        let unlink = try XCTUnwrap(forget.range(of: "try? YapperVoiceLinks.unlink(contact, from: person.id, in: yapper)"))
+        let delete = try XCTUnwrap(forget.range(of: "store.onDeleteSpeakerProfile?(person.name)"))
+        XCTAssertLessThan(unlink.lowerBound, delete.lowerBound)
+        let page = try text("ios/Yap/Views/YapPeopleView.swift")
+        let forgetVoice = try XCTUnwrap(page.components(separatedBy: "Button(\"Forget Voice\", role: .destructive) {").last?.components(separatedBy: "dismiss()").first)
+        XCTAssertLessThan(try XCTUnwrap(forgetVoice.range(of: "people.unlink(contact, in: model.yapper)")).lowerBound,
+                          try XCTUnwrap(forgetVoice.range(of: "people.forget(person)")).lowerBound)
+    }
+
     /// The app is in no test target. Where the say-so is given is looked up: three taps, and nothing else.
     func testTheAppGivesTheSaySoOnlyByATap() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

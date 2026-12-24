@@ -810,10 +810,12 @@ struct YapYapperContactView: View {
     @State private var photoWork: Task<Void, Never>?
 
     private var contact: YapperContact? { yapper.snapshot.book.contact(contactID) }
+    /// By what is saved too, and by the voices: this page names a person in People & Voices.
+    private var isLocked: Bool { yapper.isLocked || people.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
         Group {
-            if yapper.isLocked {
+            if isLocked {
                 YapYapperLockedView(isHolding: yapper.isHolding)
             } else if let contact {
                 page(contact)
@@ -872,11 +874,8 @@ struct YapYapperContactView: View {
             Section {
                 let linked = people.contents.people.first { $0.linkedYapperID.map(contact.allIDs.contains) == true }
                 let suggested = linked == nil ? suggested(for: contact) : nil
-                Picker("Person", selection: Binding(
-                    // The one that is suggested shows as chosen, and is not theirs until it is tapped below.
-                    get: { linked?.id ?? suggested?.id },
-                    set: { id in link(contact, to: id) }
-                )) {
+                // Nobody until the user says who: the one that is suggested is offered below, and can be chosen here.
+                Picker("Person", selection: Binding(get: { linked?.id }, set: { id in link(contact, to: id) })) {
                     Text("Nobody").tag(String?.none)
                     ForEach(people.contents.people.filter { $0.profileID != nil }) { Text($0.name).tag(String?.some($0.id)) }
                 }

@@ -242,7 +242,12 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         hasLoaded = true
         guard !isLocked else { return }
         guard let new = run({ try vault.snapshot() }) else {
+            // It cannot be read: what was read before is not what it says now, and is not kept or shown.
+            // The lock has let go of everything by itself.
+            guard !isLocked else { return }
             if isRead { isRead = false }
+            if snapshot != YapperSnapshot() { snapshot = YapperSnapshot() }
+            letGoOfPictures()
             return
         }
         // Removed, or somebody else's by now.
@@ -261,6 +266,8 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
     private func reloadAfterChange() {
         let before = snapshot
         reload()
+        // Not read again: nothing is known to have changed.
+        guard isRead else { return }
         if before.share != snapshot.share || before.book != snapshot.book || before.avatar != snapshot.avatar { onEdited() }
     }
 

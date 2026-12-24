@@ -272,6 +272,49 @@ final class YapperPagesTests: XCTestCase {
         XCTAssertFalse(page.contains("Use the Yapper ID From Your iPhone?"))
     }
 
+    /// Nothing is read from the clipboard, taken from a file or put on the clipboard once the lock is on,
+    /// and a setup that is opened locked shows nothing of anybody.
+    func testTheSetupAndTheKitStayBehindTheLock() throws {
+        let setup = try source("People/MeAvatar.swift")
+        let sheet = try XCTUnwrap(setup.components(separatedBy: "struct YapperSetupSheet: View {").last?.components(separatedBy: "struct OnboardingYapperStage: View {").first)
+        let body = try XCTUnwrap(sheet.components(separatedBy: "    var body: some View {").last)
+        let locked = try XCTUnwrap(body.range(of: "if yapper.isLocked {"))
+        for shown in ["case .card: card", "buttons"] { XCTAssertLessThan(locked.lowerBound, try XCTUnwrap(body.range(of: shown)).lowerBound, shown) }
+        let paste = try XCTUnwrap(sheet.components(separatedBy: "Button(\"Paste Link\") {").last?.components(separatedBy: "finish(opensPage: true)").first)
+        XCTAssertLessThan(
+            try XCTUnwrap(paste.range(of: "guard !yapper.isLocked else { return }")).lowerBound, try XCTUnwrap(paste.range(of: "NSPasteboard.general.string")).lowerBound)
+        XCTAssertTrue(sheet.contains("guard panel.runModal() == .OK, let url = panel.url, !yapper.isLocked else { return }"))
+        let sheets = try source("YapperID/YapperSheets.swift")
+        let copy = try XCTUnwrap(sheets.components(separatedBy: "Button(\"Copy as Text\") {").last?.components(separatedBy: "YapperRecovery.text(kit)").first)
+        XCTAssertLessThan(
+            try XCTUnwrap(copy.range(of: "guard !yapper.isLocked else { return }")).lowerBound, try XCTUnwrap(copy.range(of: "NSPasteboard.general.clearContents()")).lowerBound)
+    }
+
+    /// Forgetting somebody on the Mac takes the link out of the book first, so that the iPhone is told, and
+    /// nothing brings it back once the voice is gone.
+    func testForgettingAVoiceLeavesNoLinkInTheBook() throws {
+        let rig = try rig(), root = folder()
+        SpeakerVoiceprintStore.enroll(name: "Maya", embedding: axis(1), root: root)
+        let voice = try XCTUnwrap(SpeakerVoiceprintStore.load(root: root).first { $0.name == "Maya" }).id
+        func contact() throws -> YapperContact { try XCTUnwrap(rig.model.snapshot.book.contacts.first) }
+        try YapperVoiceLinks.link(voice, to: try contact(), in: rig.model, root: root)
+        XCTAssertEqual(try contact().voice?.isLinked, true)
+
+        // What the page does, in its order.
+        try YapperVoiceLinks.unlink(try contact(), from: voice, in: rig.model, root: root)
+        _ = SpeakerVoiceprintStore.deleteProfile(name: "Maya", root: root)
+        XCTAssertEqual(try contact().voice?.isLinked, false)
+        XCTAssertTrue(SpeakerVoiceprintStore.load(root: root).isEmpty)
+        XCTAssertFalse(YapperVoiceLinks.reconcile(rig.model, root: root))
+        XCTAssertEqual(try contact().voice?.isLinked, false)
+
+        let hub = try source("People/PeopleHubView.swift")
+        let forget = try XCTUnwrap(hub.components(separatedBy: "Button(\"Forget \\(person.name)\", role: .destructive) {").last?.components(separatedBy: "onBack()").first)
+        XCTAssertLessThan(
+            try XCTUnwrap(forget.range(of: "try? YapperVoiceLinks.unlink(contact, from: person.id, in: yapper)")).lowerBound,
+            try XCTUnwrap(forget.range(of: "store.onDeleteSpeakerProfile?(person.name)")).lowerBound)
+    }
+
     func testThePagesSayWhatWasAgreed() throws {
         let page = try source("YapperID/YapperPage.swift")
         for words in [
@@ -376,6 +419,19 @@ final class YapperPagesTests: XCTestCase {
             try await save(
                 page(store, rig, people: contents.people), CGSize(width: 760, height: 900), look, directory.appendingPathComponent("mac-yapper-id-\(name).png"))
         }
+        // A contact with a namesake among the voices: nobody is chosen until the user says so.
+        let dev = try contact("Dev Patel")
+        for (name, look) in looks {
+            try await save(
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        YapperContactPage(store: store, yapper: rig.model, contact: dev, people: contents.people) {}
+                    }
+                    .padding(18)
+                }
+                .background(Color(nsColor: .windowBackgroundColor)),
+                CGSize(width: 620, height: 520), look, directory.appendingPathComponent("mac-contact-suggested-\(name).png"))
+        }
         // An iPhone that is somebody else: the card that says what to do, and the question it leads to.
         let other = try Person("Ada Lovelace", 3)
         store.phoneSync.snapshot.isRunning = true
@@ -411,6 +467,15 @@ final class YapperPagesTests: XCTestCase {
             try await save(
                 OnboardingYapperStage(store: fresh) {}.background(Color(nsColor: .windowBackgroundColor)), CGSize(width: 288, height: 300), look,
                 directory.appendingPathComponent("mac-walkthrough-yapper-step-\(name).png"))
+        }
+        // The setup, opened when it was locked already: a way out, and nothing else.
+        nobody.gate.setScreenLocked(true)
+        XCTAssertTrue(nobody.model.isLocked)
+        for (name, look) in looks {
+            try await save(
+                YapperSetupSheet(store: fresh, desk: nobody.yapper, yapper: nobody.model, phoneSync: fresh.phoneSync)
+                    .frame(maxHeight: .infinity).background(Color(nsColor: .windowBackgroundColor)),
+                CGSize(width: 440, height: 120), look, directory.appendingPathComponent("mac-setup-locked-\(name).png"))
         }
     }
 

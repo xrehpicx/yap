@@ -169,22 +169,31 @@ struct YapperSetupSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 5) {
-                ForEach(0..<3, id: \.self) { index in
-                    Capsule().fill(Color.primary.opacity(index <= step.rawValue ? 0.9 : 0.2)).frame(width: index == step.rawValue ? 16 : 5, height: 5)
+            // Opened while it was locked already: no name, no card and nothing to type, only the way out.
+            if yapper.isLocked {
+                PeopleNote(symbol: "lock.fill", text: "People & Voices is locked. You can make your Yapper ID when it’s unlocked.")
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Close") { dismiss() }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
                 }
-            }
-            .accessibilityElement()
-            .accessibilityLabel("Step \(step.rawValue + 1) of 3")
-            switch step {
-            case .card: card
-            case .reach: reach
-            case .done: done
-            }
-            if let problem = yapper.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
-            HStack(spacing: 8) {
-                Spacer()
-                buttons
+            } else {
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { index in
+                        Capsule().fill(Color.primary.opacity(index <= step.rawValue ? 0.9 : 0.2)).frame(width: index == step.rawValue ? 16 : 5, height: 5)
+                    }
+                }
+                .accessibilityElement()
+                .accessibilityLabel("Step \(step.rawValue + 1) of 3")
+                switch step {
+                case .card: card
+                case .reach: reach
+                case .done: done
+                }
+                if let problem = yapper.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
+                HStack(spacing: 8) {
+                    Spacer()
+                    buttons
+                }
             }
         }
         .padding(22)
@@ -304,11 +313,17 @@ struct YapperSetupSheet: View {
         }
         HStack(spacing: 8) {
             Menu("Add Your First Contact") {
-                Button("Paste Link") { yapper.paste(NSPasteboard.general.string(forType: .string) ?? ""); finish(opensPage: true) }
+                Button("Paste Link") {
+                    // The clipboard is not read behind the lock.
+                    guard !yapper.isLocked else { return }
+                    yapper.paste(NSPasteboard.general.string(forType: .string) ?? "")
+                    finish(opensPage: true)
+                }
                 Button("Open .yapper File…") {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [.yapperCard]
-                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    // The lock may have come on while the panel was open.
+                    guard panel.runModal() == .OK, let url = panel.url, !yapper.isLocked else { return }
                     finish(opensPage: false)
                     _ = desk.open(url)
                 }

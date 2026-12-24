@@ -621,6 +621,8 @@ private struct PersonPage: View {
         }
         .confirmationDialog("Forget \(person.name)?", isPresented: $isForgetting) {
             Button("Forget \(person.name)", role: .destructive) {
+                // A contact is not the voice of somebody who is forgotten.
+                if let contact { try? YapperVoiceLinks.unlink(contact, from: person.id, in: yapper) }
                 store.onDeleteSpeakerProfile?(person.name)
                 onBack()
             }

@@ -708,12 +708,14 @@ struct YapPersonContactPicker: View {
                 }
             }
             .yapEditorialCanvas()
-            .navigationTitle("Link \(person.name)")
+            // No name over a locked page.
+            .navigationTitle(yapper.isLocked || people.isLocked ? "" : "Link \(person.name)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
         .onChange(of: people.isLocked) { _, locked in if locked { dismiss() } }
+        .onChange(of: yapper.isLocked) { _, locked in if locked { dismiss() } }
     }
 }
 

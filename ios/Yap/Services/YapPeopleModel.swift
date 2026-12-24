@@ -391,7 +391,7 @@ final class YapPeopleModel: ObservableObject {
     /// The contact book changed, or the voices did: who is who is the same in both from here on. A link from
     /// before links were synced is told to the book, once.
     func reconcileLinks(with yapper: YapperModel) {
-        guard !isLocked, !yapper.isLocked, yapper.hasLoaded, yapper.snapshot.card != nil else { return }
+        guard !isLocked, !yapper.isLocked, yapper.isRead, yapper.snapshot.card != nil else { return }
         let plan = yapper.snapshot.book.voiceLinks(for: library.linkedVoices())
         guard !plan.isEmpty else { return }
         if !plan.link.isEmpty || !plan.unlink.isEmpty, attempt({ try library.apply(plan) }) == true { reload() }
