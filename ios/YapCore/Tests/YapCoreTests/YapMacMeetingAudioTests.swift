@@ -201,6 +201,44 @@ final class YapMacMeetingAudioTests: XCTestCase {
         XCTAssertNil(cache.recording(meeting))
     }
 
+    /// Pieces are told apart by where they are, and only files count.
+    func testMakingRoomGoesByTheWholePathAndByFilesAlone() throws {
+        // Written by one spelling of the folder and found by another, as under `/private/var`.
+        let real = root.appendingPathComponent("real", isDirectory: true), link = root.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let pieceName = "\(soundA)-0.m4a"
+        try Data(count: 1).write(to: real.appendingPathComponent(pieceName))
+        XCTAssertEqual(
+            YapMacMeetingCache.plain(link.appendingPathComponent(pieceName)), YapMacMeetingCache.plain(real.appendingPathComponent(pieceName)))
+
+        for folder in [root.appendingPathComponent("plain"), link.appendingPathComponent("cache")] {
+            let cache = YapMacMeetingCache(root: folder, budget: 2_500, isPrivacyLocked: { false })
+            let first = recording(sound: soundA)
+            var second = first
+            second.id = UUID().uuidString.lowercased()
+            // Named like a piece, and older than all of them.
+            let odd = folder.appendingPathComponent("odd.m4a", isDirectory: true)
+            try FileManager.default.createDirectory(at: odd, withIntermediateDirectories: true)
+            let old = try XCTUnwrap(cache.keep(Data(count: 1_000), piece: 0, of: first, cache.ticket))
+            XCTAssertNotNil(cache.keep(Data(count: 1_000), piece: 0, of: second, cache.ticket))
+            for (age, url) in [odd, old].enumerated() {
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(age))], ofItemAtPath: url.path)
+            }
+            XCTAssertNotNil(cache.piece(0, of: first), "within the budget")
+            // The same name as the newest, in another meeting: it goes, and the newest stays.
+            let next = second
+            XCTAssertNotNil(cache.keep(Data(count: 2_000), piece: 0, of: next, cache.ticket))
+            XCTAssertNil(cache.piece(0, of: first))
+            XCTAssertNotNil(cache.piece(0, of: next))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: odd.path))
+            // Larger than there is room for, and still never the one that was just kept.
+            XCTAssertNotNil(cache.keep(Data(count: 3_000), piece: 1, of: next, cache.ticket))
+            XCTAssertNil(cache.piece(0, of: next))
+            XCTAssertNotNil(cache.piece(1, of: next))
+        }
+    }
+
     func testPrivacyLockEmptiesTheCacheAndNothingComesBackIntoIt() throws {
         let locked = Flag()
         let cache = cache(locked)
@@ -378,6 +416,27 @@ final class YapMacMeetingAudioTests: XCTestCase {
 
     // MARK: - How the app does it
 
+    func testSoundWithoutATranscriptHasAPlayer() throws {
+        var entry = YapMeetingLibraryEntry(
+            id: meeting, title: "Budget", startedAt: Date(), durationSeconds: 60, source: .mac, isAmbient: false, isLocked: false,
+            isRecording: false, session: nil, vibes: nil, turns: [], speakers: [], speakerCount: 0, wordCount: 0, notes: "",
+            brief: YapMeetingBrief(summary: nil, keyPoints: [], decisions: [], actions: [], questions: []))
+        XCTAssertFalse(entry.canBePlayedBack(hasSound: false), "nothing to move through")
+        XCTAssertTrue(entry.canBePlayedBack(hasSound: true))
+        entry.isRecording = true
+        XCTAssertFalse(entry.canBePlayedBack(hasSound: true))
+        entry.isRecording = false
+        entry.isLocked = true
+        XCTAssertFalse(entry.canBePlayedBack(hasSound: true))
+        entry.isLocked = false
+        entry.turns = [YapTranscriptTurn(id: UUID(), speaker: "Ada", text: "Yes.", timestamp: Date(), source: .meeting, origin: .mac)]
+        XCTAssertTrue(entry.canBePlayedBack(hasSound: false))
+        // The page asks with the Mac's sound as well as this iPhone's.
+        let page = try source("Yap/Views/MeetingDetailView.swift")
+        XCTAssertTrue(page.contains(
+            "!isPrivacyLocked && entry.canBePlayedBack(hasSound: hasAudio || macPage.hasSound(of: entry))"))
+    }
+
     private func source(_ path: String) throws -> String {
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -395,6 +454,13 @@ final class YapMacMeetingAudioTests: XCTestCase {
         XCTAssertEqual(player.components(separatedBy: "AVAudioPlayer(contentsOf:").count, 2, "one place makes players, all of them this one's")
         let piece = try XCTUnwrap(player.range(of: "private func playPiece() {"))
         XCTAssertTrue(player[piece.upperBound...].prefix(400).contains("!gate.isLocked, !store.loadPrivacyLockEnabled()"))
+        // Nor does a piece that is ready begin, or one that plays go on, without asking.
+        let asks = try XCTUnwrap(player.range(of: "private func unloadIfLocked() -> Bool {"))
+        XCTAssertTrue(player[asks.upperBound...].prefix(200).contains("gate.isLocked || store.loadPrivacyLockEnabled()"))
+        for (function, reach) in [("private func advance() {", 150), ("private func tickPiece(_ now: Date) {", 600), ("private func prepareNext(", 1_100)] {
+            let body = try XCTUnwrap(player.range(of: function))
+            XCTAssertTrue(player[body.upperBound...].prefix(reach).contains("unloadIfLocked()"), function)
+        }
     }
 
     /// Nothing of it is in a target with less memory or fewer rights than the app.

@@ -14,7 +14,8 @@ import Foundation
 // again for that one answer. So a whole meeting costs an iPhone what it listens to, and somebody
 // who muted themselves is not in it, whatever the file on this Mac still holds.
 //
-// Only over a sealed connection, only for finished meetings, and never for an Ambient moment. While
+// Only over a sealed connection, only for finished meetings, and never for an Ambient moment. One that
+// is being recorded again says it is finished until it ends: `recording.lock` says otherwise. While
 // the Ambient Vault or Privacy Mute is on nothing is said about any of them. Both are asked before
 // anything is read and again before the answer goes out.
 //
@@ -37,6 +38,9 @@ struct PhoneSyncMeetingAudioGate: Equatable, Sendable {
 struct PhoneSyncMeetingAudioHost: Sendable {
     var meetingsRoot: URL = MeetingStore.rootDirectory
     var gate: @Sendable () async -> PhoneSyncMeetingAudioGate = { PhoneSyncMeetingAudioGate() }
+    /// For tests, as `opened` in `SessionFolder.lock`: what was asked for has been read or made, and
+    /// whether it may still be used has not been looked at.
+    var made: @Sendable () -> Void = {}
 }
 
 /// What both requests say. `revision` is what the iPhone already has: of the playback, which is then
@@ -103,6 +107,9 @@ final class PhoneSyncMeetingAudioHandler: @unchecked Sendable {
         init(_ directory: URL) {
             files = Self.names.map { PhoneSyncFileStamp.of(directory.appendingPathComponent($0)) }
         }
+
+        /// All but the sound is as it was.
+        func saysTheSame(as other: Stamps) -> Bool { files.prefix(3) == other.files.prefix(3) }
     }
 
     private struct Plan {
@@ -112,7 +119,7 @@ final class PhoneSyncMeetingAudioHandler: @unchecked Sendable {
         var playback: PhoneSyncMeetingPlayback
     }
 
-    private enum Failure: Error { case gone, unreadable }
+    private enum Failure: Error { case gone, changed, unreadable }
 
     private let host: PhoneSyncMeetingAudioHost
     private let queue = DispatchQueue(label: "yap.phone-sync.meeting-audio", qos: .userInitiated)
@@ -177,6 +184,9 @@ final class PhoneSyncMeetingAudioHandler: @unchecked Sendable {
                 } catch Failure.gone {
                     plan = nil
                     continuation.resume(returning: PhoneSyncMeetingAudio.gone)
+                } catch Failure.changed {
+                    plan = nil
+                    continuation.resume(returning: PhoneSyncMeetingAudio.changed)
                 } catch {
                     plan = nil
                     continuation.resume(returning: PhoneSyncMeetingAudio.unreadable)
@@ -195,9 +205,13 @@ final class PhoneSyncMeetingAudioHandler: @unchecked Sendable {
         guard let directory else { throw Failure.gone }
         // Opened every time: the vault may have sealed it since.
         guard let folder = try? RecordingFolder(directory) else { throw Failure.gone }
-        if let plan, plan.directory == directory, plan.stamps == Stamps(directory) { return plan }
+        // Being recorded again. Its files say it is finished until that ends, and what is muted in the
+        // new part is written down only then.
+        guard !MeetingStore.isSessionLocked(directory) else { throw Failure.gone }
+        let before = Stamps(directory)
+        if let plan, plan.directory == directory, plan.stamps == before { return plan }
 
-        guard let record = MeetingStore.loadSummary(in: directory), record.status == .completed,
+        guard let record = try? folder.summary(), record.status == .completed,
               !record.isAmbient, !record.isEncrypted,
               let doc = try? folder.transcript(), doc.status == .completed, !doc.isAmbient, doc.id == record.id
         else { throw Failure.gone }
@@ -207,8 +221,12 @@ final class PhoneSyncMeetingAudioHandler: @unchecked Sendable {
         let certain = RecordingExclusions.ofSound(in: doc, manifest: events)
         var sound = certain == nil ? nil : folder.audio()
         if certain != nil, sound == nil, MeetingStore.ensurePlaybackAudio(in: directory) != nil { sound = folder.audio() }
-        // After the audio may have been made just now.
+        host.made()
+        guard !MeetingStore.isSessionLocked(directory) else { throw Failure.gone }
+        // The sound may have been made just now, which takes a while for a long recording. What must not
+        // be heard in it has to be what it was when that was read.
         let stamps = Stamps(directory)
+        guard stamps.saysTheSame(as: before) else { throw Failure.changed }
 
         let said = Self.turns(of: doc, without: RecordingExclusions.known(in: doc, manifest: events))
         let soundSeconds = sound.map { Double($0.file.length) / $0.file.processingFormat.sampleRate } ?? 0
@@ -251,6 +269,8 @@ final class PhoneSyncMeetingAudioHandler: @unchecked Sendable {
         if samples.count < wanted { samples += [Float](repeating: 0, count: wanted - samples.count) }
         Self.silence(plan.excluded, in: &samples, from: start)
         guard let data = Self.encoded(samples) else { throw Failure.unreadable }
+        host.made()
+        guard !MeetingStore.isSessionLocked(plan.directory) else { throw Failure.gone }
         // Muted, sealed, forgotten or recorded over while this was made: then it is of something else.
         guard (try? RecordingFolder(plan.directory)) != nil, plan.stamps == Stamps(plan.directory) else {
             self.plan = nil

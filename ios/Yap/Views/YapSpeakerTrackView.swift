@@ -27,7 +27,8 @@ private struct YapSpeakerTrackCanvas: View, Equatable {
     var body: some View {
         Canvas { context, size in
             func y(_ lane: Int) -> CGFloat { isMerged ? 0 : CGFloat(lane) * (laneHeight + spacing) }
-            for lane in 0..<(isMerged ? 1 : tracks.lanes.count) {
+            // Without a speaker, one that is empty.
+            for lane in 0..<(isMerged ? 1 : max(1, tracks.lanes.count)) {
                 context.fill(Self.bar(x: 0, y: y(lane), width: size.width, height: laneHeight), with: .color(groove))
             }
             let inset: CGFloat = 2
@@ -325,6 +326,12 @@ final class YapMacMeetingPage: ObservableObject {
         speakers = turns.map(\.speaker).filter { seen.insert(YapSpeakerPalette.normalized($0)).inserted }
         words = turns.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
         recording = next
+    }
+
+    /// The Mac has sound of `entry` for this iPhone, whether or not anything was written down of it.
+    func hasSound(of entry: YapMeetingLibraryEntry) -> Bool {
+        guard let recording, Self.canStream(entry) else { return false }
+        return recording.hasSound && recording.id.caseInsensitiveCompare(entry.id) == .orderedSame
     }
 
     /// `entry` with who said what in it, for as long as the Mac lets this iPhone have it.

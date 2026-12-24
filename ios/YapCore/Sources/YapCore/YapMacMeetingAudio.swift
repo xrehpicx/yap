@@ -390,24 +390,30 @@ public final class YapMacMeetingCache: @unchecked Sendable {
     /// With the lock held. The pieces listened to longest ago go first, those of the meeting that is
     /// being listened to last, and `newest` never.
     private func makeRoom(keeping newest: URL) {
-        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        let newest = Self.plain(newest)
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys)) else { return }
         var pieces: [(url: URL, bytes: Int, at: Date, isCurrent: Bool)] = []
         var total = 0
         for case let url as URL in files {
-            let values = try? url.resourceValues(forKeys: keys)
-            let bytes = values?.fileSize ?? 0
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            let bytes = values.fileSize ?? 0
             total += bytes
-            guard url.pathExtension == "m4a", url.lastPathComponent != newest.lastPathComponent else { continue }
+            // By the whole path: two meetings may have pieces of the same name.
+            let place = Self.plain(url)
+            guard place.pathExtension == "m4a", place != newest else { continue }
             pieces.append((
-                url, bytes, values?.contentModificationDate ?? .distantPast,
-                url.deletingLastPathComponent().lastPathComponent == newest.deletingLastPathComponent().lastPathComponent))
+                url, bytes, values.contentModificationDate ?? .distantPast,
+                place.deletingLastPathComponent() == newest.deletingLastPathComponent()))
         }
         guard total > budget else { return }
         for piece in pieces.sorted(by: { $0.isCurrent == $1.isCurrent ? $0.at < $1.at : !$0.isCurrent }) where total > budget {
             if (try? FileManager.default.removeItem(at: piece.url)) != nil { total -= piece.bytes }
         }
     }
+
+    /// One spelling for one place: what is found in a folder may be under `/private`.
+    static func plain(_ url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
 
     /// Listened to again: the last to make room.
     public func touch(_ url: URL) {

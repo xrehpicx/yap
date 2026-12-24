@@ -160,7 +160,7 @@ struct MeetingDetailView: View {
     /// transcript, or audio), it is not being recorded right now, and Privacy Lock is off.
     /// Under the lock nothing that was said is on the page, the playhead's turn included.
     private func showsDeck(_ entry: YapMeetingLibraryEntry) -> Bool {
-        !isPrivacyLocked && !entry.isRecording && (entry.hasTranscript || hasAudio)
+        !isPrivacyLocked && entry.canBePlayedBack(hasSound: hasAudio || macPage.hasSound(of: entry))
     }
 
     private func pageLayout(_ entry: YapMeetingLibraryEntry) -> some View {
@@ -1343,7 +1343,9 @@ struct MeetingDetailView: View {
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 Label {
-                    Text(entry.source == .mac
+                    Text(macPage.hasSound(of: entry)
+                        ? "This recording has no transcript."
+                        : entry.source == .mac
                         ? "Full transcript lives on your Mac — showing synced summary, highlights & mood timeline."
                         : "This meeting's transcript is no longer on this iPhone. Its summary and moods are kept.")
                         .fixedSize(horizontal: false, vertical: true)

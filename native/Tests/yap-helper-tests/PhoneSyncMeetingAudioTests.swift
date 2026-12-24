@@ -45,24 +45,40 @@ final class PhoneSyncMeetingAudioTests: XCTestCase {
         }
     }
 
+    /// Something that happens once, while an answer is being made.
+    private final class Meanwhile: @unchecked Sendable {
+        private let lock = NSLock()
+        private var next: (@Sendable () -> Void)?
+
+        func happens(_ what: @escaping @Sendable () -> Void) { lock.withLock { next = what } }
+        func now() {
+            let what = lock.withLock { () -> (@Sendable () -> Void)? in
+                defer { next = nil }
+                return next
+            }
+            what?()
+        }
+    }
+
     private struct Rig {
         var engine: PhoneSyncEngine
         var gate: Gate
+        var meanwhile: Meanwhile
         var token: String
         var keys: PhoneSyncE2EE.Keys { PhoneSyncE2EE.Keys(token: token) }
     }
 
     private func makeRig() throws -> Rig {
-        let gate = Gate()
+        let gate = Gate(), meanwhile = Meanwhile()
         var host = PhoneSyncEngine.Host(readConfig: { Config() }, applyConfig: { _ in })
         host.historyURL = tmp.appendingPathComponent("history.jsonl")
-        host.meetingAudio = PhoneSyncMeetingAudioHost(meetingsRoot: root, gate: { gate.ask() })
+        host.meetingAudio = PhoneSyncMeetingAudioHost(meetingsRoot: root, gate: { gate.ask() }, made: { meanwhile.now() })
         let engine = PhoneSyncEngine(
             host: host, devices: PhoneSyncDeviceStore(url: tmp.appendingPathComponent("devices.json")),
             stateURL: tmp.appendingPathComponent("state.json"),
             diagnosticLog: PhoneSyncDiagnosticLog(url: tmp.appendingPathComponent("iphone.log")),
             telemetry: PhoneResourceTelemetryStore(root: tmp.appendingPathComponent("telemetry")))
-        return Rig(engine: engine, gate: gate, token: try engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
+        return Rig(engine: engine, gate: gate, meanwhile: meanwhile, token: try engine.devices.pair(deviceId: "IPHONE-1", deviceName: "iPhone"))
     }
 
     /// Asks as an iPhone does, and opens the answer.
@@ -279,6 +295,90 @@ final class PhoneSyncMeetingAudioTests: XCTestCase {
             let frame = try await ask(rig, id: id)
             XCTAssertEqual(frame.status, 400, id)
         }
+    }
+
+    /// Resumed, its files go on saying that it is finished until it ends. Nothing of it is sent meanwhile,
+    /// known already or not.
+    func testAMeetingThatIsBeingRecordedAgainIsNotSent() async throws {
+        let session = try record(seconds: 40)
+        let rig = try makeRig(), fresh = try makeRig()
+        let revision = try await playback(rig).audioRevision
+        let before = try await ask(rig, PhoneSyncMeetingAudio.audioPath, revision: revision, piece: 0)
+        XCTAssertEqual(before.status, 200)
+
+        let lock = try XCTUnwrap(MeetingStore.acquireSessionLock(in: session))
+        XCTAssertEqual(MeetingStore.loadSummary(in: session)?.status, .completed, "as `resume` leaves it")
+        func assertNothingIsSent(line: UInt = #line) async throws {
+            for rig in [rig, fresh] {
+                for path in [PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath] {
+                    let frame = try await ask(rig, path, revision: revision, piece: 0)
+                    XCTAssertEqual(frame.status, 404, path, line: line)
+                    XCTAssertEqual(code(frame), "gone", path, line: line)
+                }
+            }
+        }
+        try await assertNothingIsSent()
+        // With the old sound deleted none is put together from what is being recorded.
+        let sound = session.appendingPathComponent("audio.m4a"), kept = tmp.appendingPathComponent("kept.m4a")
+        try FileManager.default.moveItem(at: sound, to: kept)
+        try await assertNothingIsSent()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sound.path))
+        try FileManager.default.moveItem(at: kept, to: sound)
+
+        lock.release()
+        let again = try await playback(rig)
+        XCTAssertEqual(again.pieceCount, 2)
+        let after = try await ask(rig, PhoneSyncMeetingAudio.audioPath, revision: again.audioRevision, piece: 0)
+        XCTAssertEqual(after.status, 200)
+    }
+
+    /// Resumed while an answer was being made, before any of its files changed: it stays here.
+    func testAMeetingResumedWhileItIsReadIsNotSent() async throws {
+        let session = try record(seconds: 40)
+        let rig = try makeRig()
+        final class Held: @unchecked Sendable { var lock: SessionFolder.Lock? }
+        let held = Held()
+        let resume: @Sendable () -> Void = { held.lock = MeetingStore.acquireSessionLock(in: session) }
+
+        rig.meanwhile.happens(resume)
+        let described = try await ask(rig)
+        XCTAssertNotNil(held.lock)
+        XCTAssertEqual(described.status, 404)
+        XCTAssertEqual(code(described), "gone")
+        held.lock?.release()
+
+        let revision = try await playback(rig).audioRevision
+        rig.meanwhile.happens(resume)
+        let piece = try await ask(rig, PhoneSyncMeetingAudio.audioPath, revision: revision, piece: 0)
+        XCTAssertEqual(piece.status, 404)
+        XCTAssertEqual(code(piece), "gone")
+        held.lock?.release()
+    }
+
+    /// Something was muted after the transcript was read: what was read is neither sent nor kept.
+    func testAMeetingMutedWhileItIsReadIsReadAgain() async throws {
+        let session = try record(seconds: 40)
+        let rig = try makeRig()
+        rig.meanwhile.happens {
+            guard var doc = MeetingStore.loadTranscript(in: session) else { return }
+            doc.excludedAudioSpans = [[2, 4]]
+            try? MeetingStore.saveTranscript(doc, in: session)
+        }
+        let frame = try await ask(rig)
+        XCTAssertEqual(frame.status, 409)
+        XCTAssertEqual(code(frame), "changed")
+        let silences = try await playback(rig).silences
+        XCTAssertEqual(silences, [[2, 4]])
+    }
+
+    func testASummaryThatIsALinkIsNotFollowed() async throws {
+        let session = try record(seconds: 5)
+        let summary = session.appendingPathComponent("summary.json"), outside = tmp.appendingPathComponent("summary.json")
+        try FileManager.default.moveItem(at: summary, to: outside)
+        try FileManager.default.createSymbolicLink(at: summary, withDestinationURL: outside)
+        XCTAssertNotNil(MeetingStore.loadSummary(in: session))
+        let frame = try await ask(try makeRig())
+        XCTAssertEqual(frame.status, 404)
     }
 
     /// Sealed, muted or recorded over between two pieces: the next one is not of what was asked for.

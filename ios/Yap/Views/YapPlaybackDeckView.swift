@@ -249,7 +249,8 @@ struct YapPlaybackDeckView<Header: View>: View {
     /// The speaker tracks, and for a Mac's meeting where its sound is coming from.
     @ViewBuilder
     private var tracks: some View {
-        if !data.tracks.lanes.isEmpty {
+        // The speed and the time are here too, for sound without a transcript as well.
+        if !data.tracks.lanes.isEmpty || playback.hasAudio {
             YapSpeakerTrackView(deck: deck, tracks: data.tracks, tints: data.tints, playback: playback)
         }
         if let macPage {
@@ -307,7 +308,9 @@ struct YapPlaybackDeckView<Header: View>: View {
     private func transcript(_ active: Int?) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             if data.lines.isEmpty {
-                Text("This conversation's transcript is not on this iPhone. Its marks and photos are round the platter.")
+                Text(macPage == nil
+                    ? "This conversation's transcript is not on this iPhone. Its marks and photos are round the platter."
+                    : "This recording has no transcript.")
                     .font(.yap(14, relativeTo: .subheadline, limit: 1.25))
                     .foregroundStyle(deck.ink2)
                     .fixedSize(horizontal: false, vertical: true)

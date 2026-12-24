@@ -220,6 +220,12 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
         !turns.isEmpty
     }
 
+    /// Whether there is something to move a playhead through: words, or sound without any. `hasSound`
+    /// is for a recording on this iPhone, or one the Mac lets it have.
+    public func canBePlayedBack(hasSound: Bool) -> Bool {
+        !isRecording && !isLocked && (hasTranscript || hasSound)
+    }
+
     public var vibeMood: YapVibeMood? {
         vibes?.vibeMood
     }

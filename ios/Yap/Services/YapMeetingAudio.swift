@@ -433,11 +433,14 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// The piece `player` plays, or that is waited for.
     private var pieceIndex = 0
     private var next: (index: Int, player: AVAudioPlayer, isScheduled: Bool)?
+    /// When what is saved about Privacy Lock was last read, while a Mac's meeting plays.
+    private var lockCheckedAt = Date.distantPast
     /// When the playhead was last put somewhere else, or a piece last looked for.
     private var lookedAt = Date.distantPast
     /// How long the Mac may stay away with somebody waiting for a piece. The audio session is held
     /// for it, and nothing is heard.
     private static let longestWait: TimeInterval = 30
+    private static let lockCheckInterval: TimeInterval = 1
     private var waitsSince: Date?
     private var isStreaming: Bool { stream != nil && hasAudio }
     /// There is something to be heard, whether or not a piece of it is here.
@@ -814,6 +817,12 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             unload()
             return
         }
+        // The Lock Screen counts on by itself: it is told when the sound begins, when it has to wait,
+        // and when a silence is gone past. Pausing and ending tell it themselves.
+        let (wasBuffering, place) = (isBuffering, position)
+        defer {
+            if isPlaying, isBuffering != wasBuffering || position != place { YapMeetingNowPlaying.shared.update(self) }
+        }
         lookedAt = Date()
         if let end = recording.endOfSilence(at: position) {
             guard end < duration - 0.05 else { return finished() }
@@ -858,12 +867,23 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             next = (index, made, false)
         }
         guard let next, !next.isScheduled, left < 0.6 else { return }
+        // It would begin by itself.
+        guard !unloadIfLocked() else { return }
         self.next?.isScheduled = next.player.play(atTime: next.player.deviceCurrentTime + max(0, left))
+    }
+
+    /// Asks the gate, and what is saved: the lock may have come on in another process, which tells
+    /// nobody here.
+    private func unloadIfLocked() -> Bool {
+        lockCheckedAt = Date()
+        guard gate.isLocked || store.loadPrivacyLockEnabled() else { return false }
+        unload()
+        return true
     }
 
     /// A piece has been heard to its end.
     private func advance() {
-        guard isPlaying, let stream, let recording = stream.recording else { return }
+        guard isPlaying, let stream, let recording = stream.recording, !unloadIfLocked() else { return }
         let index = pieceIndex + 1
         guard index < recording.pieceCount else { return finished() }
         pieceIndex = index
@@ -884,6 +904,8 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             unload()
             return
         }
+        // Not at every tick: that would read the settings file twenty times a second.
+        if gate.isLocked || now.timeIntervalSince(lockCheckedAt) >= Self.lockCheckInterval, unloadIfLocked() { return }
         stream.isPlaying()
         guard !isBuffering else {
             let since = waitsSince ?? now
@@ -1300,7 +1322,7 @@ final class YapMeetingNowPlaying {
             MPMediaItemPropertyPlaybackDuration: card.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: card.elapsed,
             // The Lock Screen counts on by itself: not at all while a piece is waited for.
-            MPNowPlayingInfoPropertyPlaybackRate: player.isBuffering ? 0 : card.rate * player.rate,
+            MPNowPlayingInfoPropertyPlaybackRate: player.isBuffering ? 0.0 : card.rate * player.rate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: player.rate,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
         ]

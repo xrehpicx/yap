@@ -106,6 +106,10 @@ final class RecordingFolder {
         try read("transcript.json").map { try JSONDecoder().decode(MeetingTranscriptDocument.self, from: $0) }
     }
 
+    func summary() throws -> MeetingSessionRecord? {
+        try read("summary.json").map { try JSONDecoder().decode(MeetingSessionRecord.self, from: $0) }
+    }
+
     func moments() throws -> [MeetingMoment] {
         try read("moments.json").map { try JSONDecoder().decode([MeetingMoment].self, from: $0) } ?? []
     }
