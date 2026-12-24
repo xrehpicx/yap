@@ -165,6 +165,17 @@ final class YapQRCodeAndUPITests: XCTestCase {
         XCTAssertNotNil(YapUPIPayload("upi://pay?pa=a@b&QRexpire=1&x_1.a-b=2"))
     }
 
+    /// The small letter of the Kelvin sign is a plain `k`. It must not become one on the way to the check.
+    func testALetterThatOnlyBecomesPlainWhenMadeSmallIsRefused() {
+        XCTAssertEqual("\u{212A}".lowercased().unicodeScalars.map(\.value), [0x6B], "the trap itself")
+        for name in ["\u{212A}", "%E2%84%AA", "%e2%84%aa", "to\u{212A}en", "to%E2%84%AAen", "\u{212B}", "\u{130}"] {
+            assertRefused("upi://pay?pa=a@b&\(name)=1")
+            assertRefused("upi://pay?\(name)=1&pa=a@b&am=5")
+            assertRefused("upi://mandate?pa=a@b&\(name)")
+        }
+        for name in ["k", "K", "%4B", "toKen"] { XCTAssertNotNil(YapUPIPayload("upi://pay?pa=a@b&\(name)=1"), name) }
+    }
+
     /// To Swift, `&` or `=` with an accent after it is one character and no longer a mark between two
     /// items. To the payment app it still is one.
     func testAnAccentDoesNotHideWhereAnItemEnds() throws {
@@ -558,13 +569,69 @@ final class YapQRCodeAndUPITests: XCTestCase {
         // And the camera says when that was, on the clock of the purge.
         let watcher = try source("Yap/Services/YapQRCodeWatcher.swift")
         for part in [
-            "taken(object.time), taken <= now else { return }", "CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())",
+            "captured: taken(code.time, on: clock), now: now, cutoff: cutoff, isDrained: isDrained",
+            "CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())",
             "onSee?(sightings, frame)", "static var now: TimeInterval { CMClockGetTime(CMClockGetHostTimeClock()).seconds }",
             "static var now: TimeInterval { YapQRCodeWatcher.now }"
         ] {
             XCTAssertTrue(watcher.contains(part), part)
         }
         for clock in ["systemUptime", "Date()", "CACurrentMediaTime"] { XCTAssertFalse(watcher.contains(clock), clock) }
+    }
+
+    private func resolved(
+        _ captured: TimeInterval?, now: TimeInterval, cutoff: TimeInterval?, isDrained: Bool = true
+    ) -> TimeInterval? {
+        YapQRCodeFrameTime.resolve(captured: captured, now: now, cutoff: cutoff, isDrained: isDrained)
+    }
+
+    func testAFrameThatSaysWhenItWasTakenIsHeldToThePurge() {
+        XCTAssertEqual(resolved(9.9, now: 10, cutoff: nil), 9.9)
+        XCTAssertNil(resolved(9.9, now: 10.2, cutoff: 10))
+        XCTAssertNil(resolved(10, now: 10.2, cutoff: 10), "at the very moment")
+        XCTAssertNil(resolved(9.9, now: 60, cutoff: 10), "however late word of it comes")
+        // It is known to be from after the purge, so there is nothing to wait for.
+        XCTAssertEqual(resolved(10.01, now: 10.02, cutoff: 10, isDrained: false), 10.01)
+    }
+
+    func testAClockThatIsALittleAheadLosesNoCode() {
+        XCTAssertEqual(resolved(20.005, now: 20, cutoff: nil), 20, "5 ms ahead")
+        XCTAssertEqual(resolved(20.005, now: 20, cutoff: 10), 20)
+        XCTAssertEqual(resolved(20.25, now: 20, cutoff: 10), 20)
+        XCTAssertNil(resolved(10.005, now: 10, cutoff: 10), "ahead, but no later than the purge")
+        XCTAssertNil(resolved(10.105, now: 10.1, cutoff: 10, isDrained: false), "it may have waited behind the purge")
+    }
+
+    func testAFrameThatCannotSayWhenWaitsOutThePurgeAndNoLonger() {
+        // No clock, no time, or a time that cannot be.
+        for unknown in [nil, .nan, .infinity, 1000] as [TimeInterval?] {
+            let name = String(describing: unknown)
+            XCTAssertEqual(resolved(unknown, now: 10, cutoff: nil), 10, name)
+            XCTAssertEqual(resolved(unknown, now: 10, cutoff: nil, isDrained: false), 10, name)
+            for now in [10, 10.05, 10.149] { XCTAssertNil(resolved(unknown, now: now, cutoff: 10), "\(name) \(now)") }
+            XCTAssertNil(resolved(unknown, now: 10.5, cutoff: 10, isDrained: false), "\(name): the queue is not through yet")
+            XCTAssertEqual(resolved(unknown, now: 10.15, cutoff: 10), 10.15, name)
+            XCTAssertEqual(resolved(unknown, now: 60, cutoff: 10), 60, name)
+        }
+    }
+
+    /// A camera without a clock still offers codes once Privacy Lock or a clip is over.
+    func testACameraWithoutAClockReadsCodesAgainAfterAPurge() throws {
+        var tracker = YapQRCodeTracker()
+        tracker.suppress(false, at: 10)
+        for (now, isOffered) in [(10.05, false), (10.1, false), (10.2, true)] {
+            if let time = resolved(nil, now: now, cutoff: 10) { tracker.see([sighting(merchant)], at: time) }
+            XCTAssertEqual(tracker.shown != nil, isOffered, "\(now)")
+        }
+        // The tracker and the camera go by the same purge, and one code never costs the others.
+        let watcher = try source("Yap/Services/YapQRCodeWatcher.swift")
+        for part in ["tracker.purge(at: watcher.forget())", "tracker.suppress(!isActive, at: watcher.forget())"] {
+            XCTAssertTrue(watcher.contains(part), part)
+        }
+        let loop = try XCTUnwrap(watcher.components(separatedBy: "for object in metadataObjects {").last?
+            .components(separatedBy: "\n        }\n").first)
+        XCTAssertTrue(loop.contains("continue"))
+        XCTAssertFalse(loop.contains("return"))
     }
 
     // MARK: - Settings
@@ -681,7 +748,7 @@ final class YapQRCodeAndUPITests: XCTestCase {
         XCTAssertTrue(try body(of: "    func stop() {", in: camera).contains("codes.purge()"))
         let watcher = try source("Yap/Services/YapQRCodeWatcher.swift")
         XCTAssertTrue(try body(of: "    func purge() {", in: watcher).contains("watcher.forget()"))
-        XCTAssertTrue(try body(of: "    func setActive(_ isActive: Bool) {", in: watcher).contains("if !isActive { watcher.forget() }"))
+        XCTAssertTrue(try body(of: "    func setActive(_ isActive: Bool) {", in: watcher).contains("watcher.forget()"))
         XCTAssertTrue(try source("Yap/Views/YapScanSurfaceView.swift").contains("if locked, scan.item?.code != nil { scan.dismissItem() }"))
         // Photos, clips and the page's edge have the session first.
         let pages = try XCTUnwrap(camera.range(of: "pages.attach(to: session)"))

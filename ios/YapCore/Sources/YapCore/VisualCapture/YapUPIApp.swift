@@ -173,7 +173,9 @@ public struct YapUPIPayload: Equatable, Sendable {
         var read: [String: (raw: String, plain: String)] = [:]
         for item in items {
             let raw = item.value ?? ""
-            guard let name = Self.plain(item.name)?.lowercased(), Self.isName(name), let value = Self.plain(raw) else { return nil }
+            // Looked at before it is put in small letters: the Kelvin sign has a plain `k` for its small one.
+            guard let rawKey = Self.plain(item.name), Self.isName(rawKey), let value = Self.plain(raw) else { return nil }
+            let name = rawKey.lowercased()
             guard Self.readNames.contains(name) else { continue }
             guard read.updateValue((raw, value), forKey: name) == nil else { return nil }
         }

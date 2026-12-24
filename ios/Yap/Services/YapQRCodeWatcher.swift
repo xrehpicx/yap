@@ -22,6 +22,10 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     private var paused = true
     private var enabled = false
     private weak var session: AVCaptureSession?
+    /// When every code was last forgotten, on `now`'s clock.
+    private var purgeCutoffHostTime: TimeInterval?
+    /// How many times codes were forgotten with `queue` not yet through what waited on it then.
+    private var pendingDrains = 0
     // Only touched on `queue`.
     private var lastCodes: [String] = []
     private var lastTold: TimeInterval = 0
@@ -43,16 +47,29 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     static var now: TimeInterval { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
 
     /// When something in a frame was taken. The session may keep another clock, such as the
-    /// microphone's. `nil` when it cannot be told.
-    private func taken(_ time: CMTime) -> TimeInterval? {
-        guard time.isNumeric, let clock = lock.withLock({ session })?.synchronizationClock else { return nil }
+    /// microphone's, or none yet. `nil` when it cannot be told.
+    private func taken(_ time: CMTime, on clock: CMClock?) -> TimeInterval? {
+        guard time.isNumeric, let clock else { return nil }
         let taken = CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())
         return taken.isNumeric ? taken.seconds : nil
     }
 
-    /// Lets go of the codes of the last frame.
-    func forget() {
-        queue.async { self.lastCodes = [] }
+    /// Lets go of the codes of the last frame, and of every frame from before now. Returns that `now`,
+    /// for the tracker to go by the same one.
+    func forget() -> TimeInterval {
+        // Read under the lock, as the time of a frame is: a frame that did not hear of this is earlier.
+        let cutoff = lock.withLock {
+            let now = Self.now
+            purgeCutoffHostTime = now
+            pendingDrains += 1
+            return now
+        }
+        // The queue is serial, so whatever waited on it has been through once this runs.
+        queue.async {
+            self.lastCodes = []
+            self.lock.withLock { self.pendingDrains -= 1 }
+        }
+        return cutoff
     }
 
     /// Inside a configuration, on the session queue, each time the session is given a camera.
@@ -70,22 +87,32 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     func metadataOutput(
         _ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection
     ) {
+        let (isPaused, now, cutoff, isDrained, session) = lock.withLock {
+            (paused, Self.now, purgeCutoffHostTime, pendingDrains == 0, self.session)
+        }
         guard !isPaused else { return }
-        let now = Self.now
-        // The frame may have waited here while every code was forgotten, so it counts from when it was
-        // taken. One that cannot say when is dropped. Without a code it has no time, and nothing to offer.
+        // The frame may have waited here while every code was forgotten, so each code counts from when it
+        // was taken, and one from before that is left out. Without a code there is nothing to offer.
+        let clock = session?.synchronizationClock
         var frame = now
+        var sightings: [YapQRCodeSighting] = []
+        var isAnyDropped = false
         for object in metadataObjects {
-            guard let taken = taken(object.time), taken <= now else { return }
-            frame = min(frame, taken)
-        }
-        let sightings = metadataObjects.compactMap { object -> YapQRCodeSighting? in
-            guard let code = object as? AVMetadataMachineReadableCodeObject, let text = code.stringValue else { return nil }
+            guard let code = object as? AVMetadataMachineReadableCodeObject, let text = code.stringValue else { continue }
+            guard let time = YapQRCodeFrameTime.resolve(
+                captured: taken(code.time, on: clock), now: now, cutoff: cutoff, isDrained: isDrained
+            ) else {
+                isAnyDropped = true
+                continue
+            }
+            frame = min(frame, time)
             let box = code.bounds
-            return YapQRCodeSighting(payload: text, bounds: YapQRCodeBounds(
+            sightings.append(YapQRCodeSighting(payload: text, bounds: YapQRCodeBounds(
                 x: Double(box.minX), y: Double(box.minY), width: Double(box.width), height: Double(box.height)
-            ))
+            )))
         }
+        // Not the same as a picture without a code.
+        guard !sightings.isEmpty || !isAnyDropped else { return }
         // The same codes a few times a second are enough to follow them.
         let codes = sightings.map(\.payload)
         guard codes != lastCodes || now - lastTold >= 0.08 else { return }
@@ -132,8 +159,8 @@ final class YapLiveQRCode: ObservableObject {
     func setActive(_ isActive: Bool) {
         guard tracker.isSuppressed == isActive else { return }
         watcher.isPaused = !isActive
-        tracker.suppress(!isActive, at: Self.now)
-        if !isActive { watcher.forget() }
+        // Either way: what was taken under whatever lay over the viewfinder is not offered later.
+        tracker.suppress(!isActive, at: watcher.forget())
         publish()
         #if DEBUG && targetEnvironment(simulator)
         showSample()
@@ -143,8 +170,7 @@ final class YapLiveQRCode: ObservableObject {
     /// Forgets every code, and closes the list of apps. A code that is still in the picture is read
     /// anew.
     func purge() {
-        tracker.purge(at: Self.now)
-        watcher.forget()
+        tracker.purge(at: watcher.forget())
         publish()
     }
 

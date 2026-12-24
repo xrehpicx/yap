@@ -28,6 +28,36 @@ public struct YapQRCodeSighting: Equatable, Sendable {
     }
 }
 
+/// When a code counts as seen, and whether it does at all after everything was forgotten. The camera
+/// cannot always say when a frame was taken, and its clock may be a little ahead: neither may stop
+/// codes from being read.
+public enum YapQRCodeFrameTime {
+    /// How far ahead of now a frame may say it was taken. Further ahead, its time is no time.
+    public static let allowedSkew: TimeInterval = 0.25
+    /// How long after a purge a frame that cannot say when it was taken may still be from before it.
+    public static let drainWindow: TimeInterval = 0.15
+
+    /// The time to give `YapQRCodeTracker.see`, or `nil` for a code that is dropped. All on one clock.
+    ///
+    /// - Parameters:
+    ///   - captured: When the frame was taken. `nil` when that cannot be told.
+    ///   - cutoff: When every code was last forgotten. `nil` when none ever was.
+    ///   - isDrained: All that waited on the camera's queue at `cutoff` has been through it.
+    public static func resolve(
+        captured: TimeInterval?, now: TimeInterval, cutoff: TimeInterval?, isDrained: Bool
+    ) -> TimeInterval? {
+        if let captured, captured.isFinite, captured <= now + allowedSkew {
+            guard let cutoff else { return min(captured, now) }
+            // Its clock is ahead, so a frame that waited behind the purge could pass for a later one.
+            if captured > now, !isDrained { return nil }
+            let taken = min(captured, now)
+            return taken > cutoff ? taken : nil
+        }
+        guard let cutoff else { return now }
+        return isDrained && now >= cutoff + drainWindow ? now : nil
+    }
+}
+
 /// Which code the viewfinder offers. It stays for a moment after the code has left the picture:
 /// the iPhone moves as a thumb comes down on the pill. And no other code takes its place just then,
 /// or the tap would open what the user has not read.
